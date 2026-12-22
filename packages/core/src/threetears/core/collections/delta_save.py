@@ -160,7 +160,10 @@ def _planned(deltas: Mapping[str, TableDelta]) -> tuple[tuple[tuple[Any, ...], .
 
     :param deltas: table -> its delta
     :ptype deltas: Mapping[str, TableDelta]
-    :return: each table's ``(name, key, schema IPC, defaults, prefixes, segments)``; the large tables, read-only
+    :return: each table's ``(name, key, schema IPC, defaults, prefixes, segments, (prefix scopes, scope column),
+        (copy-only prefixes, their scopes), clears' stamps or None, whether it is a load request's own, its
+        ``timestamptz`` text columns)``;
+        the large tables, read-only
     :rtype: tuple[tuple, Mapping[str, pyarrow.Table]]
     """
     large: dict[str, Any] = {}
@@ -185,7 +188,8 @@ def _planned(deltas: Mapping[str, TableDelta]) -> tuple[tuple[tuple[Any, ...], .
                     else ("path", os.fspath(rows))
                     for rows in part
                 )
-                segments.append(("load", given, tuple(rest[0]), _constants_bytes(rest[1])))
+                # and the columns its rows write (every column on a versioned table, TableDelta.load), plain names
+                segments.append(("load", given, tuple(rest[0]), _constants_bytes(rest[1]), tuple(rest[2])))
             elif kind == "deleted":
                 segments.append(("deleted", source(part)))
             else:
@@ -200,6 +204,16 @@ def _planned(deltas: Mapping[str, TableDelta]) -> tuple[tuple[tuple[Any, ...], .
                 tuple(delta.defaults.items()),
                 tuple(tuple(prefix.items()) for prefix in delta.prefixes),
                 tuple(segments),
+                # beside the prefixes: the scope each was cleared in (text or None, a few a commit) and its column
+                (tuple(delta.prefix_scopes), delta.scope_column),
+                # the prefixes dropped from the copy only, applied after the rows, and each one's scope
+                (tuple(tuple(prefix.items()) for prefix in delta.copy_prefixes), tuple(delta.copy_prefix_scopes)),
+                # every clear's stamp when every marker and clear is stamped, else None (TableDelta.stamped_epochs)
+                delta.stamped_epochs(),
+                # a load request's own delta, its rows the whole change of its record (TableDelta.loaded)
+                delta.loaded,
+                # its timestamptz columns held as text, each written in one spelling (TableDelta.instants)
+                tuple(sorted(delta.instants)),
             )
         )
     return tuple(plans), MappingProxyType(large)
@@ -292,6 +306,37 @@ async def save_in_worker(root: Path, deltas: Mapping[str, TableDelta], write_id:
     return dict(answer)
 
 
+async def remove_in_worker(root: Path, names: Sequence[str]) -> None:
+    """remove delta files no record can name (their commit is known not to have landed), and their temporary names,
+    in the save worker: the files' own volume work, as their save was (design-delta-save-overlaps-the-copy.md,
+    question 3).
+
+    :param root: the delta files' directory
+    :ptype root: Path
+    :param names: the files, under the root
+    :ptype names: Sequence[str]
+    :return: nothing
+    :rtype: None
+    :raises OSError: when a file cannot be removed
+    :raises BrokenProcessPool: when the worker died
+    """
+    await _WORKERS.run(remove_delta_job, str(root), tuple(names))
+
+
+def remove_delta_job(root: str, names: tuple[str, ...]) -> None:
+    """remove each file and its temporary name, in a worker process (:func:`remove_in_worker`); one already gone is
+    left so.
+
+    :param root: the delta files' directory
+    :ptype root: str
+    :param names: the files, under the root
+    :ptype names: tuple[str, ...]
+    :return: nothing
+    :rtype: None
+    """
+    _remove(Path(root), names)
+
+
 def _constants_bytes(constants: Mapping[str, Any]) -> bytes:
     """a load's constants as plain data a worker takes: one Arrow row, as IPC bytes (:func:`_constants_of` reads them
     back). Blocking.
@@ -368,14 +413,17 @@ def save_delta_job(
     mapped = None if handoff is None else HandedTables(*handoff).mapped()
     try:
         handed = {} if mapped is None else mapped.tables
-        for name, key, schema_bytes, defaults, prefixes, segments in plans:
+        for name, key, schema_bytes, defaults, prefixes, segments, (
+            prefix_scopes,
+            scope_column,
+        ), copied, epochs, loaded, instants in plans:
             schema = pa_ipc.read_schema(pa.py_buffer(schema_bytes))
             types = {field.name: field.type for field in schema}
             resolved: list[tuple[Any, ...]] = []
             for kind, source, *rest in segments:
                 if kind == "load":
                     given = [_resolved(entry, handed) for entry in source]
-                    resolved.append(("load", given, list(rest[0]), _constants_of(rest[1])))
+                    resolved.append(("load", given, list(rest[0]), _constants_of(rest[1]), list(rest[2])))
                 elif kind == "deleted":
                     resolved.append(("deleted", _resolved(source, handed)))
                 else:
@@ -383,7 +431,20 @@ def save_delta_job(
                     plain = list(written) if not written or isinstance(written[0], str) else [list(w) for w in written]
                     resolved.append((kind, _resolved(source, handed), plain))
             table = build_file_table(
-                name, types, key, dict(defaults), [dict(prefix) for prefix in prefixes], resolved, write_id
+                name,
+                types,
+                key,
+                dict(defaults),
+                [dict(prefix) for prefix in prefixes],
+                resolved,
+                write_id,
+                prefix_scopes=prefix_scopes,
+                scope_column=scope_column,
+                copy_prefixes=[dict(prefix) for prefix in copied[0]],
+                copy_prefix_scopes=copied[1],
+                prefix_epochs=epochs,
+                load=loaded,
+                instants=instants,
             )
             saved.append((name, write_table_file(base, name, write_id, table)))
     except BaseException:

@@ -99,6 +99,17 @@ from threetears.search.contracts.provenance import (
     PRODUCER_MODEL_MEDIATED,
     Provenance,
 )
+from threetears.search.contracts.fetch_record import (
+    Acquisition,
+    CharsetSource,
+    Converter,
+    Decoding,
+    FetchRecord,
+    ReachedBy,
+    TextCoverage,
+    sha1_base32,
+    sha256_hex,
+)
 from threetears.search.contracts.ranker import Ranker
 from threetears.search.contracts.shortlist import Shortlist
 from threetears.search.contracts.provider import SearchProvider
@@ -154,6 +165,7 @@ __all__ = [
     "SEARCH_RESULTS_METADATA_KEY",
     "SEARCH_RESULTS_SCHEMA_VERSION",
     "WELL_KNOWN_CRITERIA",
+    "Acquisition",
     "Anchor",
     "AnswerCapabilities",
     "AnswerMetadata",
@@ -164,13 +176,17 @@ __all__ = [
     "BudgetPort",
     "Candidate",
     "CandidateSet",
+    "CharsetSource",
     "ContentSlot",
+    "Converter",
     "Corpus",
     "CorpusEntry",
     "Criterion",
     "CriterionDisposition",
+    "Decoding",
     "Disposition",
     "FailureRecord",
+    "FetchRecord",
     "FetchTransport",
     "GroundedAnswer",
     "LocalCapExceeded",
@@ -183,6 +199,7 @@ __all__ = [
     "RateLimitDecision",
     "RateLimited",
     "RateLimiterPort",
+    "ReachedBy",
     "ScoreEntry",
     "Shortlist",
     "SearchFailure",
@@ -193,6 +210,7 @@ __all__ = [
     "Spend",
     "StreamedResponse",
     "StreamingTransport",
+    "TextCoverage",
     "TimedOut",
     "TransportFailed",
     "TransportResponse",
@@ -202,4 +220,6 @@ __all__ = [
     "list_capabilities",
     "media_type_accepted",
     "register_capabilities",
+    "sha1_base32",
+    "sha256_hex",
 ]

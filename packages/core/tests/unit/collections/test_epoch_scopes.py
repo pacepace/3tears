@@ -14,7 +14,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -61,7 +61,8 @@ pytest.importorskip("pyarrow")
 #: the most scopes a record names (epoch_change._EPOCH_SCOPES_MAX)
 _MOST = 256
 _FILE = "results/0123456789abcdef0123456789abcdef.arrow"
-_AT = datetime(2026, 11, 23, 3, 0, tzinfo=datetime.now().astimezone().tzinfo)
+#: an aware time at an offset other than UTC's, fixed rather than the host's own zone (which reads the clock)
+_AT = datetime(2026, 11, 23, 3, 0, tzinfo=timezone(timedelta(hours=-5)))
 _BRACKET = (_AT, _AT + timedelta(seconds=2))
 
 
@@ -361,6 +362,16 @@ async def test_a_commit_names_every_state_its_files_rows_are_of_marked_complete_
     assert complete_scopes(scopes) == ("state:GA", "state:IL", "state:TX")
     assert named[False][0][0] == ("state:TX",)
     assert complete_scopes(named[False][0][0]) is None, "a touched subset is never read as every state"
+
+
+def test_a_record_marked_complete_naming_no_state_reloads_nothing_and_only_unknown_scopes_are_none() -> None:
+    """Flips if a record marked complete that names no state (a commit whose files held no row) reads as
+    unknown (None, which a copy reloads as the whole table) instead of empty, or if scopes not known complete stop
+    reading as None."""
+    assert complete_scopes([EVERY_STATE_NAMED]) == (), "known complete, no state written: nothing to reload"
+    assert complete_scopes([EVERY_STATE_NAMED, "state:VA"]) == ("state:VA",)
+    assert complete_scopes(None) is None and complete_scopes([]) is None, "no scopes named: not known"
+    assert complete_scopes(["state:VA"]) is None, "not marked complete: not known"
 
 
 def test_a_deltas_states_are_read_off_its_rows_and_unknown_when_any_cannot_be_told() -> None:

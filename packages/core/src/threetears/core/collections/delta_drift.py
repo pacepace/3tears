@@ -9,7 +9,9 @@ default (``THREETEARS_DELTA_DRIFT_SAMPLE_SECONDS``, per deployment), ``sample_ke
 
 **Random over the full's own keys.** The keys are drawn uniformly from the full's rows (each part weighted by the rows
 its manifest entry counts), read off the volume, so picking them asks L3 nothing. Each sampled row keeps its part's
-version: the generation the full holds it at.
+version: the generation the full holds it at. A part with no whole file (``pieces-2``) is drawn from by its pieces,
+each weighted by its own rows, and only the side files a drawn row falls in are read: at most one file a sampled key,
+never the state's every piece.
 
 **At the same generation.** A key changed since its part's version would differ for no fault, so it is skipped: the
 epoch log (the NATS log the copies walk, never L3) names every key each commit of the table changed between the oldest
@@ -20,10 +22,12 @@ or one that began or ended during the read, skips the round, so a commit whose g
 never read as drift. A log that may be missing a record skips the table.
 
 **Compared by the full's own row hash** (:func:`~threetears.core.collections.volume_fulls.row_digests`, the one rule
-the fingerprints sum), so a row L3 holds and the full's are equal exactly when their hashes are. A key L3 no longer
-holds differs too. ``delta_fold_drift_keys{table}`` is the keys of the last sample that differed (0 when none did),
-each sample is counted by outcome (``delta_fold_drift_samples_total``), and a difference is logged at WARNING with a
-few of its keys.
+the fingerprints sum), so a row L3 holds and the full's are equal exactly when their hashes are. A ``timestamptz``
+column, in the key or out of it, is compared as its instant, never its text (:func:`_sample_kinds`, :func:`_key_texts`):
+the rail and a delta file may spell one instant two ways. A key L3 no longer holds differs too.
+``delta_fold_drift_keys{table}`` is the keys of the last sample that differed (0 when none did), each sample is counted
+by outcome (``delta_fold_drift_samples_total``), and a difference is logged at WARNING with a few of its keys. Nothing
+else acts on a difference: no fold rebuilds a full for it.
 
 **The writer alone.** :class:`DeltaDriftSampler` asks ``holds_lease`` before each sample: a replica that is not the
 writer reads nothing, not the volume and not L3.
@@ -34,7 +38,7 @@ from __future__ import annotations
 import asyncio
 import os
 import secrets
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -44,13 +48,14 @@ from threetears.observe.metrics import counter, gauge
 
 from threetears.core.collections.complete_copy import Unsettled
 from threetears.core.collections.copy_follower import FollowedTable
-from threetears.core.collections.delta_files import under_prefix
-from threetears.core.collections.epoch_change import EpochChangeReader, key_text
+from threetears.core.collections.delta_files import key_text_table, read_volume_file, under_prefix
+from threetears.core.collections.epoch_change import EpochChangeReader
 from threetears.core.collections.generation import split_generation_token
-from threetears.core.collections.schema_backed import rail_arrow_types
+from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, rail_arrow_types
 from threetears.core.collections.volume_fulls import (
     FullPart,
-    current_full_manifest,
+    FullPiece,
+    acurrent_full_manifest,
     fingerprint_kinds,
     read_full_part,
     row_digests,
@@ -132,9 +137,65 @@ class _Drawn:
     digests: tuple[str, ...]
 
 
+def _sample_kinds(table: FollowedTable, types: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+    """each column's kind as the sample hashes it (:func:`~threetears.core.collections.volume_fulls.row_digests`): its
+    fingerprint kind, but a ``timestamptz`` column's (``DATETIMETZ_TYPE``) an instant, whatever text spells it: read
+    by :func:`~threetears.core.arrow_keys.utc_micros`, the one reading every comparer of instants takes.
+
+    Why: the rail answers such a column as text (``...Z``) while a delta file of a warehouse export spelled a zone-less
+    timestamp with no zone, so the same instant hashed as two texts and every sampled row of the tables loaded from
+    export files read as drift (cobalt dev and prod: 287-300 of 300 keys a sample). Hashed as the instant, a row is
+    equal exactly when its values are. Only the sample's own two sides are hashed this way, never a full's fingerprint
+    (a copy's drift check sums that, at its own format).
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :param types: its columns' Arrow types as the rail answers them
+    :ptype types: Mapping[str, pyarrow.DataType]
+    :return: ``(column, kind)`` pairs, sorted by column
+    :rtype: tuple[tuple[str, str], ...]
+    """
+    instants = {column.name for column in table.columns if column.column_type == DATETIMETZ_TYPE}
+    return tuple((name, "instant" if name in instants else kind) for name, kind in fingerprint_kinds(types))
+
+
+def _key_texts(table: FollowedTable, rows: Any) -> list[tuple[str, ...]]:
+    """each row's key as text, a ``timestamptz`` key column's in its instant's one canonical text (``key_text(...,
+    instant=True)``, as an epoch record names it), whichever spelling the rows hold: so the full's key, L3's key and
+    a record's key of one row are one text.
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :param rows: rows holding its key columns
+    :ptype rows: pyarrow.Table
+    :return: one key a row, in the rows' order
+    :rtype: list[tuple[str, ...]]
+    """
+    texts = key_text_table(rows, table.key, table.instant_keys)
+    return list(zip(*(texts.column(column).to_pylist() for column in table.key), strict=True))
+
+
+def _drawn_from(part: FullPart) -> tuple[FullPiece | None, ...]:
+    """what a part's rows are drawn from: its whole file (None), or, for a part with none (``pieces-2``), each of its
+    pieces, whose side file holds the piece's rows in the fold's columns.
+
+    :param part: the part
+    :ptype part: FullPart
+    :return: None for the whole file, else its pieces
+    :rtype: tuple[FullPiece | None, ...]
+    """
+    return (None,) if part.file is not None else part.pieces
+
+
 def _draw(root: Path, table: FollowedTable, parts: Sequence[FullPart], count: int) -> _Drawn:
     """``count`` rows drawn uniformly from a table's parts (each weighted by the rows its manifest entry counts), read
-    off the volume: only the parts a drawn row falls in are read. Blocking: run it on a thread.
+    off the volume: only the parts a drawn row falls in are read, and of a part with no whole file (``pieces-2``) only
+    the pieces' side files a drawn row falls in. Blocking: run it on a thread.
+
+    Why by piece: a pieces-2 state has no whole file, and reading every piece of it to take a few rows would cost the
+    state's size each sample (lsf_projections: up to 663k rows a state) where the sample's own size bounds it: at most
+    one side file a sampled key (300 a table). Each piece is weighted by its own rows, which sum to its part's
+    (``FullPart`` refuses otherwise), so the draw over the table is as uniform as before.
 
     :param root: the delta files' root
     :ptype root: Path
@@ -147,29 +208,35 @@ def _draw(root: Path, table: FollowedTable, parts: Sequence[FullPart], count: in
     :return: the rows drawn
     :rtype: _Drawn
     """
-    total = sum(part.rows for part in parts)
+    # one entry a part, or a piece of a pieces-2 part: what a drawn row is read from
+    sources = [(part, piece) for part in parts for piece in _drawn_from(part)]
+    total = sum(part.rows if piece is None else piece.rows for part, piece in sources)
     picks = sorted(secrets.SystemRandom().sample(range(total), min(count, total))) if total else []
-    by_part: dict[int, list[int]] = {}
+    by_source: dict[int, list[int]] = {}
     start = 0
     index = 0
-    for at, part in enumerate(parts):
-        end = start + part.rows
+    for at, (part, piece) in enumerate(sources):
+        end = start + (part.rows if piece is None else piece.rows)
         while index < len(picks) and picks[index] < end:
-            by_part.setdefault(at, []).append(picks[index] - start)
+            by_source.setdefault(at, []).append(picks[index] - start)
             index += 1
         start = end
     types = rail_arrow_types(table.columns)
-    kinds = fingerprint_kinds(types)
+    kinds = _sample_kinds(table, types)
     keys: list[tuple[str, ...]] = []
     typed: list[tuple[Any, ...]] = []
     versions: list[str] = []
     digests: list[str] = []
-    for at, rows_at in by_part.items():
-        part = parts[at]
-        drawn = read_full_part(root, part).select(list(types)).take(rows_at)
-        values = list(zip(*(drawn.column(column).to_pylist() for column in table.key), strict=True))
-        keys += [tuple(key_text(value) for value in key) for key in values]
-        typed += values
+    for at, rows_at in by_source.items():
+        part, piece = sources[at]
+        if piece is None:
+            held = read_full_part(root, part).select(list(types))
+        else:
+            # a side file is written by the writer alone: never a delta file, so no delete markers to leave out
+            held = read_volume_file(root / str(piece.side), columns=list(types))
+        drawn = held.take(rows_at)
+        typed += list(zip(*(drawn.column(column).to_pylist() for column in table.key), strict=True))
+        keys += _key_texts(table, drawn)
         versions += [part.version] * drawn.num_rows
         digests += row_digests(drawn, kinds).to_pylist()
     return _Drawn(keys=tuple(keys), typed=tuple(typed), versions=tuple(versions), digests=tuple(digests))
@@ -186,13 +253,11 @@ def _l3_digests(table: FollowedTable, pages: Sequence[Any]) -> dict[tuple[str, .
     :rtype: dict[tuple[str, ...], str]
     """
     types = rail_arrow_types(table.columns)
-    kinds = fingerprint_kinds(types)
+    kinds = _sample_kinds(table, types)
     held: dict[tuple[str, ...], str] = {}
     for page in pages:
         rows = page.select(list(types))
-        keys = zip(*(rows.column(column).to_pylist() for column in table.key), strict=True)
-        for key, digest in zip(keys, row_digests(rows, kinds).to_pylist(), strict=True):
-            held[tuple(key_text(value) for value in key)] = digest
+        held.update(zip(_key_texts(table, rows), row_digests(rows, kinds).to_pylist(), strict=True))
     return held
 
 
@@ -287,7 +352,7 @@ class DeltaDriftSampler:
         """
         if not self._holds_lease():
             return {}
-        manifest = await asyncio.to_thread(current_full_manifest, self._root)
+        manifest = await acurrent_full_manifest(self._root)
         differing: dict[str, list[tuple[str, ...]]] = {}
         for name in sorted(self._tables):
             entry = manifest.tables.get(name) if manifest is not None else None

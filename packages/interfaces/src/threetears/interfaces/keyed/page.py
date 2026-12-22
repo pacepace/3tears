@@ -22,7 +22,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from typing import Any, Literal
@@ -55,6 +55,7 @@ __all__ = [
     "order_by_terms",
     "page_statement",
     "past_condition",
+    "seek_legs_at",
     "seeks_by_row",
 ]
 
@@ -69,9 +70,10 @@ class Sort:
 
     :param column: the column, a TRUSTED identifier of the paged table
     :ptype column: str
-    :param cast: its SQL type, which the cursor's text is cast back to; None binds it uncast (SQLite, which has no
-        ``::`` casts and compares by the column's own affinity; a column whose type the caller does not know): a page
-        past a cursor binds its text, :func:`keyset_rows` the last row's own value, typed by the column
+    :param cast: its SQL type, which the cursor's text is cast back to (a datetime place of a timestamp type is bound
+        as itself, cast straight to it: :func:`_typed`); None binds it uncast (SQLite, which has no ``::`` casts and
+        compares by the column's own affinity; a column whose type the caller does not know): a page past a cursor
+        binds its text, :func:`keyset_rows` the last row's own value, typed by the column
     :ptype cast: str | None
     :param descending: whether it sorts descending
     :ptype descending: bool
@@ -220,9 +222,46 @@ def seeks_by_row(order: Sequence[Sort]) -> bool:
     return len(order) > 1 and not any(sort.nullable for sort in order) and len({sort.descending for sort in order}) == 1
 
 
+def _temporal(sort: Sort) -> bool:
+    """whether a sort is cast to a timestamp type (``timestamptz``, ``timestamp``, ``timestamp with time zone``)."""
+    return sort.cast is not None and sort.cast.lower().startswith("timestamp")
+
+
+def _typed(sort: Sort, value: Any) -> bool:
+    """whether a place's value is bound as itself, typed by its sort's cast (``$n::timestamptz``), not as text through
+    ``$n::text::timestamptz``: a datetime of a timestamp sort (:func:`next_past` makes one of the last row's value).
+
+    WHY: on the L3 rail a timestamp's text is ISO with a ``T`` (``2026-11-13T18:00:53+00:00``: the rail's reply, which
+    an Arrow page holds as text, and any datetime's ``isoformat()``), and the rail's broker turns every scalar string
+    of that shape into a datetime without knowing the placeholder (the hub's ``read_rows.deserialize_param``); its
+    driver then refuses that datetime for a placeholder declared ``text`` ("expected str, got datetime", a bare
+    ``DataError`` 22000 raised before the statement is sent). Quiet-time cleanup's second page of
+    ``result_snapshots_by_id`` failed so on every pass (run 20, 2026-12-08: scope AK, 1,105 versions in the window,
+    page 2 refused), and no table after it was ever cleaned. The keyset pagers that page the same table past page 1
+    without error (``keyset_arrow_pages``, ``keyset_scope_pages``) bind the same text to an uncast ``$n`` compared
+    with the column, a parameter the database types as the column's own, which the broker's datetime fits. Bound as
+    the datetime and cast to its type, the place is the column's type on both transports: the rail sends its
+    ``isoformat()`` and the broker restores the same datetime; asyncpg's own pool takes the datetime as it is. A date's
+    or a time's text never takes that shape (no ``T``) and stays text: a date sent as itself reaches the broker as text
+    it leaves alone, which asyncpg refuses for ``$n::date``."""
+    return isinstance(value, datetime) and _temporal(sort)
+
+
+def _moment(value: Any) -> Any:
+    """a timestamp sort's place as a datetime: the value when it is one, its ISO text parsed (an Arrow page of the
+    rail holds a timestamp as text); the value unchanged when it is text that does not parse."""
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    return value
+
+
 def _marks(order: Sequence[Sort], values: Sequence[Any], first: int) -> tuple[list[str | None], list[Any]]:
     """each sort value's placeholder (cast back by its sort; None for ``NULL``), numbered from ``first``, and the
-    parameters they bind."""
+    parameters they bind. A text value is cast through ``text``; a datetime of a timestamp sort is cast straight to
+    its type (:func:`_typed`: the WHY)."""
     params: list[Any] = []
     marks: list[str | None] = []
     for sort, value in zip(order, values, strict=True):
@@ -233,6 +272,8 @@ def _marks(order: Sequence[Sort], values: Sequence[Any], first: int) -> tuple[li
             place = f"${first + len(params) - 1}"
             if sort.cast is None:
                 marks.append(place)
+            elif _typed(sort, value):
+                marks.append(f"{place}::{sort.cast}")
             else:
                 marks.append(f"{place}::{'text' if sort.cast == 'text' else f'text::{sort.cast}'}")
     return marks, params
@@ -309,6 +350,31 @@ def _tied(sort: Sort, mark: str | None, *, keyed: bool = False) -> str:
     return f"{sort.sorted_by} >= {mark} AND {sort.sorted_by} <= {mark}"
 
 
+def seek_legs_at(depth: int, tied: Callable[[int], str], after: Callable[[int], Sequence[str]]) -> list[str]:
+    """the conditions of the rows past a cursor at one depth of its sort: the sort's columns before ``depth`` tied with
+    the cursor's (``tied(i)``), and each range past column ``depth`` (``after(depth)``), joined by ``AND``
+    (``c1 = $1 AND c2 > $2``). Each is an equality-or-tied prefix and one range, which YugabyteDB seeks inside a
+    hashed bucket and stops at the page's ``LIMIT`` with no filter left; the depths from the deepest to the first
+    name, between them, every row past the cursor, each once and in the sort's order.
+
+    The one builder of that shape: a listing's legs, every depth in one statement (:func:`_seek_legs`), and a keyset
+    read's steps, one depth a statement (``threetears.core.keyset._KeysetStatement._stepped``). Each caller renders its
+    own columns and placeholders (a listing's sorts and casts on ``t.``; a keyset read's quote and mark), so a change
+    to the shape is made here once.
+
+    :param depth: the sort column the range is on, counted from zero
+    :ptype depth: int
+    :param tied: the condition tying column ``i`` (before ``depth``) to the cursor's value
+    :ptype tied: Callable[[int], str]
+    :param after: the ranges past the cursor's value in column ``depth`` (several where its NULLs follow)
+    :ptype after: Callable[[int], Sequence[str]]
+    :return: one condition a range
+    :rtype: list[str]
+    """
+    prefix = [tied(index) for index in range(depth)]
+    return [" AND ".join([*prefix, past]) for past in after(depth)]
+
+
 def _seek_legs(
     order: Sequence[Sort], values: Sequence[Any], first: int, keyed: frozenset[str] = frozenset()
 ) -> tuple[list[tuple[str, Sequence[Sort]]], list[Any]]:
@@ -327,11 +393,18 @@ def _seek_legs(
     marks, params = _marks(order, values, first)
     legs: list[tuple[str, Sequence[Sort]]] = []
     for depth in reversed(range(len(order))):
-        equal = [
-            _tied(sort, mark, keyed=sort.expression is None and sort.column in keyed)
-            for sort, mark in zip(order[:depth], marks[:depth], strict=True)
-        ]
-        legs.extend((" AND ".join([*equal, after]), order) for after in _after_ranges(order[depth], marks[depth]))
+        legs.extend(
+            (leg, order)
+            for leg in seek_legs_at(
+                depth,
+                lambda index: _tied(
+                    order[index],
+                    marks[index],
+                    keyed=order[index].expression is None and order[index].column in keyed,
+                ),
+                lambda index: _after_ranges(order[index], marks[index]),
+            )
+        )
     return legs, params
 
 
@@ -485,8 +558,8 @@ def page_statement(
     chain_legs: bool = True,
     hint: str = "",
 ) -> tuple[str, list[Any]]:
-    """one page's statement: ``rows`` rows past ``past`` (the last row's sort values, as text where cast; the first
-    page when None), and its parameters.
+    """one page's statement: ``rows`` rows past ``past`` (the last row's sort values, as text where cast, a datetime
+    of a timestamp sort as itself (:func:`next_past`); the first page when None), and its parameters.
 
     :param table: the table, a TRUSTED identifier, or a derived relation
     :ptype table: str | Derived
@@ -605,16 +678,22 @@ def page_statement(
 
 def _bound(sort: Sort, value: Any) -> Any:
     """how :func:`keyset_rows` binds a sort column's value from the last row: its text, cast back by the sort; the
-    value as read when the sort names no cast (the database types it by the column); None for ``NULL``."""
+    value as read when the sort names no cast (the database types it by the column); for a timestamp sort, the
+    datetime (its text parsed: :func:`_moment`), bound cast straight to its type (:func:`_typed`: the WHY); None for
+    ``NULL``."""
     if value is None or sort.cast is None:
         return value
+    if _temporal(sort):
+        value = _moment(value)
+        if isinstance(value, datetime):
+            return value
     return _as_text(value)
 
 
 def next_past(order: Sequence[Sort], row: Mapping[str, Any]) -> list[Any]:
     """the place the next statement of a listing read to its end starts after: ``row``'s sort values, each bound as
-    :func:`page_statement` takes it (its text, cast back by the sort; the value itself for an uncast sort; None for
-    ``NULL``), no cursor text between them.
+    :func:`page_statement` takes it (its text, cast back by the sort; the value itself for an uncast sort; a datetime
+    for a timestamp sort, read as text or not; None for ``NULL``), no cursor text between them.
 
     :param order: the sort
     :ptype order: Sequence[Sort]

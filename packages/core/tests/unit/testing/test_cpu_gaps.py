@@ -6,10 +6,11 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Awaitable, Callable
 
 import pytest
 
-from threetears.core.testing.loop_lateness import cpu_gaps_while, longest_hold
+from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while, longest_hold
 
 
 def _spin(seconds: float) -> float:
@@ -28,6 +29,29 @@ def _sorted_holding_the_lock(values: list[int]) -> float:
     return time.thread_time() - began
 
 
+async def _gaps_beside(work: Callable[[], Awaitable[None]]) -> tuple[list[Gap], float]:
+    """the gaps of :func:`cpu_gaps_while` over ``work``, and the CPU every thread of the process but the loop's spent
+    while ``work`` ran: the most of any gap's CPU that is not the loop thread's.
+
+    Why: a gap carries every thread's CPU, as it must (a worker holding the interpreter lock holds the loop), so a
+    thread of the runner's process that is no part of the test (a plugin's, a pool's left by a test before) is in it
+    too. These tests' bounds are on what the loop and the test's own threads spent: on brooks-nas (2026-12-16) two of
+    them failed in one batch with 5 ms and 23 ms of such CPU in their gaps (a 20 ms spin's gap 25 ms of CPU over 20 ms
+    of wall; a 30 ms wait with no CPU 23 ms of it). Taken out, a bound still flips on the fault it is for: the wall
+    counted as CPU, or CPU lost or counted twice, is the loop thread's own and is never taken out."""
+    others: list[float] = []
+
+    async def timed() -> None:
+        cpu, own = time.process_time(), time.thread_time()
+        try:
+            await work()
+        finally:
+            others.append(max(0.0, (time.process_time() - cpu) - (time.thread_time() - own)))
+
+    gaps = await cpu_gaps_while(timed)
+    return gaps, others[0]
+
+
 # bounds the process's CPU on the host (cpu_gaps_while): run apart, never beside other work (tests/timing_suite.py)
 @pytest.mark.loop_timing
 async def test_a_turn_that_spends_cpu_on_the_loop_is_one_gap_of_at_least_its_cpu() -> None:
@@ -39,9 +63,11 @@ async def test_a_turn_that_spends_cpu_on_the_loop_is_one_gap_of_at_least_its_cpu
         asyncio.get_running_loop().call_soon(lambda: spun.append(_spin(0.02)))
         await asyncio.sleep(0.01)
 
-    wall, held = longest_hold(await cpu_gaps_while(work))
+    gaps, others = await _gaps_beside(work)
+    wall, held = longest_hold(gaps)
     assert held >= spun[0] * 0.9, (held, spun)
-    assert wall >= held * 0.9, (wall, held)
+    # the gap's CPU over its wall is the loop's alone: a thread outside the test spends beside it (_gaps_beside)
+    assert wall >= (held - others) * 0.9, (wall, held, others)
 
 
 # bounds the process's CPU on the host (cpu_gaps_while): run apart, never beside other work (tests/timing_suite.py)
@@ -77,11 +103,12 @@ async def test_a_loop_kept_waiting_without_cpu_counts_none_of_the_wait() -> None
         await asyncio.sleep(0.01)
         await asyncio.to_thread(sleeper.join)
 
-    gaps = await cpu_gaps_while(work)
+    gaps, others = await _gaps_beside(work)
     longest_wall = max(wall for wall, _ in gaps)
     _, held = longest_hold(gaps)
     assert longest_wall >= 0.03, gaps
-    assert held < 0.005, (held, longest_wall)
+    # the loop thread's wait counts none of it; what a thread outside the test spent meanwhile is not the wait's
+    assert held - others < 0.005, (held, others, longest_wall)
 
 
 def test_the_longest_hold_is_the_gap_of_the_most_cpu_not_the_longest_wall() -> None:

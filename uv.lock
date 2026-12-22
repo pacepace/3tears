@@ -36,6 +36,7 @@ exclude-newer-span = "P14D"
 3tears-mcp = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-models = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-nats = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-numbers = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-object-store = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-observe = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-registry = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
@@ -74,6 +75,7 @@ members = [
     "3tears-mcp",
     "3tears-models",
     "3tears-nats",
+    "3tears-numbers",
     "3tears-object-store",
     "3tears-observe",
     "3tears-registry",
@@ -145,7 +147,7 @@ dev = [
 
 [[package]]
 name = "3tears"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/core" }
 dependencies = [
     { name = "3tears-interfaces" },
@@ -233,7 +235,7 @@ provides-extras = ["security", "http", "nats", "tracing", "socks", "duckdb", "ar
 
 [[package]]
 name = "3tears-agent-acl"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/agent/acl" }
 dependencies = [
     { name = "3tears" },
@@ -263,7 +265,7 @@ provides-extras = ["follow"]
 
 [[package]]
 name = "3tears-agent-audit"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/agent/audit" }
 dependencies = [
     { name = "3tears", extra = ["security"] },
@@ -289,7 +291,7 @@ provides-extras = ["tables"]
 
 [[package]]
 name = "3tears-agent-identity"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/agent/identity" }
 dependencies = [
     { name = "3tears" },
@@ -316,7 +318,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-intention"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/agent/intention" }
 dependencies = [
     { name = "3tears" },
@@ -345,7 +347,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-knowledge"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/agent/knowledge" }
 dependencies = [
     { name = "3tears" },
@@ -376,7 +378,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-memory"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/agent/memory" }
 dependencies = [
     { name = "3tears" },
@@ -411,7 +413,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-skills"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/agent/skills" }
 dependencies = [
     { name = "3tears" },
@@ -434,7 +436,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-tools"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/agent/tools" }
 dependencies = [
     { name = "3tears", extra = ["http", "security"] },
@@ -542,7 +544,7 @@ provides-extras = ["calculator", "units", "fetch", "pdf", "docx", "xlsx", "visio
 
 [[package]]
 name = "3tears-agent-wake"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/agent/wake" }
 dependencies = [
     { name = "3tears" },
@@ -580,7 +582,7 @@ provides-extras = ["prometheus"]
 
 [[package]]
 name = "3tears-agent-workspace"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/agent/workspace" }
 dependencies = [
     { name = "3tears" },
@@ -613,7 +615,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-backup"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/backup" }
 dependencies = [
     { name = "3tears" },
@@ -634,7 +636,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-channels"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/channels" }
 dependencies = [
     { name = "3tears" },
@@ -682,7 +684,7 @@ provides-extras = ["slack", "discord", "websocket", "webhook"]
 
 [[package]]
 name = "3tears-conversations"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/conversations" }
 dependencies = [
     { name = "3tears" },
@@ -715,7 +717,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-datasources"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/datasources" }
 dependencies = [
     { name = "3tears", extra = ["security"] },
@@ -773,7 +775,7 @@ provides-extras = ["redshift", "tracing", "snowflake", "bigquery", "export", "de
 
 [[package]]
 name = "3tears-enforcement"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/enforcement" }
 dependencies = [
     { name = "3tears" },
@@ -795,7 +797,7 @@ provides-extras = ["test"]
 
 [[package]]
 name = "3tears-epoch"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/epoch" }
 dependencies = [
     { name = "3tears" },
@@ -816,7 +818,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-evals"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/evals" }
 dependencies = [
     { name = "3tears-interfaces" },
@@ -842,7 +844,7 @@ provides-extras = ["fastmcp"]
 
 [[package]]
 name = "3tears-geo"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/geo" }
 dependencies = [
     { name = "3tears", extra = ["arrow"] },
@@ -867,7 +869,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-iam"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/iam" }
 dependencies = [
     { name = "3tears-interfaces" },
@@ -919,12 +921,12 @@ provides-extras = ["core", "nats", "saml", "webauthn"]
 
 [[package]]
 name = "3tears-interfaces"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/interfaces" }
 
 [[package]]
 name = "3tears-langgraph"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/langgraph" }
 dependencies = [
     { name = "3tears" },
@@ -970,7 +972,7 @@ provides-extras = ["nats", "tables", "models"]
 
 [[package]]
 name = "3tears-mcp"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/mcp" }
 dependencies = [
     { name = "3tears-observe" },
@@ -1008,7 +1010,7 @@ provides-extras = ["grants"]
 
 [[package]]
 name = "3tears-models"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/models" }
 dependencies = [
     { name = "3tears-interfaces" },
@@ -1082,7 +1084,7 @@ provides-extras = ["claude-cli", "tracing", "voyageai", "whisper", "image", "pro
 
 [[package]]
 name = "3tears-nats"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/nats" }
 dependencies = [
     { name = "3tears-observe" },
@@ -1105,8 +1107,25 @@ requires-dist = [
 provides-extras = ["client"]
 
 [[package]]
+name = "3tears-numbers"
+version = "0.100.1"
+source = { editable = "packages/numbers" }
+dependencies = [
+    { name = "3tears-interfaces" },
+    { name = "3tears-observe" },
+    { name = "httpx" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "3tears-interfaces", editable = "packages/interfaces" },
+    { name = "3tears-observe", editable = "packages/observe" },
+    { name = "httpx", specifier = ">=0.27" },
+]
+
+[[package]]
 name = "3tears-object-store"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/object-store" }
 dependencies = [
     { name = "3tears" },
@@ -1131,7 +1150,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-observe"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/observe" }
 
 [package.optional-dependencies]
@@ -1177,7 +1196,7 @@ provides-extras = ["otel", "otel-http", "prometheus", "asgi"]
 
 [[package]]
 name = "3tears-registry"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/registry" }
 dependencies = [
     { name = "3tears", extra = ["security"] },
@@ -1206,7 +1225,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-scheduled-jobs"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/scheduled-jobs" }
 dependencies = [
     { name = "3tears" },
@@ -1236,7 +1255,7 @@ provides-extras = ["prometheus"]
 
 [[package]]
 name = "3tears-scrape"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/scrape" }
 dependencies = [
     { name = "3tears", extra = ["http", "security"] },
@@ -1249,6 +1268,7 @@ dependencies = [
     { name = "httpx", extra = ["socks"] },
     { name = "langchain-core" },
     { name = "playwright" },
+    { name = "pyarrow" },
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "soupsieve" },
@@ -1280,6 +1300,7 @@ requires-dist = [
     { name = "httpx", extras = ["socks"], specifier = ">=0.27" },
     { name = "langchain-core", specifier = ">=0.3" },
     { name = "playwright", specifier = "<1.61" },
+    { name = "pyarrow", specifier = ">=17" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "soupsieve" },
@@ -1290,7 +1311,7 @@ provides-extras = ["reprobe", "hitl"]
 
 [[package]]
 name = "3tears-search"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/search" }
 dependencies = [
     { name = "3tears-interfaces" },
@@ -1302,6 +1323,7 @@ dependencies = [
 [package.optional-dependencies]
 extract = [
     { name = "charset-normalizer" },
+    { name = "htmldate" },
     { name = "trafilatura" },
 ]
 standalone = [
@@ -1314,17 +1336,18 @@ requires-dist = [
     { name = "3tears-interfaces", editable = "packages/interfaces" },
     { name = "3tears-observe", editable = "packages/observe" },
     { name = "charset-normalizer", marker = "extra == 'extract'" },
+    { name = "htmldate", marker = "extra == 'extract'", specifier = ">=1.0" },
     { name = "httpcore", marker = "extra == 'standalone'", specifier = ">=1.0" },
     { name = "httpx", marker = "extra == 'standalone'", specifier = ">=0.27" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pydantic-core" },
-    { name = "trafilatura", marker = "extra == 'extract'", specifier = ">=2.0.0" },
+    { name = "trafilatura", marker = "extra == 'extract'", specifier = ">=2.0.0,<3" },
 ]
 provides-extras = ["standalone", "extract"]
 
 [[package]]
 name = "3tears-tool-contract"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/tool-contract" }
 dependencies = [
     { name = "3tears-observe" },
@@ -1346,7 +1369,7 @@ provides-extras = ["mcp"]
 
 [[package]]
 name = "3tears-tool-schema"
-version = "0.97.0"
+version = "0.100.1"
 source = { editable = "packages/tool-schema" }
 
 [[package]]

@@ -33,6 +33,8 @@ import ast
 from pathlib import Path
 from typing import Any, get_args
 
+import pytest
+
 from packages.evals.tests.script_loader import load_script
 from threetears.evals.run.judge_service import builtin_judge_config_ids, judge_config_ids_for
 from threetears.evals.schema.models import (
@@ -65,10 +67,10 @@ JUDGE_IDENTITIES: dict[str, str] = {
 }
 
 #: The final release the table below was taken at: the ``since`` of ``MIGRATIONS.toml``'s ``unreleased`` section.
-RELEASED_AT = "v0.96.5"
+RELEASED_AT = "v0.100.0"
 
 #: Every judge fingerprint as :data:`RELEASED_AT` shipped it, the baseline a wording change is announced against.
-#: v0.71.0 through v0.96.5 shipped the judges v0.70.0 did, unchanged. A copy for the reader: what a wording change is
+#: v0.71.0 through v0.100.0 shipped the judges v0.70.0 did, unchanged. A copy for the reader: what a wording change is
 #: measured from is read from the release's tree (:func:`released_judge_identities`), and this table is held to it.
 RELEASED_JUDGE_IDENTITIES: dict[str, str] = {
     "builtin:transcript-axis": "fdfa47da36a8",
@@ -243,6 +245,7 @@ def test_the_released_pins_are_the_unreleased_sections_baseline() -> None:
     )
 
 
+@pytest.mark.release_tags
 def test_the_released_table_is_the_one_the_release_shipped() -> None:
     """Computed from the tree at :data:`RELEASED_AT`, so editing ``RELEASED_AT`` alone cannot satisfy the rule.
 
@@ -257,6 +260,7 @@ def test_the_released_table_is_the_one_the_release_shipped() -> None:
     assert disagreement is None, disagreement
 
 
+@pytest.mark.release_tags
 def test_a_judge_wording_change_since_the_last_release_is_in_the_notes() -> None:
     moved = moved_without_a_note(released_baseline(), JUDGE_IDENTITIES, _unreleased().notes)
 

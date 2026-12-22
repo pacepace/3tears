@@ -48,22 +48,52 @@ _ARROW_DISTRIBUTIONS = frozenset({"pyarrow", "numpy"})
 #: the modules that import pyarrow or NumPy at module top, each with its reason. Everything else in core and epoch
 #: imports without them.
 _ARROW_MODULES: dict[str, str] = {
-    "threetears.core.change_note_fold": (
-        "a restore's serving side: hands its note pages to a worker as Arrow tables (shared_arrow), never pickled"
+    "threetears.core.collections.moved_keys": (
+        "the first file-set stage: each delta file's keys read and filed by cut in Arrow and NumPy, in a worker as "
+        "shared Arrow"
     ),
-    "threetears.core.change_note_fold_job": "a restore's worker side: parses the notes' CSV and folds them in Arrow",
+    "threetears.core.collections.moved_rows": (
+        "the second file-set stage: the moved keys' rows taken from the copy's Arrow parts by key (arrow_keys, "
+        "shared_copy)"
+    ),
+    "threetears.core.collections.cut_updates": (
+        "the fourth file-set stage: the moved keys and rows written as a cut's file; built on moved_keys and "
+        "moved_rows, its segments Arrow tables"
+    ),
+    "threetears.core.collections.cut_fulls": (
+        "a cut's full read from the copy's Arrow parts of its scope (pyarrow, NumPy), in a worker as shared Arrow; "
+        "file_sets imports it only where the arrow extra is installed, as it does arrow_keys"
+    ),
+    "threetears.core.collections.cut_update_costs": (
+        "a files update's cost meter: runs moved_keys' and shared_copy's Arrow jobs on its pool"
+    ),
+    "threetears.core.testing.change_costs": (
+        "test support: a file-set change's cost bounds, measured with an Arrow yardstick job on SharedArrowPool"
+    ),
     "threetears.core.collections.quiet_cleanup": (
         "quiet-time cleanup of versioned tables: works out what a page of versions supersedes in Arrow; run by the "
         "process that owns the tables' writes, which installs the arrow extra"
     ),
     "threetears.core.collections.log_keeper": (
-        "the change log's keeper: its restore folds through change_note_fold; run by the hub and identity-core alone"
+        "the change log's keeper: its window floor is quiet_cleanup's (Arrow); run by the hub and identity-core alone"
     ),
     "threetears.core.arrow_keys": (
         "Arrow rows matched by a key in Arrow's hash kernels (never Acero): Arrow tables in, NumPy row numbers out"
     ),
     "threetears.core.collections.copy_parts": (
         "a copied table's parts: its rows split by its scope column in Arrow, its locator an Arrow table"
+    ),
+    "threetears.core.collections.keyed_parts": (
+        "a keyed read of a copy's parts: Arrow parts mapped and searched by key, the rows taken as Arrow"
+    ),
+    "threetears.core.collections.full_newest": (
+        "a full's per-state newest index: an Arrow table renewed from a change's rows in Arrow and NumPy"
+    ),
+    "threetears.core.collections.full_pieces": (
+        "a full's piece cut: which run-range pieces a fold rewrites, planned over Arrow and NumPy arrays"
+    ),
+    "threetears.core.collections.run_pieces": (
+        "the shared planner of per-run parts (copy and writer): routing, cuts and merges over Arrow and NumPy arrays"
     ),
     "threetears.core.collections.shared_copy": (
         "the copy's apply in its worker process: a change's parts rewritten in Arrow and published as shared Arrow"
@@ -88,6 +118,15 @@ _ARROW_MODULES: dict[str, str] = {
     ),
     "threetears.core.collections.delta_fold": (
         "the writer's fold of delta files into the full: Arrow rows, and the copy's FollowedTable and typed_text"
+    ),
+    "threetears.core.collections.keep_fill": (
+        "the kept-rows fill: a state's pages reduced to runs and decided as Arrow in worker processes"
+    ),
+    "threetears.core.collections.keep_record": (
+        "the kept-rows record of a table: its runs, decisions and cover rows as Arrow tables"
+    ),
+    "threetears.core.keyed.prefix_bounds": (
+        "the prefix-bounded reads of a versioned table: each chunk's answer joined into one Arrow table"
     ),
     "threetears.core.collections.delta_drift": (
         "drift checks of the full against L3: the copy's FollowedTable, its parts read as Arrow"

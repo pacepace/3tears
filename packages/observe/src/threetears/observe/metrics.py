@@ -160,15 +160,17 @@ _NOOP_METRIC = _NoOpMetric()
 # get-or-create instrument accessors
 # ---------------------------------------------------------------------------
 
-#: lazily created instruments, keyed by (kind, sanitized name, label_names)
+#: lazily created instruments, keyed by (kind, sanitized name, label_names, buckets: None for prometheus' default)
 #: -- created once per distinct key, reused across every call, mirroring
 #: how a real Counter/Histogram/Gauge is meant to be a long-lived
 #: module-level object rather than recreated per call. the accessors and
 #: ``@metered`` are reached from sync code on any thread (an executor, a
 #: worker thread), and a second registration of one name raises
 #: ``Duplicated timeseries`` at the caller, so the instruments are built
-#: through :class:`~threetears.observe.build_once.BuildOnce`.
-_instruments: BuildOnce[tuple[str, str, tuple[str, ...]], Any] = BuildOnce()
+#: through :class:`~threetears.observe.build_once.BuildOnce`. A second request for one name with other label names or
+#: other buckets is another key, so it registers again and prometheus refuses it at once (``ValueError: Duplicated
+#: timeseries``): one name never silently carries two shapes, and the first registration's buckets are never swapped.
+_instruments: BuildOnce[tuple[str, str, tuple[str, ...], tuple[float, ...] | None], Any] = BuildOnce()
 
 
 def _get_or_create_instrument(
@@ -176,6 +178,7 @@ def _get_or_create_instrument(
     name: str,
     description: str | None,
     label_names: tuple[str, ...],
+    buckets: tuple[float, ...] | None = None,
 ) -> Any:
     """Lazily create (and cache) a named prometheus instrument.
 
@@ -187,9 +190,12 @@ def _get_or_create_instrument(
     :ptype description: str | None
     :param label_names: label dimension names; empty for an unlabelled instrument
     :ptype label_names: tuple[str, ...]
+    :param buckets: a histogram's bucket upper bounds; None for prometheus' default (``Histogram.DEFAULT_BUCKETS``)
+    :ptype buckets: tuple[float, ...] | None
     :return: the cached prometheus instrument, or a no-op stand-in when
         prometheus_client is unavailable
     :rtype: Any
+    :raises ValueError: when ``name`` is already registered with another kind, label names or buckets
     """
     if not _prometheus_available:
         return _NOOP_METRIC
@@ -204,9 +210,10 @@ def _get_or_create_instrument(
         :rtype: Any
         """
         instrument_classes = {"counter": Counter, "histogram": Histogram, "gauge": Gauge}
-        return instrument_classes[kind](sanitized, description or f"{sanitized} {kind}", list(label_names))
+        shape: dict[str, Any] = {} if buckets is None else {"buckets": buckets}
+        return instrument_classes[kind](sanitized, description or f"{sanitized} {kind}", list(label_names), **shape)
 
-    return _instruments.get((kind, sanitized, label_names), _build)
+    return _instruments.get((kind, sanitized, label_names, buckets), _build)
 
 
 def counter(
@@ -238,6 +245,7 @@ def histogram(
     *,
     description: str | None = None,
     label_names: tuple[str, ...] = (),
+    buckets: tuple[float, ...] | None = None,
 ) -> Any:
     """Get or create a named prometheus Histogram (cached across calls).
 
@@ -245,16 +253,24 @@ def histogram(
     surface when ``prometheus_client`` is not installed, so call sites
     never need their own availability check.
 
+    ``buckets`` sets the bucket upper bounds (ascending; prometheus adds ``+Inf``), for a value whose
+    range prometheus' default (5 ms to 10 s) does not resolve. Every request for one name passes the
+    same buckets: a request with other buckets than the name was first registered with raises
+    prometheus' ``ValueError`` (``Duplicated timeseries``), never a second shape or a swapped one.
+
     :param name: metric name; dots/angle-brackets sanitized automatically
     :ptype name: str
     :param description: metric help text; defaults to a generic description
     :ptype description: str | None
     :param label_names: label dimension names; empty for an unlabelled histogram
     :ptype label_names: tuple[str, ...]
+    :param buckets: bucket upper bounds; None (the default) for prometheus' own, ``Histogram.DEFAULT_BUCKETS``
+    :ptype buckets: tuple[float, ...] | None
     :return: prometheus Histogram, or a no-op stand-in
     :rtype: Any
+    :raises ValueError: when ``name`` is already registered with another kind, label names or buckets
     """
-    return _get_or_create_instrument("histogram", name, description, label_names)
+    return _get_or_create_instrument("histogram", name, description, label_names, buckets)
 
 
 def gauge(

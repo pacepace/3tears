@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any
@@ -150,6 +151,12 @@ async def _assert_by_state(conn: asyncpg.Connection, what: str, sql: str, params
         assert "join_state_code" in bound, f"{what} reads {_NAME} past its state:\n{shown}"
 
 
+def _reads_the_table(sql: str) -> bool:
+    """whether a statement reads the table itself, beside one naming it only as a value (a Postgres page's reset floor,
+    read from the run markers before it: ``table_name = 'sp_live'``)."""
+    return re.search(rf'\bFROM\s+"?{_NAME}"?(\s|$)', sql) is not None
+
+
 async def test_a_state_s_count_reads_by_the_state(conn: asyncpg.Connection) -> None:
     """Flips if a state's count (counts_by, by the state) chooses every key's newest version across the table before
     its state is judged: a whole scan, not the state's index."""
@@ -157,7 +164,7 @@ async def test_a_state_s_count_reads_by_the_state(conn: asyncpg.Connection) -> N
     counted = await counts_by(recorder, _NAME, column="geo_id", by={"join_state_code": "s7"})
     assert counted == {f"g{geo}": _RACES for geo in range(_GEOS)}
     # the count and its count of NULLs, each its own statement
-    sent = [entry for entry in recorder.sent if _NAME in entry[0]]
+    sent = [entry for entry in recorder.sent if _reads_the_table(entry[0])]
     assert len(sent) == 2
     for sql, params in sent:
         await _assert_by_state(conn, "a state's count", sql, params)
@@ -178,7 +185,7 @@ async def test_a_state_s_geographies_read_by_the_state(conn: asyncpg.Connection)
     )
     assert len(rows) == 2 * _RACES
     assert {row["join_state_code"] for row in rows} == {"s7"}
-    sent = [entry for entry in recorder.sent if _NAME in entry[0]]
+    sent = [entry for entry in recorder.sent if _reads_the_table(entry[0])]
     assert sent
     for sql, params in sent:
         await _assert_by_state(conn, "a state's geographies", sql, params)

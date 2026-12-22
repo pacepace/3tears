@@ -45,6 +45,7 @@ from threetears.core.collections.generation import (
     WRITE_GENERATION,
     WRITE_GENERATION_UNDECLARED,
     GenerationMarks,
+    HeldMarks,
     GenerationSource,
     GenerationVerdict,
     NoWriteGeneration,
@@ -104,10 +105,6 @@ def __getattr__(name: str) -> object:
     return value
 
 
-def __dir__() -> list[str]:
-    return sorted({*globals(), "DerivedCollection"})
-
-
 __all__ = [
     "SalienceDecay",
     "BOOL_TYPE",
@@ -134,6 +131,7 @@ __all__ = [
     "ExponentialBackoff",
     "FlushStrategy",
     "GenerationMarks",
+    "HeldMarks",
     "GenerationSource",
     "GenerationVerdict",
     "INT_TYPE",

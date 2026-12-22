@@ -82,14 +82,26 @@ class _FakeSubscription:
         return _gen()
 
 
-# parity-exempt: minimal Msg dataclass for the NATS wrapper handler shim; nats-py Msg carries reply/sid/headers metadata the unit tests do not exercise
+# parity-exempt: minimal Msg dataclass for the NATS wrapper handler shim; nats-py Msg carries reply/sid metadata the unit tests do not exercise
 class _FakeMsg:
-    """tiny stand-in for nats.aio.msg.Msg with .data, .reply, and .subject."""
+    """tiny stand-in for nats.aio.msg.Msg with .data, .reply, .subject and .headers.
 
-    def __init__(self, *, data: bytes, reply: str = "", subject: str = "3tears.tools.call") -> None:
+    ``headers`` is ``None`` as on a nats-py message sent without any: a request reads it, since a failure
+    answer is told from a real one by its headers.
+    """
+
+    def __init__(
+        self,
+        *,
+        data: bytes,
+        reply: str = "",
+        subject: str = "3tears.tools.call",
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.data = data
         self.reply = reply
         self.subject = subject
+        self.headers = headers
 
 
 # parity-exempt: stands in for nats-py's transport; the round trip hands it the pending buffer and a PING
@@ -150,7 +162,9 @@ class _FakeNatsPyClient:
         self.subscribed.append((subject, queue or None, sub))
         return sub
 
-    async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+    async def request(
+        self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+    ) -> _FakeMsg:
         self.request_calls.append((subject, payload, timeout))
         return _FakeMsg(data=self.request_response)
 
@@ -769,7 +783,9 @@ async def test_request_timeout_maps_to_request_error() -> None:
     from nats.errors import TimeoutError as NatsTimeout
 
     class _TimeoutClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             raise NatsTimeout()
 
     fake = _TimeoutClient()
@@ -1262,14 +1278,9 @@ async def test_the_public_round_trip_on_a_raw_connection_follows_its_pending_sub
     assert fake.pending_buffer() == ([], 0)
 
 
-@pytest.mark.asyncio
-async def test_a_ping_on_a_backpressured_socket_answers_false_within_its_timeout() -> None:
-    """a socket the server stopped reading is what a health probe exists to catch.
-
-    nats-py's forced flush waits on the flusher with no bound and swallows a cancellation, so a
-    round trip that went through it outlived the probe's timeout by as long as the socket stayed
-    wedged. The PING queued behind the buffer never reaches the server, so no PONG comes.
-    """
+async def _a_ping_on_a_backpressured_socket() -> float:
+    """``ping(timeout=0.05)`` on a socket the server stopped reading, under the test's 2 s cap: it answers False and
+    hands the transport its bytes in order; the seconds the ping took."""
     client, fake = _make_client()
     fake.is_connected = True
     fake.backpressured = True
@@ -1278,10 +1289,32 @@ async def test_a_ping_on_a_backpressured_socket_answers_false_within_its_timeout
 
     started = time.monotonic()
     result = await asyncio.wait_for(client.ping(timeout=0.05), timeout=2.0)
+    took = time.monotonic() - started
 
     assert result is False
-    assert time.monotonic() - started < 1.0
     assert fake.wire == ["PUB tokens 1\r\nA", "PING"]  # handed to the transport in order, never waited on
+    return took
+
+
+@pytest.mark.asyncio
+async def test_a_ping_on_a_backpressured_socket_answers_false_within_its_timeout() -> None:
+    """a socket the server stopped reading is what a health probe exists to catch.
+
+    nats-py's forced flush waits on the flusher with no bound and swallows a cancellation, so a
+    round trip that went through it outlived the probe's timeout by as long as the socket stayed
+    wedged. The PING queued behind the buffer never reaches the server, so no PONG comes. How soon
+    the ping answers is bounded apart, in
+    ``test_a_ping_on_a_backpressured_socket_answers_in_under_a_second``.
+    """
+    await _a_ping_on_a_backpressured_socket()
+
+
+@pytest.mark.asyncio
+@pytest.mark.loop_timing
+async def test_a_ping_on_a_backpressured_socket_answers_in_under_a_second() -> None:
+    """the speed bound of the test above: a 50 ms ping timeout answers under 1 s. A timing, so it runs apart; that the
+    ping answers False at all is the test above, which every suite runs."""
+    assert await _a_ping_on_a_backpressured_socket() < 1.0
 
 
 @pytest.mark.asyncio
@@ -2644,7 +2677,9 @@ async def test_no_responders_raises_the_no_responders_subclass() -> None:
     from nats.errors import NoRespondersError as NatsNoResponders
 
     class _NoRespondersClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             raise NatsNoResponders()
 
     client = NatsClient(raw=_NoRespondersClient(), namespace="3tears", client_name="t")  # type: ignore[arg-type]
@@ -2662,7 +2697,9 @@ async def test_timeout_raises_the_timeout_subclass() -> None:
     from nats.errors import TimeoutError as NatsTimeout
 
     class _TimeoutClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             raise NatsTimeout()
 
     client = NatsClient(raw=_TimeoutClient(), namespace="3tears", client_name="t")  # type: ignore[arg-type]
@@ -2681,7 +2718,9 @@ async def test_a_request_whose_publish_never_returns_times_out_within_its_deadli
     the log. The request's deadline covers the whole of it."""
 
     class _StuckPublishClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             await asyncio.Event().wait()  # the publish half, which nats-py does not bound
             raise AssertionError("unreachable")
 
@@ -2698,7 +2737,9 @@ async def test_the_two_conditions_are_distinguishable_from_each_other() -> None:
     from nats.errors import NoRespondersError as NatsNoResponders
 
     class _NoRespondersClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             raise NatsNoResponders()
 
     client = NatsClient(raw=_NoRespondersClient(), namespace="3tears", client_name="t")  # type: ignore[arg-type]
@@ -2720,7 +2761,9 @@ async def test_both_subclasses_remain_catchable_as_request_error() -> None:
     from nats.errors import NoRespondersError as NatsNoResponders
 
     class _NoRespondersClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             raise NatsNoResponders()
 
     client = NatsClient(raw=_NoRespondersClient(), namespace="3tears", client_name="t")  # type: ignore[arg-type]
@@ -2737,7 +2780,9 @@ async def test_the_typed_request_path_also_raises_the_subclasses() -> None:
     from nats.errors import NoRespondersError as NatsNoResponders
 
     class _NoRespondersClient(_FakeNatsPyClient):
-        async def request(self, subject: str, payload: bytes, timeout: float) -> _FakeMsg:
+        async def request(
+            self, subject: str, payload: bytes, timeout: float, headers: dict[str, str] | None = None
+        ) -> _FakeMsg:
             raise NatsNoResponders()
 
     client = NatsClient(raw=_NoRespondersClient(), namespace="3tears", client_name="t")  # type: ignore[arg-type]

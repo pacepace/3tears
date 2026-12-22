@@ -13,7 +13,8 @@ The contract this pins (epoch-task-06, stage 2):
   advance returns no token and its rows name no generation, with one warning per table; a reply
   that names generations and not the table, or lists it failed, still raises;
 - a reply whose write committed and whose advance failed is still a success, so nothing retries
-  the write, and the collection's advance raises :class:`GenerationUnavailableError`;
+  the write, and the collection's advance raises :class:`CommittedEpochHeldError` naming no entry: the hub's
+  ledger holds that advance, and the pod's ledger takes none of a pod's advances, which it can never make;
 - each task is handed its own commit's token, never another's;
 - ``current`` reads the epoch bucket and never mints a generation.
 """
@@ -54,12 +55,14 @@ from threetears.core.config import DefaultCoreConfig
 from threetears.core.coordination.revocation import RevocationGuard
 from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import (
+    CommittedEpochHeldError,
     DataLayerUnavailableError,
     GenerationNotCommittedError,
     GenerationUnavailableError,
 )
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
+from threetears.core.utils.write_ledger import process_write_ledger
 
 from packages.core.tests.durable_support import NoL3
 
@@ -510,6 +513,51 @@ class TestASwitchedOnCollectionOnAPod:
         await members.save_entity(members.create({"id": "m1"}))
         (message,) = _messages(bus)
         assert message.generation is None
+
+
+#: the hub's error_message when its change log of the table is full: its own advance_recording handed the advance to
+#: the hub's ledger and said so (CommittedEpochHeldError), and the broker put that text on the pod's success reply
+_HUB_LOG_FULL = (
+    "the change log of 'group_members' is FULL (the write committed; its epoch advance of 'group_members' is held for "
+    "retry)"
+)
+
+
+class TestAPodsFailedAdvanceIsTheHubsToLand:
+    """the prod state: the hub's change log is full, and a pod writes through the broker. The hub committed the write
+    and its own ledger holds the advance; the pod can make no advance, so its own ledger takes none, and its caller is
+    told the write landed with its epoch held rather than that it failed."""
+
+    async def test_a_committed_delete_says_its_epoch_is_held_and_the_pod_s_ledger_takes_nothing(self) -> None:
+        """Flips if the pod's ledger takes an advance it can never make (one entry per write, logged, never dropped),
+        or its caller reads a write that landed as a plain failure (a load's delete failed every minute on this)."""
+        ledger = process_write_ledger()
+        before = ledger.lost
+        bus = FakeNatsClient()
+        members = _pod(_SwitchedOnBrokeredMembers, _Broker(_advance_failed() | {"error_message": _HUB_LOG_FULL}), bus)
+        with pytest.raises(CommittedEpochHeldError, match="the hub holds its epoch advance") as raised:
+            await members.delete("m1")
+        assert (raised.value.table, raised.value.entry) == (_TABLE, None)
+        assert "is FULL" in str(raised.value)
+        assert ledger.lost == before
+
+    async def test_a_token_already_taken_or_never_named_leaves_the_pod_s_ledger_as_it_was(self) -> None:
+        """Flips if a pod's advance the broker named no token for, or one of a commit already advanced, lands in the
+        pod's ledger: its retry runs where no reply is and fails for ever. Neither reads as a committed write held."""
+        ledger = process_write_ledger()
+        before = ledger.lost
+        bus = FakeNatsClient()
+        members = _pod(_SwitchedOnBrokeredMembers, _Broker(), bus)
+        await _Broker(_wrote("inc:5")).proxy().execute("UPDATE group_members SET n = n + 1 WHERE id = ANY($1)", ["a"])
+        await members.invalidate_cache("m1")
+        with pytest.raises(GenerationUnavailableError, match="already advanced") as taken:
+            await members.invalidate_cache("m2")
+        await _Broker(_wrote("inc:6", table="other_table")).proxy().execute("UPDATE other_table SET n = 1")
+        with pytest.raises(GenerationUnavailableError, match="named no write generation") as unnamed:
+            await members.invalidate_cache("m3")
+        for error in (taken.value, unnamed.value):
+            assert not isinstance(error, CommittedEpochHeldError)
+        assert ledger.lost == before
 
 
 class TestTheBrokerKnowsASwitchedOnTableFromItsClass:

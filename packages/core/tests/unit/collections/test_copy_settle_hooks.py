@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.ipc as ipc
 import pytest
 from prometheus_client import REGISTRY
 
@@ -238,6 +239,76 @@ class TestLetGo:
             assert after.num_rows == 160
             left = after.filter(pc.equal(after["state"], "VA"))
             assert sorted(set(left["run_id"].to_pylist())) == [2, 3]
+        finally:
+            await backend.close()
+
+
+def _written_rows(store: SharedArrowStore, version: str, table: str, parts: Any) -> int:
+    """the rows of the parts a change wrote (``Applied.parts``' True), read from its version."""
+    files = held_parts(store.root, version, table)
+    written = [part for part, wrote in (parts.get(table) or {}).items() if wrote]
+    with read_version(store.root, version):  # held while its parts are read
+        return sum(ipc.open_file(str(files[part])).read_all().num_rows for part in written)
+
+
+#: the backfill: each state's newest run first, then 24 older runs newest first, two states a change
+_BACKFILL = [30, *range(29, 5, -1)]
+
+
+class TestLeaveOut:
+    """the change's own rows its hooks would let go at once are never written (``LeaveOutHooks``): a backfill's older
+    runs (reports, 2026-12-06: 8.54M rows written then let go in a whole load, the let-go version ~3 GiB, 105 s)."""
+
+    async def test_a_backfill_holds_after_each_change_what_write_then_let_go_holds(
+        self, store: SharedArrowStore, tmp_path: Path
+    ) -> None:
+        """Flips if leaving out changes what the copy holds: after every change of a newest-first backfill (a newer run
+        and an older one in one change among them, and a held run written again), the copy holds exactly the rows the
+        write and its let-go leave."""
+        reference_store = SharedArrowStore(tmp_path / "reference", max_bytes=1 << 30)
+        leaving = await _backend(store, [("by_run", RUN_SCHEMA, BY_RUN)], hooks=copy_hooks.LeavesOutOlderRuns())
+        writing = await _backend(reference_store, [("by_run", RUN_SCHEMA, BY_RUN)], hooks=copy_hooks.KeepsNewestRun())
+        try:
+            changes = [pa.concat_tables([_run_rows(s, run, 20) for s in ("GA", "VA")]) for run in _BACKFILL]
+            # a newer run and an older one in one change; the newest run written again; an older run again
+            changes += [
+                pa.concat_tables([_run_rows("VA", 31, 20), _run_rows("VA", 4, 20), _run_rows("GA", 3, 20)]),
+                _run_rows("VA", 31, 20),
+                _run_rows("GA", 29, 20),
+            ]
+            for at, rows in enumerate(changes):
+                await leaving.apply([ChangePage(ROWS, "by_run", rows)])
+                await writing.apply([ChangePage(ROWS, "by_run", rows)])
+                kept = _held(store, "by_run", RUN_SCHEMA)
+                assert kept.equals(_held(reference_store, "by_run", RUN_SCHEMA)), at
+            assert sorted(set(zip(kept["state"].to_pylist(), kept["run_id"].to_pylist(), strict=True))) == [
+                ("GA", 30),
+                ("VA", 31),
+            ]
+        finally:
+            await leaving.close()
+            await writing.close()
+
+    async def test_a_change_whose_rows_are_all_let_go_writes_none_and_publishes_no_let_go(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips on a copy that writes a backfill's older runs and lets them go after (no ``leave_out``): over 24
+        backfill changes every row is let go as it lands, so none is written and no let-go version is published;
+        the rows written are the rows kept."""
+        backend = await _backend(store, [("by_run", RUN_SCHEMA, BY_RUN)], hooks=copy_hooks.LeavesOutOlderRuns())
+        try:
+            written = 0
+            for run in _BACKFILL:
+                rows = pa.concat_tables([_run_rows(s, run, 20) for s in ("GA", "VA")])
+                applied = await backend.apply([ChangePage(ROWS, "by_run", rows)])
+                if run == _BACKFILL[0]:
+                    written += _written_rows(store, applied.version, "by_run", applied.parts)
+                    continue
+                assert applied.let_go is None, run
+                assert not any((applied.parts.get("by_run") or {}).values()), (run, applied.parts)
+                assert applied.written_bytes == 0, run
+            kept = _held(store, "by_run", RUN_SCHEMA)
+            assert written == kept.num_rows == 40
         finally:
             await backend.close()
 
@@ -476,7 +547,11 @@ class TestMergeSeesRunTimes:
                 await backend.apply([ChangePage(ROWS, "by_run", _run_rows("VA", run, 5))])
             merged = await backend.merge()
             assert merged is not None
-            assert merged.parts == tuple(tier_part("VA", 0, run, run) for run in (1, 2, 3))
+            # each run VA never held lands in its change's arrival part (order C5; run 1 too since C6), marked with
+            # the publish that made it: the held runs' change was publish 0, run r's publish r
+            assert merged.parts == tuple(
+                tier_part("VA", 0, run, run, origin="c", seq=run, ordinal=0) for run in (1, 2, 3)
+            )
             assert merged.into == tier_part("VA", 1, 1, 3)
             assert await backend.merge() is None
         finally:
@@ -585,6 +660,56 @@ class TestCutByItsScopeFromTheStart:
             assert changed.rules_changed == frozenset()
             after = _inodes(store, "by_run")
             assert all(after[part] == inode for part, inode in before.items() if part in after)
+        finally:
+            await backend.close()
+
+    @pytest.mark.parametrize("runs", [4, 12])
+    async def test_a_whole_settle_publishes_a_derived_table_over_the_tier_floor_in_its_final_shape(
+        self, store: SharedArrowStore, runs: int
+    ) -> None:
+        """Flips if a whole settle cuts a derived per-run table by the rule held before it and leaves the crossing to
+        the regrow after its publish: then the next change to one run re-cuts every part of the table, its rows
+        written growing with the table (reports' prod roll, 2026-12-20: ``lsf_figure_holders``, ``lsf_needle_rows``
+        and ``lsf_projections_newest`` re-cut whole, 51 parts and 31,208 rows, after every start). Cut by the rule its
+        own size names, the settle changes no rule after it, and the next one-row change rewrites the one part that
+        row lands in (one state's of five), at 4 runs held a state and at 12."""
+        shape = DeclaredTable(copy_hooks.RUNS, _RUN_KEY, ("state", "state:"))
+        declared = PartDeclaration(tables=(_followed("results"), shape), runs={copy_hooks.RUNS: "run_id"}, floor=8_000)
+        rules = declared.rules()
+        assert rules[copy_hooks.RUNS].run_column is None  # nothing held: under the floor
+        backend = await _backend(
+            store,
+            [("results", SCHEMA, rules["results"]), (copy_hooks.RUNS, copy_hooks.RUNS_SCHEMA, rules[copy_hooks.RUNS])],
+            hooks=copy_hooks.WholeRuns(source="results", runs=runs),
+            declared=declared,
+        )
+        try:
+            backend.defer_hooks_until_whole()
+            await backend.apply(
+                [ChangePage(ROWS, "results", pa.concat_tables([_rows(state, 4) for state in _STATES]))],
+                whole={"results"},
+            )
+            settled = await backend.settle_whole()
+            assert settled is not None
+            assert settled.rules_changed == frozenset()
+            assert backend.rules[copy_hooks.RUNS].run_column == "run_id"
+            assert all(tier_of(part) is not None for part in _inodes(store, copy_hooks.RUNS))
+            held = _held(store, copy_hooks.RUNS, copy_hooks.RUNS_SCHEMA).num_rows
+            assert held == len(_STATES) * runs * 20
+            before = _inodes(store, copy_hooks.RUNS)
+            row = pa.table(
+                {"state": ["GA"], "run_id": [1], "candidate_id": [0], "votes": [99]}, schema=copy_hooks.RUNS_SCHEMA
+            )
+            changed = await backend.apply([ChangePage(ROWS, copy_hooks.RUNS, row)])
+            assert changed.rules_changed == frozenset()
+            after = _inodes(store, copy_hooks.RUNS)
+            rewritten = sorted(part for part, inode in before.items() if after.get(part) != inode)
+            assert len(rewritten) == 1 and tier_of(rewritten[0]) is not None
+            # the one part the row lands in, GA's tier (the settle lands each state's runs as one tier part, as a whole
+            # change does): a fifth of the table at both sizes, never the table's every part re-cut
+            assert changed.parts == {copy_hooks.RUNS: {rewritten[0]: True}}
+            assert _written_rows(store, changed.version, copy_hooks.RUNS, changed.parts) == runs * 20
+            assert _held(store, copy_hooks.RUNS, copy_hooks.RUNS_SCHEMA).num_rows == held
         finally:
             await backend.close()
 

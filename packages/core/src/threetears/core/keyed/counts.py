@@ -288,7 +288,7 @@ def _newest_exists(table: VersionedTable, read_as: str, *, alias: str = "r") -> 
     # the reset cut on the version read: a key's newest is at or above it when any of its versions is
     floor = reset_cut(table, alias, read_as)
     conditions = [*([floor] if floor is not None else []), *conditions]
-    # DECLARED a probe (Pace 2026-12-02, "declare it"): the no-whole-reads gate cannot bound a read that steps past
+    # DECLARED a probe (Pace's ruling, 2026-12-02): the no-whole-reads gate cannot bound a read that steps past
     # gone or superseded versions to the first key whose newest is live (an unknown-predicate to it), so its bound is
     # the live plan test on PostgreSQL and YugabyteDB, never a key it pins
     return whole_read(

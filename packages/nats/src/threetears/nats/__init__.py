@@ -14,7 +14,7 @@ deliberately eager: those modules cost nothing.
 
 .. note::
    when this package requires python >= 3.15, delete ``_LAZY_SUBMOD_ATTRS``,
-   ``_LazyReexportModule``, ``__getattr__``, ``__dir__`` and the
+   ``_LazyReexportModule``, ``__getattr__`` and the
    ``TYPE_CHECKING`` block, and simply prefix each of those plain imports with PEP
    810's ``lazy`` keyword instead. ``_LazyReexportModule`` goes with them:
    a ``lazy from`` binds the name at the import statement, restoring the
@@ -156,11 +156,14 @@ from threetears.nats.credential_renewal import (
     unsafe_renewal_reason,
 )
 from threetears.nats.errors import (
+    ChangeLogKeyMovedError,
+    ChangeLogUpdateRefusedError,
     KvBucketNotFoundError,
     KvConfigMismatch,
     KvError,
     KvFullError,
     KvReadRefusedError,
+    KvRollupRefusedError,
     KvStoreExhaustedError,
     KvValueTooLargeError,
     LockLossReason,
@@ -176,7 +179,11 @@ from threetears.nats.errors import (
     OpLogSequenceConflict,
     PayloadTooLargeError,
     PublishError,
+    ReadWindowWaitError,
+    RequestBusyError,
     RequestError,
+    RequestFailedError,
+    RequestFailureKind,
     RequestTimeoutError,
     SubscribeError,
 )
@@ -439,10 +446,6 @@ def __getattr__(name: str) -> object:
     return value
 
 
-def __dir__() -> list[str]:
-    return sorted({*globals(), *_LAZY_ATTR_TO_SUBMOD})
-
-
 __all__ = [
     "live_kv_keys",
     # client + lifecycle
@@ -664,11 +667,15 @@ __all__ = [
     "RawMessageCallback",
     "StreamTransport",
     # errors
+    "ChangeLogKeyMovedError",
+    "ChangeLogUpdateRefusedError",
     "KvBucketNotFoundError",
     "KvConfigMismatch",
     "KvError",
     "KvFullError",
     "KvReadRefusedError",
+    "ReadWindowWaitError",
+    "KvRollupRefusedError",
     "KvStoreExhaustedError",
     "KvValueTooLargeError",
     "NamespaceNotConfiguredError",
@@ -683,7 +690,10 @@ __all__ = [
     "PayloadTooLargeError",
     "PublishError",
     "NoRespondersError",
+    "RequestBusyError",
     "RequestError",
+    "RequestFailedError",
+    "RequestFailureKind",
     "RequestTimeoutError",
     "SubscribeError",
     # classifying a RAW nats-py handle's failures without importing nats-py

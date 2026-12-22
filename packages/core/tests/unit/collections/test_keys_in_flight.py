@@ -330,6 +330,7 @@ def test_a_bulk_eviction_is_one_change_and_one_search_a_check(count: int) -> Non
         fence.end(ticket)
 
 
+@pytest.mark.loop_timing
 def test_a_held_reads_check_after_1000_writes_of_other_keys_is_within_budget() -> None:
     """Speed budget (Pace, 2026-11-23: a fence check runs on every cached read). 1,000 reads held while 1,000 writes of
     other keys begin and end: nothing is recorded, and each held read's check costs at most 2 us. Recording every

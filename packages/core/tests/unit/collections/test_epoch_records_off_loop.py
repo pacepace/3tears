@@ -17,8 +17,10 @@ import pytest
 
 pytest.importorskip("pyarrow")
 
+from packages.core.tests.collector_support import collected_where_built, thawed_where_called  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
+from threetears.core.loop_turns import emptied_off_loop  # noqa: E402
 
 _TABLE = "votes"
 #: keys a record names: a record holds at most 256 KiB, about sixty bytes a named row
@@ -33,6 +35,16 @@ class _Log:
         self.records: dict[str, EpochChange] = {}
 
     def commit(self, keys: int) -> None:
+        """the commit's records, built on the caller's thread (a test's own: never the loop's), the collector's walk
+        of them paid there and never again (:func:`collected_where_built`, ``frozen``): 600,000 keys are 2.4 million
+        tracked objects, and a full walk of them that ran on the loop held a task's step 0.341 s of loop-thread CPU
+        (``call_soon``, PR 1583's CI), the walk's own longest turn 40 ms. Paid on the build thread but left unfrozen,
+        a later full collection could still walk them from the loop (the copy follower's held-cap test: 0.351 s in
+        ``text_key_batch``, PR 1596's CI). :func:`_caught_up` puts them back as it lets go of the log."""
+        with collected_where_built(frozen=True):
+            self._built(keys)
+
+    def _built(self, keys: int) -> None:
         for start in range(0, keys, _RECORD_KEYS):
             self.count += 1
             token = f"inc:{self.count}"
@@ -51,12 +63,17 @@ def _ignored(*_: Any) -> None:
 
 
 async def _caught_up(registry: CollectionRegistry, keys: int) -> None:
-    """follow the table from its first epoch, then walk one commit of ``keys`` keys."""
+    """follow the table from its first epoch, then walk one commit of ``keys`` keys; the log let go on a thread and
+    what its build froze put back and walked there (:func:`thawed_where_called`), never on the loop."""
     log = _Log()
     registry.follow_generation(_TABLE)
     await registry.catch_up_generation(_TABLE, "inc:1", changes=log)
     await asyncio.to_thread(log.commit, keys)
     await registry.catch_up_generation(_TABLE, f"inc:{log.count}", changes=log)
+    held = [log]
+    del log
+    await emptied_off_loop([held])
+    await asyncio.to_thread(thawed_where_called)
 
 
 async def test_a_copy_alone_is_told_each_record_as_one_batch_and_no_row_message_is_built(

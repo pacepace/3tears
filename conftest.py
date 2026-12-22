@@ -26,6 +26,7 @@ when langchain-core flips the default in a future release.
 
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 import warnings
@@ -33,7 +34,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 
 import pytest
-from hypothesis import HealthCheck, settings
+from hypothesis import HealthCheck, is_hypothesis_test, settings
 
 # No test reaches the Hugging Face Hub. ``huggingface_hub`` (loaded through ``voyageai`` and ``tokenizers``) fetches
 # its agent-harness registry from huggingface.co the first time ``huggingface_hub.cli`` is imported, unless a copy
@@ -44,6 +45,14 @@ from hypothesis import HealthCheck, settings
 # reads this variable once, at its own import, so it is set here, before anything below can import it; it is set
 # outright rather than defaulted, since no test downloads from the Hub.
 os.environ["HF_HUB_OFFLINE"] = "1"
+
+# The process may open 65,536 files, or the hard limit when lower (a night's part files, which a query worker maps at once, past
+# a pool runner's soft limit of 1,024), raised here, once, as the session starts: every worker is forked by a fork
+# server started once a process, and keeps the limit the process had when the server started, so a raise inside a
+# test came too late whenever an earlier test of the process had started it (threetears.core.testing.open_files).
+from threetears.core.testing.open_files import raise_open_files  # noqa: E402
+
+raise_open_files()
 
 # Importing langchain_core re-enables LangChain's own deprecation warnings: its
 # ``__init__`` calls ``surface_langchain_deprecation_warnings()``, which prepends a
@@ -71,8 +80,12 @@ warnings.filterwarnings(
 # both become bounds on the runner's load rather than the code: a property test failed "Input generation is slow"
 # beside other work while its property held (#1278). Neither says anything about the behaviour under test, so the
 # workspace's profile turns both off; every property and example a test states still runs.
+#
+# It also keeps no example database (``database=None``): Hypothesis would otherwise save the examples a run found under
+# ``.hypothesis/`` and replay them in later runs, so a test's result would hang on what earlier runs left behind. A
+# failing example worth keeping is pinned on its test with ``@example``, where review sees it.
 # tests/test_hypothesis_profile.py holds every Hypothesis test to it.
-settings.register_profile("workspace", deadline=None, suppress_health_check=[HealthCheck.too_slow])
+settings.register_profile("workspace", deadline=None, suppress_health_check=[HealthCheck.too_slow], database=None)
 settings.load_profile("workspace")
 
 # ``tests.contain_tripwire`` fails a test whose code under test contained a programming error
@@ -97,11 +110,6 @@ pytest_plugins = [
 # workspace installs them all, a narrower environment skips what it lacks
 import freezegun  # noqa: E402
 
-# imported here, before pytest loads it as a plugin (pytest_plugins above): marked for assertion rewriting first, or
-# the plugin's asserts run unrewritten and every session warns that the module was already imported
-pytest.register_assert_rewrite("tests.clock_isolation")
-from tests.clock_isolation import resolve_lazy_names  # noqa: E402
-
 try:
     import duckdb
 except ImportError:  # NOSILENT: an extra this environment lacks; its first connect is then no test's to pay
@@ -117,40 +125,29 @@ except ImportError:  # NOSILENT: Pillow absent; its plugin registry is then no t
     PIL = None  # type: ignore[assignment]
 
 
-#: the threetears packages whose lazy attributes are already resolved in this process
-_RESOLVED_LAZY: set[str] = set()
+#: a page with a title, a heading and a short paragraph: enough for trafilatura's first read to take both of its paths
+#: (its extractor, and the baseline it falls back to on a short article), so neither is first paid in a test's loop
+_FIRST_PAGE = (
+    "<html><head><title>Example Domain</title></head><body><div><h1>Example Domain</h1>"
+    "<p>This domain is for use in illustrative examples in documents.</p></div></body></html>"
+)
 
 
-def _resolve_lazy_attributes() -> None:
-    """resolve every lazy attribute of each threetears package loaded so far, once a package.
-
-    A package whose ``__init__`` serves its names lazily (a module ``__getattr__``, with ``__dir__`` listing them)
-    imports a submodule on the first read of a name. ``freezegun.freeze_time`` reads every attribute of every
-    loaded module when it starts, after it has put ``FakeDatetime`` in place of ``datetime.datetime``: a lazy name
-    read then imports its module under the freeze, and a pydantic model there with a ``datetime`` field is built on
-    ``FakeDatetime`` and fails (``threetears.core.collections.epoch_change``). The failed start leaves the freeze
-    half applied, so the tests after it in the same process see a fake clock. Which test met it first depended on
-    whether anything earlier in the process had already imported the package. Resolving the names before each test,
-    as the scan would, takes the import out of the freeze.
-    """
-    for name, module in list(sys.modules.items()):
-        if name in _RESOLVED_LAZY or not name.startswith("threetears") or module is None:
-            continue
-        _RESOLVED_LAZY.add(name)
-        if "__getattr__" not in vars(module) or "__dir__" not in vars(module):
-            continue
-        for attribute in dir(module):
-            try:
-                getattr(module, attribute)
-            except ImportError, AttributeError:
-                # an optional extra not installed: freezegun's own scan skips the name the same way
-                continue
+#: what a loaded library imports only at its first use, by that library: the HTTP clients' transports at the first client
+#: made, and the server's protocols at its first start
+_IMPORTED_AT_FIRST_USE: dict[str, tuple[str, ...]] = {
+    "httpx": ("httpcore",),
+    "httpx2": ("httpcore2",),
+    "uvicorn": ("uvicorn.protocols.http.auto", "uvicorn.protocols.websockets.auto", "uvicorn.lifespan.on"),
+}
 
 
-@pytest.fixture(autouse=True)
-def _lazy_attributes_resolved_outside_any_freeze() -> None:
-    """every loaded threetears package's lazy names resolved before the test (:func:`_resolve_lazy_attributes`)."""
-    _resolve_lazy_attributes()
+def _import_what_first_use_would() -> None:
+    """import what each loaded library of :data:`_IMPORTED_AT_FIRST_USE` would import at its first use."""
+    for library, modules in _IMPORTED_AT_FIRST_USE.items():
+        if library in sys.modules:
+            for module in modules:
+                importlib.import_module(module)
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:
@@ -162,15 +159,23 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     red on one runner and green on another. Paid here, after every test module is imported and before any test runs,
     in order:
 
-    - the loaded packages' lazy names resolved (:func:`_resolve_lazy_attributes`, ``resolve_lazy_names``), so the
-      freeze below imports nothing under its fake clock (``tests/clock_isolation.py``);
     - one ``freeze_time`` start and stop: freezegun's first start reads every attribute of every loaded module and
       caches what it found a module, and a later start reads only modules new since. The first start measured ~115 ms on
-      a laptop and stalled a pool runner's loop 1.9 s (2026-11-26); a later one, ~14 ms;
+      a laptop and stalled a pool runner's loop 1.9 s (2026-11-26); a later one, ~14 ms. It reads only what ``dir()``
+      lists, and a workspace package serving names lazily lists only the names it holds, so the walk imports nothing
+      and runs no workspace code: code run here, outside any test, is in the closure testament keys every test of the
+      process on, with every module it imports (``tests/enforcement/test_lazy_names_unlisted.py``);
     - ``PIL.Image.init()``: Pillow imports every image plugin on the first open or save that needs one, ~29 ms
       (2026-11-26; 17 ms on a laptop's second run, 575 ms cold off disk);
     - one in-memory DuckDB connection: its first open, ~5 ms, ~1 ms over a later one (2026-11-26, a laptop);
-    - one pyarrow compute call: its kernel registry, 0.1-0.4 ms the first call, nothing after (2026-11-26, a laptop).
+    - one pyarrow compute call: its kernel registry, 0.1-0.4 ms the first call, nothing after (2026-11-26, a laptop);
+    - one ``trafilatura.extract`` of a small page, in a process that imported trafilatura (a search or agent-tools
+      test module did): its first read loads justext's stoplists and lxml's text path, 0.334 s on a pool runner
+      (2026-11-26) and 1.07 s in a devcontainer whose venv is on the host's bind mount (2026-12-11), past the
+      guard's limit for whichever test read a page first. A process that never imported it pays nothing.
+    - what the loaded HTTP client and server libraries import at first use (:func:`_import_what_first_use_would`): ~40
+      modules for the first ``httpx2.AsyncClient``, as many for uvicorn's first start, ~35 ms each on a laptop. The
+      client's held an mcp test's loop 0.37 s on a pool runner at load 124 of 18 CPUs (2026-12-17).
 
     Nothing is paid on a collect-only run, which runs no test.
 
@@ -181,8 +186,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     """
     if session.config.option.collectonly:
         return
-    _resolve_lazy_attributes()
-    resolve_lazy_names()
+    _import_what_first_use_would()
     # a datetime, not a string: freezegun parses a string by reading the clock, which testament counts against every
     # test of the process as a clock read in a hook
     freezer = freezegun.freeze_time(datetime(2026, 1, 1, tzinfo=UTC))
@@ -194,6 +198,9 @@ def pytest_collection_finish(session: pytest.Session) -> None:
         duckdb.connect(":memory:").close()
     if pyarrow is not None:
         pyarrow.compute.sum(pyarrow.array([1]))
+    trafilatura = sys.modules.get("trafilatura")
+    if trafilatura is not None:
+        trafilatura.extract(_FIRST_PAGE)
 
 
 @pytest.fixture(autouse=True)
@@ -244,16 +251,28 @@ def _package_of(nodeid: str) -> str:
 #: the longest test id the suite accepts (the longest in it today is about 650)
 _MAX_TEST_ID_LENGTH = 1024
 
+#: why no Hypothesis test's result is reused (testament's ``uncacheable`` mark; measured on the pool, 2026-12-03)
+_HYPOTHESIS_UNCACHEABLE = (
+    "Hypothesis reads the wall clock on every @given run (StateForActualGivenExecution's start timestamp, "
+    "unconditional in 6.168), seeds random per example and reads its cache of the source's constants; no setting "
+    "turns these off"
+)
+
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """put every test of one package on one xdist worker, in its usual order.
+    """put every test of one package on one xdist worker, in its usual order, and declare every Hypothesis test
+    uncacheable.
 
     under ``--dist loadgroup`` a package's tests run in one process exactly as they do serially, so
     a test meets no neighbour from its own package it would not meet in a serial run, and two tests
     of one package never hold a shared resource at once. packages share nothing at runtime, so
     splitting the suite at that boundary is the conservative cut. it is also faster than spreading
     single tests, because each worker imports fewer packages. without xdist the marker is inert.
+
+    a Hypothesis test reads the clock, seeds ``random`` and reads Hypothesis's constants cache on every run
+    (:data:`_HYPOTHESIS_UNCACHEABLE`), so testament could never reuse its result; the ``uncacheable`` mark says so on
+    purpose, with why, rather than leaving it a cause to fix.
 
     :param items: the collected tests
     :ptype items: list[pytest.Item]
@@ -271,3 +290,5 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         )
     for item in items:
         item.add_marker(pytest.mark.xdist_group(_package_of(item.nodeid)))
+        if isinstance(item, pytest.Function) and is_hypothesis_test(item.obj):
+            item.add_marker(pytest.mark.uncacheable(_HYPOTHESIS_UNCACHEABLE))

@@ -5,8 +5,13 @@ Each takes the job's context first, as :class:`~threetears.core.shared_arrow.Sha
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import hashlib
+import json
 import os
+import pickle
+import random
 import subprocess
 import sys
 import time
@@ -14,9 +19,11 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from threetears.core import shared_arrow
 from threetears.core.shared_arrow import HandedTables, JobContext, MappedTables, MappedVersion, Parts
 
 #: how long a job waits on the test's signal file before it gives up
@@ -33,6 +40,34 @@ while not os.path.exists(sys.argv[1]) and time.monotonic() < deadline:
 
 #: memory a job keeps between jobs, so the worker's private memory grows
 _KEPT: list[bytearray] = []
+
+#: what :func:`churns_heap` keeps between jobs, as a compute's memo does: a few small answers, the newest kept, the
+#: oldest let go; each sits on the C heap among the freed scratch of the jobs after it
+_MEMO: list[bytes] = []
+
+#: the answers :func:`churns_heap` keeps (:data:`_MEMO`)
+_MEMO_KEPT = 16
+
+
+class _MallInfo2(ctypes.Structure):
+    """glibc's ``struct mallinfo2`` (``malloc.h``), every field a ``size_t``: read here apart from the code under test,
+    so the test reads the heap the same way on the code before its fix."""
+
+    _fields_ = [
+        (name, ctypes.c_size_t)
+        for name in (
+            "arena",
+            "ordblks",
+            "smblks",
+            "hblks",
+            "hblkhd",
+            "usmblks",
+            "fsmblks",
+            "uordblks",
+            "fordblks",
+            "keepcost",
+        )
+    ]
 
 
 def _wait_for(path: Path) -> None:
@@ -138,6 +173,87 @@ def read_on_signal(context: JobContext, table: str, column: str, signals: str) -
     return column_sum(context, table, column)
 
 
+def peaks_then_frees(context: JobContext, peak: int) -> int:
+    """a job whose worker's private memory reads ``peak`` until what it freed is handed back in place, and nothing
+    after: a worker that peaked past its bound and gave it back. The release's first step is a full collection of
+    Python's cycles, so the hand-back is seen through ``gc.callbacks``: the worker's automatic collection is off until
+    that collection starts, so only an explicit ``gc.collect()`` (the release's) ends the peak. The worker's
+    ``private_bytes`` is replaced in the worker, never the test's process.
+
+    :param peak: the private bytes read until the release
+    :ptype peak: int
+    :return: the worker's process id
+    :rtype: int
+    """
+    released: list[bool] = []
+    shared_arrow.private_bytes = lambda: 0 if released else peak
+
+    def collecting(phase: str, info: dict[str, int]) -> None:
+        if phase == "start" and info["generation"] == 2:
+            released.append(True)
+            gc.callbacks.remove(collecting)
+            gc.enable()
+
+    gc.disable()
+    gc.callbacks.append(collecting)
+    return os.getpid()
+
+
+def holds_past(context: JobContext, held: int) -> int:
+    """a job after which its worker reads ``held`` private bytes for ever, what it freed handed back or not: a worker
+    still past its pool's bound after the job, so its pool is replaced, while a fresh worker reads its own. The
+    worker's ``private_bytes`` is replaced in the worker, never the test's process.
+
+    :param held: the private bytes the worker reads from now on
+    :ptype held: int
+    :return: the worker's process id
+    :rtype: int
+    """
+    shared_arrow.private_bytes = lambda: held
+    return os.getpid()
+
+
+def notes_a_release(context: JobContext, signals: str) -> int:
+    """a job that notes (``released-<pid>`` in ``signals``) whether its worker's memory is released in place after it.
+
+    The release's first step is a full collection of Python's cycles (``shared_arrow._release_private``), so it is
+    seen through ``gc.callbacks``; the worker's automatic collection is off until a collection starts, so only an
+    explicit ``gc.collect()`` (the release's) writes the note.
+
+    :param signals: the test's signal directory
+    :ptype signals: str
+    :return: the worker's process id
+    :rtype: int
+    """
+    note = Path(signals) / f"released-{os.getpid()}"
+
+    def collecting(phase: str, info: dict[str, int]) -> None:
+        if phase == "start" and info["generation"] == 2:
+            note.touch()
+            gc.callbacks.remove(collecting)
+            gc.enable()
+
+    gc.disable()
+    gc.callbacks.append(collecting)
+    return os.getpid()
+
+
+def held_start(signals: str) -> None:
+    """a pool's initializer: note the worker started (``started-<pid>`` in ``signals``), then, once the test has made
+    ``hold``, keep the worker in its start until the test's ``let-start``: a generation whose start the test holds
+    (its own signal, apart from the ``go`` a job waits on).
+
+    :param signals: the test's signal directory
+    :ptype signals: str
+    :return: nothing
+    :rtype: None
+    """
+    where = Path(signals)
+    (where / f"started-{os.getpid()}").touch()
+    if (where / "hold").exists():
+        _wait_for(where / "let-start")
+
+
 def process_id(context: JobContext) -> int:
     """the worker's process id.
 
@@ -221,6 +337,17 @@ def make_rows(context: JobContext, rows: int, value: int) -> str:
         }
     )
     return "written"
+
+
+def write_one_file(context: JobContext, table: str, rows: int) -> int:
+    """write a result of one table given whole, so one file: ``rows`` int64 rows (8 bytes each), built by numpy.
+
+    :return: the rows written
+    :rtype: int
+    """
+    assert context.result is not None
+    context.result.write({table: pa.table({"a": pa.array(np.arange(rows, dtype=np.int64))})})
+    return rows
 
 
 def filter_version(context: JobContext, table: str, column: str, below: int) -> int:
@@ -475,3 +602,260 @@ def identities_on_signal(context: JobContext, signals: str) -> dict[str, Any]:
     (where / "started").touch()
     _wait_for(where / "go")
     return mapped_identities(context)
+
+
+def allocates_through_each(_context: JobContext | None, rows: int) -> int:
+    """allocate through each allocator a job's allocated figure counts (``JobCost.allocated_bytes``), and let it all
+    go: NumPy (``rows`` int64s, twice), Arrow (a table of them and its sort) and Python (``rows // 10`` strings). A
+    ``ProcessWorkers`` job too, given None for its context.
+
+    :return: the rows sorted, and the strings made
+    :rtype: int
+    """
+    numbers = np.arange(rows) % 7
+    table = pa.table({"a": pa.array(numbers), "b": pa.array(np.arange(rows))})
+    words = [str(index) for index in range(rows // 10)]
+    return int(table.sort_by([("a", "ascending"), ("b", "descending")]).num_rows) + len(words)
+
+
+def allocates_in_arrow(_context: JobContext | None, nbytes: int) -> int:
+    """allocate ``nbytes`` through Arrow's default pool, and let them go.
+
+    :return: the bytes allocated
+    :rtype: int
+    """
+    return int(pa.allocate_buffer(nbytes).size)
+
+
+def churns_heap(context: JobContext, table: str, seed: int) -> int:
+    """a job shaped like a report's compute over the mapped copy: rows sliced from the mapped Arrow turned into Python
+    row dicts, sorted, written as JSON text and pickled, each tens of MiB, all of it freed by the job's end but one
+    small answer kept (:data:`_MEMO`). Sizes vary with ``seed``, so the C heap's freed chunks are of many sizes and the
+    kept answers sit among them.
+
+    :param table: the mapped table
+    :ptype table: str
+    :param seed: picks the job's sizes
+    :ptype seed: int
+    :return: the bytes of the job's JSON text, its largest transient
+    :rtype: int
+    """
+    rows = _version(context).tables[table]
+    pick = random.Random(seed)
+    start = pick.randrange(0, rows.num_rows // 2)
+    taken = rows.slice(start, pick.randrange(rows.num_rows // 8, rows.num_rows // 2)).to_pylist()
+    taken.sort(key=lambda row: (row["s"], -row["a"]))
+    text = json.dumps(taken)
+    pickled = pickle.dumps(taken, protocol=pickle.HIGHEST_PROTOCOL)
+    grouped: dict[str, list[int]] = {}
+    for row in taken:
+        grouped.setdefault(row["s"][:3], []).append(row["a"])
+    _MEMO.append(text[: pick.randrange(4_000, 64_000)].encode())
+    del _MEMO[:-_MEMO_KEPT]
+    size = len(text) + len(pickled)
+    del taken, text, pickled, grouped
+    return size
+
+
+def heap_held(context: JobContext) -> dict[str, int]:
+    """this worker's C heap as glibc says it (``mallinfo2``: every arena's size, in use and free but held) and its
+    private bytes as the pool judges them (``shared_arrow.private_bytes``); empty where there is no glibc.
+
+    :return: ``arena``, ``in_use``, ``free_held``, ``mapped`` (glibc's own maps) and ``private``, bytes
+    :rtype: dict[str, int]
+    """
+    try:
+        read = ctypes.CDLL(None).mallinfo2
+    except AttributeError, OSError:
+        # NOSILENT: no glibc (macOS, musl): the caller skips
+        return {}
+    read.restype = _MallInfo2
+    info = read()
+    return {
+        "arena": int(info.arena),
+        "in_use": int(info.uordblks),
+        "free_held": int(info.fordblks),
+        "mapped": int(info.hblkhd),
+        "private": shared_arrow.private_bytes(),
+        **_anonymous_resident(),
+    }
+
+
+def _anonymous_resident() -> dict[str, int]:
+    """this process's resident anonymous bytes (``/proc/self/smaps``' ``Anonymous``): the main heap's (``[heap]``),
+    and the rest by size of map: under 2 MiB, up to 64 MiB, and larger.
+
+    :return: ``heap_resident``, ``small_maps``, ``middle_maps``, ``large_maps``, bytes
+    :rtype: dict[str, int]
+    """
+    found = {"heap_resident": 0, "small_maps": 0, "middle_maps": 0, "large_maps": 0}
+    where = ""
+    size = 0
+    with open("/proc/self/smaps") as smaps:
+        for line in smaps:
+            fields = line.split()
+            if fields and "-" in fields[0] and len(fields) >= 5:
+                low, high = (int(end, 16) for end in fields[0].split("-"))
+                size = high - low
+                where = fields[5] if len(fields) > 5 else ""
+            elif fields and fields[0] == "Anonymous:":
+                held = int(fields[1]) * 1024
+                if where == "[heap]":
+                    found["heap_resident"] += held
+                elif where == "":
+                    key = "small_maps" if size < 2 << 20 else "middle_maps" if size <= 64 << 20 else "large_maps"
+                    found[key] += held
+    return found
+
+
+def released_heap(context: JobContext) -> dict[str, int]:
+    """:func:`heap_held` after this worker's release in place, step by step as ``shared_arrow._release_private`` does
+    it (a full collection, Arrow's pool, glibc's trim), with each step's time and the whole's (``release_us``),
+    microseconds.
+
+    :return: as :func:`heap_held`, and ``gc_us``, ``arrow_us``, ``trim_us`` and ``release_us``
+    :rtype: dict[str, int]
+    """
+    started = time.perf_counter()
+    gc.collect()
+    collected = time.perf_counter()
+    pa.default_memory_pool().release_unused()
+    arrow = time.perf_counter()
+    ctypes.CDLL(None).malloc_trim(0)
+    trimmed = time.perf_counter()
+    return {
+        **heap_held(context),
+        "release_us": int((trimmed - started) * 1_000_000),
+        "gc_us": int((collected - started) * 1_000_000),
+        "arrow_us": int((arrow - collected) * 1_000_000),
+        "trim_us": int((trimmed - arrow) * 1_000_000),
+    }
+
+
+class _Held:
+    """one of what :func:`holds_start_heap` keeps: three tracked objects (itself, its attributes' dict and a list),
+    shaped like a module's objects more than a bare list is, which the collector walks four times faster."""
+
+    def __init__(self, index: int) -> None:
+        self.name = f"held {index}"
+        self.attributes = {"index": index, "seen": [index]}
+
+
+#: what :func:`holds_start_heap` made as its worker started: kept for the worker's life, as its modules are
+_START_HEAP: list[_Held] = []
+
+#: the private bytes :func:`copies_rows` has its worker read while nothing has grown it (a test's figure, never this
+#: host's): what its last release left it at
+_READS_BASE = 256 << 20
+
+#: how much more :func:`copies_rows` has its worker read after a job asked to grow it: past
+#: ``shared_arrow._HAND_BACK_PAST`` (16 MiB), so the worker releases in place after that job, before it answers
+_READS_GROWN = 32 << 20
+
+
+class _ReadsGrown:
+    """whether the worker reads as grown (:func:`copies_rows`) until its next full collection, and how many full
+    collections ended a growth: each the release in place after a job (``shared_arrow._release_private``), the one
+    full collection between a grown job's end and its answer."""
+
+    def __init__(self) -> None:
+        self.grown = False
+        self.releases = 0
+        self.installed = False
+        #: how long each release in place takes past its own work, seconds (:func:`slows_release`)
+        self.slow = 0.0
+
+    def private_bytes(self) -> int:
+        """the worker's private bytes as its pool reads them (``shared_arrow.private_bytes``, replaced in the worker).
+
+        :return: bytes
+        :rtype: int
+        """
+        return _READS_BASE + (_READS_GROWN if self.grown else 0)
+
+    def collecting(self, phase: str, info: dict[str, int]) -> None:
+        """a full collection starting lets the growth go: the release in place handed it back.
+
+        :param phase: ``start`` or ``stop``
+        :ptype phase: str
+        :param info: the collection's generation among it
+        :ptype info: dict[str, int]
+        :return: nothing
+        :rtype: None
+        """
+        if phase == "start" and info["generation"] == 2 and self.grown:
+            self.grown = False
+            self.releases += 1
+            if self.slow:
+                time.sleep(self.slow)
+
+
+#: this worker's :class:`_ReadsGrown`
+_GROWN = _ReadsGrown()
+
+
+def holds_start_heap(objects: int) -> None:
+    """a pool's initializer: make and keep about ``objects`` tracked objects for the worker's life, as the modules a
+    preloaded fork server imports give every worker it forks (a hub broker worker held ~755,000 tracked objects).
+
+    :param objects: how many tracked objects, about (:class:`_Held` makes three)
+    :ptype objects: int
+    :return: nothing
+    :rtype: None
+    """
+    _START_HEAP.extend(_Held(index) for index in range(objects // 3))
+
+
+def frozen_objects(context: JobContext) -> dict[str, int]:
+    """what this worker's collector leaves out (``gc.get_freeze_count``), and what it still walks.
+
+    :return: ``frozen`` and ``tracked``
+    :rtype: dict[str, int]
+    """
+    return {"frozen": gc.get_freeze_count(), "tracked": len(gc.get_objects())}
+
+
+def copies_rows(context: JobContext, rows: int, grow: bool) -> int:
+    """a copy's work, shaped like a hub broker's 12 MB copy: ``rows`` rows as Python dicts, written as JSON text, all
+    let go but its length; then, when ``grow``, the worker reads as grown past ``shared_arrow._HAND_BACK_PAST`` until
+    its next full collection, so it releases in place after this job, before its value goes back. Its private bytes are
+    the test's figures (:class:`_ReadsGrown`), never this host's, so the bare side never releases and the grown side
+    always does. The worker's ``private_bytes`` is replaced in the worker, never the test's process.
+
+    :param rows: the rows
+    :ptype rows: int
+    :param grow: whether the worker reads as grown after it
+    :ptype grow: bool
+    :return: the JSON text's length
+    :rtype: int
+    """
+    if not _GROWN.installed:
+        shared_arrow.private_bytes = _GROWN.private_bytes
+        gc.callbacks.append(_GROWN.collecting)
+        _GROWN.installed = True
+    records = [{"id": index, "name": f"row {index:07d}", "value": index * 0.5} for index in range(rows)]
+    text = json.dumps(records)
+    del records
+    _GROWN.grown = grow
+    return len(text)
+
+
+def slows_release(context: JobContext, seconds: float) -> None:
+    """make each later release in place after a grown :func:`copies_rows` take ``seconds`` more, as a large heap's full
+    collection does.
+
+    :param seconds: the added time
+    :ptype seconds: float
+    :return: nothing
+    :rtype: None
+    """
+    _GROWN.slow = seconds
+
+
+def releases_seen(context: JobContext) -> int:
+    """the full collections that ended a growth :func:`copies_rows` made: each a release in place.
+
+    :return: how many
+    :rtype: int
+    """
+    return _GROWN.releases

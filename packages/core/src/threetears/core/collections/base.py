@@ -76,7 +76,7 @@ from threetears.core.collections.delete_cascade import (
 )
 from threetears.core.collections.flush import FlushStrategy, WriteBuffer
 from threetears.core.ddl.tenant_moves import taken_moves
-from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, rows_with_tenants, schema_tenant
+from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, owner_reads, record_tenant, rows_with_tenants
 from threetears.core.collections.generation import (
     WRITE_GENERATION,
     WRITE_GENERATION_UNDECLARED,
@@ -117,6 +117,7 @@ from threetears.core.collections.l2_order import (
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import CoreConfig
 from threetears.core.entities.base import BaseEntity, derive_addressing_id
+from threetears.core.frozen_state import EMPTY, hashed_map, with_entry
 from threetears.core.exceptions import (
     L2LostError,
     ChangeLogKeyRefusedError,
@@ -128,12 +129,14 @@ from threetears.core.exceptions import (
     L2ScopeNotConfiguredError,
     L2WriteRefusedError,
     SchemaTenantUnknownError,
+    SplitTenancyError,
 )
 from threetears.nats.errors import KvError
 from threetears.observe import BuildOnce, contain, get_logger, set_span_attribute, slow_path, traced
 from threetears.observe.metrics import counter
 from threetears.core.eviction import HITS, MISSES, Declared, Policy, Tier, policies_declared
 from threetears.core.cache.l1_lru import L1_EVICTION_INFO
+from threetears.interfaces.errors import PicklesWhole
 
 if TYPE_CHECKING:
     # annotation-only: importing these eagerly would load the NATS client into
@@ -189,6 +192,62 @@ def _unnamed_schema_message(table: str) -> str:
     )
 
 
+#: a stand-in for the schema a table is kept in, to ask the key rule whether a class's reader reads its restored
+#: records: the answer does not depend on which schema (both keys are derived from the same one)
+_ANY_SCHEMA: Final = "any_schema"
+
+
+def _refuse_split_tenancy(name: str, table: str, own: Tenancy, declared: Tenancy, *, carries_epoch: bool) -> None:
+    """refuse, at class definition, a class whose tenancy and its ``TableSchema``'s key the table two ways.
+
+    WHERE EACH IS READ. ``cls.tenancy`` keys the class's live writes (``_with_tenants``, ``_record_rows``) and its
+    pod's reader (``tenancy_of_table`` -> ``PodTenants.keys_for``). ``TableSchema.tenancy`` is rendered into a table
+    carrying an epoch's restore declaration (``TableSchema._restore_comment``, read back by
+    ``table_restore._tenancy``), which the log restore and lost-write recovery key the table's changes by: the hub
+    imports no consumer's classes. The class takes the schema's when it declares none (``__init_subclass__``), so the
+    two are one declaration unless the class names its own. The schema is not derived from the class: its DDL is
+    rendered with no class at all (the hub creates a pod's tables from the SDK's ``epoch_table_schema``).
+
+    Refused: a class naming a tenancy its schema contradicts (kind or tenant column), and, over a table carrying an
+    epoch whose schema names none, a class tenancy whose reader would never read the restored records' key
+    (``owner_reads``): ``TENANT_BY_SCHEMA`` reads ``s-<schema>`` alone, restored on ``_all``. A class-only
+    ``no_tenant`` or tenant column over such a table is read on ``_all`` too, so it stays (the hub's platform tables).
+
+    :param name: the collection class's name
+    :ptype name: str
+    :param table: its ``TableSchema``'s table name
+    :ptype table: str
+    :param own: the class's tenancy, already taken from the schema where the class declared none
+    :ptype own: Tenancy
+    :param declared: its ``TableSchema``'s tenancy
+    :ptype declared: Tenancy
+    :param carries_epoch: the schema carries a row epoch, so its DDL writes a restore declaration
+    :ptype carries_epoch: bool
+    :return: nothing
+    :rtype: None
+    :raises SplitTenancyError: when the two would key the table's changes two ways
+    """
+    fix = (
+        f"declare the tenancy once, on the TableSchema ({table!r}: tenancy=...), and drop {name}.tenancy: the "
+        f"class reads its schema's, and the schema's is what the table's restore declaration records"
+    )
+    if declared.kind != "undeclared" and (own.kind, own.column) != (declared.kind, declared.column):
+        raise SplitTenancyError(
+            f"{name}.tenancy is {own!r} and its TableSchema {table!r} declares {declared!r}: its pod would "
+            f"read the table by one and its restored changes be keyed by the other. To fix it, {fix}"
+        )
+    if (
+        carries_epoch
+        and declared.kind == "undeclared"
+        and not owner_reads(_ANY_SCHEMA, own, record_tenant(_ANY_SCHEMA, declared))
+    ):
+        raise SplitTenancyError(
+            f"{name}.tenancy is {own!r} and its TableSchema {table!r}, which carries an epoch, declares "
+            f"none: its restore declaration names no tenancy, so a log restore and lost-write recovery key its "
+            f"changes _all, a key its pod never reads. To fix it, {fix}"
+        )
+
+
 def _note_undeclared_tenancy(table: str) -> None:
     """count one change record of a table with no tenancy declaration, and WARN once for the table.
 
@@ -219,7 +278,7 @@ def _warn_undeclared_tenancy(table: str) -> bool:
 _REFUSED_CHANGE_LOG_SAID: BuildOnce[str, bool] = BuildOnce()
 
 
-class PrefixNotLeadingError(ValueError):
+class PrefixNotLeadingError(PicklesWhole, ValueError):
     """a slice clear named a key prefix that does not lead the table's key (an older writer's partition): refused,
     never walked (decision 34 of ``docs/design-pod-delta-files.md``: old and new versions never run side by side, so no
     writer names one). L1 has no index to read such a prefix by; walking every key it holds was a whole read.
@@ -452,7 +511,11 @@ def _reach_kw(reach: WholeReach | None) -> dict[str, Any]:
     """
     if reach is None:
         return {}
-    return {"prefixes": [dict(prefix) for prefix in reach.prefixes] or None, "reason": reach.reason}
+    named: dict[str, Any] = {"prefixes": [dict(prefix) for prefix in reach.prefixes] or None, "reason": reach.reason}
+    if reach.copy_prefixes:
+        # only when named: the record's key prefixes dropped from the copy only (EpochChange.copy_prefixes)
+        named["copy_prefixes"] = [dict(prefix) for prefix in reach.copy_prefixes]
+    return named
 
 
 def _unadvanced_absence_error(table_name: str) -> GenerationUnavailableError:
@@ -722,7 +785,9 @@ class BaseCollection(ABC, Generic[EntityT]):
     #: which tenant this table's change records belong to (:mod:`threetears.core.tenancy`):
     #: an agent-schema table's schema, a platform table's declared tenant column, or none (platform-wide,
     #: with its reason). A tenant column joins :attr:`invalidation_columns`, so every record and change
-    #: note carries it. Undeclared, records go on ``_all`` and the collection census lists the table.
+    #: note carries it. Undeclared, records go on ``_all`` and the collection census lists the table. A class over a
+    #: ``TableSchema`` reads it from there; one that also names its own is refused unless the two key the table alike
+    #: (:class:`~threetears.core.exceptions.SplitTenancyError`).
     tenancy: ClassVar[Tenancy] = TENANCY_UNDECLARED
 
     #: Each foreign key that points at this table with ``ON DELETE CASCADE`` or ``ON DELETE SET
@@ -770,6 +835,8 @@ class BaseCollection(ABC, Generic[EntityT]):
             :attr:`negative_cache_max_entries` is under one, or :attr:`write_generation` is not
             one of the three declarations, or opts out while :attr:`negative_cache_max_age` is
             set, or :attr:`invalidation_columns` is not a tuple of column names
+        :raises SplitTenancyError: when :attr:`tenancy` and its ``TableSchema``'s would key the table's changes two
+            ways (:func:`_refuse_split_tenancy`)
         """
         super().__init_subclass__(**kwargs)
         # the switch is the table's declaration (TableSchema.write_generation): a class over a
@@ -787,9 +854,18 @@ class BaseCollection(ABC, Generic[EntityT]):
             cls.write_generation = described
         declared_tenancy = getattr(schema, "tenancy", None)
         if isinstance(declared_tenancy, Tenancy) and cls.tenancy.kind == "undeclared":
+            # one declaration: the class reads its schema's, as it reads write_generation
             cls.tenancy = declared_tenancy
         if not isinstance(cls.tenancy, Tenancy):
             raise TypeError(f"{cls.__name__}.tenancy must be a Tenancy; got {cls.tenancy!r}")
+        if isinstance(declared_tenancy, Tenancy):
+            _refuse_split_tenancy(
+                cls.__name__,
+                str(getattr(schema, "name", "?")),
+                cls.tenancy,
+                declared_tenancy,
+                carries_epoch=getattr(schema, "row_epoch", None) is not None,
+            )
         schema_columns = getattr(schema, "invalidation_columns", ())
         if isinstance(schema_columns, tuple) and isinstance(cls.invalidation_columns, tuple):
             if getattr(schema, "row_epoch", None) is not None:
@@ -911,8 +987,8 @@ class BaseCollection(ABC, Generic[EntityT]):
 
     #: this process's L1 for the table, as the registry bound it; ``None`` when it caches nowhere
     _l1: Any
-    #: called with a row's key whenever the row changes in, or leaves, this collection's L1
-    _l1_change_listeners: list[Callable[[Any], None]]
+    #: called with a row's key whenever the row changes in, or leaves, this collection's L1; replaced whole
+    _l1_change_listeners: tuple[Callable[[Any], None], ...]
 
     def __init__(
         self,
@@ -947,7 +1023,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         self._flush_tables = frozenset(t.strip() for t in config.collection_flush_tables.split(",") if t.strip())
         # Resolve L1 and L3 from registry
         self._l1 = registry.get_l1_backend(self.table_name) if type(self).caches_in_l1 else None
-        self._l1_change_listeners = []
+        self._l1_change_listeners = ()
         self.l3_pool = registry.get_l3_pool(self.table_name)
         # the generation this pod last saw its table's markers under; a read that sees another
         # drops every marker recorded under an older one
@@ -1836,7 +1912,12 @@ class BaseCollection(ABC, Generic[EntityT]):
             return None
         try:
             token = await advance_for_write(
-                source, self.table_name, self._with_tenants(changed), schema=self._l3_schema_named(), **_reach_kw(reach)
+                source,
+                self.table_name,
+                self._with_tenants(changed),
+                schema=self._l3_schema_named(),
+                tenancy=self._own_tenancy(),
+                **_reach_kw(reach),
             )
             if token is None:
                 # a source that advanced nothing (a pod whose broker names no generation for the
@@ -1911,6 +1992,21 @@ class BaseCollection(ABC, Generic[EntityT]):
             _note_undeclared_tenancy(self.table_name)
         return rows_with_tenants(self.tenancy, changed)
 
+    def _own_tenancy(self) -> Tenancy | None:
+        """the tenancy this collection's own advance keys its records by: its class's declaration, never a lookup.
+
+        WHY: the registry lookup (:func:`~threetears.core.collections.generation.tenancy_of_table`) finds a
+        declaration by the name a class gives its table, and an instance may be bound to another: the hub's audit
+        collection declares ``platform_audit.audit_events`` and each instance writes ``<schema>_audit.audit_events``,
+        answering ``audit_events``. Asked by the bound name, the lookup found no class, took its undeclared fallback
+        and reported the table undeclared (once a process on the hub, 2026-12-09), a fallback that becomes a refusal.
+        The collection holds its own declaration; the lookup is only for a writer that holds none.
+
+        :return: the class's tenancy; ``None`` when it declares none, for the lookup (and its report) as before
+        :rtype: Tenancy | None
+        """
+        return None if self.tenancy.kind == "undeclared" else self.tenancy
+
     def _l3_schema_named(self) -> str | None:
         """the schema this collection's L3 writes land in, as its registry names it (``set_l3_schema``).
 
@@ -1940,7 +2036,8 @@ class BaseCollection(ABC, Generic[EntityT]):
         if schema is None:
             raise SchemaTenantUnknownError(_unnamed_schema_message(self.table_name))
         return [
-            row if row.tenant is not None else row.model_copy(update={"tenant": schema_tenant(schema)}) for row in rows
+            row if row.tenant is not None else row.model_copy(update={"tenant": record_tenant(schema, self.tenancy)})
+            for row in rows
         ]
 
     def _refuse_an_unnamed_schema(self) -> None:
@@ -2014,7 +2111,12 @@ class BaseCollection(ABC, Generic[EntityT]):
         rows = 1 if changed is None else len(changed)
         try:
             token = await advance_for_write(
-                source, self.table_name, self._with_tenants(changed), schema=self._l3_schema_named(), **_reach_kw(reach)
+                source,
+                self.table_name,
+                self._with_tenants(changed),
+                schema=self._l3_schema_named(),
+                tenancy=self._own_tenancy(),
+                **_reach_kw(reach),
             )
         except GenerationNotCommittedError as exc:
             # the commit did not land (a rolled-back transaction settling): nothing to advance
@@ -3100,12 +3202,15 @@ class BaseCollection(ABC, Generic[EntityT]):
         :return: a call that removes the listener
         :rtype: Callable[[], None]
         """
-        listeners = self.__dict__.setdefault("_l1_change_listeners", [])
-        listeners.append(listener)
+        # replaced whole, never changed in place: a change being heard walks the tuple it read, whatever is added or
+        # removed meanwhile (an instance a harness assembled without running __init__ starts with none)
+        self.__dict__["_l1_change_listeners"] = (*self.__dict__.get("_l1_change_listeners", ()), listener)
 
         def remove() -> None:
-            if listener in listeners:
-                listeners.remove(listener)
+            held: tuple[Callable[[Any], None], ...] = self.__dict__.get("_l1_change_listeners", ())
+            if listener in held:
+                at = held.index(listener)
+                self.__dict__["_l1_change_listeners"] = held[:at] + held[at + 1 :]
 
         return remove
 
@@ -3270,6 +3375,22 @@ class BaseCollection(ABC, Generic[EntityT]):
         lookup = await self._l2_lookup(entity_id)
         return lookup.row
 
+    def _l2_access_key(self, entity_id: Any) -> str:
+        """this pod's scoped L2 key for ``entity_id``, for a read or write of it: the one way to it.
+
+        Every read and write of a collection's scoped L2 key takes its key from here, and only
+        :meth:`delete_l2_entry` (the eviction) builds one with :meth:`l2_key` directly -- enforced by
+        ``test_scoped_l2_key_choke_point``. Whatever must hold before any L2 access of a key is added here once, and
+        every caller has it by construction.
+
+        :param entity_id: pk value (single-pk) or tuple of pk values in declared order
+        :ptype entity_id: Any
+        :return: the key
+        :rtype: str
+        :raises L2ScopeNotConfiguredError: if this collection's registry carries no scope
+        """
+        return self.l2_key(entity_id)
+
     async def _l2_lookup(self, entity_id: Any, *, distrust_row: bool = False) -> _L2Lookup:
         """read one L2 entry and classify it: live row, fresh absent-marker, or neither.
 
@@ -3290,7 +3411,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             kv = await self._ensure_kv()
             if kv is None:
                 return empty
-            key = self.l2_key(entity_id)
+            key = self._l2_access_key(entity_id)
             # the key's LATEST message, a deletion marker included: its revision is what lets a
             # replacement -- an absent-marker, or a row seeded from L3 -- land only if nothing has
             # happened to the key since this read, where a create would also land over a write
@@ -3522,7 +3643,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             kv = await self._ensure_kv()
             if kv is None:
                 return False
-            key = self.l2_key(entity_id)
+            key = self._l2_access_key(entity_id)
             value = self.encode_l2_entry(data)
             lifetime = self._l2_entry_lifetime(data)
             # the keyword is sent only when this table declares an expiry, so the call a
@@ -3607,7 +3728,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             kv = await self._ensure_kv()
             if kv is None:
                 return False
-            return await kv.delete(key=self.l2_key(entity_id))
+            return await kv.delete(key=self._l2_access_key(entity_id))
         except KvError as exc:
             degrade_l2(
                 exc,
@@ -3645,7 +3766,12 @@ class BaseCollection(ABC, Generic[EntityT]):
         access, which ``SLF`` forbids repo-wide and which the underscore contract says to fix by
         promoting the api rather than exempting the caller.
 
-        **Presence-gated, and that gate is load-bearing.** A JetStream KV delete is a publish of
+        **Presence-gated, and that gate is load-bearing.** The delete after the probe is unfenced on
+        purpose: a write landing between the two is either a seed read from L3 before the change's
+        commit (stale; fenced, it stood until the key next changed) or this pod's own write-behind
+        save (fresh; deleted, the next read is late until its commit evicts again). The eviction
+        cannot tell them apart, and late heals where stale does not (boundary review 2026-12-20).
+        A JetStream KV delete is a publish of
         a delete-marker message and happens UNCONDITIONALLY -- deleting an absent key still
         writes a marker. Ungated, every broadcast would write one marker per receiver for every
         entity that receiver never cached, into a memory-storage bucket with ``history=1``,
@@ -3691,9 +3817,11 @@ class BaseCollection(ABC, Generic[EntityT]):
             kv = await self._ensure_kv()
             if kv is None:
                 return False
+            # the one place a scoped key is built without _l2_access_key: the eviction itself
             key = self.l2_key(entity_id)
             if await kv.get(key=key) is None:
                 return False
+            # unfenced: a write landing since the probe may be a stale seed, and must go (docstring above)
             return await kv.delete(key=key)
         except KvError as exc:
             degrade_l2(
@@ -3811,7 +3939,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         try:
             kv = await self._ensure_kv()
             if kv is not None:
-                _, latest = await kv.get_latest(key=self.l2_key(entity_id))
+                _, latest = await kv.get_latest(key=self._l2_access_key(entity_id))
                 moved = latest != revision
         except KvError as exc:
             degrade_l2(
@@ -3937,7 +4065,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         try:
             kv = await self._ensure_kv()
             if kv is not None:
-                await kv.delete(key=self.l2_key(entity_id), revision=revision)
+                await kv.delete(key=self._l2_access_key(entity_id), revision=revision)
         except KvError as exc:
             degrade_l2(
                 exc,
@@ -3994,10 +4122,22 @@ class BaseCollection(ABC, Generic[EntityT]):
             return len(keys)
         self.__dict__["_l1_drops_in_flight"] = self._l1_drops_running + 1
         task = loop.create_task(self._drop_l1_table_on_a_thread(l1))
-        drops: set[asyncio.Task[int]] = self.__dict__.setdefault("_l1_drop_tasks", set())
-        drops.add(task)
-        task.add_done_callback(drops.discard)
+        # replaced whole, never changed in place: table_drops_settled gathers the snapshot it read
+        held: frozenset[asyncio.Task[int]] = self.__dict__.get("_l1_drop_tasks", frozenset())
+        self.__dict__["_l1_drop_tasks"] = held | frozenset((task,))
+        task.add_done_callback(self._forget_l1_drop)
         return None
+
+    def _forget_l1_drop(self, task: asyncio.Task[int]) -> None:
+        """a finished table drop leaves the running ones (:meth:`drop_cached_table`'s done callback).
+
+        :param task: the drop that finished
+        :ptype task: asyncio.Task[int]
+        :return: nothing
+        :rtype: None
+        """
+        held: frozenset[asyncio.Task[int]] = self.__dict__.get("_l1_drop_tasks", frozenset())
+        self.__dict__["_l1_drop_tasks"] = held - frozenset((task,))
 
     async def drop_cached_prefixes(self, prefixes: Sequence[Mapping[str, str]]) -> int:
         """drop from this process's caches every row under each of ``prefixes``, and no other: the keyed form of
@@ -4046,12 +4186,17 @@ class BaseCollection(ABC, Generic[EntityT]):
         if not positioned:
             return 0
         seq = self._next_l2_drop()
-        # each prefix's shape (its key positions) onto its values, each onto the drop that distrusted it last
-        distrusted: dict[tuple[int, ...], dict[tuple[str, ...], int]] = self.__dict__.setdefault(
-            "_l2_distrusted_prefixes", {}
+        # each prefix's shape (its key positions) onto its values, each onto the drop that distrusted it last; replaced
+        # whole, never changed in place, so a read checking it mid-change sees one snapshot. A shape's values grow
+        # with the prefixes dropped since the table's last drop, so each is a HashedMap: a prefix added costs log n
+        distrusted: Mapping[tuple[int, ...], Mapping[tuple[str, ...], int]] = self.__dict__.get(
+            "_l2_distrusted_prefixes", EMPTY
         )
         for at in positioned:
-            distrusted.setdefault(tuple(index for index, _ in at), {})[tuple(value for _, value in at)] = seq
+            shape = tuple(index for index, _ in at)
+            values = with_entry(distrusted.get(shape, hashed_map()), tuple(value for _, value in at), seq)
+            distrusted = with_entry(distrusted, shape, values)
+        self.__dict__["_l2_distrusted_prefixes"] = distrusted
         l1 = self._l1_holding_table()
         if l1 is None:
             return 0
@@ -4134,7 +4279,9 @@ class BaseCollection(ABC, Generic[EntityT]):
         :return: each shape, onto its prefixes' count; empty when none is distrusted
         :rtype: dict[tuple[int, ...], int]
         """
-        distrusted: dict[tuple[int, ...], dict[tuple[str, ...], int]] = self.__dict__.get("_l2_distrusted_prefixes", {})
+        distrusted: Mapping[tuple[int, ...], Mapping[tuple[str, ...], int]] = self.__dict__.get(
+            "_l2_distrusted_prefixes", EMPTY
+        )
         return {shape: len(values) for shape, values in distrusted.items()}
 
     def _dropped_prefix_at(self, key: tuple[str, ...]) -> int:
@@ -4146,7 +4293,9 @@ class BaseCollection(ABC, Generic[EntityT]):
         :return: that drop's sequence; 0 when none holds it
         :rtype: int
         """
-        distrusted: dict[tuple[int, ...], dict[tuple[str, ...], int]] = self.__dict__.get("_l2_distrusted_prefixes", {})
+        distrusted: Mapping[tuple[int, ...], Mapping[tuple[str, ...], int]] = self.__dict__.get(
+            "_l2_distrusted_prefixes", EMPTY
+        )
         latest = 0
         for shape, values in distrusted.items():
             if shape[-1] < len(key):
@@ -4268,7 +4417,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         try:
             kv = await self._ensure_kv()
             if kv is not None:
-                key = self.l2_key(entity_id)
+                key = self._l2_access_key(entity_id)
                 payload = self.encode_l2_entry(stored)
                 lifetime = self._l2_entry_lifetime(stored)
                 timed = {} if lifetime is None else {"ttl": lifetime}
@@ -4972,7 +5121,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         :raises ConcurrentModificationError: when the fence does not match the row L2 holds
         :raises KvError: when L2 cannot be read
         """
-        prior, revision = await kv.get_latest(key=self.l2_key(entity_id))
+        prior, revision = await kv.get_latest(key=self._l2_access_key(entity_id))
         if original_timestamp is not None:
             held = None if prior is None else self._decode_l2_value(prior)
             if not isinstance(held, dict) or held.get("date_updated") != original_timestamp:
@@ -4994,7 +5143,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             L2 refused it (counted; the saver applies the commit from its record)
         :rtype: int | None
         """
-        key = self.l2_key(entity_id)
+        key = self._l2_access_key(entity_id)
         try:
             if value is None:
                 if not await kv.delete(key=key, revision=revision):
@@ -5173,7 +5322,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             raise
         bump = _Bump(token=token, rows=1)
         if won is None:
-            _, latest = await kv.get_latest(key=self.l2_key(entity_id))
+            _, latest = await kv.get_latest(key=self._l2_access_key(entity_id))
             if latest != revision:
                 # another write of the key was applied first: L2 keeps it, and the saver carries it
                 await self._announce_row(entity_id, l2_key_current=True, bump=bump, row=data)
@@ -5670,7 +5819,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             try:
                 kv = await self._ensure_kv()
                 if kv is not None:
-                    _, revision = await kv.get_latest(key=self.l2_key(entity_id))
+                    _, revision = await kv.get_latest(key=self._l2_access_key(entity_id))
                     before = _L2BeforeWrite(fenced=True, revision=revision)
             except KvError as exc:
                 before = _L2BeforeWrite(fenced=True, revision=None)
@@ -5759,7 +5908,8 @@ class BaseCollection(ABC, Generic[EntityT]):
                 lifetime = self._l2_entry_lifetime(data)
                 timed = {} if lifetime is None else {"ttl": lifetime}
                 written = (
-                    await kv.update(key=self.l2_key(entity_id), value=payload, revision=revision, **timed) is not None
+                    await kv.update(key=self._l2_access_key(entity_id), value=payload, revision=revision, **timed)
+                    is not None
                 )
         except KvError as exc:
             degrade_l2(
@@ -5893,7 +6043,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         try:
             kv = await self._ensure_kv()
             if kv is not None:
-                raw, revision = await kv.get_latest(key=self.l2_key(entity_id))
+                raw, revision = await kv.get_latest(key=self._l2_access_key(entity_id))
                 # an entry of another shape (l2_shape) is no live value: the refresh replaces it
                 result = (raw is not None and raw.startswith(self._l2_shape_header), revision)
         except KvError as exc:
@@ -6369,7 +6519,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         if ordered:
             self._refuse_unfenceable_cas()
 
-        key = self.l2_key(entity_id)
+        key = self._l2_access_key(entity_id)
         # read once, BEFORE any write: a bucket recreated after this read can only make the order
         # computed from it too low, never too high -- and the won write re-reads it to catch that.
         epoch = await self._l2_epoch(kv) if ordered else None

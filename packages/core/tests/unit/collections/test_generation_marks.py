@@ -7,7 +7,8 @@ The contract this pins:
 - an advance is accounted for when every row message of it has been heard, in any order, and the
   mark moves only across advances heard in full with none skipped;
 - a generation the mark has not reached, under the mark's incarnation, is a missed broadcast;
-- a generation under another incarnation is a replaced store, whatever its count;
+- a generation under another incarnation is a replaced store, whatever its count; a walk by count between a mark
+  and a generation of different incarnations reads none of either's epochs and answers incomplete;
 - a pod's own advances need no broadcast;
 - a table nobody follows records nothing.
 """
@@ -18,6 +19,7 @@ import asyncio
 
 import pytest
 
+from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count
 from threetears.core.collections.generation import (
     GenerationMarks,
     GenerationVerdict,
@@ -156,6 +158,45 @@ class TestAnotherIncarnationIsAReplacedStore:
         assert _settle(marks, _TABLE, "opaque-2") is GenerationVerdict.REPLACED
 
 
+class _CountedLog:
+    """a log numbering one table's epochs one apart, under any incarnation: what it was asked, and what it holds."""
+
+    def __init__(self, held: set[str]) -> None:
+        self.held = held
+        self.asked: list[str] = []
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        self.asked.append(token)
+        return EpochChange(table=table_name, token=token, keys_unknown=True) if token in self.held else None
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        return await walk_by_count(self, table_name, after, upto)
+
+
+class TestAWalkByCountStaysInItsIncarnation:
+    async def test_a_mark_and_a_generation_of_different_incarnations_read_nothing_and_are_incomplete(self) -> None:
+        """Flips if a walk by count reads the mark's incarnation up to the count of a generation of another: before,
+        ``inc-a:3`` to ``inc-b:5`` read ``inc-a:4`` and ``inc-a:5`` and answered complete, so a follower took the old
+        log's epochs as the new log's and caught up past epochs of the new log it never read."""
+        log = _CountedLog({"inc-a:4", "inc-a:5", "inc-b:4", "inc-b:5"})
+        walk = await walk_by_count(log, _TABLE, "inc-a:3", "inc-b:5")
+        assert not walk.complete and walk.changes == () and walk.first_missing == "inc-b:5"
+        assert log.asked == []
+
+    async def test_a_mark_or_a_generation_that_is_no_token_reads_nothing_and_is_incomplete(self) -> None:
+        log = _CountedLog({"inc-a:4"})
+        for after, upto in (("inc-a:3", "inc-a:x"), ("opaque", "inc-a:4")):
+            walk = await walk_by_count(log, _TABLE, after, upto)
+            assert not walk.complete and walk.changes == () and walk.first_missing == upto
+        assert log.asked == []
+
+    async def test_one_incarnation_is_walked_count_by_count(self) -> None:
+        log = _CountedLog({"inc-a:4", "inc-a:6"})
+        walk = await walk_by_count(log, _TABLE, "inc-a:3", "inc-a:6")
+        assert [change.token for change in walk.changes] == ["inc-a:4", "inc-a:6"]
+        assert not walk.complete and walk.first_missing == "inc-a:5" and log.asked == ["inc-a:4", "inc-a:5", "inc-a:6"]
+
+
 class TestWhatIsNotFollowedCostsNothing:
     def test_hearing_a_table_nobody_follows_records_nothing(self) -> None:
         marks = GenerationMarks()
@@ -278,3 +319,82 @@ class TestManyWaitingAdvancesHeardInOneTurn:
         assert marks.pending(_TABLE) == ()
         assert marks.heard_in_full(_TABLE, "inc:4001")
         assert marks.judge(_TABLE, "inc:4001") is GenerationVerdict.CURRENT
+
+
+class TestAMarkAtItsDataFollowsTheTablesRecordsNotTheLogsHead:
+    """owner's ruling 2026-12-15: where the data stands (``held``) is the table's newest record at or before the walk's
+    mark (``recorded``), so two pods holding the same rows hold the same mark whatever head each vouched to; only a
+    record of the table moves it."""
+
+    def test_a_quiet_move_moves_the_walk_and_leaves_the_data_where_it_stood(self) -> None:
+        marks = _followed("inc:5")
+        marks.vouch(_TABLE, "inc:9")
+        assert marks.recorded(_TABLE) == "inc:9", "the walk stays inside the log's retention"
+        assert marks.held(_TABLE) == "inc:5"
+        assert marks.judge(_TABLE, "inc:5") is GenerationVerdict.CURRENT
+
+    def test_two_marks_vouched_to_different_heads_over_the_same_records_hold_the_same_data(self) -> None:
+        early, late = _followed("inc:5"), _followed("inc:5")
+        early.vouch(_TABLE, "inc:6")
+        late.vouch(_TABLE, "inc:8")
+        late.vouch(_TABLE, "inc:30")
+        assert early.recorded(_TABLE) != late.recorded(_TABLE)
+        assert early.held(_TABLE) == late.held(_TABLE) == "inc:5"
+
+    def test_a_record_heard_applied_or_walked_moves_the_data(self) -> None:
+        marks = _followed("inc:5")
+        marks.vouch(_TABLE, "inc:9")
+        marks.hear(_TABLE, "inc:10", 1)
+        assert marks.held(_TABLE) == "inc:10", "heard in full and next: the mark moved onto the record"
+        marks.vouch(_TABLE, "inc:14")
+        marks.applied(_TABLE, "inc:17")
+        assert marks.held(_TABLE) == "inc:10", "waiting behind a gap: not accounted yet"
+        marks.advance_to(_TABLE, "inc:20")
+        assert marks.held(_TABLE) == "inc:20" == marks.recorded(_TABLE)
+
+    def test_a_vouch_past_records_applied_stands_at_the_newest_of_them(self) -> None:
+        marks = _followed("inc:5")
+        marks.applied(_TABLE, "inc:7")
+        marks.applied(_TABLE, "inc:11")
+        marks.vouch(_TABLE, "inc:15")
+        assert marks.recorded(_TABLE) == "inc:15"
+        assert marks.held(_TABLE) == "inc:11"
+
+    def test_an_older_mark_of_the_walk_is_read_at_the_data_it_stood_at(self) -> None:
+        marks = _followed("inc:5")
+        marks.vouch(_TABLE, "inc:9")
+        marks.advance_to(_TABLE, "inc:12")
+        marks.vouch(_TABLE, "inc:20")
+        assert marks.held_at(_TABLE, "inc:7") == "inc:5", "a stamp taken before the record 12: at 5"
+        assert marks.held_at(_TABLE, "inc:9") == "inc:5"
+        assert marks.held_at(_TABLE, "inc:12") == "inc:12"
+        assert marks.held_at(_TABLE, "inc:18") == "inc:12"
+        assert marks.held_at(_TABLE, "other:9") == "other:9", "another log's mark is its own"
+        assert marks.held_at(_TABLE, None) is None
+
+    def test_an_adopted_floor_stands_at_the_tables_newest_record_once_read(self) -> None:
+        marks = GenerationMarks()
+        marks.follow(_TABLE)
+        marks.adopt_generation(_TABLE, "inc:40")  # a full's or a checkpoint's floor: a vouched position
+        marks.vouch(_TABLE, "inc:44")
+        assert marks.held(_TABLE) == "inc:40", "not known yet: it stays at the floor, never with the head"
+        marks.saw_newest(_TABLE, "inc:33")
+        assert marks.held(_TABLE) == "inc:33"
+        assert marks.held_at(_TABLE, "inc:40") == "inc:33", "the floor the copy's change was stamped at too"
+        marks.saw_newest(_TABLE, "inc:30")
+        assert marks.held(_TABLE) == "inc:33", "a record known is never lowered by an older read"
+
+    def test_a_read_naming_no_record_says_nothing_of_the_data(self) -> None:
+        marks = GenerationMarks()
+        marks.follow(_TABLE)
+        marks.adopt_generation(_TABLE, "inc:40")
+        marks.saw_newest(_TABLE, "inc:0")
+        marks.saw_newest(_TABLE, "inc:41")
+        assert marks.held(_TABLE) == "inc:40"
+
+    def test_a_new_log_forgets_the_old_ones_stretches(self) -> None:
+        marks = _followed("inc:5")
+        marks.vouch(_TABLE, "inc:9")
+        assert marks.continue_under(_TABLE, "inc", "new", 1)
+        assert marks.held(_TABLE) == "new:0" == marks.recorded(_TABLE)
+        assert marks.held_at(_TABLE, "inc:9") == "inc:9"

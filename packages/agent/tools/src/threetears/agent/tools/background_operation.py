@@ -113,6 +113,7 @@ __all__ = [
     "OperationStatusTool",
     "RecordedOutcome",
     "RequestOperationTool",
+    "RunEnded",
     "RunningElsewhere",
     "SharedOutcome",
     "SharedProgress",
@@ -154,6 +155,22 @@ _ENDED_RUN_IDS: Final = 16
 #: how many times a write of the shared outcome is tried again after another replica's write beat it
 _DEFAULT_PUBLISH_ATTEMPTS: Final = 8
 
+#: the most bytes one shared outcome record holds (:class:`SharedOutcome`). WHY: the record lives in the platform's
+#: shared ``leases`` bucket, which the hub bounds at 1 MiB with ``discard: new`` -- a full bucket refuses every NEW key,
+#: every lease acquire and cut claim included, on every pod. A record held a run's whole rendered result, and a drain's
+#: result grows with the units it ran (the reports' load renders every refresh it made, each with a report per table),
+#: so one record had no bound: on cobalt dev the bucket swung 687,009 <-> 974,180 bytes (93% of its bound) and refused
+#: writes "maximum bytes exceeded" (2026-12-11). A lease envelope is ~140 bytes and the bucket is sized for ~4k of them;
+#: 4 KiB is the size of ~30 envelopes, so a pod with a handful of operations takes well under 1% of the bucket with
+#: its records. A record over it keeps everything but its result, which is replaced by a note of its size: the replica
+#: that ran it reports the whole result from its own memory, and its log has it.
+_OUTCOME_RECORD_MAX_BYTES: Final = 4096
+
+#: the most characters of a failed run's reason (``<ExceptionType>: <message>``) the shared record keeps. WHY: an
+#: exception's message has no bound (a driver error quoting its statement, a group of errors); the record says the
+#: reason's type and its start, the replica's own status and its log keep it whole
+_RECORDED_ERROR_CHARS: Final = 512
+
 #: what both tools answer before the pod has built the operation
 _NOT_READY: Final = "the pod is not ready to run this yet (its storage is still being reached); try again shortly"
 
@@ -184,6 +201,40 @@ class OperationOutcome(Generic[ResultT]):
         :rtype: bool
         """
         return self.error is None
+
+
+#: the ways a run that returned can say it ended (:class:`RunEnded`)
+_RUN_ENDINGS: Final = ("succeeded", "refused", "failed")
+
+
+@dataclass(frozen=True, slots=True)
+class RunEnded:
+    """how a run that returned (raised nothing) says it ended, as an operation's status tool reads it from the run's
+    result (``OperationStatusTool(ended=)``).
+
+    A run may return without raising and still not have done its work: a load every scope of which was refused, the
+    copy not ready for it. Said "succeeded", the status is wrong, not late. WHY (reports' prod, 2026-12-20): every LSF
+    load was refused (waiting for the writer's copy: not_ready on 51 states, 1,804 runs behind) while the load status
+    read "Ready" and "the last run succeeded". So a run's result says how it ended, and the tool words it so.
+
+    :ivar ended: ``succeeded`` (the work was done), ``refused`` (it returned without doing the work, and says why) or
+        ``failed`` (it returned a failure of its own rather than raising)
+    :ivar why: why it was refused or failed, said in the status line in place of the result; required for those
+    :raises ValueError: for another ending, or a refusal or failure with no why
+    """
+
+    ended: Literal["succeeded", "refused", "failed"]
+    why: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.ended not in _RUN_ENDINGS:
+            raise ValueError(f"a run ends {', '.join(_RUN_ENDINGS)}, not {self.ended!r}")
+        if self.ended != "succeeded" and not self.why:
+            raise ValueError(f"a run that {self.ended} says why")
+
+
+#: how the status line words each ending of the last run
+_ENDED_WORDS: Final = {"succeeded": "succeeded", "refused": "was refused", "failed": "failed"}
 
 
 @dataclass(frozen=True)
@@ -217,6 +268,11 @@ class SharedOutcome:
     read back is that JSON form, already rendered: give this the ``render_result`` the status tool
     is given, and the tool reports a run the same way whichever replica ran it. A result that does
     not encode makes :meth:`publish` raise, and the operation, which logs it, keeps its own outcome.
+
+    **A record is small, whatever the run.** The entry shares the platform's bounded ``leases`` bucket with every
+    lease, so it is at most :data:`_OUTCOME_RECORD_MAX_BYTES`: a failed run's reason is kept to its type and the start
+    of its message (512 characters), and a result whose record would be larger is replaced by a note of its size.
+    The replica that ran the run reports it whole from its own memory, and its log has it.
 
     **Which runs are recorded.** Every failed run, and every succeeded run whose result ``ran`` says
     did the work (every one, without ``ran``). A succeeded run that did nothing (another replica
@@ -322,6 +378,43 @@ class SharedOutcome:
             )
         return written
 
+    async def republish(self, outcome: OperationOutcome[Any]) -> bool:
+        """write a run the record already holds again, rendered as it stands now: same key, a later revision.
+
+        For a run whose result fills in after it ended (a measure it handed off and that finished later): the replica
+        that ran it writes it again, and a reader of the key, or a watch of it, gets the filled record. The run is
+        named by its id and its replica, never its time: only an entry that holds this very run (the same ``run_id``,
+        written by this replica) is replaced, by compare-and-swap on the revision read, so a later run's record,
+        another replica's, or one written since by a newer run is never overwritten. A run with no id, or one the
+        record does not hold (its first write did not land, or a newer run replaced it), is refused: nothing is
+        written, and the status's own write of a newer run (:meth:`BackgroundOperation.status_across_replicas`) is
+        unchanged. The entry's form is :meth:`publish`'s, so a reader on older code reads it as before.
+
+        :param outcome: the run, as it ended; its result rendered again now
+        :ptype outcome: OperationOutcome[Any]
+        :return: True when the entry was written again; False when it does not hold this run, or every round lost
+            to another write
+        :rtype: bool
+        :raises TypeError: when the result does not encode as JSON
+        :raises ValueError: when the result does not encode as JSON, or a time is naive
+        """
+        written = False
+        if outcome.run_id is not None and self.records(outcome):
+            value = self._encoded(outcome)
+            bucket = await self._lease.bucket()
+            other = False
+            attempts = 0
+            while not written and not other and attempts < self._attempts:
+                attempts += 1
+                entry = await bucket.get_entry(key=self._key)
+                stored = None if entry is None else self._decoded(entry[0])
+                if entry is None or stored is None or not stored.own or stored.outcome.run_id != outcome.run_id:
+                    other = True
+                else:
+                    # only over the revision read: a run recorded since is another run, never replaced by this one
+                    written = await bucket.update(key=self._key, value=value, revision=entry[1]) is not None
+        return written
+
     async def read(self) -> RecordedOutcome | None:
         """the newest finished run recorded, by any replica.
 
@@ -345,16 +438,28 @@ class SharedOutcome:
         result: Any = outcome.result
         if result is not None and self._render_result is not None:
             result = self._render_result(result)
-        return serialize_to_json(
-            {
-                "replica": self.replica,
-                "started_at": outcome.started_at,
-                "finished_at": outcome.finished_at,
-                "result": result,
-                "error": outcome.error,
-                "run_id": outcome.run_id,
+        body = {
+            "replica": self.replica,
+            "started_at": outcome.started_at,
+            "finished_at": outcome.finished_at,
+            "result": result,
+            "error": _recorded_error(outcome.error),
+            "run_id": outcome.run_id,
+        }
+        value = serialize_to_json(body)
+        if len(value) > _OUTCOME_RECORD_MAX_BYTES:
+            # the shared bucket is bounded and shared with every lease: the record keeps the run, never a result of
+            # any size (_OUTCOME_RECORD_MAX_BYTES); a reader that predates this reads the note as the result
+            log.warning(
+                "the run's result is too large for the shared record; the record names its size instead",
+                extra={"extra_data": {"key": self._key, "bytes": len(value), "bound": _OUTCOME_RECORD_MAX_BYTES}},
+            )
+            body["result"] = {
+                "omitted": f"the result is {len(value)} bytes as JSON, over the shared record's "
+                f"{_OUTCOME_RECORD_MAX_BYTES}; replica {self.replica} reports it whole"
             }
-        )
+            value = serialize_to_json(body)
+        return value
 
     def _decoded(self, value: bytes) -> RecordedOutcome | None:
         """the run an entry's value holds.
@@ -783,6 +888,34 @@ class BackgroundOperation(Generic[ResultT]):
         if run_id is None:
             raise RuntimeError(f"{self._name}: a run was started or queued without an id")
         return started, run_id
+
+    async def republish(self, run_id: str) -> bool:
+        """write this replica's last run again to the shared record, its result rendered as it stands now.
+
+        For a result that fills in after its run ended (work the run handed off, which finishes later): the owner
+        calls this when it does, and the record every replica reports, and any watch of its key, gets the filled
+        value. Nothing is written unless ``run_id`` is this replica's last run, one the record holds
+        (:meth:`SharedOutcome.republish`): a run since ended here, or a newer run of any replica in the record, is
+        never replaced by an older one. A write that fails is logged, as a run's own write is.
+
+        :param run_id: the run's id (:attr:`run_id` while it ran)
+        :ptype run_id: str
+        :return: True when the record was written again
+        :rtype: bool
+        """
+        last = self._last
+        written = False
+        if self._shared is not None and last is not None and self._last_recordable and last.run_id == run_id:
+            try:
+                written = await self._shared.republish(last)
+            except Exception as exc:  # prawduct:allow prawduct/broad-except -- the run has ended and stays this replica's whatever the bucket's client or the caller's render_result raises; logged
+                contain(
+                    exc,
+                    log=log,
+                    what="the run's filled outcome could not be shared; its replica reports it",
+                    extra={"operation": self._name, "error": f"{type(exc).__name__}: {exc}"},
+                )
+        return written
 
     async def wait(self) -> None:
         """wait for the run in progress, if any, to end.
@@ -1439,6 +1572,12 @@ class OperationStatusTool(_OperationTool):
     ended. A pod whose operation shares its progress needs no ``progress`` to show a run's: it
     gives one only for what else the pod is doing.
 
+    **How the last run ended.** A run that raised ``failed``, with its error. One that returned ``succeeded``, with its
+    result, unless ``ended`` reads its result as refused or failed (:class:`RunEnded`): then it ``was refused`` or
+    ``failed``, with its why, and the answer's ``state`` says so too (``refused``, ``failed``) while no run is in
+    progress; with ``ended`` given, ``last.ended`` carries ``ended`` and ``why`` either way. WHY (reports' prod, 2026-12-20): every LSF load
+    was refused while the status read "the last run succeeded"; late is survivable, wrong is not.
+
     :param name: the tool's namespaced name (``<provider>.<noun>``)
     :ptype name: str
     :param description: the sentence a caller routes on
@@ -1454,6 +1593,12 @@ class OperationStatusTool(_OperationTool):
         may be a coroutine function, for a progress that asks what another replica is doing
         (:meth:`BackgroundOperation.running_elsewhere`)
     :ptype progress: Callable[[], dict[str, Any] | Awaitable[dict[str, Any]]] | None
+    :param ended: how a run that returned ended, read from its result as the answer carries it (``render_result``'s
+        JSON form, or the shared record's, so it reads alike whichever replica ran it; a record's result too large to
+        keep is a note of its size): a :class:`RunEnded`, or None for a run that says nothing (``succeeded``). None
+        reads every returned run as succeeded, as before. One that raises is contained and the run said failed, its
+        outcome unread: never succeeded on a guess
+    :ptype ended: Callable[[Any], RunEnded | None] | None
     :param version: the tool's version
     :ptype version: str
     """
@@ -1466,11 +1611,13 @@ class OperationStatusTool(_OperationTool):
         operation: Callable[[], BackgroundOperation[Any] | None],
         render_result: Callable[[Any], Any] | None = None,
         progress: Callable[[], dict[str, Any] | Awaitable[dict[str, Any]]] | None = None,
+        ended: Callable[[Any], RunEnded | None] | None = None,
         version: str = _DEFAULT_TOOL_VERSION,
     ) -> None:
         super().__init__(name=name, description=description, operation=operation, version=version)
         self._render_result = render_result
         self._progress = progress
+        self._ended = ended
 
     async def execute(self, **kwargs: Any) -> ToolResult:
         """refuse until the operation exists; then report it, its last run the newest of any replica's.
@@ -1580,6 +1727,15 @@ class OperationStatusTool(_OperationTool):
         :rtype: ToolResult
         """
         last = status["last"]
+        ending = None if last is None else self._ending(last)
+        if ending is not None and self._ended is not None:
+            # only for a caller that reads endings: an unchanged caller's answer is as it was, key for key
+            last["ended"] = {"ended": ending.ended, "why": ending.why}
+        if ending is not None:
+            if status["state"] == "succeeded":
+                # no run in progress here or elsewhere: the state is how the last run ended, never "succeeded" for one
+                # that was refused (the class's WHY)
+                status["state"] = ending.ended
         elsewhere = status.get("elsewhere")
         sentence = status["state"]
         if elsewhere is not None:
@@ -1594,12 +1750,48 @@ class OperationStatusTool(_OperationTool):
             status["progress"] = progress
             if progress.get("summary") and progress["summary"] != said:
                 sentence += f"; now: {progress['summary']}"
-        if last is not None:
-            ended = "failed" if last["error"] is not None else "succeeded"
-            detail = last["error"] if last["error"] is not None else last["result"]
+        if last is not None and ending is not None:
+            detail = last["result"] if ending.ended == "succeeded" else ending.why
             where = f", on another replica ({last['replica']})," if last.get("other_replica") else ""
-            sentence += f"; the last run{where} {ended} at {last['finished_at']}: {detail}"
+            sentence += f"; the last run{where} {_ENDED_WORDS[ending.ended]} at {last['finished_at']}: {detail}"
         return ToolResult(success=True, content=sentence, metadata=status)
+
+    def _ending(self, last: dict[str, Any]) -> RunEnded:
+        """how the last run ended: failed with its error when it raised; else as ``ended`` reads its result.
+
+        :param last: the last run, as the status carries it
+        :ptype last: dict[str, Any]
+        :return: the ending
+        :rtype: RunEnded
+        """
+        ending = RunEnded("succeeded")
+        if last["error"] is not None:
+            ending = RunEnded("failed", why=last["error"])
+        elif self._ended is not None:
+            try:
+                said = self._ended(last["result"])
+            except Exception as exc:  # prawduct:allow prawduct/broad-except -- the status must answer whatever the pod's reading of its result raises; logged, and the run said failed, never succeeded on a guess
+                contain(exc, log=log, what="how the last run ended could not be read from its result", level="error")
+                said = RunEnded("failed", why=f"its outcome could not be read ({type(exc).__name__}: {exc})")
+            if said is not None:
+                ending = said
+        return ending
+
+
+def _recorded_error(error: str | None) -> str | None:
+    """a failed run's reason as the shared record keeps it: its type and the start of its message, at most
+    :data:`_RECORDED_ERROR_CHARS` characters, saying when it was cut.
+
+    :param error: the reason, ``<ExceptionType>: <message>``; None for a run that succeeded
+    :ptype error: str | None
+    :return: the reason, cut to the bound when longer; None when there is none
+    :rtype: str | None
+    """
+    recorded = error
+    if error is not None and len(error) > _RECORDED_ERROR_CHARS:
+        said = f" [cut: {len(error)} characters; the replica's log has it whole]"
+        recorded = error[: _RECORDED_ERROR_CHARS - len(said)] + said
+    return recorded
 
 
 def _mark_error_seen(task: asyncio.Task[None]) -> None:

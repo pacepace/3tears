@@ -74,6 +74,6018 @@ stamped table's partial key written `col IS NOT NULL AND NOT gone`.
 **Consumers:** register these in place of hand-written copies; a consumer still on the pre-contract schema
 (`held_contract=False`) holds the indexes the contract step drops beside them until it applies the step.
 
+### evals: a name imported from the schema, kernel or host root loads only what it needs (#1567)
+
+**Changed:** `threetears.evals.schema`, `threetears.evals.kernel` and `threetears.evals.kernel.host` serve each name of
+`__all__` from its defining module on first read (PEP 562), as `threetears.evals` does, rather than importing every
+module they re-export. `from threetears.evals.kernel.host import ApparatusError` loads 4 evals modules where it loaded
+89, and `current_cell_identity` or `ExternalSpend` from the schema root 3 where it loaded 27; none of them loads pydantic.
+A host whose tool or config modules import one small name gains, in import time and in what a test cache keys those
+modules on. The package's own tests gain little: most need the stored models, which are one module.
+
+**Consumers:** import statements, the objects they give, `__all__` and the types a checker sees are unchanged. Three
+things differ for code that went around them. `dir()` and `vars()` on these roots do not list the names they serve: read
+`__all__`. A submodule is an attribute of its root (`schema.models`) only once something has imported it. And a name
+first read inside a running `freezegun` freeze has its module imported under the fake clock, where a pydantic model
+with a `datetime` field fails to build: import it at the top of the test module.
+
+### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
+
+**Changed:** the packages that serve names lazily (PEP 562: `threetears.core` and its `backends`, `collections`,
+`security` and `utils`, `threetears.nats`, `threetears.mcp`, `threetears.evals`, and
+`threetears.agent`'s `identity`, `intention`, `knowledge`, `memory` and `tools`) no longer define `__dir__`, so `dir()`
+lists the names a package holds and a lazily served one appears once it is first read. freezegun's start reads every
+name `dir()` lists of every loaded module, so each listed name was imported by whichever freeze read it first, under
+its fake clock.
+
+**Consumers:** imports, attribute access and `__all__` are unchanged. Code or tooling that read `dir()` to enumerate a
+package's public names (tab completion, introspection) sees a lazily served one only after it is read: read `__all__`. `threetears.mcp` lists its grant-store
+names only where its `grants` extra is installed.
+
+### models: a subscription chat model's class is built once a process (#1548)
+
+`create_subscription_chat` built a new pydantic subclass of `ClaudeCodeChatModel` on every call, about 0.3 s of CPU
+spent on the caller's event loop each time. The class is now built once a process, and it reads
+`claude_agent_sdk.ClaudeSDKClient` as each call opens its session rather than when it was built, so a client patched
+or swapped after a model was made is the one that model runs.
+
+### core: the loop-stall guard counts no time a turn spends in a module's first import
+
+`threetears.core.testing.loop_stall` takes the CPU a turn spends running an import that loads a module off that turn
+before judging it, and a stall it reports names the import seconds it left out. A first import is paid once a process
+by whichever test reaches the module first, so with lazy packages no longer resolved ahead of the tests, which test
+paid it depended on what ran before it: two integration tests stalled importing `threetears.langgraph.middleware`
+(`langchain.agents`, ~1.3 s cold) on slow runners. An import of a module already loaded is never taken off, nor
+one that raised, which runs again at every attempt.
+
+### core: `THREETEARS_CPUS` names the CPUs a process may use
+
+**Added:** `effective_cpu_count()` (`threetears.core.utils.cpu_quota`) reads `THREETEARS_CPUS`, a whole number of at
+least 1, before this process's own cgroup quota, and the cores the process may run on still bound it. It sizes
+DuckDB's threads, the process workers, pyarrow's pools and a tool pod's default executor, as the quota does. Set it
+where the cgroup is not the limit; testament's runners set it to 4, so no test reads the runner's cgroup file.
+
+**Consumers:** none unless the variable is set. A set value that is not a whole number of at least 1 (an empty one
+included) raises `ValueError` where the count is first read, at a tool pod's boot or a pool's first sizing.
+
+### search: the SearXNG notice says why an engine was unresponsive (#1559)
+
+**Changed:** `SearxngAdapter` keeps the reason SearXNG gives for each entry of `unresponsive_engines` (an
+`[engine, error]` pair, or an object with `error`/`reason`) and carries it into the notice and the adapter's warning
+log: `braveapi (access denied)`; an entry with no reason names the engine alone. The notice reads "searxng reported
+engines unresponsive, so this result set is narrower than the query: ..." instead of "searxng engines did not answer,
+...". Hosts that match on the old wording must match on the new one; no code in this repo does.
+
+## v0.100.1 -- 2026-12-20
+
+### core: a recreate's key work runs on a thread
+
+**Fixed.** `DeltaRecreator`'s recreate from L3 names a record's keys, filters a file's keys under its clears and drops,
+de-duplicates a bracket's noted keys and matches the keys L3 no longer holds on a thread, never on the event loop.
+Nothing for a consumer to do.
+
+- core: the stall guard caught the recreate holding the loop 0.255 s on a loaded runner (the v0.100.0 release run,
+  which therefore published nothing); its work grows with the change's keys. v0.100.0 was tagged and never released:
+  0.100.1 is the first release of the 0.100 line.
+
+### core: a table's delta file starts saving at its last write
+
+**Changed.** `SchemaBackedCollection.save_rows`, `save_arrow`, `delete_rows`, `delete_arrow` and `delete_prefixes` take
+`last=True` for a table's last write in a caller's transaction, and `CallerTransaction.record_rows`, `record_arrow`,
+`record_deletes` and `record_prefixes` take it from them: once that write has enrolled and recorded its keys, the
+table's delta file starts saving in its worker while the write's request (and any later one of the transaction) is in
+flight, and `CallerTransaction` waits for it before the COMMIT. Any later write, enrolment or record of the table in
+the transaction raises `ValueError` before anything is sent. A table never so marked saves at the end, as before, under
+the transaction's one write id. Nothing for a consumer to do; a writer that knows its tables' last writes passes
+`last=True` on each to take the save off its commit's path.
+
+- core: a transaction whose COMMIT does not land (the body raised or was cancelled, a step before the COMMIT failed,
+  the database refused it) waits for every save it started and removes the files at once, in the save worker; a
+  commit whose reply was lost keeps its files for the sweep, as before (design-delta-save-overlaps-the-copy.md,
+  option (a) and question 3).
+- core: measured at 382 rows (the reports page-write budget), the save was about 3 ms of a 30 ms write, after every
+  request; it now starts before the write's copy request, so it runs beside it (the timing proof is the reports
+  budget test's, still to run).
+
+### core: an instant's text is spelled by a cast, never by Arrow's strftime
+
+**Fixed.** Every place 3tears writes an instant or a timestamp key as text (a stored instant, a respelled
+`timestamptz` column, a held key's hash text, the copy rail's text, a volume full's comparer) spells it with one cast
+in `threetears.core.arrow_keys`, the same text `pc.strftime` wrote, value for value. Nothing for a consumer to do: no
+stored text, key hash or file changes.
+
+- core: Arrow's `strftime` took 4.5 ms a call in a fork-server worker on macOS against 0.2 ms inline (Linux 0.3 ms
+  either way), so a 382-row delta file took 12 ms in a worker against 3 ms and a reports page write failed its 2x bar
+  on every Mac; the cast takes 0.04 ms in a worker. An enforcement test refuses a `strftime` in any source.
+
+### core: the virtual-time test loop answers thread work in the order it was asked
+
+**Changed.** `threetears.core.testing.VirtualTimeLoop` answers `asyncio.to_thread` and default-executor work on its next
+pass, every pending result in the order asked, rather than as each thread finishes on the real clock, and the clock
+stands while that work runs. Work awaited through a future no executor counts (a worker process's run) holds the clock
+by counting itself in `virtual_clock.holding`. A test on the loop now gets the same interleaving on any
+machine; nothing to change in a test that passed before.
+
+- core: the delta fold's rebuild schedule test read 11 or 14 statements for one table on one idle machine and failed
+  its bound on two loaded CI runners; its private copy of the loop is gone and it runs on this one.
+
+## v0.100.0 -- 2026-12-20
+
+### core: a keyset read on YugabyteDB steps down its key, and one pinned by equality asks its engine once
+
+**Changed.** On YugabyteDB, `keyset_pages`, `keyset_arrow_pages` and `keyset_scope_pages` page past a cursor one step
+at a time: the key columns past those the `where` pins, all but the last equal to the cursor's and the last past it,
+the step below taken when a page comes back short. On PostgreSQL a read whose `where` pins the key's lead compares only
+the columns past the pin. A read that steps asks its reader its engine once (`known_on_yugabyte`, kept per reader).
+**Added.** `first_rows=` on `keyset_arrow_pages` and `keyset_scope_pages`; `interfaces.keyed.page.seek_legs_at`, the
+one builder of a cursor's leg (a listing's legs and a keyset read's steps).
+
+- core: YugabyteDB sought the three-form cursor by its leading bound alone and filtered the rest, so each page read
+  its leading value's rows again from the start: a 100,000-row state read as 645,050 rows; a pinned 30,000-row state
+  as 495,261; stepped, 30,028 (2026-12-20). A consumer's test double of a reader with a `fetch` must answer
+  `SELECT version() AS v` (a version string; one carrying `-YB-` is YugabyteDB) for a keyset read that steps.
+
+### core: a rebuild sizes a split table's parts by its rows, and grows a part only as its sizes are confirmed
+
+**Added.** `RebuildConcurrency(part_rows=)` (default 200,000): about the rows a part of a split table reads.
+**Changed.** `DeltaFolds`' rebuild from L3 deals a split table's states in parts sized by the rows a state its ended
+parts read, at most twice the states those parts read, one state a part until one has ended; was a fixed 48 parts a
+table. Nothing for a consumer to do: the default is production's.
+
+- core: a fixed 48 parts cost a small table as many statements as a big one (the 2.0M-row speed test: ~1,000
+  statements against one stream's ~45, its 6 streams at 0.91-1.18x one stream's speed); by rows, 114 statements and
+  2.37x on PostgreSQL, 2.95x on YugabyteDB. The doubling cap: the first part to end is the smallest in flight, and one
+  small state ending first sized the next part at every state left (the boundary review of 2026-12-20).
+
+### core: a whole settle publishes each derived per-run table in its final parts
+
+**Changed.** `ApplyPlan` carries `settle_rules` and `ruled`: a whole settle sizes what it writes in its worker and cuts
+each derived per-run table by the rule that size names, so the regrow after its publish finds nothing to re-cut.
+Both default empty; nothing for a consumer to do.
+
+- core: on reports' prod roll (2026-12-20) the settle cut by the rules held before it and the next change re-cut 51
+  parts of three derived tables (31,208 rows, ~1 s and 126 MB a start).
+
+### core: one access point for a collection's scoped L2 key, and the walk's eviction deletes what the key holds
+
+**Changed.** Every read and write of a collection's scoped L2 key inside 3tears takes it from
+`BaseCollection._l2_access_key` (`AccessShapeAnswers` included), enforced by `test_scoped_l2_key_choke_point`.
+`delete_l2_entry` stays presence-gated and deletes unfenced after its probe. Nothing for a consumer to do; a subclass
+outside 3tears reading or writing `l2_key(...)` directly should move to the collection's own calls.
+
+- core: a fenced delete kept a seed read from L3 before the change's commit that landed between the probe and the
+  delete, stale until the key next changed; unfenced, the worst case is this pod's own fresh write made late until its
+  commit evicts again (the owner's ruling of 2026-12-20).
+
+### core: the writer's note lets go of a commit by the one per-scope rule, never by the table's own mark
+
+**Fixed.** `WriterDrops` prunes each noted commit, and `noted_why` says why one is kept, by `scope_standings` over the
+label's position (`WriterCopy.label_at`) and its held and withheld scopes, the rule `ready` and `standing` judge by: a
+commit whose every scope the rule stands caught up (or only withheld) at its token leaves the note; one past the label's
+position is `behind`; one at it with a scope held for a write in progress is `held`. `WriterCopy.applied` no longer
+judges any scope.
+
+- core: on reports' prod (2026-12-20, write 4310 after 4309's abandon) the table's mark stayed short of the head while
+  the dead write's changes waited in the scopes no later commit touched, so this writer's own later commits stayed noted
+  as behind for good, its loader waited on its own load and never planned the rescue of the rest (the owner's ruling of
+  2026-12-20: one per-scope rule, no second anywhere).
+
+### core: the writer says why each scope waits by the verdict its readiness answers by, and the label's position reads unpinned
+
+**Added.** `WriterDrops.standing(copy, scopes, replacing=)` answers a `WriterStanding`: each scope asked in exactly one of
+`ready` (`replacing` among them), `underived`, `behind`, `held`, `withheld`, `dead` and `noted`, judged by the one
+judgement `ready` answers by (same takeover head, same dead writes; nothing else read). `CopyFollower.labelled()` is each
+table's position the copy's label holds at now, with no pin: the pin's `HeldMarks.labelled`.
+
+- core: reports inferred each state's reason again against the live head (a second rule, said "behind" of a state
+  `ready` judged caught up), and its wait for the copy compared table marks alone, so a label move woke nothing (the
+  owner's ruling of 2026-12-20).
+
+### agent-tools: an operation's status says a refused run was refused, never that it succeeded
+
+**Added.** `RunEnded` (`succeeded`, `refused` or `failed`, with a `why`) and `OperationStatusTool(ended=)`: a callable
+reading the last run's result (as the answer carries it, the same whichever replica ran it) and answering a `RunEnded`,
+or None to say nothing. A run read as refused or failed is worded so with its why (`the last run was refused at ...`),
+the answer's `state` says `refused` or `failed`, and `last.ended` carries the ending. A reading that raises says the run
+failed, its outcome unread. Callers giving no `ended` answer as before, key for key.
+
+- agent-tools: on reports' prod (2026-12-20) every LSF load was refused (waiting for the writer's copy: not_ready on 51
+  states, 1,804 runs behind) while the load status read "Ready" and "the last run succeeded".
+
+### core: a dead write's removal of every scope makes every scope a dead write's
+
+**Changed.** After `WriterDrops.abandoned` lets go a removal spanning every scope (the empty prefix), `ready` and
+`name` refuse every scope to a load not replacing what it left, a scope ready before included, and let in the replacing
+load once the copy is caught up on it, as for a dead write's per-scope entries. A later commit of the writer's own
+touching a scope ends the hold there; a later removal of every scope ends it everywhere.
+
+- core: such a removal named no scope, so its scopes waited for the label's withheld alone (the per-scope rule's open case).
+
+### core: "caught up" is judged per scope by one rule the copy's label and its writer share
+
+**Added.** `scope_standing.scope_standings` (and `ScopeStandings`); `WriterCopy.labelled` and `WriterCopy.label_at`;
+`HeldMarks.labelled`. **Changed.** `WriterDrops.ready` judges each scope by the rule, never by the table's own mark,
+and refuses a scope a dead write still holds to a load not replacing what it left (a scope ready before included).
+
+- core: on reports' prod (2026-12-20) write 4309 was abandoned and 4310 committed 119 of its 560 scopes. The table's
+  mark waits for the whole table, the dead write's changes stayed held back until a later commit of each scope, and a
+  writer taking the lease judged every state behind by that mark, the replacing load that releases the withhold among
+  them: every load refused on all 51 states, 1,804 runs behind at 03:37Z. A scope is now caught up when the copy holds
+  every committed record of it up to the head (the label's position, `HeldMarks.labelled`, at or past the head, and
+  the scope not held by the label, or only withheld); a dead write's records do not count (the owner's ruling of
+  2026-12-20). The copy's status says such scopes are "withheld by a dead write", not "held by a write in progress".
+  Consumers judging a copy by its table mark (`WriterCopy.applied`) for readiness move to `label_at`.
+- core (tests): the label's position is tested in prod's held-by-file-name form too: a table whose only leftovers are
+  held delta files naming the dead write's states is labelled at its head while its own mark stays short; a file of
+  another state left beside them holds that state in the label, never judged caught up.
+
+### core: a writer's note lets a dead write's entries go by its write version
+
+**Changed.** `WriterDrops.abandoned(write_version)` takes the dead write's version (was its token list) and answers
+the tokens let go; `WriterDrops.committed(..., write_version=)` and `WriterDrops.removed(..., write_version=)` note each
+entry under its write's version.
+
+- core: a dead write's entries waited for the copy's label to call every scope they touched only withheld. On reports'
+  prod (2026-12-20, writes 4296 and 4309) the label kept the write's 368 scopes held after the close, the entries
+  never went, and the loader waited on its own last load until the lease moved. The abandon now drops every entry of
+  that write by its version at once, and a commit of it told later is not noted (the owner's ruling of 2026-12-20).
+
+## v0.99.0 -- 2026-12-19
+
+### core: a bulk delete returning its rows drops what it held off the loop
+
+**Added.** `CallerTransaction.restate_many(owned=)`: a dict the caller made for the call is kept, not copied.
+
+- core: a 33,786-key `delete_rows` on a collection whose messages carry columns dropped its plan (the bound keys,
+  the callers' keys under them, 34 statements' key arrays) on the loop as `delete_many_returning` returned, 1.5 ms in
+  one turn, then copied its restated rows and dropped its rows by key and enrollments in the next, 1.3 ms (a 10-core
+  Apple host); a CI runner timed 12.5 ms in one gap against its 8.8 ms bound. Each is now freed on a worker thread
+  taking turns with the loop (`emptied`), as are each statement's returned rows and the delete plan's groups; the
+  restated rows are handed to the transaction whole (`owned=True`). The longest loop turn after the last statement
+  is 0.2 ms, and the worst gap the process spent CPU in 1.5-1.7 ms (was 2.4-2.8 ms).
+
+### core, epoch: the merge rounds' boundary review: a version name is never given twice, a count bound, let-go scopes, `reads_data`
+
+**Added.** `SharedCopyBackend(merge_round_most=)` (16 by default); `BrokerGenerationSource.reads_data` and
+`EpochGenerationSource.reads_data`.
+
+- core: the copy's version count moved on only after a publish and the steps after it (its files counted, its result
+  closed). One of those raising, or a cancel landing during the publish's thread, gave the published name to the next
+  change, whose publish found that version there and kept it as it was: the change's rows lost, saying nothing. Every
+  publish of the copy (a change, its let-go, a landed part, a whole settle, a merge round) now takes its name before
+  it publishes (`_name_taken`); a publish that fails leaves a gap in the numbers, never a name used twice.
+- core: a merge round takes at most `merge_round_most` merges beside its byte bound, so many tiny merges due (a state
+  a table) never make one round, and a change queued behind it, wait for all of them. 16 is a judgement: about
+  0.8 s at the ~50 ms a merge measured.
+- core: `merge_scopes` takes the hooks' let-go publish's parts too (`Applied.let_go.parts`): a let-go rewriting a
+  state's per-run or held-runs parts makes that state looked at in the next round.
+- core, epoch: a generation source says whether it answers data heads for real (`reads_data`): a
+  `BrokerGenerationSource` only over a reader with `read_data`; an `EpochGenerationSource` always. A consumer checks
+  it as it starts (`LogHead`'s docstring: optional, not a protocol member).
+
+### core: a merge round reads the runs' times of the scopes a change touched alone
+
+**Added.** `SharedCopyBackend.merge_round(scopes=)`, `SharedCopyBackend.merge_scopes(applied)`, and
+the round's `left` / `run_rows` (attributes of `merge_round()`'s result).
+
+- core: each merge mapped every part of the copy's `RunTimes` table (reports' `lsf_held_runs`, ~31k rows by a
+  night's end) and asked the policy about every scope of every per-run table, for a change to one state. A policy's
+  merge due is a function of one scope's parts and runs, so the apply lane now hands each round the (table, scope)
+  pairs moved since its last round (`merge_scopes`: per-run parts and held-runs parts written or dropped) and the
+  round's own `left` (scopes its bound left due, scopes it did not look at, scopes whose parts it rewrote). The
+  round asks the policy about those alone and maps only their held-runs parts (a scope's own part, or its pack), by
+  the scope key. The lane's set is a frozenset replaced whole once a round publishes: a failed or cancelled round
+  keeps the pairs it was handed. The lane's first round looks at every scope once (a cold start).
+
+### core: a copy's merges publish a round at a time, one version for every merge due
+
+**Added.** `SharedCopyBackend.merge_round()` (its result's `version`, `merges`, `written_bytes`, `merged`; the result
+type is private), `SharedCopyBackend(merge_round_bytes=)` (64 MiB by default) and `LaneStatus.merge_rounds`.
+
+- core: the apply lane published each tier merge as a version of its own: one table's one scope, 10 run parts into 1.
+  On prod (2026-12-19, reports) that made 355 shared versions in 24 minutes, 9 a second at peaks, and the store held
+  6.84 of its 8 GiB while the superseded versions waited to be let go. The lane's merge turn now runs
+  `merge_round`: every merge due (re-cuts, scopes over the tier bound, the policy's tier merges of every table and
+  scope, packings, in the order a lone merge took them) in one worker job, published as one version that writes only
+  the merged parts and links every other part from its base. A round takes its first merge whatever it reads, then
+  more only while the held parts they read stay within `merge_round_bytes`, so a change queued behind a round waits
+  for one bounded round. `merge()` is a round of one, as before. `LaneStatus.merges` counts the merges (groups
+  merged), `merge_rounds` the versions.
+
+### core, epoch: a takeover judges its copy by the table's newest data record
+
+**Changed.** `LogHead` (``threetears.core.collections.writer_drops``) gains `current_data(table_name) -> str` and is
+runtime-checkable; a head handed to `WriterDrops` must have it. `EpochGenerationSource.current_data`,
+`EpochGenerationSource.read_data` / `EpochGenerationReader.read_data` and `BrokerGenerationSource.current_data` are new.
+
+- core: `WriterDrops` read the takeover head as the table's newest record of any kind (`current`), but a copy's mark is
+  its newest data record (`GenerationMarks.held_at`), which quiet-time cleanup's records never move. Once a quiet
+  table's newest record was cleanup's, every writer taking the lease judged every state behind for ever (prod
+  2026-12-19, lsf_county_projections: a history load stalled 8 hours, 35 states behind). It now reads `current_data`:
+  the table's newest record that is not cleanup's, from the same one keyed get a key `current` makes. A consumer that
+  compares a copy's mark with the head itself (reports' `CountyDrops`) calls `current_data` the same way.
+- core: `BrokerGenerationSource.current_data` refuses (`GenerationUnavailableError`) a reader with no `read_data`,
+  never answering the newest record in its place.
+
+## v0.98.0 -- 2026-12-18
+
+### tests: the timing guard refuses a seconds-scale bound tighter than the timeout on the work it timed
+
+**Fixed.** Nothing for a caller to change.
+
+- tests: the timing guard (`tests/speed_budgets.py`) also refuses an unmarked test that holds a measured time under a
+  seconds-scale bound tighter than a timeout it set on the same work (`asyncio.wait_for`, `asyncio.timeout`): the
+  timeout already catches a hang, so the bound only measures speed (2026-12-17: `took < 2.0` inside a 5 s `wait_for`
+  took 2.72 s on brooks-5950x, ~1.3 s alone). A loop clock under `in_virtual_time` is not judged. The five tests it
+  found (copy follower reset from volume, copy follower no noted-keys door, lost writes stop, epoch table-follow stop,
+  NATS backpressured ping) keep their checks in the default suite and move only the bound to a `loop_timing` sibling.
+
+### agent-tools: web_fetch's default transport fingerprints and inflates bodies in the page worker
+
+**Changed.** `build_fetch_transport(workers=...)` and `WebFetchTool(workers=...)` are new optional arguments.
+
+- agent-tools: `web_fetch`'s default fetch transport now fingerprints and inflates each received body in the tool's
+  page worker, the one it gives Extract, not on the event loop: `build_fetch_transport` takes `workers=` and passes it
+  to `StandaloneTransport`, and `WebFetchTool(workers=...)` names the pool both use (default: the module's one page
+  worker). A host that builds its own fetch transport passes the pool it gives `extract(..., workers=...)`.
+
+### core: the older writers' whole-table record is refused, and its rolling_upgrade reads are gone (0.98.0 contract)
+
+**Breaking (contract step of the 2026-11-12 rolling-upgrade ruling; the reads stayed until 0.98.0 by the 2026-12-03
+ruling).** No writer of 0.97.0 or later records an epoch record naming the whole table with no key prefix, partition or
+reason (a migration's announcement records a reset from 0.96.4), nor a partition on columns no key leads (every load
+names key prefixes from 0.95.0). From 0.98.0:
+
+- `CollectionRegistry.apply_epoch_change` refuses a whole-table record naming no reach, counted
+  (`collection_epoch_whole_records_refused_total{table}`) and logged at ERROR; nothing is dropped. The
+  `collection_whole_table_drops_total` why `whole_record` is gone. The table is left behind, never current past a
+  change it did not apply: the catch-up holds the mark before the record and the registry is behind on it
+  (`whole_record_refused`, a new `BEHIND_REASONS` key; `collection_epoch_behind_total`), so a copy follower says
+  BEHIND and keeps its stamp (its as-of). It ends at a restart that takes the mark at the head.
+- A copy follower refuses a partition no key leads, counted (`copy_follower_unkeyed_partition_refused_total{table}`)
+  and logged at ERROR; it reads nothing. The follower then says the table behind (`unkeyed_partition_refused`) and
+  keeps its stamp until a whole read of the table (an operator's reset) covers the change, or a restart. The `copy_follower_whole_reads_total` why `legacy_whole_record` is gone, with
+  `CopyFollower._stage_legacy_whole_record`, the follower's and the shared copy's `rolling_upgrade` applies
+  (`DuckDBBackend.apply_staged`, `SharedCopyStages.apply_staged`; `WholeKind` loses `rolling_upgrade`) and the
+  checkpoint's `_batches_rolling_upgrade`.
+- A whole drop a copy hears is its own process's (a migration here), read again as a schema change.
+- A checkpoint's one-part entry of a table now kept a part per scope (`reshaped`) is written whole again under the
+  `schema_change` read (its declared shape, which its digest carries, changed), no longer `rolling_upgrade`.
+
+**Consumers:** nothing to change for a 0.97.x peer. A replay or dashboard reading the removed `whole_record` /
+`legacy_whole_record` labels reads the two new refusal counters instead; any non-zero is a writer older than 0.97.0, and
+the follower stays behind (late, never wrong) until it is answered as above.
+
+### search: a fetched body's fingerprints and content decoding run in the host's workers, not on the loop
+
+**Changed:** Extract made each decoded body's SHA-256 on the caller's event loop (a 20 MB PDF is ~9 ms of it), and
+`StandaloneTransport` made the received bytes' SHA-1 and inflated them chunk by chunk on the loop. Now a page's or a
+text carrier's digest is made by the job that reads it to text (`page_article` and `page_written` each answer one more
+value: the body's SHA-256 in hex), and every other carrier's (a failed status, a body past its cap, a carrier a host's
+reader reads) by one `threetears.search.received.body_sha256` job in the host's workers. `StandaloneTransport` takes
+`workers=` (the same pool a host passes Extract) and its read loop only counts and keeps the received chunks; one
+`threetears.search.received.received_body` job fingerprints and decodes them, under the same cap and piece bound as
+before (a decompression bomb is still refused at the cap, holding little more). A redirect's body is read to its end
+under the cap and counted, no longer fingerprinted or decoded. `PageWorkers` moved to `threetears.search.workers`
+(still importable from `threetears.search.extract`). A host that passes no workers runs all of this on the event loop's
+thread, in the call itself. Still on the loop whatever the workers: `web_answer` builds a bare `StandaloneTransport()`
+and reads only `.stream()`, whose chunks httpx content-decodes on the loop (nothing is fingerprinted there); and the
+provider adapters parse their answers' JSON on the loop (`decode_results_payload`, Brave Answers' stream events), as
+does a search adapter's `request()` through a transport given no workers, whose body is fingerprinted and inflated on
+the loop too.
+
+**Consumers:** pass the pool you give `extract(..., workers=...)` to `StandaloneTransport(..., workers=...)` too. A
+host that calls `page_article` or `page_written` directly unpacks one more value (the digest).
+
+### search: the extract extra bounds trafilatura below 3, and `page_read.ARTICLE_OPTIONS` is read-only
+
+**Changed.** `page_read` reads a page's title through `trafilatura.metadata`'s `examine_meta`, `extract_meta_json`,
+`extract_title`, `extract_url` and `Document.clean_and_trim`, none in trafilatura's `__all__`: the `extract` extra now
+asks `trafilatura>=2.0.0,<3`, and `packages/search/tests/test_trafilatura_internals.py` fails by name when a release
+within it drops or reshapes one. `page_read.ARTICLE_OPTIONS` is a `types.MappingProxyType` (was a `dict`): a host that
+read it changes nothing; one that changed it in place gets a `TypeError`.
+
+### search, agent-tools: each fetch records what it received, and what made it text (#1469)
+
+**Added:** `threetears.search.contracts.FetchRecord`, one per carrier whose response Extract received: when it
+arrived, its status, the URL that answered, how the bytes were got (`served`, `rendered`, `provider-supplied`,
+`revalidated`), the decoded body's `body_sha256` (hex), `body_length` and `body_complete` (taken after content decoding,
+before charset decoding: the body's identity), the bytes as received with content coding kept, as `received_sha1_base32`
+(RFC 4648 base32: the key a web archive indexes a capture by, WARC 1.1 §5.9), `received_length` and `content_encoding`
+(the header's codings, in order, `identity` dropped), and what made the text: a `Converter` (name, version, every output-changing setting), a `Decoding` (the charset, and
+whether the carrier declared it or it was detected) and a `TextCoverage` (characters, and pages for a paged carrier).
+`ContentSlot.fetch` is the record of the slot's own text; `Candidate.fetches` holds every carrier the latest read
+received, a followed frame or `citation_pdf_url` linked to its page, and a carrier whose bytes made no text, with why.
+A revalidation carries the reused fetch's facts forward beside its own time, and text a frame or `citation_pdf_url`
+supplied is revalidated at that carrier with its own validators (it was sent to the page); when that carrier answers
+neither 304 nor with text, the page is read afresh and followed again. The Tavily adapter records
+its text as provider-supplied. `TransportResponse` gains `body_complete` (default True; False when a read stopped before
+either stream ended) and the optional received facts (`received_sha1_base32`, `received_length`, `content_encoding`)
+with `content_undecodable`: a transport that cannot see the wire leaves them None, and the record then carries no
+archive key. `StandaloneTransport` states them: it reads the body raw (`aiter_raw`) and decodes gzip and deflate itself,
+asks for only those codings, and answers a body it cannot decode (an unknown coding, corrupt gzip) as what was
+received, with why, from `fetch` (`request` raises `TransportFailed`); its cap counts both the received and the decoded
+bytes. Each coding decodes in pieces of at most 64 KiB, counted against the cap as they leave, so stacked codings
+(`gzip, gzip`) are refused at the cap without holding what they expand to; every member of a gzip body is decoded, and
+bytes after a deflate stream's end make the body undecodable. `TransportResponse` refuses, where it is built, received
+facts no wire could produce: stated apart, malformed, an undecodable body that is not empty, or a length that disagrees
+with a body that has no content coding. `sha256_hex` and `sha1_base32` compute the two digest forms; the test vectors are in
+`packages/search/tests/test_fetch_record.py`.
+The existing facets are unchanged.
+
+**Changed:** `CarrierReader` takes a required `converter` with a version, and `CarrierText` a required keyword
+`whole` (plus `pages_read`/`pages_total` for a paged carrier): only the reader knows whether it read all of its carrier.
+A `CarrierText` whose counts contradict `whole` raises `ValueError` where it is made; through Extract, that carrier is
+recorded failed, naming the reader, and no other carrier is affected.
+`threetears.search.page_read`'s `page_article` and `page_written` also answer where the charset came from.
+
+**Consumers:** a host that builds a `CarrierReader` passes `converter=Converter(name=..., version=...)`, and its reader
+returns `CarrierText(..., whole=...)`; agent-tools' PDF reader already does. A host that calls `page_article` or
+`page_written` directly unpacks one more value. A host reading a page's source reads `candidate.content.fetch`, and
+every carrier received in `candidate.fetches`. A reader on 0.96 rejects a candidate carrying the new fields, as with
+any additive contract field (the skew stance in `search/contracts/_base.py`).
+
+### tooling: `scripts/typecheck.sh` keeps mypy's cache on the machine's own disk, one per checkout
+
+**Changed** (#1472). Nothing for a caller to change.
+
+- mypy's cache moves out of the checkout (a host bind mount, where its sqlite cache was slow and each worktree's
+  230 MB landed on the host's disk) to `${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy/<checkout name>-<8 hex of the
+  sha1 of its resolved path>`. An explicit `--cache-dir` or `MYPY_CACHE_DIR` wins.
+- A new checkout's cache is seeded once by copy: a linked worktree from the main worktree's, anything else from its
+  own old `.mypy_cache`. Caches whose checkout is gone are removed when a new one is seeded. A failed seed runs cold
+  with a warning; a base that cannot be created or written keeps mypy's default. CI has nothing to seed and runs as
+  before. Old in-checkout `.mypy_cache` directories stay; `docs/dev-workflow.md` gives the command to delete them.
+
+### testing: speed budgets and speed ratios run on a quiet host, and the timing guard holds them there
+
+**Changed** (#1488). Nothing for a caller to change.
+
+- A unit test held one sub-millisecond median under twice another and failed on a loaded runner with no defect. The
+  speed-budget and speed-ratio tests that timed themselves on a bare clock are marked `loop_timing` now, so they run
+  apart on a quiet host, every limit as it was: core, iam, nats, langgraph and evals.
+- Where an integration test also checked correctness, it is split, since CI's integration job runs `not loop_timing`:
+  the correctness assertions stay in the unmarked test and only the bound moves to a marked sibling
+  (`test_scope_epochs_live.py` twice, `test_connection_kick_live.py`, `test_derived_cross_pod.py`).
+- `tests/speed_budgets.py` reads each test's source, and `tests/timing_suite.py` fails an unmarked test at setup when
+  it asserts a measured time under a multiple of another, a quotient of two measured times, or a budget under a
+  second. Seconds-scale hang caps, lower bounds and poll-loop deadlines are left alone.
+
+### search: Extract reads a page in one job, from one parse, and dates it by its address
+
+**Breaking:** `threetears.search.page_read.page_facts` is gone, and `page_read.page_article` takes the address that
+answered as a third argument and answers seven values: the text, the charset, the title, the day, the type name of a
+failure that kept the title and day from being read, every failure the read absorbed, and the host and process it ran
+in. A host that only passes `extract(..., workers=...)` changes nothing; one that calls `page_read` itself moves to
+the new `page_article`.
+
+**Changed:** `extract(..., workers=...)` hands a page to the host's workers as one job, not two. The title and the
+date are read from the tree the text was extracted from. Before, a second job ran a full
+`trafilatura.metadata.extract_metadata` parse that also read an author, a site name, categories, tags and a licence
+that nothing records. Over 24 real pages, warm, this halves Extract's CPU (3.3 s to 1.6 s), with identical text and
+titles.
+
+**Changed:** a page's date comes from htmldate's ordinary search, given the address that answered unless the page
+names its own address (a canonical link, `og:url`). htmldate's *extensive* search is no longer used. On those 24
+pages the extensive search was the only source of a date on 3 pages, and all 3 were wrong: a citation's date in the
+body, a year in running text, and a year that appears nowhere as a date. Passing the address also corrects pages
+whose address carries the day: one dated 2010-01-01 before now reads 2020-03-25, the day in its URL. A page that
+states no date of its own now has `published_at` None.
+
+**Fixed:** a page whose JSON-LD could not be read, in a worker process, is recorded in the host's process. Before,
+trafilatura logged it only inside the worker, which no operator reads. A failure absorbed in a worker is recorded in
+the host with the worker's host name, pid and traceback (`stage_host`, `stage_pid`, `stage_traceback`); a built-in
+failure type keeps its type, and any other is recorded as a `RuntimeError` naming it. A read run in the host's own
+process records each failure once.
+
+**Unchanged, and now pinned:** a read whose worker process died is recorded `failed` with the reason "the page could
+not be read: the process reading it stopped before it finished" and "try again"; a page with no readable text is
+recorded `failed` with "the page has no readable text". The two reasons stay distinct.
+
+**Dependencies:** the `[extract]` extra names `htmldate`, which trafilatura already installs.
+
+### core, langgraph: loop-timing tests keep their own work off the event loop
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- `threetears.core.testing.loop_lateness.trusted` took its CPU-crowding probe (spin threads started and joined, the
+  host's record read and written, a session's first take beside a host ticker) on the test's own event loop, before
+  and after every measurement: the loop-stall guard caught 0.17-0.22 s of the loop thread's CPU in it, past its
+  0.25 s with the rest of the turn, on the pool's slowest timing host. The probe now runs on a thread while the loop
+  waits; it measures the cores, so its answer is the same. The longest loop turn in
+  `test_a_spin_planted_on_the_path_s_threads_makes_the_window_untrusted_and_a_quiet_one_is_trusted` went from
+  1.2-1.5 s of wall (17-22 ms CPU) on an M-series laptop to 1 ms.
+- `test_the_loop_is_never_late_while_the_workers_anonymize` made its 200 real-sized checkpoints and timed one bare
+  decode+encode of them on its own loop: one turn of 0.26-0.29 s of the loop's CPU on the pool's slower hosts, past
+  the guard's 0.25 s. Both, and its sibling speed test's setup, snapshot and restores, now run on a thread (the test
+  database allows any one thread at a time). Its longest loop turn went from 84-89 ms of CPU on an M-series laptop to
+  3-4 ms; the bounds it asserts are unchanged.
+
+### tests: the Arrow copy's lock test judges the build's own work, not the host's time charged to it
+
+**Fixed** (CI, main into develop, 2026-12-17). Nothing for a caller to change.
+
+- `test_the_build_holds_the_lock_under_1_ms_between_turns` failed once in 87 runs on brooks-nas: three stretches of
+  1.2-1.8 ms in one build. The build was not slow. On that runner, 100 builds: a step converting 128 values took
+  0.029 ms at the median and 0.097 ms at p999, and once 1.1 ms with no garbage collection and no page fault in it.
+  That was the host's time, counted on the build thread's CPU clock.
+- The test now builds the same rows three times and counts each step at its lowest of the three. Code that is slow is
+  slow every time and still fails, as a new red case shows; a one-off interruption on one build does not. The 1 ms
+  bound is unchanged.
+
+### core: a copy stages a split commit's keys once
+
+**Fixed.** Nothing for a consumer to change.
+
+- core: a commit the writer splits into several records (each naming the commit's one delta file, `part` of
+  several) was heard by a copy follower's held-file read once per record, every key of the file at each record's
+  epoch: a 175,000-row load in ~44 records staged ~44 times its keys, its stage carried past `KEPT_STAGE_ROWS`, and
+  the table waited for (and asked the writer to fold) a full it never needed. Each record now hears only the keys it
+  lists, at its own epoch, and the file is read once a read, however many of its commit's records it takes. A commit
+  of one record and a commit too big to list (keys unknown) are heard from their whole file, as before; a record
+  listing a key its file lacks still waits for the writer (`key_not_in_file`).
+
+### core: a copy's kept stage holds each key once, and judges a sliced state by its own rows
+
+**Fixed.** Nothing for a consumer to change. The copy follower's line on stages kept beside the copy says
+`kept_rows` beside `kept_keys`; its WARNINGs on a sliced state past the bound say `sliced_rows`.
+
+- core: a stage kept beside the copy (its scope moved while a pass read) that a later pass topped up held each key it
+  staged again twice more: its scope row again, and its earlier epochs again beside the new one (each top-up merges a
+  key from every epoch staged). Three passes of one moving state held 3,000 keys as 9,000 scope rows and 18,000 keys
+  at epochs. A pass now adds to the stage only the keys at epochs and the scope rows it lacks (the take already looks
+  the stage up), so a top-up costs the change: 5,000 rows a pass, whether the stage holds 100,000 keys or 1,000,000.
+- core: `KEPT_STAGE_ROWS` counted a stage's keys at their epochs, so a key changed by two loads counted twice (a
+  backlog of 1,100,010 keys counted as 1,320,010) and a stage under the bound was put back. It now counts the
+  stage's rows, each key once.
+- core: a stage holding a state staged in slices waited for the writer's full when the whole stage passed
+  `KEPT_STAGE_ROWS`, though no state of it did alone: a load's backlog over ten states, one of them sliced, asked the
+  writer for a full of every state. Only the sliced state's own rows are judged now, read off a count of each
+  state's rows kept with the stage (no row of the stage read). Past the bound the other states' kept keys still go
+  back pending while the sliced state keeps its slices, so the stage stays bounded while a state is sliced. One sliced
+  state past the bound alone still waits for its full (a table with fulls), or keeps its stage and says so at WARNING
+  (one without).
+- core: a copy's read of delta files held every file's keys until the read ended; it holds the last file's alone.
+  For a table whose state is in its rows, a split commit's file had its states read once a record; once a commit
+  now. A whole-table change split into prefix runs heard its file once a record, staged once a record; it is heard
+  once, at the write's (last record's) epoch.
+
+### core: settle hooks hand named counts back to the serving process
+
+**Added.** `DerivedPages.counts` is new; nothing for an existing hook to change, nor in how `apply_job` is run (its
+outcome now also carries the counts).
+
+- core: an `ApplyHooks.derive` (or `WholeHooks.derive_whole`) may return `DerivedPages(counts={"name": n, ...})`:
+  named non-negative ints for the hook's own work on that change (rows settled, keys remade). They cross back with
+  the apply job's outcome and the serving process adds them to `shared_copy_hook_counts_total{name="..."}` as soon
+  as the change (or whole settle) is published, before its let-go, so a later failure cannot lose them. The hooks run
+  in the apply worker, whose own metrics no scrape reads, so this is the way a settle's work reaches a dashboard.
+- At most 32 names a job, each a non-empty name (a metric label: keep the set fixed), each value a non-negative int.
+  A count never blocks data: a bad one drops that job's counts, and a name past the first 64 a copy has counted is
+  dropped; each is logged at ERROR and counted in `shared_copy_hook_counts_refused_total`, and the change applies.
+- A hook that sets no counts (a plain `DerivedPages`, or a plain sequence of pages) adds nothing.
+
+### core: settle hooks see the rows a change wrote over (`AppliedTables.replaced_rows`)
+
+**Added.** `AppliedTables.replaced_rows` is new; nothing for an existing hook to change.
+
+- core: `AppliedTables.replaced_rows` maps each changed table to the held rows the change's writes replaced, every
+  column as the copy held them before the change: one row for each key the change wrote that the copy held, the row
+  of a located key the change moved to another scope's part included. It never names a key the change deleted
+  (`deleted_rows` does: a key written then deleted in one change is deleted, one deleted then written is written over),
+  a written row turned away as older (`apply(keep_newer=True)`), or a row `LeaveOutHooks` left out of the write. A
+  new key, a whole replace, a start and a full loaded from part files as they are name none, and so does a scope a
+  `publish_reload` reloads (its rows there are the reload's; read a reloaded scope whole, as `reloaded` says).
+- They come from the rows the apply already found to write the change, a take of those rows alone: no part is read
+  for them, so a five-row change hands back five rows at any held size (`Applied.replaced` counts the rows taken).
+  They are taken only for a change's own pages when the hooks derive: never for the hooks' derived pages, a whole
+  settle, or a copy without hooks. `derive` sees them; `ColumnHooks.compute` and `LeaveOutHooks.leave_out`, which run
+  before the write, see an empty mapping.
+
+## v0.97.1 -- 2026-12-17
+
+### nats: a change log read cut before its consumer answers says it ended early
+
+**Fixed** (CI, 2026-12-17). Nothing for a caller to change.
+
+- `NatsChangeLog.records_after` documents one error for a read it cannot finish, "ended early", naming how far it read
+  and why. A read whose connection the server cut before the create's answer arrived raised "could not be read"
+  instead. It raised either way; it now says the same thing.
+
+### tests: the HTTP libraries' first-use imports are paid at the session's start
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- The first `httpx2.AsyncClient` of a process, and uvicorn's first start, each import ~40 modules; they did so in one
+  turn of whichever test's event loop came first, which held it 0.37 s on an overloaded runner. The root conftest now
+  imports them before the first test, with the other costs paid once a process.
+
+### tests: two async tests make their large test data in a thread, not on their event loop
+
+**Fixed** (the 0.97.1 release run, 2026-12-17). Nothing for a caller to change.
+
+- The standing-rows cold-build test made and shuffled 30,000 rows, and the copy-queries Arrow test made a 400,000-row
+  table, in one turn of their own event loop; on a pool runner at load 21-22 of 18 CPUs that held it 0.57-0.61 s, past
+  the loop-stall limit. Both now make their data with `asyncio.to_thread`, as do the copy-queries tests' smaller tables.
+
+### core: the L1 ledger's fold and evictions take turns with the event loop
+
+**Fixed** (the CI pool, 2026-12-17). Nothing for a caller to change.
+
+- `L1Ledger`: folding a large write's or eviction's keys into a table's recency ran on the ledger's own thread but kept
+  the interpreter lock through nearly all of it, so one tick of the event loop was 71-125 ms late on the slowest runner
+  while 100,000 keys left L1 (15-57 ms on a laptop). The fold's loops over rows now take turns (`LoopTurns`): 6-20 ms
+  on the same laptop, where the fold itself takes up to about 1.8x as long on its thread.
+- An eviction, which takes a tenth of the rows held when the budget is passed, takes turns too: with 1,000,000 rows
+  held one tick was 21 ms late on a laptop, now 11 ms (72 ms, now 11 ms, when the loop gets no turn but those given).
+
+### core: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages
+
+**Fixed** (in since 0.96.7; a hub test saw rows evicted from one L1 table while another kept all of theirs). Nothing
+for a caller to change.
+
+- `L1Ledger.measure` set the scale of its per-row estimate to every `EVICTABLE` table's measured pages over the rows
+  the ledger held. An emptied table keeps a page per b-tree, so a process with many emptied tables and a few live
+  rows got a huge scale (2,500 emptied tables, ~10 MB, against an estimate of 259 bytes: 39,537), held until the next
+  measure 30 s later, and any small write then evicted the oldest rows of every L1 table down to 90% of the
+  allowance. The scale is now measured over the tables the ledger holds rows of, and only when those rows estimate at
+  least 64 KiB a table; otherwise the scale stays and the bytes measured past it are held as fixed overhead. Emptied
+  tables' pages are fixed overhead too.
+- The overhead counted the WAL's whole size beside the tables' pages, and dbstat counts a page still in the WAL in
+  its table: those pages were counted twice (the same repro: 131.8 MB of overhead beside 10.2 MB of tables in 1 MB of
+  database files). The overhead is now the store's files' bytes less its declared tables' pages.
+
+## v0.97.0 -- 2026-12-16
+
+### epoch, core: a change-log read of thousands of records and a copy's take of held files keep their per-record work off the loop
+
+**Fixed** (the CI pool, 2026-12-16). Nothing for a caller to change.
+
+- `EpochGenerationReader.changes_of`: for a pass of 64 epochs or more, each epoch's sequence, the runs, the records
+  matched, read and put in order now run on the thread that already read the bodies, taking turns with the loop; only
+  the epochs the read did not find are judged on the loop. At 4,000 epochs the loop-side passes held one turn 2 ms on
+  a fast host and 5.6 ms on the slowest runner. `changes_after`'s thread passes (its tokens, sort and resets) take
+  turns too.
+- `threetears.core.testing.kv.FakeChangeLog.records_after`: from 512 records held, the stand-in matches them on a
+  thread taking turns with the loop, as the server matches them in its own process, never in the caller's one turn.
+  At 4,000 records its match was the longest hold of `changes_of` and of the walk (2.0-3.8 ms, past the 5 ms bound on
+  the slowest runner); now 1.2-1.3 ms. A test awaiting it on a log that large sees the loop run once in between.
+- `CopyFollower` (a take of files held by name): each due record's key batch and its IPC are made on a thread taking
+  turns with the loop, never on the loop in one turn for every record of the pass (ten records of 100,000 keys: 85 ms
+  a turn before, under 0.5 ms after; 0.28-0.30 s on the pool's busiest runners).
+
+### core: a quiet table before its restarted list is judged by the writer's data mark, never failed for good
+
+**Fixed** (cobalt dev 2026-12-16, after a data reset of `enr_election_night/2026_12_22`: 746 of 767 browser-file cuts
+failed at every move). Three geography tables had no write since the reset, so their set positions stayed at
+`:945032`/`:945033` while their durable lists were begun again past them; every set read answered them `before_list`,
+and each `files_gone` settle made the same too-low place again from the cuts' own files.
+
+- `moved_keys.plan_reads`: a table answered `before_list` is lifted when the writer's data mark in the current full
+  vouches its data unchanged since its position (`lifted_by_data_marks`): the full's floor `F` and data mark `D`
+  (`FullTable.data_at`), the position's token `S` and the copy's `E` all of one incarnation, `D <= S < F`. It is
+  planned again from `min(F, E)`: no key moved up to there, and the list is read on from it. A mark past the position,
+  no mark for the floor, no full, or another incarnation leaves it `before_list`, loud, as before. Only on that path:
+  one manifest read (in a worker, each asked table's floor and mark alone) a read with such a table.
+- `cut_updates` settle (`_placed`, both the `files_gone` and the create path): a bare token the list answers
+  `before_list` is lifted the same way, never past the replica's copy position, and placed in the list there.
+- New counter `moved_keys_quiet_lifted_total{table}`; an INFO line names each lift with its floor and mark.
+
+### core: no claim of a failed cut pass runs after it; a lease NATS cannot give fails its cut alone
+
+**Fixed** (cobalt dev 2026-12-16, a NATS server in lame-duck: moves died on a `KvError`, and 2 s later both reports
+pods logged 1,174 `FileNotFoundError` for `/shared-arrow/versions/c-22` in 8 s, their copy well past c-22).
+`CutClaims.advance_behind` ran its claims under a plain `asyncio.gather`: one claim's error ended the pass while the
+others ran on in the background with the pass's `advance`, which reads the copy version the failed move pinned; the
+move let that version go, a later move retired it, and the leftover claims, once NATS returned, took their leases and
+built from its removed directory.
+
+- `advance_behind`: when one claim raises, the pass's other claims are cancelled and their cancellation awaited before
+  the error leaves, so no claim of a failed pass runs after it returns or raises. The first error in the order given
+  is raised as it is (the type callers handle today), never wrapped in a group. A pass cancelled from outside stops
+  its claims the same way. `cut_updates.update_cuts` and the set passes call through it, so they gain it unchanged.
+- `CutClaims.claim`: a `KvError` from taking the cut's lease is that cut's failure, counted and said through
+  `degrade_l2` (`threetears_l2_degraded_total{table="file_set_cut_claims",op="hold"}`), and a `LeaseTimeout` is
+  contained the same way: the claim answers `Outcome.FAILED` with the error as raised and `FailedBy.CLAIM_READ` (the
+  cut's state unknown: no failed-cut record, the set's position held, the next pass tries it again). The pass's other
+  cuts go on.
+
+### nats: a change log read opens one consumer and fails once; it never reopens
+
+**Fixed** (owner-asked, cobalt dev 2026-12-16: NATS quiet for 10 days, then 5,326 warnings in the hour after the
+reopening read rolled -- consumer-assignment cleanup retries, 1-12 s `STREAM.INFO`, quorum loss, both servers pinned at
+2 cores on ~500 msg/s; `epoch.generation` calls `records_after` per key per change, so each follower made a consumer
+per key per change, and more on every stall). `NatsChangeLog.records_after` now opens exactly one consumer
+(`start_seq = seq + 1`, one replica in memory, heartbeats, flow controlled under the client's read windows as before)
+and closes it when the read ends. A read that cannot be read whole raises `KvError` "... ended early" once, naming
+the log, the key, how far it read and why -- a delivery lost (a skipped delivery number, or a heartbeat naming a
+delivery that never came), nothing delivered for three heartbeats (heartbeats alone are no progress), a flow control
+answer that could not be sent, or its new deadline (`read_deadline_seconds`, 60 s, over the deliveries; the create keeps
+its own per-operation deadline) -- and the caller's next pass reads again. It never returns a short list. Removed: the
+reopen loop, its pauses and cap (`NatsChangeLog`'s `reopen_pause_seconds`, `reopen_pause_max_seconds` and
+`max_reopens` keywords), and `NatsClient.reconnect_signal`, which only that loop read (a reconnect that lost deliveries
+shows as a lost delivery). Kept: the read windows byte bound, one-replica memory consumers, and the delete of a consumer
+whose create was abandoned at its deadline.
+
+### epoch: a table follower runs its first quiet pass at start
+
+**Fixed** (cobalt dev, 2026-12-16). A fresh hub refused the access-shape prewarm (503) for about six hours after every
+start whenever an access table had no epoch in the change log (never written, or aged out of the 24 h retention): its
+watch is pushed nothing, so only the quiet pass sights it, and `TableFollower` waited a whole pass interval (retention
+over four) before the first one. The first pass now runs as the watches start; later passes keep their interval, and a
+failed pass is logged as an error and retried only at the next interval. Reads per start: the log's state and one keyed
+read of each followed table's newest epoch, from NATS.
+
+### agent/acl: untrusted access-shape answers say why
+
+**Fixed** (cobalt dev, 2026-12-16). Three freshly started hubs refused the access-shape prewarm (503
+`ACCESS_SHAPES_UNAVAILABLE`) and logged only "a table or the access cache is not followed", never which.
+`AccessShapeAnswers.why_untrusted()` now names every failing part and its table: no follower set, a watch not running
+(which table's, with its last error, from the new `TableFollower.why_not_watching()`), a table not stamped, or the
+access cache not followed or not trusted (`AclCache.why_not_followed()`). `None` when trusted; memory only. The
+untrusted warning carries it in its message and under `why`, still once per untrusted spell.
+`follow_access_shape_answers` and `follow_access_tables` hand the follower's reason to what they follow, with the same
+signatures: a caller changes nothing.
+
+### core: a shared Arrow worker answers before it hands freed memory back
+
+**Fixed** (hub broker, 2026-12-16). A worker that a job left holding more than `_HAND_BACK_PAST` (16 MiB) over its last
+release ran the release in place (a full collection, Arrow's pool release, glibc's trim; 40-390 ms measured when it was
+added) before the job's value went back, so the caller waited for it: the broker's 12 MB copy answered 2.5-6.1x its
+bare copy, and its loop timing test failed on every run since. The release now runs on a thread of the worker once the
+answer is pickled to be sent (`_Answer`; the serving process still gets a plain tuple), and the worker's next job waits
+for what of it is left before starting. A job past the pool's bound still releases before answering: the pool judges
+the worker by what it holds after.
+
+### core: the list's second walk is bounded; a move reads the current full's data marks once
+
+**Fixed** (owner-asked, the quiet-check leftovers of cobalt dev 2026-12-16). A list read whose walk of the log's tail
+stopped short of a copy's quiet mark, the table written again past it, vouched the span with a second walk of the
+table's records from the writer's reach to its newest (`delta_list._found_the_newest`). After an idle or restarted
+writer that is a night: reach :945032 to head :1050406, 105,374 cleanup records, ~64 MiB a pod over NATS. That walk is
+now run only when it reads at most `_WALKED_SPAN` (4,096) records: the span is at most that many log sequences, or the
+first walk's records (read again) and the sequences past the mark are. Over it nothing is walked and the read waits
+with the new reason `LIST_NOT_REACHED` (`list_not_reached`), which every list reader takes as a wait (the registry's
+list catch-up, `moved_keys.PASSING_REASONS` and `WaitReason.LIST_NOT_REACHED`, `delta_range_keys`): the writer's next
+list round lists the table to its generation, past the mark, and the same read then reads the span from the list with
+no walk. The verdict needs no record (the first walk's are the caller's), so a bound and a wait, not paging. A range
+read, a list place and `delta_list_past` (the writer's read past a full's floor, and `check_full`'s list read) all
+answer it.
+
+`check_full`'s last fallback (`cut_updates._past_the_data_marks`) read the current full manifest in a worker once per
+refused check; given the move's `QuietSpans` it is now read once a move (`QuietSpans.full_data_marks`, the new worker job
+`volume_fulls.every_full_data_mark`): concurrent askers share one read, a failed or cancelled read keeps nothing, the
+state is replaced whole. Seven checks of a stranded move: one decode, was seven.
+
+### nats: short-lived consumers are one replica, reopened after a pause, and deleted when abandoned
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16: from 15:59:36Z nats-0 pinned at its 2-core limit;
+KV_aibots-epoch-changes held 279 consumers at 16:15:10Z, all inheriting the stream's R3, 127 made in 10 s, mostly
+`records_after` bounded reads; 206 still there at 16:18:08Z past their 30 s inactive threshold; 574 "Internal
+subscription took too long", 310 "stream has NO quorum, stalled", 469 new stream leaders). Every consumer
+`_KeyWatchConsumer.open` makes (key watches and bounded reads) now asks `num_replicas=1` beside its memory storage, as
+nats.go's ordered consumers do, so none is its own 3-peer raft group. (The paced reopens this entry also added are gone:
+see "a change log read opens one consumer and fails once".) A consumer create abandoned at its deadline is deleted
+by name once the connection is back (bounded by the create's deadline, best effort, logged), so a late create does not
+leave an orphan.
+
+### nats: change log reads on one connection never pass its max_pending together
+
+**Fixed** (owner-asked, cobalt dev 2026-12-16 11:35:39Z: "Slow Consumer Detected: MaxPending of 67108864 Exceeded" cut
+both reports pods). Each `NatsChangeLog.records_after` read was flow controlled (at most 32 MiB unread, nats-server
+2.14.2), but the server's limit is the connection's: two big reads at once reached 64 MiB, and the connection's key
+watches and requests count too, so the cut still came and every watch on the connection reconnected. Each client now
+owns a read windows gate (new `NatsClient.read_windows`, `threetears.nats.read_windows`): every read holds a narrow
+window (2 MiB, the server's first) from start to end, and answers its first flow control request -- which grows the
+window -- only once it holds the one wide window (up to 32 MiB). At cobalt's 64 MiB: 9 narrow windows and the wide
+one, 48 MiB at most, a quarter kept for other traffic. A ~64-record tail read never asks for the wide window; big
+reads run one at a time. The limit is not in the server's INFO: `NatsClient.connect(server_max_pending=...)` takes it
+(default 64 MiB, the server's default); a limit with no room for one read is refused at connect. A wait for a window is
+logged past 10 s and raises `ReadWindowWaitError` (a `KvError`) past 120 s.
+
+### core: a full's quiet check never walks a whole span the durable list cannot cover
+
+**Fixed** (owner-asked 2026-12-16, cobalt dev: a span no durable list covered, the table never listed, its list begun
+again after the pin, thinned, a gap or unreadable, fell back to walking every record of the table from the pin
+:945032 to the head :1050406, 105,374 records, ~64 MiB a pod over NATS). `delta_list.quiet_past` with `data_only`
+(`cut_updates.check_full`) now answers such a span by key: the log's newest data record of the table
+(`EpochLogNewestData`, one read a key) vouches it when the log still holds the pin and that record is at or before it
+(the read a copy's data mark is made by), asked before the list; and `check_full` lets a table still refused through
+when the writer's data mark in the current full covers the span (`FullTable.data_mark`: the full's floor at or past
+the set's, its data mark at or before the pin; read by name in a worker by the new `volume_fulls.full_data_marks`),
+which answers a span the log has aged past. What none vouches is walked only within 4,096 log sequences of the pin (a
+table written again a few records past the copy's mark, dev replay 2026-12-12: 28), else refused loudly with nothing
+walked, and released when the copy reads the newest data record (its pin moves to it) or the writer's quiet move
+publishes the table's data mark. Verdict changes: a span longer than 4,096 sequences that no keyed read, list or data
+mark vouches is refused where the whole walk vouched it; a night-sized span the log holds and the newest data read
+vouches is quiet with no record read (the check over 105,374 cleanup records reads none).
+
+### core: a full's quiet check reads the durable delta list first, the epoch log only past its end
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16 11:35Z: a full's rule-2 check walked the epoch log record by record
+from the pin :945032 to the head ~:1050406, about 100k quiet-time cleanup records, ~64 MiB a pod; NATS cut both pods
+off as slow consumers and the move hung). `delta_list.quiet_past` with `data_only` (`cut_updates.check_full`), given
+`list_root` and `list_workers`, now answers every table it would walk, or whose start the log aged past, from the
+table's durable list first (by (table, incarnation): the pin's place by halving, the blocks forward to the floor, in a
+worker), and reads the log only for the table's records past the list's end (the writer's lag). The list answers quiet
+when it covers the span, names only cleanup's records and its tail met no reset of any database; it refuses when it
+names a write or its tail met a reset. Where it cannot cover the span (no list, begun again, thinned, a gap, a tail the
+log let go) the log is walked as before. `DeltaListPast.tail_resets` (new, default False) says the tail's walk met a
+reset. Verdicts are unchanged but for one tightening (a span the log aged past whose tail met another database's
+reset was vouched from the list; it now refuses, as the log's walk always did); the check over 105,374 cleanup records
+now reads 64 log records (the tail) where it read all of them.
+
+### nats: a change log read never waits forever and never drops a record
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16, roll 11: two reports pods each read ~100k records (~64 MiB) of one
+key range at once through `NatsChangeLog.records_after`; the server cut both connections at 11:35:39 at its
+per-connection `max_pending` of 64 MiB ("Slow Consumer Detected"), the clients reconnected in 0.5 s, the records in
+flight were lost, and each read waited forever, with no log line, on its surviving consumer's heartbeats).
+`records_after`'s consumer is now flow controlled, so the server holds at most its window unread for the read (2 MiB at
+first, at most 32 MiB in nats-server 2.14.2, under the 64 MiB cut); its flow control requests are answered (through
+`allow_responses`, which every pod grant carries; no new grant). A lost delivery or a stall now fails the read once
+(see "a change log read opens one consumer and fails once"); the reopening this entry first added is gone. Records,
+order, the stop at `upto` and the absent-log errors are unchanged.
+
+### core, observe: stuck work is never silent; a claim held past its bound is handed back
+
+**Added** (owner-approved, cobalt dev 2026-12-16 11:35:39Z: a reports pod's browser-files move waited on a NATS
+change-log read with no deadline and logged nothing for 20+ minutes; its claims' leases kept renewing, so the other
+replica found those cuts "held elsewhere" the whole time). New `threetears.observe.ProgressWatch`: work tells it each
+step forward (`progressed()`); while it runs, when no step has come for `quiet_seconds`, one WARNING names the work
+(the caller's own fields, asked then) and its await chain, again each `quiet_seconds` while stuck, and one INFO once it
+moves again. One loop timer a run, re-armed only when it fires; nothing polled but memory. The await chain is the
+innermost waits under the work's task, each with its frames and the tasks awaiting it up to the root (Python's
+`asyncio.capture_call_graph`), bounded (25 frames a task, 8 waits, 16,000 characters). `CutClaims` takes `max_hold` (keyword, default None): a claim's lease is renewed no longer than that
+(`KVLease.hold(max_hold=)`); past it the work is cancelled, the claim answers `Outcome.LOST`, one ERROR names the cut
+and the bound, and the key goes, so the replicas watching the set's claims hear it and the cut is handed back. New
+`CutClaims.holding` (the cuts this process holds a claim on now) and `CutClaims.max_hold`. Expand only: without
+`max_hold` a claim is renewed for as long as its work runs, as before.
+
+### core: a file set's live chain records the data version its rows were read at
+
+**Added** (owner-approved, cobalt dev 2026-12-16: on roll 10 both replicas pinned data version 30151; recent_updates,
+demographic_analysis and race_detail, rebuilt by hand overnight (51, 52 and 52 cuts) at fresh numbers 30186-30188 from
+a copy at 30151, answered "files ahead" in the reports pod's files check for good, because one LSF table's mark had
+moved past the position the files recorded with no commit). A position is a writer's resume place and can move with no
+data change; a fresh number names no data. `FileSetWriter.write_full`, `write_cut_full` and `write_version`, and
+`cut_updates.VersionChoice`, take `data_version` (keyword, default None): the caller's version of the data the rows
+were read at, listed on every file the version writes, its record and the live chain (`live.json`) under
+`data_version`. `FileSetPositions.data_version` reads it back (None when not recorded, not compared), so
+`read_live_positions` and a record's `positions` answer it from the reads they make already; new
+`file_set_files.read_live_merged_listed` answers `read_live_merged`'s rows with the chain's `FileSetPositions` from the
+same one `live.json` read. Expand only: a write given none lists nothing new and crosses to the worker as before; a
+chain written without it (or by an older writer, whose entries a newer one carries as they are) reads None; an older
+reader ignores the key.
+
+### observe: a stall's thread stacks no longer leave every thread's frames in a reference cycle
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16: reports pods printed "Exception ignored while finalizing file
+<_io.BytesIO>: BufferError: Existing exports of data: object cannot be re-sized" at 04:35:01Z, during a 219 s
+browser-files move of 317 worker jobs, and 04:36:02Z). `LoopWatchdog`'s stall line read every thread's frames
+(`sys._current_frames()`), a dict holding the watchdog's own frame, whose caller's frame held the dict: a cycle only a
+full collection freed, keeping every thread's frame read with the locals it had when it returned. A pool's feeder
+thread caught mid-send kept its pickled call's `memoryview` over a `BytesIO` (`Connection._send`'s `buf`), which the
+collector could not close. The dict is now let go as the line is made; the line is unchanged.
+
+### core: a pinned copy says whether its derived tables are filled
+
+**Added** (owner-approved, cobalt dev 2026-12-16: after a cold start the follower published the full as c-21, reached
+`current` and told its listeners, and published the filled derived tables as c-22 ~0.7 s later; a reports move told at
+`current` pinned c-21 and ran 219 s on it, writing demographic_analysis and race_detail cuts with `lsf_held_runs` and
+`lsf_projections_newest` empty: 443 derived rows missing). `HeldMarks` gains `derived_whole` (keyword, default True):
+what `CopyFollower.current()` yields says False for a state published after a start not wholly from a checkpoint and
+before its whole settle published, read before each pin as `WriterCopy.of`'s `settle_due` is. The follower clears it
+once the settle has published and before it tells its listeners, so the pin a listener's consumer then takes says
+True. Expand only: every other caller and shape is unchanged.
+
+### core: a move's full checks walk a quiet span once, and judge it off the event loop
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16, after a cold start: 72 event-loop stalls in 2 minutes,
+04:33:58-04:35:59Z, 4.9 s in all, up to 106 ms each, in `delta_list._quiet_before_a_later_write`). Every claimed cut's
+full check (`cut_updates.check_full` -> `delta_list.quiet_past`) walked the same span of its table's records, the pin
+`:945032` to the head `:1050406` (about 100k, nearly all quiet-time cleanup's), and judged each record on the loop. A
+walk of 512 records or more is now judged on a thread taking turns with the loop, its records let go there (a
+night-sized walk held the loop 108.6 ms in one turn in the test, now under 5 ms). New `delta_list.QuietSpans`: made
+once a move by the caller and passed as `spans=` to `check_full` (and `quiet_past`), it answers a table's span asked
+again in the move (same table, pin and floor) from the first run, concurrent askers awaiting the one run; a failed run
+keeps nothing. Verdicts unchanged. Consumers make one a move and pass it to each full's check (the reports pod's
+`check_report_full`).
+
+### core: a full's check against a set position lifted to a quiet head judges as the data marks do
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16: demographic_analysis and race_detail's set positions lifted to a
+quiet-moved full's token `:1050283`, every pin at the copy's data mark `:945032`, 306 cuts refused every minute,
+demographic_analysis 186 and race_detail 120; old files served). `cut_updates.check_full`'s rescue
+(`delta_list.quiet_past`, now with `data_only=True`) counted quiet-time cleanup's own records between the pin and the
+floor as writes, and could not vouch once the log aged past the pin. It now walks past cleanup records (by their
+cleanup floor, whether or not they name `newest_data`), walks to a newest record between the pin and the floor as it
+did to one past the floor, and where the log's front has passed the pin reads the durable delta list from the pin's
+place (`delta_list_past`, given the new `list_root` and `list_workers`; blocks read in the workers, off the loop). A
+data record between the pin and the floor, or a span neither the log nor the list can cover, still refuses. The next
+cut's check heals a position already lifted. The list's own walk keeps the strict rule. Consumers pass their delta
+root and list workers (the reports pod's `KeyedSource.delta_root` / `list_workers`) to `check_full` to get the list
+half.
+
+### core: a full carries where its table's data stands, and a copy never hands its floor out as that mark
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16: a reports pod cold-started from a full the writer's quiet pass had
+moved to the log's head handed that head, `:1050283`, out as the table's data mark until its first catch-up read the
+table's newest data record, `:945032`; a file-set pass between, 02:47:10Z, recorded the head as the set's position of
+demographic_analysis and race_detail, and every later cut pinned `:945032` below it and was refused,
+`FullBelowSetError`: 306 refusals, the sets stuck, old files served). The writer now records beside each full's table
+entry where the table's data stands at the full's floor (`FullTable.data_mark`, `(floor, data)`, manifest key
+`data_mark`): the quiet pass (`quiet_round`, by the log or by the durable list) the newest data record it read, or the
+mark it kept for that floor; a fold round its mark while the floor stands, or the floor itself when it is a commit the
+round carried, else none; a rebuild or whole recovery none. A copy loading a full (`CopyFollower`'s cold start, reload
+and landing) starts its marks there (`GenerationMarks.adopt_full`): `marks()` and `current()` hand the data's mark out
+from the first moment. A full whose entry says none for the floor loaded (a manifest an older writer published) has
+the table's mark withheld, `None` as for a table with no mark, until the catch-up reads the table's newest
+(`saw_newest`) or applies a record of it: late, never past the data. Expand/contract: the key is written only when
+known, so an entry without it encodes byte for byte as before; an older reader ignores it, and a manifest without it
+loads. A checkpoint start keeps its walk marks as before.
+
+**Added**: a consumer can tell a withheld mark from no mark. `current()`'s marks (`HeldMarks`) carry `withheld`, the
+tables whose mark reads `None` because it is withheld, built with the marks under the same pin;
+`CopyFollower.withheld()` answers the same beside `marks()`; `GenerationMarks.withheld(table)` and
+`withheld_at(table, token)` answer it per table. A table with no mark at all is never named. Why: `None` alone read as
+"the copy holds no change of this table", so a reports set pass would record its set's position without the table and
+its cuts' listings would lack it; a consumer naming withheld tables waits for the catch-up instead. Expand only:
+`current()` and `marks()` keep their shapes.
+
+### core: a writer whose epoch log aged past a full's floor reads the durable list from the floor
+
+**Fixed** (owner-approved, cobalt dev 2026-12-16: lsf_projections' floor `:942421` stuck, 38,180 cleanup entries
+past it, then 7 refused recoveries in 3 minutes, never ending; county_data_centers, county_scores and report_settings
+the same). Cleanup records written before the hub named `newest_data` read as data, and every later cleanup record of
+their key copies that forward, so the quiet pass never moved the floor; once the log's retention passed it the start
+owed a lost-log recovery, which could not place the hub's owed reset file (`owed-<hex>`, listed at `:941718`, below
+the floor) without the log and refused it every try. Where the log no longer covers the span, or names data past the
+floor, the writer's start (`_relearn`), its quiet pass (`_listed_quiet`, `quiet_round`'s `listed`) and the recovery's
+owed-file placement (`_owed_resets_past`) read the durable list from the floor, by key
+(`delta_list.delta_list_past`: the floor's place, its blocks in a worker that hands back only a summary, then the log's
+tail by key): only cleanup's records past the floor is quiet (the full moves to the head, the manifest alone, no
+recovery); an owed file the list does not name past the floor is held by the full (neither read nor cleared). An owed
+file placed by its record is deleted through the normal delete path once both fulls' floors and every copy are past
+it, so no later recovery meets it. A list that cannot cover the span (no list, thinned, a gap, a tail the log let go)
+answers nothing: the recovery and its loud refusal stay as before.
+
+An owed file already on the volume below the floor (cobalt dev 2026-12-16:
+`lsf_projections/owed-01a2771256627783991d9eb66a3becd9.arrow`, record `:941718`, floor `:942421`; prod's older release
+likely has the same) was placed only by a record walk, and once the quiet pass moved such fulls no recovery ran, so it
+was never deleted. The quiet pass (the one right after each start, and later ones) now lists each table's own owed files
+on the volume (`<table>/owed-*.arrow`, names only, off the loop; a table placed in full is not listed again that
+holding), before it reads the log's head, and places each one no walk placed by `_owed_resets_past`'s rule from the
+floor up to that head (`_place_owed_left`): not named past the floor, held by the full and placed at the floor; named as
+a reset's clear, at its record. The delete step then deletes it once both fulls' floors and every copy are past it. A
+span the log and the list cannot cover places nothing: the file is kept, read again once the floor moves. A fold that
+keeps its files (`retention="keep"`) lists nothing and keeps them.
+
+### search: a request made outside a connection scope reads the trust store off the event loop
+
+**Fixed** (3tears CI on 82cd33bfb, two search tests failing the loop-stall limit on a busy runner).
+`StandaloneTransport` builds a client for each call made outside `connection_scope()`, and each client read and parsed
+the CA bundle on the loop (2.7-6.8 ms measured on macOS arm64, more on a loaded host). It is now built on a worker
+thread. Answers unchanged.
+
+### core, evals: a failed pool job or thread call no longer leaves its error in a reference cycle
+
+**Fixed** (reports b72c2161a found the shape in its own worker pool, 2026-12-15). A frame that held a future while
+that future's error raised through it made error -> traceback -> frame -> future -> error, a cycle only a full
+collection frees, holding every local of every frame in it (a job's hand-off, its result's slot) until then.
+`ProcessWorkers` (a job's own error, a dead worker's `BrokenProcessPool`), `SharedArrowPool.run` (a job's error, a
+dead worker, a failed lease or reservation, a failed claim or replacement), a failed generation start, the store's
+awaitable calls (`_off_loop_awaited`), and the thread calls of the process memory reporter's `aclose`, the SQLite
+backend's `_to_the_end`, the copy follower's merge room, copy queries' lease, `FileSetWriter`'s hand-off, and evals'
+job leases, job work, launch groups, cassette flush and analysis writes each let go of the future (or the error's
+frames) before the error leaves. `tests/unit/test_pool_errors_leave_no_cycle.py` fails on any pool frame left in a
+cycle or any error the collector reports.
+
+### nats, epoch, core: the restore window's floor reads whichever record is oldest when it reads (`held_window_floor`)
+
+**Fixed** (owner's ruling 2026-12-15; cobalt dev: 3 of the last 6 cleanup passes refused). `held_window_floor` read the
+record at the state's `first_seq` by that sequence alone; the log's front ages out at about 1.5 records a second, so
+the record was often gone by the read and the floor came back unknown (the hub's broker then refused the cleanup
+delete: "was no longer held when read"). It now reads the first record held at or after `first_seq` in one message get
+(`NatsChangeLog.first_held`: `get_msg(seq, subject="$KV.<bucket>.>", next=True)`, as `oldest_unkept` reads), through
+`EpochGenerationSource.oldest_held`, whose token names the sequence the log answered. A newer front was appended later
+and stamped no lower, so its floor is the same or higher and the window's safety argument holds. A log holding no
+record from `first_seq` on still has no floor. `ChangeLogWindow` and the keeper's log protocol name `oldest_held` in
+place of `epoch_at`; the hub's broker reads it (hub `cleanup_window_bound`). `first_held` and `oldest_held` join the
+owner-only by-sequence reads (`tests/enforcement/test_pods_read_the_change_log_by_key.py`).
+
+### epoch, core: a walk of the change log reads thousands of record bodies off the event loop
+
+**Fixed** (cobalt dev 2026-12-15: event-loop stalls of 50-230 ms, 9 of 10 stacks a change-log walk reading every
+record body with pydantic on the loop). `EpochGenerationReader.changes_after` (a writer's start, its quiet pass, a
+copy's catch-up) and `changes_of` now read the bodies, find the resets and judge each key's chain on a thread taking
+turns with the loop (`threetears.core.loop_turns.LoopTurns`, a turn every 0.5 ms of the interpreter lock) from 64
+records on; below that, on the loop as before. The writer's list round makes its entries the same way from 1,024
+records on (`delta_list.delta_list_entries`, used by `DeltaFolds._advance_list`). Answers unchanged. One record's
+entry made by hand, for a test or a sample standing in for the fold, is `threetears.core.testing.delta_lists.delta_list_entry`.
+
+Measured (macOS arm64, Python 3.14): a body reads in 6.5-7.1 us; 5,000 held one turn 32-36 ms on the loop, 18-25 ms at
+a time on a plain thread (Python throughout, so the lock), and at most 1.5 ms on the turn-taking thread. A worker
+process was measured and not taken: rebuilding each record from its answer (`model_construct`) costs 3.5 us of the
+6.5 on the loop. The lasting fix is a walk that hands its callers Arrow rather than a record object each: a design
+for the owner.
+
+### core, epoch: quiet-time cleanup's own record is never a data mark (`GenerationMarks.passed`, `EpochQuiet.newest_data`, `EpochLogNewestData`)
+
+**Fixed** (owner's ruling 2026-12-15; cobalt dev, reports' diagnosis run 27: two copies of identical rows started 86 s
+apart held lsf_projections at 952022 and 962963, and every demographic_analysis cut was refused on one replica). Quiet
+cleanup's deletes are records of their table (`EpochChange.cleanup_floor`), about 9.7 a second and 96% of the log, and
+since the marks below follow the data, a copy's start took the table's newest record, cleanup's included, as where its
+data stands, and walking one moved it there. A cleanup record changes nothing a reader sees, so it is now never a data
+mark and never makes a table written:
+
+- the writer names, on each cleanup record it appends, its key's newest record that is not cleanup's
+  (`epoch_change.epoch_body_naming_data`, a `newest_data` field before `prev`), from the key's last record it already
+  knows or reads by key; `epoch_change.entry_newest_data` reads it off a stored record's tail;
+- `EpochGenerationReader.quiet_after` answers it as `EpochQuiet.newest_data` from the same keyed read of the table's
+  newest, and a catch-up's `saw_newest` (first sight and current) takes it in place of the newest;
+- applying a cleanup record (the walk, the durable list) moves the walk's mark only (`GenerationMarks.passed`); a walk
+  ending on one moves by `vouch`, the data staying at the newest record a reader sees;
+- the writer's quiet pass judges a table by `newest_data_epochs` (`epoch_change.EpochLogNewestData`): a table whose
+  only records past its full are cleanup's moves to the log's head, and `DeltaFolds._refold_stale` no longer asks a
+  refold of its states at every writer holding.
+
+No read is added: every value comes from reads made before. Rolling: a record from a writer built before the field
+names none and is read as data, as before; an older reader ignores the field. The fix takes hold once the log's writer
+(the hub's broker) runs this release.
+
+**Consumers (reports):** nothing to call differently; the hub's relock carries the writer half.
+
+### core: a copy's marks follow the data it holds, not the log's head (`GenerationMarks.held`, `HeldMarks`)
+
+**Changed** (owner's ruling 2026-12-15; cobalt dev 2026-12-15: two replicas at identical data held 951388 and 951416
+for the same tables, moved with no commit). A quiet pass moves a table's walk mark to the change log's head (so the
+walk stays inside the log's retention), and a copy handed that mark to consumers: two copies of the same rows held
+different marks, and every comparison by token (a cut's listing against a copy's position) read identical data as
+different until the next commit. Now `CopyFollower.marks()` and the marks of `CopyFollower.current()` are each
+table's mark at its data: the token of the table's newest record the copy holds (`GenerationMarks.held`). Only a record
+of the table moves it; nothing of the table lies between it and the walk's mark, so "the copy holds every change up to
+record T" reads the same against either. `current()` yields a `generation.HeldMarks` (a mapping of those marks) whose
+`resume` is the walk's marks the change was stamped with; `CopyCheckpoints.write` records `resume`, so a restart still
+walks the log from inside its retention. `GenerationMarks.vouch` is the quiet move (the walk moves, the data does not);
+`advance_to` stays the move onto a record; `GenerationMarks.saw_newest` places an adopted floor (a full's, a
+checkpoint's) at the table's newest record when a catch-up reads it at or below the mark; `held_at` reads an older
+walk mark at its data. No read added: every input is the catch-up's own read of the table's newest epoch.
+
+What stays: a mark adopted from a floor while the table's every record has left the log stays at that floor (two
+copies loaded from the same full or checkpoint agree; from different ones, not until the table's next record).
+
+**Consumers (reports):** nothing to call differently: `CopyPin.marks`, `drops_view` and the writer's drops read the
+data's marks from the same calls. Positions recorded before this (a cut listed at a head) are at or past the data's
+mark, so `reaches` still says reached; an exact comparison (`files_check._reaches_the_copy`) sees such a cut as moving
+until its next write, as at any commit.
+
+### core: a located table reloaded whole from the writer's full keeps its locator
+
+**Fixed** (reports' `test_full_after_keys_unknown_reload`, 2026-12-14): a copy on the worker backend that reloaded a
+located table (split by its scope column, keyed without it) whole from the writer's full published no `__located__`
+part, so the table's next change was refused (`MisshapenTableError: ... no locator part`) and the copy stopped
+following it. The reload worker stages the locator a part a scope value, as a cold start writes it; its publish took
+only a one-part locator file no staging writes. `Reloaded.located` now carries every staged locator part, and the
+publish writes them through the same `_write_locator` a cold start uses; a merge's read of the staged full finds them
+too. No per-change path changes.
+
+**Consumers (reports):** nothing to act on.
+
+### core: a cut's keyed advance refuses a written key the copy past it does not hold (`WrittenKeysAbsentError`)
+
+**Changed** (reports' `test_full_after_keys_unknown_reload`: a timestamp key spelled one way in the change file and
+another in the copy made every written row a delete, and a page showed zero rows as current). `moved_rows` no longer
+writes a delete for a key the range's change wrote (its last word in the range, vouched for by its file) that the copy
+does not hold while the range reaches the copy's position. It raises `moved_rows.WrittenKeysAbsentError` (table, cut,
+`start`, `upto`, `absent` count; never a key's value) and writes nothing for the cut, counted by
+`moved_rows_written_absent_total{table}`. Still a delete, never refused: a key the range deleted, one under a prefix it
+cleared, one the copy holds in another cut, one no file vouches for (keys-only, recreated or confirmed from L3), a
+key of a table keyed without its scope named under two scopes, and any key of a range that stopped short of the copy.
+The check uses the read the advance already does: a keyed read's step is now also given each read's asked keys as
+given (`{read}.__keyed_keys`, `shared_copy.KeyedStep`; not counted in `StepCounts.rows_in`), and `moved_keys`'
+`DELETED_COLUMN` is null where no file vouches for the flag.
+
+**Consumers (reports):** `update_set` records the cut failed and re-raises, as for any failed cut build; a consumer
+calling `moved_rows` or `write_cut_update` itself sees the error raised. Fix the cause (the spellings, or the copy's
+apply), never the cut's files.
+
+### core: `WriterDrops.noted_why` says which noted scopes a wait can end; a dead write's commits are let go
+
+**New** (reports' dev, 2026-12-13 05:41Z: the forecast loader waited on itself after one failed LSF update, its own
+landed commits kept in the writer's note because their scopes were held). `WriterDrops.noted_why(copy)` answers
+`writer_drops.NotedWhy(behind, held)` from memory (no L3, no NATS), once the note is pruned by `copy`: `behind` are the
+scopes of entries the copy's mark has not reached (the copy's next apply ends them, so a caller may wait for it);
+`held` are the scopes of entries kept only for a write in progress, or of a dead write's commits, which no apply ends
+(only that write's commit or close does). `NotedWhy.scopes` is both. `WriterDrops.abandoned(tokens)` names the noted
+commits of a write that died (abandoned or superseded): they read as `held`, never `behind`, and are let go once the
+copy's label says every scope they touched is only withheld.
+
+**Changed:** the note now lets go an entry the copy has applied once its scopes are only withheld (before, it kept it
+while the scope was held at all). Entries the copy has not applied are kept as before, so `ready()`'s refusal of a
+rescue touching them still holds.
+
+**Consumers (reports):** a writer that waits for its copy while scopes are noted waits only on `noted_why(copy).behind`
+and treats `held` as something no wait ends; a writer that closes its own dead write passes its commits' tokens to
+`abandoned`. Reports' `CountyDrops.noted_why` and the LSF pull already do.
+
+### core: `step_timing`, one clock and naming for a piece of work's steps; each `load_files` request logs its own
+
+**New** `threetears.core.step_timing` (stdlib only, like `request_timing`, so the hub's broker and a pod import it
+without the L3 backends). `timing_steps(*names, began=None)` opens a `StepTimings` in the task until its block ends;
+`spent(step)` and `since(step, began)` deeper in the work add to every open timing that names the step, and
+`StepTimings.step` / `.since` / `.add` add to one timing. `StepTimings.fields()` is the line's fields: each step as
+`<step>_s` rounded to `ROUND_PLACES` (4, the hub's `L3 operation timing` rounding), then `other_s` (the time no step
+names) and `total_s`. `clock` is `time.monotonic`, the clock `IncomingMessage.monotonic_received` is read on, so a
+request's timing may start at its arrival.
+
+`SchemaBackedCollection.load_files` now logs `a load request's steps, in seconds` (`LOAD_REQUEST_STEPS`) as each
+request ends, success or failure: `slot_wait_s`, `save_delta_s`, `request_s`, `apply_s`. Timings only: the load runs
+as before.
+
+**Consumers:** nothing is required. To log a step line in the same naming, time it through `timing_steps` and round
+any extra seconds field with `ROUND_PLACES` (the hub's broker load lines and reports' LSF table load do).
+
+### core: shipped in 0.96.6 from main but not named in its notes
+
+These came into this line with main's 0.96.6 and 0.96.7 and are unchanged since; 0.96.6's notes left them out.
+
+- **`versioned_answers.GivenAnswer` (breaking for a caller that builds one):** it carries the row's text,
+  `base64_body: str` (byte for byte `base64.b64encode` of the gzip bytes), and `gzipped: bytes | None`, in place of the
+  field `body: bytes`. `GivenAnswer.body` is now a property that still answers the gzip bytes, decoded when read (a
+  large one a slice at a time, so read it off the event loop). A caller that only reads `.body` and `.outcome` changes
+  nothing; one that sends the answer on as base64 (a tool result's gzip content) should send `base64_body` as it is
+  instead of encoding `.body` again; one that constructs `GivenAnswer(body=...)` must pass
+  `GivenAnswer(base64_body=..., outcome=..., gzipped=...)`. No consumer constructs one (reports' `answer_cache` reads
+  `base64_body`).
+- **New** `versioned_answers.encode_answer(version, request, text) -> EncodedAnswer`: an answer encoded for its row in
+  the worker process that computed it (`EncodedAnswer(version, request, gzipped, stored)`, byte for byte what
+  `VersionedAnswers.answer` stores). A `compute` handed to `VersionedAnswers.answer` may return an `EncodedAnswer` in
+  place of the answer's text, so the serving process does no gzip, base64 or JSON of its own; a compute giving text
+  works as before. Reports' compute workers use it.
+- **New** `shared_copy.PartitionedColumns`: column hooks that also declare `partition(table)`, the columns over whose
+  rows one computed value is computed (hooks without it are row-local), and `shared_copy.computed_reach(hooks, table,
+  run_column) -> ComputedReach`, the check of whether a table's computed columns can be computed per run piece (row
+  local, or a partition holding the run column) or not, named. Reports' copy hooks declare their AP snapshots'
+  partition.
+- **New** `delta_keep.KeptChange`: what a keep rule's per-change form answers. `DeltaKeepRule` keeps `keep(rows)` and
+  gains `index(rows)`, `settle(index, written, removed, held) -> KeptChange` (the renewed index and the rows let go)
+  and `kept(rows, let_go)`; the base keeps every row, and a rule that overrides `keep` alone is refused by the
+  per-change form (`has_per_change_form`). A product's keep rule that the per-change fold will run implements them
+  (reports' `LsfKeepRule.settle`).
+- **New, not called by any consumer yet** (building blocks of the per-change full, decision 59 of
+  `docs/design-pod-delta-files.md`, and of the copy writing only what changed): `copy_parts.RUN_LIST_KEY` (the footer
+  metadata key a per-run part's run list is stored under); `run_pieces.Cut`, `run_pieces.INDEX_COLUMNS` and
+  `run_pieces.PART_COLUMNS` (the shared planner of per-run parts); `full_newest.INDEX_AT`, `INDEX_HELD`,
+  `NewestReader`, `NewestRenewal` and `newest_group` (a per-run state's newest index, renewed per change);
+  `full_pieces.Reach`, `SETTLED_LEVEL` and `YOUNG_LEVEL` (the stable cut of a full into pieces); and
+  `volume_fulls.fingerprint_sum` (a state's fingerprint from its slices' fingerprints). Nothing to do until a later
+  release says so.
+
+### mcp: a tool over a `functools.partial` reads its annotations in the wrapped function's module, and a module's source is parsed once
+
+**Fixed** (hub CI, 2026-12-14). A handler that was a `functools.partial` has no `__globals__`, and its module is
+`functools`, so a text annotation was read by `functools`' imports: all of `functools.py` parsed and walked once per
+tool, on the event loop (the hub's start held it 0.64 s in one turn, 50 tools = 50 parses), and a `CallContext` imported
+for type checking went unfound. `McpTool` now sees through `partial`, `partialmethod` and nested partials to the wrapped
+function and reads its module, and reads each module's imports from its source at most once per process. No caller
+change; a bound method or plain function is read as before.
+
+### core: every timestamptz column a copy and its delta files hold is in one spelling, its key's or not
+
+**Fixed** (cobalt dev, 2026-12-14; owner ruling the same day). A column outside the key kept the spelling of the path
+that wrote its row: a warehouse export's no zone (`2026-11-03T23:59:00`), the rail's and L3's `...Z`. One cut of a pod's
+copy held 3,408 rows of `lsf_projections.data_time` ending `Z` and 110,078 with no zone, every pair the same instant, so
+a file and its copy differed by text alone. Every `timestamptz` column held as text is now spelled as a key's is
+(`...000000+00:00`, `arrow_keys.instants_respelled`, in Arrow; each instant read by `arrow_keys.utc_micros`, the one
+reading every comparer takes; the microsecond kept, a null null, a text that is no instant or a fraction past the
+microsecond refused with a `ValueError`) wherever a row is newly written: a delta file as it is built
+(`TableDelta.instants`, `build_file_table(instants=)`; a write's rows, a load's, delete markers, a recreate or recovery
+from L3), a full rebuilt from L3, and a copy's change from the rail or L3 (`SharedCopyBackend(instants=)` now takes any
+text column, not only a key's; `schema_backed.rail_instant_columns` names them).
+
+**Rows the pod already holds are never respelled** (owner's ruling, 2026-12-14). A start loading a checkpoint
+(`SharedCopyStages.stage_stored_rows`, new; the checkpoint stages its parts through it), a full's part files read into
+rows, and a reload's parts are pages of the new kind `shared_copy.STORED`: applied as rows are, their text as stored, no
+instant column outside the key read (an instant in the key is spelled as before). Why: respelling every instant column
+of every table a start loads was table-sized work in the apply worker (lsf_projections: 12.57M rows, two instant
+columns, 1.1-3.7 s a million values). A hook's let-go rows are matched to held rows as instants
+(`rows_named(instants=)`), never respelled. `arrow_keys.utc_micros` now reads a large text column too (it raised).
+
+**Rolling upgrade.** Nothing already written is rewritten or read again for its spelling. A full, a file or a copy an
+older pod wrote in two spellings is read as it is; a held row takes the one spelling when a write changes its instant,
+and a row written again with the same instant keeps its held text (`arrow_keys.held_spellings`), so no column token
+moves and no browser file is fetched again for a respelling. A table with no instant in its key still loads a full's
+part files as they are. Old readers read the new spelling: it is the one a copy has held its key instants in.
+
+### core: a match told its instant columns compares instants, never their text
+
+**Added** (cobalt dev 2026-12-14: reports' files check counted 104 tables as differing, every one
+`lsf_projections.data_time`, whose rows held one instant spelt with no zone in the files and with `Z` in the copy).
+`arrow_keys.key_codes`, `rows_named` and `rows_not_named` take `instants=` (keyword, default none): each named
+`timestamptz` column is matched by its instant, so `2026-11-03T21:49:00`, `...Z` and `...+00:00`, with or without a
+fraction, are one value, a microsecond apart two, a null a null. A text no reading takes raises `pyarrow.ArrowInvalid`;
+never matched, never passed over. Every other column compares as before. New `arrow_keys.utc_micros` (a column's
+instants as int64 microseconds in UTC, in Arrow's kernels). A full's fingerprint and the writer's drift sample read an
+instant through `utc_micros` too: one reading, not two; a fingerprint is unchanged (format `f2`).
+
+### enforcement: the dict-state check parses each module once a run and indexes each module once, same findings
+
+**Fixed** (2026-12-14). 3tears' own `test_no_unexplained_raw_dict_state` took 262-369 s on the pool and passed its
+600 s cap on two hosts. The call-scope proof re-walked a whole module for every reference to a class or function (its
+imports, its top-level bindings) and a whole function for every local it followed; each walk of a run also parsed its
+roots again (the shared parse cache holds the first 8 MiB of source) and the proof ran twice over the same trees. Now
+each module's imports and top-level bindings and each function's reads and bindings are indexed once a run, and one
+`WalkedTrees` (new, `threetears.enforcement.dict_state_detection`) holds a run's parse of its roots and its call-scoped
+classes for every walk that shares them. The walker's raw output over 3tears (every candidate, every class verdict,
+every finding) is byte-identical before and after. The test now takes about 21 s locally (196 s before, measured the same way) and 27-69 s on the pool.
+**Added:** an optional `walked` argument to `find_dict_state_violations`, `find_stale_allowlist_entries`,
+`find_mutated_state_violations`, `find_stale_immutable_debts` and `without_call_scoped`. Handed a parse of other
+roots, each raises `ValueError`. Counted guards in `packages/enforcement/tests/dict_state_detection/test_walk_cost.py`:
+one parse request a module a run, and as many whole-module walks for twenty uses of a class as for two.
+
+### core: a load of a delta-file table past the broker's prefix bound is refused before anything is sent
+
+**Fixed** (lost-log diagnosis, 2026-12-14; owner ruling the same day). The hub's broker records an `l3.load_files`
+request whose key prefixes pass 128 KiB by its constants alone, dropping the prefixes, and checks key and copy
+prefixes together only on a load's last request, after the others committed. A request of such a load that stopped
+part way was recorded keys unknown naming no file: for a table that opts in to delta files, a hole no copy can fill.
+3tears set no upper bound on a load's prefixes and sends all of them on every request. `SchemaBackedCollection.load_files`
+now refuses a load with a `delta` whose key prefixes and copy-only drops together pass the bound, before its first
+request and before the replaced prefixes' delete, with `LoadPrefixesTooLargeError` (new in `threetears.core.exceptions`,
+a `ValueError`; carries `table`, `size`, `limit`, `prefixes`; says to name fewer, wider prefixes or split the load). A
+table that saves no delta file is loaded as before (the broker's constants record is wider, never a hole). **Added:**
+`epoch_change.LOAD_KEY_PREFIXES_MAX_BYTES` (128 KiB, half the record bound) and `epoch_change.key_prefixes_bytes`
+(each prefix's `json.dumps` text, summed: the broker's measure). **Consumers:** the hub's broker imports both in
+place of its own `_KEY_PREFIXES_MAX_BYTES` and its inline sums, so the two ends never measure apart.
+
+### core: the writer never publishes a full past a write naming no delta file that it has not read
+
+**Fixed** (owner ruling 2026-12-14; diagnosis of the lost log at copy start). A record of a delta-file table naming no
+file that no restore wrote (a hub `l3.load_files` stopped past its prefix bound writes one keys unknown) made the
+writer's start (`DeltaFolds._relearn`) owe a `log_lost` recovery. That recovery reads only the keys the delta files
+name, so it published the part at the record's position still holding the old values, and copies that had refused the
+record loaded them as current: a loud refusal became a silent wrong value. A running writer did the same by folding a
+later commit (its parts marked current to that commit's token). Now such a table is held where it is, at the start and
+when a running writer's list walk hears the record: counted (`delta_fold_unread_writes_held_total`, by table), logged
+once a holding at ERROR with the table and the record's token, no commit folded, no quiet move and no recovery by key
+run past it, zero L3 reads. The table is late until the record is gone (a reset of the table past it; a record before
+a reset naming its file no longer counts), never wrong. A log restore's own record (`EpochChange.restored`) still owes
+the start's recovery, which vouches for the restore's window; quiet-time cleanup's own delete is still no write. The
+writer's start, its list walk and the restored record's guard (`_held_back`) judge by one list (`_unread_writes`).
+**Behaviour change:** a writer that used to recover such a table by key at its start now holds it; tests that used a
+fileless write only to trigger the recovery now use a restored record.
+
+### core: a cut's live full's table schemas, read without a row and held to `live.json`'s record
+
+**Added** (reports' file check after a pod roll, dev 2026-12-14: 969 of 1,075 cuts not checked). A replica learnt a
+derived table's columns only when it recomputed it, and a finished set recomputes nothing, so a fresh replica could
+not declare a merge of its files. `read_live_full_schemas(root, set_name, cut, keys)` (`file_set_files`) reads the
+cut's `live.json` by set and cut, then only the schemas of the full it names: one `stat` against the listed size, the
+file memory-mapped, each stream's schema message read and its batches stepped over, no row decoded. Each table asked
+is held to the digest the full's entry records (`defined`, in its recorded form: keyed against the schema and the
+key given, columns-only against the schema), and answered with the live version. A full whose entry records no
+definition, that holds no table asked, or whose stream is not its recorded definition raises `FullSchemaUnfitError`
+(new, a `ValueError`; crosses a worker whole). **Consumers:** reports' `enr.files_check` declares each report's
+derived tables from it, one read a report (its `plans/file-check-after-a-roll`).
+
+### core: quiet-time cleanup's own records are no lost log to the writer
+
+**Fixed** (cobalt dev 2026-12-14: a writer started after a frozen, quiet stretch with cleanup running said "a folded
+table's epoch log was lost" for `lsf_projections`, counted `delta_fold_recoveries_total{why="log_lost"}`, and ran a
+recovery that read 0 keys and republished the same full). Cleanup's delete commits name no delta file by design
+(`EpochChange.cleanup_floor`) and move no row any reader sees; the copies' catch-up already marked them applied
+reading nothing, but the writer's start (`DeltaFolds._relearn`) and the restored record's guard (`_held_back`, asked
+by `_restored_past` and `_held_past`) counted any record naming no file as a write the delta files may not hold. One
+test now serves every reader: `EpochChange.cleanup` (the copies' catch-up, `DeltaFileRecord.cleanup`, the durable
+list's entry, the cleanup timer's stir) and `EpochChange.fileless_write` (a record naming no file that is not
+cleanup's: the writer's start and the restored guard). A real write naming no file still owes the `log_lost` recovery,
+said at WARNING with its token, as before.
+
+### core: a cut's full reserves its own parts' bytes and grows as it writes; the piece server queues workers
+
+**Fixed** (reports' dev pods, 2026-12-14, after the 2026.11.03 history load: every cut of race detail was refused
+every move, `SharedArrowFullError: no room for a 4152008156-byte result in 8589934592 bytes`, beside about 4.6 GB of
+versions). `FileSetWriter.write_cut_full` reserved one slot at every file of the cut's tables, every scope's
+(`atables_bytes`, removed here: nothing else called it), then wrote one scope's rows. Its read's result is now a slot in pieces
+(`SharedArrowStore.areserve_pieces`, new): the first sized by the cut's own parts (`cut_fulls.cut_own_bytes`: the
+scope's parts of each split table, every file of a table shipped whole) and the 1 MiB spare, grown as the read writes
+up to `result_grow_to` (a quarter of the store, unchanged). At night size (1,000,000 rows over 51 scopes) VA's full
+asks 2,094,248 bytes and writes 945,168; it asked 55,126,770. `CutFull` says `reserved_bytes` and `written_bytes`; a
+claimed result says the most of the store it held (`MappedSegment.reserved_bytes`). A refused next piece or growth
+names the bytes needed and the bytes the result wrote before it.
+
+`PiecedSlot.plain` / `of_plain` and `slot_of_plain` (with `PlainSlot`) carry a slot to a `process_workers` job, which
+hands only plain data; `cut_full_rows_job` takes either shape. The `JobPool` protocol gains `SharedArrowPool.run`'s
+`result_grow_to`, forwarded by the files update's costed pool.
+
+The store's piece server listened with a backlog of 1 and answers one worker at a time: two process workers writing
+pieced results at once found the queue full, and macOS refused the connect (`ConnectionRefusedError`; Linux blocks).
+It now queues 128. **Consumers:** reports' files pass sizes its file jobs the same way (its
+`plans/files-cuts-grow-their-slot`).
+
+### core: one single's whole-group read says what it decoded (`FileSetGroups`)
+
+**Changed** (the root rule suite red on this line: `test_slf001_pragma_policy` and `test_private_binding` flagged
+`test_file_set_live_group.py`, whose rows-read test reached the private `_tables_streams` to count what the read
+decoded). `file_set_files.read_file_set_groups` now answers a `FileSetGroups`: a mapping of table -> (groups replaced,
+their rows), read as the dict it answered before (`.items()`, `[table]`, equal to a dict of the same items), that also
+says what the read took: `rows_decoded` (the asked tables' rows and cleared prefixes), `streamed_bytes`, and
+`streams_passed` (the single's other tables' streams, passed by their headers, never decoded). The rows-read test
+asserts on those: a five-row change decodes 6 rows (its rows and its one cleared group) in a cut of 20 rows and in one
+of 20,000 alike, and passes the other table's one stream. A proof run can check the same counts. **Consumers:**
+reports' `since_groups` reads it as the dict it was; nothing to change.
+### core: while one table of a scope waits, the copy holds that scope whole, in every table
+
+**Fixed** (a reports pod, 2026-12-06: one label held a scope back for 18 minutes over 63 copy versions that applied
+14.8M other tables' rows of it, so the label named one moment while the rows read under it were of a later one). While
+a table waits (a lost or unreadable delta file, or its full after a reset), each scope its wait holds is now held for
+every table (`CopyFollower._frozen_scopes`): other tables' keys of it are kept behind the wait (parked, or left in their
+files), and apply in the version that moves its label; scopes no wait holds apply as before, and a pass during a hold
+takes only the change (100,000 held keys behind a wait, a five-key change of another state: ten keys taken, one keyed
+L3 read). Held-back keys of a file-fed table count against its existing cap of keys held while waiting; past it the
+table asks for a full of just those states through the existing loud path, nothing dropped. After a reset, the states
+the table held rows of keep the label's epoch in every table until its reload lands (the owner's ruling of
+2026-12-14, over "a reset holds no scope" of 2026-12-01 for this case alone). A whole table's reload (a reset, a
+schema change) no longer shows its full alone under the label from before it: the full is staged and lands state by
+state, each state in the pass that finds it quiet, in that pass's one version with the changes the table heard after
+the full folded onto it, every other table's held keys of the state and the state's label moved; a state mid-change
+lands on a later pass, held in every table meanwhile. Both backends: on the copy's worker backend the reload worker
+stages the full a part a state, held, and a pass publishes the quiet states' parts with its own change in one version
+(`SharedCopyStages.prepare_landing`, `SharedCopyBackend.publish_reload`'s `states`); the merge's worker reads each
+key's held row off the staged parts of a state not yet landed, else off the copy. A clear the reloaded table heard
+after its full now reaches the staged full's keys too (it reached only the copy's, so a key only the full held came
+back after L3 removed it). Landing one state costs its own part and keys: with 1,000,000 rows of another state staged,
+the pass landing three small states writes 19 rows and reads no part off the volume, on both backends. A reload of
+some states (a covered or lost delta file, a table past its held cap) and the parts a lost log's recovered full moved
+land the same way: each state's part staged alone and landed by the pass that finds it quiet, with its later changes,
+the other tables' held keys of it and its label in one version; a state another table's wait still holds stays staged
+until that table catches up (a reload past the cap lands with the waiting table's state). A reload of some states
+never moves the table's mark; a recovered full's moves it to the full's once its last state lands, as the swap did.
+On the worker backend the parts of only those states go to the reload worker, published a state at a time, never
+whole. Landing VA beside 1,000,000 rows of CA staged writes 19 rows on either backend and reads no part off the volume;
+a recovered full's moved part is read once and lands with its kept key (5 rows). A landing whose table is sent waiting
+for another full is let go and what had not landed joins that wait (it trusted the new wait to reload it, which a lost
+file's or a held cap's wait of other states never did). Still applied alone, under the label as it stands: a reload of
+some states, or a recovered full's moved parts, on the worker backend for a table whose key does not lead with its
+state column or that it does not split by it. Proven by
+`test_a_label_never_names_an_epoch_while_rows_of_a_later_moment_are_read_under_it[delta_file]`,
+`test_keys_held_back_for_a_waiting_tables_scope_past_the_cap_wait_for_a_full_of_just_their_states`,
+`test_a_reset_tables_states_keep_their_label_from_before_the_reset_until_its_reload`,
+`test_a_pass_during_a_hold_costs_the_change_not_the_backlog_held_behind_the_wait`,
+`test_arrival_parts_written_on_the_worker_backend_during_a_hold_obey_it`, the red proof's `[full]` case, and on both
+backends `test_a_staged_full_is_shown_only_in_the_version_that_lands_it_with_its_later_changes_and_every_tables_keys`,
+`test_a_state_mid_change_stays_staged_under_its_old_label_while_quiet_states_land_then_lands_next_pass`,
+`test_a_table_changing_every_pass_lands_each_state_at_its_first_quiet_pass`,
+`test_a_clear_heard_after_the_full_folds_onto_the_staged_full_and_lands_with_its_state`,
+`test_a_reload_of_some_states_lands_in_one_version_with_every_tables_held_keys_and_its_label`,
+`test_a_reloaded_state_mid_change_stays_staged_under_its_old_label_while_the_quiet_one_lands`,
+`test_a_reload_held_past_the_cap_lands_only_with_the_waiting_tables_state_and_its_label`,
+`test_a_recovered_fulls_moved_state_lands_in_a_pass_with_its_later_change_folded_on_never_alone`, the four
+landing-cost tests, and `test_copy_stages.py`'s publish of a prepared reload with the rest of its call and of a reload
+of some states, never prepared whole.
+
+### core: a failed pool job lets go of what it wrote and mapped as it fails
+
+**Fixed** (reports' dev pods, 2026-12-14). A shared Arrow worker kept a failed job's error with its traceback
+(`_run_job`'s `error`): a cycle through the catching frame that held every frame of the job, and with them the tables it
+had mapped, until a later collection. A change's apply refused for room (`SharedArrowFullError`) kept 93 files the store
+had deleted mapped in the apply worker, 1,632,870,400 bytes of result pieces and 95,125,504 bytes of hand-off, until its
+next attempt: the store's count did not see them, the memory-backed volume did (9,939,296,256 bytes against its
+10,737,418,240-byte limit), and each retry began with 1.7 GB less room than the store believed it had. The error's
+frames are now let go where it is caught (`threetears.observe.frames_released`), before it is logged and sent back;
+where it was raised stays with it as a note. No collection is added. Proven by
+`test_copy_failed_apply_lets_go.py`: after a refused apply no process maps or holds open a removed store file (68
+files, about 125 MB, before), and the store's count is what its directory holds.
+
+### core: a pin that follows versions of the same data, so a pin across a run of merges keeps no superseded file
+
+**Fixed** (cobalt dev, 2026-12-14: both reports pods refused every change from 10:46:10Z, "no room to grow a piece to
+50,045,252 bytes in 8,589,934,592 bytes"). The cache tools' index pin, taken on the first tier merge after a change,
+kept that version while the copy published a merge a second on it, and with it every part the merges rewrote: 1.9 GiB on
+each pod. `SharedArrowStore.follow` (and `afollow`) now takes a `FollowingPin`: a lease that the store moves onto each
+version published as holding exactly the pinned one's data, the newer leased before the older is let go. A publish says
+so with `publish(..., same_data=True)`, recorded in the version's own directory (`.same-data`, naming its base; never
+carried into a later version). `SharedCopyBackend.merge` (tier merges and packings) is the only publish that says so: a
+change, its let-go, a whole change landed a state at a time and a whole settle keep their base's mark while changing
+rows, and a pin never crosses them. A merge that let go of a row (a key held twice, its older row dropped) does not say
+so either, so a pin keeps exactly its version's rows. The move is the publish's own work, a fixed few calls a publish
+(one keyed read of the record, one lease taken and one let go a pin), never a version's files. A reader holds the
+version it took from the pin (`FollowingPin.lease`/`alease`) until it lets it go. `status()` says `pins_following` and
+`pins_moved`.
+
+**Added.** `threetears.core.shared_arrow.FollowingPin`; `SharedArrowStore.follow`, `afollow`; `publish`'s `same_data`.
+
+**Consumers.** Reports' scope-version pins switch to `follow` to stop keeping superseded files. A version written by
+an older build carries no record and is never followed: a pin on it stays where it is, as every pin did before.
+
+### core: a pool worker freezes its start heap, so the release after a big job walks only what jobs made
+
+**Fixed** (hub broker, 2026-12-13: a 12 MB copy came back in 165-225 ms where its own work took 35-45 ms, 3.3-6.1x its
+bare copy against a 2x bar). A shared Arrow worker runs a full collection after a job that grew it more than 16 MiB
+(`_release_private`), before the job's value goes back; it walked the ~755,000 objects the worker held from its start,
+none frozen, 115-146 ms a time. Every pool worker's start (`SharedArrowPool`, `ProcessWorkers`, and the copy query
+workers on `SharedArrowPool`) now ends, after the pool's own initializer, with a young collection and `gc.freeze()`.
+Measured with a 755,000-object start heap: a job with a release 114-116 ms against 14-16 ms without (7.5-7.9x) before,
+13.8-14.9 ms against 13.9-15.4 ms (1.0x) after. The collection stays before the answer, as it was.
+
+**Added.** `threetears.core.processes.freeze_start_heap`.
+
+**Consumers.** None required. The hub's own freeze in its broker initializer (`offload._worker_started`) is now done
+by 3tears after it and can be dropped; left in, it does no harm.
+
+### core: a running load's intent record is no longer logged as a failed load
+
+**Fixed** (dev, 2026-12-14: 27 healthy loads in 15 minutes each logged "a failed load request" with its wait, its ask
+and its L1 drop at WARNING; every wait ended at the load's own confirming record, median 0.21 s). A load's intent
+record (`EpochChange.unconfirmed_writer` set), heard before its confirming record, is now said at INFO as a load that
+may still run: in the registry (`_apply_unconfirmed_prefixes`, `_file_wanted`), in the copy follower's wait, and in
+its ask when the writer answers `pending` or `superseded`. The drop line no longer says "derived copies read it again"
+when every copy is told to wait for the file. Wording only: the intent's wait, ask and L1 drop are unchanged (the
+crash case depends on them), and a failed load's record keeps its WARNING lines and text exactly.
+
+**Added.** `WantedFile.intent`.
+
+**Consumers.** None to act on. A log alert keyed on the old WARNING text for intents no longer fires on healthy loads.
+
+### core: a versioned table's keyset page reads about its own rows on both engines
+
+**Fixed** (`test_keep_record_live`, red since its first commit: one state's 1,800 keep decisions read as 2,601 rows on
+PostgreSQL, 2,640 on YugabyteDB). A keyset read of a versioned table (`keyset_pages`, `keyset_arrow_pages`, and
+`read_prefix_pages_arrow` over them) reads the table's reset floor once before its first page and names it in each
+page as a number, so PostgreSQL no longer guesses a third of the range and reads and sorts all of it each page; on
+PostgreSQL a page names its cursor by the row comparison alone (the expansion's `OR` drove the same guess on the last
+pages); and a page counts the versions it read as a running count, which reads no row past its `LIMIT` (on YugabyteDB
+that row cost a storage request of up to `yb_fetch_row_limit` rows). Now 1,826 and 1,840 rows; at 200 keys a page
+2,017 and 2,124 (PostgreSQL read 3,160). A read is one statement more (the floor, one keyed read of the run markers),
+and its pages no longer read the markers inside each statement. A reset landing in the middle of a paged
+read no longer hides the older rows of its later pages.
+
+**Added.** `threetears.interfaces.keyed.keys.NEWEST_READ`, `KnownFloor`, `reset_floor_read`; `newest_relation`'s
+`running` and `floor`, `reset_cut`'s `floor`; `threetears.core.backends.arrow_reply.without_running`.
+
+**Consumers.** None to act on: the read's calls and answers are unchanged. A fake L3 that answers a fill page's
+statements by hand answers the floor's (`floor`, NULL for none) and the page's `_newest_read` in place of
+`_newest_versions`.
+
+### core: one instant in a pod's copy is one key, whichever path spelled it
+
+**Fixed** (wrong data: reports' `result_snapshots_by_id`, `source_timestamp` in its key). A pod's copy kept a
+`timestamptz` key's zone-less text (rows loaded from the warehouse's export files, `2026-11-03T23:59:00`) as its wall
+clock and the rail's `...Z` in UTC: an upsert in the other spelling added a second row, a tombstone sat beside the live
+row it replaced, and a key delete (an epoch record's `key_text`, or a delete marker's `2026-11-03 23:59:00.000000`)
+missed. `arrow_keys.stored_instants` now reads a zone-less text as UTC and spells every instant as
+`key_text(..., instant=True)` does (`...000000+00:00`), in Arrow (a column wholly zone-less by Arrow's own cast, 4x the
+general reading). A whole change (a start's checkpoint load) that holds one instant twice, an older pod's two
+spellings, keeps the newest by the row `epoch`; a row of unknown epoch is settled by its order, as before. Files on the
+volume are unchanged; a start loads an older pod's checkpoint and re-spells it, reading no L3.
+
+### core: the writer's drift sample compares a timestamp's instant, not its text
+
+**Fixed** (cobalt dev and prod: 287-300 of 300 sampled keys "differ" on every table loaded from export files).
+`DeltaDriftSampler` hashes each `timestamptz` column (`DATETIMETZ_TYPE`) of both sides, the full's row and L3's, as
+its instant, and names a timestamp key column by its one canonical text (`key_text(..., instant=True)`), so a delta
+file's zone-less `2026-11-03T21:45:00` and the rail's `2026-11-03T21:45:00Z` are one value; an instant a second off,
+or any other column, still differs. A full's fingerprint is unchanged (format `f2`).
+### core: an operator's reset of a table never makes a withheld state doubted
+
+**Fixed** (reports' dev, 2026-12-14: a set reset emptied the tables through the hub, whose truncate wrote each table's
+reset marker with no write version; with the rows gone no committed row was newer than it, so every state withheld at
+that moment was doubted for ever and the copy refused the tables). `record_table_reset` (an operator's `TRUNCATE`, a
+table the hub created or recreated) now stamps its marker `OPERATOR_RESET_VERSION` (0) where the run-marker table holds
+the `source_version` column (its catalog read now asks), unstamped where the expand step has not run. A count cut counts
+0 for every state exactly as it counts NULL (every bound is at least 0), and a read under no cut never reads the
+column, so no reader, old or new, reads a row differently. A withheld state's doubt (`CountCut.doubts`) no longer takes
+the operator's marker for a dead write's clear, and leaves out every unstamped clear older than the table's newest
+operator's reset: that reset counts for every state, so the rows such a clear hid are hidden anyway. A dead write's
+unstamped clear newer than the reset still doubts, as before. The same keyed read of the state's markers; no new
+statement. The refusal's text no longer says a set reset frees the states: it names a write that rewrites and commits
+them, or an operator's reset of the table.
+
+**Added.** `threetears.interfaces.keyed.keys.OPERATOR_RESET_VERSION`.
+
+**Consumers.** The hub takes it with no change of call (`record_table_reset` is unchanged in shape). A fake of its
+catalog read that answers no `stamps` gets the unstamped marker, as before.
+
+### agent-tools: a replica that stood down leaves the control calls to its siblings
+
+**Added** (reports' dev, 2026-12-14: a stood-down replica stayed in the call group, won control calls and refused them
+`TOOL_NOT_READY` while a held replica beside it could answer). `ToolServer.leave_control_calls()` (async) and
+`ToolServer.answers_control_calls`: from the call on, the replica drops every control call (the tools `hold_calls`
+named in `answering`) either queue group hands it, before it claims the call or records its nonce, so the held
+replica handed the same publish answers it; with no other replica, the call goes unanswered and the caller's deadline
+refuses it, never an answer from the stood-down replica. A held replica also leaves the held group and never rejoins
+it. Every other call is routed and answered as before. One-way for the process's life, as `leave_calls` is. Nothing
+changes on the wire or in the hub, so old and new replicas run side by side in a roll.
+
+**Consumers.** A pod whose replica stands down while it keeps serving reads calls `await server.leave_control_calls()`
+at the stand-down. A pod that never names control tools in `hold_calls` is unaffected.
+
+### core: a clear no write version names never empties a withheld state's committed rows
+
+**Fixed** (reports' dev, 2026-12-13: a dead forecast update of the older build had cleared its runs with run markers
+carrying no `source_version`; the count cut counts such a marker for every state, so the gated start's re-read would
+have published those states' parts empty, flagged). A marker's `epoch` is its writer's row stamp, not its write's
+version, so an unstamped clear cannot be judged exactly. Before a withheld state's part is read under the cut (the
+gated start's re-read, a recovery carrying it) or counted after a rebuild, `DeltaFolds` now judges it by
+`CountCut.doubts`: doubted when the state's newest unstamped run marker or table reset is newer than every row of the
+state a write at most its committed bound stamped, or when the state's epoch moved past its bound and any such marker
+applies. A doubted state is not read: its part is left exactly as it was, it stays unvouched, the table stays
+unflagged, a copy refuses it, and the writer logs an error naming the states and the way out (the rescue rewrites
+them, or the set is reset), counted as `outcome="unstamped_clear"` on `delta_fold_recoveries_total` and
+`delta_fold_rebuilds_total`. A state rewritten by a commit after an older writer's clear re-reads and counts as before.
+Cost: one keyed read of each withheld state's own markers, and only where an unstamped one is found, the state's
+versions from that marker's stamp up, a page at a time, stopping at the first a committed write stamped.
+
+**Added.** `threetears.interfaces.keyed.keys.CountCut.doubts` (the rule) and `.committed_bound` (methods; no new
+module name). The reads go through the keyed helpers: the state's markers by the run markers' key
+`(table_name, scope)`, and the state's versions as stored (`keyset_page(with_gone=True)`) by state and epoch.
+
+**Consumers.** None: nothing to pass. A state so refused is released by the loader's rescue commit, or a set reset.
+
+### core: `LaneOwnershipError` crosses a process as itself
+
+**Fixed.** `threetears.core.collections.scope_epochs.LaneOwnershipError` took its lane as a required keyword, so a
+pool worker's refusal could not be rebuilt on the serving side and broke the pool. It now mixes in `PicklesWhole` and
+round-trips with its `lane`, `scope` and `owner`.
+
+**Consumers.** None.
+
+### core: a gated writer's start re-reads the withheld states' parts it cannot trust, and flags the table
+
+**Fixed** (reports' dev, 2026-12-13: a gated writer started on a full an older writer published while 37 LSF states
+were withheld; it never flagged the 11 tables `commit_gated`, the copy refused the full, and the forecast rescue waited
+for the copy). A commit-gated `DeltaFolds.start` now owes each table whose current full is not flagged, that holds the
+write version column, and has scopes withheld at the start, a re-read of exactly those states' parts: each read from L3
+by state under the count cut (the recovery's existing by-state read), its part replaced whole, one state a pass, every
+other part and the table's claims kept, no leftover file listed or read. Once the last is read and the writer's record,
+read again by key (`ScopeEpochs.held`), still holds each state withheld as at the start, the states count and the table
+is published flagged. A state a write touched meanwhile, one no write ever finished, or a table without the version
+column stays unvouched, so a copy still refuses it, loudly. A flagged table is never read. Needs no copy and no record
+of the epoch log. Counted as `delta_fold_recoveries_total{why="unvouched"}` (outcome `moved` for a state left
+unvouched). The copy's `UngatedFullRefusedError` text now says what fixes it.
+
+**Consumers.** None: the start's `scopes=` is the record it already passes.
+
+### core: a writer refuses, at its start, a hub that would drop its markers' write version
+
+**Added.** `MARKER_VERSIONS` (`"marker_versions"` on the wire, beside `GENERATION_BY_EPOCH` in
+`threetears.core.backends.broker_generation`): the hub capability saying its broker writes the `source_version` a
+prefix delete and a table reset carry on each run and reset marker. A broker built before it ignores the field without
+an error, so every marker is unversioned and a dead write's clear counts for every reader.
+`threetears.core.collections.run_markers.require_marker_versions(l3)` asks a hub-reached L3 once
+(`hub_capabilities`) and raises `MarkerVersionsMissingError` (`.capability`; a `RuntimeError`) when the hub does not
+announce it, naming the fix: roll the hub to a build that announces it before the pods. An L3 reached directly (a SQL
+pool) is not asked. It sits beside `RUN_MARKERS_SCHEMA`, which every writer of markers already imports, not in the
+copy follower, because the writer needs it and a copy does not.
+
+**Consumers.** The hub announces `MARKER_VERSIONS` in `HUB_CAPABILITIES` (its broker already writes the version:
+`broker/prefix_delete.py`). Reports calls `require_marker_versions(session.backend)` at its pod's start, before it
+contends for the writer lease, and fails the start on `MarkerVersionsMissingError`; roll the hub first.
+
+### core: a load's replaced runs and a table reset carry the write's version, and a reset obeys the rule
+
+**Fixed** (the owner's ruling of 2026-12-13: a row or marker counts for a state only once that state committed at the
+row's own write). Two marker writers still wrote NULL, which always counts, so a write that died after their commit
+hid a state's committed rows from a rebuild and a recovery: `load_files`' delete of the prefixes a load replaces
+(`LoadDelta.replaces`) now stamps each run marker with the load's `write_version`, and `reset_table` stamps its reset
+marker with the `source_version` it is given. A read under a count cut (`counting`) now judges the table's reset marker
+for each row's state as it judges a run marker: `reset_cut` asks `CountCut.reset_epoch`, one uncorrelated keyed seek of
+the run-marker table's key `(table_name, scope, prefix)` a distinct bound, read at most once a statement, reading the
+table's reset markers from the newest back to the first that counts (the dead writes' resets plus one). Reads outside
+a cut are unchanged. An operator's `TRUNCATE` marker (`record_table_reset`) is no write's and stays unstamped.
+
+**Added.** `SchemaBackedCollection.reset_table(conn=, source_version=None)`; `table_reset_marker_sql(stamped=False)`
+(stamped: `$3` the write's version); `CountCut.reset_epoch`. **Consumers:** reports passes its write's version to
+`reset_table(conn=conn, source_version=version)` beside its `delete_prefixes(..., source_version=version)`, after
+`RUN_MARKERS_EXPAND` ran (it already has). A load of a versioned table naming `write_version` with `replaces` stamps
+with no change of call: it needs that column on a direct pool and, on the rail, the hub that takes `source_version` on
+a run marker (the one reports' `delete_prefixes(source_version=)` already needs). The hub's broker must accept `source_version` on the reset request (the one empty prefix), which it
+refuses today, and write it with `table_reset_marker_sql(stamped=True)`, `[table, epoch, source_version]`; reports
+must not pass it on the rail before that hub runs. Callers passing nothing write NULL, as before.
+
+### core: a lane may declare the scope families it owns, and an old writer's mark of another lane's scope stays out
+
+**Added.** `ScopeEpochs(..., owns=LaneOwnership(families={"lsf": ("lsf:", "keep:")}, withheld=frozenset({"lsf"})))`.
+Declared, a `touch` (or a `commit`'s named scopes) on a lane of a scope whose family another lane owns, and a `begin`
+of a lane declared to begin withheld that is not, raise `LaneOwnershipError` (a `ValueError`; `.lane`, `.scope`,
+`.owner`) before anything is sent: a check in memory, no read. A scope no prefix leads is any lane's; the default lane
+owns none. Undeclared (`owns=None`, the default) every statement and answer is as before.
+
+**Fixed (the rolling-upgrade takeover).** A commit of a lane (an abandon's included: a reader's `settled()`, a new
+holding's `begin`, `abandon_own`) that finds a pending mark on its lane of a scope another lane owns -- an old pod's
+AP-lane mark of an `lsf:` scope, left by a write that died -- now withholds it at its own write's version (`+D` becomes
+`-D`) instead of moving it, so that write's rows never count (`committed_bounds` stays below `D`; the scope's epoch does
+not move). The owning lane's commit of the scope with `release_from` naming the old lane (the rescue) releases it, as
+before. No new read: the commit already reads its lane's pending marks through the pending index (five changed scopes
+at a night of 3,000: the five marks and any such old mark); one keyed statement more only when such a mark is found.
+
+**Consumers (reports).** Declare `LaneOwnership` from `pod/lanes.py` (the LSF lane owns `lsf:` and `keep:`; the LSF
+lane begins withheld) and pass `owns=` to every `ScopeEpochs` given a lease (`writer=` or `writers=`), the copy's
+settling reader included: the abandon runs in whichever instance holds one, and one without `owns` still moves the old
+mark. Keep `release_from=("ap",)` on LSF commits until the pre-roll check finds no AP-lane mark of an `lsf:` scope.
+Not covered: the hub's `load_files` touch (`ddl.row_epoch.touch_lane_marks`) has no declaration, so the pod's own
+refusal (`lanes.change_breaches`) remains the line there; a mark such a load leaves is withheld at the lane's next
+commit.
+
+### core: a copy counts a withheld state's change only once that state committed at the change's write
+
+**Fixed.** A `CopyFollower` started from the volume (alone or with a checkpoint) while a dead write left states
+withheld labelled every such state "held" for good, so its writer's drops neither rescued nor loaded them (reports'
+dev, 2026-12-13 16:15Z: both pods started from the volume, 36 withheld states, the forecast loader spun about 340 empty
+loads in ten minutes). One rule, `copy_follower._withheld_bounds`, now judges a withheld state: its bound is
+`complete_copy.committed_bounds` (the state's committed epoch lowered to each pending holder's own last commit of it),
+given only when the record read before the pass read the log had the state at the same epoch. A change whose write
+version is at most the bound is applied, and only those above it are held back, so a lane's commit that moves the
+state's epoch past a dead write's version never lets that write's file through. The label calls a state only
+withheld, at its bound, when the last label kept it there or when every change of it still held back is of a version
+above the bound and nothing else of it is held (`_caught_withheld`), whatever the start: what `WriterDrops._prune`
+and `ready` rely on. A change naming no write version is held back as before. The copy reads the writer's record once
+at a start (`ScopeEpochs.snapshot`: the pending index and the scopes moved, never a table); nothing from L3.
+
+**Added (contract step of the rolling upgrade).** `FullTable.commit_gated` (manifest key `commit_gated`, written only
+when true; absent reads false). A copy refuses to start a table from a full without it while a scope of the table is
+withheld: `UngatedFullRefusedError` with how to fix it, the counter `copy_follower_ungated_full_refusals_total{table}`,
+and a FAILING status. While no scope is withheld such a full loads as before. **Consumers:** none to change; a writer
+whose fold waits for a write's commit (the companion change) sets the flag. Run the pre-roll check (no scope withheld)
+before rolling copies onto this release beside an older writer.
+
+### numbers: a new package, 3tears-numbers, the async client for the number service (not used yet)
+
+**Added.** `threetears.numbers.NumbersClient` calls the number service (`services/numbers`): `claim`, `renew` and
+`release` a log's writer pass, `append(log, expect_head, token, request_id, entry)` and `read(log, after, limit,
+wait_seconds)`, with typed results (`WriterPass`, `Committed`, `ReadPage`, `Entry`) and a named error for each answer
+(`WriterHeldError`, `NotWriterError`, `HeadMovedError`, `FloorNotSetError`, `EntryTooLargeError`, `NotReadyError`,
+`UnauthorizedError`, `BadRequestError`, ...), each crossing a process boundary as itself. A timeout, a dropped
+connection or a 503 on an append means unknown, never failed: the client sends the same request id again to the next
+copy (bounded, with backoff), then reads the entry back and compares its request id and token. It answers committed or
+not committed only when it knows, and raises `AppendOutcomeUnknownError` otherwise; it never repeats an append under a
+new id. A claim is never repeated after an unknown answer. The caller token is taken by reference (`env://NAME` or
+`file:///path`, the service's two forms) and read at each call; it is never logged or put in an error. The 4 KiB entry
+limit is checked before sending by writing the entry exactly as the service stores it. Client only; it depends on
+httpx, 3tears-observe and 3tears-interfaces. The test against the real service builds the Go binary, so it runs by
+name on a machine with Go (`packages/numbers/README.md`). **Consumers:** none yet; the reports pod's loader moves onto
+it in a later plan.
+
+### services/numbers: CI job, image and local check (not used yet)
+
+**Added.** `.github/workflows/numbers.yml` runs only when `services/numbers/**` or `scripts/numbers/**` changes. It
+runs `scripts/numbers/check.sh`, the same script a developer runs before pushing, one part per job: gofmt, `go mod
+tidy -diff`, `go vet`, shellcheck and `bash -n` on the scripts, a licence scan, `govulncheck`, `go test`, `go test
+-race`, the rig's default run, and the image build. The licence scan (`scripts/numbers/licences.sh`) refuses any
+compiled-in module that is not Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause or ISC, or has no licence. The image
+(`services/numbers/Dockerfile`, bake target `threetears-numbers`) is a static binary on distroless, run as non-root,
+for linux/amd64 and linux/arm64. A release publishes it to `ghcr.io/<owner>/threetears-numbers` as it publishes the
+nodriver sidecar (`release.yml`, `numbers-image`). See `services/numbers/README.md`, "CI, the image and the local
+check".
+
+**Changed.** Go is pinned to `toolchain go1.26.12` in `services/numbers/go.mod`. `go.mod` is tidy, which it was not.
+`govulncheck` found three reachable vulnerabilities, now fixed by moving to the fixed versions: GO-2026-7052 in
+`golang.org/x/net` v0.62.0 (fixed in v0.64.0) and GO-2026-6975 and GO-2026-6974 in `go.opentelemetry.io/otel`,
+`otel/sdk` and `otel/trace` v1.45.0 (fixed in v1.47.0). `golang.org/x/crypto`, `x/sys` and `x/text` moved up with
+them. Nothing runs the service yet, so nothing else changes.
+
+### core: the writer's reads from L3 count a row only once its write committed the row's state
+
+**Fixed** (reports' dev, 2026-12-13; the owner's ruling of that day, design A of `design-dead-write-rows-stay-out`).
+L3 holds a dead write's rows as each key's newest version, so a commit-gated fold's rebuild from L3 and its lost-log
+recovery put a dead LSF update's part-way rows back into a state's part. Both now read, of a scoped table holding the
+write version column (`DeltaFolds(version_column="source_version")`), each key's newest version that counts: its
+version NULL, at most its scope's committed bound (the bounds the fold judges shares by, from
+`committed_bounds`: a lane's later commit that did not touch the scope does not pass it), or of a write still open
+when the read began. The rule is judged inside each key's `DISTINCT ON` and on each run marker, riding the reads' own
+keys: a recovery of 5 changed keys reads those keys, never a state's part. A key only a dead write wrote reads as
+absent. **Added:** `threetears.interfaces.keyed.keys.CountCut`, the one place the rule is written (`counts` in
+Python, `condition` in SQL), and `counting(cuts)`, the context a read is judged in. A table rebuilt or recovered so
+is published `FullTable.commit_gated` again once no write still open holds one of its scopes; before, it waited for
+the next clean start. **Fixed:** quiet-time cleanup skips a withheld scope: a dead version aged below the floor made
+it delete the committed version under it. **Added:** `ScopeEpochs.commit` answers a `CommittedEpoch`, an `int` as
+before that also names the scopes the commit moved (`moved`, `settled` for `DeltaFolds.settled`), never those it
+withheld, read from the rows it already holds. **Added:** `EpochSnapshot.holders_since`, each pending mark's
+`date_updated`, from the read already made (`held()`, `snapshot()`). **Added:** the run-marker table's nullable
+`source_version` column (`RUN_MARKERS_SCHEMA`; `RUN_MARKERS_EXPAND` for a table made before it, PostgreSQL and
+YugabyteDB, no rewrite); `SchemaBackedCollection.delete_prefixes(source_version=)` stamps it, on a direct connection
+by `run_marker_insert_sql(stamped=True)`, on the rail in the request. **Consumers:** reports runs
+`RUN_MARKERS_EXPAND` in its migration before stamping, passes `source_version=` to `delete_prefixes` of LSF runs,
+and calls `folds.settled(answer.settled)` with `ScopeEpochs.commit`'s answer. The hub's broker must write the
+request's `source_version` for markers written on the rail; until then they are NULL and count, as before.
+
+### core: a commit-gated fold folds a state's rows only once their write committed the state
+
+**Fixed** (reports' dev, 2026-12-13; the owner's ruling of that day, design A of `design-dead-write-rows-stay-out`).
+The writer's fold folded every delta file it was told, while the write was still open. An LSF update died part way,
+its state stayed withheld, and a fold round had already put its part-way rows into the state's part; a copy started
+from the volume served them under the state's last committed epoch. A fold made `DeltaFolds(..., commit_gated=True)`
+now folds a state's share of a file written by version `v` only once the state's committed epoch is at least `v`.
+The state's later shares wait behind it in commit order. A waiting share stays unfolded, so every full lists its file
+`open` and never claims it. The epochs come from the writer. **Added:** `DeltaFolds.settled(epochs)` takes the scopes
+each `ScopeEpochs.commit` moved and its commit epoch. An abandon tells nothing, so a dead write's shares wait until a
+later write commits their state. `DeltaFolds.start(..., scopes=)` takes the writer's `ScopeEpochs`; a gated fold
+refuses a start without it. **Added:** `ScopeEpochs.held()` reads the writer's record of the scopes held pending, by
+key: the pending rows through their partial index, then each held scope's own row and the record by the table's key.
+It never reads a scope no write holds, unlike `snapshot()`'s first read, which reads every scope. A restart with 372
+withheld marks reads 746 rows in 2 statements whatever the table holds. **Added:** `FullTable.commit_gated` is the
+manifest's per-table flag that every part was built under the rule. It is written only when true, so an ungated full
+encodes byte for byte as before, and an older reader ignores the key (pinned against today's decoder, which is
+prod's). A gated fold calls a table built under the rule once its start found none of the table's scopes held, or
+once each held one has been moved by a commit since. A table rebuilt or recovered from L3 is not flagged until the
+next start finds it clear, because those reads do not apply the rule yet; that change comes later.
+**Fixed:** a state with no part whose unfolded share the table's version passed (a first write still open, or a
+state left by an asked round) gets an empty part just before that share. Before, a copy walked the log from past
+the state's record, and the next round dropped the share as already folded. **Added:** gauge
+`delta_fold_shares_waiting_for_commit{table}`. **Consumers:** reports `storage` must make its fold with
+`commit_gated=True`, call `folds.settled({scope: epoch for each scope the commit moved})` after every
+`_epochs.commit` (the lsf and AP commit paths too, every lane), and pass `scopes=self._epochs` to `folds.start`.
+Until then its fold behaves as before. The rule assumes one lane writes a scope at a time.
+
+### core: a writer's ready scope that a later dead write withheld is refused unless the load replaces what it left
+
+**Fixed** (reports' builder, 2026-12-13). `WriterDrops` kept a scope ready for the object's whole life and judged
+a withhold only the first time the scope was asked. In a process that stays up, a state judged ready and later
+left withheld by this writer's own dead write (closed by `ScopeEpochs.abandon_own`, or a commit's withhold) was
+still ready. A load that did not replace what the dead write left could then name drops without those rows, and
+its commit would release them part way. Now `ready` and `name` refuse a ready scope while the copy's label says it
+is only withheld, unless the load replaces what the dead write left (`replacing` / `replaces`, as for a scope first
+asked while withheld). Once the label stops withholding it, it is ready again. The label already carries the
+withhold, so nothing is read: no L3, and no second read of the takeover head. What the kept readiness protects
+(5e3bff9ac) stands. A ready scope is never judged again against its own write in progress, the copy being behind
+its own commit, or a whole settle being due. **Consumers:** reports' `LsfPull._unready` already takes out an
+unreplaced withheld state on its own side (`CountyDrops.withheld_now`), so its loads stay the same. That guard can
+go once reports locks this release.
+
+### services/numbers: operator doors, scripts and runbook; tokens on every call (not released, not used yet)
+
+**Added.** The number service's operator doors, each reached only with the operator token and each driven by a script
+under `scripts/numbers/` that runs dry unless given `--apply` (it says what it will change, the check and the way
+back): prune, set a floor, snapshot, restore (offline, every revision bumped and marked compacted; appends answer
+`floor_not_set` cluster-wide until `restore-floor.sh` sets every log's floor), replace a damaged copy, and list and
+clear alarms. Steps: `docs/runbook-number-service.md`.
+
+**Changed.** Every `/v1` call now needs the caller token and every `/admin` door the operator token, each given to the
+service by reference (`-caller-token-ref`, `-operator-token-ref`: `env://NAME` or `file:///path`); the service
+refuses to start without both. A copy serves no log call until it has compared its data with a peer since it started
+(etcd's own initial check compares nothing when all three copies start at once); `/readyz` says why while it waits,
+and a difference raises the CORRUPT alarm, which closes every copy until the damaged one is replaced.
+New startup refusal: cluster state `existing` with an empty data directory and no replace in progress. Reads step over
+gaps left by a floor or a prune and answer `pruned_through`. Nothing uses the service yet, so no caller has anything
+to change.
+
+### services/numbers: the number service core (not released, not used yet)
+
+**Added.** `services/numbers/` is a Go program with its own `go.mod`. It gives out the number and order of each
+change, one log per name. The whole etcd server (upstream v3.7.4, pinned) runs inside it. Its only surface is HTTP
+and JSON: `append`, `read` (with wait), `claim`, `renew`, `release`, `/healthz`, `/readyz` and `/metrics`. Nothing
+uses it yet. No image, CI job or Python client exists for it yet. See `services/numbers/README.md`.
+
+### core: a copy says which scopes of a table hold rows at a version, with no row or file read
+
+**Added** (owner's ruling 2026-12-13). `SharedCopyBackend.held_scopes(version, tables)` answers, per table, the scopes
+holding at least one row in that version, named as the scope epochs name them (the declared prefix and the value:
+`state:VA`; a scope's tiers are one scope), from `SharedArrowStore.part_names` and `copy_parts.scopes_held`. It is
+exact both ways because every write path drops the part a change leaves no row (upsert, delete, let-go, whole change
+or clear, per-scope reload, state-at-a-time landing) and a full's part is adopted as is only with rows; checked
+against whole reads case by case and over random change sequences (`test_copy_held_scopes`). A table declaring no
+scope, written whole, packed, or with any part of many scopes answers `copy_parts.ScopesUnknown`, never an empty set;
+a version the store cannot see raises `PartNamesUnknownError`, and a table the copy does not declare (or a backend
+made with no `declared=`) a `ValueError`. **Consumers:** call it once a move on the version pinned (not on every pin),
+through the backend the copy was made with; reports' writer cut list is its first user (a separate change there).
+
+### core: a store names a version's parts per table from memory, refusing a version it cannot see
+
+**Added** (owner's ruling 2026-12-13: a report set's states come from the copy, with no new table or loader-written
+record). `SharedArrowStore.part_names(version, tables)` answers each asked table's part names (`TablePartNames`: its
+parts, or that it was written whole) from the manifests the store holds in memory, as `largest_file_bytes` reads
+them: no file opened, mapped or listed and no manifest read from disk, its work the asked tables' files (the same at
+940 and at 9,400 files of other tables, `test_shared_arrow_part_names`). A version the store holds no manifest of, or a
+table the version does not hold, raises `PartNamesUnknownError`, never an empty answer.
+
+### core: one single's whole-group changes read by its name (`read_file_set_groups`)
+
+**Added** (cobalt dev replay 17, 2026-12-12 14:59Z on: 20 of 60 reports first views refused in four minutes, "the
+view needs every group of the cut; no view at hand held them"). With two writers taking turns, one landed a version and
+gave it no first view (another version was listed past it first); the next writer found its chain carrying an older
+view and could not tell what moved between. New `file_set_files.read_file_set_groups(root, set, cut, name, plans)`:
+one single (`d/<a>-<b>.arrow` or `md/...`), read by its set, cut and name, answers for each table of `plans` it changes
+the groups it replaced (the key's first column, as its clears name them) and their rows after it, declared schema, in
+file order; only the asked tables' streams are decoded (`_tables_streams`, which `_table_streams` now calls). A table
+changed other than by whole groups (no clear, a clear of another width, rows outside the cleared groups) or under
+another definition raises `LiveGroupUnfitError`. No existing reader or writer changes. **Consumers:** reports carries a
+first view over such versions from the older view plus each single since.
+
+### core: a set pass's moved keys and cut rows past one result piece are written in parts, never refused
+
+**Fixed** (cobalt dev replay 17, 2026-12-12 from 15:03:39Z: 1,100 ERRORs in nine minutes, 100 for each of 11 report
+sets, every cut at once: `ResultFileTooBigError: table 't1k42' needs 17314809 bytes, more than one piece of 16777216
+bytes`). Files moves of 300 to 1,700 s made one set pass cover about 26 minutes of the night (versions about 7793 to
+7837). `moved_keys_job` writes a table a cut (`t<i>k<n>`: the read's place, the cut's), each one file, and one state's
+keys over that range passed the 16 MiB piece. Every later pass covered a longer range, so the sets never advanced
+again: late for the rest of the night, never healing. The piece's own why-comment says a long range "is more
+pieces, not a bigger one"; one cut's table could not be. Now `shared_arrow.in_pieces` gives a result table that passes
+its slot's piece as `Parts` (its rows in order, each part within seven eighths of a piece, the rest left to the IPC
+framing), and whole when it fits or the slot is one segment. `moved_keys_job` writes each cut's keys and cleared
+prefixes through it, and `keyed_reads_job` writes its answer through it (`moved_rows`' cut rows: the copy's whole
+rows of those keys, the next to pass). Readers see one table: the same rows in the same order, lent by the same name.
+A five-row change writes one file as before. Tonight's cut writes two parts of about 8.7 MB, the same bytes, nothing
+read again. **Consumers:** a job writing a result in pieces may give a table through `in_pieces` (reports'
+`settled_rows_job` does).
+
+### core: a reader's place of a list begun again is answered at its first read, never a mismatch first
+
+**Fixed** (cobalt dev replay 17, 2026-12-12 14:12:53Z: 210 cuts failed one move with `DeltaListMismatchError`, an
+ERROR each, and were written a move late). The volume was cleared under sets' positions kept in NATS (720687 at places
+1, 41, 89, 107 and 204). The writer began each list again after the log's front, below those tokens, and the results
+tables' first entry was their cold-start reset (721513 at place 1). The first read refused the kept place ("position 1
+is the record at 721513, past the reader's 720687 at position 107"). The reset path did not apply, because it never
+re-read from place 0. Only the next try, from the token placed again, answered. Now `delta_list._read_list_job`, on a
+refused place: the list's block 0 says where it starts, so a token between that start and the first entry stands at
+place 0. When the first entry is a reset, the range is read from place 0 and the cut takes the reset path at that
+read. When the list starts after the token, or holds no entry at or before it and no reset follows, the read answers
+`before_list` at once (a place past 0 of one list always holds a token past its first entry). A list holding an entry
+at or before the token, or whose block 0 was thinned, still refuses as before. No new read on any path that agrees
+with the reader. **Consumers:** nothing new; reports' `before_list` path (mark the set, place its tokens again at the
+move's settle) now runs at the first try.
+
+### core: a cut offered the number its listing names, with no commit past it, writes nothing instead of failing
+
+**Fixed** (cobalt dev, a reports pod roll of 2026-12-12 13:29Z, no reset, no new data since 13:24Z: 116 ERROR lines
+`CutClaims._held_to` "the listing does not reach what the advance answered", each with a second from the caller). The
+restarted pods' writer moved the epoch log past the cuts' listings with no commit: it recovered `lsf_projections` from
+its leftover delta files (76,905 keys over 51 states) and moved the quiet tables' fulls to the log's head. Every
+manifest and both new copies stayed at data version 7736, the number those cuts already listed. A set's pass offered
+7736 again; the writer answers a listed number with the record it lists, nothing saved, and the claim failed the cut
+(`AdvanceNotListedError`) at every pass until a commit moved the number. New `VersionChoice.no_commit_past`: a caller
+that vouches its copy holds no commit past the number it gives, offered the number the cut's listing names already,
+gets `Wrote.NOTHING_MOVED` (claim `UNCHANGED`, `CutWrite.reached` None): nothing read of the copy or computed, nothing
+written, the set held where the pass read it. The cut's next version, at the next commit's number, is read from its
+own listing and carries every record since. Without the field nothing changes: that number still fails loudly, so a
+caller numbering a cut by its own scopes' epochs while another source moved it is never passed over in silence.
+**Consumers:** reports sets the field where its copy's newest data version is not above the cut's live one.
+
+### core: a reader's place that a reset took away reads from the reset instead of failing at every move
+
+**Fixed** (cobalt dev replay 16, 2026-12-12: 48 cuts of two sets held back from 12:44Z on, their readers served the
+files from before the night's reset). A reader past a list's end numbers the log's records on from the list's last
+place: 90 records of `lsf_projections` after the writer's reach 712000, so the cuts stood at 712148, place 338. The
+reset at 713413 rolled those records up before the writer listed them, so the list went on 711906 at 248, the reset at
+249, and place 338 is one the list never holds. Every read refused it with `DeltaListMismatchError`: first "past the
+list's reach 713438 at position 249", then, once the list passed 256, "position 256 is the record at 713833". Now,
+where a read refuses a place so, `delta_list._read_list_job` finds the list's own place of the reader's token by name
+(the halving, about `log2(blocks)` blocks, only on that refusing path). When the list's first entry past the token is
+a reset, it reads the range from there. The range begins with the reset, so a cut takes the reset path
+(`Wrote.RESET`): it is written whole once, as every other cut of that reset was, and its full stands on the list's
+places. Anything else the list disagrees with still refuses, as before. **Consumers:** nothing; a cut held on this
+error is written whole at its next try.
+
+### core: a restart over a reset's owed clear the full already holds recovers instead of failing for good
+
+**Fixed** (cobalt dev 2026-12-12). After a hub reset, a cold start published lsf_projections' full AT the reset record
+(11:14:06.708Z at `:702921`, 12:21:52.945Z at `:711043`, 0 rows). 0.9 s later the list walk wrote the owed clear for
+that same record. The owed name carries no version, so the full never covers it and it stays on the volume. The walk
+past the floor is exclusive and never names it, so every later `log_lost` recovery of the table refused it. It failed
+once a minute, `failed_in_a_row` 20 and rising, through a pod roll and the next reset. Now, when that walk is complete
+and of the full's incarnation, an owed file it does not name is held by the full: an owed file is only written from
+its record, so the record is at or below the floor. The recovery leaves it out: nothing is read for it and its clear
+is not applied. An incomplete walk, or a log of another incarnation, still refuses the clear as before.
+`DeltaFolds._owed_resets_past` now answers `(past, held)`. **Consumers:** nothing.
+### core: another database's record of a quiet table's name no longer refuses the cuts that read it
+
+**Fixed** (cobalt dev pod roll 2026-12-12: the writer's reach 712000, the new copies' quiet marks 712148, every
+report's cuts refused `list_behind_log`, "record_dropped from 712000 ... first missing 712001", County Comparison's 51
+among them; dev carries a second set with the same table names on the shared log). The log's newest record of a
+table's keys (`newest_epochs`) counts another database's record of the name, which the walk reads and skips, so it
+lay past what the walk "found" and short of the mark, and `delta_list._found_the_newest` refused the range though
+nothing of this database lay in it. `EpochWalk` gains `skipped_to` (default 0): the newest record the walk skipped as
+another database's, said by `EpochGenerationReader.changes_after` only when every key's chain it read is intact.
+`_found_the_newest` counts it as read only when the walk met no reset of any database (another database's reset rolls
+up this database's older records of the key too); otherwise the range stays `list_behind_log`. A record of this
+database the walk finds is answered among the range's records; one the log lost, named by a later record of its key,
+still refuses. No new read: the walk and the newest read are the ones the rule already made. **Consumers:** nothing.
+
+### core: a set's read after a reset reads no key of the reset table when its cuts write a reset whole
+
+**Changed** (cobalt dev replay 2026-12-12: after a data reset each report set's one read decoded 15 to 17 million key
+rows of the range, about 45 s a pod a reset for each of 21 sets, then answered every cut `Wrote.RESET` and dropped
+the keys). `moved_keys` takes `whole_on_reset` (default False, as before). With it, a table whose range the durable
+list names a reset in (the entries' `reset`, already read with the range) has its files read for their words alone
+(`delta_files.read_delta_file_facts`: the same checksum, metadata and column checks as `read_delta_key_rows`, no key
+column decoded); when the files taken clear the whole table no key is read (`MovedTable.keys_unread`,
+`MovedKeys.keys_unread`), else the range is read again for its keys as ever. Every record is judged as before, so the
+verdict, reach, prefixes and cuts named are a read of every key's. `update_set` reads so when given `choices`, and a cut
+whose choice writes the reset as a delta (`whole_on_reset` False) takes every key from one read again of the set's range
+(`cut_updates.Rekeyed`, once a set); a cut's own read and `write_cut_update` read with the cut's own choice. Every
+cut's answer is unchanged; the set's `read_costs.rows_read` drops by the reset table's key rows. A prefix naming a
+locator value in a range read so is filed with no key to place it (`clears_every_cut` may count it). With the pass's
+shared walks (`moved_keys.RangeWalks`) a walk left without its keys is lent only to a read of the same source that
+also writes the reset whole, and the read again for a cut writing it as a delta is one of the pass's walks (a range
+another set walked with every key is lent, not walked again). **Consumers:** nothing.
+
+### core: a quiet mark followed by a write of its table no longer refuses the cuts that read it
+
+**Fixed** (cobalt dev replay 2026-12-12: 208 cuts refused in one move, "cannot advance by its keys", nothing lost). A
+copy moved two quiet lsf tables' marks to the log's head (704263, another table's record); a new load wrote them again
+(704269) before the copy's cut reads ran. The read walks from the writer's reach (704241) to the mark, finds nothing,
+and the table's newest record lay past the mark, so the 12-10 rule (`delta_list.quiet_past`) answered
+`list_behind_log`, final. Now, only on that refusing path, the table's own records are walked once more by key from
+the walk's start to that newest record: the range is complete and empty only when that walk is complete (each key's
+chain intact), finds no record of the table up to the mark, meets no reset of any database, and the log read after it
+is unmoved for the table (same incarnation, front not past the start, the same newest record). Anything else stays
+`list_behind_log`. `cut_updates.check_full` uses the same rule through the same function (a floor that is only a quiet
+mark, its table written again after it, no longer refuses the full). `EpochWalk` gains `resets` (every reset the walk
+met, of any database; default empty), which `EpochGenerationReader.changes_after` fills. `quiet_past` now takes, per
+table, `(start token, count read, count read up to)`. **Consumers:** nothing.
+
+### core: a lost log's recovery of a table with a reset's owed clear on the volume completes
+
+**Fixed** (cobalt dev 2026-12-12: after a report set's reset, seven lsf tables owed a `log_lost` recovery refused every
+try, `a reset's clear in a delta file of the older, unversioned name`, 390 ERROR lines in 15 minutes and never ending).
+An owed `cleared` file (`owed-<uuid7 hex>`, which its owner writes from a restored or lost write's reset record) carries
+no write version, so the recovery could not place its clear among the versioned files. The recovery now walks the
+log from the full's floor to the generation it read (one keyed read, only when a leftover file has no version): an
+owed clear the walk names as a reset is past every record the full holds, so its clear goes before every file and every
+key a leftover file names is read by key. An unversioned clear the walk does not place is still refused, so a stale
+clear never wipes newer rows. Each failed try's one ERROR line now says `failed_in_a_row`. **Consumers:** nothing.
+
+### core: a small whole table read under its declared cap (`capped_version_rows`)
+
+**Added.** `shared_copy.capped_version_rows(root, version, table, cap, *, columns=None, files=None) -> KeyedRows`:
+every row of a table of a declared cap, of the columns asked (every column the table records for none). Its parts' row counts are read first, from each part file's footer and record batch headers
+(no column page touched); a total past `cap` raises `CappedTableError` (a `ValueError` naming the table, the cap and
+the rows found, crossing a worker whole) before any part is mapped. Within the cap it answers the rows with the
+table's recorded columns (its columns file's schema, metadata dropped) and the keyed reads' `KeyedCounts` (parts
+mapped, rows taken); a version lacking the table raises `LookupError` as the keyed reads do. For a table that belongs
+to no key a reader asks by, never in place of a keyed read. Blocking, CPU: in the caller's worker, the version leased.
+No saved data is added. Why: the reports owner's ruling of 2026-12-12 ("a job reads the two small whole tables itself,
+under a hard cap"): the newest model of each long table (6 rows on the night) and the benchmarks' list (36 rows in
+the capture's copy) are every row of their table, which no keyed read answers.
+
+**Consumers (reports):** `pod/lsf_reads.py` `model_finish` (the newest model's table, cap `settle.MODEL_FINISH_ROWS`)
+and `benchmarks_list` (`lsf_benchmarks`, cap `settle.BENCHMARK_ROWS`) call it; the jobs reading them are wired in a
+later order. Nothing changes for an existing caller.
+
+### core: a cut's live group of a table, from the newest listed file that holds it (`read_live_group`)
+
+**Added.** `file_set_files.read_live_group(root, set_name, cut, table, plans) -> LiveGroup`: the rows a cut holds now
+of a table each write holds whole as the cut's one group (key the group's column first; a full, or a delta clearing
+the empty prefix or the group's one value before its rows). It reads `live.json`, walks the live chain's singles
+newest first back to its full, passes each whose entry records other tables without opening it, and reads the
+table's one stream of the first file that holds it (every other table's stream passed by its headers). Bounded by the
+singles listed since the last full; no other cut, no bundle, no record and no version above the live one is opened.
+`LiveGroup` carries the rows (declared schema, by key), the live version, the version and name of the file read, the
+files opened and the bytes decoded. Refusals by name, never rows: `LiveGroupMissingError` (a `LookupError`: the cut
+has no live chain, or no listed file holds the table) and `LiveGroupUnfitError` (a sequence table, a full holding
+more than one group, a newest file that changed the table in part, or one written under another definition). Both
+cross a worker whole. Blocking, CPU: called in the caller's worker process. No saved data is added. Why: the reports
+owner's ruling of 2026-12-12 02:29Z ("3tears gains a read of a cut's newest saved group"): the opening table's step
+updates a cut's group from the last one on a keyed delta, and after a restart or on a second replica nothing it held
+is there; recomputing the cut from every race is a fallback re-read.
+
+**Consumers (reports):** `pod/opening_table.py` (design-opening-table.md order O6) calls `read_live_group` for the
+cut's last `opening` group on a keyed delta, and handles both refusals by name. Nothing changes for an existing
+caller.
+
+### core: a cut's full written from the copy's own parts (`FileSetWriter.write_cut_full`)
+
+**Added.** `FileSetWriter.write_cut_full(spec, version, copy, tables, *, scope, time_columns=(), group_column=None,
+produce=None, last_time=None, reached=None)`: the whole write of one cut of a file set (its true no-data cold start,
+or the rewrite after a reset's clear) in one call. A worker reads the cut's rows of each copy table from the copy's
+parts of `scope` (`cut_fulls.cut_full_rows_job`: a table split by the scope, as its version recorded its rule, maps
+that scope's parts and its parts of many alone; a table given no scope column ships whole) into a result slot, a
+table at a time; the caller's own tables are made for the distinct `group_column` values those rows name
+(`produce`); then `write_full` writes them all, the copy rows lent where the read left them. The data time is the
+rows' newest instant among `time_columns`, never before `last_time`. It answers `cut_fulls.CutFull`: the record, what
+the read mapped, read, wrote (`CutFullRead.rows_written`: the cut's copy rows the full holds, after its filter) and
+held (`CutFullRead`), its cost, and the data time. `spec` may be a callable, evaluated before the read and again after
+`produce` returns, for a caller that learns its own tables' columns only from making them; a spec that still declares
+no table `produce` made refuses naming it before anything is written, and one that changed a copy table's columns
+refuses too. A write refused as overtaken or listed otherwise (`VersionOvertakenError`, `VersionListedOtherwiseError`)
+is raised as before and carries the read's answer and cost (`cut_fulls.CutFullSpent.on(error)`). What is written, the live chain's move
+and the record are `write_full`'s, unchanged: the full's bytes equal those `write_full` writes of the same rows. A
+call that fails before `write_full` lists nothing (the cut's old version stays live); the next call completes the
+version. Memory: the read's worker holds one table's rows of the cut at a time. Why: the reports owner's ruling of
+2026-12-11 ("3tears owns the whole full write of a file set"): the pod read a full's parts itself and kept a whole read
+and a write of its own.
+
+**Consumers (reports):** `pod/browser_files.py` `BrowserFiles._write` calls `write_cut_full` in place of
+`browser_changes_job` and its `_land` write, its spec given as `lambda: self._spec(...)` (its derived tables' columns
+learnt in `produce`), its rows written counted from `rows_written`, and a refused write's read counted from
+`CutFullSpent.on`; `browser_changes_job` and `_sliced` go.
+
+### agent-tools: a run's shared outcome is written again when a figure it handed off is measured
+
+**Added.** `BackgroundOperation.republish(run_id)` and `SharedOutcome.republish(outcome)`: the replica that ran a run
+writes its outcome again, its result rendered as it stands now, to the same key at a later revision, so the status of
+every replica, and any watch of the key, gets the filled value. Only an entry holding that very run (the same
+`run_id`, written by this replica) is replaced, by compare-and-swap on the revision read: a newer run's record, of
+any replica, is never overwritten by an older one, and a run that is no longer this replica's last is never written
+again. The entry's form is unchanged, so a reader on older code parses it as before; no bucket, key, timer or TTL is
+added. Why: a load handing its answering measure to the service ended with the record holding null for it (owner's
+ruling 2026-12-11: the record is filled in when its measure finishes).
+
+**Consumers (reports):** `RefreshService` calls `operation.republish(run_id)` when a load's measure ends.
+
+### enforcement: the whole-reads check reads a declared bound key relation as the keys its statement binds
+
+**Added.** `NoWholeReadsConfig.bound_relations`: `Class.member` onto `"relation"` or `"membership"`, a relation of keys
+a statement binds as its own parameters. A declared attribute read on a receiver the walk knows is the class (a
+parameter's or annotated assignment's annotation, `self` in the class) reads as `unnest($1)`, a bound function relation
+as `JOIN unnest($1) k` already was; a declared method called with one argument reads as `<column> IN (SELECT
+unnest($1))`, a key predicate on that column. Before, the relation read as an unknown `{}` (a whole read) and the
+membership test as its bare column (the gate read every `holds(...)` as the constant it was handed). A member of the
+same name on any other receiver is unchanged, and a statement over a data table with no key predicate is still a whole
+read with the key relation beside it. An entry naming no class, of another kind, or that no read goes through is a
+finding. Owner's ruling 2026-12-11: a bound key list is a keyed read, declared by the consumer, with no exemption line.
+
+**Consumers (reports):** `tests/enforcement/test_no_whole_reads.py` declares `KeyRelation.relation` (`"relation"`)
+and `KeyRelation.holds` (`"membership"`); `outstanding.places_sql` and `recent_updates._units_sql` are then keyed reads.
+
+### core: a state's races read by key from the copy's locator (`keyed_version_scope_values`)
+
+**Added.** `shared_copy.keyed_version_scope_values(root, version, rule, scopes)`: for a table split by a scope column
+and keyed without it (a locator, `PartRule.locator`: reports' `latest_results_geos`, keyed by `office_key` and cut by
+state), every locator value each asked scope holds, read from that scope's own locator part alone (one part mapped a
+scope, its rows that scope's values and no other's; no data part read). `KeyedRead(..., scoped=True)` asks it inside
+`keyed_reads_job`. Why: a prefix read by the scope of such a table is refused (`KeyPrefixError`), so nothing named a
+state's races by key. Refused (`MisshapenTableError`) for a locator held as one part; a scope with no locator part is
+answered absent.
+
+**Consumers (reports):** the state summary's keyed step (`pod/summary_reads.py`, order O1) reads one state's races by
+it, then their live rows by `office_key` prefix and their geography rows by key, in place of the SQL statement over the
+view.
+
+### core: the memory report is stopped from the event loop by `aclose()`
+
+**Added.** `MemoryReporter.aclose()`: `close()` awaited from the event loop. The stop and the wait for the reporter's
+thread (a sample or report in flight ends first) run on a thread of 3tears' own, so the loop runs meanwhile; harmless
+twice. A failed close is raised to the awaiting caller; a caller cancelled while it runs leaves the close to finish on
+its thread, and a failure then is logged and counted. Owner's ruling 2026-12-11: 3tears gains awaitable forms of its
+blocking calls, so a consumer's serving process never hands one to a thread itself.
+
+**Consumers (reports):** `pod/serve.py` `EnrToolPod.run_serve` awaits `reporter.aclose()` at shutdown in place of
+`asyncio.to_thread(reporter.close)`.
+### core: the kept-rows fill makes the writer's frame in the worker that made the rows
+
+**Added**. `keep_fill.fill_decisions(..., frame=)` takes a frame job: a module function, `frame(table, rows)`, Arrow
+rows in and the Arrow table the writer writes out. It runs in the worker that made the rows, before they are encoded:
+each state's decisions are framed in the decide job, and the cover rows are now built and framed in one worker job
+(`cover_job`) instead of in the serving process. The function crosses to the worker by its name, the rows and the
+frame as Arrow IPC bytes. With no frame job the writer is handed the rows, as before (the cover rows are built in a
+worker either way; the rows are the same). **Consumers**: reports passes its operations frame
+(`operation_frames.upserts_frame`), so its writer only writes; the hub and the SDK do not call the fill.
+
+### core: a table kept across scopes may be stored a part per scope
+
+**Added**. A derived table kept across scopes (`FollowedTable.across_scopes`, `DeclaredTable.across_scopes`) may now
+also declare a scope, by a key column. It is then cut a part per scope value in the copy (`PartRule.across`, never
+packed) and in its checkpoint, so one scope's change rewrites that scope's part alone: one state's 6 rows of a
+52-state, 312-row table write 6 rows, not 312 (owner's ruling 2026-12-11 19:45Z). A change's settle still sees every
+scope's part (`AppliedTables.table` ignores the scopes for it), and a keyed read finds a key's part by its scope as for
+any split table. `PartRule.across_scopes` with a scope column is now taken (a key column, no locator, no run), and
+bounds each part. The checkpoint records such a table under a digest that carries the shape, so an older code version
+never loads it (it leaves the table out and derives it again); this version loads the older one-part entry and writes
+it a part per scope at its first write (`copy_checkpoint_whole_writes_total{why="reshaped"}`, once, at most the
+table's declared bound of rows read from the copy). A table kept across scopes with no scope is unchanged.
+**Consumers**: none need a change; declaring the scope is the opt-in (reports' `lsf_model_state_finish`).
+
+### core, nats, epoch: the change log can keep a listed table's records until the hub removes them (plan 2 T7b, expand)
+
+**Added** (the owner's rulings). Keeping records is off until a site turns it on; the chain (the last two items) is on
+for every append once a writer runs this release:
+
+- *The pod names its listed tables.* `NatsProxyL3Backend.tell_listed_tables(provider)` puts
+  `COMMIT_LISTED_FIELD` (`listed_tables`, a list of table names) on each `l3.tx.commit` and `l3.load_files`; the writer
+  hands in `DeltaFolds.listed_tables()` (every table it folds). No provider, no field: the request is byte for byte as
+  before. `naming_listed_tables` names them for an advance a process writes itself.
+- *The writer keeps those tables' records.* `advance_for_write(..., keep=)` (the broker passes whether its request
+  named the table) and `EpochGenerationSource.advance_with_change(..., keep=True)` append the records with
+  `Nats-TTL: never`, only on a log whose stream takes kept records (`ChangeLogState.keeps_records`, the stream's
+  `allow_msg_ttl`); on any other log, and from a source built before `keep`, the write is appended as before. The
+  stored record is the same bytes either way.
+- *The owner turns it on, per site.* `EpochGenerationSource(..., keeps_records=True)` makes the keeper's
+  `raise_bound` turn on `allow_msg_ttl` (`NatsChangeLog.raise_bound(..., keep_records=True)`), which NATS never turns
+  off again. A change to the site that runs the log: on only where that site's owner agreed it.
+- *How far the log aged out, published.* At each mark the keeper publishes N, the oldest record the log holds that is
+  not kept, less one (`EpochGenerationSource.publish_aged_out_through`, metadata `threetears_aged_out_through`,
+  `ChangeLogState.aged_out_through`): one read on a log with no kept record at its front, nothing on a log that keeps
+  none. Every reader judges age by `ChangeLogState.held_from` (the later of `first_seq` and N + 1): with no N
+  published it is `first_seq`, as before.
+- *The pod asks, the hub removes.* `DeltaFolds.remove_listed_by(remover)`: after each list round the fold asks once a
+  table whose list is past (listed, or a gap entry) a record the log aged past; the pod wires
+  `threetears.nats.listed_record_requests.ask_remove_listed_records` on `Subjects.hub_listed_records_remove`, granted to
+  tool pods and answered by the hub (`TolerantListedRecordsRemoveRequest`), which replies with
+  `ListedRecordsRemoveReply` (its `error_code` one of `LISTED_RECORDS_REQUEST_ERROR_CODES`). The ask waits
+  `DEFAULT_LISTED_RECORDS_REQUEST_TIMEOUT_SECONDS` and raises a `ListedRecordsRequestError`:
+  `ListedRecordsRequestRefusedError` for a refusal, `ListedRecordsRequestUnavailableError` for no usable answer (the
+  records stay kept and the fold asks again). The hub calls
+  `EpochGenerationSource.remove_listed(key, incarnation, through)` for each key the verified pod reads the table under:
+  one purge of that key's subject, never past N (`NatsChangeLog.remove_through`; the log denies deleting one message).
+
+- *Every record names its key's previous one* (option B, the owner's ruling). `EpochGenerationSource` appends each
+  record, on every path (a write's advance, the hub's own, a restore, a single statement's), with `"prev"` (the
+  sequence of the key's last record, `0` for none) as the body's last field, and sends the same as
+  `Nats-Expected-Last-Subject-Sequence` (`ChangeLogLike.append(..., expected_last=)`), so the log refuses it
+  (`ChangeLogKeyMovedError`) unless that is still the key's last record. The writer remembers the last record it
+  appended to each key, so an append reads nothing; on a miss, or a refused append, it reads the key's last record
+  once, by key, and tries again (`collection_epoch_change_key_moved_total`). Night size: 1,000 appends over 40 tables
+  read 40 records. Appends to one key now take turns: one process's run one at a time (a lock a key); another
+  process's is refused and tried again, each refusal another writer's record landing, so N processes writing one key
+  at once settle in at most N rounds (32 on one key, live); three refusals in a row with the key's last record unmoved
+  fail the append, loudly. `ChangeLogEntry.kept` says a record is kept.
+  Where the log holds no record it does not keep after the key's last (every one aged out, or the hub removed the
+  rest), the record names the newest sequence the log no longer holds, read back from the head by sequence
+  (`ChangeLogLike.newest_gone(start, head)`, on `NatsChangeLog` and the test log beside `oldest_unkept`, the owner's
+  read: one read per kept record appended since the last record that left, plus one: a burst, never the log's
+  length), never the head: a burst after the log aged out made every list behind it write a gap (the owner's ruling, 19:58Z). Nothing
+  is appended for it and no clock runs.
+- *Readers judge by the chain.* `changes_after` misses nothing exactly when each key's records link back to the mark,
+  whatever the log's age: a list fallen past the log's age lists the kept records it still holds, and any walk is
+  told a record that left the log once a later record of its key names it. Where nothing names the next record (a
+  record without the field, from a writer built before it; the span after a key's last record) the log's age judges,
+  as before, so a link is trusted only between two records that both carry the field. A table's generation never
+  goes back to a kept record held below the log's age: such a key is read as one whose records aged out. Old readers
+  ignore the field. `stored_prev` reads it off the body's last bytes; `epoch_body_naming_prev` adds it.
+
+**Still judged by age:** a key's last record below the log's age says nothing of a later one that aged out with no
+record after it, so a list behind the log's age on a table quiet since waits (its readers are told it is behind)
+until the table's next record names what came before it.
+
+**Consumers:** the hub reads `COMMIT_LISTED_FIELD` on `l3.tx.commit` and `l3.load_files` and passes
+`keep=table in listed` to `advance_for_write`; answers `hub_listed_records_remove`; sets `keeps_records` per site.
+Its broker's appends carry the chain once it runs this release (no code of its own), and its grant must allow a
+direct get of a key's last record (already granted for reads). The reports pod calls
+`tell_listed_tables(folds.listed_tables)` and `folds.remove_listed_by(...)`, and reads its tables with its
+`PodTenants` (a wildcard reader past the log's age is judged by age, as before). Roll every reader and writer of the
+log before any site turns kept records on.
+
+### core: a set's whole rewrite asked by hand, kept in the pod-state bucket
+
+**Added**. `threetears.core.collections.rewrite_requests`: one record a file set (`RewriteRequest`: `set_name`,
+`version`, `committed`, `why`, `when`, `asked`) under the caller's lease-stored `REWRITE_REQUEST_PREFIX`, key
+`rewrite_request_key(set_name, prefix=)`, in the pod-state bucket (no per-entry lifetime). `ask_rewrite(bucket,
+set_name, take=, why=, prefix=)` opens it at a number `take` hands out (`ScopeEpochs.fresh_version`), or answers the
+open one asked again (same number, `asked` raised by compare-and-set so every follow hears it; no second number);
+`read_rewrite` reads it by key; `clear_rewrite(bucket, request, prefix=)` deletes it at its own number alone, leaving a
+lapsing marker. `RewriteFollow(bucket, prefix, heard).run()` watches the prefix and calls back with every open request
+once caught up and after each change, resuming on the client's reconnect as the landed follow does.
+**Consumers**: none need a change; reports' hand rebuild of one report's files uses it (owner ruling 2026-12-11).
+
+### core: a fresh version number with no data change, and a claim that rewrites a current cut at it
+
+**Added**. `ScopeEpochs.fresh_version(conn=)` takes the next number from the lanes' counter (`WHOLE.issued`) in one
+keyed statement and moves nothing else: no scope, no data version, no write in progress, no row message, so no reader
+is woken. It answers `FreshVersion(version, committed)`: every later `begin` and commit epoch is above `version`, and
+`committed` is the data's version the take found (a caller labelling a copy's rows with the number reads a copy
+holding at least it). A table no write has taken the lanes' counter on refuses with `FreshVersionRefusedError`,
+changing nothing. `CutClaims.claim` and `CutClaims.advance_behind` take `rewrite_below=`: a listing reaching the
+asked position below that version is advanced, not answered current, so a cut can be rewritten whole at a fresh
+number once across replicas (the second finds the first's listing at it, current).
+**Consumers**: none need a change; reports' hand rebuild of one report's files uses both (owner ruling 2026-12-11).
+
+### core, epoch, nats: a change-log record the log refuses for its size is refused typed and counted
+
+**Changed**. A record whose rows carry their values (an L2-first commit, `advance_continuing`) is stored whole and
+never held to the 256 KiB record bound; only the log's own limit refuses it. That refusal is now typed and counted
+like the bound's: `NatsChangeLog.append` raises `KvValueTooLargeError` for a record over the broker's `max_payload`
+(before, nats-py's client-side `MaxPayloadError` surfaced as a plain `KvError`, reading as an outage), and
+`KvValueTooLargeError` gains optional `size` and `limit` (the advertised `max_payload`; `None` for a stream's
+`max_msg_size` refusal, which does not say it). The epoch writer's append (`EpochGenerationSource._append`) raises
+it as `ChangeRecordTooLargeError` (the record's size, the log's limit), counted on
+`threetears_change_log_records_refused_total` by table through the now public `epoch_change.record_too_large`;
+nothing is appended, retried, cut short or turned into a whole-table change. `ChangeRecordTooLargeError.limit` is
+now `int | None`. The ERROR log line and `collection_epoch_change_refused_total` count it as before. The test fake
+`FakeChangeLog` takes a `max_payload` and refuses a record over it as the client does.
+**Consumers**: none need a change (still a `GenerationUnavailableError`, and still a `KvError`).
+
+### core: a change-log record past the 256 KiB bound is refused typed and counted
+
+**Changed**. A change record left past the record bound after the writer's splitting (one row or one key prefix
+alone too large for `changed_row_runs` / `changed_prefix_runs`, or a built record past the bound in
+`epoch_change_body` / `epoch_change_record`) is refused with the new `ChangeRecordTooLargeError` (in
+`threetears.core.exceptions`, carrying `table`, `size` and `limit`, pickling whole), and counted in
+`threetears_change_log_records_refused_total` by `table`. Nothing of the commit is appended, nothing is cut short, and
+nothing becomes a whole-table change instead. Before, the same refusals raised a plain `GenerationUnavailableError`
+and counted nothing; the new error subclasses it with the same message, so every caller catching that still catches
+it. A record whose rows carry their values (an L2-first commit) is stored whole as before and is not held to the bound.
+**Consumers**: none need a change.
+
+### datasources: a statement's columns from its result's description, never the catalogue
+
+**Added**. `RedshiftDriver.statement_columns(sql, *params, timeout_seconds=None)` runs the statement and answers its
+result's columns from the description the warehouse sends with it, taking no row off the cursor: each a
+`drivers.statement_columns.StatementColumn` (`name`, `type_code`, `type_name` as the catalogue spells it, e.g.
+`character varying`, `timestamp without time zone`; a `numeric`'s `precision` and `scale`; a character type's
+`length`; `type_name` None for a code it does not know, never a guess). The decoding is
+`drivers.statement_columns.redshift_statement_columns`; the type modifiers come from `redshift_connector`'s row
+description through `_redshift_connector_internals.result_type_modifiers`, pinned by a source test. For a relation's
+columns send a statement of no rows (`SELECT * FROM <relation> WHERE 1 = 0`): no catalogue is read. WHY: the reports
+capture's `svv_columns` reads stalled until the session's 300 s statement timeout cancelled them (57014), three times.
+**Consumers**: the SDK's warehouse session passes it on (`statement_columns`); reports' capture learns each table's
+columns from it in place of `svv_columns`.
+
+### core: a file set's key is part of its definition: a cut whose key changed is rebuilt whole
+
+**Changed** (the owner's ruling, 2026-12-11: a change to a file's key, reordered or a key column gained, is a
+definition change, rebuilt whole like a column change; before it nothing in a file's entry said its key, and a version
+keyed the new way was written onto a full keyed the old way). Each entry's `defined` digest now holds the table's key
+columns in key order with its columns, in a versioned form (`k1:` then 16 hex characters). `write_version` refuses a
+cut whose live files were written under another key (`FileSetRedefinedError`, nothing saved) and `cut_updates`
+answers it `Wrote.REDEFINED`, as for a changed column. A digest recorded before this (16 hex characters, no prefix:
+the columns-only form) is compared in its own form, against the declared columns alone, so a roll with an unchanged
+definition rebuilds nothing; such an entry says nothing of its key, so a key changed in the same roll is seen on a
+cut's files written after it, not on those written before.
+
+A pass now tells such a cut before it reads its keys: `read_live_positions` carries the definitions the listing's
+entries record (`FileSetPositions.defined`, from the same one read; not compared), `cut_claims.Recorded.defined` holds
+them, and `listing_unfit(defined, spec.tables)` compares them in memory. `write_cut_update` and `update_set` answer a
+cut whose listing does not fit `Wrote.REDEFINED` with no key, part or row of its own read (before, a range of the
+copy's files still keyed the old way refused the read with `DeltaKeyMismatchError` before the write could say so).
+`update_set`'s one read of the set is per table and reads no cut's listing, so it is unchanged: a copy file keyed
+otherwise than the declared key still refuses it (`DeltaKeyMismatchError`, a report's key and its copy's disagreeing).
+
+**Consumers:** nothing to change; a cut answered `Wrote.REDEFINED` is written whole as before. A consumer that copies
+the digest to compare a listing itself (the reports pod's `file_definitions`) compares a `k1:` digest against the
+columns and key and an unprefixed one against the columns alone.
+
+### core: `read_arrow`, a statement's answer as Arrow from any read that answers so
+
+**Added**. `cache.duckdb.read_arrow(read, sql, params=())` answers `read.execute_arrow(sql, params)`, typed by the
+new protocol `cache.duckdb.ArrowRead` (a read with `execute_arrow`: `DuckDBBackend`, and any read over one). No
+fallback: a read with no `execute_arrow` is refused (`AttributeError`), never answered with its `execute_query` rows
+made Arrow. **Consumers**: reports drops its own `tableau.evaluate.read_arrow` (whose fallback served test doubles
+answering rows alone) and calls this; a double handed to a reader answers `execute_arrow` as the real read does.
+
+### core: a cut's choice is told what it wrote before the cut's landed note
+
+**Added**. `VersionChoice.wrote`: an async callback told the version's `FileSetVersion` once it is written, inside
+the pass, so on `update_set` under the caller's claims it runs before the claim announces the cut's landed note. A
+replica that follows its own set's notes (`LandedFollow`) heard what a set's pass wrote only once `update_set`
+returned, after every note, and read each of its own writes back by name: one `live.json` a written cut. Given
+`wrote`, its index names the version before the note and nothing is read back. None (the default) changes nothing.
+**Consumers**: hand the record to your index in `wrote` rather than after the pass returns.
+
+### core, agent-tools: the enforcement suite's reds on the line cleared
+
+**Changed**. A pod-state bucket that cannot be opened (`KVLease.state_bucket`'s fallback to the leases bucket), a key
+that cannot be carried into it, and an old copy that cannot be removed from the leases bucket are counted on
+`threetears_l2_degraded_total{table="pod_state", op="open"|"carry"|"delete_old"}` and logged through `degrade_l2`, in
+place of a plain warning or `contain`. `PodStateBucket.put`/`create`/`update` refuse a `ttl` (`ValueError`): the state
+never lapses, and no caller passed one. A pass's cleared-prefix read of the copy moved to
+`copy_reads.cleared_rows` (with `ClearedRead`, `PREFIX_BATCH`), the copy follower's caller unchanged in what it reads.
+Names added in this line with no caller are gone from the public surface: `background_operation.OUTCOME_RECORD_MAX_BYTES`
+(now private; the bound is unchanged at 4096), `landed_cuts.NIGHT_SET_GROUP_BYTES` (the figure is held by its size
+test) and `volume_fulls.StaleHoldingError` (an older holding's publish raises `StaleTermError`, as every round already
+caught it). None of the three was released.
+
+### core, nats: the file sets' lasting state moves out of the leases bucket into `pod-state` (expand step)
+
+**Changed**. A cut's landed note, a set's position and a failed cut's record never lapse, and they sat in the
+platform's shared `leases` bucket (1 MiB, `discard: new`): on cobalt dev one report set kept about 480 KB there, two
+filled it, and every new lease create was refused (the owner's ruling, 2026-12-11: nothing may crowd out a lease).
+`KVLease.state_bucket()` answers the bucket that state lives in, decided once at its first call and said in one log
+line: for a lease on the shared `leases` bucket opened through its client, `{ns}-pod-state` (`POD_STATE_BUCKET`, which
+the hub declares and bounds), read through to `leases` (`coordination.pod_state.PodStateBucket`: writes land in
+`pod-state` only; a key found there is one get; a key found only in `leases` is carried into `pod-state` once; a failed
+record cleared goes from both). Where the hub does not declare or grant `pod-state` yet, the lease's own bucket, as
+before, for that lease's life. `LandedCuts` keeps its notes there, and `LandedFollow` watches the notes in both buckets
+while pods move over (`pod_state.state_buckets`), so it hears an old pod's note and a new pod's.
+`subject_permissions`: a tool pod is granted `{ns}-pod-state` on its own keys, as it is `{ns}-leases`; the hub holds
+the whole bucket. `l2_sizes` reports it as its own kind, `pod-state` (kept whole). A night group
+holds 251,904 bytes in `pod-state` (`test_landed_cuts`' size test pins it) (its longer subject, 3 bytes a key more than in `leases`). **Consumers**: pass `await lease.state_bucket()` where a set's positions or failed records took
+`await lease.bucket()`; the first call decides (`LandedFollow.run` makes it as the follow starts). Old pods keep working: nothing they read is removed. The
+contract step (no fallback read, `pod-state` required at start, the old keys purged from `leases`) comes once every
+pod runs this.
+
+### core: a file set's position that outlived its files is replaced once the cuts' first files land
+
+**Fixed**. A data reset empties the delta-files volume: a loading set's files and the changed-key lists go, and the
+lists begin again from place 1. The set's position (`file-set-position.<set>`, NATS) was not touched and named a place
+of the list gone, so after the first fulls every pass of the set raised `DeltaListMismatchError` and its cuts stopped
+advancing. `settle_set(files_gone=True)` (the caller found no cut of the set with a file when its move began) now
+settles the key as rule 1 settles an absent one and replaces its position, at the key's revision, with the one the
+cuts' first files reach; a key past that one (another replica's, moved on) is kept. Counted
+`file_set_position_replaced_total`, logged once. A set whose files were kept never says it, so its pass still fails
+loudly. No read on any other settle.
+
+### core: awaitable forms of the shared Arrow store's calls, and of a whole file's read
+
+**Added**. A serving process now awaits the store's blocking calls instead of handing them to a thread itself:
+
+| Awaitable | Its blocking twin |
+| --- | --- |
+| `SharedArrowStore.areserve(max_bytes)` | `reserve` |
+| `SharedArrowStore.aclaim(slot)` | `claim` |
+| `SharedArrowStore.adiscard(slot)` | `discard` |
+| `SharedArrowStore.ahand(tables, *, max_bytes=None)` | `hand` |
+| `SharedArrowStore.arelease(handed)` | `release` |
+| `SharedArrowStore.alease(version=None)` | `lease` |
+| `threetears.core.utils.aread_bytes(path)` | `Path.read_bytes` |
+
+Each takes its twin's arguments, answers its twin's answer and raises its twin's error, running the twin on a thread
+while the loop runs, as `SharedLease.arelease` and `MappedSegment.aclose` already did (now the same helper). A caller
+cancelled mid-call leaves the call to finish there and lets go of what it made: the slot discarded, the result closed,
+the hand-off or the lease released; a call that fails once nobody awaits it is logged and counted.
+
+**What to do** (reports): replace each `await asyncio.to_thread(store.reserve, n)` (and `claim`, `discard`, `hand`,
+`release`, `lease`) with `await store.areserve(n)` (and so on); read a stored file with `aread_bytes`.
+
+### core: a cleared failed-cut record leaves nothing in the leases bucket, and a night's landed notes have a proven size
+
+**Fixed**. A file set's failed-cut record (`failed_cuts`, `file_set_failed.<set>.<cut>`) sits in the shared, bounded
+`leases` bucket, and `clear_failed` deleted it plainly: the delete marker stayed as long as the bucket, one per cut
+that ever failed and was cleared (cobalt dev: 417 markers beside 11 live records, about 200 KB of the 1 MiB). The clear
+now leaves the lapsing marker a released lease leaves (`lease.RELEASED_MARKER_TTL`); a cut failing again meanwhile is
+recorded over it. Same KV call count.
+
+**Added**. A proven size for one night-size group of sets' landed notes and set positions in the leases bucket
+(21 sets, 1,075 cuts: 248,233 bytes, about 219 a note), so the bucket's cap is set as groups x this + the leases and
+beats. A unit test (`test_landed_cuts`) builds the group from the code's own keys and encoders, holds the figure, and
+fails when a note or a position changes size.
+
+### agent-tools, core: a background operation's shared record is at most 4 KiB, and a gone writer's or copy's beat leaves nothing in the leases bucket
+
+**Fixed**. The platform's `leases` bucket is bounded (1 MiB, `discard: new`), and a full bucket refuses every new key:
+every lease acquire and cut claim on every pod. Two kinds of entry in it had no bound:
+
+- `SharedOutcome` stored a run's whole rendered result and its whole error. A drain's result grows with the units it
+  ran (the reports' load renders every refresh it made), so one record could take a large part of the bucket: on
+  cobalt dev the bucket swung 687,009 <-> 974,180 bytes and refused writes "maximum bytes exceeded". Now a record is at
+  most 4096 bytes: a failed run's reason is kept to 512 characters (its type and the start of
+  its message, saying it was cut), and a result whose record would be larger is replaced by
+  `{"omitted": "the result is N bytes ..."}`. The replica that ran the run reports it whole from its own memory; a
+  reader on older code reads the note as the result. No KV call is added.
+- A writer's beat (`WriteBackstop`, `write-ledger.<schema>.<process>`) and a copy's beat (`CopyBeats`,
+  `delta-copies.<copy>`) are keyed by a process or copy id that is never written again once it ends, and their clean
+  stop and the recovery of a dead one deleted them plainly: the delete marker stayed in the bucket (and in every
+  recovery pass's listing) until the hub's next start swept it. Each now removes its key with the marker that lapses
+  (`lease.RELEASED_MARKER_TTL`, now public, the one a released lease already leaves), so a gone process leaves nothing.
+  Same KV call count.
+
+### core: a scope a dead write left withheld is ready for the load that replaces what it left
+
+**Fixed**. A write begun withheld that died part way leaves every scope it touched withheld until a later write
+touches it and commits. Its writer's copy labelled such a scope held, and `WriterDrops.ready` refused every held
+scope, so only a load of it could release it and none was ever sent: on reports' dev pods the forecast states a failed
+start-up load touched were left out of every later load. Now the copy's label says which held scopes are only withheld
+(`PartialStamp.withheld`, from `EpochSnapshot.withheld`, carried by `Unsettled.withheld` and `WriterCopy.withheld`):
+held at their last committed epoch, no write touching them since. `WriterDrops.ready(copy, scopes, replacing=...)`
+answers such a scope for that call alone when the caller's load replaces what the dead write left there and hands
+those prefixes to `name(replaces=...)`; a scope held by a write in progress, by the copy's lag behind a commit, or
+still in this writer's note is refused as before. Nothing more is read: with no scope withheld every answer and read
+is the same.
+
+**Added**. `ScopeEpochs.commit(release_from=...)`: a lane's commit also moves another lane's withheld mark of each
+scope it moves (one keyed statement, the marks `*lane:<old>|<scope>`; a mark a write in progress touched is left).
+For a writer moving a family of scopes onto one lane: a dead write's mark left on the old lane would otherwise hold
+the scope withheld after the new lane rewrote it. An expand step, dropped by the caller once no such mark is left.
+
+### core: a writer reads each table's delta list head again at every holding, and after the list refuses its entry
+
+**Fixed**. A writer kept each table's delta list position in memory across its holdings of the write lease and read
+the list's head from the volume only when the log's incarnation changed. With two pods on one volume, the other pod's
+holding listed the next record; a reset then rolled the table's older records out of the log, and this writer's walk
+from its old position found the reset alone and numbered it where the other's entry stood. The list refused it
+(`DeltaListMismatchError`), and every later round walked the same memory against the same log: on dev the same refusal
+came back 21 rounds on 3 tables, their lists never growing, until the process restarted. Now `DeltaFolds.start` drops
+the held positions, so each table's head is read again from the volume by name at its first list round of the holding
+(one head read and one reach read a table a holding; none on any other round), and a refused round drops that
+table's held position, so the next round reads its head again and lists the reset and every record after it.
+
+### core: a fenced writer's rebuild removes only its own files under `.fulls/rebuild`, never the next holder's
+
+**Fixed**. A writer whose rebuild found a later writer's full current cleared every table's files under
+`.fulls/rebuild`, and a writer whose holding a later one had claimed on the volume (decision 61) cleared them at its
+next rebuild try, or after a failed one, before that holding published anything. With two pods on one volume, the pod
+that lost the lease deleted the next holder's live files there (its staged rebuild reads, a recovery's work files),
+and the next holder, the current writer, met them gone: a failed round, not the fenced one. Now the whole directory is
+cleared only while the volume says this writer holds it: no later writer's full current and no later holding's claim
+(one small file read by name). Fenced, a writer removes only the files it knows it wrote (its kept reads, and the
+staged files of a try it never handed to the worker); files of a cut stream it was never told the names of are the
+holder's to clear at its next rebuild, as a dead writer's are today.
+
+### core: a let-go writer's fold round that meets a part the next holder deleted is fenced, not failed
+
+**Fixed** (dev replay, two pods sharing one volume: four `a delta fold round failed` ERRORs in 40 minutes, each a
+`FileNotFoundError` opening a full's part under `.fulls/parts/`, each followed about a second later by the same pod's
+`a later writer's full is current` WARNING). A let-go writer's fold round read the full current at its own term; the
+next holder then published fulls of the next term and its clean-up deleted the parts they replaced (52 to 379 files a
+round); the round's open of one failed, was counted `failed` and retried after its wait, only for the retry to meet the
+term check. The term is checked at a round's start and at its publish, never between, and the pinned fulls hold only
+what copies read. Now a round whose read finds a file gone while a later writer's full is current (a higher term, or
+a later holding at its term) answers `stale`, as the publish's fence does: the existing fenced WARNING naming the later
+full, counted under `delta_fold_rounds_total{outcome="stale"}`, no retry wait, nothing handed to a recovery, its files
+kept. The current manifest is read only after the failure, by name; the normal path reads nothing more. A gone file
+under the writer's own full stays the failed round it was. The same rule now covers every read between a round's term
+check and its publish: a fold round's read of a commit's delta file (made before its term check, so a commit the next
+holder folded and deleted failed the round), a rebuild's read of its staged rows (the next holder's rebuild clears
+`.fulls/rebuild`), and a recovery's stat and read of its held parts; each fenced answer is its round's existing `stale`
+(the rebuild's and recovery's own WARNING and `outcome="stale"` counters), the parts it wrote unlinked as its fenced
+publish unlinks them. A quiet pass needs nothing: its one read between (a file outside the round) already reads a gone
+file as unknown. The fenced WARNING now names the file the round found gone (`missing`) when that is how it was fenced.
+**Consumers:** nothing to change.
+
+### core: a pass reads the record of recent deletes only in the buckets that can bar its rows
+
+**Fixed** (dev replay, two pods: the same 34,001-row forecast pass's merge rose 0.30 -> 1.42 s over twelve minutes as
+the record of recent deletes grew a minute bucket a minute, toward about 20 buckets at the window's full size, while
+the held read stayed flat). The copy follower probed each of a pass's keys' depths in every bucket the record held, so
+a pass cost keys x (width + 1) x buckets probes. It now probes only the buckets from the minute before its commits'
+lowest row epoch on (`copy_key_work.record_since`, from each epoch's `s_min`): an older bucket's entries bar epochs
+below every stamp the pass's commits wrote, so they can neither turn one of its rows away nor stop a record row it
+hands back. A pass of the newest minute probes at most 2 buckets (6 x 20 = 120 probes down to 12 for a 4-key pass at
+20 buckets); a late file of an old commit reaches back to its own minute by itself; an epoch with no `s_min` probes
+every bucket, as before. No clock is read: a bucket and the bound are the same division of a stamp. Identical rows and
+record. `record_version_entries`, `CopyQueries.record_entries` and `CopyReads.record_of_keys` take `since`.
+**Consumers:** nothing to change.
+
+### core: a pass's line says what its read of the record of recent deletes cost
+
+**Added** (dev replay, two pods: for the same 34,001-row forecast pass, `stage_sources.merged_from_files.seconds` rose
+0.30 -> 0.84 -> 0.98 -> 1.19 -> 1.42 s as the record of recent deletes grew a minute bucket a minute, while the held
+read stayed at 50 parts and files per version fell; the line could not say the record read was the cost). The `copy
+follower pass applied` line's `stage_sources` gains `record`: `buckets` (the minute buckets probed), `probes` (the
+record keys searched, the count `copy_follower_record_probes_total` adds) and `seconds` (the read's time, inside
+`merged_from_files.seconds`). A table the copy keeps no record of says zeros. `KeyedCounts` gains `buckets`.
+**Consumers:** nothing to change.
+
+### core: a keyed read prunes a per-run part with no run list by the run range in its name
+
+**Fixed** (dev replay, two pods: for the same 34,001-key forecast update the copy stage's held read searched 117 parts,
+then 901 later in the same replay, rows probed 0.45M -> 2.76M and the stage 0.55 -> 3.8 s, about 4.2 ms a part
+searched, all of it `lsf_projections`' level-0 parts, one a state a change). The copy writes no run list on its
+per-run parts yet, and the keyed read (`keyed_parts.keyed_rows`, so `mapped_keyed_rows` and `CopyQueries.lookup`)
+searched a part with no list for every asked key of its state, bounded only by the tier limit (24 tiers a state x 51
+states), though a new run's keys miss in every older tier. Such a part is now searched only for the keys whose run
+lies inside the run range its own name carries, each such part (ranges may overlap), never one picked by first run; a
+part whose name carries no range is still searched for every key of its state, and a part with a run list is chosen
+by its list as before. A run newer than every range searches no part. At 51 states x 20 tiers: a new run's keys map 0
+parts (1,020 before), one held run's keys 51 (1,020). Identical rows. **Consumers:** nothing to change.
+
+### core: a pass's cleared prefixes of a table are read from the copy in one job
+
+**Fixed** (dev replay, two pods: `before_stage.cleared_prefixes` took 1.16 to 1.5 s on every forecast pass with about
+16k to 18k keys reached, and 0.75 to 1.2 s with 37,788, so the seconds followed the states, not the keys). The copy
+follower read the copy under a pass's cleared `{state, run_id}` prefixes one query worker job per state, awaited one
+after another: about 50 a pass. All prefixes of one shape (the same key columns) now go to one lookup, at most 1,000
+a job, the bound one prefix read always had. The lookup searches each prefix's own part by that prefix, so the rows
+read, and the keys reached, are the same as before. The `copy follower pass applied` line's `before_stage` gains
+`cleared_prefix_reads` (the worker jobs made) and `cleared_prefix_parts` (the parts they searched).
+**Consumers:** nothing to change.
+### core: a writer's start is answered as soon as its own part is done
+
+**Fixed** (dev replay, two pods: a start took 28.3 s, against 1.0 to 2.3 s usually, because the pod's own let-go round
+of 142 states, 26.8 s, was posted 0.9 s after it began, and the next holding's load then waited 19.5 s on it; another
+took 40.2 s behind its own due round of 250 states). `DeltaFolds.start` was answered only once the rounds ended, so any
+work posted while it ran (a let-go `fold_open`, a commit's round, a copy's ask) kept its caller waiting. It is now
+answered once its holding is claimed, its log re-learned and every full the volume lacks rebuilt or recovered. The due
+round, asked rounds and the quiet pass run right after it, behind every commit, as before. A failed walk of the log
+still fails the start; a commit told after it returns is folded once, in the next round. A whole-table reset naming no
+file that the quiet pass meets after the start returns is raised by the next `wait()` or `fold_open()`, as for any
+running writer. **Consumers:** nothing to change; a caller that needs the re-learned files folded awaits `wait()`.
+### core: a copy's stage reads its held rows by key
+
+**Fixed** (dev replay, one reports pod: the same forecast update's stage took 1.30 then 1.76 s at 34k rows and 1.98
+then 3.21 s at 69k, 39 commits apart, identical keys, pages and parts). The copy's merge worker read a pass's held rows
+by one hash of every key column of the whole table, every part joined, so the stage grew with the rows the copy keeps
+(on course for 90-115 s a pass by a night's end). It now reads them as a lookup does, from the mapped version: only the
+parts the pass's keys name (their states', through the locator, a per-run scope's by its run lists), each searched by
+binary search (`keyed_parts.mapped_keyed_rows`). A part written before the key-order mark is probed whole by hash,
+that part alone, and counted. Identical rows; at eight states of 4,000 rows, 75 rows probed for six keys where 32,000
+were. The `copy follower pass applied` line's `stage_sources` gains `held_read`: the parts searched, the rows probed
+and the parts probed whole for want of the mark. **Consumers:** nothing to change.
+### core: a copy's pass and apply lines say each step's seconds
+
+**Added** (dev replay, one reports pod: a forecast update's copy pass took 7.1-7.9 s whether its change was 34k or 72k
+rows, 1.25-1.52 s before its stage, 1.3-2.4 s staging, 3.9-4.3 s applying, and the lines could not say where). The
+`copy follower pass applied` line (and the line of a pass whose stamp moved) gains `before_stage`, the seconds of each
+step before the stage (`generations`, `settled`, `take_held_files`, `heard_scopes`, `deferred_scopes`,
+`cleared_prefixes`, `take`) with the held files read, their keys and the keys cleared prefixes reached, and
+`stage_sources`: rows and seconds staged from delta files as they are (`delta_as_is`, with its files), merged from
+files (`merged_from_files`) and read from L3 by key (`keyed_read`, with its keys). The `copy applied a change` line
+gains `pages_by_kind` (pages and rows of each kind: keys, rows, a full's part files) and `steps`: seconds and parts
+written of the change's own pages, the settle hooks, their derived pages and the let-go's publish. Timing only,
+nothing read more. **Consumers:** nothing to change.
+### core: cut updates let their results go off the event loop
+
+**Fixed** (cobalt dev, two reports pods, 30 minutes of a replayed night: 228 of 283 loop stalls, 23.7 of 27.4 stalled
+seconds, longest 0.27 s, were results closed on the loop thread). `cut_updates`' cut pass and set pass, and
+`WriterDrops.name`, now await `MappedSegment.aclose` instead of calling `close`, so the tables are freed on a thread
+that hands the loop its turns. Added `MovedRows.aclose`, which lets every result go off the loop even when one fails;
+`MovedRows.close` stays for synchronous callers. **Consumers:** nothing to change.
+### core: a full naming a missing part is repaired for that table alone
+
+**Fixed** (cobalt dev 2026-12-11: a part deleted by another holding's cleanup, then named by the published full, failed
+every fold round for every table, for ever). A fold round that meets a part file the current full names and the volume
+no longer has leaves that table out (its changes kept) and folds every other table; the writer recovers the table by
+key through the existing recovery (`delta_fold_recoveries_total`, why `part_lost`): the gone state read from L3 by
+state, the table's changed keys by key. Until it publishes, the table's full stays as it was.
+### core: each writer holding has its own number; an older holding neither publishes a full nor sweeps one (expand)
+
+**Fixed** (cobalt dev replay: both reports pods folded at term 5557 after letting go of the lease. One's clean-up,
+496 files, deleted the parts the other had written but not yet published. The other then published them, 522
+deleted, so every later full named a part no longer on the volume and every fold round failed on it). The fold's term
+is the write's version, so two holdings with no write between share it. `HeldLease.holding` is the KV revision the
+lease's entry got when the holding began, a number every later holding's is above. `CoalescedRun.holding` (and
+`CoalescedOperation.holding` in agent-tools) gives the number of the run in progress. `DeltaFolds.start(holding=)` claims `(term, holding)` on the volume (`.fulls/holding.json`,
+`claim_holding`, `claimed_holding`) and hands it to every round. `publish_full_manifest(holding=)` refuses an older
+pair with a `StaleTermError` whose message names the later holding, so each round's stale path keeps its files.
+`deletable_full_files(term=, holding=)` lists nothing for an older pair. Each manifest records its `holding`. A
+manifest without it reads as before, and old readers ignore it. Design decision 61. **Consumers:** reports must pass
+`holding=` to `DeltaFolds.start` (its refresh operation's `CoalescedOperation.holding`) for the fence to take effect.
+Without it, folds work as before. The contract step, which refuses a publish without a holding, comes later.
+
+### core: a pool job's wait for a worker, and a writer's drops naming, timed
+
+**Added** (reports' dev replay 2026-12-11: a forecast update's naming of its drops waited 5-34 s for one of the pod's
+two shared workers, 179 s of a 189 s opening load, for ~0.12 s of work a 1,000 rows, and no number said so).
+`shared_arrow.JobResult.waited_seconds`: the seconds a `SharedArrowPool.run` job waited for its turn at a worker
+(two clock reads a job; 0 when a worker was free). `writer_drops.DropCounts.waited_seconds` and `job_seconds`: a
+naming's wait for a worker and its job's seconds there (`JobCost.wall_seconds`), set by `WriterDrops.name`; both are
+left out of `DropCounts` equality, so equal work compares equal. `WriterDrops`' `pool` should be a pool of the
+writer's own (reports gives it one worker), never one shared with readers. **Consumers:** reports reads the two
+times into its load's cost line; nothing else changes.
+
+### core: a lost log's recovery of a table with a reset left on the volume completes, by key
+
+**Fixed** (cobalt dev 2026-12-11: after a data reset, twelve reports tables owed a `log_lost` recovery failed every
+try on every fresh pod, `ValueError: a key batch names at least one key column`). A reset's delta file (the clear,
+the empty prefix `{}`, then its rows) left on the volume and never told to the running writer was read as a prefix of
+L3 with no key column. The recovery now says the clear in its recovery delta and never reads under it: the keys
+written at or after the newest reset are read by key, and a key or prefix only a file before it named is held by the
+clear. A reset's clear in a file of the older, unversioned name is refused with its own error. **Consumers:** nothing.
+
+### core: a set's failed cuts from one read of its position
+
+**Added** (cobalt dev: a reports move proving 886 unchanged cuts read one failed record a cut, most of a 41 s move).
+`cut_updates.failed_names` gives a set's failed cuts' names from one KV read of its position's key, and says whether
+they are whole (`FailedNames.known`, `NamesKnown.WHOLE`: every cut of the set with a failed record is named; a name
+may outlive its record). The set's value carries a mark (`#named`) only code that keeps that true writes:
+`record_cut_failed` names a cut in its set's value before writing its record (a value of names alone when the key is
+absent), the set's pass does the same for its own failures, the settle names each cut it leaves out for a record and
+marks the value, and a pass drops a name only when its cut has no record still standing. A value older code wrote is
+not marked; `name_failed_cuts` marks it once (one record read a cut of the set, then a compare-and-set at the
+revision first read).
+
+**Consumers:** record a full that failed after the set's pass with `record_cut_failed` (not `failed_cuts.record_failed`,
+which names nothing); prove the cuts a change did not name from `failed_names` (one read a set), reading a record only
+for a named cut, and when it is not whole call `name_failed_cuts` once or prove nothing. The set's value may now carry
+`#named` beside `#failed`: a reader of the value's tables leaves out every `#`-led field. While replicas on code older
+than this still write, do not trust the mark: such a replica can write a record with no name.
+
+### core: a file set's cut written under another definition is rebuilt whole; a full at a listed version is that full or refused
+
+**Fixed** (cobalt dev, 2026-12-10: a report's table gained columns and every version kept appending deltas of the
+new columns onto the old full; each full rebuilt by merge read the whole old full and failed its cast, 252 cuts in one
+pass, each leaving its saved delta unlisted; a report that gained a source table never had a set position again; and
+128 `AdvanceNotListedError` after resets answered with the old record). Each file-set entry now records the
+definition it was written under (`defined`: per table a 16-hex digest of its declared columns' names and types).
+`write_version` compares it with the spec, from the `live.json` it reads already, and refuses a cut whose live files
+were written under another definition before saving anything (`FileSetRedefinedError`); `cut_updates` answers such a
+cut `Wrote.REDEFINED` (held like `Wrote.RESET`), as it does a cut whose listing records no position for a table of
+the pass. `settle_set` and `update_set` name the cuts whose listing lacks a table of the set
+(`SetSettled.unpositioned`, `SetUpdate.unpositioned`, `file_set_position_unpositioned_total`) and a settle that
+makes no position says the reason that holds ("a cut of the set has no file yet", "no cut's listing was read", or "no
+listing records a position for every source table") with `unplaced_tables` in its extra data, where it always said a
+cut had no file; `file_set_position_unsettled_total` counts every such settle. `write_full` at a version already listed by a version's changes (a
+delta's version, its full rebuilt by merge or not) or by a full of another definition raises `VersionListedOtherwiseError` (a
+`VersionOvertakenError`) naming both positions, where it answered the old record as found; a full of the version at
+other positions is still answered found (`already_existed`, its positions the listed ones), as claims judge it. An entry listed before the field is read once from its own
+streams and carried on, so a code rollout with an unchanged definition rebuilds nothing.
+
+**Consumers:** write a cut answered `Wrote.REDEFINED` whole, as `Wrote.BEHIND` is (its old files stay served; not
+`cleared`), at a version above its live one; write each cut in `SetUpdate.unpositioned` whole, then settle; a reset's
+whole rewrite takes a version above the live one (at a delta's listed version it is now refused,
+`VersionListedOtherwiseError`; at a full's it is answered found with the listed positions, never this write's).
+
+### core: a whole rewrite's pool jobs wait behind ordinary background jobs
+
+**Added** (cobalt dev: after a reset, a copy's whole rewrite of its file cuts and the live loads shared the pod's two
+workers first come first served; the rewrite finished 4 of about 21 sets in 26 minutes under load, 316.7 s alone,
+while the loads queued behind its jobs). `SharedArrowPool` serves waiting jobs readers first, then ordinary background
+jobs, then a rewrite's, each oldest first. A job submitted under `job_kind(JobKind.REWRITE)` (a context manager in
+`threetears.core.shared_arrow`) is a rewrite's; every other job is ordinary, as before. A running job is never stopped,
+no worker is held back (with nothing else waiting, every worker serves the rewrite), and no worker or memory is added.
+New diagnostic `SharedArrowPool.waiting` and gauge `threetears_shared_arrow_jobs_waiting` (`pool`, `kind`).
+
+**Consumers:** wrap a reset's whole rewrite in `with job_kind(JobKind.REWRITE):`; nothing else changes.
+
+### core: a write's statement stamp reaches only its own record, whatever context its advance runs in
+
+**Fixed** (cobalt dev hub, 2026-12-10: the log keeper flagged 21 `nats_pod_connections` records written by pods on
+85100bb0a, which already held the commit-naming fix, each naming an `s_min` 600 s to 6,680 s below its mark's restore
+floor). A one-statement stamped write on the pool notes its stamp in the writer's context (`stamp_for`,
+`note_statement_stamp`) and its record takes it (`taken_statement_stamp`), but `bypassing_write` runs that advance
+under `asyncio.shield`, in a copy of the context: the take cleared the copy only, so a long-lived task (the hub fence's
+tend pass, every 10 minutes) named its first stamp on every later record. Each noted stamp is now held as the commit
+namings are (`BlockNamed`): the advance that takes it, or a later note of the table that folds it in, closes it for
+every context holding it, so each write's record names its own stamp. Rows were and are stamped fresh: only the
+record's `s_min` was wrong, always on the low (safe) side, and the false margin lines hid real ones.
+
+**Consumers:** nothing to change; the hub's fence and `nats_connections` writes name their own stamps once re-pinned.
+
+### core: the keeper's margin check reads only the marks its batch needs
+
+**Fixed** (cobalt dev, 2026-12-10: the hub's serving loop stalled 0.05 to 0.08 s once a minute while the scrub caught
+up, the stacks at `_check_margins`). Each scrub pass read every keeper mark of the log (600 and more, one every 30 s
+across the log's window) and built, for each of up to 1,000 records, a list over all of them: about 600,000 comparisons
+a pass on the loop, growing with the window. It now reads the newest mark before the batch and the marks inside it, both
+by the marks' position index (`(log_incarnation, seq)`), and finds each record's mark by bisect. Every record is judged
+against exactly the mark and floor it was before. A 1,000-record batch on a 600-mark log reads 11 marks in place of 600.
+
+**Changed.** `LogKeeper.check_margins` (was `_check_margins`) and `LogKeeper.marks_around` are public, as the keeper's
+other mark reads are; `LogKeeper.marks_past` takes `below=` (a position the marks are before) and `anchored=` (the newest
+mark at or before the floor too, first). Calls without them read as before.
+
+### core: the keeper's scrub judges a record's table by its schema and name
+
+**Fixed** (cobalt dev, 2026-12-10: `aibots_audit.audit_events` reported on every scrub as "a table a restore cannot
+read back", though it is declared stamped). `restored_tables` names each declared table bare with its schema apart,
+while a record of a table in a second schema names it `schema.table`; the scrub compared the record's name with the bare
+names, so the two could never match. It now compares by schema and table: a qualified record is read back only when
+its own schema declares the table; a bare record, which names no schema, when any declared table bears its name (a
+writer of the keeper's schema, of a schema tenancy or of a second schema on its own connection names its table bare,
+and so does a restore). A declaration in one schema no longer excuses a record qualified with another.
+
+### core: a full pinned below a set's position only by a quiet mark is not refused
+
+**Fixed** (cobalt dev round 3, 2026-12-10: 251 fulls refused with `FullBelowSetError` on one replica at a start, no row
+differing). One replica's copy held quiet tables at the mark it loaded (594275) while the writer advanced their marks
+past them with no record of their own (594419); the other replica's cuts lifted the sets to 594419, and every full the
+first tried at its pin was refused as older. `check_full(..., reader=...)` now counts a table's floor past the pin only
+when the log may hold a record of the table's own past the pin: when the table's newest record is at or before the pin,
+the pin reaches the same rows and that table does not refuse the full. A newest record past the pin refuses exactly as
+before, so an older full never replaces newer data. The read is keyed and only on the refusing path: one
+`newest_epochs` of the floor's tables (the log's state, then each table's last record), one more state read only when
+the log holds none of one; no walk, no rows.
+
+**Added.** `quiet_past(reader, marks)` (`threetears.core.collections.delta_list`): the tables the log can hold no
+record of past a mark, the one rule the delta list's walk already used for a quiet table marked past the writer's
+reach (`_found_the_newest` now calls it; unchanged behaviour).
+
+**Consumers:** pass the epoch log to `check_full` as `reader=` (an `EpochLogNewest`; reports' `check_report_full`).
+Without it every floor counts, as before.
+
+### core: a copy's column of one object in every row is converted once; the slow-path line names table, column and kinds
+
+**Fixed** (reports dev round 2: the writer holding's one 4-row `save_rows` into `state_fingerprints` converted its
+`date_created` and `date_updated` value by value, `arrow_copy.converted_column`, once per load). `save_rows` stamps
+every row with one datetime object, and an Arrow copy on the L3 rail (`copy_rows_arrow`: an upsert through the write
+door, a copy, an append) converted it once a row. A column whose every value is one and the same object (never
+`None`) is now converted once and laid out as that value repeated: the same Arrow type, values and JSON columns as the
+conversion a row gave, so the hub casts and stores exactly what it did on either engine. A `save_rows` of plain
+`str`/`int`/`float`/`bool` rows into a stamped table now takes no slow path. A column of rows' own values (a datetime
+built a row, a versioned row's carried `date_created`) is converted and counted as before. A direct connection
+(asyncpg) is unchanged: it binds the datetimes itself.
+
+**Added.** `slow_path(..., detail=...)` (`threetears.observe`): an optional mapping logged with the WARNING, never a
+metric label. `copy_rows_arrow(..., table=...)`: the table, named with the column and the kinds of value seen in a
+column's slow-path line (`arrow_copy.converted_column`, `arrow_copy.json_column`); empty by default. The rail passes
+it on every copy.
+
+**Consumers:** nothing to change.
+
+### core: the current full's manifest is read from the event loop by `acurrent_full_manifest()`
+
+**Added.** `acurrent_full_manifest(root)` (`threetears.core.collections.volume_fulls`): `current_full_manifest` from the
+event loop, its one directory listing and one file read run on a thread, as `SharedLease.arelease()` runs a release.
+Every 3tears caller that handed `current_full_manifest` to a thread itself (the full's stage, the copy follower, the
+drift check, the fold) now awaits it; the result is the same manifest.
+
+**Consumers (reports):** await `acurrent_full_manifest(root)` in place of handing `current_full_manifest` to a thread
+itself (the fileless-reset check's tool).
+
+### core: a quiet table marked past the writer's reach is known, nothing moved; a walk that decides `list_behind_log` says which
+
+**Fixed** (reports dev round 2, 2026-12-10: 612 browser cuts stuck at a pod's start). At a cold start a copy marks
+its quiet tables at the log's head (a full's token, or the first-sight quiet move): a record of another table, past
+the reach the writer last recorded (`reached.json`). A cut's range (`delta_file_ranges_at`) or a full's place
+(`delta_list_position`) walked the log from that reach to the mark. The log's walk takes the mark for one of the
+table's own records, so it answered `record_dropped`, read as `list_behind_log`, final: every cut reading a quiet table
+could not advance until the writer's next list round. Now a walk answered `record_dropped` that ends before the mark is
+judged once more against the table's own newest record the log holds (one `newest_epochs` read of the one table; the
+log's state once more only when it holds none of the table). It is complete when it found that record, or the record
+is at or before the walk's start (records leave the log only from its front, or by a reset's rollup, which leaves a
+newer one). Unchanged: a walk the log's retention passed (`aged_out`), a record of the table the walk did not find, and
+a table written after the mark stay `list_behind_log`, final; a mark at the table's own record reads exactly as before,
+with no read beyond the walk.
+
+**Added:** `DeltaListRange.detail`, `DeltaListAt.detail` and `MovedTable.detail`: for a range or a place the log's walk
+decided, the walk as text (its own reason, `aged_out` or `record_dropped`; where it started; where the list ended; the
+writer's reach it trusted; where it was asked to reach). `CannotAdvance.why` carries it in brackets after the reason, and
+the copy's list catch-up says it on its "cannot catch up from its durable list" line (`walk`). Reasons and their words
+are unchanged (`list_behind_log`).
+
+**Consumers:** what changes: a quiet table past the writer's reach at a pod's start no longer answers
+`list_behind_log`; its cuts advance (nothing moved). A cut that cannot advance for `list_behind_log` logs which walk
+decided it, through `CannotAdvance.why`, with no consumer change.
+
+### core: a load's keys are known from its file's rows; a cut that cannot advance names the record
+
+**Fixed** (reports dev round 1, 2026-12-09: 565 browser cuts frozen). A load from files (`load_files`; the hub's
+`l3.load_files`) writes, per request, a whole-table record naming the load's reach (a prefix a state) and a delta file
+of the request's rows that names no prefix. `delta_range_keys` answered `unnamed_reach` for such a record, so every cut
+whose range held one wrote nothing for any table and held its position for good. A load only inserts (a `COPY` with no
+conflict clause; the rows it makes obsolete leave by the replaced prefixes' own commit or by the copy-only clears its
+file names), so its rows are its record's whole change. Now a load request's file says so
+(`threetears.delta.load` in its metadata, `DeltaKeyRows.load`), and a file without the word in the form only a load's
+takes (`DeltaKeyRows.load_form`: no clear, not keys-only, not recreated, and either confirmed from L3 for a failed
+load request, or saved by its write with no delete marker and one set of columns written, none or every column) is
+read the same way. Both are read as known from their rows. The reach is never written into the file as a clear (that
+would drop every other run of each state). Every truly unknown record stays unknown: no file, a reset naming none, a
+recreated file of a record whose reach it does not name, an aged-out range.
+
+**Added:** `CannotAdvance.token` and `MovedTable.decided_by`, the record that made a table's keys unknown, said in the
+"file-set cut: nothing written this pass" line (`... at record <token>; held back from ...`).
+
+**Consumers:** nothing to change. A newer reader meets a file written before the word (on dev's and prod's volumes) by
+its form, so stuck cuts advance on their next pass with no data touched. An older reader meets a marked file as before
+(it reads the metadata by key and ignores the word: keys unknown as today). The format's version stays 4; rolling
+upgrades work in either order.
+
+### core: a commit's naming reaches only its own settle, never a task it spawned that writes later
+
+**Fixed** (a dev cluster's hub: the log keeper's scrub flagged 6 records of `nats_pod_connections` whose `s_min` was 40
+and 70 minutes older than the records). A commit's settle and its `after_commit` steps run inside the commit's naming
+(`naming_commit_s_min`, `naming_delta_files`, ...), and a task created there copied that context: a long-lived one (the
+hub fence's retry task) named that commit's `s_min` on the epoch record of every write it made for the rest of its life,
+since `advance_for_write` prefers the commit's `s_min` to the write's own stamp. The rows were stamped fresh; only the
+records named the old stamp, so the scrub raised false margin violations. A write of a table the commit named a delta
+file for would have named that commit's file too. Now each naming holds only while its block is open
+(`broker_generation.BlockNamed`, `naming_in_block`, `named_in_block`): a task started inside reads it while the block
+runs and the default once it has ended. A transaction's settle enters its naming inside the shielded task, so a settle
+that runs on after its caller is cancelled still names its commit. The commit's own records, and writes the settle
+awaits, name the commit as before.
+
+**Consumers:** nothing to change.
+
+### core: a full's table says the floor it holds its log through (`FullTable.floor`)
+
+**Added.** `FullTable.floor()`: the table's incarnation and the oldest position of its parts of that incarnation (its
+own version's with no such part; None when its version is no token). It was the fold's private `_full_floor`, which the
+writer's start and the delta list's walk read; they now read it here, unchanged. Public so an operator's read-only check
+of a retained log can judge a whole-table reset naming no file against the same floor the fold judges it by: at or
+below it, history; above it, a fault that fails the start (reports' `scripts/check-fileless-resets.sh`). Nothing more
+is read: the floor is computed from the manifest's entry.
+
+**Consumers:** nothing to change. Reports' fileless-reset check reads it.
+
+### core: a collection's own advance keys its records by its own tenancy, whatever name its instance is bound to
+
+**Fixed** (the hub's logs on a dev cluster: `audit_events` reported undeclared once a process). A collection's
+committed write advanced through `advance_for_write` naming no tenancy, so the tenancy was looked up by the instance's
+`table_name` among the names the classes declare. An instance bound to another name than its class declares (the hub's
+`AuditEventCollection` declares `platform_audit.audit_events`; each instance writes `<schema>_audit.audit_events` and
+answers `audit_events`) found no class: the lookup took its undeclared fallback, logged at ERROR and counted
+`threetears_undeclared_table_total{lookup="tenancy"}`, a fallback due to become a refusal. Now the collection passes its
+class's declared tenancy (`BaseCollection._own_tenancy`); a class declaring none is looked up and reported as before.
+Rows were already keyed by their tenant column before the advance, so no record moves key.
+
+**Consumers:** nothing to change.
+
+### core: a reset naming no file that the full already holds is history to the delta list
+
+**Fixed** (dev, a line's first start, 2026-12-09). A delta list begun at the log's front walks every record the log
+still holds, older than the full. Its first walk met whole-table resets naming no file that an older line wrote and the
+full already covered; each was judged a fault (`FilelessResetError`), so 14 tables were held fileless by one replica
+and its first load failed. Now the list's walk judges such a record against the floor its holding's start walked the
+log from (the full's oldest part, from the manifest the start already read): at or below it, the record is listed as
+history, the table is not marked and nothing is handed on. One above the floor stays the fault it is. Nothing more is
+read.
+
+**Fixed** with it: the fileless mark ends with the holding that met it. It was a per-process set never cleared, so one
+meeting skipped the table's commits, confirmed files and quiet passes in every later holding of that process until it
+restarted. Each start now clears it, and its walk of the log from the full marks again any table whose reset naming no
+file is past the full.
+
+### core: a keyed `COPY` read is run again on a YugabyteDB restart
+
+**Fixed** (the hub's connection fence on dev during a roll, 2026-12-09: "Restart read required", SQLSTATE 40001, five
+times in a minute). YugabyteDB's query layer re-runs an ordinary read itself while no row has been sent, never a
+`COPY`, which streams its rows as it reads them. `copy_keyed` and each statement of `copy_keyed_batch` now run their
+read again whole on a 40001 or 40P01 through the shared `retry_serialization_conflicts` (5 runs, 5 ms doubling): the
+read writes nothing, and each run streams into its own buffer, so a run that failed midway hands on none of its rows. On
+a connection already in a transaction the error aborted that transaction, so the read runs once there and the error is
+the caller's. PostgreSQL never raises it on a read.
+
+**Consumers must act:** nothing.
+
+### core: `WriterDrops` notes a load committed in several requests once; `WriterDrops.remembering`
+
+**Fixed** (reports' backfill, 2026-12-09: a decision's worker killed past 7 GiB). The store tells
+`WriterDrops.committed` at each of a load's commits (`load_files(on_commit=)`: about 20 requests a large load), and each
+call kept the load's whole remembered table and drops under its own token: the note held, and every later decision was
+handed, one copy a request (3,276,624 noted rows for a load remembering 136,526, in 24 requests). Now a load's tables
+and drops live under its newest token noted so far only, moved there from the token before; its other tokens keep their
+scopes and any removal noted at them, so the note still lets the load go only once the copy passes each. A request told
+out of order (older than the token holding the load) adds its scopes alone. What a decision decides is unchanged: each
+token held the same table, so the copies after the first added nothing new to the overlay. `DropCounts.noted_units` and
+the `threetears_writer_drops_noted_rows` gauge fall to one load's rows.
+
+**New** `WriterDrops.remembering`: the scopes of the loads whose remembered rows the note holds (as the last `ready` or
+`name` pruned it). A caller that leaves out a scope its own earlier load of is still noted, until the copy applies that
+load, keeps the note to about one load across back-to-back loads.
+
+**Consumers (reports) must act:** nothing to change for the fix; the LSF pull uses `remembering` to leave out a state
+whose earlier load its copy has not applied (`CountyDrops.still_noted`, `LsfPull._unready`).
+
+### core: the file-set keys' prefixes are the caller's, always given; `FakeKvBucket` can stand for a pod's grant
+
+**Changed** (a real pod, 2026-12-09). `settle_set` and `update_set` defaulted `failed_prefix` to the bare
+`FAILED_CUT_PREFIX`, a key with no owner scope. A pod's grant on the shared leases bucket covers only `<scope>.>`, so on
+a pod whose caller had not passed its own prefix every failed-record read was refused and ran out the KV call's whole
+deadline; every test passed it, because no test bucket checked a grant. Now every key prefix in the file-set code is a
+required keyword argument with no default, so a caller that forgets one fails at type-check and at the call:
+
+- `threetears.core.collections.cut_updates`: `update_set(position_prefix=, failed_prefix=)`,
+  `settle_set(position_prefix=, failed_prefix=)`, `check_full(position_prefix=)`, `set_position_key(set_name, *,
+  prefix=)`.
+- `threetears.core.collections.failed_cuts`: `failed_cut_key(cut, *, prefix=)`, `read_failed(positions, cut, *,
+  prefix=)`, `record_failed(..., prefix=)`, `clear_failed(..., prefix=)`.
+
+Pass your lease's stored form of each constant: `lease.stored_key(SET_POSITION_PREFIX)` and
+`lease.stored_key(FAILED_CUT_PREFIX)`. The claims' and landed notes' keys are unchanged: they go through the lease,
+which leads them with its scope.
+
+**New** `FakeKvBucket(..., granted_key_scope=)` (`threetears.core.testing.kv`): a bucket as a pod reaches it through
+its grant. Every get, put, create, update, delete, listing or watch of a key or prefix outside `<scope>.` raises a
+plain `KvError` at once (what the real call raises after its deadline: a permissions violation is never answered),
+touching nothing, and the key is kept in `FakeKvBucket.refused_keys`. Default `None`: every key granted, as before.
+
+**Consumers (reports) must act:** `pod/update_files.py` already passes `lease.stored_key(SET_POSITION_PREFIX)` and
+`lease.stored_key(FAILED_CUT_PREFIX)` at every `update_set`, `settle_set`, `check_full`, `record_failed` and
+`clear_failed` call; its `read_failed` call and its tests' `set_position_key`, `failed_cut_key` and `read_failed` calls
+pass the prefix positionally and must name it (`prefix=`). Its browser-files test worlds build their lease with a key
+scope over a granted bucket, as the pod's grant is.
+
+### core: a new lease holding clears the write the holding before it left
+
+**Fixed** (reports' local replay, 2026-12-09; owner ruling the same day). A pod stopped mid-write left its AP write in
+progress; its replacement kept the pod id, so the same lease key, and took the writers' lease at once. A reader's
+`ScopeEpochs.settled()` abandons a write only when that lease is free, so it never abandoned this one: its 390 pending
+scopes held a copy fresh from a full at 0 until the new writer's own commit, and the new writer's load waited on that.
+Now `ScopeEpochs.begin`, where a lease is given (`writer=` / `writers=`), abandons a write in progress of its lane that
+this writer did not begin, in the begin's own transaction and under the record lock it already takes, before taking its
+own version. The abandon is the one a reader makes once the lease is free: the same commit of what the write left (a
+write begun withheld has its scopes withheld, none moved), the same epochs and marks. Unchanged: a write this writer
+began itself is superseded as before (a holding that re-took its own lease after a blip), a begin behind a data
+transaction still open is refused (`EpochRecordBusyError`) and the write stands, a reader never abandons a write whose
+lease is held, and a writer with no lease given supersedes as before. No column, record format, lease read, timer or
+TTL is added: a record an older release wrote reads as it did.
+
+### core: a pin is let go by `arelease()`; only an overtaken version is a writer's refusal
+
+- **New `SharedLease.arelease()`** (`threetears.core.shared_arrow`): `release()` from the event loop, run on a thread
+  (the release sweeps the store's directory: blocking file work), as `MappedSegment.aclose()` runs a result's close.
+  Harmless twice; a failed release is raised to the awaiting caller; a caller cancelled mid-release leaves it to
+  finish on its thread, a failure then logged and counted (`contained_errors_total`).
+- **Fixed** (`cut_updates`): a `ValueError` from the writer's version write was read as the writer's refusal
+  (`FailedBy.WRITER_REFUSAL`: another replica wrote this version) whatever it was, so a write that failed for another
+  reason (a change to a table the set does not declare, say) recorded no failed cut and the cut was named again at
+  every pass. Now only `VersionOvertakenError` is the refusal; any other `ValueError` is the cut's own failure
+  (`FailedBy.CUT_WORK`), recorded as a failed cut as any build failure is.
+
+**Consumers (reports):** let go of a pin with `await lease.arelease()` (through `PinnedVersion`) in place of handing
+`release` to a thread itself; a version write refused in a set's pass (`WRITER_REFUSAL`) carries a
+`VersionOvertakenError`, and any other `ValueError` from the write arrives as `CUT_WORK`.
+
+### core: a writer's decision states its result's bound, and its result grows to it
+
+**Fixed** (reports' first LSF pull of a large state, 2026-12-09). `WriterDrops.name` ran a decision's job with 1 MiB
+result pieces and no growth, so a decision remembering more (reports' `lsf_projections`: about one row a long row
+written; 1,147,872 bytes for one state's first pull) failed the write with `ResultFileTooBigError` on every retry. Now a
+result table past its piece grows it, by the mechanism a copy's apply jobs use (`SharedArrowPool.run(result_grow_to=)`),
+up to the decision's own stated bound. `threetears.core.collections.writer_drops`:
+
+- `WriterDecision(..., most_bytes=1 MiB)`: the most bytes one table of the job's result may take, as the product
+  bounds it from its own write (the most rows one write holds, times its remembered bytes a row). Unstated, 1 MiB (no
+  growth, as before); the built-in `KeepNewestUnits` decision states 1 MiB.
+- `WriterDrops.name` refuses, before the job runs, a stated bound past what a pool job's result may grow to in the
+  pool's store (`result_grow_to`: a quarter of it), with a `ValueError` saying how to fix it; a result table past its
+  stated bound fails the write with a `ResultFileTooBigError` naming the bound.
+- `WriterDrops(pool=)` is typed `SharedArrowPool` (was `moved_keys.JobPool`): it reads the store's bound from the new
+  `SharedArrowPool.max_bytes`.
+
+**Consumers (reports) must act:** state `most_bytes` on `race_run_decision`'s `WriterDecision`, and type the pool
+handed to `WriterDrops` (`CountyDrops`' `pool`) as `SharedArrowPool`.
+
+### core: "overtaken" and a key mismatch are refused as their own types; a lent result is let go by `aclose()`
+
+- **New `file_set_files.VersionOvertakenError(ValueError)`**: a full's or a delta's write whose version is not after
+  the cut's live one (another writer listed it or a later one first; `FileSetWriter.write_full`, `write_version`).
+  Carries `set_name`, `cut`, `version` (offered) and `live`; same text as before. A first view's refusal for a version
+  that is not the live one stays a plain `ValueError`.
+- **New `moved_keys.DeltaKeyMismatchError(ValueError)`**: a delta file in range keyed by other columns than the
+  table's declared key. Carries `table`, `file`, `found` and `declared`; same text as before.
+- Both cross a worker whole (`PicklesWhole`). Code catching `ValueError` still catches them.
+- **New `MappedSegment.aclose()`**: `close()` from the event loop, run on a thread and handed the running loop for the
+  tables' let-go turns. Harmless twice; a failed close is raised to the awaiting caller.
+
+**Consumers (reports):** `pod/browser_files.py` catches `VersionOvertakenError` (not any `ValueError`) where a write
+another replica overtook is handed to the index, and lets go of lent results with `await segment.aclose()` in place
+of handing `close` to a thread itself.
+
+### core: a replica hears an announced record change
+
+**New.** `VersionedAnswers.on_announced(listener) -> remove`: `listener(scope)` is called whenever the scope's
+announced-version record changes in this replica's L1: its own `announce` or `forget`, or a peer's, whose broadcast
+evicts this replica's copy. Built on the index's `add_l1_change_listener`; no new record, watch, timer or poll. The
+listener runs on the event loop inside the change, so it must be cheap and must not raise; a change may be heard more
+than once, so read `announced(scope)` for what the record holds.
+
+**Consumers (reports):** `ScopeVersions` attaches it once at a pod's start and, on the conversions record's scope,
+asks its one background naming task to name again, so an old-image replica follows a newer conversion's start without
+waiting for its next data move.
+
+### core: a failed cut's record lets its set move on; a new `Wrote.BEHIND`
+
+A cut whose own build failed held its set's position, so every later pass read the range from before the failure
+again and named the failed cut again. Now (the owner, 2026-12-09) the failure is recorded in one key beside the set's
+position, and the set moves on past the cut; the cut is built whole when its own data or the code moves.
+
+- New module `threetears.core.collections.failed_cuts`: `FAILED_CUT_PREFIX`, `FailedCut`, `failed_cut_key`,
+  `read_failed`, `record_failed` (create-only, replaced by compare-and-set only for a newer version or another code)
+  and `clear_failed` (deletes once the cut's listing reaches the record's pin). Counted
+  `file_set_cut_failed_recorded_total` and `file_set_cut_failed_cleared_total`.
+- `cut_claims`: `CutOutcome.failed_by` (`FailedBy.CUT_WORK`, `WRITER_REFUSAL`, `CLAIM_READ`) says where a failure came
+  from; `CutFailure` carries it from an advance. `CutOutcome.error` is still the exception as raised.
+- `update_set(code=, failed_prefix=)`: a named cut's own build failing writes its record under its claim and no longer
+  holds the set's position; a writer's refusal, a listing read failing, a lost or held claim still hold it.
+  `CutUpdate.failed` carries the record. Rule 1 (`settle_set(failed_prefix=)`) and a lost position's re-derivation
+  leave a recorded cut out.
+- **New `Wrote.BEHIND`**: a recorded cut named again whose listing stands below the set's position is answered with
+  nothing read or written; the caller writes its full, as for `Wrote.RESET`.
+- The set's position value now also names the cuts the set moved past while failed (field `#failed`, names only),
+  written by the same compare-and-set as the move and dropped once the cut's full lands. A cut so named is answered
+  `Wrote.BEHIND` even when its record is gone. A value without the field (written before this) names none. Anything
+  reading the position's JSON itself must ignore `#failed`.
+
+**Consumers (the reports product) must act:** handle `Wrote.BEHIND` as `Wrote.RESET` (write the cut whole), compare
+`CutUpdate.failed` with the cut's version and code before writing it whole, call `record_failed` when a full written
+after the pass fails and `clear_failed` when it lands, pass `code=` and the lease-stored `failed_prefix=` to
+`update_set` and `settle_set`, and prove an unnamed cut unchanged only when `read_failed` finds no record. Runbook: a
+record deleted by hand is safe: the cut is built whole at its next pass.
+
+### core: `WriterDrops` runs a product's own let-go decision
+
+**New** (the owner's ruling of 2026-12-09: extend `WriterDrops`, build no second mechanism). A table whose let-go rule
+is the product's own code hands its decision to `WriterDrops`, and keeps the note of the writer's unapplied commits,
+the takeover head, the readiness skip, the removals and the gauges unchanged. So a writer whose copy is behind its own
+last commit names what a caught-up writer would. `threetears.core.collections.writer_drops`:
+
+- `WriterDecision(job, unit, remembered, arguments=())`: `job(deciding) -> Decided` is a module function, run in a
+  worker of the pod's compute pool. `unit` is the columns each drop names, a leading slice of the key that holds the
+  scope column. `remembered` maps each table the note keeps per unapplied commit to its declared Arrow schema.
+- `WriterDrops(schema, *, pool, head, decision=None)`: hand a decision for a table that declares no keep rule as data.
+  With none, the table's `KeepNewestUnits` is the built-in decision, unchanged.
+- `Deciding` (in the worker): `rows`, `replaced`, `arguments`, `table`, `unit`, `scope_column`. `read(table, prefixes,
+  *, columns=None)` is the only read of the copy, by key prefix through the rule the version recorded. `overlay(rows,
+  name, *, among=None)` applies the note to rows read from the copy in the delta file's order: removals, then
+  remembered rows, then drops, then the write's replaced prefixes. `noted(name)` gives each pending commit's
+  remembered table.
+- `Decided(drops, remembered, counts)`: the units let go (the unit's columns), what to remember of this write (cast
+  to the declared schemas in the worker; an undeclared name is refused) and its `DropCounts`.
+- `NamedDrops.remembered`: new, with a default, so existing positional construction still works. `committed()` notes
+  it. `NamedDrops.units` stays the built-in decision's held units; it is None for a product's decision.
+- Gauge `threetears_writer_drops_noted_rows` by table: the rows the note keeps. A note entry is the size of its
+  commit, and goes once the copy's mark passes it.
+
+**Consumers (reports):** the forecast table's writer (`lsf_projections`) makes one `WriterDrops(schema, pool=, head=,
+decision=WriterDecision(job=<its whole-run decision>, unit=("join_state_code", "run_id"), remembered={...}))` and
+keeps it across its own lease takes the way the county writer does. Every write names through it: loads and page
+writes alike. Nothing changes for the county table.
+
+### core: a set's pass names each table whose changed keys it could not give
+
+`update_set` answered a table whose keys are unknown (a gap in its durable list, say) only as a count by reason
+(`SetUpdate.read_costs.cannot_advance`), so a caller could not say which table failed. `SetUpdate.keys_unknown` now
+names them: table name to its `UnknownReason` (`MovedTable.reason`), one entry a table of the set, empty when the read
+gave every table's keys. Every existing field keeps its name and meaning.
+
+**Consumers (the reports product):** nothing breaks. The set walk's loud failure for an unnamed cut can name the table
+from `keys_unknown` instead of the counts.
+
+### core: the set position's two rules close the shared bookmark's data-loss hole
+
+A set's position (`update_set`'s one read per set) could be made while a slow replica was still writing one cut's
+full. That full then landed older than the position, and the cut's next pass, served from the set's read, skipped the
+changes between. Two rules in `threetears.core.collections.cut_updates` close it (Pace's ruling, 2026-12-08):
+
+- `settle_set(positions, writer, at, cuts)` creates the position only once every cut of the set has a file, never past
+  the settling replica's own copy position, each table placed in its delta list once. A cut with no file creates
+  nothing (`SetSettled.unfiled`, counted `file_set_position_unsettled_total`).
+- `check_full(positions, spec, standing, reached)` refuses a full older than the set's position or than the cut's own
+  listing, before any row is read: `FullBelowSetError` (a `RuntimeError`, not a `ValueError`), counted
+  `file_set_full_below_set_total`. The replica tries again with a newer pin.
+
+`update_set` now settles a lost key the same way. While a cut has no file the pass runs provisionally and stores
+nothing (`SetUpdate.unfiled`). Under each named cut's claim it reads the key once more; absent or lower, the cut reads
+its own range from its listing. A pass never creates the key, nor merges over a position made again lower.
+
+**Consumers (the reports product):** nothing breaks; nothing in reports calls `update_set` yet. Before reports switches
+to the one read per set, it calls `check_full` under each full's claim before reading the full's rows, and
+`settle_set` once a report set after each move that wrote a full.
+
+### core: a delta-list read that lands on a writer's round reads the list's tail once more instead of `list_behind_log`
+
+The list's writer writes a round's entries, then its reach file; a reader reads the blocks, then the reach file. A
+reader whose block read came before a round and whose reach read came after it saw a reach past its entries,
+distrusted it, and walked the log from the list's old end. Once retention had let that end go, it was answered
+`list_behind_log`, final, though the round's entries were on the volume (replay 1209b: a cut's keyed read alternated
+between read and `KeyedTableFailedError` on one unchanged position, each failure right after new records).
+
+Now, when the reach names an entry past what the reader's blocks held, `delta_file_ranges_at`, `delta_list_listed`
+and `delta_list_position` read the list's tail again, once, by block number (the head, for a position), and trust the
+reach if that read reaches it. A reach still ahead after that is not trusted, as before, and every other
+`list_behind_log` stays final. No timer, no loop: one more read of the blocks from where the list ended (or one more head search), in that case only.
+
+**Consumers (the reports product):** nothing to change. A read that raced a list round now answers complete where it
+was answered `list_behind_log`; the pod's `_said_written` no longer raises `KeyedTableFailedError` for it.
+
+### core: the request timing counter and `distinct_scopes` move out of `threetears.core.backends`
+
+Neither touches a backend, and a consumer's "no L3 in this code" gate treats all of `threetears.core.backends` as L3
+access, so both read there as L3 reads. Their new homes:
+
+- `threetears.core.request_timing` (was `threetears.core.backends.request_timing`): `RequestTimings`,
+  `timing_requests`, `note_round_trip`, `built_here`, `timed_build`, `clock`. A per-task counter the L3 handle writes
+  into; it sends nothing.
+- `threetears.core.arrow_distinct.distinct_scopes` (was `threetears.core.backends.arrow_copy.distinct_scopes`): the
+  distinct values of a column as sorted text, by Arrow. Imports without pyarrow, as before.
+
+Behaviour is unchanged. The old paths re-export every moved name as the same object, so a timing opened through
+either path counts the same requests.
+
+**Consumers (the reports product, the hub):** nothing breaks. Import from the new homes; the old paths go in a later
+release, once nothing imports them. Reports' file making must import from the new homes for its no-L3 gate to pass,
+so that reports change ships with or after the 3tears release that holds this one.
+
+### core: `read_spans` takes a group's spans disjoint and refuses overlapping ones
+
+`keep_record.read_spans` no longer deduplicates the decisions it reads. Before, it hashed every column of every row
+read (`arrow_keys.distinct_keys`) on the caller's loop: 19.4 ms of a laptop's CPU at 120,000 rows, and prod's
+watchdog caught it holding the loop. Its contract is now that no instant lies in two spans of one group (spans that
+only touch are fine). A run then lies in one span and is read once. Overlapping spans raise `ValueError`, naming the
+group and both spans, before anything is read. The check looks at the spans only: 0.5 ms at 6,000 spans.
+
+**Consumers (the reports product):** `lsf_pull._keep_spans` merges a group's spans where they overlap or touch, and
+keeps them apart across a gap. Ship that reports change before, or with, the 3tears release that holds this one: an
+older reports' overlapping spans are refused here.
+
+### core: a change's pages carry their sizes; the event loop measures none
+
+`shared_copy.ChangePage` gains `nbytes` (its rows' Arrow bytes) and `file_bytes` (for a page of part files, the bytes
+its files hold on the volume; 0 otherwise), both set once where the page is made and read by everything that sized a
+page on the event loop: a change's result piece (`copy_pieces.paged_bytes`, under `SharedCopyBackend._applied` and
+each part file `_land_by_state` lands), the apply lane's queue bound, a reload's watch and the reload lane's bound.
+Before, each of those walked `pyarrow.Table.nbytes` over every chunk of every column on the loop, on every change
+applied: a page joined from thousands of staged pages held prod's loop past 50 ms (7 of 38 saved stalls, both pods,
+2026-12-09). A staged page is sized on the staging thread, a joined page from its pages' sum (Arrow counts each chunk's
+buffers, so the sum is the joined table's own `nbytes`), a page of part files from the file sizes it is given. Every
+bound counts what it counted before. A page made without the sizes measures its rows as it is made: make it off the
+loop or give them.
+
+**Consumers (the reports product):** nothing to do. `ChangePage(kind, table, rows)` stands; the hooks' pages are made
+in the apply worker and are measured there.
+
+### core: a result file past its bound is refused as its own type
+
+`shared_arrow.ResultFileTooBigError`, a `SharedArrowFullError` with fields `needs` (the bytes the file needed) and
+`bound` (the most one piece may grow to), is what a pieced result slot raises when one file passes the bound it may
+grow to. A store with no room for the next piece, or for a piece to grow, still raises the plain
+`SharedArrowFullError`. The message is unchanged, and the error crosses the pool as itself, both fields kept.
+
+**Consumers (the reports product):** `browser_files.build_failed_itself` catches `except ResultFileTooBigError` (or
+`isinstance(error, ResultFileTooBigError)`) in place of matching "more than one piece of" in the message.
+
+### core: a traced job no longer counts the worker's memory sampler
+
+A shared Arrow worker's private memory sampler (`_PrivatePeak`, every 20 ms on Linux while a job runs) read
+`/proc/self/status` in text mode, which allocates a 131,072-byte read buffer on Python 3.14. In a pool made with
+`trace_allocations=True`, `tracemalloc` counts every thread, so a job that ran past one sample period reported it in
+`JobCost.allocated_bytes` (an idle 0.2 s job: 142,385 bytes, now 1,528, the harness's own about 1,450 of them;
+`test_cut_updates`' night-size five-key change: 213,548 against its 200,896 bound on a loaded host). The sampler now
+opens the file once before the job's meter starts and reads it into one 4 KiB buffer, parsing `RssAnon` in place; the
+file is closed however the run ends. What is sampled, how often, and `private_bytes()`'s answer are unchanged.
+Production pools do not trace allocations: only tests' figures move.
+
+### core: a failed cut says why
+
+`CutOutcome.error` (and `CutUpdate.error`, the same) carries why a claim came to `Outcome.FAILED`: the exception the
+cut's work raised, as raised (a `ValueError` from the writer refusing a version another process already passed, a
+caller's own error from its `VersionChoice` callables, a `ListingWithoutPositionsError`), or the new
+`cut_claims.AdvanceNotListedError` (fields `cut`, `answered`, `listed`) when the listing read again does not reach the
+advance's answer. None for every other outcome. Which outcomes hold a set's position, and the logging and counting of
+a failure, are unchanged. The exception keeps its traceback, so hold the result for the pass, not past it.
+
+**Consumers (the reports product):** `browser_files._write_by_keys` walks `SetUpdate.updates` and branches on
+`update.error` where `_keyed_pass` caught today: `ValueError` (another replica wrote this version or a later one:
+`_took_over`), `GroupsFailedError` (its `tables` and `why` into `KeyedTableFailedError`).
+
+### core: a set's pass asks each cut's choice with its live record
+
+`update_set(choices=)` now takes `VersionChoices = Callable[[CutKey, Mapping[str, Any]], Awaitable[VersionChoice]]`
+(exported from `cut_updates`): each cut is asked with its live record, read once under its claim
+(`FileSetWriter.live(with_times=True)`: `version`, `data_time`, `files`, `times`), and the version written is numbered
+from that same read rather than a second one at the write. A caller works out its data time and a first view's carry
+from it with no `live.json` read of its own per named cut. Given no `choices`, nothing changes: the record is read at
+the write, as before. Breaking for any caller of the one-argument form (added in this release, not yet released).
+
+**Consumers (the reports product):** `browser_files`' choice (what `_keyed_pass` gives `write_cut_update` today) takes
+`(cut, live)` and drops its own per-cut read (`_lives` for the cuts the pass writes).
+
+### core: a pass runs under the caller's long-lived claims
+
+`cut_updates.update_set`, `update_cuts` and `update_cut` take `claims: CutClaims | None = None`. Given the replica's
+one long-lived `CutClaims` (built with `landed=LandedCuts(lease)`, the claims its `LandedFollow` holds), the pass claims
+every cut through them: each cut written has its landed note raised under its lease, and each cut held elsewhere
+reaches the follow as a skip as its claim ends. Before, each pass built its own `CutClaims` with no `landed=`, so no
+note was raised and no skip reached a follow. The lease is now `KVLease | None` and `key_prefix` `str | None = None`
+(None: `CUT_LEASE_PREFIX`, as before); exactly one of a lease and `claims` is taken, and a `key_prefix` beside `claims`
+is refused (`ValueError`, before anything is read). Given a lease, the pass builds its claims as before, through the
+same code. What a pass reads, writes and holds is the same either way.
+
+**Consumers (the reports product):** `update_files.update_report_set` builds its claims once a replica,
+`CutClaims(lease, listing=writer, key_prefix=BROWSER_CUT_LEASE_PREFIX, landed=LandedCuts(lease))`, the same ones its
+follow is built over, and passes `update_set(positions, None, writer, ..., claims=claims)` with no `key_prefix=`.
+
+### core: a set's pass takes each cut's version choice
+
+`cut_updates.update_set(..., choices=)` takes `Callable[[CutKey], Awaitable[VersionChoice]]`: each named cut that this
+process holds and that has a file is asked once, under its claim and before its pass, and its answer is the cut's
+`VersionChoice` exactly as `write_cut_update(choice=)` takes it (its version number, its time from its own rows, a
+reset written whole, its computed tables). A cut the changes do not name, held elsewhere, current or with no file is
+never asked. An error from `choices` fails that cut alone (`Outcome.FAILED`) and holds the set's position. None (the
+default) is today's pass, through the same code. A cut answered `Wrote.RESET` now holds the set's position at the
+position the pass read, as a failed cut does: its full is the caller's, after the pass, and until its listing records
+it the cut must still read the reset's range (a set's pass could not answer `RESET` before a choice could ask for it).
+
+**Consumers (the reports product):** the browser files' keyed pass can move from `write_cut_update` a cut to one
+`update_set` a report set, giving through `choices` what `_keyed_pass` gives each cut today.
+
+### core: a cut's claim expires at the server, and a landed cut is announced
+
+A replica that skipped a claimed cut (`Outcome.HELD_ELSEWHERE`) learned of the holder's write, failure or death only
+at its own next move. Two parts of the fix, in `threetears.core.collections`:
+
+- `CutClaims` refuses a lease that does not write per-key TTLs (`KVLease(..., expire_entries=True)`; ValueError
+  saying how to fix), so a dead holder's key leaves NATS one TTL later and a watcher hears it go.
+  `KVLease.expires_entries` says whether a lease does.
+- `landed_cuts.LandedCuts(lease)`: one NATS key per cut beside its claim (same bucket, same owner scope), holding the
+  version the cut's listing names; `announce(cut, version)` raises it by compare-and-set and never lowers it.
+  `CutClaims(..., landed=)` announces once an advance is confirmed listed, under the lease and before the release, and
+  repairs a note behind on `Outcome.CURRENT`. `CutOutcome.version` is that listed version;
+  `FileSetPositions.version` carries it from `read_live_positions`' one read (not compared by equality).
+  `file_set_landed_announced_total{result}` counts the announcements.
+
+- `landed_cuts.LandedFollow(claims, set_name, held=, landed=, reclaim=)`: run per set a replica holds. Its three
+  callbacks are typed by the new public aliases `landed_cuts.Held` (`(cut) -> Awaitable[int | None]`),
+  `landed_cuts.Landed` (`(cut, version) -> Awaitable[None]`) and `landed_cuts.Reclaim` (`(cut) -> None`): annotate a
+  consumer's callbacks with them. Over two
+  prefix watches (the set's notes and its claims) it calls `landed(cut, version)` when a note is above what `held(cut)`
+  answers, and when the claim of a cut this replica skipped ends (released, purged, or expired by the server's
+  `MaxAge` marker) short of what the skip wanted, it hands the cut back: `reclaim(cut)`, once per ended claim, and the
+  consumer claims it in its own next pass through the same `CutClaims`. The follow runs none of the consumer's work.
+  "Short" is read, not asked: the cut's listing does not reach the skip's position (`CutOutcome.wanted`), or the note
+  does not name the listed version (a holder that listed and died before announcing; the next pass's claim finds it
+  CURRENT and repairs the note). A normal landing hands nothing back. Renewals are compared in memory
+  (`LeaseHolding.of` reads a pushed entry) and cost nothing; a start replays and compares; a fault in one cut's
+  callback fails that cut loudly and the follow goes on. `CutClaims.on_outcome` pushes each claim's outcome to it;
+  `LandedCuts.read(cut)` reads a note by key. `file_set_landed_follow_total{event}` (`landed`, `handed_back`,
+  `failed`) counts what it did.
+- `LandedFollow.run()` refuses, at its start, a leases bucket that places no limit markers (`KvConfigMismatch`
+  naming `ensure_kv_bucket(subject_delete_marker_ttl=)`): it reads the bucket's live setting with
+  `NatsKvBucket.limit_marker_ttl()`, one `STREAM.INFO`, which every pod's KV grant carries (the bind's own request),
+  so a pod that only binds `leases` is refused too. `KvPrefixWatching` gains `limit_marker_ttl`; the double answers it.
+- `LandedFollow.run()` survives a disconnect: a watch that stops while the client's connection is lost resumes when
+  the client reconnects (the reconnect signal's future, taken before each start; an event, no timer), then catches up
+  (latest per key redelivered, a claim gone in the gap heard ended). A watch failure while the connection lives (a
+  refused grant, a closed client) ends `run()` with that error, raised as itself; the consumer treats an ended `run()`
+  as the pod's fault. `KvPrefixWatching` gains `next_reconnect()` and `connection_lost`, answered by `NatsKvBucket`
+  and the double; `FakeNatsClient.disconnect()` fails every prefix watch until `reconnect()`, and
+  `FakeKvBucket.fail_watches(error)` fails them while connected.
+- `LandedFollow` settles a skip pushed before `run()` was running: once the claims watch has caught up (its first
+  replay, and every restart or reconnect catch-up), each recorded skip whose claim it does not show held has its claim
+  key read once and is settled (`landed` runs from the note, or `reclaim`). Before, a holder that let go before the
+  replay left the skip waiting forever.
+- One `LandedFollow` covers many sets: `LandedFollow(claims, sets, ...)` takes one set's name or the leading segments
+  the followed sets' names share (`""`: every set), and keeps two watches in all, whatever the number of sets; the set
+  is read back from each key (a cut's keys carry its set's segments, the cut the last token; no stored key changed),
+  and the callbacks are given the full `CutKey`. A set nested under the name given (`<sets>/<more>`) is followed too.
+  `LandedFollow.follows(set_name)` and `.sets` say which; `FakeKvBucket.watched_prefixes` lists the open prefix
+  watches.
+- `CutClaims.on_outcome(hook)` answers a remover (that registration only; a second call does nothing), and
+  `LandedFollow.close()` removes the follow's own hook. `CutClaims.live(cut, with_times=)` reads the cut's live chain
+  through the claims' listing, so a follower's `landed` callback needs no writer of its own (`listed(cut)` answers
+  positions and the version only, not the chain an index takes).
+- `CutClaims` takes the advance per call: `claim(cut, wanted, advance=)` and `advance_behind(behind, concurrency=,
+  advance=)`; the constructor no longer takes one. One long-lived `CutClaims` serves a consumer's passes (each with its
+  own advance, the work inside its own pass) and its follow. `CutClaims.listed(cut)` answers the standing and the
+  listed version from one `live.json` read.
+
+**Consumers:** a caller of `CutClaims`, `update_cuts`, `update_cut` or `update_set` builds its claims' lease with
+`expire_entries=True` (reports: the browser files' cut lease), over a bucket whose declarer turns on limit markers
+(the hub: `leases` with `subject_delete_marker_ttl`). A caller of `CutClaims` passes its advance to `claim` /
+`advance_behind` instead of the constructor (reports: `BrowserFiles._claimed` keeps one `CutClaims` and passes each
+move's advance), and a follower gives `reclaim=` (record the cut, wake the next pass) instead of `wanted=`.
+
+### nats, core testing: a declarer passes limit markers through the KV slice, and the double hears an expired key
+
+`KvDeclaring.ensure_kv_bucket` takes `subject_delete_marker_ttl`, as `NatsClient.ensure_kv_bucket` already did, so a
+declarer typed by the slice (the hub, for its `leases` bucket) can turn the server's limit markers on. The shipped
+double follows: `FakeNatsClient.ensure_kv_bucket(subject_delete_marker_ttl=)` (enable-only, as the real one), and a
+`FakeKvBucket` with it places the `MaxAge` marker when `advance_clock` runs a per-entry TTL out, telling every watcher
+of the key. `FakeKvBucket.watch_prefix` mirrors the real prefix watch (live keys, `None` once caught up, then each
+change; a removal only of a key it yielded); `lose_watch_pushes` models a short disconnect's lost pushes and
+`FakeNatsClient.reconnect` (or `catch_up_watches`) the catch-up that makes them good. `threetears.nats.kv_watch` gains
+`KvPrefixWatching`, the slice of a bucket a prefix follower needs.
+
+**Consumers:** nothing to change. A double of `KvDeclaring` written outside this repo takes the new keyword to keep
+satisfying it.
+
+### nats: a key watch catches up after every reconnect
+
+A key watch's consumer acknowledges nothing, so a message the server pushed while the connection was down is counted
+delivered and never sent again; a blip short enough to keep the consumer brings its heartbeats back, and the watch
+only ever replaced a consumer that went quiet or that the server ended. Now the client's reconnect hook ends every
+`watch_key` / `watch_prefix` consumer on its buckets at once, and the replacement redelivers each key's latest message:
+a changed value is yielded, a key gone in the gap is yielded as deleted once the prefix watch has caught up, and what
+was already yielded is not yielded again -- the path a lost consumer already took. No timer, no polling.
+
+**Consumers:** nothing to change. A bucket handle built by hand (not through `NatsClient`) has no reconnect signal and
+behaves as before.
+
+### nats: a marker the server placed reads as a removal everywhere, a key watch included
+
+A marker the SERVER writes when a key goes by age (`Nats-Marker-Reason: MaxAge`; `Purge`, `Remove` from a later
+server) has no body and no `KV-Operation`, and every read that looked only at `KV-Operation` took it for a live key
+holding an empty value. ADR-48 says to read `MaxAge`/`Purge` as a purge and `Remove` as a delete, as nats-py 2.16's
+own watcher does. Now `watch_key` and `watch_prefix` yield it as deleted (a prefix watch drops one for a key it never
+yielded, as before), and `list_keys`, `live_kv_keys`, `purge_removal_markers`, `purge_aged_removal_markers`,
+`get_latest_many(batched=True)` and the file-to-memory stream move all treat it as a marker. `get`, `get_entry` and
+`get_latest` already did: nats-py reads its empty body as no value. An unknown reason is a removal too (nats-py's
+watcher skips it; here a prefix watch's catch-up count needs it delivered). A value written empty stays a value.
+
+**Consumers:** nothing to change. A listing that meets a key with an empty body re-reads that one key with its
+headers (and, on a handle opened without `direct`, asks the stream once whether it allows direct reads).
+
+### nats: a declared KV bucket can ask the server to mark a key that expired
+
+A key that went by age -- its per-entry `Nats-TTL` ran out, or the bucket's expiry -- left no message behind, so a
+watcher was never told it went. NATS 2.11+ writes a marker in its place (`Nats-Marker-Reason: MaxAge`) when the
+stream sets `subject_delete_marker_ttl` (ADR-43 "Limit Markers", ADR-48), and 3tears always built it unset.
+
+**New:** `NatsClient.ensure_kv_bucket(subject_delete_marker_ttl=)` (a `timedelta`, default `None`) and
+`build_kv_stream_config(subject_delete_marker_ttl_seconds=)` (default `None`). At least one second. It is in the
+compared and reconciled fields (`RECONCILED_KV_STREAM_FIELDS`) ENABLE-ONLY: turned on in place on a live bucket that
+lacks it, never turned off (a declaration not asking asks nothing), a different live lifetime changed only by a
+declarer that owns the bucket; remembered with the declaration, so a memory bucket a NATS restart wiped comes back with
+it, and kept by a handle's self-heal re-open. A server that accepts the create or update without it (older than 2.11)
+is refused with a `KvError` naming the fix. On a bucket keeping more than one revision per key the server raises any
+shorter per-entry TTL to the marker lifetime (ADR-43); with `history=1` it does not.
+
+**Consumers:** nothing changes until a declarer passes it; no bucket asks for it in this release. The keyword is on
+`NatsClient.ensure_kv_bucket` only, not yet on the `KvDeclaring` protocol (whose implementers, the core testing fake
+among them, would all have to take it first).
+
+### core: a route holds its gate's own answer longer, where that answer is purged
+
+One route can serve two kinds of answer: a gate's own (scope `~s1`, the gate's part alone), which a serving side may
+purge whenever it moves, and every scope's (`~s1-va`), which nothing purges. The CDN hold was one number per route, so
+the purged answer was held as briefly as the rest. `RestAffordance.gate_scope_max_age` declares the gate's own hold;
+`resolve_cache_max_age(inherited, *, scope=..., gate_scope_purged=...)` returns it only for a gate's part alone and
+only when the caller says it purges that address; every other answer, and every call made as before (the class
+alone), returns `cache_max_age` exactly as before. Declared only with `scope_gate_node` and `cache_max_age`, from one to
+`MAX_POINTER_AGE_SECONDS`. Expand/contract: a manifest from before reads `None`; a serving side from before ignores
+the field and holds the gate's answer `cache_max_age`, the safe direction; no route declaring nothing changes.
+
+**Added:** `RestAffordance.gate_scope_max_age`; `scope` and `gate_scope_purged` keywords on
+`RestAffordance.resolve_cache_max_age`.
+
+### core: a file set's live chain carries its newest first view forward
+
+A version that writes no first view of its own no longer leaves its cut with none: the live chain lists the newest
+first view written at or before its version. As a version's record is written, its live chain names the first view of
+the version before (that version's own, `firsts/<v>.json` read by name, else the one its chain carried), the same
+entry, under `carried_first` in the stored record and `live.json` (never in `files`, so no chain built from it lists
+it as a file). Decided once from the `live.json` the writer already read: no listing, no other record, no clock. A
+reset's full carries too. A version's own first view, once written, replaces the carried one, and the next version
+carries it on. `read_live_record`, `read_version_record`, `read_record_at` and every write's answer list the carried
+entry last in the live `files` (not in `written`), so `live_files` hands it to a browser; the SDK's `firstViewFile`
+paints it as the older view it is until the full replaces it. Nothing deletes a first view's file but `remove_cut`,
+which takes the whole cut with its `live.json`, so a carried name always points at a file there. An imported record
+or `live.json` lands only once the first view it carries is on the volume. Expand/contract: a chain written before
+(no `carried_first`) reads as it did; a writer from before ignores the key; a browser from before takes a first view
+only at the chain's version, so it ignores a carried one.
+
+**Changed:** `file_set_files` write jobs and readers (`_carried_first`, `_live_with_first`, `_with_first`,
+`_check_listing`); docs in `file_set_files` ("A first view carried") and `file_sets`.
+
+### core: a file set's first view read by name
+
+`read_file_set_first(root, set_name, cut, name)` reads one first view's tables (the caller's own, as given to
+`write_first`) by the set, cut and its name, `first/<v>-<v>.arrow`, as `read_file_set_full` reads a full's; it refuses
+any name that is not a first view's (a full's, a delta's or bundle's, a record's included). One read of the one file,
+nothing listed; blocking IO, for a worker thread or process. Why: a writer carrying a first view's rows forward from the
+cut's previous one reads it by the name the live chain gives, rather than copying the file format into the product.
+
+**Added:** `read_file_set_first` in `threetears.core.collections.file_set_files`.
+
+### core: a caller of `write_cut_update` writes its computed tables in the same version, group by group
+
+`VersionChoice(computed=...)` is asked, with the pass's moved keys, for tables the caller computes from the sources
+(`cut_updates.ComputedTables`: each recomputed group's prefix cleared and its whole new rows written; a group with no
+row left is a clear alone). They ride in the source rows' version, so the cut's recorded position covers both; the copy
+is never read for them; computed groups alone, with no source row of the cut moved, still write a version; a caller's
+error raises and nothing is written. Without it nothing changes.
+
+### core: a caller of `write_cut_update` chooses its version's number and time, and writes a reset whole
+
+`cut_updates.write_cut_update(..., choice=VersionChoice(...))`: `version` writes the caller's own version number (a
+cut whose version is its data's epoch) instead of the listing's next; `data_time` asks the version's time from the
+upserts it is lent, once the rows are read; `whole_on_reset` answers a range that clears the empty prefix (a reset)
+with the new `Wrote.RESET` and the positions the keys reached, the copy unread and nothing written, so a caller
+whose readers cannot apply the clear writes the cut's full once. Without a choice nothing changes.
+### core: the copy's stamp column is public outside DDL
+
+`threetears.core.collections.shared_copy.COPY_STAMP_COLUMN` names the column the copy holds each row's epoch in
+(the same name as `ddl.row_epoch.EPOCH_COLUMN`), so a consumer's file-making code can leave it out of what readers see
+without importing L3 code to name it. **Added:** `COPY_STAMP_COLUMN`.
+### core: a file set's files brought in from elsewhere, a full read by name, and a cut removed
+
+A set's history built away from the pods (a replay) can now be brought onto a volume file by file under the names its
+writer gave them, each written once: `import_file_set_part` stages a file's pieces beside its name by digest, checks
+the sha256 when whole and links it once as the writer links its own; a name already taken is answered `same` or
+`differs` and never written over; a version's record, a first view's record or `live.json` lands only once every file
+it names is on the volume at its listed size (`live.json`: its time blocks and its version's record too), and
+`live.json` only where the cut has none, so an import never moves a live chain. `read_file_set_full` reads one full's
+tables by the set, cut and its name. `remove_cut` removes a cut whose live listing records no source position (its
+directory renamed aside whole, then deleted; a cut not there is answered `absent`) and refuses one whose listing
+records positions. All three are blocking IO, for a worker thread or process.
+
+**Added:** `import_file_set_part`, `read_file_set_full` and `remove_cut` in
+`threetears.core.collections.file_set_files`; their answers (`FileSetImport`, `CutRemoval`) and errors
+(`FileSetImportDigestError`, a `ValueError`; `FileSetImportMissingError`, a `LookupError`; `CutRecordsPositionsError`,
+a `ValueError`) are defined there too.
+
+### core: the copy's as-is route honours the record of recent deletes (still switched off)
+
+With the range rule on (`as_is_job(..., keep_newer=True)`), a whole delta file was applied as it is even when one of
+its keys had been deleted or cleared by an earlier pass: no held row was left to compare it with, so a late older
+upsert brought the key back. And a stamped clear inside a file applied as it is, reaching no key the merge read, was
+never recorded. Now, for a table the copy keeps a record of and whose rows hold `epoch`, the follower reads the record
+once a pass by key for the pass's keys, before the as-is check, and hands the same entries to the check and the merge
+(the merge no longer reads it; no probe is added, as such a copy merged every key while the rule is off). The check
+sends a whole file holding a key whose record floor is above its row epoch (or whose row has no epoch) to the merge,
+counted on a new route, `recorded`; and hands back the record rows of the stamped clears of every file the
+merge will not read, which the merge joins with its own (each record key its newest) before judging them, or which are
+judged by key when no merge runs. A whole file carries no delete marker, so its clears (prefix, reset, copy-only with
+no row under it) are all it can add; an unstamped clear is never recorded. The follower still passes
+`keep_newer=False`, so nothing changes until the switch.
+
+**Changed:** `as_is_job` takes `record` and `recorded` and answers a fourth item (the clears' record rows, IPC);
+`as_is_answer` answers it too; `merged_job` takes `beside`; the routes `as_is_answer` reads back gain `recorded`.
+
+### core: a versioned table's delta file records every column its write stored
+
+Every write of a versioned table (`row_versions`) appends the key's whole new version to L3, yet its delta file
+recorded the columns an upsert's `DO UPDATE SET` would name: never the key, `date_created`, `epoch` or the gone flag,
+for a single row only the columns it named, and for a load from files none. A copy or the fold applying the file over
+a held earlier version kept the held value of every column outside that set, while L3's newest version held NULL for a
+nullable column the write left out, the fixed default for a `server_default` column it left out, and the new
+`date_created`. Hit: copies of a versioned delta-file table written a row at a time (`save_to_store`, `save_entity`
+through it, `save_rows` through a store without a bulk door), for any of the three; written by `save_rows` in bulk or
+`save_arrow`, for a `server_default` column left out and for `date_created`. Reports' tables, written whole by
+`save_rows`, `save_arrow` and `load_files`, with no `server_default` and copies without `date_created`, were not. No
+file a real writer saved counted as whole (`DeltaTable.whole_rows`) for any copy's columns either. Each of those
+writes, `load_files` included, now records every column (`schema_sql.versioned_write_set`, the one rule they share).
+A table that keeps no versions is unchanged. The file format is unchanged: a row still names its set by index into
+the file's distinct sets, listed once in its metadata; a reader of any release reads the fuller sets as written, and a
+file written before keeps its narrower sets.
+
+**Changed:** `TableDelta.load` takes the columns a load's rows write (`written`, default none), carried with the part
+to where the file is made.
+
+### core: the record of recent deletes matches keys in Arrow's kernels, no Acero plan
+
+`copy_key_work`'s record work (a page's newest entry a key, the probes' distinct leading parts, a pass's keys' floors,
+the rows above the record, the rows a probe reached) matched keys by Acero `group_by` and hash joins; it now matches
+them by `arrow_keys`' key codes, the same rows as before (a null key matches nothing; a null value is never the
+greatest).
+
+**Added:** `greatest_at_keys` in `threetears.core.arrow_keys`.
+
+### core: a load request's rebuilt rows file stamps its reach clear with the load's own stamp
+
+A load request's own file holds rows only; rebuilt from L3 (`DeltaRecreator`, `_recreate` and `_confirm_lost`) it
+clears each reach prefix its record names and re-lands every row L3 holds live under it, and that clear was written
+unstamped. It now takes the load's one stamp, its record's `s_min` (the hub's `l3.load_files` records name the load's
+row constant there, and no `s_max`), so a copy applying the file late removes only held rows under the prefix below
+the load's stamp and compares the file's rows one by one, as for any file (owner's ruling, 2026-12-05, on the
+condition of `test_delta_recreate_load_stamp_orders`: every order of the rebuilt file against the other commits'
+files leaves the copy equal to L3). `_confirm_lost` stamps it on the record's form alone (an unconfirmed file is named
+only on a load's record). `_recreate` cannot tell a load's confirmed record from a released writer's run-delete
+record by its fields (whole table, prefixes, `s_min`, no `s_max`), so it first reads the prefixes' run markers at or
+above the stamp by the run-marker table's key, one row a scope; any marker there leaves the file unstamped (a run
+delete's own marker, or a later replace's or run delete's). A record naming no `s_min` stays unstamped.
+`_confirmed_delta` is unchanged: its clears are the file's own, and a load request's file holds none.
+
+### core: a transaction's highest stamp is never lowered by a later in-place draw
+
+`CallerTransaction.in_place_epoch` now keeps the transaction's highest stamp (`s_max`) as the greater of what it held
+and the stamp it draws, as a stamped write's reported stamps already did. Before, it set `s_max` to its draw, so a
+draw made after a stamped write whose rows carried a stamp above this process's clock lowered it: the transaction's
+scopes were touched (`last_epoch`), and its `before_commit` steps told, with a stamp below one it wrote.
+
+### core: a delta file rebuilt from L3 carries its stamps where each is known exactly
+
+A file the writer recreates or confirms from L3 (`DeltaRecreator`) for a versioned table is now written stamped, as
+its original was, when every stamp it needs is known exactly: each row read back carries its own row epoch, and each
+clear carries its own marker's epoch, read from the run-marker table by its key (`table_name`, `scope`, `prefix`,
+`epoch` within the commit's `[s_min, s_max]`): a reset's clear its reset marker's (the reset scope, the empty prefix),
+a load's or a run delete's clear of a prefix its run marker's (the prefix's scope value, its values joined as the
+marker's write joins them). One statement a scope, a set of its prefixes bound at once, answering one row a prefix: a
+load of one state's prefix is one statement and one row. A copy-only clear beside them takes the commit's `s_max`, as
+its writer stamps it. Readers then compare stamps on it as on any original, so a rebuilt reset or load applied late no
+longer removes or overwrites a held row newer than it. A rebuild that cannot know a stamp exactly writes the file
+unstamped, and readers keep the file-order fallback for it, as before: a file holding a delete marker (the keyed read
+answers live rows only, so the gone version's epoch is not read), a clear whose marker is not exactly one in the
+commit's bracket (cleanup removed it; two lie there; or a load request's reach prefix, which its own file never
+cleared, rebuilt as a clear), a record naming no bracket, and a copy whose columns hold no `epoch`. Keys-only (owed)
+files stay unstamped.
+
+**Changed:** `TableDelta.table` (and so `write_delta_file`) writes a confirmed or recreated file stamped when its
+delta is stamped (`TableDelta.stamped`); it used to drop the stamps whatever the delta held.
+
+### core: the copy's record of recent deletes keeps a 20-minute window and lets older minutes go whole
+
+For a table in `records=`, the follower keeps the newest row epoch the table's applied changes named (their records'
+`s_max`), never lowered. Each change it applies to the table carries a trim: every minute bucket of the record wholly
+below the window's floor (`cleanup_floor` of that epoch, 20 minutes behind) leaves the version whole in the same apply,
+read off the version's manifest; no row of a dropped bucket is read and every other bucket keeps its file. A bucket in
+the floor's own minute stays. No clock is read: a table that goes quiet keeps its record until its next change. The
+product's hooks hear nothing of it. An epoch a catch-up took from the durable list names no `s_max`, so it does not
+move the window.
+
+**Added:** the change page kind `TRIM` in `threetears.core.collections.shared_copy`;
+`SharedCopyStages.stage_record_trim`; `record_window` and `CopyFollower.newest_applied` in
+`threetears.core.collections.copy_follower`.
+
+**Changed:** `AppliedTables.reloaded` and `touched` never name a record table or its buckets.
+
+### core: the copy's merge reads its record of recent deletes, so a late older upsert stays away across passes
+
+For a table the backend keeps a record of (`SharedCopyBackend(records=)`), the follower reads the record by key for the
+keys a pass merges, beside its read of their held rows, in a query worker: for each key, its own entry and each leading
+part of it down to the reset's, in every minute bucket the record holds (named by the copy's version, never by listing
+the volume). That is at most keys x (key width + 1) probes a bucket, each a binary search in that bucket's part; no part
+of the table and no whole bucket is read. The merge seeds each key's floor with the newest entry reaching it, so a later
+file's upsert below a delete, a clear or a reset an earlier pass applied is turned away, as one below this pass's own
+already was (below the stamp; at or below it for a copy-only clear). The merge also leaves out any record row it would
+hand back that is not above what the record already holds for its depth and key, so a later change's lower stamp no
+longer replaces a higher one in its minute. The probes are counted as `copy_follower_record_probes_total{table}`. A
+table not in `records=` reads nothing more and behaves as before.
+
+A clear the pass applies whose prefix leads none of the keys it merged is not among the entries that read finds, so the
+merge hands its record row back apart, and the follower judges it by one keyed lookup of its own record key (bucket,
+depth, prefix: only its own minute's part, in a query worker), writing it only when it is above what the record holds.
+Only a pass handing back such a clear asks for that lookup; its rows are counted as
+`copy_follower_record_clear_lookups_total{table}`.
+
+Not yet: a pass applied wholly as it is skips the merge and so neither reads nor writes the record (only a copy whose
+rows hold no row epoch applies files as they are).
+
+**Added:** `HeldDeltaRows.seed`, `NO_FLOOR` in `threetears.core.collections.delta_files`; `record_probes` in
+`threetears.core.collections.copy_key_work`; `record_version_entries` in
+`threetears.core.collections.shared_copy`; `CopyQueries.record_entries`; `CopyReads.record_of_keys` and
+`QueriedReads.record_of_keys`; `KeyedCounts.probes`; `record_above` in `threetears.core.collections.copy_key_work`;
+`record_version_above` in `threetears.core.collections.shared_copy`; `CopyQueries.record_above`;
+`CopyReads.record_above` and `QueriedReads.record_above`.
+
+**Changed:** `copy_key_work.merged_job` takes the record's entries read for the pass (`recorded`, IPC; empty for none).
+Its answer, and `merged_answer`'s, gains a ninth element: the record rows of clears leading none of the keys merged,
+not yet judged (IPC, empty for none; None once read back).
+
+### core: a reset's lost delta file is rebuilt with its clear and its commit's own rows
+
+When a `reset_table` commit's delta file goes missing or unreadable, the writer used to rebuild it with no clear and no
+rows, so a copy applying it kept every row from before the reset. It now rebuilds it as the whole table's clear, then
+the rows the reset's own transaction wrote, read from L3 by the commit's stamp range (the restore index's range read,
+then by key: the commit's rows, never the table's). The same reading builds an owed file, so the two stay alike. A
+reset's record that names no stamp range (a broker built before `s_max`) is never rebuilt as the clear alone: a copy's
+ask hands the table to the recovery, and a reader's named ask is answered `no_bracket`. The rebuilt file, like every
+file read back from L3, claims no stamps, so readers apply its clear in the files' order.
+
+### core: the copy writes its record of recent deletes as it applies a delta-file table's changes
+
+For a table the backend keeps a record of (`SharedCopyBackend(records=)`), the copy's merge of delta files hands back
+the stamped key deletes and stamped prefix clears (copy-only clears and resets among them) it applied in the pass, each
+with its stamp, as the record's rows, built in the copy's worker process where the merge runs. A delete the merge turned
+away (older than the held row) and any delete or clear of a file that claims no stamps are not recorded. The follower
+stages them in the same change as the table's own rows, so they publish together. Each entry's key is spelled as the
+copy holds the table's rows (its instant and one-spelling text key columns respelled before the fill); the record table
+itself is never registered for respelling, as its "" fill is no instant. Within one change, entries sharing a bucket,
+depth and key keep the newest stamp. A table not in `records=` writes nothing new and does no more work.
+
+Product hooks hear nothing of a record table: `AppliedTables` leaves it out of every field, and `touched` names no
+minute bucket. Product SQL over the copy (`CopyQueries`) no longer sees a record table as a view.
+
+The merge reads the record (the entry above), so a late upsert of a key whose delete an earlier pass applied stays away.
+
+**Added:** `SharedCopyBackend.records`, `SharedCopyBackend.record_spec`, `SharedCopyStages.record_spec`,
+`SharedCopyStages.stage_record`, `HeldDeltaRows(record=)` and `HeldDeltaRows.recorded`, `RecordSpec` (with
+`RecordSpec.plain` and `RecordSpec.of_plain`), `record_rows` in
+`threetears.core.collections.copy_key_work`, `HIDDEN_PREFIXES` in `threetears.core.collections.shared_copy`.
+
+**Changed:** `copy_key_work.merged_job` takes a `record` spec as plain data (`RecordSpec.plain`: its schema as Arrow IPC
+bytes, rebuilt in the worker, as a worker process is handed plain data alone) and answers the record's rows as an eighth
+item.
+
+### core: the copy can declare a record of recent deletes beside a delta-file table
+
+`SharedCopyBackend(records=)` names the delta-file tables the copy keeps a record of recent deletes and clears for. The
+backend adds each one's record table itself (`SharedCopyBackend.record_table` names it): the entry's minute bucket, its
+depth (how many key columns it names, 0 for a reset), the table's key columns, never null (filled past the depth with
+"", 0, False or the epoch's first instant), its stamp and its copy-only flag, a part a minute bucket, never packed.
+Products never name it, so it is in no checkpoint and the start's whole settle of the derived tables never touches it.
+`SharedCopyBackend.record_page` builds its rows in Arrow. The copy's merge writes it (the entry above); nothing reads it
+yet; a copy given no `records` is unchanged. A record of a table keyed by a type with no fixed value (a float) is refused as the backend is made.
+
+**Added:** `SharedCopyBackend(records=)`, `SharedCopyBackend.record_table`, `SharedCopyBackend.record_page`, and
+`SharedCopy(records=)` in `threetears.core.testing.published_copy`.
+
+### core: a waiting table whose epoch log is replaced waits for the new log's recovered full
+
+A copy's table already waiting for a full (after a missing record, a reset, a lost or covered file, or past its held
+cap) kept its wait when its epoch log was then replaced. Every full the writer published after that was under the new
+log, and the old wait's bar was never met by one: the table served its old rows for ever. The wait now moves to the
+writer's recovery under the log read now, for the whole table, keeping what it heard: any full of the new log ends it.
+
+### core: a list catch-up's wait for a failed load's file no longer holds its copy-only drops' states
+
+A copy catching up from the durable list that met a failed load request's unconfirmed file waited for it holding every
+prefix the file names, its copy-only drops included. A failed request's drops never apply, and the log's walk holds
+only the record's prefixes, so those states stayed held until the writer's confirm for nothing. The wait now leaves the
+drops out. A confirmed file's drops still apply from the list as before.
+
+### core: a copy waiting for a lost log's recovery keeps its incarnation when a file wait joins
+
+A copy whose table's epoch log was lost waits for the writer's recovered full under the new log. When a delta file the
+copy also waited for was then answered `recovering` or `covered`, the joined wait dropped the new log's incarnation. A
+file of the lost log past the copy's mark left a wait no full could meet: the table served its old rows for ever. A
+file of the new log let the full be taken, but no change heard under the lost log was judged held by it, so those were
+applied again over the full and the lost log's own file waits never ended. The joined wait now keeps the incarnation:
+a lost-log epoch is met by any full of the new log, and a new-log epoch still needs a full at or past it.
+
+### core: confirming a failed load's file leaves its copy-only drops out
+
+A failed load request's unconfirmed file can carry its load's copy-only drops. The writer confirming it took them for
+ordinary clears: it read L3 under each drop's prefix (rows its own clear had already read) and wrote the drop into the
+confirmed file as a clear. A failed request's drops never apply, so the confirm now neither clears nor reads under
+them; a file key under a drop alone is read by key like any other key the request sent. Copies ended equal to L3
+before as well; one needless prefix read per drop per confirm is gone.
+
+**Added:** `DeltaKeys.copy_only`, the positions of the copy-only clears among `DeltaKeys.prefixes`
+(`read_delta_file_keys` fills it from the file's metadata).
+
+### core: the copy's as-it-is check can order whole files by their range of row stamps (switch, no caller yet)
+
+`copy_key_work.as_is_job(..., ranges, keep_newer=True)`: for a copy holding `epoch`, a whole file is applied
+as it is only when, for every one of its keys an earlier epoch of the pass names, that epoch's highest row stamp is at
+or below the file's lowest; otherwise it goes to the merge, which compares row epochs (counted `out_of_order`). Each
+epoch's range is its record's or list entry's (`s_min`, `s_max`). A record that says no range (every writer before
+`s_max`, all 0.96.x releases) has it worked out from the file's own `epoch` column, one min and max of the file already
+read in the worker (counted `worked_out`); a file whose rows carry no stamp goes to the merge (counted `unstamped`). A
+file's own clears never hold it back (they come before its rows in its own commit), but as the earlier file a clear
+with no stamp holds back every later whole file of its keys. Equal stamps apply. Cost: no read added (one file read a pass, as before) and no Python value a row.
+
+The switch is off by default and no production caller sets it, so a copy holding `epoch` still merges every file and a
+copy holding none still applies whole files as before. The copy follower now hands the check each epoch's range (from
+the log's records, and from the list entries a catch-up from the durable list applied) with the switch off; the
+follower wiring that turns it on with the apply's compare is the fast path's order 3, after the catch-up speed is
+measured on a quiet machine.
+
+**Added:** `as_is_job` takes `ranges` and `keep_newer` and answers the routes (`as_is_answer` reads them back as
+`out_of_order`, `worked_out`, `unstamped`); `ListCatchUp.ranges`; `DeltaFileRecord.s_min` and `s_max` (filled from the
+log's records and from list entries).
+
+### core: the shared copy's apply can keep the newer row (flag, no caller yet)
+
+`SharedCopyBackend.apply(..., keep_newer=True)` turns away a written row whose `epoch` is below the held row's of its
+key, both known: the copy keeps the held row, and the hooks never hear the written row (it is left out of
+`AppliedTables.rows`, the scopes touched, the locator and the rows counted). Equal applies; a null on either side, or a
+table or part with no `epoch` column, applies as before. The compare runs in the apply worker: on the keyed splice it
+gathers the held epoch at each replaced row's place (one 8-byte value and one compare a written row, no extra search);
+on a part rewritten by its join (not saying it is in key order) and on a table cut afresh, among the held rows the join
+already found. Only when a row is turned away are the rows filtered and the part spliced again. The hooks' derived
+pages are never compared.
+
+A row a located table's change moves to another scope's part is compared too, with the held row in the part it
+leaves: that part is mapped and its leaving keys searched before any part is rewritten (the search its own rewrite
+did, done earlier and handed to it, never twice), and the held epoch gathered at each place found. A moved row turned
+away stays in its old part, never lands in the new one, keeps its locator value, and the hooks hear neither part of
+it. Change cost, 5 rows into a located million-row table, 2 of them moved (one turned away) and one more turned away
+in place: compared 5, turned away 2; matched 31, located 250 and stamped 8, as unflagged; ordered 65 against 114 and
+parts mapped 5 against 6 unflagged (the parts only the turned-away rows touched are left alone).
+
+The flag is off by default and no caller sets it yet, so every change applies exactly as before; the copy follower's
+delta-file passes will set it (reports `design-delta-save-overlaps-the-copy.md`, the fast path's order 3).
+
+**Added:** `Applied.compared` (written rows compared with their held row's epoch) and `Applied.turned_away`;
+`Applied.mapped` (the held parts of the changed tables the rewrite mapped, each once, the locator's aside);
+`ApplyPlan.keep_newer`, which `apply_job` reads (off by default: a plan built without it applies as before).
+
+### core: readers keep the newer row against stamped deletes and clears, within one pass
+
+The shared apply (`HeldDeltaRows`, used by the copy's merge and by `fold_delta_tables`) now reads the stamps of a
+stamped file's deletes and clears when the rows hold an `epoch` column, as L3 hides a version only under a marker
+strictly newer than it:
+
+- A delete marker at D removes the held row only when D is at or above its epoch; an older one is turned away.
+- A prefix clear or reset at C removes the held rows under it below C; a row at exactly C stays. A copy-only clear at C
+  (its commit's highest row epoch) removes the rows at or below C.
+- Within one apply pass (one copy merge pass, one fold), a later file's upsert of a key is turned away below the newest
+  delete or clear stamp the pass applied to it (at or below, for a copy-only clear). Within one file the written order
+  still holds: a file's own clears and deletes never turn its own rows away.
+- A file that claims no stamps (every file written before them, a recreated or confirmed one, an operator's
+  `TRUNCATE` reset), or a held row with no epoch, applies in file order exactly as before, and is not remembered.
+- The fold no longer drops the deltas before a reset (and the part) when the reset is stamped and a delta before it in
+  the log holds a row, delete or clear at or above the reset's stamp (the reset's record reached the log late): it
+  folds the part and every delta, and the reset's clear removes what is older than it. A reset newer than everything
+  before it is folded from its own file alone, as before.
+
+**Not yet:** the stamps are remembered within one pass only. A late upsert of a key whose delete a copy applied in an
+earlier pass still brings the key back, until the record of recent deletes and clears is built (reports
+`design-delta-save-overlaps-the-copy.md`, build order step 8). The fold's part carries no epochs it vouches for, so a
+part row newer than a reset is still dropped when every delta before the reset is older than it (step 10).
+
+**Added:** `HeldDeltaRows.turned_away` (file rows and markers turned away, and held rows a stamped clear left);
+`HeldDeltaRows.compared` now also counts markers and held rows under a stamped clear. `DeltaTable.prefix_epochs`,
+`DeltaTable.copy_only`, `DeltaTable.stamped`. In `threetears.core.testing.delta_files`: `apply_delta_key`, the tests'
+per-key reference of these rules.
+
+Cost: vectorised compares over rows already in hand; no read, no L3 statement. A fold of 3 rows, a delete and a clear of
+a 3-row prefix into a million-row part merges 7 keys and compares 6 rows (`test_delta_fold_merge`), as many keys as
+before the stamps.
+
+**Consumers:** nothing to change; roll in any order. A copy or fold whose rows hold no `epoch` column (reports' copy
+drops it today) behaves as before.
+
+### core: a copy may hold the row epoch; a full's epochs load unknown
+
+A copy keeps the row with the newer row epoch only when it holds the epoch (the owner's ruling of 2026-12-05: the copy
+keeps it, as L3 and every delta file do). Holding it is the consumer's choice of the copy's columns, as for any column:
+list `epoch` among `FollowedTable.columns` (`FollowedTable.of(schema, columns=...)`) and among the copy's store schema
+(the schema the copy's backend holds the table in, which the writer's fold is handed as `FoldedTable.store`), nullable.
+Every path now carries it:
+
+- Rows read from L3 by key (the first warm, keys-only files, records naming no file) hold L3's epoch; rows applied from
+  delta files hold each file row's, as merged since this release's earlier entry.
+- A full's part loads every row's epoch null ("of an unknown version": the next file's row wins it by order, as
+  before). The fold's epoch is not known exact (it kept a key's first epoch when a later file rewrote the row, and parts
+  carry rows forward), and a copy loading it as exact could turn away a newer file row. This holds until a part can say
+  its epochs are exact. A part with no `epoch` column (every store piece written before a copy held it) loads too.
+- The fold writes the store's `epoch` column null in each store piece, so a copy still takes the piece as its bytes; a
+  store-layout file that holds any epoch is converted instead, its epochs loaded null. The fold's own file keeps its
+  epochs.
+- A copy holding the epoch merges every delta file rather than applying a whole file as it is (this release's earlier
+  entry): a slower catch-up until that path compares epochs too.
+
+Cost: 8 bytes a row in the copy's store (one int64 column). A 5-row change on a million-row copy holding it reads 5 held
+rows of the copy and makes no L3 statement (`test_copy_follower_reset_from_volume`).
+
+**Rolling upgrade.** A copy holding no epoch meets a newer writer's piece holding one: the piece is not its schema, so it
+converts it, leaving the column out (a start cost while the roll runs). A copy holding the epoch meets an older piece
+without it: converted, epochs null.
+
+**Consumers:** nothing to change to keep today's behaviour. To have the copy keep the newer row, add `epoch` to the
+copy's columns and its store schema (nullable) for each versioned delta-file table, in one release with the writer.
+
+### core: delta files carry the row epochs of their deletes and clears (format addition, version stays 4)
+
+A delta file of a versioned table (`row_versions`) now records the row epoch of every delete and clear it holds, so a
+later reader can keep the row with the newer row epoch, as L3 does, even when files arrive out of order. Readers use the
+stamps from this release's later entry ("readers keep the newer row against stamped deletes and clears").
+
+- A delete marker carries its delete's epoch in the table's `epoch` column (null before): the same stamp `mark_gone`
+  appends the gone version at in L3. The delete draws its epoch before recording the delete; no other stamp is drawn
+  in between, so a transaction's epochs keep their order.
+- New schema metadata `threetears.delta.prefix_epochs`: a JSON list of integers, one a prefix of
+  `threetears.delta.prefixes`, in the same order (copy-only clears last). A run delete's and a load's replace carry
+  their run markers' epoch, a reset its reset marker's; a copy-only clear, which sends no statement, its commit's
+  highest row epoch (`s_max`, the value its record names and its scopes' `last_epoch` is raised to; for a load, the
+  load's row constant). A reader removes rows at or below that stamp, which covers exactly the commit's own rows, and
+  every later writer's clock is already past it (owner's ruling, 2026-12-05). A write that names no highest row epoch
+  leaves its copy-only clears unstamped, and its file is not marked stamped.
+- A run deleted after a reset in the same transaction keeps its own stamp: the file names the empty prefix with the
+  reset's stamp and, beside it, the run's prefix with its newer stamp. A reader built before reads the extra prefix as
+  one more clear inside the whole-table clear it already applies, so it reads the same rows. A run stamped at or below
+  the reset, or any unstamped file, names the empty prefix alone, as before. A second reset after both leaves the empty
+  prefix alone with the newest stamp. A reset after a run delete of the same table in one transaction is still refused
+  before its marker is sent.
+- New schema metadata `threetears.delta.stamped = b"1"`: every marker and prefix in the file is stamped. Absent on every
+  older file, on a file the writer recreated or confirmed from L3, on an operator's `TRUNCATE` reset, and on any table
+  that is not versioned. Readers fall back to the file's order for those, for good.
+- New reader beside `file_prefixes`: `file_prefix_epochs(schema)` (an int64 array, or None for an unstamped file).
+- Cost: no L3 statement added. No byte a row; 38 bytes a prefix and about 230 a file (an Arrow IPC file writes its
+  schema metadata twice), measured in `test_delta_file_stamps`.
+
+The format version stays "4": every reader reads the metadata by key, so an old pod reads a new file and a new pod an
+old one through a rolling upgrade (owner's ruling, 2026-12-05).
+
+**Consumers:** nothing to change; roll in any order.
+
+### core: a ROW_STAMPED table may not opt in to delta files
+
+`TableSchema(row_epoch=ROW_STAMPED, delta_files=True)` is now refused where it is declared. The database picks a
+stamped row's epoch at the write (`GREATEST(epoch + 1, <stamp>)`), so a delta file written before the commit would carry
+a different epoch than L3 ends with. Declare the table `row_versions(<scope>)` to keep delta files, or leave
+`delta_files` off. No table in 3tears declares the combination, and the owner's ruling (2026-12-05) records none
+elsewhere.
+
+**Consumers:** nothing to change.
+
+
+### core: a failed load that replaced a prefix no longer leaves copies holding the prefix's old rows
+
+When a load replaced a prefix (cleared it, then wrote its rows) and failed part way, its clear had committed in L3, but
+the writer confirmed the load's readable file from its keys alone, read by key, and wrote no clear. A copy applies a
+file's own clears only, so every copy waiting on that file kept the prefix's old rows that L3 had deleted, and nothing
+would ever remove them. The writer now keeps each prefix the file clears and writes the rows L3 holds under it, read a
+page at a time by the prefix; the file's keys under no clear are read by key as before, and a load that only upserted
+is confirmed by its keys as before. Cost: a load of 5 landed rows under one prefix on a million-row table reads those 5
+rows, in one statement.
+
+**Consumers:** nothing to change; roll in any order.
+
+### core: a failed load's lost file is rebuilt from its own prefix, not the whole table
+
+When a failed load request's unconfirmed delta file was missing or unreadable as the writer went to confirm it, the
+writer handed the table to the whole-table recovery: every state of the table read from L3 (a load's record names no
+scopes and no notes bracket), then a full every waiting copy reloaded. The writer now rebuilds that one file from the
+load's prefixes, as it rebuilds a lost load file the log lists: each prefix cleared, then the rows L3 holds under it,
+read a page at a time by the prefix; written under the file's name marked confirmed, the fold told, the copies
+answered `recreated` and applying it as any load's file, with no full and no whole reload. A load that failed part way
+gets exactly what L3 holds under its prefix. A copy catching up from the list that meets such a lost file ends the same
+way. Only a record naming no prefix, which no checked record is, still goes to the recovery. Owner's ruling
+2026-12-05. Cost: a load of 5 rows under one prefix on a million-row table reads those 5 rows, in one statement.
+Counted under the existing `delta_file_recreations_total{outcome="recreated"}`, apart from `outcome="recovering"`.
+
+**Consumers:** nothing to change; roll in any order.
+
+### core: readers keep the row with the newer row epoch, for upserts
+
+Two commits of one key whose records reached the epoch log out of row-epoch order (a lost advance appended again
+later by the writer's ledger) left a copy, and the fold, holding the older row while L3 holds the newer: every applier
+let the last file win. The shared apply (`HeldDeltaRows`, used by the copy's merge and by `fold_delta_tables`) now
+compares row epochs when the rows hold an `epoch` column: an upsert whose epoch is below the row the key held before
+the file is turned away; an equal one applies (the same version). A null on either side, or a table, part or file
+holding no `epoch` column, applies in file order as before. Every applied row's `epoch` is now taken from the file
+row, whatever the write's set of columns (it is immutable on versioned tables, so no write names it, and a held key
+kept its first epoch). Delete markers, prefix clears and resets kept the file order here; their stamps are read from
+this release's later entry. A copy
+whose columns hold `epoch` no longer applies a whole file as it is (`copy_key_work.as_is_of`): it merges it, since only
+the merge compares the file row with the held row. Owner's ruling 2026-12-04; reports
+`design-delta-save-overlaps-the-copy.md`, build order steps 4 and 5. Cost: the compare uses the rows already read by
+key for the changed keys; no read, no scan (a fold of 5 changed rows into a million-row part compares 5).
+
+**Added:** `HeldDeltaRows.compared` (how many file rows were compared by row epoch).
+
+**Consumers:** nothing to change; roll in any order. A copy or fold whose rows hold no `epoch` column (reports' copy
+drops it today) behaves as before.
+
+### core: a file set write says its written files' total bytes and gzip bytes
+
+A caller tallying what a write wrote (the reports' browser files move line) summed `bytes` and `gzip_bytes` over
+`FileSetVersion.written` itself, a Python walk of file records in its serving process, and picked the first view's
+entry out the same way. A write job's JSON answer now carries the totals of its record's `written` (the first view's
+entry included when it holds one), summed once in the worker as the answer is made, and `FileSetVersion` gains
+`written_bytes` and `written_gzip_bytes`, and `first_view`, the version's first view's entry or None. The totals are the
+answer's only: no `versions/<v>.json` or `live.json` changes by a byte. A record or answer without them (read back by
+`record` / `record_at`, or from a worker before this change) still decodes, its totals summed by `decode`; an entry
+written before gzips were stored adds no gzip bytes. Derived from `written`, they are not part of a record's equality.
+
+**Added:** `FileSetVersion.written_bytes`, `FileSetVersion.written_gzip_bytes`, `FileSetVersion.first_view`;
+`file_set_files.WRITTEN_BYTES_KEY`, `file_set_files.WRITTEN_GZIP_BYTES_KEY`, `file_set_files.written_totals`.
+
+**Consumers:** nothing must change. Reports: `browser_files._MoveTally.wrote` takes the record's totals (and its first
+view's entry for a first view's write) in place of summing `written`.
+
+### core: a file set version's record is stored as one unchanging gzip
+
+A server could not send a version's record as one file that never changes: no gzip was stored beside
+`versions/<v>.json`, `file_set_gzip_path` refused the kind, and `read_version_record` folds in the first view, so the
+answer at one address changed once the first view was written. Each write now stores the record's gzip once beside it,
+`versions/<v>.json.gz`, made the same way as every other stored gzip (level 7, header `mtime` 0, written once under a
+temporary name, the bytes the record's name holds), before `live.json` moves to the version. Its bytes are the record as
+stored, without the first view, so they never change. `file_set_gzip_path` accepts kind `versions` with both ends the
+version (`versions/<v>-<v>`, as a first view's) and refuses a span whose ends differ. A record written before this has
+no gzip and none is made for it on a read: its path names nothing, so a server answers not found. A writer of an
+already recorded version stores a missing gzip for it (the writer that died between record and gzip).
+
+**Changed:** `file_set_gzip_path` (kind `versions`).
+
+**Consumers:** nothing must change. Reports: serve kind `versions` from `file_set_gzip_path(root, set, cut,
+"versions", v, v)`; a missing file is not found.
+
+### core: a file set write answers the cut's time index it left
+
+A caller that hands a cut's chain on after a write (the reports pod's index, `FileSets.landed`) had no time index with
+it: the write's answer held none, so the browser could not find a time block without the pod reading `live.json` back.
+`FileSetVersion` gains `times`: the cut's time index exactly as `live.json` holds it once the write ends (`{blocks,
+open}`, the shape `FileSetWriter.live(..., with_times=True)` answers under `times`), on `write_full`, `write_version`
+and `write_first`. The write makes it from what it already holds (the index it wrote, or the one it read and left), with
+no file read back and nothing listed. A write that moved nothing answers the index it found: for a version already
+overtaken by a newer one, that newer version's. It describes the write, not the record: no record holds it, it is not
+part of the record's equality, and a record read back (`record`, `record_at`) answers `None`. A write job's JSON answer
+carries it under `times`.
+
+**Added:** `FileSetVersion.times`.
+
+**Consumers:** nothing must change. Reports: hand `{**record.live, "times": record.times}` to `FileSets.landed` (and so
+to `live_files`) in place of `record.live`, and drop any `live.json` read after a write.
+
+### core: a file set write says whether it wrote its record or found it already there
+
+When another replica finished exactly the same version between a caller's read of the live record and its own write,
+`FileSetWriter.write_full` / `write_version` / `write_first` answered that replica's record exactly as if this call had
+written it, so the caller counted a file it did not write as written (owner's ruling 2026-12-04). `FileSetVersion` gains
+`already_existed`: `True` when this call found the version's record (or its first view's record) already written and
+wrote none itself, on every such path (the early check, and the record's own write-once losing the race); `False`, the
+default, when this call wrote it. It describes the call, not the record: it is never stored (no `versions/<v>.json`,
+`firsts/<v>.json` or `live.json` changes by a byte), is not part of the record's equality, and a record read back
+(`record`, `record_at`) answers `False`. A write job's JSON answer carries it under `file_set_files.ALREADY_EXISTED_KEY`
+only when true.
+
+**Added:** `FileSetVersion.already_existed`; `file_set_files.ALREADY_EXISTED_KEY`.
+
+**Consumers:** nothing must change; a caller that ignores the field behaves as before. Reports: `BrowserFiles._land`
+should count a write answered with `already_existed` under `already_written`, not as written.
+
+### core: a copy whose mark the epoch log aged past catches up from the saved files
+
+A copy follower whose mark the epoch log's retention passed (`aged_out`) waited for the writer's recovered full and
+reloaded the table whole off the volume, a counted whole read. It now reads the records it missed from the table's
+durable delta list and applies their delta files, in the list's order (the log's order: every applier lets the last
+file win, so a later write of a key, and a write after a clear, must come last), then follows the log from where the
+list ends (owner's rulings 2026-12-04, "the copy catches up from the saved files", "T7b is option B"). Each record is
+applied from its file as a keys-unknown record's is: the prefixes or the reset's clear the file names, then its keys;
+the copy's merge takes each such epoch's file from the list, never asking the log for a record it no longer holds.
+Everything is decided before anything is applied: the list's position for the mark, its records, the log's walk from
+the list's end, every file present on the volume by name, and every file's keys read (each file read once, a listed
+reset's included: the keys that showed it says the clear are the ones it is applied from). A list that cannot answer
+(no list, a mark before its start, a gap, thinned, another log with no lineage, the log let go past the list's end, a
+record naming no file, a file not on the volume or unreadable, at the check or deleted before its read, a list
+disagreeing with the mark) recovers from the full as before, typed, with nothing applied; a list the writer has not
+begun on this log, a log moved under the walk, or a file its table's owner owes and has not written yet (not on the
+volume, or gone or unreadable at its read, as the log's walk reads it), is a wait with nothing applied, never the change notes. An owed file written but not confirmed, and a failed load request's file not
+yet confirmed (unconfirmed, missing or unreadable: the writer writes it again), stay the waits the log's walk keeps. Reads, all by key: the mark's list position (about `log2(blocks)`
+blocks), then `ceil(R / 128) + 1` blocks and the R files for R records, then the log from the list's end; nothing from
+L3.
+
+The writer (`DeltaRecreator`), asked by a copy for a delta file whose epoch's record has left the log, answers `covered`
+when the current full covers that file by its name (decision 54: a fold that deletes took it once its full held the
+change), and the copy reloads from that full; it handed the table to the recovery, a rebuild of the whole table from L3,
+for a change the full already held. A file the full does not cover still goes to the recovery.
+
+**Added:** `delta_list.delta_list_listed` (the list read alone to where it vouches);
+`CollectionRegistry.catch_up_from_list` and its answer `registry.ListCatchUp`; `CollectionRegistry.apply_epoch_change`
+takes `reset_file`, a reset's file keys already read (optional; omitted, the file is read there as before).
+
+**Consumers:** nothing to change; roll in any order. The change is inside one copy's process. A copy that used to wait
+for a recovered full after a day away now catches up from the list, so `collection_whole_reloads_total{why="lost_log"}`
+counts fewer reloads. Not done here (owner's decisions pending): a far-behind copy does not yet choose the cheaper of
+the missed files and the whole file (the list records no sizes), and the wait for a recovered full still looks on its
+timer (no signal reaches the copy when a full lands).
+
+### core: the rows a reader holds after a file set's live chain, read in Python
+
+`file_set_files.read_live_merged(root, set_name, cut, plans)` answers `(version, {table: pyarrow.Table})`: the live
+version and every declared table's rows after loading the cut's live full and applying the fewest of its delta files
+that reach the live version, as a browser plans them (clears, deletes and upserts in the format's order). It is the
+same code path a full rebuilt by merge is made by, so its answer is that full's rows, in that full's order. It reads
+only what `live.json` names (no listing) and fails by type: `LookupError` with no live chain, `FileNotFoundError` for a
+named file that is not there, `delta_files.DeltaFileUnreadableError` for one cut short (not its listed `bytes`) or not
+this format, and `ValueError` for a chain that does not connect. Whole-cut work: run it in a worker process, for a
+check or a test, never in a serving process or per change.
+
+**Added:** `file_set_files.read_live_merged`.
+
+**Changed:** a file set file whose bytes are not this format now raises `DeltaFileUnreadableError` (a `ValueError`, as
+before) wherever it is read, the writer's bundles and rebuilt fulls included; the writer also refuses a chain file
+whose size is not its listed one before merging it.
+
+**Consumers:** nothing to change. The reports replay's end-of-proof check can call `read_live_merged` (with its
+`FileSetSpec.plans()`) in place of its own merge.
+
+### core: cleanup removes a key's older versions with or before its gone marker
+
+`QuietCleanup` deletes a page's superseded versions a statement per 1,000 stored keys (10,000 where arrays bind
+natively), in the order the database answered its read of them. A key's gone marker could go in an earlier statement
+than an older version of that key, and a by-key read of L3 between the two answered that older version as live. The
+versions to remove are now ordered by key, then epoch oldest first, so each key's older versions go in its marker's
+statement or an earlier one (owner's ruling 2026-12-05). No statement or read is added.
+
+**Consumers:** nothing to change.
+
+
+### core, epoch: a record the epoch log dropped is lost, never a wait
+
+The epoch log's walk (`EpochGenerationReader.changes_after`) answered `record_missing` both when the log moved under it
+(another incarnation, or gone mid-walk) and when it stopped short of the generation read under the mark's own log: a
+record gone for good, since a record is never "not yet" on that walk. Three readers took `record_missing` as a wait that
+ends on its own, and so waited for ever on a dropped record: a cut's moved keys stopped at it every pass
+(`moved_keys.PASSING_REASONS`), the writer's list round walked it again every round and never listed the table again
+(`delta_fold`), and the registry's words said it "ends on its own once the record can be read" (owner's ruling
+2026-12-04). The walk now answers a dropped record with its own reason, `RECORD_DROPPED` (`record_dropped`), and each
+reader takes the path it already takes for a log that let go of records: a list read answers `list_behind_log` (a cut's
+keys unknown, final), the writer's list round writes the span as a gap, and a copy recovers the table as a lost log
+exactly as before. `record_missing` now means only that the log moved, and stays a wait the next pass judges again.
+
+**Added:** `epoch_change.RECORD_DROPPED`; `registry.BEHIND_REASONS` gains `record_dropped`, and its `record_missing`
+words change.
+
+**Consumers:** nothing to change; roll in any order. A follower's behind reason and `collection_epoch_behind_total` may
+read `record_dropped` where they read `record_missing` before; a copy recovers on either. The walk and its readers run in
+one process, so no reader meets the new word from another release.
+
+### core: a copy behind a quiet table catches up from the delta list, not a recovered file
+
+A reader past a table's durable delta list walked the epoch log from the list's newest entry. For a table nothing wrote
+for longer than the log keeps (24 hours) that walk was `aged_out`, and the reader was answered `list_behind_log`, a
+whole recovered file because of age, though no record was lost (the 2026-12-02 dev incident; build plan T10, owner's
+ruling 2026-12-04, option A). The writer's list round now records, per table, how far its walk of the log reached
+(`<root>/<table>/records/<incarnation>/reached.json`, beside the list's blocks), in rounds where the log's head moved
+past what it recorded: one small file a table, all in one worker job; nothing on a quiet database. A reader
+(`delta_file_ranges_at`, `delta_list_position`) trusts the list to that point and walks the log only after it. The
+writer records no point across a span whose records may have left the log unheard (its generation reads `:0` and the
+log's front passed the list's end), and a range the log let go after the point is still `list_behind_log`. The
+writer's own walk starts at the point too, so a quiet table written again after a day no longer gets a gap entry.
+
+**Changed:** nothing public. `delta_list_rounds_total` gains the outcome `reached`.
+
+**Consumers:** nothing to change; roll in any order. A list from an older writer has no point and reads as before;
+an older reader never opens the point, and the list's blocks are written as before. A table quiet past the log's
+retention when the new writer starts gets no point until its next commit (nothing vouches for the span before it).
+
+### conversations: ConversationsCollection declares the default its v002 migration gives message_count
+
+`ConversationsCollection` declared `message_count` without the `DEFAULT 0` v002 adds it with, so a tier-parity check
+against the migrated `conversations` table reported it. It now declares `server_default="0"`. No migration changes; a
+write that names `message_count` stores what it did before, and one that leaves it out now gets 0 from the table rather
+than a NOT NULL failure. The package's live test now holds `ConversationsCollection`, `FolderCollection` and
+`WaitingMessagesCollection` to their migrated tables too; the folder and waiting-message declarations already matched.
+
+**Consumers:** nothing to change; a tier-parity finding for `conversations.message_count` clears on the bump.
+
+### conversations: the request collections declare the defaults their v002 migration gives
+
+`ConversationRequestsCollection` declared `revision` and `closers`, and `RequestAnswersCollection` declared `revision`,
+without the server default v002 adds them with, so a host's tier-parity check against the migrated tables reported
+three findings. They now declare `server_default="0"` (both `revision` columns) and `server_default="'[]'::jsonb"`
+(`closers`). No migration changes, and the package's own writes always name all three, so what they store is
+unchanged. The package's live test now holds all three request collections to their migrated tables.
+
+**Consumers:** nothing to change; the tier-parity findings for these three columns clear on the bump.
+
+### core: a load's key prefixes as one column and an Arrow array of its values
+
+A consumer whose data is Arrow end to end built one small mapping per prefix to name a load's reach (`[{state_column:
+state} for state in states]`), the dict-an-item its own rules flag. `load_files` now also takes the prefixes as one
+column and its values. The request, the epoch record and the wire are exactly the mapping form's: the values become the
+request's small JSON prefix list inside 3tears, so an old hub with a new pod (or the reverse) keeps working.
+
+**New** on `SchemaBackedCollection.load_files` (keyword-only, additive):
+
+- `prefix_column: str | None = None, prefix_values: pa.Array | pa.ChunkedArray | None = None`: one single-column
+  prefix `{prefix_column: value}` a value, in order, exactly as `prefixes=` naming them (a repeated value is named
+  once, as before). Given together and never beside `prefixes=`, else `ValueError`; a null value is a `ValueError`. An
+  empty array names no prefix and is refused as an empty `prefixes=[]` is (`ValueError`, "prefixes= names none").
+
+**Changed:** nothing; `prefixes: Sequence[Mapping[str, Any]] | None` is unchanged, and so are the store's
+`load_files(key_prefixes=)`, the `l3.load_files` request and the hub.
+
+**Consumers:** reports' LSF loads (`pod/refresh/lsf_pull.py`, `_load_reach` and its two callers) pass
+`prefix_column=STATE_COLUMN, prefix_values=<the states as an Arrow string array>` in place of a mapping per state, and
+`WholeWriter._load` (`pod/refresh/whole.py`) passes `prefix_column="office_key"` with its races' office keys.
+
+### core: a few values out of Arrow as Python, through one capped door
+
+Bulk data stays Arrow end to end, and consumers forbid `.as_py()`, `.to_pylist()` and a dict per row in their own
+code. A few sites need a handful of values as Python (a failed check's example rows for a log line, the newest marker
+of each table asked); each needed an exemption line. This is the one sanctioned door: the caller states its cap, and
+more is refused before anything is converted, never cut short.
+
+**New** in `threetears.core.few_values` (new module; imports without pyarrow):
+
+- `few_values(values: pa.Array | pa.ChunkedArray, *, at_most: int) -> list[Any]`: the values as Python objects, in
+  order (a null is `None`).
+- `few_rows(table: pa.Table | pa.RecordBatch, *, at_most: int, columns: Sequence[str] | None = None) ->
+  list[dict[str, Any]]`: the rows as dicts, only the named columns in the order named when `columns` is given
+  (`KeyError` for one the table lacks).
+- `FEW_VALUES_CEILING: Final = 256`: `at_most` must be 1 to this, else `ValueError` naming it.
+- `TooManyValuesError(count: int, at_most: int)`, a `ValueError`: more than `at_most` values or rows; `count` and
+  `at_most` are fields and in its message. Crosses a process as itself (`PicklesWhole`).
+
+**Consumers:** use it where a site needs a few Arrow values as Python (reports' `pod/lsf.py` `_check_examples`,
+`pod/storage.py` `CollectionTableStore._newest_reset_markers`) and drop that site's exemption line. Bulk data never
+goes through it: a read that can hold more than a few hundred values stays Arrow.
+
+### core: the file-set pass's reasons are typed, never read out of a sentence
+
+Each reason is decided once, where the outcome is made, and carried as an enum beside the free-text `why` (now text
+for a log only). Metric labels and `CutUpdateCosts.cannot_advance` are by the enum; a value this version does not know
+is `unrecognised` (was `other`), and logged where it is read.
+
+**New** in `threetears.core.collections.recreate_answers` (new module):
+
+- `RecreateOutcome(StrEnum)`: the writer's answer words (`recreated`, `present`, `recovering`, `no_writer`, `failed`,
+  `pending`, `superseded`, `covered`, `record_not_in_log`, `keys_not_listed`, `no_bracket`), plus the reader-only
+  `UNRECOGNISED = "unrecognised"`. It was `delta_recreate._Outcome`; the wire words are unchanged, and a reply of
+  `unrecognised` is refused as any unknown word was (`failed`).
+- `RecreateAnswer(outcome: RecreateOutcome, detail: str = "")`, frozen.
+- `recreate_answer(answer: str) -> RecreateAnswer`: the one reader of an ask's answer text (`<word>` or
+  `<word>: <detail>`); an unknown word is `UNRECOGNISED` with the whole text as `detail`.
+- `ANSWER_SEPARATOR: Final = ": "`.
+
+**New** in `threetears.core.collections.moved_keys`:
+
+- `UnknownReason(StrEnum)`: `no_list`, `before_list`, `thinned`, `list_gap`, `list_behind_log`, `incarnation`,
+  `reset`, `no_file`, `file_unread`, `recreated_partial`, `unnamed_reach`, `unrecognised`.
+- `WaitReason(StrEnum)`: `unconfirmed`, `owed`, `file_unread`, `record_missing`, `log_restoring`, `list_not_started`.
+- `MovedTable.reason: UnknownReason | None = None` (set exactly when the verdict is unknown; `__post_init__` raises
+  `ValueError` otherwise) and `MovedTable.answered: RecreateAnswer | None = None` (the named ask's answer, typed).
+- `MovedTable.stopped_why` is `WaitReason | None` (was `str | None`; equal to the same strings).
+- `FINAL_REASONS` holds `UnknownReason` members (equal to the same strings).
+
+**New** in `threetears.core.collections.shared_copy`:
+
+- `KeyedRefusal(StrEnum)`: `part_not_in_key_order`, `misshapen_table`, `unrecorded_rule`, `key_prefix`, `lookup`,
+  `unrecognised`.
+- `keyed_refusal(refused: BaseException) -> KeyedRefusal`: by the error's type, never its text.
+
+**New** in `threetears.core.collections.moved_rows`:
+
+- `RowsReason(StrEnum)`: `PREFIX_UNSAYABLE = "prefix_unsayable"`.
+- `type CannotAdvanceReason = UnknownReason | KeyedRefusal | RowsReason`.
+- `CutTableRows.reason: CannotAdvanceReason | None = None` (set exactly when the verdict is cannot-advance;
+  `__post_init__` raises `ValueError` otherwise).
+
+**Changed** in `threetears.core.collections.cut_updates`: `CannotAdvance` gains the required field
+`reason: CannotAdvanceReason`; `CannotAdvance.kind` is decided from it.
+
+**Removed:** `moved_rows.PREFIX_UNSAYABLE` (use `RowsReason.PREFIX_UNSAYABLE`, the same string).
+
+**Fixed:**
+
+- `CutUpdateCosts.cannot_advance` counted a file the writer will never rebuild by the whole text
+  `file_unread: <answer>`, so each answer made its own key; it is `file_unread`. A refused keyed read is counted by
+  its `KeyedRefusal` (`part_not_in_key_order`), no longer by its error's class name (`PartNotInKeyOrderError`).
+- `CannotAdvance.kind` was picked by matching the start of a sentence; it is read from the typed reason.
+- `copy_follower_full_requests_total` and `copy_follower_delta_file_recreate_requests_total` were labelled by the
+  answer's free text; they are labelled by `RecreateOutcome`.
+- `copy_lookup_failures_total` read a `RuntimeError`'s text for the error's name; it is classified by type
+  (`keyed_refusal`).
+
+**Consumers:** read a reason from `.reason` (or `.stopped_why`, `.answered.outcome`), never by splitting `.why`.
+`docs/copies-and-file-sets.md` and the sample no longer parse `why`. Dashboards filtering these labels on `other`
+read `unrecognised`.
+
+### core: a recorded position is read by one parser and compared by name
+
+**New** in `threetears.core.collections.delta_list`:
+
+- `RecordedPosition(token: str, incarnation: str, count: int, place: int | None = None)`, frozen: a table's position
+  as a cut, a set or a copy records it, `{incarnation}:{N}` or `{incarnation}:{N}@{K}` (the text form is unchanged).
+  - `RecordedPosition.parse(text: str) -> RecordedPosition`: the one parser; raises `PositionTextError` (a
+    `ValueError`) for any other text.
+  - `listed -> DeltaListPosition | None`: the list place it records.
+  - `same_incarnation(other: RecordedPosition) -> bool`.
+  - `covers(other: RecordedPosition) -> bool`: at or past (same incarnation, count no lower): nothing left to make.
+  - `is_past(other: RecordedPosition) -> bool`: strictly past: a cut reads from its own listing only then.
+  - `rank(incarnation: str) -> tuple[bool, int, bool]`: the sort key of several against the copy's incarnation.
+
+  Both comparisons answer False across incarnations; the list place never counts as distance.
+
+`cut_claims`, `cut_updates` and `moved_keys` read positions through it (no site splits the text by hand), and
+`delta_list.listed_at` is `parse` returning `(token, listed)`.
+
+**Fixed:**
+
+- a listed position that is no position (`"7"`) is refused with `PositionTextError`; split by hand it read as a count
+  of an empty incarnation, so `cut_claims.reaches` took a cut listed at garbage as reaching the copy and skipped it.
+- `epoch_change.walk_by_count` (the log of L2-kept tables, and the registry's) reads nothing and answers incomplete at
+  `upto` when the mark and the generation read are of different incarnations, or either is no token, as the epoch
+  log's own reader does; before, it read the mark's incarnation up to the other's count and answered complete.
+
+`split_generation_token` is defined in `epoch_change` now and still exported from `generation`, unchanged.
+`moved_keys` no longer re-exports `listed_at` (no caller; import it from `delta_list`).
+
+**Consumers:** nothing to do. A malformed stored position now raises `PositionTextError` where it was read wrongly.
+
+### core: the hub reads owed-file and index-moved reports tolerantly
+
+**New:** `threetears.core.hub_readers`, the hub's readers of two tool pod -> hub reports whose contracts are in
+`threetears.nats`, which cannot depend on core's `TolerantWireModel`:
+
+- `class TolerantOwedFileWrittenRequest(OwedFileWrittenRequest, TolerantWireModel)` reads
+  `threetears.nats.owed_file_requests.OwedFileWrittenRequest`.
+- `class TolerantCacheIndexMovedRequest(CacheIndexMovedRequest, TolerantWireModel)` reads
+  `threetears.nats.cache_index_requests.CacheIndexMovedRequest`.
+
+Each is the contract's model (`model_config = ConfigDict(extra="ignore")`, every field, bound and check unchanged),
+so a field a newer pod adds is ignored instead of refusing the report, and an instance is still an
+`OwedFileWrittenRequest` / `CacheIndexMovedRequest`. The pod's senders (`report_owed_file_written`,
+`report_cache_index_moved`) keep the strict models. Both readers are on the tolerant-reader gate's inventory
+(`tests/enforcement/test_wire_models_are_tolerant_readers.py`).
+
+**Consumers (the hub):** decode each report with its reader, `TolerantOwedFileWrittenRequest.model_validate_json(raw)`
+in place of `OwedFileWrittenRequest.model_validate_json(raw)` and `TolerantCacheIndexMovedRequest.model_validate_json(raw)`
+in place of `CacheIndexMovedRequest.model_validate_json(raw)`, importing both from `threetears.core.hub_readers`. Type
+hints naming the contract's models stay. Until the hub does, the first field a later pod adds to either report is
+refused at a hub on this release.
+
+**Upgrade:** none. Nothing stored changes.
+
+### core: a counter for every failure and repair of copies, delta files and file sets
+
+**New** (metrics only; no behaviour changes): every outcome below is a Prometheus counter, incremented in the
+serving process where the outcome is decided. Labels take values from fixed sets only; a value outside its set is
+counted as `other`. No alert rules ship with them (alerting is set up in Grafana).
+
+- `file_set_cut_claims_total{outcome}` (`cut_claims.CutClaims.claim`): `advanced`, `current`, `unchanged`,
+  `held_elsewhere`, `lost`, `failed`.
+- `file_set_cut_passes_total{wrote}` (`cut_updates`, every pass): `written`, `nothing_moved`, `cannot_advance`,
+  `no_file`.
+- `moved_keys_unknown_total{table, reason}` (`moved_keys.moved_keys`, once per read): `no_list`, `before_list`,
+  `thinned`, `list_gap`, `list_behind_log`, `incarnation`, `reset`, `no_file`, `file_unread`, `recreated_partial`,
+  `unnamed_reach`.
+- `moved_keys_waits_total{table, reason}`: `unconfirmed`, `owed`, `file_unread`, `record_missing`, `log_restoring`,
+  `list_not_started`.
+- `moved_keys_file_asks_total{table, answer}`: the writer's answer to a named ask for an unreadable file
+  (`recreated`, `present`, `pending`, `superseded`, `no_writer`, `failed`, `covered`, `record_not_in_log`,
+  `keys_not_listed`, `no_bracket`, `recovering`).
+- `moved_rows_cannot_advance_total{table, reason}` (`moved_rows`, a table with known keys):
+  `part_not_in_key_order`, `misshapen_table`, `unrecorded_rule`, `key_prefix`, `prefix_unsayable`.
+- `delta_file_recreated_partial_total{table, why}` (`delta_recreate.DeltaRecreator`): `unbounded`, `past_log`,
+  `owed_bracket`.
+- `shared_copy_parts_reordered_total{when}` (`SharedCopyBackend`, from the worker's own count): `apply`, `settle`,
+  `merge`.
+- `copy_lookup_failures_total{why}` (`CopyQueries.lookup`, an error raised in the worker): `part_not_in_key_order`,
+  `misshapen_table`, `unrecorded_rule`, `key_prefix`, `lookup`.
+- `threetears_owed_file_holds_total{table, event}` (`owed_holds`): `placed`, `confirmed`, `confirmed_absent`,
+  `released`.
+
+`docs/copies-and-file-sets.md` ("Recovery") lists them with what each counts.
+
+**Consumers:** nothing to do. A dashboard may read them.
+
+### core: a cut's moved rows and a writer's drops read each table by the rule its version recorded
+
+**Changed**: `moved_rows.moved_rows` and `WriterDrops.name` read each copy table by the rule the version recorded for
+its parts (`shared_copy.recorded_rule`), never `CopyAt.rules`, the backend's rule of the moment. A table the backend
+re-ruled (`use_rules`, its re-tiering) and not yet re-cut was read by the new rule against old-shaped parts and
+refused (`MisshapenTableError`): in a files pass the table could not advance; in a writer's drops the load failed. It
+is now read by its old rule until its next change re-cuts it.
+
+- Where: in the worker job, never the serving process. `moved_rows.cut_rows_job` (new, public so
+  `cut_update_costs.MeasuringPool` names its stage, `moved_rows`) reads the rules, then decides each table's key
+  coverage and trim by them and runs `shared_copy.keyed_reads_job` in the same job: still one job a cut. The drops'
+  job reads its two tables' rules the same way.
+- Cost: the version's manifest read once more and each table's columns file's footer (`<table>@.arrow`, the schema
+  alone, no row; about 1 KB) opened; no part read added. Counted tests unchanged (`test_moved_rows`,
+  `test_cut_updates`, `test_cut_update_costs`, `test_writer_drops`).
+- A table whose version holds part files of it and records no rule (published whole, not by a copy's writer) cannot
+  advance in a pass, its refusal `_UnrecordedRuleError: ...` named in `CutTableRows.why`
+  (`CannotAdvanceKind.COPY_REFUSED`); the cut's other tables are read. In a writer's drops it is raised (a
+  `LookupError`), as the copy lookup raises it. A table whose version holds **no part file** of it and records no rule
+  (a consumer's first version, every table published empty, e.g. reports' `store.publish("c-0", {table:
+  Parts(schema=schema, parts={})})`) is read as nothing held, exactly as the same table recording its rule: in a pass
+  no row moved in and every moved key a delete, no part mapped; in a writer's drops no unit held. Its first change
+  publishes through the copy's backend, which records the rule. `shared_copy.recorded_rule(files, table, asked=...)`
+  (the keyword is new) is the one place the three reads (lookup, cut, drops) take the rule from: the recorded rule,
+  or, given `asked`, for a table with no part file and no rule the table held whole keyed by the asked columns.
+  Without `asked` it refuses every unruled table, as before. It reads the columns file's footer, as before; whether a
+  part is held is read from the version's manifest already read, no listing and no other file.
+- `CopyAt` is unchanged (`CopyAt(root, version, rules, schemas, casts=EMPTY)`). `rules` is now read for one thing:
+  the locator column a pass files a cleared locator value by (`cut_updates.UpdatePass.sources`).
+
+**Consumers (reports):** no source change; keep passing `rules=core.rules` (`followed_copy.writer_copy`). A test that
+publishes a copy's tables with `SharedArrowStore.publish` (not through `SharedCopyBackend`) and reads them with
+`moved_rows` or the writer's drops must record each table's rule in its columns:
+`Parts(ruled_schema(<columns>, <the table's PartRule>), parts)` (`shared_copy.ruled_schema`). In reports that is
+`tests/pod/moved_fixtures.py`'s `NightCopy` (its `_order_said(...)` schemas for `_RESULTS`, `_LSF`, `_BINS`, `_RACES`,
+and any test publishing over it); without it those tables answer `CANNOT_ADVANCE` with `_UnrecordedRuleError`.
+
+### docs: copies, delta files and file sets, for other teams
+
+**New** (docs and a sample only; no code changes): `docs/copies-and-file-sets.md` covers four tasks: publishing
+files from a table (`cut_updates.update_set`), reading a copy by key (`keyed_rows_job`, `keyed_prefix_rows_job`),
+following delta files from any position (`delta_list_position`, `delta_file_ranges_at`, `read_delta_key_rows`,
+`delta_range_keys`), and what recovery answers. Its runnable sample, `packages/core/examples/orders_file_sets.py`,
+is run by `test_orders_file_sets_sample.py`, which holds every snippet and output line on the page to it.
+
+**Consumers:** nothing to do.
+
+### core: a copy lookup is the copy's keyed read; the whole-table hash is gone
+
+**Changed** (breaking): `CopyQueries.lookup` reads by the copy's keyed read (`shared_copy.keyed_version_rows`; a
+leading slice of the key, `keyed_version_prefix_rows`) in its query worker: the asked keys' parts alone mapped, each
+searched by binary search. The hash of every row of the table (`arrow_keys.rows_found` over the version's table) is
+removed, with no fallback.
+
+- Measured, counted (`test_copy_lookup_change_cost`): 5 keys in a table of 1,000,000 rows in 51 parts probed
+  1,000,000 rows and mapped every part; now 1 part mapped and 234 key values compared (5 keys in 5 scopes: 5 parts,
+  231). 5 prefixes of the key's first two columns: 1 part, 332 values, their 21 rows.
+- Same signature, answer, row order (a part's rows in key order, parts in name order), `casts`, absent and duplicate
+  keys (each row once), pinned `version`, `reader` and `timeout`. `QueryAnswer.counts` (new, None for a query) says
+  what a lookup's read cost.
+- The read is by the rule the version records its table was cut by, never the backend's rule of the moment: each
+  publish of the copy's backend (and `publish_in_parts`) records, per table, its rule in the table's columns file
+  (`<table>@.arrow`, schema metadata `threetears.copy.rule`), and `shared_copy.recorded_rule(files, table)` (new)
+  reads it. A table re-ruled (`use_rules`, the backend's re-tiering) and not yet re-cut is read by its old rule.
+  Cost: the version's manifest read once and the columns file's footer (no rows, about 1 KB) opened; no part read
+  added, nothing cached. `shared_copy.ruled_schema(schema, rule)` (new) is the writer's half.
+  `shared_arrow` now rewrites a table's columns file when only its metadata changed (it kept the base's before).
+- A table the keyed read cannot answer is refused with its typed error: a `LookupError` for a table whose version
+  holds part files of it and records no rule (a copy published before this release: the next change to it records
+  one), while a table holding no part file and recording no rule (a consumer's first version, published empty)
+  answers no rows, its columns, types and counts as a ruled empty table's (`recorded_rule(..., asked=)`);
+  `keyed_parts.MisshapenTableError` for a table not in its rule's shape;
+  `arrow_keys.PartNotInKeyOrderError` for a part not marked in key order; `arrow_keys.KeyPrefixError` for key columns
+  that are neither the table's key nor a leading slice of it.
+- Tests: `testing.published_copy.PublishedCopy` now publishes every table with a primary key in key-ordered parts by a
+  default whole-table rule by its primary key, and `publish_in_parts` (new) publishes a fixture's tables so.
+
+**Consumers:** nothing to do. `CopyQueries(store, workers=...)` is unchanged.
+
+### core: a lost write's window reads its rows by a reader the caller can hand in
+
+**New:** `threetears.core.collections.lost_writes` takes the read of a relation's rows stamped in a window as a
+keyword, defaulting to the read it always used:
+
+- `announce_window(pool, *, generation_source, notes_schema, since, until, why, schema=None, tables=None,
+  owners_write_owed=None, rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows)`
+- `WriteBackstop(pool, *, generation_source, notes_schema, lease, process_id=None, ledger=None, recover=True,
+  beat_seconds=5.0, stale_seconds=30.0, clock=time.time, owners_write_owed=None,
+  rows_in_range: Callable[..., AsyncIterator[list[RangeRow]]] = range_rows)`: its recovery, its migration hook
+  (`announce_window`) and their retries all read by it.
+
+`rows_in_range` is called as `rows_in_range(pool, relation, floor, ceiling, page=...)` and yields each page's rows
+(`epoch_reads.RangeRow`), as `epoch_reads.range_rows`, the default, reads them from L3. Production behaviour is
+unchanged. A consumer's test hands its own rows in here instead of replacing a 3tears private.
+
+**Consumers (the hub):** nothing to change; its owed-gate tests hand their rows in through it
+(`build_write_backstop(rows_in_range=)`, `CascadingEpochGenerationSource(rows_in_range=)`), with no private of
+`lost_writes` touched.
+
+### core: a copy's let-go count includes the rows a writer's copy-only drops removed
+
+**Changed** (the owner's ruling of 2026-12-03: "rows let go" means every row the copy let go, whichever mechanism did
+it): `SharedCopyBackend.let_go`, `Applied.let_go.rows` and the counter `shared_copy_let_go_rows_total{table}` now
+count, beside the rows the hooks let go, the held rows a writer's copy-only drops (`LoadDelta.copy_only_prefixes`,
+`CallerTransaction.record_copy_only_prefixes`, `WriterDrops`' `NamedDrops`) removed from the copy, each row once.
+
+- The copy's merge flags a key the last file reaching it left not held by a copy-only clear
+  (`DeltaTable.copy_prefixes`, `HeldDeltaRows.dropped()`), and the follower stages those keys as a drops page
+  (`shared_copy.DROPS`, `SharedCopyStages.stage_drops`) after the page's rows. The apply deletes them as a keys page
+  and counts the held rows it deleted for a key whose last page is a drops page. A key a later page writes again is
+  neither removed nor counted; a row a hook lets go after a drop removed it is counted once. An ordinary clear (one
+  that deleted from L3) counts nothing.
+- No read of its own: the flag comes from the files the merge reads anyway, the count from the rows the apply already
+  found deleted, one hash of the change's own keys. No L3 read, no SQL.
+- `Applied.let_go` is now set for a change whose drops removed rows even when the hooks let nothing go (its
+  `version` None then).
+- `cache.duckdb.DuckDBBackend` keeps no let-go count: it is staged the keys page alone, as before.
+
+**Consumers (reports):** nothing to call. A dashboard reading `shared_copy_let_go_rows_total` (the retention row) or
+a status reading `SharedCopyBackend.let_go` now sees the writer's copy-only drops beside the settle's let-go; once the
+LSF loader names its drops (step 4), the settle's let-go of those runs goes and the count keeps showing them.
+
+### enforcement: a declared name's pick from a constant mapping is judged by its own entry
+
+**New** (the owner's ruling of 2026-12-03): in the no-whole-reads rule, a `delete_matching` whose `on=` a module
+function builds from a pick of a module mapping by a declared parameter or loop name (`declared_parameters`), as in
+`on=_alike(SETTLE_KEYS.get(name, _PANEL_KEY))` or `SETTLE_KEYS[name]`, is judged once per declared value by that
+value's own entry of the mapping, or by the `.get` default when the mapping has no such key. Before, every declared
+table was judged by every entry, so a table keyed by other columns than the rest failed the others. A consumer can now
+declare such a loop name (`declared_parameters={"apply_settled.derived": (<the tables>)}`) and give each table's key in
+`local_relations`; each table must be keyed by its own entry, and an entry that is no leading prefix of its table's
+key is a finding naming that table. Only a mapping the module binds once, to a dict literal whose keys the walk reads
+as strings, and never writes (no entry set or deleted, no `update`, no rebinding, no parameter or local of its name)
+counts; a pick from any other mapping is judged by every entry, as before. A pick by a lookup function
+(`_settle_key(name)`) is not read; write the pick in the call. Nothing a consumer has becomes a finding that was not
+one: the change only narrows a pick by a declared value, and the rule's run over 3tears is unchanged.
+
+### core: the writer's note records its own removals, so a removed unit outranks no load
+
+**Fixed** (the owner's ruling of 2026-12-03): `WriterDrops`' note held only the loads passed to `committed()`. A unit
+the writer removed itself (a delete marker for a run the source let go, a cleared state, a unit's rows replaced) stayed
+in its copy's held units until the copy applied the removal, so a load of an older unit of the same group was named as
+let go and the group was left holding neither. `threetears.core.collections.writer_drops`:
+
+- `WriterDrops.removed(token, *, prefixes=(), scopes=())`: notes a commit's removals until the copy applies it.
+  `prefixes`: the key prefixes the commit deleted, each a leading slice of the rule's unit (`{"state": "GA",
+  "run_id": 7}`; `{}` for the whole table), exactly what the caller passed to `delete_prefixes` or `LoadDelta.replaces`;
+  a prefix wider than the unit is refused (the unit's other rows may still hold it). `scopes`: the scopes it cleared
+  whole (`scope_of(value)`). No read: a cleared scope filters only the held units `name()` already reads by the load's
+  groups. Until the copy's mark reaches the token (and its label holds none of the removal's scopes back), `name()`
+  counts none of those units held; then the entry falls away and the copy's held units are the truth. The note
+  applies in the log's order, each commit as its delta file does (removals, then its rows, then its drops): a unit
+  removed and written again by a later commit is held again, and a commit that removes and writes a unit (one token,
+  `removed` and `committed` in either order) holds it.
+- `WriterDrops.name(rows, copy, *, replaces=())`: a load that replaces rows hands the prefixes it replaces (the same
+  shape as `removed(prefixes=)`; a prefix wider than the unit refused). The load is named before its commit, so its
+  own removal was not in the note: the unit's old rows still counted as its order value (a unit held and written is
+  one unit at its largest order value), and a replacement lowering it named a unit between the old value and the new
+  as let go for that load. Now every unit under `replaces` is taken out of the held units after the note and before
+  the load's units, as a removal noted at the load's own token is. A filter of the held units already read: no read
+  of its own (the night-size read counts unchanged).
+- `DropCounts.removed_units`: the held units the note's removals and the load's `replaces` took out of the groups
+  decided.
+
+No L3 read or statement; the job's reads are unchanged (shown at night size: a removal of a race's newest runs and a
+clear of another state noted, a 5-row load reads its group's held units from one part and nothing of the cleared
+state).
+
+Still outside: an update lowering a row's order value in place (no replaced prefix, no delete marker), and any
+removal the caller does not hand in.
+
+**Consumers (reports):** the LSF county loader calls `removed(generations[table], ...)` from the same `on_commit`
+where it calls `committed`, for every commit of the table that removes rows: its `delete_prefixes` of runs the source
+let go (`prefixes=` those prefixes), a clear of a state (`scopes=[writer.scope_of(state)]`, or its `{"state": ...}`
+prefix), a reset (`prefixes=[{}]`), and a load replacing a unit's rows (`prefixes=` its `LoadDelta.replaces`, same
+token as its `committed`). A load replacing rows also calls `name(rows, copy, replaces=<its LoadDelta.replaces>)`
+before its commit (for delete markers then new rows in one commit, `replaces=` those markers' prefixes).
+
+**Upgrade:** none until a product calls it.
+
+### core: a table with a `NUMERIC` column folds under a keep rule as data
+
+**Fixed**: `FoldedTable` checked a keep rule as data (`keep_units`) against columns built from their type tags alone,
+which a `NUMERIC` refuses without its precision and scale, so `FoldedTable.of` raised for any such table and a writer
+folding one did not start. The check now reads the type tags as the fold's rebuild does. No consumer change.
+
+### core: the writer names the units a keep rule lets go, from its own copy
+
+**New** (the owner's decisions of 2026-12-03, "rows the settle lets go", step 3 of 4): a writer loading a table that
+declares its keep rule as data names the units the load makes lose their place as copy-only drops in the load's own
+commit, and the loader names nothing itself. `threetears.core.collections.writer_drops`:
+
+- `WriterDrops(schema, *, pool, head)`: one a table (declaring `delta_keep_units` and `delta_state_scope`) and a
+  writer, kept across its own takes of the lease. `pool` is the pod's worker pool over its copy's store; `head` its generation source (`current(table)`, the
+  table's newest epoch in the change log, read from NATS).
+- `await ready(copy, scopes) -> frozenset[str]`: the scopes (`scope_of(value)`, `state:GA`) whose drops can be named.
+  A writer that took the lease after another writer, or restarted, does not know what was written before it and not
+  yet applied by its copy, so a scope is ready once its copy's mark of the table is at or past the takeover head, the copy's label
+  does not hold it back, and its held units are derived (no whole settle due). It then stays ready for the object's
+  life. The takeover head is the log's head read once, at the first call with a scope waiting, and kept (read once
+  more after a restored log): every commit this writer did not make is at or before it (the caller makes a new object
+  whenever another writer held the lease in between), and its own later commits are its note's. Judged against the live head, a state asked while the writer keeps loading others would chase a head its
+  own loads move, and could be skipped for ever. A scope not ready is skipped that round, tried the next. Nothing
+  blocks or waits; no time rule.
+- `await name(rows, copy) -> NamedDrops`: in one worker job, the copy's held units of exactly the groups `rows` write
+  (one keyed range read of `<table>__held_units` by the groups as key prefixes), the note's units of those groups,
+  and the rows' own units, decided by `units_let_go`. A unit let go is read back from the copy's table by its key
+  prefix; any of its groups not read yet is read and decided again, so a unit another group keeps is never named.
+  `NamedDrops.copy_only_prefixes` / `copy_only_scope` go to `LoadDelta(...)` or
+  `CallerTransaction.record_copy_only_prefixes`. Rows of a scope not ready raise `ScopeNotReadyError`.
+- `committed(named, token)`: notes a commit (its token of the table) in memory, as Arrow, until the copy holds it: its
+  mark at or past the token and none of the commit's scopes held back. Pruned at the next call from the position
+  handed in; a copy of another log's incarnation (a restored log) starts the object again.
+- `WriterCopy(copy, applied, held=frozenset(), derived=True)`, or `WriterCopy.of(copy, table, stamp, marks,
+  settle_due=)` from `CopyFollower.current()`: the pinned version (`CopyAt`, leased by the caller), the table's mark,
+  the scopes its label holds back, and whether its held units are derived.
+- Gauges by table and scope: `threetears_keep_units_scope_skipped` (1 while skipped) and
+  `threetears_keep_units_copy_behind` (log positions from the copy's mark to the takeover head at the last check of a
+  scope not ready; 0 once past it).
+- `LogHead`: the protocol `head=` is typed by: `async current(table_name) -> str`, the table's current generation
+  (`incarnation:sequence`, its newest epoch in the change log). A consumer passes its generation source; nothing to implement when it already has one.
+- `DropCounts` counts each call: groups, held rows and parts read, the let-go units' rows and parts read, noted units,
+  units named.
+
+No L3 read or statement (shown with the L3 tripwire in the worker and the test's process). Measured at night size
+(999,600 rows generated in 51 states, kept by the rule; a 5-row load of one new run of one race): one group, its held
+units read by its key prefix from one part, the run(s) it makes lose their place read back from one part and named,
+exactly as the rule's fold lets them go.
+
+**Consumers (reports):** in step 4, the LSF county loader makes one `WriterDrops(lsf_county_projections schema,
+pool=ComputeWorkers.pool, head=<the pod's generation source>)` at process start and keeps it across its own takes of
+the write lease, making a new one only when its lease record says another writer held the lease since its own last
+holding: its own commits are in the object's note, another writer's are not, and only those (or a restart that lost the
+note) need the catch-up wait against a head read after the lease is held. It asks `ready()` and `name()` only while
+holding the lease: the object holds no lease itself, and its takeover head is right only if read after the lease is
+held. Each round it pins its
+copy (`CopyFollower.current()`, `SharedCopyBackend.whole_settle_due` read first), asks `ready()` for the states it
+would load and loads only those; for each load it calls `name(rows, copy)` with the load's rows (constants included,
+in the copy's column types), passes the drops in `LoadDelta(copy_only_prefixes=, copy_only_scope=)`, and from
+`load_files(on_commit=)` calls `committed(named, generations[table])` for each commit of the table. The settle's
+let-go of those runs is deleted in the same step.
+
+**Upgrade:** none. Nothing calls it until a product does.
+
+### core: a reset naming its delta file is dropped through the registry's one drop; owed file names use uuid7
+
+**Changed:** a reader applying a reset whose record names its delta file drops the table here through
+`CollectionRegistry.drop_table(..., why="reset")`, as a reset naming no file does, never in a second place of its
+own. `drop_table` takes `cleared_by_file=False`: when true, a derived cache that takes files (`on_file_prefixes`, a
+copy) is told the clear (the one empty prefix) at the reset's epoch in place of the reset, and the registry then tells
+it the file's keys. What a reader ends with is unchanged: no row of the old table in L1, and its copy holds exactly the
+rows written after the clear. The writer of such a reset drops its own L1 once, before the advance, from the one drop
+site `_drop_and_advance` already had.
+
+An owed file's name (`owed_delta_file_name`) and a racing write's temporary name carry a uuid7's hex in place of a
+uuid4's: the same shape and length (`<table>/owed-<32 hex>.arrow`), and nothing orders by it.
+
+**Consumers:** none.
+
+### core: change-cost tests bound a job's memory by the bytes it allocated, the same every run
+
+**Fixed:** the change-cost memory bounds (`threetears.core.testing.change_costs`) failed in 1 to 9% of runs on macOS.
+They asserted on the worker's physical footprint high-water, which moves by whole 16 KiB pages with the CPU cluster
+the job's thread runs on: the same 5-row keyed read added 0 to 377 KB. They now assert on a new figure,
+`JobCost.allocated_bytes`: the bytes the job allocated at its peak, counted by the allocators. Arrow's share comes from
+a pool of the job's own (`pa.proxy_memory_pool`, its `max_memory`). Python's and NumPy's share is `tracemalloc`'s peak,
+reset as the job starts. The same job on the same data in 150 fresh workers gave one value; the footprint gave six.
+
+- `ProcessWorkers(..., trace_allocations=False)` and `SharedArrowPool(..., trace_allocations=False)`: when True, each
+  worker starts `tracemalloc` as it starts (`process_workers.trace_job_allocations()`), and each job's cost carries
+  `allocated_bytes`. Otherwise it is None. A test's switch, never production's: `tracemalloc` cost 8.3 times the CPU
+  of a job making a million small strings (an Arrow sort: unchanged).
+- `JobCost.allocated_bytes: int | None = None`, a new last field. The cost crosses as a six-element tuple
+  (`PlainCost`).
+- `StageCosts.largest_allocated_bytes: int | None = None`, a new last field: the most any one of a stage's jobs
+  allocated.
+- `change_costs.allocated_bound(change) -> int`: the most a reading stage of a change may allocate at its peak.
+- `assert_costs_the_change` holds each reading stage's `largest_allocated_bytes` to 192 KiB + 16 × the change, and the
+  writer's to 384 KiB + 16 × the change, on every platform. Measured: a 5-row keyed read allocates 147,606 bytes, a
+  5-row write about 314,150, and reading the cut's whole part into memory 1,208,695, 6 times the 5-row bound. When a pool
+  does not trace, it fails and says to set `trace_allocations=True`. The macOS footprint is still reported
+  (`added_bytes`, the metrics); nothing asserts on it. Linux's resident bounds (2 parts for the reading stages,
+  512 KiB + 16 × the change for the writer) are asserted as before, beside the new ones.
+
+**Consumers:** the reports product's `tests/pod/test_update_files.py` and `tests/pod/test_no_l3_while_making.py` must
+make the pools the change costs measure with `trace_allocations=True`: the reading stages' `SharedArrowPool` (the
+`pool` fixture in both) and, in `test_update_files.py`, the writer's `ProcessWorkers` (the `writing` fixture). Until
+they do, `assert_costs_the_change` fails, saying so. The comment in `test_update_files.py` naming
+`change_costs._WRITE_FLOOR` now names `_WRITE_ALLOCATED_FLOOR`, and its measured macOS footprint figures may give way
+to the allocated ones. Their own `JobCost(...)` and `StageCosts(...)` literals are unchanged: both new fields default
+to None.
+
+### core: a lost log's recovery reads nothing under a leftover file's copy-only drop
+
+**Fixed:** after a lost epoch log, the writer's recovery (decision 28) read every prefix a leftover delta file named
+from L3, its copy-only drops included. L3 keeps every row under such a drop, so the recovered full put the dropped
+rows back into the fold's part (a table with a keep rule dropped them again after the merge, but the read was made).
+Now recovery treats a drop as `DeltaRecreator` does: nothing is read from L3 under it, and it is cleared again in the
+recovery's file. A key under a drop is read by key only when a later leftover file wrote it again, or cleared a prefix
+over it that is read. "Later" is the order the files' writes began: the write version the file name carries
+(decision 53), then the name. A prefix a later-or-same drop holds whole is not read. A wider prefix read from L3 keeps
+its rows under the drop out. A lost file's noted keys are placed by the lost file's name. Nothing more is read: the
+files' own metadata decides it. `recovery_reach_job` takes `noted_from=` (each noted file's lost file).
+
+**Consumers:** none.
+
+### core: cleanup reminds the owner of each held file; the owner is told each held file it writes
+
+**Fixed:** an owner that wrote a bracket's owed file and restarted before the hub answered its report was never
+offered that file again: its fold hands over only files that do not yet read confirmed, and a file already confirmed
+is answered `present` with no notice. The hold then stopped that table's cleanup until the table was dropped. The
+hold row is now the reminder; nothing is kept in memory, no statement is added, and no age rule applies.
+
+- `oldest_owed_hold(pool, table) -> OwedHold | None` replaces `oldest_owed_epoch` (unreleased): the same one
+  statement of at most two rows, answering the oldest hold whole. It reads `OWED_FILES_TABLE` on the pool's search
+  path and takes no other holds table, so its statement names its table and key itself.
+  `OwedHold(table, s_min, file)` is a hold's key, frozen: what `report_owed_file_written` takes.
+- `QuietCleanup(..., owed_reminder=None)`: a `Callable[[OwedHold], None]` handed the oldest hold of each table a pass
+  finds held, at most once a table a pass, from the read the pass already makes. It runs on the event loop inside the
+  pass: it must not wait and must not raise (schedule the check and report, and own their errors). A raise is not
+  caught: it ends the pass and `run`.
+- `DeltaRecreator(..., owed_written=None)`: a `Callable[[OwedHold, str], None]` told each bracket's `keys` file just
+  written (the files the hub holds), with the record's epoch. It fires whether the fold handed the file over or a
+  copy's ask wrote it first; a clear, a file with no bracket and a file already confirmed fire nothing. Same contract:
+  never waits, never raises.
+- `async owed_file_confirmed(root, table, file) -> bool` (`threetears.core.collections.delta_recreate`): whether one
+  owed file reads confirmed on the volume, opened by its name; missing or unreadable answers False. Awaitable: it reads
+  on a thread inside 3tears, so a serving process awaits it with no thread hop of its own.
+- `delta_file_reads_confirmed(path, *, table) -> bool` (`threetears.core.collections.delta_files`): the blocking read
+  under it. It reads only the file's checksum trailer mark and its IPC footer's schema metadata: no row batch, no key
+  column, no validation, no checksum pass, so its cost does not grow with the file's keys (the full keys read hashed
+  and decoded all of them, 337,000 in one commit of the 2026-11-23 audit). It refuses a file of another format, table
+  or write as the full reads do. The checksum is left to the readers of the rows, which all verify it first: a copy
+  that finds the file damaged asks the writer, which reads it again checked and writes it again.
+
+**Consumers (reports):** pass `owed_written` to the pod's `DeltaRecreator` and `owed_reminder` to its
+`QuietCleanup`. Each schedules a task: the reminder first awaits `owed_file_confirmed` (no `asyncio.to_thread` of its
+own: the call is already off the loop) and reports only a confirmed file; both call `report_owed_file_written(nats_client, identity_token=..., table=hold.table,
+file=hold.file, s_min=hold.s_min)` and log a failure (the next pass offers the hold again).
+
+**Upgrade:** none. Both hooks default to None.
+
+### core: a keep rule declared as data, and the held units a copy keeps beside its table
+
+**New** (the owner's decision of 2026-12-03, "rows a keep rule lets go", step 2 of 4): a table may declare its keep
+rule as data instead of as code. 3tears then knows which units the rule stops keeping, which a writer needs to name them
+as copy-only drops (step 3, not in this entry).
+
+- `threetears.core.collections.delta_keep.KeepNewestUnits(unit, group, order, computed=())`, declared as
+  `TableSchema.delta_keep_units` beside `TableSchema.delta_keep` (never both). Each group keeps its units at the newest
+  order value. A unit is a leading slice of the key; a scoped table's unit and group hold its scope column. A unit's
+  order value is its largest in the group. A tie at the newest keeps every unit of it, a unit with a row of no order
+  value is never let go, and a unit lying in two groups is kept while either keeps it. A computed column is
+  `(name, "string" | "bigint", sql)`: one row-local SQL expression over the row's own columns, evaluated by DuckDB in
+  the worker. An aggregate, a window or a `;` is refused, and so is an order value that is not an integer, where the
+  rule is declared. The rule is monotone for writes that add units or rows, as a code rule must be. Also new there:
+  `HELD_ORDER` (`"unit_order"`) and `HELD_UNORDERED` (`"unit_unordered"`), the held-units table's two columns.
+- `threetears.core.collections.keep_units`: `held_units_of(rule, rows)` (each group and unit of some rows, its largest
+  order value and whether it holds a row of no order value), `units_let_go(rule, held, written)` (the units the rule
+  stops keeping, as their key prefix columns; the one decision of the rule), `held_units_schema(rule, source)` and
+  `check_rule(rule, source)`. Arrow in, Arrow out; grouped by key codes and NumPy, never Acero.
+- The fold applies a rule as data where it applies a code rule (`FoldedTable.keep_units`, from the schema), through
+  `units_let_go`. `FoldedTable.kept(rows)` answers what a part keeps of some rows by either rule.
+- A copy keeps a held-units table beside a table keeping by a rule as data: `FollowedTable.keep_units` (from the
+  schema, by `FollowedTable.of`) and `FollowedTable.held_units`, the derived table `<table>__held_units`, scoped like the
+  table, keyed by the group then the unit, so a group's held units are one key prefix (`keyed_version_prefix_rows`,
+  already there). Give the backend the rule, `SharedCopyBackend(keeps={table: rule})`, and hold the held-units table
+  in its schemas, rules, part declaration and checkpoint as any derived table. A copy without it, or with other
+  columns, key or scope, is refused at its start. The apply worker keeps it per change by key in the change's own
+  publish. It reads each changed unit's rows from the version before by the unit's key prefix and writes that unit's
+  held rows (a keys page, then its rows); a table replaced whole, reloaded by scope or re-cut is derived again over
+  the scopes the change wrote. A whole settle derives it from the copy (`derives_whole` is now true for a copy with
+  held-units tables and no hooks). A hook letting rows of such a table go, or writing its held-units table, is
+  refused: the rule lets its rows go. `Applied.held_rows_read`, `Applied.held_parts_read` and
+  `Applied.held_rows_written` count the upkeep. `ApplyPlan` gains `keeps` (each table and its rule; empty while a
+  whole settle is due), defaulting to none: a caller building an `ApplyPlan` by hand changes nothing.
+
+Measured at night size (999,600 rows in 51 scopes; LSF county projections' rule, a 5-row change of one run of one
+race): 49 rows read (the unit's, by its key prefix), 1 part mapped, 2 held-units rows written, parts published of
+that state alone (the table's and its held units'). No L3 read or statement. A group's held units: one prefix read
+of one part, its rows the group's runs.
+
+**Consumers (reports):** declare `lsf_county_projections`' rule as data and stop its code rule and its settle's let-go
+of the table in step 4. Add `FollowedTable.held_units` to the copy's derived tables, and pass the rule as
+`SharedCopyBackend(keeps=)`.
+
+**Upgrade:** none. A table declaring no rule as data behaves as before.
+
+### core, epoch: a copy-only clear applies after the commit's rows; a bulk load carries copy-only drops
+
+**Changed** (the owner's decision of 2026-12-03): one load can hold two runs of one group (a backfill, a model
+rebuild), so a commit must be able to drop an older unit it wrote itself. A key prefix dropped from the copy only now
+applies AFTER the commit's rows, everywhere a file is applied: a copy's merge, the fold, a cut's moved keys and file
+set, and a file rebuilt from L3. A clear that deleted from L3 (a key-prefix delete, a load's replace, a reset) still
+applies before the rows.
+
+- The delta file says which clears apply after its rows: they stay in `threetears.delta.prefixes` (every reader of what
+  a file cleared sees them as before), and a new metadata key, `threetears.delta.copy_only_prefixes`, lists their
+  positions in it. The format stays 4. The browser-facing file-set format and the shared vectors
+  `file_set_clears_vectors` are unchanged.
+- Every reader of a file's rows answers them as applied: a row or delete marker under a copy-only clear is left out
+  (`read_delta_table`, `read_delta_key_rows`, the fold's own read), so "every clear, then the rows" stays exact and no
+  applier orders anything itself. `DeltaTable.copy_only_rows` counts the rows left out; such a file is never staged
+  by its name as it is (`DeltaTable.whole_rows` is false), and the fold never names it as a part. `read_delta_file_keys`
+  still names every key the file holds: a failed load request's file is confirmed from L3 by them.
+- `TableDelta.copy_clears(prefixes, *, scope=None)` records them (`TableDelta.copy_prefixes`,
+  `TableDelta.copy_prefix_scopes`); `build_file_table` takes `copy_prefixes=` and `copy_prefix_scopes=`.
+- `CallerTransaction.record_copy_only_prefixes` may now be called before or after the table's rows: the refusal of a
+  prefix named after the rows is lifted. Kept: a table not opted in to delta files, a prefix off the key's lead, a scope
+  for a table whose file carries none, a cleanup transaction, and a commit that writes nothing of the table.
+- `DeltaRecreator` rebuilding a lost file clears the drops after its rows and reads nothing under them: a reach prefix
+  under a drop is not read, nor a record's key under one. A reach prefix wider than a drop (a load naming its state)
+  is read as before, and its rows under the drop are left out where the file is read.
+
+**New:** a bulk load carries copy-only drops: `LoadDelta(rows, replaces=(), copy_only_prefixes=(),
+copy_only_scope=None)` and `LoadDelta.from_read(..., copy_only_prefixes=, copy_only_scope=)`, passed to
+`SchemaBackedCollection.load_files(..., delta=)`. No statement is sent for them. They ride the load's LAST request
+alone: its delta file names them as clears after its rows, and its record names them (`EpochChange.copy_prefixes`)
+beside the load's reach. The last request is sent only once every other request committed (over several
+connections, the others side by side first, then it alone). A load that fails part way never applies them: a request
+before the last failing stops the load before the last is sent, and the last failing part way is recorded naming its
+file unconfirmed, which names no copy prefix. Running the load again carries them again on its own last request.
+Refused before anything is sent: a load of no file naming them, a prefix off the key's lead, a scope for a table that
+carries none. On a pod the last `l3.load_files` request (and its lane subject) carries `COPY_PREFIXES_FIELD`
+(`"copy_prefixes"`) beside `DELTA_FILES_FIELD`, the same `CopyPrefixesEntry` shape (`copy`, `reach`: `reach` is the
+load's `key_prefixes`). Measured at night size (1,000,000 rows across 51 scopes, a load of 5 keys plus one race
+dropped): 1 load request and no other L3 call, 1 file and 5 key rows read, 1 list block read, 1 cut takes the drop.
+
+**Consumers (reports):** the loader names the runs a load makes obsolete with `LoadDelta(copy_only_prefixes=...,
+copy_only_scope=...)` on the load that writes the newer rows, or with `record_copy_only_prefixes` before or after its
+rows in a transaction. **Consumers (the hub):** the broker reads `COPY_PREFIXES_FIELD` off an `l3.load_files` request
+(`read_copy_prefixes`) and, only when every transaction of the request committed, names the entry's `copy` as the
+request's record's `copy_prefixes` beside its `key_prefixes` and its delta file; a request that failed part way is
+recorded unconfirmed, naming none. It runs no statement for them.
+
+**Upgrade:** every reader of delta files' rows (pods, the reports' browser-delta maker) must run this 3tears before a
+writer names a copy-only drop: an older reader applies such a clear before the file's rows, so it keeps the commit's
+own rows under it. A file naming none reads exactly as before.
+
+### core: the first checkpoint after a start that read L3 whole holds the derived tables
+
+**Fixed:** after a start not wholly from a checkpoint (no checkpoint, a table left out of it, or a start from the
+delta-files volume), the copy's first pass asked for a checkpoint before its whole settle published. That write
+pinned the copy with the derived tables still empty and wrote them so. Later writes rewrite a derived table only in
+the scopes a change touched, so a quiet scope was never repaired. A replica started wholly from any of those
+checkpoints served no derived row of that scope. Now no checkpoint is due while the whole settle is due, and the
+follower asks for one as soon as the settle publishes. That write plans the derived tables whole over the settled
+copy, as the first write did before. Nothing extra is read.
+
+**Consumers:** none. A copy whose checkpoint holds its derived tables (reports without the delta-files volume) gets
+them whole in its first checkpoint. A copy started from the volume never starts wholly from a checkpoint and settles
+every scope again, as before.
+
+**Upgrade:** a checkpoint written before this fix may still hold derived scopes empty. Forget those derived tables
+(`CopyCheckpoints.forget`): the next start loads every other table from the checkpoint, settles the copy whole, and
+its first checkpoint writes the derived tables whole.
+
+### core: a derived table kept across scopes, replaced by key
+
+**New** (Pace 2026-12-03, ruling B: "3tears gains calculated (derived) tables kept across states"): a copy's derived
+table may be kept across scopes instead of per scope. Declare it with `FollowedTable(across_scopes=<most rows>)` (and
+`DeclaredTable(across_scopes=)` for a part declaration): no scope, at most that many rows. Its rows are replaced by
+key, never whole and never per scope.
+
+- `copy_parts.PartRule.across_scopes` and `TableShape.across_scopes`: the bound reaches the table's part rule. The
+  apply refuses a change that leaves the table past its bound, and a change whose hooks replace it whole
+  (`DerivedPages.whole`). A let-go of it must name its whole key.
+- `shared_copy.Applied.derived_keys`: each publish names the keys its derived pages or let-go wrote or deleted in such
+  a table (Arrow, its key columns as text).
+- `copy_stages.SharedCopyStages.take_derived_keys()`: the keys gathered since the last call. The follower takes them
+  after each apply and after the whole settle, and counts them for its checkpoint.
+- `CopyCheckpoints.follow` accepts such a table, still refusing a derived table with no scope that does not declare
+  `across_scopes`. It refuses a bound past `part_rows`, and `across_scopes` on a followed table. A checkpoint patches
+  the table's one part by the counted keys, as it patches a followed table with no scope. A start refuses a part
+  written past this version's bound, and the owner derives that table again.
+
+Cost of a change of one row in such a table of N rows (N at most its bound): the apply rewrites its one part (N
+rows). The checkpoint reads that part back (one object), reads the copy's row of the key by key, and puts one object;
+no other part changes, and nothing is read whole or from L3. A start loads one object of N rows. Measured beside a
+1,000,000-row table in 51 scopes, with N = 357: one object read, one row read by key, one object put (under 16 KiB),
+no statement on the large table; the apply writes the change's one scope part and the kept table's one part.
+
+**Consumers (reports):** declare `lsf_model_finish` keyed by its model alone, without a state scope, as
+`FollowedTable(MODEL_FINISH_TABLE, ("model",), <columns>, across_scopes=<bound>)`. It is one row per model. Pass the
+same table in the derived shapes given to `part_declaration`. A settle's change to it is a keys page and then rows by
+key. The newest model is one row read by key.
+
+**Upgrade:** none. A table that does not declare `across_scopes` behaves as before.
+
+### core, epoch: copy-only prefixes: rows dropped from the copies and the fold, kept in L3
+
+**New:** `CallerTransaction.record_copy_only_prefixes(collection, prefixes, *, scope=None)`. A writer names key
+prefixes whose rows its copies and the fold drop while L3 keeps them (the owner's ruling of 2026-12-03, "rows the
+settle lets go", option A). It runs no statement: the prefixes go into the table's delta file as clears (with the
+scope, as `delete_prefixes(delta_scope=)` writes one) and onto the commit's record in its own field,
+`EpochChange.copy_prefixes` (`WholeReach.copy_prefixes`). Call it before the table's rows, in a transaction that
+writes rows of the table and saves a delta file; a commit naming copy prefixes of a table it wrote nothing of is
+refused (`DeltaFileRefusedError`), as is a cleanup transaction and a table not opted into delta files. The record is
+a whole-table prefix record: its `prefixes` are the reach of the commit's writes (the written rows' prefixes, in the
+copy prefixes' shapes), and `copy_prefixes` beside them. Copies take the clears from the file (`on_file_prefixes`)
+before the rows. A file rebuilt from L3 (`delta_recreate`) clears the copy prefixes and reads nothing under them; it
+reads only the reach. Measured at night size (1,000,000 rows, a race dropped from the copy beside 5 changed keys):
+1 L3 statement, 1 file and 5 key rows read, 1 list block read, 1 cut takes the clear.
+
+The broker carries them: `threetears.core.backends.broker_generation.COPY_PREFIXES_FIELD` (`"copy_prefixes"`), its
+entry `CopyPrefixesEntry` (`copy`, `reach`: prefixes as text maps), `read_copy_prefixes` (checks a commit's field),
+and `naming_copy_prefixes` / `named_copy_prefixes` (the commit's field while it is sent). The record writers take
+`copy_prefixes=`: `advance_for_write`, `advance_recording`, `epoch_change_body`, the epoch package's
+`advance_with_change` and `SchemaBackedCollection.settle_prefixes`.
+
+**Consumers (reports):** the loader names the runs a new run makes obsolete with `record_copy_only_prefixes`, and
+retires the settle's own let-go of them. **Consumers (the hub):** the broker reads `COPY_PREFIXES_FIELD` off a
+commit and writes one whole-table record for the table: `prefixes` its deleted prefixes then each `reach` prefix,
+`copy_prefixes` the entry's `copy`, the commit's delta file. The browser-facing file-set format and the shared
+vectors `file_set_clears_vectors` are unchanged.
+
+**Upgrade:** none. A record without the field reads as before.
+
+### core, nats: an owed file of a bracket holds its table's cleanup until its owner confirms it
+
+**New:** a table of cleanup holds, `threetears.core.collections.owed_holds`. It is `OWED_FILES_TABLE`
+(`threetears_owed_files`), declared as `OWED_FILES_SCHEMA` in each owner's own schema, beside
+`threetears_cleanup_progress`. Its key is `(table_name, s_min, file)`, plus `s_max`. One row is one owed `keys` file
+of a bracket (`s_min` and `s_max` set) that its owner has not written yet. The owner reads that bracket through the
+restore index when it writes the file, so cleanup must keep those versions.
+
+- `hold_owed_file(pool, schema, table, *, file, s_min, s_max)` inserts the row, idempotent by its key. Lost-write
+  recovery (`announce_window`) calls it right after the append that names a bracket's file, never before. `cleared`
+  files and `keys` files of named rows or prefixes read nothing from L3 and get no row. A log restore
+  (`finish_restore`) names no bracket, so it writes none.
+- `confirm_owed_file(pool, schema, table, *, file, s_min) -> bool` removes the row: one delete by the whole key.
+- `release_owed_files(pool, schema, table) -> int` removes every row of a dropped table: one delete by `table_name`.
+  Nothing else frees a hold. There is no time limit.
+- `oldest_owed_hold(pool, table, *, holds=OWED_FILES_TABLE) -> OwedHold | None` reads the oldest row (its
+  `table`, `s_min` and `file`): one statement by the key's `table_name` prefix, in key order, at most two rows (a page
+  of one and its look past it).
+
+`QuietCleanup` takes `owed_files=OWED_FILES_TABLE` (None only for a schema no owed file ever names; any other name is
+refused with a `ValueError`: the holds read is of the tables' own schema on the pool's search path). Each table is
+cleaned to `min(F, cleanup_floor(s_min))` of its oldest hold. The hold is read once a table a pass, and only when the
+table is behind F. A held table stops alone; the others are cleaned to F. New gauges by table:
+`threetears_quiet_cleanup_owed_hold` (1 while held below F) and `threetears_quiet_cleanup_owed_hold_lag_ms` (how far
+below F). Measured on DuckDB with 10,000 holds of the table, 10,000 of another and 20,000 versions: the hold check was
+one statement answering two rows.
+
+**New (nats):** the hub door for the confirm, `threetears.nats.owed_file_requests`, on
+`Subjects.hub_owed_file_written()` (`{ns}.hub.owed.file.written`; tool pods publish it, the hub subscribes).
+`report_owed_file_written(nats_client, *, identity_token, table, file, s_min)` sends an `OwedFileWrittenRequest`
+and answers an `OwedFileWrittenReply` (`removed` says whether this request removed the hold). Errors:
+`OwedFileRequestError`, `OwedFileRequestRefusedError`, `OwedFileRequestUnavailableError`;
+`OWED_FILE_REQUEST_ERROR_CODES` (`INVALID_REQUEST`, `IDENTITY_REFUSED`, `CONFIRM_FAILED`, the last retryable);
+`DEFAULT_OWED_FILE_REQUEST_TIMEOUT_SECONDS` (5 s). The request names no schema.
+
+**Consumers:**
+
+- every schema whose tables `QuietCleanup` cleans declares `OWED_FILES_SCHEMA` beside `CLEANUP_PROGRESS_SCHEMA`, or
+  passes `owed_files=None` when no owed file names its tables (the hub's own schema). Without it, cleanup fails on the
+  missing table.
+- the hub answers `hub_owed_file_written`: it decodes the request with
+  `threetears.core.hub_readers.TolerantOwedFileWrittenRequest` (a later pod's added field is ignored, not refused),
+  verifies the token as a tool pod's and calls
+  `confirm_owed_file(pool, <the verified pod's schema>, table, file=, s_min=)`. It calls `release_owed_files` when it
+  drops a pod's table. Its lost-write recovery already inserts the rows (inside `announce_window`), into the owner's
+  schema, so that schema must hold the table.
+- a pod that writes a bracket's owed file calls `report_owed_file_written` with the record's table, file and `s_min`
+  once the file is confirmed, and again on its next pass if the hub did not answer.
+
+**Upgrade:** create `threetears_owed_files` in each owner's schema (`OWED_FILES_SCHEMA.create_statements`) before
+the new cleanup runs.
+
+### core: a running writer that hears a reset naming no file fails its fold as the start does
+
+**Changed:** a running writer's delta list walk (`DeltaFolds`) that meets a whole-table reset record naming no file
+now does what the start does. It no longer only lists the record. It counts the record once in
+`delta_fold_fileless_resets_total`. It holds the table: no commit or confirmed file of the table is queued or folded
+past the reset, and the quiet pass does not move the table's full past it. It raises `FilelessResetError` (the table
+and the record's position) to whoever awaits the fold. A start waiting gets it, as at the start. Otherwise the next
+`DeltaFolds.wait()` (and so `fold_open`) raises it, once. The writer's other tables keep folding. `close` never
+raises it. Nothing is read from L3.
+
+**Consumers:** a writer that awaits `DeltaFolds.wait()` or `fold_open()` may now get `FilelessResetError`, as its
+`start()` already could. Handle it where the start's is handled.
+
+**Upgrade:** none.
+
+### core, epoch: the owed-files gate is async, awaited once a relation
+
+**Changed (unreleased API, changed outright):** `owners_write_owed` is now
+`Callable[[RestoredTable], Awaitable[bool]]` on `announce_window`, `WriteBackstop` and `EpochGenerationSource`. It
+was `Callable[[RestoredTable], bool]`. The hub answers it with one keyed database read (one row by primary key),
+which is async. Each producer awaits it once a relation, never once a row or a record:
+
+- a lost or migration window (`announce_window`, `WriteBackstop`) awaits it once for each relation it announces;
+- a log restore (`EpochGenerationSource.finish_restore`) awaits it once for each relation its changes name under a
+  key the owner reads, and keeps the answer for the whole restore. The budget check and the appends use that one
+  answer.
+
+**Consumers (the hub):** pass an async gate, `async def owed(relation: RestoredTable) -> bool`, to
+`generation_source_for(owners_write_owed=)` / `wire_generation_source(owners_write_owed=)` (and
+`CascadingEpochGenerationSource`'s `_cascade_owed`, which goes to `announce_window`) and to
+`build_write_backstop(owners_write_owed=)`. A sync gate no longer type-checks, and at run time its plain `bool` would
+be awaited and fail. Test doubles become `async def`.
+
+**Upgrade:** none. Nothing stored changes; the records written are the same.
+
+### core: a cleared prefix carries the scope its writer cleared it in
+
+**New:** `SchemaBackedCollection.delete_prefixes(prefixes, *, conn, delta_scope=None)`. For a table keyed without
+its scope (`TableSchema.delta_scope`), the caller names the scope it clears the prefixes in, as it names a delete's
+(`delete_rows(delta_scope=)`); a scope named for a table that declares no `delta_scope` is refused before any
+statement. The delete still reads no row. The change file carries the scope beside each prefix (metadata
+`threetears.delta.prefix_scopes`; one prefix cleared in two scopes is two entries). `read_delta_key_rows` answers it as
+`threetears.core.arrow_keys.PREFIX_SCOPE`, a nullable column of `DeltaKeyRows.prefixes` typed as the scope column
+(null: no scope named). `moved_keys` files such a clear into that scope's cut alone, and it is no longer counted in
+`CutUpdateCosts.clears_every_cut`. A clear naming no scope, a clear of a table keyed with its scope and a reset
+behave as before. Measured at night size (1,000,000 rows, a race cleared with nothing written back plus 5 changed
+keys): 1 file and 5 key rows read, 1 cut takes the clear (52 before). The writer pays about 208 bytes of file
+metadata for one named scope, and no row read.
+
+**Consumers (reports):** a clear of a race on a race-keyed table passes `delta_scope=<the change's state>` to
+`delete_prefixes`. The browser-facing file-set format is unchanged; the shared vectors `file_set_clears_vectors` are
+unchanged.
+
+**Upgrade:** none. Older readers ignore the new metadata key; the delta file format stays 4.
+
+### core: one read of the new changes per file set, from the set's position in NATS
+
+**New:** `threetears.core.collections.cut_updates.update_set` (the owner's decision of 2026-12-03): a pass over a
+whole set reads the set's position (meaning "every cut is at least this far") from its NATS key by one KV read, reads
+the new changes' keys ONCE for the set from there, names the cuts they are filed under through the sources'
+`CutRule`, and claims and writes those cuts alone, each under its lease. A cut already past a change skips it (it
+reads its own range from its listing); a cut at the copy's position is current. The set's position advances by
+compare-and-set to the lowest position every named cut reached: a cut held by another process, lost, failed, that
+cannot advance or that has no file holds it back; cuts the changes did not name do not. A losing compare-and-set
+merges with the position found (the higher per table) and writes again; a position is never lowered. A lost key is
+re-derived from the cuts' own listings (one `live.json` read a cut, no data read), counted in
+`file_set_position_rederived_total`. `SetUpdate` (what the pass read, named, wrote and left the set at, and
+`read_costs`, the set's one read), `set_position_key` and `SET_POSITION_PREFIX`. `CutWrite` gains `own_read`, and
+its `reached` is now also set for `Wrote.NOTHING_MOVED` (where the keys read reached; the listing unmoved).
+
+**Consumers (the reports product):** to run one read per report set, call `update_set(positions, lease, writer, at,
+specs, concurrency=..., key_prefix=BROWSER_CUT_LEASE_PREFIX)` with every cut of the set, over a positions bucket the
+pod declares as its other buckets: memory storage, R3, no TTL. `update_cuts` stays for a pass over named cuts.
+
+**Upgrade:** none. A set with no key yet has it re-derived from its cuts' listings on its first pass.
+
+### core: the update pass, the fourth stage of file sets that follow a copy (from the reports product)
+
+**New:** `threetears.core.collections.cut_updates`: one claimed cut's next file, written from what moved since its
+listing (the moved keys, the copy's rows of them by key, one version through `FileSetWriter.write_version` with the
+rows lent, `cleared=` the prefixes cleared, `start=`/`reached=` the positions). `UpdatePass` (what a pass reads from:
+pool, log, delta root, list workers, file asks, `sources` with the set's `CutRule`, copy, `wanted`, `data_time`,
+`every` for a set cut whole), `write_cut_update`, `update_cuts` and `update_cut` (each cut claimed by its lease, at
+most `concurrency` at once; `key_prefix=` the caller's lease prefix), `CutUpdate`, `CutWrite`, `Wrote` (written,
+nothing moved, a table cannot advance, no file), `CannotAdvance` and `CannotAdvanceKind` (keys unknown, the copy
+refused the keyed read, a cleared prefix the file-set key cannot say). A table that cannot advance writes nothing of
+any table and nothing in its place; no L3 is read.
+
+`threetears.core.testing.l3_tripwire`: every L3 door rigged to fail loudly in the test's process and in each worker
+(`tripwires`, `install`, `uses`, `touch_l3_job`, `L3TouchedError`). `threetears.core.testing.change_costs`: the
+night's load and the change-cost bounds (`night_load`, `night_pass_job`, `calibrated`, `calibrated_in`,
+`assert_costs_the_change`).
+
+**Consumers (the reports product):** `pod/update_files.py` keeps its `BROWSER_CUTS`, `BROWSER_CUT_LEASE_PREFIX` and
+`update_spec` (its `cut_spec`), and calls `cut_updates` with them: `UpdatePass(sources=` its `moved_source` of each
+definition table `, every=definition.cut == "report")`, `update_cuts(..., key_prefix=BROWSER_CUT_LEASE_PREFIX)`. Its
+tests' `l3_tripwire.py` and the night-load helpers of `test_no_l3_while_making.py` move to the two testing modules.
+
+**Upgrade:** none. Nothing stored changes; the lease keys stay the caller's.
+
+### core: the cache token's second list of scopes, `item_scopes`
+
+**New:** `threetears.core.http_cache.ITEM_SCOPES_CLAIM` (`"item_scopes"`). A route granted per item (its template
+spells `~{item}`) reads the URL's scope from this list alone, beside the `items` check. Every other route reads
+`scopes` alone. A token without `item_scopes` is refused on an item route at any scope.
+
+The shared vectors `item_access_cases` gain the name `item_scopes_claim` and the group `item_scope_cases`
+(`{about, template, scopes?, item_scopes?, scope, admitted}`; a missing key is a token without that list). The format
+stays 1: a new group and a new name are additions a reader may ignore. The cases: an item route reads only
+`item_scopes`; a token without `item_scopes` is refused at any scope; a scope only `scopes` names is refused on an item
+route; a scope only `item_scopes` names is refused on a route without an item.
+
+**Consumers (the hub, the cache Worker):** the hub imports `ITEM_SCOPES_CLAIM` in place of its own constant in
+`security/cache_token.py`. Each consumer's committed copy of `item_access_cases.json` must be written again from this
+package (`python -m threetears.core.testing.shared_vectors write DIR item_access_cases`), since copies are held
+byte-equal. A consumer test that lists every group must add `item_scope_cases` and run it.
+
+**Upgrade:** none. Nothing stored changes.
+
+### nats: an index-moved report names the report set and the report
+
+**New:** `CacheIndexMovedRequest` gains `report_set` and `report` (each at most 256 characters, default `""`), and
+`report_cache_index_moved` takes `report_set=` and `report=` (default `""`). Both empty means the global index, as
+every report before this one meant.
+
+**Consumers:** the reports pod passes the report set and report whose index moved. The hub reads them to purge that
+report's cached index, decoding the request with `threetears.core.hub_readers.TolerantCacheIndexMovedRequest` (see
+"core: the hub reads owed-file and index-moved reports tolerantly" above).
+
+**Rollout (expand / contract; each piece upgrades on its own schedule).** A pod on this release always sends both
+fields, `""` included. A hub on 0.96.x decodes the request `extra="forbid"`, so it answers every index-moved report
+from such a pod `INVALID_REQUEST`, the global index's included: the pod gets `CacheIndexRequestRefusedError`, serves
+on, and viewers read the old index until the CDN copy's max age. Nothing breaks and nothing is lost, but nothing is
+purged early. So upgrade the hub first (expand: it reads the fields, and through the tolerant reader ignores any later
+field), then the pods in their own time. A hub on this release reads a 0.96.x pod's report, which carries neither
+field, as the global index. There is no contract step: the fields stay.
+
+**Upgrade:** nothing stored changes. Order the hub before the reports pod, as above, for no gap in early purges.
+
+### core: a reset that names no file fails the writer's start; nothing is rebuilt from L3
+
+**Changed:** `DeltaFolds.start` no longer rebuilds a table from L3 when the epoch log holds a whole-table reset record
+that names no file (neither a change file nor an owed one). Every reset names its file since this release (owner,
+2026-12-03). The start now raises the new `threetears.core.exceptions.FilelessResetError` (`table`, and `position`:
+the record's generation token) and counts it in `delta_fold_fileless_resets_total{table}`. Nothing is read from L3,
+and no commit of that table is queued or folded past the record in that process. A true cold start (no full holds the
+table) is unchanged: it is still the one full load. A reset that names its change file or an owed file is folded from
+that file, as before.
+
+**Consumers (the reports):** delete `_fresh_after_reset` and the path that reaches it. A start that raises
+`FilelessResetError` is an error to surface, not one to retry around.
+
+**Upgrade:** nothing stored changes. A file-less reset record still in the log at upgrade fails the writer's start
+until it is gone from the log.
+
+### core: file sets that follow a copy (the engine, from the reports product)
+
+**New:** `threetears.core.collections.moved_keys`: what moved for a cut, read from the durable delta list by the
+cut's list position and each file's keys alone, each key filed under its cut. `moved_keys` (the pass's one read of the
+range, walked in one worker job, `moved_keys_job`), `MovedKeys`, `MovedTable`, `MovedSource`, `CutRule` (a scope's value names its cut; no scope, or the `unscoped` value, the unscoped
+cut; a shared table's keys the `shared` cut), `KeysVerdict`, `JobPool`, `FileAsk`, `clears_of_cut`, `position_text` and `listed_at` (a position as a cut records it,
+`{incarnation}:{N}@{K}`), and the constants `CUT_COLUMN`, `COUNT_COLUMN`, `DELETED_COLUMN`, `CLEARED_COLUMNS`,
+`EVERY_CUT`, `EVERY_SCOPE_CUT`, `STOPPED_UNCONFIRMED`, `STOPPED_FILE_UNREAD`,
+`STOPPED_OWED`. A range the list cannot give yet is a wait at its last listed position; one it can never give, or a
+record whose keys cannot be named, makes that table's keys unknown (typed, never a rebuild); a file that cannot be read
+is asked for by name and read on the next pass.
+
+`threetears.core.collections.moved_rows`: a cut's rows, each moved key looked up in the copy by key in ONE
+`keyed_reads_job` for the cut's tables, the keys lent from the moved keys' result. `moved_rows(pool, moved, spec, copy,
+every=)` (the file-set tables' schemas and keys from the `FileSetSpec`), `MovedRows`, `CutTableRows`, `CopyAt`,
+`TableCounts`, `RowsVerdict` (a delta, or a table that cannot advance by its keys: unknown keys, a refused keyed read, or
+a cleared prefix the file-set key cannot say, `PREFIX_UNSAYABLE`), and `cut_rows_step` (the job's per-cut step).
+
+`threetears.core.collections.cut_update_costs`: what one cut's update cost, counted. `making(pool)` (one update's
+tally: a `MeasuringPool` keeping each worker job's `JobCost` by its `Stage`, and the L3 requests the task sends,
+`request_timing.timing_requests`), `Making`, `CutUpdateCosts` (rows, parts, values compared, delta files, list blocks,
+files, bytes and rows written, `l3_requests`, the tables waiting and that cannot advance by reason, and each stage's
+`StageCosts`; `assert_no_l3` raises `L3ReadWhileMakingError`).
+
+`threetears.core.collections.cut_claims`: who makes a cut's next file, by a `KVLease` on the cut taken without
+waiting, and where the cut stands, read from its listing (`FileSetWriter.live_positions`). `CutClaims` (`claim`, and
+`advance_behind`: every cut behind tried once a pass, at most `concurrency` held at once; a cut another process holds
+is skipped with nothing read; a lost lease cancels the work and nothing more is listed; an advance whose listing is not
+what it answered fails), `CutKey`, `CutStanding` (`NoFile` or `Recorded`), `CutPosition`, `Advance`, `CutOutcome`,
+`Outcome`, `ListingWithoutPositionsError`, `standing_of`, `reaches`, `cut_lease_key` and the lease's
+`CUT_LEASE_PREFIX`, `CUT_LEASE_TTL` (30 s) and `CUT_LEASE_RENEW_EVERY` (10 s).
+
+**Fixed:** `delta_files.read_delta_key_rows` raised `TypeError` on every file on this line (a merge joined it with
+`_checked_ipc` answering `(body, digest)`).
+
+**Consumers:** additive. The reports product's `pod.moved_keys` moves here; its switch is its own change.
+
+### core: the names a consumer calls that the entries below did not spell out
+
+**Added (named here; built by the entries below):** `threetears.core.collections.file_sets.FileSetSpec` (one cut of
+one set and how its files tier) and `FileSetTable` (one table of a set: declared schema, key, `newest` or
+`sequence`). `threetears.core.collections.epoch_change.delta_file_ranges` (several tables' delta file ranges, each
+its own positions, read together) and `DeltaRangeKeys` (whether a table's changed keys over a range can be taken
+from its delta files: `known`, `unknown` or `wait`). `threetears.core.shared_arrow.TablePartFiles`, `table_parts`,
+`version_parts` and `parts_apart` (a table's files in a version read from the version's own names, and the files
+two versions do not share). `threetears.core.collections.copy_parts.parts_by_scope` (a table's parts split by the
+scope value each holds).
+
+**Changed:** these errors mix in `PicklesWhole`, so each crosses a worker process with its type, text, `args` and
+attributes: `HubCapabilityMissingError`, `IndexDuplicateKeysError`, `UniqueIndexBuildFailedError`,
+`DeltaFilesDirectoryError`, `RestrictedDeleteError`, `LiveUniqueRefusedError`.
+
+**Consumers:** additive. Nothing to do for the errors: each is raised, caught and read as before.
+
+### core: the shared test vectors ship in the wheel, one owner each
+
+**New:** `threetears.core.testing.shared_vectors`, package data in the `3tears` wheel: `item_access_cases.json` (a
+cache route granted per item, the every-scope part; `threetears.core.http_cache`) and `file_set_clears_vectors.json`
+(file set versions that clear key prefixes; `FileSetWriter.write_version(cleared=)`), each with a `format` number
+(both 1; `VECTORS_FORMATS`). `load_vectors(name)` answers a file parsed and refuses a format it does not know;
+`vectors_bytes(name)` answers its exact bytes, what a consumer's copy must equal. `python -m
+threetears.core.testing.shared_vectors write|check DIR [NAME ...]` writes the files out of the installed package for
+a consumer whose tests cannot import Python (the hub's edge Worker, the SDK's browser packages), or exits 1 naming
+every copy under `DIR` that is missing or differs. The module docstring documents each file's shape.
+
+**Changed:** the two files moved out of `packages/core/tests/unit` (where no installed 3tears carried them, so the hub
+and the SDK each kept a copy nothing held equal to 3tears' on a released wheel). The 3tears tests read them from the
+package and still run every case through 3tears' own code: `test_item_access.py` (and now fails on a group it does
+not run), `test_file_set_clears.py` (which writes the clears file with `--write-vectors` and checks, every run, that
+the writer still writes those files and they apply to `expected`). The clears vectors gain a sixth case: an empty
+table first in a full and a version that only clears, each stream one batch of no row. A test builds the wheel and
+reads every file from it.
+
+### core: a call that runs several worker jobs and raises carries every job's cost
+
+**Fixed:** `delta_list.delta_list_position` (up to three jobs) and `delta_list.delta_file_ranges_at` over several
+tables lost the costs of the jobs that had finished when the call then raised (a later job's refusal, or the log's
+walk failing after the jobs ran): only a raising job's own cost was on the error. `ProcessWorkers.run_each_costed`
+(and `run_each`) lost the other runs' costs the same way.
+
+**New:** `process_workers.job_costs(error) -> tuple[JobCost, ...]`, beside `job_cost`: every job's cost the call ran,
+the finished ones' and the raising one's. Order: `delta_list_position` the order run (the raising job's last);
+`delta_file_ranges_at` the tables' order; `run_each_costed` the sets' order. An error one job raised answers that
+job's cost alone; an error with no job behind it answers `()`. `job_cost(error)` keeps its meaning: the raising job's
+cost, None when no job raised it (a log walk that failed after the jobs ran). `process_workers.with_job_costs` sets
+it, in the serving process, as `with_job_cost` does. The costs cross a process with the error (pickled with it).
+
+**Changed:** `delta_file_ranges_at` lets every table's read end before it raises, then raises the first error in the
+tables' order (as `run_each_costed` does); before, the first error to happen was raised while the other tables'
+reads ran on unawaited.
+
+### core tests: a failed file-set write is made to fail by a refusal the writer still makes
+
+**Fixed (tests only):** three tests made the writer's job fail with a key both written and deleted in one version,
+a refusal the prefix clears removed on purpose (a version applies clears, then deletes, then upserts, so the key
+ends written). They now fail the job in the worker with a cleared prefix holding a null (`ValueError`, "a cleared
+prefix holds a null", `file_set_files._cleared`), and still assert what they protect: a failed write lets its lent
+result go (`test_file_sets_lent`), releases its hand-off (`test_file_sets_cancel`) and lists no positions
+(`test_file_set_positions`). New: `test_a_key_both_deleted_and_written_in_one_version_ends_written`
+(`test_file_sets.py`), the rule itself, on the delta and on a full rebuilt by merge.
+
+### core: the file-set write and the delta list reads answer their worker jobs' costs
+
+**Fixed:** `FileSetWriter.write_version` (and `write_full`, `write_first`), `delta_list.delta_file_ranges_at` and
+`delta_list.delta_list_position` ran their jobs on the caller's `ProcessWorkers` and dropped each job's `JobCost`: a
+consumer could not account for its write stage or its list reads (reports' `update_costs` said the write stage "not
+reported", `UpdateCosts.write_cost` None).
+
+**New**, one pattern: the call's result type carries `costs: tuple[JobCost, ...]`, one per worker job the call ran, in
+the order run, measured in the worker (`ProcessWorkers.run_costed`). It is not part of the answer's equality
+(`compare=False`) and changes no other field. What the reports consumer reads:
+
+- write stage: `FileSetVersion.costs`, on the record `write_version` answers: one cost, the writer's job (a version
+  already written, answered as it stands, still one: its job read it). A record read back (`record`, `record_at`)
+  carries `()`.
+- list reads: `DeltaListRange.costs` on each range `delta_file_ranges_at` answers: one for a range the list was read
+  for (`no_list` included), `()` for one answered with no job (an empty range, a restore's bridge refused);
+  `DeltaListRange.held.costs` is `()`, counted once on the answer that read it, as `blocks_read` is.
+  `DeltaListAt.costs` on `delta_list_position`: three for a position found by halving (newest block, floor, halving),
+  two with no list, one for every other answer (before the list, a list holding no entry yet, past its newest entry).
+
+**Errors:** a call whose job raises raises that error, its job's cost on it (`process_workers.job_cost(error)`).
+A multi-job call that raises carries every job's cost it ran (`process_workers.job_costs(error)`: the entry above).
+
+**Not double counted:** the pool's `threetears_worker_job_*` metrics count each job once, in `run_costed`, as before
+(`run` answers through it); the costs on the result are the same measures handed on.
+
+**Changed for test stubs:** these calls now call `ProcessWorkers.run_costed`. A `ProcessWorkers` subclass that
+overrides only `run` to intercept jobs no longer sees them; override `run_costed` (`run` goes through it).
+
+### core: a worker job reports what it cost, measured in the worker
+
+**New:** every job run on `ProcessWorkers` or `SharedArrowPool` is measured in its worker around the job and sends a
+`process_workers.JobCost` back with its answer, in the same message (a five-element plain tuple; no extra round trip).
+A consumer reads:
+
+- `JobResult.cost` (`SharedArrowPool.run`): always set.
+- `ProcessWorkers.run_costed(job, *args, inline=False)` -> `(answer, JobCost)` and
+  `ProcessWorkers.run_each_costed(job, argument_sets)` -> `[(answer, JobCost), ...]`. `run` and `run_each` still
+  return answers only, and measure and count the same.
+- `process_workers.job_cost(error)` -> the `JobCost` of the job that raised `error` (both pools, worker or inline);
+  None for an error no job raised. A worker that died (`BrokenProcessPool`) sends no cost.
+
+`JobCost` fields: `cpu_seconds` (user + system of the worker process during the job, every thread: `process_time`),
+`wall_seconds` (inside the worker), `memory` (a `MemoryMeasure`), `start_bytes`, `peak_bytes`, and the property
+`added_bytes` (peak less start). The peak is a high-water mark reset as each job starts, so a reused worker's job never
+reports an earlier job's peak:
+
+- Linux: `/proc/self/clear_refs` `5`, then `VmHWM` (`MemoryMeasure.RESIDENT_HIGH_WATER`). Resident memory: the shared
+  Arrow store's mapped pages the job touches for the first time in its worker count in it (a 40 MiB `/dev/shm` read
+  adds 40 MiB).
+- macOS: `proc_reset_footprint_interval`, then `proc_pid_rusage` `ri_interval_max_phys_footprint`
+  (`MemoryMeasure.FOOTPRINT_HIGH_WATER`): the process's own dirty and compressed memory.
+- Elsewhere, a refused reset, or an `inline` job: `MemoryMeasure.NOT_MEASURED`, with the bytes None (never 0). An inline
+  job's CPU is its thread's (`thread_time`).
+
+Measuring costs 18 microseconds a job on Linux and 3 on macOS (10,000 runs each).
+
+**New metrics** (the serving process, by `pool` and `job`, the job's module and qualified name):
+`threetears_worker_jobs_total` (also by `memory`), `threetears_worker_job_cpu_seconds_total`,
+`threetears_worker_job_wall_seconds_total`, `threetears_worker_job_peak_added_bytes_total` (measured jobs only), and the
+gauge `threetears_worker_job_peak_bytes` (the last measured job's peak).
+
+**Changed:** `JobResult` has a required `cost` field: code that builds a `JobResult` itself passes one (reports'
+`update_costs.MeasuringPool` does; it can read `JobResult.cost` in place of its own `measured_job`).
+`ProcessWorkers.run_each` lets every run end before it raises the first error in the sets' order (it raised at the first
+error to arrive before); a worker job's error is sent back as part of its answer, its worker traceback still its
+`__cause__`.
+
+### core: no copy part is published unmarked; a null key is refused, a key named twice keeps its newest row
+
+**Fixed:** a copy's writers could still publish a part that did not say it is in key order
+(`arrow_keys.KEY_ORDER_MARK`), and every keyed read of its table (`keyed_reads_job`, `KeyedRead`,
+`keyed_version_rows`, `keyed_version_prefix_rows`) refused it: the reports pod's cut could not advance that table, its
+keys in effect unknown (study of unknown keys, 2026-12-02, cause 8). Nothing repaired such a part until a later change
+happened to rewrite it, and no read was retried. Two inputs did it:
+
+- a null in a key column (a change's row, a full's part, a tier): the apply, the tier merges, the packing and the
+  re-cut wrote the part as it was, saying nothing;
+- rows naming one key twice in a part being written: the apply wrote it as it was, saying nothing; a tier merge
+  whose group named a key twice (in one tier, or in two) wrote it unordered (a `log.warning`).
+
+Now every part written passes one gate before it is written: a null in a key is refused, and a key named twice keeps
+its newest row, so every part published is in key order, each key once, and marked.
+
+**New:** `arrow_keys.NullKeyError` (a `ValueError`; pickles whole, so it crosses the apply worker as itself): the
+table, the key column, the part and the rows holding a null. Raised by the apply (`_Result.write`: every part a
+change, a whole load, a reload, a let-go or a locator writes), the tier merges, the packing and the re-cut, before
+anything is written: nothing is published. It is a defect in the data or the table's schema (a key column the source
+lets be null); the message says to fix the data or declare the column NOT NULL.
+
+**Newest wins** by the rule a change's upsert already settles by (`shared_copy._settled`: each key's last page wins,
+`arrow_keys.last_rows`), over the rows oldest first: a tier merge reads its group in run order (a tier's name ascends
+by its first run), each part's rows in its own order; the apply reads a part's held rows kept, then the change's.
+The merged part is still ordered by `arrow_keys.merged_order` (the older rows taken out of its order), never sorted.
+`Applied.superseded` and `Merged.superseded` (new) count the rows a later row of their key replaced: 0 for every part
+a well-formed copy writes. A change naming a key twice is settled before any part is written, as before.
+
+**Cost:** nothing on the path every write takes: the null check reads each key column's null count, no value. The
+newest-wins hash runs only when a part's order judgement already failed (a part naming a key twice), and only over
+that part or that merge group. At 1,000,000 rows over 51 parts a 5-row change whose pages name one key twice compares
+at most `2 * 5 * (ceil(log2(19,608 + 1)) + 4) * width` key values, writes only the parts its keys land in (and,
+located, their locator parts), and supersedes 0
+(`test_five_keys_one_named_twice_keep_its_newest_row_at_the_changes_cost`).
+
+**Read-time repair: none built, none reachable.** After this no writer publishes an unmarked part, and a store opened
+by a new process names no version current (`SharedArrowStore.__init__`;
+`test_a_restarted_store_names_nothing_current_and_the_copy_starts_on_marked_parts`), so a version an older writer wrote
+is never read. The repair that remains is a writer's over a held part found without the mark (a locator part before
+an apply, a tier before a merge, a part a change rewrites).
+
+**Consumers:** none required. A copy whose source holds a null in a key column now stops its apply loudly
+(`NullKeyError`) where before it published a part every keyed read refused. `PartNotInKeyOrderError` and
+`MisshapenTableError` still answer a keyed read's refusal per table.
+
+**Upgrade:** none. No stored form changes.
+
+### core: a table's delta list is begun before its first full
+
+**Fixed:** `list_not_started` is told from `no_list` by whether `<root>/<table>/records/` exists, and only the
+writer's first list block made it. A table's first full (a new volume, a table opted in, a table first written after the
+start) or a full moved onto a restored log could be published before that block, so a token-only reader asking in
+between was answered `no_list`: final, the keys unknown, a reload cause, for a table its writer does list.
+
+**New:** `delta_list.begin_delta_list_job(root, tables)` makes each table's `records/` directory and flushes its entry;
+no block. The writer calls it at its start for every table it folds, before it rebuilds or recovers anything, and the
+rebuild's and the recovery's worker jobs call it before they write a part or publish their manifest. An absent
+directory now means no writer ever folded the table. A crash between the begin and the publish leaves the directory and
+no new full; the next start publishes as any start does, a recovery by key. One existence check a table a call; a
+directory made only where absent.
+
+**Unchanged for readers:** only the directory is made. A reader built before `list_not_started` looks for block 0 of
+its incarnation and answers `no_list` without it, as before, so no upgrade order is owed. A table no writer folds still
+answers `no_list`.
+
+**Fixed:** `delta_list_position` raised `DeltaListMismatchError` for a token at the start of a list that holds no entry
+yet (a list begun at the table's generation, the token its full holds). It now answers position 0, and the reader reads
+the next record from there.
+
+### core: a delta list its writer has not begun is a wait, `LIST_NOT_STARTED`
+
+**Fixed:** `no_list` covered two cases. A table no writer has ever listed has no durable list and never will (final).
+A table whose writer keeps lists, under a log incarnation whose list the writer's first round has not written yet
+(a full's cut made before that round, holding a token alone), will have one at the writer's next round (passing).
+Consumers had to take both as final: the keys unknown, a reload cause.
+
+**New:** `epoch_change.LIST_NOT_STARTED` (`"list_not_started"`), exported beside `LOG_RESTORING`, `OWED_WAIT` and
+`UNCONFIRMED_WAIT`. `delta_list.delta_file_ranges_at` and `delta_list.delta_list_position` answer it in place of
+`no_list` when the table's list directory (`<root>/<table>/records/`) exists: the writer makes it at the first block
+it writes of the table and never removes it. One existence check by name, only when the incarnation's list is absent.
+`delta_range_keys` answers it `wait`. A consumer adds it to its passing reasons: the cut waits where it stands, nothing
+read, and the next pass reads the range once the writer has begun the list. `no_list` is now only the final case.
+
+### core: a delta list range cut short keeps what it read
+
+**Fixed:** `delta_list.delta_file_ranges_at` answered a range that stopped past the reader's position (the log's tail
+not holding a record yet, `record_missing`; a gap; a tail the log let go) incomplete and dropped the entries it had
+listed. A caller that passes such a wait took the keys up to the stop by reading the range again, so every wait opened
+the list's blocks twice.
+
+**New:** `DeltaListRange.held`: on such an answer, the part before the stop, complete (every record after the reader's
+position through the token before `first_missing`), with its `reached`, where the reader stands after it. A consumer
+that passes the wait takes `held.span`'s keys, advances to `held.reached`, and reads on from there next pass, in place
+of a second `delta_file_ranges_at` call. `held.blocks_read` is 0: the blocks are counted once, on the answer. None when
+complete or when nothing stands between the reader and the stop.
+
+### core: a delta file's cleared prefixes are typed Arrow
+
+**Changed (consumers act):** `delta_files.read_delta_key_rows(...).prefixes` (`DeltaKeyRows.prefixes`) was a
+`tuple[dict[str, str], ...]` (each prefix's key columns and their values as text, `{}` the empty prefix). It is now a
+`pyarrow.Table` of the declared `arrow_keys.prefix_table_schema`: one row a prefix in the file's order, each key column
+in key order typed as the file holds it (as `rows` types it; nullable, null past the prefix's width), then
+`arrow_keys.PREFIX_WIDTH` (`_3tears_prefix_width`, `int32`, never null: how many leading key columns the prefix names;
+0 the empty prefix, a reset's clear of the whole table). No row when the file clears none. `DeltaKeyRows.clears_table`
+(new) says a width-0 prefix is among them. `read_delta_table(...).prefixes` (`DeltaTable.prefixes`) is the same table.
+`DeltaKeys.prefixes` (`read_delta_file_keys`: the registry's and the copy follower's heard keys, which are text beside
+the epoch records' text prefixes) is unchanged.
+
+**New:** `arrow_keys.PREFIX_WIDTH`, `arrow_keys.prefix_table_schema`, `arrow_keys.prefix_widths` (the table split one
+a width, each of its width's leading key columns alone: the form a range read takes), `delta_files.file_prefixes` (a
+file's schema's cleared prefixes, typed). `FileSetWriter.write_version(cleared=)` takes such a table whole (several
+widths, split inside), and a range read (`rows_at_prefixes`, `checked_prefixes`, `keyed_prefix_rows`,
+`keyed_version_prefix_rows`, a prefix `KeyedRead`) takes one width's slice of it as it is; several widths or the empty
+prefix there are `KeyPrefixError`.
+
+**For the reports pod:** `moved_keys._filed_clears` gets the typed table and needs no `pa.array(list(prefixes))`; a
+group of one width is handed on to `write_version(cleared=)` as it is.
+
+**Readers moved with it:** the copy's file apply (`HeldDeltaRows.apply`), the fold (`fold_delta_tables`, a delta's
+shares, a reset's cut), the recreate's lacking-keys check, `epoch_change.delta_range_keys` (a reset's file is known by
+`clears_table`) and the tests' reference reader take the typed table. The copy and the fold hold keys as their
+`key_text` texts, so each width's prefixes are spelled by the function that spells the file's own keys and matched as
+one hash lookup a width (it was a pass over every key a prefix).
+
+**Fixed beside it:** a keys-only file's keys were made distinct with Acero's `group_by` (`test_no_acero_tables`
+failed on it); now `arrow_keys.distinct_keys`.
+
+**Upgrade:** none. The bytes on disk are unchanged: the file's metadata still names each prefix as its key columns'
+texts (format `4`), so every reader built before reads every file written since and the reverse
+(`test_the_keys_read_answers_cleared_prefixes_as_typed_arrow_of_their_widths` pins the bytes).
+
+### core: a keyed read answers which part holds a locator value
+
+**New:** `shared_copy.KeyedRead(..., located=True)`: a read inside one `keyed_reads_job` whose keys are values of the
+rule's locator column (a key column naming one scope value, for a table keyed without its scope column). Each value's
+part is answered from the version's locator index (its `__located__` parts) alone: `{name}.rows` one row a value the
+copy holds, in the order asked (the locator column as asked, `part` the part holding its rows, `scope` the scope value
+that part holds, null for a hashed part name); `{name}.absent` the values the copy never held, the locator column
+typed as asked. It runs beside the job's other reads and before its step: no extra worker trip, no bytes from the
+serving process. Refused at `KeyedRead` for a rule with no locator, or with `prefix=True`.
+
+**Cost** (`test_keyed_reads_job`, 1,000,000 rows, 25,000 races over 51 states, 5 races asked): 5 locator entries
+taken (`KeyedCounts.entries`, new), 0 data parts mapped, 0 data rows taken, 0 key values compared, no L3. The locator
+values compared (`KeyedCounts.located`) are at most `ceil(log2(rows + 1)) + 1` a value a locator part searched, a
+value no longer searched once found (320 measured for the 5; bound 2,550).
+
+**Why:** the reports pod files a clear of one race under its state's cut. When the change wrote nothing back under
+the race, no key of the range said its state, and it wrote the clear into every cut (about 53 files). The copy's
+locator still places the race; this read answers it by key.
+
+**Upgrade:** none. No stored form changes.
+
+### core: a class and its TableSchema declare one tenancy
+
+**Fixed:** a collection class's tenancy keys its live writes and its pod's reader (`PodTenants.keys_for`); its
+`TableSchema`'s tenancy is what the table's restore declaration records (`TableSchema._restore_comment`, read back by
+`table_restore._tenancy`), which the log restore and lost-write recovery key its changes by. The class already reads
+the schema's when it names none. A class that named its own could split the two: `TENANT_BY_SCHEMA` on the class over
+an epoch table whose schema names none would be restored on `_all` and read under `s-<schema>`. None exists today.
+
+**New:** `exceptions.SplitTenancyError` (a `TypeError`), raised at class definition, with how to fix it, when:
+
+- the class names a tenancy its `TableSchema` contradicts (kind or tenant column), with or without an epoch;
+- the schema carries an epoch and names none, and the class names one whose reader never reads `_all`
+  (`owner_reads`): `TENANT_BY_SCHEMA`.
+
+Not refused: a class-only `no_tenant` or tenant column over such a table (its reader reads `_all` too: the hub's
+platform tables, 3tears' `acl` and `datasources` tables), and a class-only tenancy over a table with no epoch (no
+restore declaration). The schema is not derived from the class: its DDL is rendered with no class (the hub creates a
+pod's tables from the SDK's `epoch_table_schema`).
+
+**Swept:** every collection class 3tears, the hub, the SDK and the reports agent import (their `threetears.collections`
+entry points): none is refused. No 3tears test class is refused.
+
+**Upgrade:** none. No stored form changes.
+
+### core: an unheard write of a table the writer does not declare goes under the key its owner reads
+
+**Fixed:** `announce_unheard_writes` (a write no collection made: a migration, a rewrite in SQL) took each table's
+tenancy from the classes the caller imported (`tenancy_of_table`). A table the caller does not declare as a class is
+"undeclared" there, so its record went on `_all`, a key a by-schema owner (`PodTenants(schema=...)`) never reads. The
+hub rewrites a pod's tables and imports none of its classes, so it kept its own copy (`announce_rewritten_tables`).
+
+**New:** `announce_unheard_writes(..., tenancies=)`: each table's declared tenancy (table -> `Tenancy`), the shape
+`advance_for_write(tenancy=)` and the hub's `announce_table_resets(tenancies=)` take. Each record is keyed by
+`record_tenant`: `s-<schema>` for a `TENANT_BY_SCHEMA` table. A table not named, or no `tenancies=`, keeps the
+classes' answer, as before.
+
+**The hub passes now:** `announce_unheard_writes(source, tables, schema=schema, tenancies=declared_tenancies(section))`
+in place of `announce_rewritten_tables` (`datasources/data_upgrade.py`), and deletes the copy from
+`datasources/table_resets.py`. `common/migration_generations.py` announces the hub's own tables, which it declares as
+classes: unchanged.
+
+Every public producer in 3tears that records a change, and where its tenancy comes from:
+
+| producer | tenancy from | a table the caller does not declare |
+| --- | --- | --- |
+| `announce_unheard_writes` | `tenancies=`, else the caller's classes | handed in (this change) |
+| `advance_for_write` | `tenancy=`, else the caller's classes | handed in (already) |
+| `BaseCollection` writes, `_record_rows`, L2-first `advance_continuing` | the collection's own class | cannot happen: the caller is the class |
+| `announce_delete_cascade` | the child table's class here | cannot happen: a table no class here switches on is not advanced (`has_write_generation`) |
+| `EpochGenerationSource.advance_with_change` | `tenant=`, the key itself | handed in (already) |
+| `lost_writes.announce_window`, `table_restore` (restore, resets, run markers) | the relation's restore declaration in the database | no class read |
+
+Readers (`EpochGenerationReader._table_tenants`) read the pod's own classes, and `epoch.generation._note_untenanted`
+only counts and says: neither keys a record.
+
+**Rolling upgrade:** a new keyword, default unchanged. No stored form changes.
+
+### core, epoch: one change of a table is one record, under the key its owner's reader reads
+
+**Fixed:** a lost-write window's records of a table that declares no tenancy, kept in a pod's own schema, went under
+`s-<schema>`, a key its owner never reads. The owner reads such a table under `_all`
+(`PodTenants(schema=...).keys_for`), and the restore (`tenant_value_sql`) and a live write (`advance_for_write`) put
+it there too. Two writers disagreed:
+
+- named rows: `_changes_of` keyed them by `epoch_reads.tenant_of_relation`, which answered `s-<schema>` for such a
+  table. The owner's reader never saw them, and they named no owed file.
+- a bracket of too many rows: `recovery_tenants` put it under `s-<schema>` and `_all`, a pair. A platform reader of
+  `*.<table>.e` (registry catch-up, a copy, `delta_range_keys`) met the change twice, and `delta_range_keys` answered
+  the `s-` record `unknown` (`no_file`), so it started again from a full.
+
+Both are now under `_all` alone: one record, the owner finds it and writes its owed file, a platform reader sees it once
+and `delta_range_keys` answers it from the file.
+
+**New:** `tenancy.record_tenant(schema, tenancy, value=None)`, the one rule for a change's key: `s-<schema>` for a schema
+table, `v-<value>` for a column table's row, `_all` for every other change. Every site calls it:
+
+| site | role | before | now |
+| --- | --- | --- | --- |
+| `PodTenants.keys_for` (so `owner_reads`) | reader | its own branches | `record_tenant` |
+| `tenancy._row_tenant` / `rows_with_tenants` | live write, column rows | `value_tenant` | `record_tenant` |
+| `generation.advance_for_write` | live write, rowless key | `schema_tenant` if a schema table | `record_tenant` |
+| `BaseCollection._record_rows` | L2-first write, schema rows | `schema_tenant` | `record_tenant` |
+| `table_restore.tenant_value_sql` | restore rows (SQL) | own branches | `record_tenant`; a column table's twin is `column_tenant_sql` |
+| `table_restore.table_resets`, `run_marker_changes` | restore and lost-write whole changes | own branches | `record_tenant` |
+| `lost_writes._changes_of` named rows | lost write | `tenant_of_relation`: `s-<schema>` for no tenancy in a pod schema | `record_tenant`: `_all` |
+| `recovery_tenants` bracket | lost write | `s-<schema>` and `_all` | removed; `record_tenant`: `_all` |
+
+**Removed (released in 0.95, no caller outside this repo):** `threetears.core.collections.recovery_tenants` and
+`epoch_reads.tenant_of_relation`. The pair existed only to cover the two rules: the hub could not tell which key a pod
+reads an undeclared table by (5a60b57dc: "a broader invalidation never misses a follower"). The relation's restore
+declaration now says it, and no reader reads the `s-` key for such a table. What stays in `epoch_reads` is a private
+access rule for keyed pages (`_asker_of_relation`): the hub's `l3.noted_keys` door pages a pod's own schema's tables
+for the pod's token `s-<schema>`, whatever key their records are under, as before.
+
+**Also fixed:** an epoch source recording a no-tenancy table's change on `_all` asked the class registry whether it
+was a schema table (`_note_untenanted`), so the recovering hub reported a tool pod's own table undeclared (ERROR,
+`threetears_undeclared_table_total`). It now asks quietly (`is_undeclared_table`) first.
+
+**Rolling upgrade (expand only; no stored form changes):**
+
+- Older writer (a hub recovering lost writes on an earlier release), any reader: it still writes the pair and the
+  `s-` named rows. Readers see them as before. The fix takes effect when the recovery holder runs this release.
+- This writer, older readers: one record under `_all`. An older pod reader reads `_all` for such a table (`keys_for`
+  is unchanged), so it now sees the named rows it missed. An older platform reader sees the change once. A reader
+  older than owed files ignores the owed fields and pages the bracket's keys from L3, as before.
+- No deployed reader reads `s-<schema>` for a table whose declaration names no tenancy. A pod reads by its class's
+  tenancy, and every class over an epoch-carrying table in 3tears, the hub, the SDK, the reports and the agent repos
+  that reads by schema declares it on its `TableSchema`, so its restore declaration says `schema`. Rollout order: any.
+
+**Known, not changed:** a class that declares `tenancy` on the class but not on its `TableSchema` writes a restore
+declaration naming none, so the restore and lost writes key it `_all` while its pod reads `s-<schema>`. None exists
+today (the hub's class-only declarations are `no_tenant` or a tenant column, all in the platform schema: their
+restored records go on `_all`, which every follower of them reads). Refused at class definition since
+(`SplitTenancyError`, above). `advance_for_write` still takes the tenancy from the classes the
+hub imported (the note below).
+
+### core, epoch: an owed file is named only under the key its owner reads
+
+**Fixed:** one change recorded under several tenant keys named an owed file under each of them. The owner writes an
+owed file only from a record its own reader finds, and that reader is `PodTenants(schema=<its schema>)`: it reads a
+table under `keys_for(<its tenancy>)`, which is `s-<schema>` for a by-schema table and `_all` for every other one. So
+the owner confirmed the file under its own key and never saw the other records. Each of those named a file nobody
+writes, and a platform reader of `*.<table>.e` (registry catch-up, a copy, `delta_range_keys`) waited on it for ever.
+The case that hit it: a lost-write window of more rows than one record names, on a table whose declaration names no
+tenancy (a tool pod's own). Its bracket goes under `s-<schema>` and `_all`, and each named a fresh owed file; the owner
+refused the `s-` record (`GenerationUnavailableError`, not under its keys). Now only the record under the owner's key
+names an owed file. A record under any other key is what it was before owed files: it names none.
+
+**New:** `tenancy.owner_reads(schema, tenancy, tenant)`: whether the owner of a table of `tenancy` in `schema` reads
+its records under `tenant`. It is `PodTenants(schema=schema).keys_for(tenancy)`, the owner's own reader, not a second
+rule. Every producer asks it:
+
+| producer | one change under several keys | now |
+| --- | --- | --- |
+| lost-write window: a bracket of too many rows (`lost_writes._changes_of`) | one record per tenant (`recovery_tenants`): a table no class declares goes under each schema holding it and `_all` | owed file named only on the owner's key (`_all` for such a table) |
+| lost-write window: named rows | a column table's rows go under each row's tenant | split into one advance per tenant (`_under_owner_key`); only the owner's (`_all`) rows owe |
+| lost-write window: a reset, a run deleted | one record, under its tenant | owes only when that tenant is the owner's key (a column table's run named by its tenant: none) |
+| migration window, its retries, the hub's cascade (`announce_window(tables=)`) | the same three paths | the same |
+| log restore (`_restored_records`) | one record per noted change, under the change's tenant | owes only under the owner's key of `NotedChange.declared` |
+| `EpochGenerationSource.advance_with_change(owed_delta_file=)` | its split of rows per tenant | refused (`ValueError`) when an owed file's rows are of more than one tenant |
+| `advance_for_write(owed_delta_file=)` (the hub's resets) | rowless under the schema's tenant or `_all`; rows of a column table per row | refused (`ValueError`) when any record would go under a key the owner of `schema` does not read; the hub's rowless resets always pass |
+
+**Consumers (the hub):** nothing to pass. The gate stays `Callable[[RestoredTable], bool]`; the key comes from the
+relation it is asked with (`relation.schema`, `relation.tenancy`). A hub that calls `advance_for_write` or
+`advance_with_change` with an owed file and rows of a column table is now refused; none does today.
+
+**Known, fixed in the section above:** the pair (a platform reader saw both records, and `delta_range_keys` answered
+the `s-` one `unknown`) and `epoch_reads.tenant_of_relation`'s `s-<schema>` for a no-tenancy table's rows: one change
+is now one record, under `_all`.
+
+**Known, not changed:** `advance_for_write` takes the tenancy from the classes the hub imported (`tenancy_of_table`),
+not the pod's: a pod table the hub does not declare is reset on `_all` even when the pod declares it by schema.
+
+**Upgrade:** none. No stored form changes; records under the owner's key are as before. The records under other keys
+no longer name an owed file. A file named that way was never written, so nothing that worked changes.
+
+### core: every reason `delta_range_keys` waits for is a named constant
+
+**New:** `epoch_change.OWED_WAIT` (`"owed"`) and `epoch_change.UNCONFIRMED_WAIT` (`"unconfirmed"`), beside
+`LOG_RESTORING`. `delta_range_keys` answered `wait` with the bare literals `"owed"` and `"unconfirmed"`, so a reader
+that tells the reasons apart (the reports' `moved_keys`: `owed` and `log_restoring` pass, `unconfirmed` stops) copied
+the strings. It now answers with the constants. A test reads the function's own source and holds every `why` of a
+`wait` answer to a constant `epoch_change` exports, so a new wait reason cannot be added without a name.
+
+**Consumers (the reports):** `moved_keys.py` imports `OWED_WAIT` for `STOPPED_OWED` / `PASSING_REASONS` and
+`UNCONFIRMED_WAIT` for `STOPPED_UNCONFIRMED` in place of its literals. The values are unchanged, so nothing breaks
+before it does.
+
+**Upgrade:** none. The strings answered are the same; nothing stored changes.
+
+### core, epoch: the owed-files gate is asked by the table's relation, never its bare name; a lost window is announced a relation at a time
+
+**Changed (unreleased API, changed outright):** `owners_write_owed` is now `Callable[[RestoredTable], bool]` on
+`announce_window`, `WriteBackstop` and `EpochGenerationSource`. It was `Callable[[str], bool]`, asked with the bare
+table name. Owners keep their tables in schemas of their own, so two owners can have a table of the same name. Under a
+bare name, one owner's "yes" made owed records for the other owner too. That owner never writes the file, and its
+readers would wait on it for ever. The gate is now asked with the relation as its restore declaration names it
+(`threetears.core.collections.table_restore.RestoredTable`: `schema`, `table`, `tenancy`). Every producer passes the
+relation it read:
+
+| producer | asked with |
+| --- | --- |
+| lost-write window (`WriteBackstop.recover_pass`, `announce_window(why="recovery")`) | each relation of the window, from `restored_tables` |
+| migration window and its retries (`WriteBackstop.announce_window`, `_retry_window`, `_retry_table`) | the same, held to the run's schema |
+| a parent's foreign-key children (the hub's cascade, `announce_window(tables=...)`) | each child relation the caller passes |
+| log restore (`EpochGenerationSource.finish_restore`) | `NotedChange.declared`, the relation `TableChanges` read the change from |
+| direct advance (`advance_with_change(owed_delta_file=, owed_kind=)`) | no gate: the caller names the file and the tenant (its schema) itself |
+
+- `NotedChange.declared: RestoredTable | None` (new field, default `None`) is the relation the change came from.
+  `table_resets`, `run_marker_changes` and `TableChanges` set it on every change. If a change names no relation, no
+  owner is asked about it and its record names no owed file.
+- Each gate serves one database (the backstop's pool, the source's `database`), so the database is the gate's own
+  binding and is not passed to it.
+
+**Fixed:** `announce_window` merged same-named tables from different schemas into one announcement.
+`_switched_tables` groups relations by bare name. `_announce_table_window` then read every relation of that name
+in one `_changes_of`. It recorded every schema's rows as one advance with one owed file name, so `advance_with_change`
+split that advance into per-tenant records that shared the file and its `part` count across owners' keys. Neither owner,
+reading its own key, could find the whole change. Also, when one relation held more rows than one record can name,
+the read stopped there: the next schema's run deleted, or its reset, in the window was never read or recorded, and
+every tenant got a keys-unknown bracket instead. A window is now read and recorded one relation at a time. Each
+relation's rows, whole changes, brackets and owed files are its own; tenants come from that relation alone.
+Non-owed records under each tenant key are the same as before: rows were already split by tenant. A schema whose
+rows fit in one record now gets them named rather than bracketed. One known cost: a table no class declares
+(trigger-only), found in several schemas with too many rows in more than one, gets one `_all` bracket per such schema
+where it got one before.
+
+**Consumers (the hub):** pass `Callable[[RestoredTable], bool]` to `generation_source_for(owners_write_owed=)` /
+`wire_generation_source(owners_write_owed=)` (into `EpochGenerationSource` and `CascadingEpochGenerationSource`, whose
+`_cascade_owed` goes to `announce_window`) and to `build_write_backstop(owners_write_owed=)`. Answer by the relation's
+schema, the owner's space (`relation.schema`), the same flag `writes_owed_files` the hub's own resets already use per
+schema. Tests that built `NotedChange` for an owed restore now name `declared=`.
+
+**Upgrade:** no stored form changes; the records written are the ones described above. This API is not released yet.
+
+### core, epoch: a reader of a lost log is carried onto the restored log's delta list; while it is restored it waits
+
+**New:** `EpochLogExtent.continues` has a third answer, `LogRestoring(lost=...)` (typed, in `epoch_change`): the log
+is still being restored from `lost` (declared, its label not landed). It answered `None` there, the same as for a log
+that continues nothing, so a reader could not tell a wait from a log that will never bridge it (study of unknown keys,
+2026-12-02, cause 5). Read from the state's `restoring` field the keeper already writes; one `STREAM.INFO`, no record.
+
+**New:** the durable list's range read (`delta_list.delta_file_ranges_at`) carries a reader across a restore. A reader
+at `lost:seq` whose copy position is under the restored log, with the label naming `lost` and `covered_from` at or
+before `seq`, stands just before the new list's first entry (`{new}:0`, position 0) and reads on as any reader:
+every restored record, each naming its owed keys file. It was `incomplete`, reason `incarnation`, and every reader
+reloaded the table. While the log is being restored from the reader's, the answer is `incomplete` with reason
+`LOG_RESTORING` (`"log_restoring"`), and `delta_range_keys` answers it `wait` (why `log_restoring`), never unknown. A
+mark older than `covered_from`, another log's restore, or a label vouching for none is still `incarnation`, final. A
+restored log whose list the writer has not started yet is read from the log by key, from its start, as any list not
+reached yet. Cost: one read of the log's state; nothing of the lost log's list is opened (counted at a lost position of
+1,000,000 with five restored records: five records read, one block of the new list or one walk of the log by key).
+
+- `CollectionRegistry` treats `LogRestoring` as it treated `None` there: the follower is `replaced` until the label
+  lands, as before.
+- Consumers: a caller of `continues` that tested `is None` for "not carried over" now also gets `LogRestoring` there;
+  test `isinstance(answer, tuple)` for a lineage. A reader of `delta_file_ranges_at` that treats only `record_missing`
+  as passing (reports' `update_files`) should treat `LOG_RESTORING` as a wait too; until it does, it reads the range as
+  final, which is what it read before (`incarnation`).
+
+**Upgrade (expand only, nothing written):** the bridge is the log's own label, read when asked; no list entry, block or
+record changes, so a list written by an older writer, and a log restored by an older keeper (the same `restoring`,
+`continues` and `covered_from` metadata), read the same way. An older reader keeps answering `incarnation` across a
+restore, as before. Migrate: readers adopt the new answer as they take this release; there is no contract step.
+
+Not built, a design choice open: holding quiet-time cleanup's floor below the oldest unconfirmed owed bracket, which
+would make an owed `keys` file's `recreated_partial` unreachable. Open: where the set of unconfirmed owed brackets is
+kept so the floor's owner (the hub's keeper and broker) reads its oldest by key, and how an owner's confirmation, made
+in its own pod, releases it.
+
+### core, epoch: a record may name a file its table's owner owes; the owner writes it by key, every reader waits then applies
+
+**New:** a record may name an OWED delta file: one its table's owning writer still has to write, with a declared kind
+saying what it holds. `cleared`: the table was emptied and the change wrote nothing (a reset), so the file is the clear
+alone. `keys`: a keys-only file of the keys the record itself describes (the rows it lists, or every key stamped in its
+bracket `[s_min, s_max]`), after the clears of the prefixes it names (the empty prefix for a reset). Why: study of
+resets the hub makes itself (2026-12-02), option (c); study of unknown keys, causes 2, 5 and 6. Some records are
+written by a process that cannot write the table's file (no access to the owner's volume, no knowledge of its typed
+columns): the platform's own table resets, lost-write recovery, a restore of the log after a loss. Each wrote a
+file-less record, and every reader reloaded or rebuilt the table.
+
+- Stored as `owed_delta_file` and `owed_kind` (`advance_recording(owed_delta_file=, owed_kind=)`,
+  `advance_for_write(...)`, `epoch_change_body(...)`, `EpochGenerationSource.advance_with_change(...)`, on every
+  record of a change too large for one), never beside another file. Read as `EpochChange.delta_file` with
+  `delta_file_unconfirmed` set and `EpochChange.delta_file_owed` the kind; a `keys` file is read keys-only
+  (`delta_file_keys_only`). Public: `OwedKind`, `OWED_CLEARED`, `OWED_KEYS`, `owed_delta_file_name`.
+- `DeltaFileRecord.owed`; `delta_range_keys` answers `wait` with why `owed` until the owner's file reads confirmed,
+  then known as for any file.
+- The durable list's entry carries the kind (`"owed"` on disk, only on such an entry; `DeltaListEntry.owed`). Its
+  `unconfirmed` is true, so an older list reader waits on it as on any unconfirmed file; the confirmation is the file's
+  own mark.
+
+**New:** the owner writes it: `DeltaRecreator.confirm_owed(table, record)`, and a copy's or a reader's ask for the
+file reaches the same write (one flight a file). From the record alone, marked confirmed, never a whole read:
+
+- `cleared`: the clear alone, reading nothing (0 L3 statements).
+- `keys` of listed keys: every record of the change (one too large for one record is several, found by their parts),
+  reading nothing; a change whose records are not all appended yet is answered `pending`, never written partial.
+- `keys` of a bracket: the restore index's range read the lost-file rebuild uses (`_bracket_keys`). Counted at
+  1,000,000 rows over 50 scopes: a 5-row change reads exactly 5 rows of the table, every statement judged keyed.
+- Past the log, from the durable list's entry: a `cleared` entry, and a `keys` entry known by its bracket. One of
+  listed keys or a load's prefixes is `keys_not_listed` (the list keeps neither).
+- Idempotent (a file reading confirmed is `present`). Two writers racing (a lease handed over mid-write) each write
+  through a temporary name of their own (`write_table_file(racing=True)`) renamed into place: a reader sees no file
+  or one whole one, either correct.
+- The fold is told: a `cleared` file as any confirmed file (folded as the reset it is); a `keys` file through
+  `keys_confirmed` (its keys' rows read from L3 by key).
+
+**Bound, stated:** a bracket is exact only while quiet-time cleanup removed nothing in it. Cleanup removes, below its
+floor F (the oldest record the log holds), superseded versions and gone markers with their key's older versions, so a
+key deleted in the bracket whose marker cleanup removed comes back from no read. That can happen exactly when F passed
+the bracket's `s_min` before the owner read it (the record left the log unconfirmed, or the bracket predates the log's
+oldest record). The owner reads F first; above `s_min`, or not readable, the file is written marked partial
+(`recreated_partial`) and a keys reader treats the table's keys as unknown. Not built here: holding cleanup's floor
+below the oldest unconfirmed owed bracket (the keeper's), which would close it.
+
+**New:** every reader waits, then applies; nothing reloads or rebuilds for an owed record.
+
+- Registry catch-up: an owed reset whose file is not written yet stops the walk there (`OWED_FILE_WAIT`, behind
+  reason `owed_file`), keeping what the cache holds (the change before it, complete), and the next pass applies it
+  once the file reads confirmed. `apply_epoch_change` never drops a table for an owed reset not yet written. With no
+  delta volume mounted the record applies as before. Owed rows and keys-only owed records apply through the paths
+  they already had (row messages; a copy asks the owner for a file it lacks).
+- The fold: `DeltaFolds.confirm_owed_by(confirmer)` (a `DeltaRecreator`) has the writer write
+  each owed file its walks meet: the start walk (`_relearn`) and the durable list's walk while running
+  (`_advance_list`). Both are the existing keyed `changes_after` reads of the table's records from the full's floor
+  or the list's head, so finding owed records adds no log read; each owed file costs one footer open to see it is
+  unwritten. An owed reset is folded from its file, never started fresh; an owed `keys` file is recovered by key
+  (`keys_only_file`). With no confirmer the table is set aside holding its data, never rebuilt, and folds once
+  the owner's file is written (`DeltaFolds.keys_confirmed` for a keys file).
+
+**New:** the producers in 3tears name owed files, each gated per table on its owner's declaration
+(`owners_write_owed: Callable[[RestoredTable], bool] | None`, asked by relation, see the section above; default
+`None`: today's records). `owed_delta_file_name(table)`
+mints a fresh name (`<table>/owed-<hex>.arrow`).
+
+- Lost writes (`announce_window(owners_write_owed=)`, `WriteBackstop(owners_write_owed=)`): each advance names an
+  owed file: named rows and a run deleted (its prefixes) a `keys` file, a reset `cleared`, a window of too many rows a
+  `keys` file of the window's bracket (`epoch_range` of it as `s_min`/`s_max`). Whole changes are recorded first so
+  a row written after a reset in the window is kept. A dead writer's whole change naming an owed file is no longer
+  counted as a whole reload (`collection_whole_reloads_total{why="lost_writes"}`): every copy applies the file.
+- The log restore (`EpochGenerationSource(owners_write_owed=)`): a reset whose marker says reset owes `cleared`; a
+  load's or run's prefixes, and every record of rows, a `keys` file of its own (a restored record has no parts, so
+  its file holds its keys alone). The keeper worker's bodies get the two fields spliced in before their closing
+  brace, a copy of the bytes, never decoded. The plain whole table (notes naming no reach) still names nothing.
+- Not built: the incarnation bridge into the delta list's first block. `EpochLogExtent.continues` answers `None`
+  both for a log that continues nothing and for one still being restored (not labelled yet), so the list's first
+  block, written once, cannot tell whether to wait for a bridge; it needs a third answer (restoring) or a bridge
+  kept beside the block and written once the label lands.
+
+**Upgrade (expand only):** an older reader ignores both fields and reads the record as before (a reset naming no file,
+keys unknown, or its rows): it never waits on, or opens, a file not yet written. An older source is handed neither
+and records the change naming no file.
+
+### core, epoch: a keys-only change file, so a change known only by its keys names a file
+
+**New:** a keys-only delta file: the keys a change moved, and the prefixes it cleared, without their rows ("these keys
+changed; read them"). The existing format with one mark (`threetears.delta.keys_only`), not a second format: the key
+columns typed as the table's, each key once in key order, the two marker columns (every row written, setting no
+column). Public: `delta_files.is_keys_only(metadata)`, `refuse_keys_only(path, metadata)`. The builder
+(`_build_keys_file_table`, `_write_keys_file`) and its refusal (`_KeysOnlyRefusedError`, a `ValueError`) stay private
+until lost-write recovery and the log restore call them. Why: study of unknown keys (2026-12-02), causes 5 and 6. Lost-write recovery and a log
+restore know which keys a change moved, not its rows, so their records named no file and every reader following by
+key met "keys unknown" there.
+
+**New:** a record names such a file under its own field, `keys_delta_file` (`advance_recording(keys_delta_file=)`,
+`epoch_change_body(keys_delta_file=)`, `EpochGenerationSource.advance_with_change(keys_delta_file=)`), read back as
+`EpochChange.delta_file` with `EpochChange.delta_file_keys_only` set; never beside another file.
+`DeltaFileRecord.keys_only`, `DeltaKeys.keys_only`, `DeltaKeyRows.keys_only`; the durable list's entry carries the mark
+(only where true: every other entry keeps its twelve fields).
+
+Every consumer of change files:
+
+- A reader taking keys (`read_delta_file_keys`, `read_delta_key_rows`, `delta_range_keys`): the keys are known, as from
+  any file. Its delete flags are all false, which is no verdict: the reader decides upsert or delete from each key's
+  current row, so keys named that did not change (a lost write's window names every key stamped in it) are read again
+  harmlessly. A table keyed without its state: the file holds no state column, so `read_delta_key_rows` answers it
+  null and `state_unknown` true for every key (the reader files it under every state).
+- A reader taking rows: `read_delta_table` refuses the file (`_KeysOnlyRefusedError`, loud, never a wait), so no copy
+  or fold applies its null columns.
+- The copy follower: a keys-only epoch's keys are read from L3 by key, through the keyed read every file-less epoch
+  already takes (`_rows_from_l3`, `read_keyed_arrow` with the key's columns bound as Arrow arrays): found upserted,
+  absent deleted. One statement a page of 999 keys: 5 keys are 1 statement of at most 5 rows, 100,000 keys are 101
+  statements of at most 100,000 rows; never the table. Counted `copy_follower_delta_file_fallback_keys_total{why=
+  "keys_only_file"}`.
+- The fold: a restarted writer re-learning a record naming a keys-only file owes the table a recovery by key
+  (`delta_fold_recoveries_total{why="keys_only_file"}`): decision 28's path reads the keys its leftover files name and
+  their current rows from L3 by key (one keyed statement a page), a key gone from L3 a delete marker. A round meeting a
+  keys-only file refuses it (`refuse_keys_only`). A key gone from L3 of a table keyed without its state that no other
+  leftover file places is refused by the recovery as before (decision 27) and retried.
+- The registry and caches without a copy: told the file's keys as for any file (unchanged code: it reads keys only).
+
+**Upgrade (expand only):** an older reader ignores `keys_delta_file` and reads the record as before (keys unknown, or
+the whole table): it never opens the file. An older source records the change naming no file. An older reader of the
+durable list reads a keys-only entry as a file it takes keys from.
+
+**Fixed:** `tests/unit/collections/keyed_steps.py` and `test_keyed_reads_job.py` typecheck (pyarrow's
+`import-untyped`, as their siblings).
+
+**Consumers:** none required. Nothing writes a keys-only file yet in this section; lost-write recovery and the log
+restore are next.
+
+### core: a keyed read of many tables in one worker job, its keys lent where they are, a step after the read
+
+**New:** `shared_copy.keyed_reads_job(context, root, version, reads, lent=(), step=None)`: several tables' keyed
+reads in one pool job, each a `KeyedRead` (its rule, the given table holding its keys, `prefix=True` for a range read
+by prefix, `columns`, `casts`, `key_columns`), answered per table in `KeyedReads.answers` (`KeyedAnswer`: its
+counts, its result tables `{name}.rows`, `{name}.absent`, `{name}.runs`, or its refusal). A table's
+`PartNotInKeyOrderError`, `MisshapenTableError` or `KeyPrefixError` is that table's answer, as itself; the job's other
+tables are read on. The keys come handed (`tables=`, one hand-off for every table) or lent from an earlier job's
+result (`MappedSegment.lend`, no copy): the lender stays open until the job's `pool.run` returns, and one closed
+before the worker maps it is `shared_arrow.SegmentGoneError` (a `LookupError`), the pool unharmed. An optional
+`KeyedStep.of(function, *args)` runs a module-level function on the found rows in the same worker (Arrow in, named
+Arrow tables out, small plain arguments, found by module and name; `KeyedStepError` otherwise); its tables are then
+the job's result and `KeyedReads.step` (`StepCounts`) counts its rows in and out. `SharedArrowStore.status()` gains
+`handoff_bytes_made`: the bytes every hand-off wrote.
+
+Counted (`test_keyed_reads_job.py`): three reads (two tables by key, one by prefix) cost 3 jobs, 3 hand-offs and 3
+result slots as single jobs, 1, 1 and 1 as one job, the same answers. Keys lent from an earlier result: 0 hand-offs
+and 0 bytes handed, where handing them took 1 hand-off. A per-row step in the read's job: one job where it took two,
+and the found rows are never written to a result to be handed again.
+
+**Changed:** `SegmentTables.mapped` raises `SegmentGoneError` (a `LookupError`, as before) for a result gone before it
+was mapped.
+
+**Consumers:** none required; `keyed_rows_job` and `keyed_prefix_rows_job` answer as before. The reports pod's
+`moved_rows.py` can read a pass's tables in one job and run its trim in it (PLAN 2).
+
+### core: a reset names its delta file, so readers following by key apply it instead of starting again
+
+**Changed:** a reset of a table that opts in to delta files now owes a file like any commit. The file holds the clear,
+written as the one empty prefix (`[{}]`, in the existing prefix form), then the rows the reset's transaction wrote
+after it. The reset's epoch record names that file. A reset with no rows owes a clear-only file. Why: study of unknown
+keys (2026-12-02), cause 2. A reset's record named no file, so every reader following by key met "keys unknown" there
+and every copy reloaded the table whole.
+
+- `reset_table` (on a `CallerTransaction`) records the clear (`CallerTransaction.record_reset`) before the rows it
+  appends. `_owed_deltas` no longer drops reset tables, and it refuses a reset whose clear was not recorded.
+- `reset()` (`TRUNCATE`) saves a clear-only file before the `TRUNCATE` and names it only once the `TRUNCATE` ran. A
+  failed one names none. On the rail, `l3.truncate` carries the file in `delta_files`.
+- `delta_range_keys` answers **known** across a reset whose file says the clear. A reset naming no file still answers
+  unknown `reset`. A reset naming a file the reader did not read answers `file_unread`.
+- The registry applies a reset naming its file from that file. Its own L1 and scans drop the table by name. A copy
+  (`on_file_prefixes`) is told the clear and then the file's keys. A cache that takes no file is told the reset as
+  before. If the file cannot be had or does not say the clear, the reset is applied as before (a reload).
+- The copy follower applies the clear as a whole staged change: the parts are replaced by name, never read and never
+  enumerated. The reset's keys are then merged onto nothing. Counted in `copy_follower_resets_from_file_total`. Nothing
+  is read from L3 and no whole reload happens.
+- The fold treats a delta clearing the whole table as replacing the part by name: the part is not read, and only the
+  deltas from the clear on are folded. A restarted writer re-learns a reset naming its file like any commit; only one
+  naming no file starts the table fresh. `start_fresh(at=)` after the writer's own reset rebuilds nothing when the
+  reset's file is told or already folded (`delta_fold_rebuilds_total{outcome="from_file"}`). A file at the reset's own
+  token is no longer covered by an empty full.
+
+**Bound:** a reset's file is at most an ordinary commit file of the same rows plus 16 bytes. `[{}]` against `[]` is
+two bytes of schema metadata, written twice in the IPC file and padded to 8 each time.
+
+**New:** `TableDelta.clears_table()`, `CallerTransaction.record_reset(collection)`.
+
+**Upgrade (expand only):**
+
+- An older reader (0.96) reading a new record reads `reason: "reset"` first and reloads as before.
+- A new reader reading an older record (no file) reloads as before.
+- A record written during an upgrade, by a new pod through an older hub broker, names no file and is read as before.
+  The saved file is then an orphan for the sweep.
+
+**Not covered:**
+
+- A log restore's reset (`table_restore.table_resets`) still names no file. It has no rows of the reset's transaction
+  to write (study cause 5).
+- Lost-write recovery's whole-table changes still name no file. A recovered file would need the rows, not the keys
+  alone.
+
+**Consumers:**
+
+- The hub broker must name the file it is handed on a reset's record. It already takes `delta_files` on `l3.tx.commit`;
+  pass it through on the `table_resets` advance and on `l3.truncate`. Until then, a pod on the broker path writes reset
+  records naming no file, read as before.
+- A product calling `start_fresh(table, why="reset", at=...)` after its own `reset_table` keeps working. Once its
+  records name the file, that call rebuilds nothing.
+
+### core: a change's apply orders, matches and stamps the parts it writes at the cost of the change
+
+**Changed:** a held part a change rewrites is no longer hashed for the change's keys, sorted when a new key lands in
+it, passed over twice to prove its order, or compared column by column to keep its tokens. The change's rows are
+placed by key and spliced in (`arrow_keys.spliced_order`), so the part is in key order by construction and each
+written row is compared with its two neighbours alone; the keys it deletes or moves out are found by key
+(`arrow_keys.key_places`); a part rewritten in place keeps each column it leaves as the held column itself and says
+so to `shared_arrow.stamped(..., same=)`, which then compares nothing. A locator part a moved value leaves or lands in
+is spliced the same way (its bytes are the whole writer's, as before). A part without the order mark, or a change
+naming a null key, is rewritten as before, that part alone. Measured at 1,000,000 rows over 51 parts (located copy /
+keyed with its scope), before -> after:
+
+| | values ordered | values matched | values stamped | locator values compared |
+|---|---|---|---|---|
+| 5 keys | 1,980,422 / 1,451,030 -> 118 / 170 | 98,032 -> 15 / 0 | 117,624 / 176,448 -> 6 / 9 | 825 -> 841 |
+| 100,000 new keys among the held | 36,299,847 / 37,399,796 -> 2,324,271 / 2,324,346 | 1,000,000 -> 0 / 0 | 0 | 76,568,764 -> 2,521,337 |
+
+The bytes written are unchanged (each part rewritten is written whole: a part is one file of one record batch).
+
+**Changed:** `keyed_parts.located_values` searches 16 or more open values as one batch in value order, each locator
+part for the batch's values within its own first and last value, the shorter side searched in the longer; the copy's
+apply searches every value a likely part did not hold in one batch over the locator, where it searched each likely
+part's misses in every other part. 100,000 brand-new values: 81,465,830 values compared, 2.5 s in the worker ->
+322,313, 0.28-0.42 s (0.75-0.99 s before c37f787d1's search by key, on the same machine). 5 keys compare as before.
+
+**New:** `arrow_keys.key_places(held, keys, key, proven=)` (`KeyPlaces`: each asked key's place, whether held,
+values compared) and `arrow_keys.spliced_order(held, written, dropped, key)` (`SplicedOrder`). `Applied.ordered`,
+`Applied.matched` and `Applied.stamped` count the apply's work on the parts it writes; `shared_arrow.stamped` takes
+`same=`.
+
+**Consumers:** none required.
+
+### core, interfaces: a pool job's typed error reaches its caller as itself; ProcessWorkers takes an initializer; adopting a list position says the blocks it read
+
+**Fixed:** an error whose `__init__` takes its facts and builds its message (`keyed_parts.MisshapenTableError(rule,
+found)`, 61 classes in all) could not be rebuilt where a worker sent it: Python rebuilds an exception as
+`type(*args)`, and its `args` held only the message. Raised in a pool's worker, the serving process's result thread
+failed, the pool was broken (`BrokenProcessPool`) and replaced, and the caller never saw the refusal. Each now mixes in
+**new** `threetears.interfaces.errors.PicklesWhole`, which pickles it as its type, `args` and attributes and rebuilds it
+without calling `__init__` again, so its type, text and attributes all cross. **New:**
+`threetears.interfaces.errors.sendable_error(error)` is the one check both pools make of what a worker sends back: the
+error itself when it survives a pickle round trip as its own type, else a `RuntimeError` holding its text with its type
+named. It replaces `shared_arrow`'s own check, which proved `dumps` but never `loads`, and `ProcessWorkers` now makes it
+too (it made none). An inline job's error is raised as it is. The workspace gate
+`tests/enforcement/test_errors_cross_a_process.py` builds every exception class of core and of each package whose code
+runs pool jobs (core, geo, interfaces, langgraph, scrape, search: 173 classes), by its own `__init__`, and holds each to
+a round trip with equal type, text and `args`. `threetears.core.exceptions` re-exports `PicklesWhole`, for a
+package whose dependency pin names core but not interfaces (3tears-scrape).
+
+**New:** `ProcessWorkers(..., initializer=, initargs=)`: run once in each worker as it starts, after the worker's own
+start (priority, thread bounds, name), in the form `SharedArrowPool` takes it; its arguments are plain data, checked when
+the pool is made. For test rigs and consumers that prepare a pool's workers. Why not one pool type for the durable
+list's reads instead: `delta_list` runs plain jobs (`job(*args)`, plain data in and out, `ProcessWorkers.run`), and
+`SharedArrowPool.run` calls `job(context, *args)`, needs a store, leases a version unless told not to, and answers a
+`JobResult`; no protocol both satisfy without an adapter at every call, so the list read keeps `ProcessWorkers`.
+
+**New:** `delta_list.DeltaListAt.blocks_read`: the list blocks `delta_list_position` opened to adopt a position (the
+newest block's, and each its halving opened), counted as `DeltaListRange.blocks_read` counts them. A field with a
+default, so every caller keeps working. Over a list of 100,000 records (782 blocks), at most `1 + ceil(log2(782)) + 1`
+= 12.
+
+**Consumers:** additive. A consumer's own error class that builds its message from its facts mixes in `PicklesWhole`
+to cross a pool as itself; one that does not now arrives as a `RuntimeError` naming its type, where it broke the pool.
+The reports pod's worker-pool stages (`src/aibots_reports/pod/`) are the planned callers of `ProcessWorkers`'
+initializer and `DeltaListAt.blocks_read`.
+
+### core: a file set version can clear key prefixes, applied before its rows
+
+**New:** `FileSetWriter.write_version(..., cleared={table: [prefixes, ...]})` says that every key of a table starting
+with given values is gone: each prefix the key's first `k` columns, one a row (`arrow_keys.checked_prefixes`' form,
+any leading slice, several per table, `pyarrow.Table` or `SegmentRows`), or a table of no column for the empty prefix
+(every row of the table cleared: a reset, the change's own rows after it). A version applies its clears, then its
+deletes, then its upserts. For a change that removed a key range whose keys are no longer in the caller's copy, so no
+delete marker can name them, and repaired as that change alone, never by a new full.
+
+**Format (expand):** in a delta or bundle, before a table's rows stream, one stream per prefix width, schema metadata
+`{table, clears: "true"}`, its columns the key's first `k` columns as declared, one prefix a row, sorted, each once; the
+empty prefix is a stream of the key's columns and no row, `{table, clears: "all"}`. The rows stream is unchanged. A file with a
+clear is listed as `md` / `mb1` / `mb2` (a bundle over one is marked too; `FILE_SET_KINDS` names every kind), and a
+`live.json` or record naming a marked file is format 2. A chain with no clear is written as before (format 1, the
+same bytes but for a stream of no row, below). Bundles and a full rebuilt by merge fold clears in order: a newer file's clears remove the older
+files' rows and markers under them, the fold carries every clear before its rows, and the empty prefix holds every
+other.
+
+**Fixed:** a stream of no row (an empty table of a full, a clear-only delta's rows) is written with one batch of no
+row. Written with none, Arrow JS 17 read on past its end into the next stream, so a browser mixed the next table's
+rows into it; the SDK's reader now also splits such streams of files written before.
+
+**Changed:** a key both deleted and written in one version is written (deletes apply before upserts); before, the
+write was refused.
+
+**Old readers:** the SDK's `files.ts` from before this refuses a listing with a kind it does not know, the whole cut
+(`reportFiles` answers null), so such a page stays on the rows it is served until a newer full drops the marked file
+from the chain; a 3tears writer from before this refuses a format-2 `live.json` (`_read_json`), so it can never bundle
+or cover past a marked file. Order: the SDK's web-report (it reads `md`/`mb1`/`mb2` and applies clears) and this 3tears
+on every pod writing or serving the set, then the caller passes `cleared`; the server of the files must accept the
+three kinds (`FILE_SET_KINDS`).
+
+**Cost:** a clear's file is the version's rows plus one small stream per width: a 200-row write-back of one cleared
+group, in a cut whose other table holds 100,000 rows, is 5,888 bytes (5,496 for the same rows without the clear, 392
+for the prefix stream; the empty prefix's stream 488); the cut's full is 1.81 MB. Shared vectors
+(`packages/core/tests/unit/collections/file_set_clears_vectors.json`, the writer's bytes and the truth) are read by
+the SDK's `web-report` tests from a copy.
+
+**Consumers:** the reports pod's update files (`src/aibots_reports/pod/update_files.py`) pass `cleared`;
+`src/aibots_reports/pod/file_tools.py` serves the three marked kinds (its own `FILE_KINDS` lacks them; take
+`FILE_SET_KINDS`).
+
+### core: every row of a group, read by key from a copy's parts
+
+**New:** `arrow_keys.rows_at_prefixes(held, prefixes, key, casts=...)` finds every row whose key starts with an asked
+prefix (values for the key's first `k` columns, `k` from one to the whole key) in a part in key order, by binary
+search at both ends of the group's run: at most `k * (2 * ceil(log2(rows + 1)) + 1)` key values compared a prefix,
+`k * (ceil(log2(rows + 1)) + 1)` for one the part does not hold (`PrefixesAt`: each prefix's `start`/`stop`,
+`compared`, `runs`, `absent`, `taken`). `arrow_keys.prefix_rows` takes the runs as zero-copy slices of the part, a run
+once (a prefix asked twice takes its group once). With `k` the whole key it agrees with `rows_at_keys`. A prefix with a
+null matches no row, as a key with one does. `arrow_keys.checked_prefixes` refuses a prefix that is no leading slice
+of the key (no column, a column not the key's, a column past a gap, more columns than the key) or whose values do not
+cast to the held column (`KeyPrefixError`); a part without the order mark is refused (`PartNotInKeyOrderError`). 5
+groups of 40 rows over a 1,000,000-row part: 186 values compared, 200 rows taken.
+
+**New:** `keyed_parts.keyed_prefix_rows(parts, rule, prefixes, schema, columns=..., located=..., packs=...)` reads
+each group from the parts that can hold it, found as the exact read finds a key's: the one part of a table held whole;
+the scope's part (its pack, or for a table cut by run the tier holding the prefix's run, every tier of the scope
+without it) when the prefix holds the scope column; through the locator's parts searched by value when it holds the
+locator column but not the scope; else every part, each by binary search, never read whole. It answers `PrefixRows`:
+the rows, `runs` (which asked prefix each run of rows answers: `prefix`, `offset`, `rows`; a group over several parts
+is a run a part), the prefixes matching nothing, and `KeyedCounts`. Every part mapped is proven by its first row and a
+table not in its rule's shape is refused (`MisshapenTableError`), never answered absent. Measured at 1,000,000 rows
+over 51 parts, 5 groups of 40 rows: without the scope in the prefix, 51 parts mapped and 6,236 key values compared
+(bound 7,905); with it, 4 parts and 278; through the locator, 5 parts, 320 locator values and 138 key values.
+`shared_copy.keyed_version_prefix_rows` reads it over a published version and `shared_copy.keyed_prefix_rows_job` in
+a pool's worker (prefixes handed and rows, runs and absent prefixes answered as shared Arrow under
+`shared_copy.KEYED_PREFIX_TABLES`).
+
+**Consumers:** additive. The reports pod's calculated-tables stage (`src/aibots_reports/pod/`) is the planned caller,
+in place of filtering whole views.
+
+### core: every part a copy writes is in key order and says so; a part found without the mark is repaired alone
+
+**Changed:** a tier merge (a merge policy's, and the merge bringing a scope back under the tier bound) writes its
+merged part in key order always, whatever the key, and marks it: the tiers, each in key order, are merged by key
+(`arrow_keys.merged_order`), never written one after another and never sorted together. Before, a key whose run was not
+its first column after the scope left the merged part unmarked, and the keyed read and the apply by key then refused
+the version. Measured with a two-column key: a 1,000,000-row tier and three of 1,000 interleaved through it, 81,650 key
+values compared; ten interleaved tiers of 40,000, 4,152,594 (a sort of their 400,000 rows compares about 14.9M).
+`Merged.compared` counts them.
+
+**Changed:** a part a version holds without the order mark (written before every writer ordered its parts) is put in
+key order alone, never by reading another part or rebuilding the table: a locator part before the apply searches it by
+value (written into the change's own version, so it is repaired once), a table part the change rewrites as it is
+written, a tier as a merge reads it. `Applied.reordered` and `Merged.reordered` count the parts repaired and
+`reordered_rows` the values the repair read: one locator part's 19,608 values at 1,000,000 rows (51 parts). Every
+part an apply writes goes through the same judgement, so none is written out of key order.
+
+**New:** `arrow_keys.merged_order(parts, key)` (`MergedOrder`: the order, the key values compared, whether each key is
+held once) merges parts each in key order; `arrow_keys.states_key_order(schema, key)` is the one reading of the mark.
+The copy's parts carry `arrow_keys.KEY_ORDER_MARK` (the same bytes as `delta_files.ORDERED_METADATA`).
+
+**Consumers:** none required. A keyed read (`keyed_version_rows`) still refuses a part without the mark
+(`PartNotInKeyOrderError`); a copy whose keys are each held once, with no null in a key, no longer publishes one.
+
+### core: a lost delta file past the epoch log is rebuilt from the delta list by a keyed range read
+
+**New:** `EpochChange.s_max` is the committing transaction's highest row epoch. It sits beside `s_min` on every record
+of the commit (`epoch_change_body(s_max=)`, `advance_recording(s_max=)`, `advance_for_write(s_max=)`). On the broker
+rail the commit names it as `COMMIT_S_MAX_FIELD`, through `naming_commit_s_max` and `named_commit_s_max`. A record
+from a writer built before it reads `s_max=None`. The delta list's entries record both. `delta_list_entry_at(root,
+table, token, workers=)` reads one record's entry by name and returns a `DeltaListEntry` or a reason: `no_list`,
+`before_list`, `not_listed_yet`, `thinned`, `list_gap`, `no_record` or `not_a_token`.
+
+**Changed:** `DeltaRecreator(workers=, notes=)` answers a named ask (`DeltaRecreateRequester.named_file`) whose record
+has left the log from the list's entry alone, at any age. It reads the commit's keys from L3 by the entry's
+`[s_min, s_max]` bracket, never the whole table. A versioned table is read by each changed scope's
+`<table>_scope_epoch (scope, epoch, ...)` range, its scopes found by the scope epochs' `last_epoch` index; a stamped
+table by its `(epoch_bucket, epoch)` index. For 5 keys of a 1,000,000-row table it read 5 data rows and 2 x 51
+scope-epoch rows, one statement a scope. The file is always written `recreated_partial`, because the rebuild cannot be
+proven exact: below quiet cleanup's floor a superseded version or a cleared delete is gone, and a stamped table's
+rewrite moves rows out of the bracket. These cases read nothing from L3 and start no recovery:
+
+- an entry with no bracket, or no notes reader: `no_bracket`
+- a whole-table or unconfirmed entry: `keys_not_listed`
+- no list, a gap, or no workers: `record_not_in_log`
+
+A copy's ask past the log keeps the recovery it had.
+
+**Consumers:** additive and expand-only. The hub's broker must read the commit's `s_max` and pass it to
+`advance_for_write`; until it does, a pod's records name none and their entries answer `no_bracket`. To rebuild past
+the log, a writer passes `workers` and a `NotedKeysReader` to `DeltaRecreator`.
+
+### core: a durable delta list keeps each table's epoch records as long as its delta files
+
+**New:** `threetears.core.collections.delta_list`. The writer's fold, under the write lease, walks the epoch log by
+key from the list's last token. It writes one entry per record (position, token, file, its flags, `s_min`, `s_max`) to
+`<root>/<table>/records/<incarnation>/<K // 128>.json`, and the list numbers its own entries densely. A crash between
+a commit and its entry is mended by the next walk. Records that left the log before any walk heard them are written as
+a typed gap.
+
+`delta_file_ranges_at` reads a range after a `DeltaListPosition` up to a copy position. It opens at most
+`ceil(R / 128) + 1` blocks by name, whatever the history, then reads the log for what the list has not reached. A range
+the list holds is never `aged_out`; otherwise it answers `before_list`, `no_list`, `thinned` or `list_gap`.
+`delta_list_position` adopts a token-only position once. A deleting fold thins blocks whose files are all gone, in the
+same delete step.
+
+Also new: `DeltaListAt`, `DeltaListRange`, `DeltaListMismatchError`, `delta_list_gap`,
+`append_delta_list_job`, `delta_list_head_job` and `thin_delta_list_job`.
+
+**Consumers:** additive. A consumer further back than the log reads its range from the list.
+
+### core: a rebuilt delta file names exactly its commit's keys
+
+**Changed:** `DeltaRecreator` rebuilds a lost or unreadable delta file from every record of its commit that names it
+(a commit split over several records), found by walking the table's own records in the epoch log by key, whichever
+record was asked for; before, it rebuilt the asked record's keys alone and a later ask renamed the file over with
+another record's. `epoch_change.delta_range_keys` therefore no longer answers `unknown`/`recreated` for a rebuilt file
+(`DeltaKeyRows.recreated` is still read, as information); it answers `unknown`/`recreated_partial` for a file rebuilt
+when the log could not show where the commit's records start or end (`DeltaKeyRows.recreated_partial`,
+`write_delta_file(recreated_partial=)`).
+
+**New:** `read_delta_key_rows` answers `DeltaKeyRows.state_unknown`, one boolean a row: a delete marker whose state the
+file does not hold (a rebuilt delete of a table keyed without its state). A reader filing deletes by state sends such a
+key to every state. `DeltaRecreateRequester.named_file(table, file, token)` lets a reader that is not a copy ask the
+writer to rebuild a named file and hear `recreated`, `present`, `covered`, `pending`, `superseded`,
+`record_not_in_log` or `keys_not_listed`; it never starts a recovery of the table (a writer older than it refuses it).
+The reports pod's `src/aibots_reports/pod/moved_keys.py` is the planned caller.
+
+### core: a cache route can be granted per item as well as per scope; a reserved part for every scope
+
+**New:** `RestAffordance` takes `item_param` (the path placeholder carrying the item) and `item_node` (the namespace
+node whose children are the items a reader may be granted), declared together or not at all. The declaration
+spells the item segment reserved, `~{item}` (`http_cache.item_placeholder`), so the template alone says the route is
+granted per item; a template carrying that spelling without `item_param` is refused, and a plain `{item}` is never an
+item. Today's route matchers (the hub's and the cache Worker's) read `~{item}` as a literal, so they never serve an
+item route (fail closed). In `http_cache`: `ITEMS_CLAIM` (`"items"`), the edge token claim naming a reader's items,
+spelled by `items_claim(ids)` (sorted, each once, ids of letters, digits, `_` and `-`); `template_item_param(template)`;
+`item_admitted(path_template, path, claim)`, whether a token admits the item a path names (a template without the
+reserved spelling never reads the claim; a token without the claim opens no item route); `EVERY_SCOPE_PART` (`~~all`),
+the every-scope cut's scope part, granted by `every_scope_granted(scopes, every)` only to a reader holding every scope
+beneath the node. `gated_scope` and `split_gated_scope` accept the every-scope part as the only part after the gate
+(`~A-~~all`). The shared cases are in `packages/core/tests/unit/item_access_cases.json`, for the hub and the cache
+Worker to run too.
+
+**Consumers:** additive. A declaration without the two fields, every existing scope, route and token mean what they
+did. Item routes are served once the cache Worker and every hub replica are upgraded (either first); then pods
+register item routes; then pages move to the item addresses.
+
+### core: a change to a located table finds its locator values by key
+
+**New:** `keyed_parts.located_values(rule, keys, located)` answers each locator value's part, its locator part and row
+there, and the values compared (`LocatedValues`); the keyed read and the copy's apply share it. `Applied.located`
+counts the locator values a change's apply compared (a locator hashed whole, for a whole change, a reload's or one held
+as one part, counts each value it holds).
+
+**Changed:** a change to a split table keyed without its scope column no longer maps its locator together and hashes
+it: its keys' parts, its touched scopes, its column hooks' held rows and a let-go's parts are found by binary search
+over the locator parts (a value the change writes searched first in the scope it writes it in), and only the locator
+parts its moved values leave or land in are rewritten, each its held values minus those that left plus those that
+arrived. The files written are byte for byte the same. 5 keys at 1,000,000 rows (51 parts): 893 locator values
+compared, where 12,000,007 went through whole-locator lookups; 674 at 200,000 rows.
+
+### core: a copy's rows of a few keys read by binary search over its parts in key order
+
+**New:** `arrow_keys.rows_at_keys(held, keys, key, casts=...)` finds each asked key's row in a part in key order by
+binary search over its key columns (compound keys lexicographically; text, integer, timestamp and dictionary key
+columns), at most `asked * (ceil(log2(rows + 1)) + 1) * len(key)` key values compared (`KeysAt.compared`), and
+refuses a part that does not say it is in key order (`PartNotInKeyOrderError`, `KEY_ORDER_MARK`, the bytes of
+`delta_files.ORDERED_METADATA`). `arrow_keys.rows_taken` takes rows of the named columns alone.
+`collections.keyed_parts.keyed_rows(parts, rule, keys, schema, columns=..., locator=..., packs=...)` maps only the
+asked keys' parts (by scope, pack, locator, or a per-run table's tier by the key's run) and answers the rows, the
+absent keys and `KeyedCounts(parts_mapped, compared, taken)`; `shared_copy.keyed_version_rows` reads it over a
+published version and `shared_copy.keyed_rows_job` runs it in a pool's worker (keys handed and rows answered as
+shared Arrow under `shared_copy.KEYED_READ_TABLES`). 5 keys over a 1,000,000-row, 51-part copy map 3 parts and
+compare at most 240 key values, where `CopyQueries.lookup` hashes 1,000,000 rows. A table keyed without its scope
+column finds each key's part by binary search over its locator's parts (`keyed_rows(located=...)`, the parts mapped;
+`KeyedCounts.located` counts the values compared), never a hash of the whole locator: 5 keys at 1,000,000 rows with a
+unique locator value a row compared 1,936 locator values (at most 4,080 over 51 parts), where the hash read 1,000,000.
+
+**Changed:** every part a copy writes (a change's apply, a whole change, a full loaded as it is, a reload, a let-go,
+a pack, a re-cut, a tier merge) now says in its schema metadata whether its rows are in key order, each key once,
+judged as it is written (a tier merge from its parts' marks and the keys at their boundaries); a mark a full's part
+carried in is never passed on unjudged. A locator's parts are written in value order and marked so (a sort of the
+moved scope's own values, written only when its values moved).
+
+**Consumers:** additive. No pod holds a part written before this release: a store opened on a process start names
+nothing current (an earlier process's versions are kept only while its live workers map them, never served), so the
+copy's first version is built by its own writers from the start's checkpoint, the volume's full or L3, every part
+judged and marked. `CopyQueries.lookup` and the apply by key are unchanged. `testing.published_copy.PublishedCopy`
+takes `rules=`: a ruled table is published cut into its parts, each in key order with the mark, so a test's keyed
+read runs the real path (a table without a rule is published whole, as before, and the keyed read refuses it).
+
+### core: a file set's files carry the source positions they cover
+
+**New:** `FileSetWriter.write_full(..., reached=)` and `write_version(..., start=, reached=)` take each source's
+opaque position (source name -> text, e.g. `{incarnation}:{N}` per pipeline table; 3tears never reads into it). They
+are listed on the file's entry (a delta: `start` and `reached`; a bundle: its first delta's `start` and the version's
+`reached`; a full: `reached` only), the version's record and the live chain, so `live.json` names the newest
+`reached`; a first view's entry takes its version's `reached`. `FileSetWriter.live_positions` (and
+`file_set_files.read_live_positions`) answers them as a `FileSetPositions(start, reached)` from one read of
+`live.json`, no data file opened; `FileSetVersion.positions` and `FileSetPositions.of(entry)` type a record's and a
+file's. They are written in the same steps as the listing, so a failed or cancelled write lists none, and no data
+file's bytes change. At most 64 sources, each name and position 1 to 128 characters; a delta's `start` sources must
+each have a `reached`.
+
+**Consumers:** additive; a listing written without positions reads as not recorded (`FileSetPositions.recorded`
+False), never an error. The reports pod's `pod/cut_claims.py` reads where a cut stands from it.
+
+### core: the virtual-time event loop is public test support
+
+**New:** `threetears.core.testing.VirtualTimeLoop` and `in_virtual_time` (from the lease tests' private module): a
+selector loop whose clock skips every idle wait, for tests of code timed on the loop's clock.
+
+**Consumers:** additive; a copy (reports' `tests/pod/test_cut_claims.py`) can import it instead.
+
+### core: a file set's cut keeps an index over its versions' times, in immutable blocks
+
+**New:** as each version goes live, the file-set writer adds `{version, data_time}` to the cut's time index. Every
+128 versions fill a block, written once as `times/<first>-<last>.json` (`{format, versions: [...]}`) with its gzip
+beside it (`file_set_gzip_path(..., "times", first, last)`) and never changed; the open block's entries ride in
+`live.json`, which names the filled blocks with each one's `earliest` time. A reset's new full carries the blocks on.
+`read_live_record(..., with_times=True)` and `FileSetWriter.live(..., with_times=True)` give the index from the same
+read, and `live_files` then adds `times: {blocks: [{kind, from, to, path, earliest}], open: [{version,
+data_time}]}`. A reader finds the version live at a time from the open entries or one block's fetch, then reads
+`versions/<v>.json` for its chain: at most two fetches of immutable files, nothing listed or computed by a server.
+`FileSetWriter.record_at` stays, for tooling only.
+
+**Consumers:** additive; without `with_times`, `live_files` and the live chain are as before. A cut whose
+`live.json` predates the index starts it at its next version.
+
+### core: an edge-cacheable read may gate its scopes by a further namespace node
+
+**New:** `RestAffordance.scope_gate_node`, beside `scope_node` and `scope_qualifier_node`. Its child tool nodes are
+gates a reader must hold beside its scopes: the hub puts each gate child a reader sees in its edge token as its own
+part, `~<child>` (`threetears.core.http_cache.gate_part`, `SCOPE_GATE_MARKER`), and a tool writes the gate first in
+a URL's scope, `~s1-tn-va.3f9a1c2b7e04` (`gated_scope`; `split_gated_scope` reads one back; `SCOPE_PART_SEPARATOR`
+is the `-` that joins parts). The edge's rule (every part of a URL's scope is in the token) is unchanged, so a gated
+URL is admitted only to a reader of its gate. A gate part never reads as a state or qualifier part: `~` leads no
+namespace segment or qualifier, and a gate child is letters, digits and `_` only. Refused without a `scope_node`,
+when it is not a dotted namespace name, or when it repeats the scope or qualifier node.
+
+**Consumers:** additive; a declaration without a gate node, and a scope without a gate part, read as before.
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until
@@ -84,6 +6096,7 @@ runs a call written again with the same arguments once, and promotes nothing whe
 model again. Both are logged at WARNING.
 
 **Consumers:** nothing to change.
+
 
 ### langgraph, models: a summary backlog no longer locks a conversation out, nor its key
 
@@ -346,8 +6359,6 @@ carried none, and on the client's own refusals and transport faults). `ToolCallE
 platform code, or `UNKNOWN` for a failure that names none. A tool's own code, outside `TOOL_RESULT_ERROR_CODES`, goes in
 its `ToolResult.metadata` (for example `{"error_code": "..."}`) and the caller reads it from `ToolCallError.metadata`.
 Before, the client raised with the code and message alone, so every tool-specific failure read as `UNKNOWN`.
-
-## v0.97.0 -- 2026-12-01
 
 ### models, langgraph: a tool call the model wrote as text runs
 
@@ -952,6 +6963,1653 @@ now records a tick before it announces, so every moment after `__enter__` return
 `test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. It
 runs apart from other load (`loop_timing`), as every test that starts a `HostTicker` does. No API change.
 
+## v0.96.7 -- 2026-12-08
+
+This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
+API-growth version check is red on it.
+
+### nats: a request this process never answers no longer keeps its reply route for the life of the process
+
+**Fix:** every request a client that can hand over receives with a reply subject got an entry in its reply-route map
+(the connection a reply must leave on). The entry left only when the reply went out through a reply path or when a
+handover retired the connection. A process that never hands over kept the entries of requests it never answered. On
+the prod hub (2026-12-09, 0.96.5, up for days) the map grew so large that about 20 s of every minute went to
+rebuilding it (`with_reply_route`, up to 0.3 s a call); the registry had the same growth.
+
+- A route now also leaves when the request is handed on with its return address (`publish`/`publish_raw` with
+  `reply_to`), when a pinned publish answers it, and when the request is still waiting in a subscription's backlog as
+  the subscription is dropped.
+- A route nobody uses leaves once the request's time is up. No request carries its time limit, so the limit is the
+  client's longest request (`longest_request_seconds`, 30 s by default), the same time a handover already keeps a
+  replaced connection for replies owed across it. The map is two frozen generations turned over once a limit; a
+  route lives at least one limit and at most about two. The map now holds at most the unanswered requests of the last
+  two limits, whatever the uptime.
+- A reply sent within the limit still leaves on the connection that received the request, across a renewal or a
+  lame-duck move, as before. A reply sent after the limit, after a handover, leaves on the current connection, which
+  NATS refuses for a request received on the old one; the requester has stopped waiting by then.
+- Consumers: nothing to do.
+
+### core: a rebuild reads only the rows the fulls keep
+
+**New:** a rebuild of a feed table read every row the table holds in L3 and let the keep rule drop most of them: run
+19 read 48,247,186 rows in 1,344.9 s at a cold start, of which about 16.0M are kept (run 18 data). Now a product can
+keep a record of its keep rule's decisions in L3, and the rebuild reads that record by key and then only the kept
+runs' rows by key: about 16.0M rows plus at most about 1.1M decision rows.
+
+- **The record** (`threetears.core.collections.keep_record`): two versioned tables the product declares in its table
+  list, `keep_decisions_schema(name, *, epochs, scope_prefix)` (one row a state, table, group, model, rule, instant
+  and run; insert-only, newest wins) and `keep_cover_schema(name, *, epochs)` (one row a table and state the fill has
+  decided). `KeepRecord(decisions, cover, fill_command)` names them. Arrow schemas: `RUN_SCHEMA`, `DECISION_SCHEMA`,
+  `GROUP_SCHEMA`, `SPAN_SCHEMA`. Reads, each by key: `read_cover`, `read_decisions`, `read_heads` (each group's
+  newest decision), `read_spans` (each group's decisions inside given instant spans). Rows to write:
+  `decision_rows(runs, *, rule_version, decided_by)`, `cover_rows(...)`. `instant` is whole microseconds (BIGINT);
+  `instant_micros` converts the keep index's float seconds once. A NULL group or instant is stored as `""` and `0`:
+  build and read keys only through `encode_run_keys` and `decode_run_keys` (a real `""` group or `0` instant is
+  refused).
+- **The rule's contract** (`DeltaKeepRule`): `version` (0, the default, means no record and today's read),
+  `run_columns`, `runs_of(table, rows)`, `decide(runs)`, `kept_prefixes(kept)`; `has_records(rule)`.
+- **The rebuild's kept read:** `DeltaFolds(..., kept_record=KeepRecord(...))`. A table whose rule has `version > 0`
+  is rebuilt from its kept runs only. A state with rows whose record cannot be trusted (no cover, covered at another
+  rule version, or no kept run) makes the rebuild refuse with `KeptRecordMissingError` (attributes `table`, `state`,
+  `why`, `command`; the message names the fill command), never a whole read. It is logged at ERROR, counted
+  `delta_fold_rebuilds_total{outcome="refused"}` and tried again after the recheck wait; loads and the fill keep
+  writing. New log fields: `kept_read`, `decisions_read`, `states_read`, `prefixes_read`.
+- **The fill** (`threetears.core.collections.keep_fill`): `fill_decisions(l3, writer, record, table, *, states,
+  fill_id, page_size, workers) -> FillReport` writes the decisions for runs already in L3, state by state, by key,
+  in worker processes, then the cover rows last (the record is built beside and swapped whole). Hand-run only.
+- **Shared keyed reads:** `threetears.core.keyed.prefix_bounds.read_prefix_heads_arrow` (each prefix's last key,
+  newest version) and `read_prefix_ranges_arrow` (each prefix's rows inside its own range of the next key column),
+  at most 1,000 prefixes a statement; their statements are `threetears.interfaces.keyed.prefix_bounds`'
+  `prefix_heads_statement` and `prefix_ranges_statement`. Also
+  `threetears.core.keyed.prefix_pages.read_prefix_pages_arrow` (one key prefix's rows, narrowed to a set of a later
+  key column's values, as Arrow pages).
+
+**Consumers:** a product that gives `kept_record=` and a rule with `version > 0` declares both record tables, has
+every load write its decisions, and runs the fill once for runs already in L3. A pod that starts on an empty volume
+refuses to rebuild a record table until the fill has run. A product that gives no `kept_record` (or keeps `version`
+0) reads as before and has nothing to do.
+
+### core: the test database image is pinned; the nearest-read test names its own plan and settings
+
+**Fixed:** 3tears CI's integration job failed every run from 2026-12-08: the floating `pgvector/pgvector:pg16` tag
+moved from pgvector 0.8.7 (Debian 12) to 1.0.0 (Debian 13), and 1.0.0 turns HNSW's iterative scan on by default
+(`hnsw.iterative_scan = strict_order`), so the test's bare pool got 10 of 10 rows where it asserts fewer. The plan was
+the same `Index Scan using m_hnsw` on both. Now the test sets `hnsw.ef_search = 40` and, on its bare pool,
+`hnsw.iterative_scan = off` itself, its table has no index but the HNSW one, and each read asserts its plan walks it.
+New test support: `threetears.core.testing.fixtures.PGVECTOR_IMAGE`, `db_image`'s default, pinned by tag and digest
+(`pgvector/pgvector:1.0.0-pg16@sha256:e6d8e5e3…`); CI's `postgres` service runs the same image, held equal by an
+enforcement test. Process mode reads the Postgres major from a pinned reference. Platform pools already send
+`hnsw.iterative_scan = relaxed_order`, so production reads are unchanged on pgvector 1.0.0. Consumers: a suite that
+names `pgvector/pgvector:pg16` itself still floats; use `PGVECTOR_IMAGE`.
+
+### interfaces: a keyset page past a row binds a timestamp sort's place as a timestamp, not as text
+
+**Fixed:** quiet-time cleanup failed every pass on page 2 of a table keyed by a timestamp (reports run 20, 2026-12-08:
+`result_snapshots_by_id`, scope AK, 1,105 versions in the window), and no table after it was cleaned. The place was
+bound as text, `$n::text::timestamptz`. The rail's broker turns any ISO datetime string into a datetime, and asyncpg
+refused that for the text placeholder (an empty `DataError`, SQLSTATE 22000). Now `next_past` gives a timestamp sort's
+place as a datetime (its text parsed, as an Arrow page of the rail holds it), and `page_statement` binds a datetime
+place of a timestamp sort as `$n::<cast>`. Other places, and every place read from a cursor token
+(`keyset_page_statement`, `keyset_page`), bind as before. Consumers: nothing to do.
+
+### core: a job given after its shared Arrow worker died, unheard, runs on the replacement
+
+**Fixed:** a `SharedArrowPool` job given while its worker was dead, before the executor's thread or the pool's watch
+had heard the death, was taken by the dead pool and then failed with `BrokenProcessPool` though it never ran (3tears
+CI, 2026-12-08, one run of 14 on a loaded host). `run()` says such a job goes to the replacement; now the pool checks
+its workers' processes (their sentinels, no wait) before giving a job, retires a pool with a dead one as a heard death
+does, and the job waits for the replacement. A worker that dies after that check still fails the job given to it. New
+test support: `threetears.core.testing.unheard_deaths.UnheardDeaths` holds a generation's executor thread and watch
+from hearing a death, so a test can give a job in that gap every time. Consumers: nothing to do.
+
+### core: a copy holding several records that name no file takes them all with no outside wake
+
+**Fixed:** a copy follower's pass takes at most one change record that names no file (an older writer's, mid-roll) a
+table, and that stop asked for no next pass. A copy with two or more queued on a table stayed a change short until
+something outside woke it (reports pod tests, 2026-12-08: the writer's copy held 2 of 3 runs while its test called it
+settled). Now a take that removed a change and stopped at such a record with more of the table after it asks for the
+next pass, as a pass past its bound does. A take that removed nothing (a file waited for) still asks for none, so it
+cannot loop. No API change. Consumers: nothing to do.
+
+### core: asked states fold and publish in a round of their own, first
+
+**Fixed:** a copy's ask for some states joined the writer's next ordinary fold round and was published only at its
+end, after every due state of every other table. Run 15 (2026-12-07): lsf_feed_why_sources asked at 03:11:34, its 45
+states were folded by 03:19:58, and its full came at 03:28:22, behind lsf_projections' rewrite. Now, when copies have
+asked, the fold runs a round of only the asked states (with their shares) and publishes it, then the ordinary round of
+the due states, and the parts asked to be cut by run, right after it, before any other asked round, so a stream of asks
+never starves the due states. Asks posted during an asked round join that ordinary round. A running round is still never
+cut short; the split is by what was asked, never by time. The "delta files folded into a new full" line now says
+`asked_round`. No API change. Consumers: nothing to do.
+
+### core: an ask a published full already answers is not folded again
+
+**Fixed:** a copy past its held cap asks the writer's fold for some states at every look until it has reloaded, and its
+bar (`at`, the generation it needs them current to) stopped at the writer's `DeltaRecreator.full_of_states`, only
+logged. So an ask posted while a round folded those very states joined the next round, which rewrote them again for
+no one. Run 15 (2026-12-07): lsf_projections' 51 asked states took a 521 s round; the copy's last ask, posted 0.1 s
+before the next round began, had that round rewrite all 51 again, 473 s of its 686 s, while every other table's states
+waited. Now the bar reaches the fold (`DeltaFolds.fold_states(table, states, at=...)`), each asked state keeps the
+newest bar asked, and a round leaves out a state whose published part is past the bar, or at it with nothing of its
+table newer (a fold would not move it). Nothing is lost: a left-out ask is one a published full answers, and a copy
+whose wait it does not end asks again. An ask with no bar (the quiet fold's, the quiet pass's, a copy older than
+0.96.6's) folds as before. No timer, no L3 read. Consumers: nothing to do.
+
+### core: a load's intent told after its file's confirm begins no wait
+
+**Fixed:** when the registry applied a load's confirming record before the load's intent record (the writer's own
+apply first, the walk's intent after), the copy follower dropped the confirm's "file read" (no wait stood yet) and then
+waited for a file already confirmed: 15 times in a local replay (run 15, 2026-12-07), once 51.7 s, once into a cap trip.
+Now the copy keeps each such confirmed file, one entry a load, until the intent is heard (no wait begins, nobody asked)
+or the registry's mark passes the confirm's epoch. Consumers: nothing to do.
+
+### core: the held cap counts only what a wait adds, never the backlog before it
+
+**Fixed:** a copy follower's table waiting for a load's file counted toward `HELD_WHILE_WAITING_CAP` every key a pass
+put back for the load's states. An LSF load names every state of its table, so that was the table's whole pending
+backlog, heard before the wait began: in a local replay (run 15, 2026-12-07) all 9 cap trips came 0-22 s into a wait
+with 518k-1.58M counted, while at most 122k keys were heard during any wait, and each sent the table waiting for a full
+it never needed (its files were on the volume). Now the count is only the keys heard since the wait began and still
+held (the keys put back, when fewer); the backlog never counts. The cap (500,000) is unchanged and still trips for a
+wait that adds past it. `copy_follower_held_while_waiting_changes` says the same count. Design: decision 29's
+amendment of 2026-12-07 in `docs/design-pod-delta-files.md`. Consumers: nothing to do.
+
+### core: a table waiting for its full holds the files it hears, never their keys
+
+**Fixed:** once a copy follower's table waited for the writer's full (past its held cap, a reset, a lost or covered
+file), every key batch heard for it was kept in the serving process with no bound and no count, and every state swap
+from the full sent the whole held set to the worker and back. In a local replay (run 15, 2026-12-07) two LSF tables
+waited 9-12 minutes for fulls with 0.85-3.8M keys heard; the serving process's live mmapped blocks went from 4 MiB to
+2,998 MiB and the pod was killed for memory. Now, from the moment a table waits for its full, a change heard is held by
+what names it: its epoch (whose record names its delta file) and the states its keys name, one entry an epoch; the keys
+are let go (states named in the copy's worker past 2,000 keys). When the full lands, each state swaps in as before and
+an epoch the full holds is let go unread; nothing is read then. The rest stay held as files and are taken a pass at a
+time: each pass takes the oldest whole files whose keys sum within `PASS_STAGE_KEYS` (one file at least; a larger file
+alone is staged a slice a pass as any scope past the bound), reads their keys off the volume and judges them against
+the reloaded states in the copy's worker, and applies them by key, oldest first, each once. So the copy holds the file
+entries plus one pass's keys, however long the wait (run 15's table waited 17 minutes while some 3.8M of its rows were
+written). A file that cannot be had is waited for by the existing path (the writer asked to recreate it), it and every
+later file still held; nothing is read from L3 and nothing is read whole. The label still holds every state the held
+changes name. A key heard with no epoch is kept aside and heard once no older change is held by file. The held pile is countable again: `copy_follower_held_while_waiting_changes`
+counts the keys the held files name, and `FollowerStatus` gains `held_files` (files a table holds by name) and
+`held_keys` (keys a table waiting for its full still holds as keys). Design: decision 58 of
+`docs/design-pod-delta-files.md`. Consumers: nothing to do.
+
+### core: what a job holds over a mapped version goes with the mapping
+
+**Fixed:** a worker moved off a superseded version while idle (the kept-version move, 0.96.x) closed its old mapping,
+which let the version's lock go, but a DuckDB connection a job had made from it (`MappedTables.connect`) and kept past
+the job still held the version's tables. The store, which sees only the lock, retired the version and unlinked its
+files, which stayed mapped outside its count: reports' compute workers held 2.1 GiB of deleted files that way
+(2026-12-06). Now `MappedTables.close` closes every connection its `connect` made that is still open, before any file
+is unmapped (closing one the job closed already is harmless). New: `MappedTables.kept(key, make)` keeps a job's own
+state over a mapping (a connection, views, functions over them): built once per mapping by `make`, handed to every
+later job that reads the same mapping, and closed with it (`make`'s object has a `close`), before its files are
+unmapped; a new mapping starts with none. A job's mapping is never closed while the job runs, as before. Consumers:
+keep per-version state with `kept`, never in module state beside the mapping; reports' compute workers move onto it.
+
+### core: keys a write in progress holds are parked, not taken again every pass
+
+**Fixed:** while a write held a scope, every pass of a copy follower took that scope's keys heard, found the scope
+held, and put them back, pass after pass until the write ended. On a load from empty (2026-12-06) one table held
+1,703,327 such keys, passes took 136.7M keys in all, and the follower spent 2,813 s on it. Now the keys a pass puts back
+for a write's scopes are parked as one batch: no pass takes them again while the write holds every scope they were
+parked under, and the pass bound does not count them meanwhile. The write's commit or abandon moves the stamp, which
+starts a pass that takes them, so each is read and applied once. They stay heard keys at their epochs (the status's
+`pending` counts them): nothing is timed, capped or forgotten. A pass that also held scopes back for the bound, or put
+back a key heard past its stamp, parks nothing, as before. No API change. Consumers: nothing to do.
+
+### core: a copy pass's held rows are read in the merge's worker, never in the serving process
+
+**Fixed:** over the copy's worker backend (`SharedCopyStages`), a pass's merge of a table that opts in to delta files
+still had the serving process read the copy's rows of the pass's keys (`_held_arrow`, typed as the rail answers them,
+and for a table whose scope is in its rows `_copy_rows_of_keys`), copy them to IPC on a thread and hand them to the
+merge job. Empty on a cold copy; on a warm one a load is mostly updates, so they were as many as the merged rows: a
+whole load (2026-12-06) held 3.1-3.9 GiB private in the serving process, 2-2.7 GiB of it in blocks of 64 MiB or more.
+Now the serving process leases the copy's current version for the pass and hands the worker only the keys, the store's
+directory and the version's name, the rows' rail schema and the slot; the worker maps that version
+(`shared_arrow.read_version`) and reads both by key with the query workers' lookup kernel (`arrow_keys.rows_found`,
+each key column compared as a lookup compares it), one version for both. The lease is released once the job is over:
+answered, failed, its worker dead, or the pass cancelled (a lease taken as the pass is cancelled is let go once
+taken, with its slot). The in-process copy (`DuckDBBackend`) keeps the old path. New:
+`SharedCopyStages.merged_rows_version`; `copy_reads.lookup_casts`; `copy_key_work.merged_job(held_at=)`. No wire change
+for consumers.
+
+### core: every pool worker reports its own memory, by bucket, once a minute
+
+**Added:** `threetears.core.process_memory`. A daemon thread in each process samples its resident memory every 5 s
+and, every 60 s, sets one gauge per bucket (`threetears_process_<bucket>_bytes`, `threetears_process_python_blocks`,
+`threetears_process_high_water_resident_bytes`, each labelled `role`) and logs one INFO line, `process memory report`,
+with every bucket in MiB, the role, the pid, the job running, the largest job since the last report and its growth,
+and the high-water resident. Buckets: `resident`, `anonymous`, `file_mapped`, `shared_memory` (`/proc/self/status`),
+`proportional`, `proportional_shared_memory` (`smaps_rollup`), `heap_in_use`, `heap_free_held`, `heap_mmapped` (glibc
+`mallinfo2`), `arrow_allocated`, `arrow_peak`, `python_blocks`, and `duckdb` for connections registered with
+`register_duckdb` / `unregister_duckdb`; a bucket the process cannot read is absent. `ProcessWorkers` and
+`SharedArrowPool` start it in every worker (role: the pool's `process_name`, else its `name`; new keyword
+`memory_report_seconds`) and name each job; a serving process calls `start_memory_report("serving")` and closes the
+reporter at its stop. Consumers: start it in the serving process; register long-lived DuckDB connections.
+
+### core: a copy pass's merged rows stay in the store, never in the serving process
+
+**Fixed:** a copy follower's pass over a table that opts in to delta files got its merge back from the copy's worker as
+one pickled `bytes` holding every merged row, then cut it a page of 999 keys at a time on the serving process's event
+loop (held scopes, a filter copy, the stage) and held the pages until the apply joined them (590 ms on the loop). A
+whole load (2026-12-06) staged 1.44M rows in one pass: the serving process rose 2.9 to 4.96 GiB for three minutes,
+with 19 loop stalls. Now, over the copy's worker backend (`SharedCopyStages`), the worker merges the pass, cuts its
+pages and writes the stage (rows a file of about 64 MiB, keys, flags, scopes) into a slot of the copy's store; the
+serving process claims the slot and stages its tables by reference, mapped, so none of their rows is in its own memory
+and the store counts them. The merge's answer holds no row. A slot whose job failed, whose worker died or whose pass
+was cancelled is let go; a stage dropped lets its files go at the store's next sweep. The apply lane now lets an
+applied change go at once, not when the next arrives (it held the last change's pages while idle). Keys an older
+writer's epoch names no file for are still read from L3 and staged here, as before. The in-process copy
+(`DuckDBBackend`) keeps the old path. New: `SharedCopyStages.merged_rows_slot`, `merged_rows`,
+`discard_merged_rows`; `copy_key_work.merged_job(staging=)`, `merged_slot_plain`, `merged_slot_of`,
+`merged_rows_files`, `merged_flags`, `MERGED_PIECE_BYTES`, `MERGED_KEYS`, `MERGED_SCOPES`. No wire change for
+consumers.
+
+### core: a copy pass whose every key a write holds applies nothing
+
+**Fixed:** while a write held some scopes, every message poked a copy follower pass that took every pending key, put
+them all back (each names a held scope), and still sent the backend an empty change: a version published that wrote no
+row, and every `on_change` listener told. A reports load (2026-12-06) made 855 of them (342 s of apply) and ~770
+default-view passes (830 s) that recomputed nothing; the label moved in 16 of 750. Now such a pass asks the backend for
+nothing: with the label and each table's current mark unchanged it publishes nothing and tells no listener (a DEBUG
+line, `copy follower pass applied nothing`); with another scope's epoch moved it relabels the copy in place
+(`copy_follower_relabels_total`), listeners told once. A relabel now judges each table's current mark as an apply does:
+a table with held keys pending keeps the mark it was last current at. Real changes apply as before. `status().applied`
+no longer counts these passes. No API or wire change for consumers.
+
+### core: an Arrow write or delete to L3 makes no Python object a row past the key it enrols
+
+**Fixed:** `SchemaBackedCollection.save_arrow` made a dict of the invalidation columns for every row and checked for a
+key twice in a Python set of every key; `delete_arrow` made a tuple a key for its delta file's markers. A load writes
+tens of millions of rows through them, held until the commit. Now a key twice is found on the key's codes in Arrow,
+the invalidation columns are made one dict a distinct combination (a write's states) shared by every row holding it,
+and a delete records its keys for the delta file as Arrow (as Python tuples only for a key column no Arrow cast spells
+as Python does: an instant, a `NUMERIC`). Measured at 50,000 rows: a write 4.86 Python objects a row to 2.00, a delete
+3.00 to 2.00; the two left are each row's key and its enrollment, which the transaction's settle and L1 eviction take a
+key at a time. **Added:** `threetears.core.arrow_keys.repeats_a_key` and `distinct_rows`. The enforcement rule
+`tests/enforcement/test_arrow_writes_make_no_row_objects.py` keeps the paths Arrow. Same rows to L3, same settle
+messages, same refusals. No API or wire change for consumers.
+
+### core: the copy's apply logs its writes per table, its let-go's too
+
+**Added:** the shared copy's `copy applied a change` line carries `written_by_table` (each table written: `bytes`,
+`rows_written`, `parts`, `rows_carried`, the rows copied only because their part was rewritten) and `held_bytes` (the
+let-go keys held for the job after); the derived-pages line carries the derived tables' `written_by_table`; a new line,
+`a change's let-go written`, gives the let-go version's `written_bytes`, `parts`, `rows_lost` and `written_by_table`.
+**Why:** a reports load (2026-12-06) wrote ~27 GiB into a 3.9 GiB copy and the line said one total, so no log could say
+which tables or which cause wrote the bytes. Counts only, from Arrow row counts in the apply worker; nothing written
+changes. No API or wire change.
+
+### core: the copy's apply worker holds a rewritten part once, mapped, not twice
+
+**Fixed:** a change to the shared copy kept every part it rewrote as the apply worker's privately built rows until the
+settle hooks finished, beside the same bytes written into the store, so a change cost its written bytes twice. In a
+reports load (2026-12-06) the worker's private peak was ~430 MiB at its base, 1,096 MiB at the median and 1,698 MiB at
+most with rows; late changes a median 1,289 MiB against 480 MiB written. The apply now keeps each part as the write maps
+it back (the store's pages) and lets its private rows go as it is written, so the worker's private memory above its
+base is bounded by its largest part, not the change's bytes. What the copy holds and what the hooks read are the same
+rows. No API or wire change.
+
+### core: closing a shared Arrow pool right after a worker's death no longer raises
+
+**Fixed:** `SharedArrowPool.close()` could raise `RuntimeError: cannot join thread before it is started` when a
+worker had just died: the pool recorded its reaping thread (and a new generation's watching thread) where `close()`
+joins them before starting it, so `close()` could join one not yet started. Each is now started before it is recorded,
+under the same lock `close()` reads them under. No API or wire change.
+
+### core: a shared Arrow worker hands its freed C heap back after a job, not only past its bound
+
+**Fixed:** a `SharedArrowPool` worker ran its in-place release (a full collection, Arrow's pool released,
+`malloc_trim(0)`) only after a job whose peak passed the pool's private-memory bound (2 GiB for report computes), so
+the C heap its jobs freed stayed resident: in a live load each compute worker grew from 383 MiB to 1.0-1.3 GiB, 566-730
+MiB of it glibc's main heap. The release now also runs after any job that leaves the worker holding more than 16 MiB
+over what it held after its last release (its first job's end before one); a job that frees little (a point query)
+pays nothing. Every pool gets it: report computes, and the copy's query, apply and reload workers. The bound, its
+judgment and a worker being replaced (released no more) are unchanged. Where there is no `/proc` (a laptop) the worker's
+peak is what is read, so the release runs only as that peak grows. Python's own small-object arenas, freed but pinned
+by a live block, are not handed back by this. No API or wire change.
+
+### core: a change's own rows its hooks would let go at once are never written to the shared copy
+
+**Added:** `threetears.core.collections.shared_copy.LeaveOutHooks`, an `ApplyHooks` with `leave_out(change)`: run in
+the apply worker before a change is written (never on a reload's publish), it names, by key, the change's own rows its
+`derive` would let go in that same change; they are dropped from the write, their keys still named (a held row of such
+a key goes, as the write and its let-go would leave it). `derive` still sees every row the change brought in
+`AppliedTables.rows`; the version it reads holds none of the rows left out. **Why:** in reports' whole LSF load newest
+first, a backfill's older feed rows were written and let go in the very next step, a version of its own: 8.54M rows,
+1.58 GiB of their own bytes, the let-go version ~3 GiB and 105 s. The copy's content after each change is unchanged;
+L3 keeps every row. Consumer change: reports' `ReportSettle` implements `leave_out`. No wire change.
+
+### core: a lost write's runs deleted are split across records within the record bound
+
+**Fixed:** the lost-writes repair (`WriteBackstop`: a dead writer's window, a migration run's) recorded a window's
+every deleted run of a table in ONE whole-table record of key prefixes; past about 2,500 runs (3,734 after a whole load)
+it was past the 262,144-byte record bound, so the advance raised on every try and the window was never repaired. The
+prefixes are now split, in order, with their delete epochs, by `changed_prefix_runs` (the restore's helper), one
+advance a record, each within the bound; a window that fits one record is recorded exactly as before. A window cut
+short part way is not repaired: its table is announced again whole, every run, at the next try, and the dead writer's
+key is deleted only once every record landed (a prefix may be named twice, never not at all). The change is counted
+once in `collection_whole_reloads_total{why="lost_writes"}`. No API or wire change.
+
+### core, epoch: a restore's runs deleted are split across records within the record bound
+
+**Fixed:** after NATS lost the change log over a whole load, the log keeper's restore named a table's every deleted run
+in ONE whole-table record of key prefixes; for `lsf_county_projections` after a 3,734-run load it was 392,639 bytes,
+past the 262,144-byte record bound, so the restore raised on every pass, was never labelled, and every follower stayed
+behind until it restarted. The prefixes are now split, in order, across as many consecutive whole-table records as fit
+the bound, each naming its own prefixes and their delete epochs (`run_deleted_at`, which the restored record now
+carries as a dead writer's record does); one prefix alone past the bound is still refused. The keeper sizes the restore
+by the same runs, so its budget counts every record. **Added:** `threetears.core.collections.epoch_change
+.changed_prefix_runs` and `PrefixRun`, the prefixes' counterpart of `changed_row_runs`. No wire change: a follower
+applies each record's prefixes as it applies a writer's.
+
+### core: a failed load's readable file is confirmed with the prefixes it cleared
+
+**Fixed:** when a load that replaced a prefix (cleared it, then wrote rows) failed part way and its loading writer was
+gone, the writer confirmed the unconfirmed file with only the file's keys, read from L3 by key, and no clear. The
+load's clear had committed in L3, and a copy applies a file's own clears only, so every copy kept the prefix's old rows
+L3 had deleted. The confirmed file now carries each prefix the file clears and the rows L3 holds under it, read by the
+prefix, and the file's other keys read by key as before. A load that cleared nothing is confirmed by its keys alone, as
+before. No wire change.
+
+### core: a pod's write whose hub holds its epoch says so, and the pod's ledger takes none of its advances
+
+**Fixed:** on a pod (`BrokerGenerationSource`), a write the broker reported committed with its epoch advance failed
+(`generations_failed` on a success reply) now raises `CommittedEpochHeldError` with `entry=None`, not a plain
+`GenerationUnavailableError`: the hub's own ledger holds that advance and lands it, so a caller no longer reads a write
+that landed as one that failed (a load's delete failed every minute on exactly this). `advance_recording` no longer
+hands any broker-source failure to the pod's own writer ledger: a pod makes no advance, its retry ran outside the
+writer's context and could never land, and a pod runs no backstop, so each such write left an entry held, logged and
+counted for the life of the pod. A token already taken, or one the broker never named, raises as before.
+`CommittedEpochHeldError.entry` is `LostAdvance | None`. No wire change.
+
+### core: a committed write whose epoch is held says so; `announce_unheard_writes` takes a tenancy
+
+**Added:** `threetears.core.exceptions.CommittedEpochHeldError`, a `GenerationUnavailableError`, with `table` and
+`entry` (the write's own `WriteLedger` entry, `threetears.core.utils.write_ledger.LostAdvance`; `__cause__` is the
+advance's failure). `advance_recording` raises it when an advance failed with a `GenerationUnavailableError` after its
+write committed and was handed to the process's writer ledger, so `save_entity`, `delete`, `invalidate_cache(_many)`,
+`l2_cas_mutate`, `announce_flushed`, `bypassing_write` and a settling transaction raise it for that write alone. A
+failure the ledger did not take (a commit that did not land, `repair=False`, a change refused before advancing), any
+other failure type (a cancel, a transport error), a pod's broker-source failure, and an L2-first write's refused append
+(its append is its commit) raise what they always did. `_LostAdvance` is now `LostAdvance`.
+`announce_unheard_writes(..., tenancy=)` takes a `Tenancy`, or a mapping of table name to `Tenancy`, for a table no
+class defined in the process declares: a provider table rewritten in an agent schema announced with `TENANT_BY_SCHEMA`
+goes on `s-<schema>.<table>.e`, not `_all`. A class's declaration always wins; `None` keeps today's behaviour.
+
+**Consumers:** the hub can tell a committed write with its epoch held by `except CommittedEpochHeldError` and its `entry`,
+instead of looking for any held ledger entry of the table, and its data upgrade can call `announce_unheard_writes(...,
+schema=..., tenancy=TENANT_BY_SCHEMA)` in place of its own `announce_rewritten_tables`; its test support can empty
+the process's ledger in place of `_lost` by setting each entry of `WriteLedger.lost` it left to a no-op `retry` and
+calling `repair_pending()`. Every existing `except GenerationUnavailableError` still catches it; no
+change is required.
+
+### core: a restore's record of a table says it is restored
+
+**Fixed:** the restore's one keys-unknown record a table did not name itself restored, so every pod still paged its
+bracket from L3 and copies read each key again. `ChangedTableRecords` now writes it with `restored=True`; the anchor, a
+reset and a run marker the restore writes stay their plain form. `epoch_change.keyed_record_form` is removed: the
+restore's worker that assembled records from it is gone and nothing else called it.
+
+### core: the per-version restore and its Arrow fold are retired
+
+**Changed:** `table_restore.TableChanges` is replaced by `table_restore.ChangedTableRecords`, which yields one
+keys-unknown record a changed table instead of one record a version. **Removed:** `_scope_versions`, `_bucket_rows`,
+`_bucket_moves`, their fold columns, and `threetears.core.change_note_fold` / `change_note_fold_job` (`RestoreFolder`,
+its worker): nothing called them. The `(scope, epoch)` and `(bucket, epoch)`
+indexes stay: their purposes now name the reads that use them, `epoch_reads._range_page` (a follower resolving a
+keys-unknown record) and `ChangedTableRecords._probe`. `core.testing.stamped_tables.assert_restore_reads_every_bucket`
+keeps its surface and now holds the restore's bucket probes to one keyed statement a bucket. Tests that proved a shipped
+behaviour through the old stream (invalidation columns, resets, gone rows, tenant moves, the indexes' plans) now prove
+it through the restore's record and the epoch-range read.
+
+### core: a refused restore labels the log as over and vouching for nothing
+
+**Fixed:** a restore refused because not even the tables' changes after the lost log's newest mark fit the log left the
+new log saying `restoring` for its whole life, a restore still under way to every reader of its state. The keeper now
+labels it as the unvouched restore is (continuing the lost log, `covered_from` None) before marking it, so every
+follower of the lost log is behind (`record_lost`, ends at a restart) and none is carried over to it.
+
+### nats, epoch, core: the change log's anchor is its first record, before any writer can append
+
+**Fixed:** a writer waiting for a lost log's restore could append before the restored log's anchor; a later reset of
+that writer's table then rolled the record up and moved the log's first sequence past a follower carried to the log's
+start (``aged_out``, a false recovery). `NatsChangeLog.declare(..., anchor=(key, record))` now creates the stream open
+only to the anchor's subject, appends the anchor, then opens it to every key; meanwhile any other append is refused as
+absent (the writer's epoch is held, never published missing) and a reader sees no record of its table. If the opening
+fails after the anchor is in, the log stays open only to it, and the next declaration with an anchor opens it: the
+keeper's next pass. `EpochGenerationSource.start_log(anchor_s_min=...)` and `begin_restore(..., anchor_s_min=...)`
+declare it so, the anchor's shape made in one place; the keeper passes them. A writer waiting for a restored log
+waits until it is open (`ChangeLogState.open_to_writers`), not only declared. A keeper's first mark of a log it
+declared is now at sequence 1.
+
+**Consumers:** the change log's owner (the process running its keeper: the hub) needs
+`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub
+grant (`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
+`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in.
+
+### core: a restored change log holds one record a table changed, never its keys
+
+**Fixed:** a restore after NATS lost the change log named every version's key since its restore point: at real size
+37.09 MiB of a 64 MiB log, which later filled and froze a load. The log keeper now writes, per table, its newest reset
+since that point, its runs deleted since then, and ONE keys-unknown record whose `noted_between` brackets what was
+written since then (no `scopes`, no file, no row key). Whether a table changed is read from its scope epochs (a stamped
+table: one row a bucket), never from its versions, so the restore's L3 work and log share follow the table count. The
+restore's worker process is no longer spawned. `RESTORE_BUDGET_RATIO` is 0.25 (was 0.75), judged on the restore's
+own bytes: writes that landed in the restoring log meanwhile no longer refuse it (a truly full log refuses the append).
+
+### core: a writer moves its full past a restored change log's record
+
+**Fixed:** a copy that hears a restored record (`EpochChange.restored`) waits for the writer's full at or past it, but a
+running writer never read the log's records, so its full stayed below the record until the table's next write. The
+quiet pass a copy's ask runs (and every other pass) now walks a table's records past its full, that table only, one
+keyed read of the log. A restored record owes the table a recovery by key from its unfolded delta files (no L3 row when
+nothing is unfolded), which stamps every part at the table's newest epoch, so the copy's wait ends. A record naming no
+file that no restore wrote (a lost write's) still never moves the full; beside a restored record it holds the recovery
+back, said at WARNING and counted in the new `delta_fold_restored_held_total{table}`. The recovery a restored record owes walks
+the table's records again after its generation read (one keyed log read), so a fileless record landing after the
+pass's walk holds it back too.
+
+**Consumers:** nothing to change.
+
+
+### core: a running writer recovers a quiet table's full after its change log was replaced
+
+**Fixed:** after NATS lost the epoch change log, a running writer recovered a table's full only at its own start or
+at a commit of that table. A quiet table kept its lost log's full, and a copy that could not walk the new log waited
+for it without bound: its ask's quiet pass left the table alone. The quiet pass now owes such a table a recovery by
+key (`delta_fold_recoveries_total{why="new_incarnation"}`), run right after the pass: the keys of its unfolded delta
+files read from L3, none when nothing is unfolded. Never a whole read.
+
+**Consumers:** nothing to change.
+
+
+### core: no pod pages a restored change log's record
+
+**Fixed:** after NATS lost the change log, every pod paged each restored keys-unknown record's bracket from L3 (every
+version since the restore's floor) and a copy read each key again with no epoch: bracket-sized L3 work on every pod for
+one fault. A restored record now says so (`EpochChange.restored`, stored only when set; a reader built before it
+ignores it and pages as before). A plain cache drops the table once (`collection_whole_table_drops_total{why="restored"}`)
+and reads its rows by key when next asked; a copy of a table in delta files keeps serving, falls behind as `restored`,
+asks the writer once and reloads from its full at or past the record (`FullWait(token=<record>, inclusive=True)`), never
+meeting the record again. A lost write's unmarked bracket is paged as before; so is a restored one for a copy of a table
+not in delta files (dropping it would read it whole), and a delta-file copy not started from the volume reads the notes
+from its own point.
+
+### core: a copy behind on a table pages its change notes from the restore's margin before its point
+
+**Fixed:** `CollectionRegistry.resolve_behind_from_notes` bracketed from 60 s before the follower's point. A row is
+stamped when written, not committed: a transaction may run 5 minutes and its record land up to 4m55s after its commit,
+so its notes could fall before that bracket and the row was missed. The bracket now starts the restore's own margin M
+(10 minutes, `row_epoch.restore_floor`) before the point.
+
+### epoch: a reset frees its table's older records, and a full change log always takes one
+
+**Fixed:** a reset (a clear, a truncate, an upgrade's reset) stacked on its table's records, so a log filled by loads
+stayed full until age freed it. `EpochGenerationSource.advance_with_change(..., reason="reset")` now appends with
+`supersedes=True`: the record replaces every older record of that table and tenant on the log. Nothing else rolls up:
+keyed rows, a load's prefix record, keys-unknown and restored records append as before. A log whose owner has not
+permitted rollups yet takes the reset plainly, as before (logged at INFO). The server refuses a rollup at the bound
+like any append, so an ordinary append is now refused once the log holds more than its bound less a reserve kept for
+resets: 4 MiB, or a sixteenth of a smaller log. It is today's full-log refusal, earlier: same error, same count, same
+held epoch. A reset may use the reserve, lands, and frees its table's room.
+
+**Added:** `EpochGenerationSource.raise_bound(*, rollups)`, for the log's owner (the keeper): raises a live log's bound
+to the one the source declares (never lowering it) and with `rollups` permits superseding appends, through
+`NatsChangeLog.raise_bound`.
+
+**Consumers:** the change log's owner (the process running its keeper: the hub) needs
+`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub grant
+(`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
+`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in. Rollups take effect once the keeper
+calls `raise_bound(rollups=True)`.
+
+### nats: the change log can roll a key up, and its owner can raise its bound in place
+
+**Added:** `NatsChangeLog.append(..., supersedes=True)` publishes with `Nats-Rollup: sub`: the server stores the
+record, then drops every older record under its key, and no other key's; when the log's oldest record goes, its
+`first_seq` moves to the next one held. The server stores first and purges after (nats-server v2.12.6
+`stream.go:6158-6199`), so a log at its bound refuses it like any append. A log that does not permit rollups refuses
+it with the new `KvRollupRefusedError` (a `KvError`; the server's code 10111, "rollup not permitted") and stores
+nothing. `NatsChangeLog.raise_bound(max_bytes, *, rollups)` is the owner's in-place update of a live log: it raises
+`max_bytes` when the live bound is lower (never lowering it) and with `rollups` turns `allow_rollup_hdrs` on, every
+other setting kept; it returns `{field: (before, after)}` for what changed. A declared log still starts with rollups
+off. The default `supersedes=False` changes nothing.
+
+**Added for tests:** `FakeChangeLog` takes `supersedes` and `raise_bound` the same way, refusing where the server
+refuses.
+
+**Consumers:** the change log's owner (the process running its keeper: the hub) needs
+`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub grant
+(`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
+`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in. A caller that neither passes
+`supersedes` nor calls `raise_bound` has nothing to change.
+
+## v0.96.6 -- 2026-12-03
+
+### core: a DuckDB answer made Arrow holds buffers sized by its rows, not a million-row batch
+
+**Fixed:** `query_arrow` and `DuckDBBackend.execute_arrow` handed back the Arrow batch DuckDB allocated for 1,000,000
+rows, and DuckDB sizes every column's buffers for the rows a batch is asked for. A 50-row answer held 21.6 MB of glibc
+heap while Arrow reported `nbytes` 1,325, so nothing bounding Arrow bytes saw it; a reports page memo and an LSF load
+worker keeping such answers held 5-16 GiB of it (Linux aarch64, DuckDB 1.5.5, memray, 2026-12-06). The result is still
+fetched 1,000,000 rows a batch, so a large read costs what it did; a batch at most half full is copied once into
+buffers sized by its rows from Arrow's own pool, and the oversized batch let go at once. A 2,000,000-row read (two full
+batches, nothing copied): 0.132-0.162 s and 226-231 MiB peak before, 0.144-0.148 s and 226 MiB after; a 50-row read
+271-292 us a call before, 285-303 us after (macOS, fresh processes, alternated). The same reader now serves every
+other DuckDB answer made one table without a known row count: a keyed DuckDB read given no `size`
+(`keyed.threaded.duckdb_arrow`, so `read_step_arrow` and point reads on DuckDB), a copy job's answer (`copy_reads`),
+`volume_fulls.row_digests`, a checkpoint's patched part and its handed keys, and the published-copy test helper.
+Streaming reads whose batches are written and dropped at once (`shared_arrow.query_batches`, a copy query's answer, a
+checkpoint's whole and scope reads) keep their batches, each with its reason beside it.
+
+**Consumers:** nothing to change: rows, schema, types and chunk boundaries are as before.
+
+### core: a state's live probe seeks its run markers, so a rebuild on a full L3 stays under the read limit
+
+**Fixed:** `keyset_scope_values` judged each state's run markers by a join, which YugabyteDB ran as a batched anti join
+of 1,024 keys against every marker of the state (2026-12-05, real-size local L3, 50 states, 164 markers a state:
+6.5-9.3 s, past the hub's 5,000 ms); each probe now seeks them a kept key at a time (`marker_seek`, composed in core):
+70-124 ms, the same states. 3tears-core only; 3tears-interfaces is unchanged.
+
+### core: a copy's reload of some states goes in groups bounded by rows
+
+**Fixed:** a copy that reloads some states of a table from the full (a covered or lost delta file, a refused prefix
+record, a wait past its held cap) staged and applied them as one change. A reports pod back filling `lsf_projections`
+reloaded 51 states, 5.2-5.7 M rows, that way; its apply worker passed its 5 GiB and died twice (`ApplyWorkerDied`),
+and the pod ran out of memory. The states now go in groups: each group's parts hold at most `START_SEGMENT_ROWS`
+(250,000) rows, or one state when that state alone is larger; a state is never split. Measured on the same back fill
+(2026-12-05): 173 groups, the largest a single state of 648,720 rows; no worker died. Between groups the table keeps
+waiting for the states left: a state not yet reloaded is served as the copy held it, stale but never missing. A group
+that fails leaves the wait, and the next look reloads only the states left. A reset heard while a group swaps in stops
+the groups; the table waits for a full past the reset, as before. Each group logs its own INFO line with a new
+`states_left` field.
+
+**Added:** `volume_fulls.state_groups`; `FullWait.reloaded` and `FullWait.reloaded_floor`.
+
+**Added for tests:** `threetears.core.testing.open_files.raise_open_files` raises the process's soft open-files limit
+(it never lowers it) and returns the limit now held. A test session calls it once as it starts, before anything starts
+a worker process: a worker forked by a fork server already running keeps the limit that server started with.
+
+**Consumers:** nothing to change. A reload of many states now lands state by state rather than all at once.
+
+### core: a prefix delete whose commit did not land tells no copy
+
+**Fixed:** a caller's transaction that deleted key prefixes of a table that opts in to delta files
+(`SchemaBackedCollection.delete_prefixes`) and then failed still sent its prefixes to every copy, as a record naming no
+file. Run 2 of 2026-12-05: a run-marker transaction timed out after 7 s and rolled back; the writer's own copy refused
+all 52 prefixes and reloaded 52 states, 5,185,587 rows, for 0 rows changed, and its apply worker died twice. Now the
+settle (`settle_prefixes`) reads what came of the commit. Did not land (the body raised, or the database refused the
+COMMIT with its own error): no copy is told, nothing advances, only this process's own cached rows under the prefixes
+drop, and a WARNING says so. In doubt on a pod, or with no generation source: the same; a pod's broker records the
+commit, naming its file, if it landed. In doubt on a direct pool, and a commit that landed: settled as before.
+
+**Added:** `caller_transaction.CommitOutcome` (`LANDED`, `NOT_LANDED`, `IN_DOUBT`), `naming_commit_outcome`,
+`named_commit_outcome`.
+
+**Consumers:** nothing to change. A failed run-marker transaction no longer makes the writer's copy reload its states.
+
+### epoch: a standing set's found-by lookup is gathered in the cold read's own pass
+
+A `StandingRows` set with a `found_by` lookup built that lookup by a second walk over the finished set, and
+sorted a lookup key of three UUIDs through the general per-part loop. The lookup's entries and sort keys are
+now gathered in the same pass that builds the set, and a key made only of UUIDs sorts as one integer at any
+width. Measured at 17,143 rows keyed by two UUIDs with a lookup by one of them (Apple M4): the three-UUID sort
+key 11.1 ms to 3.0 ms; the cold build with the lookup 67.6 ms to 41.6 ms; without a lookup unchanged. What a
+find answers, the order held, and what is refused are unchanged: a cold read that returns a key twice, or a
+value of another type than declared, takes the walk as before.
+
+### evals: the job lease holder takes its clock from outside
+
+**Added:** `JobLeases(..., clock=..., sleep=...)`: every reckoning the holder makes of how old a lease is (the
+self-fence after a whole lease unrenewed, what is left of it for a renewal's store call, a shutdown's deadline, a late
+renewal's log line) reads `clock`, and every wait it makes (the renewal interval, a contended renewal's backoff, the
+bound on each store call) passes by `sleep`. They default to `time.monotonic` and `asyncio.sleep`, so a process that
+passes neither keeps time exactly as before. The lease tests now drive both, with the store's time, from one test
+clock: their 1-3 s leases ran on wall time and lapsed whenever a loaded CI runner stalled the process that long.
+
+**Consumers:** nothing to change.
+
+
+### scrape: a listing's links are found in a worker process, off the event loop
+
+**Fixed:** `MultiDocumentDriver.render` in HTML mode parsed the listing and walked its links on the caller's event
+loop. A two-link listing held a slow pool runner's loop 0.284 s (the parser's first use in the process), past the
+loop-stall guard's 0.250 s; a 20,000-link listing (1.2 MB) held it 0.43 s. The walk now runs in a worker process
+(`threetears.core.process_workers.ProcessWorkers`, as the page finder's candidate check does): the body's bytes go
+in, the links come back as one Arrow table (`url`, `label`, both strings), and the loop only waits. A worker that
+dies fails that listing with `MultiDocumentDriverError` code `discovery_failed`; the pool is replaced at the next.
+`discover_links` and `discover_links_labeled` are unchanged and still importable from
+`threetears.scrape.drivers.multi_document`: plain functions that run where they are called. The worker's half is the
+public module `threetears.scrape.link_discovery` (`discover_links_labeled`, `labeled_links_ipc`,
+`links_table`), and `MultiDocumentDriver(link_workers=...)` takes the pool the links are found in (default: the
+process's shared one).
+
+**Consumers:** nothing to change. `3tears-scrape` now depends on `pyarrow>=17` directly; DIPP and identity, the
+two direct installers, already lock it. A caller that runs `discover_links_labeled` from async code holds its own
+loop for the parse; run it in a worker process the same way.
+
+### core: the use-the-helper source check reads pins spread from a shared constant
+
+**Fixed:** `threetears.core.testing.rewrites.assert_source_says` read only pins written out in a call's `by=` (and
+`start=`, `values=`), so a read applying a rule written once and spread in (`by={"id": agent_uuid,
+**AGENT_CREDENTIAL_RULE}`) failed the check though its statement was right. A `**NAME` or `**module.NAME` spread is now
+read by its value in the call's module (the same import the check already makes for a paged call's columns and sort),
+merged in Python's order (the last value written for a key wins), and each spread pin held to the manifest by value:
+the literal of the same type (`False` is not `0`), `AnyOf(<the literals>, cast=None)` for a literal set. A spread it
+cannot read that way (a call, a dict display, a local or parameter, a name not in the module, a value that is not a
+mapping of column names) fails the check with a message naming the spread and why.
+
+**Consumers:** nothing to change; a repo's generated `test_helper_rewrites_same_results` now holds such reads.
+
+### core: a described statement's parameter types as one array of OIDs
+
+**Added:** `DescribedStatement.parameter_type_ids`: the type OID the database's Describe reported for each parameter,
+in order, as one `array('I')`, copied from asyncpg's own decoded list with nothing built per parameter (0.10 to 0.16 ms
+at asyncpg's 32,767-parameter ceiling, against 7.4 to 10.7 ms for `parameter_types`).
+
+**Changed:** `DescribedStatement.parameter_types` is built when read, no longer at describe time, so describing a
+statement builds no `asyncpg.types.Type`. Same value as before.
+
+**Consumers:** a caller that needs only the OIDs (the hub's `json_positions`) reads `parameter_type_ids`; nothing
+else to change.
+
+### What a consumer must do at 0.96.6: take it, and move a test that stands in for `asyncpg.create_pool`
+
+Seven names a consumer calls changed inside; none changed its signature, so a 0.96.5 caller runs as it is:
+
+- `CopyFollower` (reports' `pod/followed_copy.py`): same constructor and methods. It sends one ask, never waited on,
+  for a stopped load whose record says nothing landed (a 0.96.5 writer mid-roll answers it as any ask); a failed
+  pass waits its backoff however often it is poked; a volume error is never read as a gone file (below).
+- `DeltaRecreator` (reports' `pod/writer_holding.py`): same constructor. A stopped load whose record says nothing landed
+  is confirmed empty, reading nothing from L3.
+- `WriteBackstop` (the hub's `common/write_backstop.py` and the gateway): same constructor. A dead writer's window that
+  failed in part is tried again for its failed tables only, after a doubling wait; its run deleted record names each
+  prefix's delete epoch.
+- `apply_job` (no caller outside 3tears yet): one INFO line timing a change's derived pages after its settle hooks.
+- `SharedArrowPool` (the hub's `broker/offload.py`, reports' `pod/compute_workers.py`): same constructor and `run`. A
+  replaced worker's successor starts on the side and no job waits for it while a usable worker is left (below);
+  `replaced` counts a pool as its replacement begins; `run` after `close()` raises `RuntimeError` instead of starting
+  fresh workers that nothing would shut.
+- `SchemaBackedCollection.save_rows` and `delete_rows` (reports' `storage.py`): same signatures. To a hub that announces
+  `write_arrow` (every hub since 2026-11-15), a bulk upsert and a versioned table's gone markers go through the hub's
+  Arrow write door instead of a multi-row `INSERT` (below). Nothing to change; a replay that refuses slow paths sees
+  `sql.upsert_many_statement` only for a write the door declines, and the new site `sql.mark_gone_statement` only for
+  gone markers sent to a hub without the door.
+
+One answer is new to a caller of `l3.load_files` (reports' `pod/refresh/parts.py`): `LoadFilesBusyError` (below). On it
+nothing ran: no file fetched, no row committed, no record written. The caller sends the same request again after a wait
+of its own; the client never does. A caller that already treats `DataLayerUnavailableError` as "try again later" needs
+no change: `LoadFilesBusyError` is one.
+
+Every pool `create_pool_with_startup_timeout` starts (the hub's L3 and process pools, the gateway's, a datasource's own)
+now bounds a wait for a connection at 30 s (below). Two things follow for a consumer:
+
+- A datasource driver whose own pool is used up raises `DriverPoolBusyError` (caused by the pool's named error), as a
+  borrowed pool's does, so a host answers "busy, send it again" where a bare timeout reads as a statement that passed
+  its deadline. A timeout the pool did not name as a used-up wait (a connect's own bound) is still raised as itself.
+- A wait that used to hang now raises `PoolAcquireTimeoutError`, a `TimeoutError`. A caller that answers a timed-out
+  `acquire` with "pool busy" (the hub's broker doors) answers it the same; any other caller sees a `TimeoutError` where
+  it used to wait without end. A pool that must wait without limit passes `acquire_timeout=None`, with its reason.
+- A release is bounded by the same limit. Nothing changes while the database answers. When a peer stops answering
+  while a statement is cancelled, the connection is terminated after 30 s instead of staying checked out for ever:
+  the caller's `async with` (or `pool.release`) raises asyncpg's `TimeoutError`, one ERROR line names the pool,
+  `threetears_pg_pool_connections_terminated_on_release_total{pool}` counts it, and the pool opens a fresh connection
+  on the next acquire.
+- The helper no longer calls `asyncpg.create_pool`; it builds `BoundedAcquirePool` itself. A unit test that patches
+  `asyncpg.create_pool` to hand the helper a stand-in pool (the hub's `tests/unit/hub/test_startup_db_fail_fast.py`
+  and `test_process_pools_start_through_the_retrying_start.py`, the gateway's `tests/unit/gateway/test_service.py`)
+  patches `threetears.core.utils.pg_pool_kwargs.BoundedAcquirePool` instead, the same way (an `AsyncMock` returning
+  the pool); the keywords it reads are the same, plus asyncpg's own `create_pool` defaults, `pool_name` and
+  `acquire_timeout`. Left on `asyncpg.create_pool`, such a test starts a real pool.
+
+A request whose handler fails is now answered at once (below). A caller of `request` / `request_raw` that today waits
+out its timeout when the other side's handler raises gets `RequestFailedError` (a `RequestError`) the moment the answer
+arrives; `RequestBusyError` when the responder ran out of a resource it waits for, so the step that needed it did not
+run, and whether sending again is safe is the caller's to know. A caller that sends a request again, or moves it to
+another responder, on any `RequestError` that is not a timeout now does so for a handler that may have done part of its
+work: such a caller catches `RequestFailedError` first. Only requests this client sent get a failure answer (they carry
+`Threetears-Expects-Answer: 1`); a raw nats-py request and a JetStream acknowledgement inbox get nothing, as before. A
+handler needs no change, except a subscription that is one of several answering the same request with no shared queue
+group (every replica answers, the first answer wins): it passes `one_of_several_answerers=True`, or a replica that failed
+can beat a real answer with its failure. In the hub: `agents.register` (`agent_router/registration.py:135`),
+`tools.register` (`hub/tools/namespace_emitter.py:1177`, `hub/faces/rest_route_reload.py:210`), `gateway.health`
+(`gateway/service.py:1316`) and the `l3.tx.*` broker subjects (`hub/broker/proxy.py:4779-4827`). The registry proxy's new
+`TOOL_FAILED` code (a pod whose handler failed; busy is `TOOL_NOT_READY`, which the hub already maps, and neither is
+failed over to another pod) needs a face in the hub's `error_faces._ERROR_FACES` and an entry in `rest_openapi.MESH_ERROR_CODES`.
+Every pod and the hub take the release together.
+
+### nats: a request whose handler fails is answered at once, with a reference instead of the error
+
+When a request this client family sent (it carries `Threetears-Expects-Answer: 1` and a reply subject) has a handler
+(`subscribe`, `subscribe_typed`, a body that does not validate included) that raises before anything was published to
+that subject through the client, the client sends one failure answer to it, on by default, no code in the handler. Until
+now it sent nothing and the caller waited out its whole timeout.
+
+- **What a caller sees:** `request` and `request_raw` (both forms of `request`) raise `RequestFailedError` at once,
+  never waiting out the timeout and never sending again. It carries `subject`, `kind` and `reference`, and its message
+  names the reference. `RequestBusyError` is its subclass for `kind == RequestFailureKind.BUSY`: the responder ran out
+  of a resource it waits for; the step that needed it did not run, though earlier steps may have; whether sending again
+  is safe is the caller's to know. Any other failure is `RequestFailureKind.BROKE`: part of the work may have run, and
+  only the caller knows whether sending again is safe.
+- **What is sent:** two headers and an empty body, `Threetears-Request-Failed: busy|broke` and
+  `Threetears-Failure-Reference: <8 hex>`. Never the error's text, type or traceback. The reference is also on the
+  responder's own log line for the failure (`subscribe callback raised`, `subscribe_typed validation failure`), so one
+  search finds it.
+- **Busy is declared, never guessed:** only a failure that is a `threetears.observe.failures.ResourceBusyError`
+  (new, in `3tears-observe`, which every package already depends on) answers busy. `PoolAcquireTimeoutError` and
+  `DriverPoolBusyError` now are one. No package gains a dependency.
+- **Which requests:** every request path stamps `Threetears-Expects-Answer: 1` (`request` in both forms,
+  `request_raw`, and a request large enough to go out unjoined). A message with a reply subject but no header, such as
+  a JetStream publish's acknowledgement inbox or a raw nats-py request, gets no failure answer.
+- **Handed on:** a handler that publishes the request on with its own reply subject as `reply_to` hands on the header
+  and the answer. The final responder answers its own failure, once; the relay sends nothing if it fails afterwards.
+- **Several answerers:** `subscribe(..., one_of_several_answerers=True)` (and `subscribe_typed`) sends no failure
+  answer, for a subscription that is one of several answering the same request with no shared queue group, where a
+  failure answer could beat a real one. The registry's `tools.register` subscription sets it. Default off.
+  The `Subscriber` and `TypedSubscriber` capability types and `FakeNatsClient.subscribe_typed` take the keyword too:
+  a consumer's own test double of either type adds `one_of_several_answerers: bool = False` to its signature.
+- **Not sent:** when the handler already answered (any publish of the client to the reply subject marks it), for a
+  message with no reply subject (exactly as before), and for a handler cancelled by `unsubscribe`. The dead letter and
+  the log line are as before; an answer that cannot be sent is logged and the caller waits out its timeout, as before.
+- **Counted:** `threetears_nats_failure_answers_sent{kind="busy"|"broke"}` on the responder.
+- **The registry proxy:** a tool call whose pod answered a failure is never sent again, to a sibling pod or the same
+  one, on the synchronous path and the durable path's accept alike; the caller hears at once and decides. Busy (earlier
+  steps of the tool may have run) answers `TOOL_NOT_READY`, the existing "cannot answer right now; the same call can
+  succeed shortly" code (HTTP 503 at the hub; the hub's scheduled tool calls neither pause nor retry on it, so the next
+  fire is the schedule's own). Any other failure answers the new code `TOOL_FAILED`. Before, both read as a dead pod
+  (`TOOL_UNAVAILABLE`) and were failed over. A pod that is not there (no responders, a timed-out request or accept) is
+  failed over as before.
+
+### coordination: an extra write that failed is parked in NATS and done again until it lands
+
+New: `threetears.core.coordination.parked_writes.ParkedWrites` (owner rulings, 2026-12-03). A product registers a kind
+with an async `redo(key, payload)` (typed `Redo`) and calls `park(kind, key, payload)` when an extra write after its
+request's commit fails. `park` never raises: a write it cannot store (the message system down, the bucket full, a
+payload over `MAX_PARKED_PAYLOAD_BYTES`) is counted lost by kind (`parked_write_lost_total`) and logged at ERROR.
+One replica at a time, under a `KVLease`, redoes each entry until it lands; a busy failure never counts (by default a
+`ResourceBusyError`, which `PoolAcquireTimeoutError`, `DriverPoolBusyError` and `DriverConnectionWaitError` are, or an
+error caused by one; `busy_errors=` names others); after `STUCK_AFTER_TRIES` (10) other failures the entry is stuck, kept and not retried until
+a person calls `rerun` or `drop`. `stuck()` reads the stuck pile a page at a time (`StuckPage` of `ParkedEntry`).
+A holder that stops (a deploy) or loses its lease with entries left rings again after letting the lease go, so a
+running replica takes over the waiting entries, the stuck pile and its gauges, and the kinds the old holder did not
+know.
+Metrics: `parked_write_parked_total`, `_landed_total`, `_lost_total`, `_tries_failed_total` (busy or other),
+`_stuck_total`, `_dropped_total`, `_unannounced_total`, and the gauges `parked_write_entries` (waiting, stuck),
+`parked_write_unknown_kind_entries` and `parked_write_oldest_waiting_seconds`.
+
+What a consumer does: nothing until it adopts it (no consumer calls it at 0.96.6; the hub's adoption, hub 0.6.0, rides
+this release). An adopter builds one at start with its deployment's NATS replica count and calls `start()`, which
+declares the KV bucket `<namespace>-parked-writes` (memory storage, 32 MiB, a write past it refused) and raises
+`ParkedWritesUnavailableError` when it cannot: the process must not start without it, and there is no setting that
+skips it. The hub principal is granted `<namespace>-parked-writes` in `subject_permissions` (`PARKED_WRITES_BUCKET`).
+
+### agent-acl: `NamespaceCollection.list_ids_by_agent_and_type` reads the namespaces one agent owns by its id
+
+**Added:** `NamespaceCollection.list_ids_by_agent_and_type(agent_id, namespace_type) -> list[UUID]`: the id of every
+namespace of one type whose `owner_agent_id` is the agent, and only the ids. One statement through
+`idx_namespaces_owner_agent_id` (agent-acl v003, which now names it as a purpose), both partitions by key
+(`row_scope` `platform` and `customer`: a workspace an event of the old shape filed with no customer is `platform`, and
+a rescope moves a row between them). No row is written into L1/L2. Empty without an L3 pool.
+
+Consumer note: ask `list_ids_by_agent_and_type(agent_id, "workspace")` instead of `list_by_type("workspace")` and a
+filter on `owner_agent_id` (the hub's `agents/access_materialization.py` `_workspace_allow_scopes`, on every agent's
+access apply and its parked re-sweep). `list_by_type` reads every namespace of the type on the platform, both
+partitions, full rows, and writes each into L1, to keep the few one agent owns.
+
+### enforcement: dict_state_detection refuses state changed in place through an object's `__dict__`
+
+The mutated-in-place walk (narrow and widened alike) now follows a value read out of an object's attribute dict:
+`x.__dict__.setdefault(k, ...)`, `x.__dict__[k]`, `x.__dict__.get(k)`, `vars(x)[k]`, `vars(x).setdefault(k, ...)`, and
+the same through a name bound to `x.__dict__` / `vars(x)`. When that value, an entry of it, or a name bound to either
+(an annotated assignment too) is changed in place, the change is refused as `(x.__dict__).k`, in any function: a method,
+or a module-level function in a module with no other shared state, which the walk did not scan before. Reading the
+attribute dict, building a new value from it (`dict(x.__dict__)`, `{**vars(x)}`, `.copy()`), and setting an attribute
+whole through it (`x.__dict__[k] = v`, `x.__dict__.setdefault(k, v)`, `vars(x).update(...)`) stay fine.
+
+It found three in core's `SchemaBackedCollection`, each now replaced whole: the L1 change listeners (a tuple), the
+table drops running on threads (a frozenset, a finished one dropped by `_forget_l1_drop`), and the distrusted key
+prefixes (a read-only map of shapes onto a `HashedMap` of prefixes). No signature changed: `add_l1_change_listener`
+still returns its remover, `distrusted_prefixes()` still answers a dict.
+
+Consumer note: a consumer's own `run_dict_state_enforcement` run may now flag such sites. The hub's
+`customers/principal_endpoints.py` (`request.app.state.__dict__.setdefault("customer_users_resync_locks", {})`, then
+`locks.setdefault(customer_id, asyncio.Lock())`) is one: keep the locks as an immutable value assigned whole (a
+`threetears.core.frozen_state` map, rebuilt when a customer's lock is first wanted), owned by one object made at start.
+
+### enforcement: no_whole_reads judges a `by=` named by a mapping constant on its pins
+
+A keyed helper whose `by=` names a mapping of pins bound once at a module's top level (a dict literal, or one wrapped in
+`MappingProxyType(...)` or `dict(...)`), in the calling module or imported from another module of the repo (renamed
+too), is judged on that mapping's pins as a written `by={...}` is, where it was `unknown-predicate <helper>(by)` (the
+hub's `copy_keyed_batch(..., by=AGENT_CREDENTIAL_RULE)`). A `by=` the walk still cannot resolve (bound to a call, bound
+more than once, handed in) stays `unknown-predicate`; a read keyed by such a mapping's pins alone is named for what it
+is.
+
+### datasources: the Redshift driver bounds a statement's wait for a connection, ends a statement its caller left, and labels every statement
+
+**Fixed:** a statement waited for one of the driver's own connections (its semaphore, sized to
+`connection_cache_size`) with no bound and no log line, before its warehouse `statement_timeout` started, so an export
+queued behind the worker's other reads waited minutes unseen (2026-12-02: 1,000-row exports took 205-246 s). The wait
+now counts against the statement's deadline (`timeout_seconds`, or `query_timeout_seconds` when it names none); past
+it the statement is refused `DriverConnectionWaitError` and nothing runs. It is a `DriverPoolBusyError`, so a host that
+answers a busy pool `DATASOURCE_BUSY` answers it the same. A wait past 5 s (`RedshiftDriver(connection_wait_notice_seconds=)`) is logged at
+WARNING while it waits and when it ends, with how many statements were ahead. Every wait is one sample of the
+`datasource.driver.connection.wait` histogram (seconds), `outcome` `acquired` or `expired`. `RedshiftDriver(meter=)`
+makes this histogram and the `cancelled_on_leave` counter below on a meter of the caller's; by default the drivers'
+shared one.
+
+**Fixed:** a statement's `SET LOCAL statement_timeout` was the caller's whole timeout, set after the connection wait,
+the login and the session setup, so a statement could run on in the warehouse after its caller left. It is now what is
+left of the caller's deadline when the statement is sent, never less than 1 s.
+
+**Fixed:** a statement whose caller left (its task cancelled) had its socket closed first, then its session terminated,
+so the terminate could fail on a session already going and the statement could run on in the warehouse. The driver now
+terminates the session first (`pg_terminate_backend` by the pid read at open, from a fresh login), then closes the
+socket, each within the 5 s cancel bound, and never returns the connection to the cache. `fetch_iter` takes the same
+path; it used to close the socket only. Each such statement is one count of
+`datasource.driver.statement.cancelled_on_leave`, `outcome` `terminated`, `terminate_failed` or `no_pid`. A statement
+with no pid is logged at WARNING; a terminate that fails or does not finish is logged naming the pid.
+
+**Added:** every statement runs under a fixed warehouse label of its kind, `SET LOCAL query_group` in its own
+transaction, so the warehouse's query history shows which statements are 3tears' and of what kind: `3tears_read`
+(fetches, `fetch_within`, `fetch_iter`), `3tears_export` (UNLOAD), `3tears_fprint` (fingerprints, `table_hashes`) and
+`3tears_house` (execute, ping, catalogue reads). The labels are `QUERY_GROUP_READ`, `QUERY_GROUP_EXPORT`,
+`QUERY_GROUP_FINGERPRINT` and `QUERY_GROUP_HOUSEKEEPING`; `set_query_group_sql(label)` builds the statement and refuses
+any other text. Cost: one more statement per statement sent. A label routes a statement to a WLM queue only when the
+warehouse's owner lists it as a query group.
+
+### datasources: a driver is collectable the moment its last statement returns
+
+**Fixed:** a thread pool worker keeps its work item a moment after it sets the result, and the item held the driver's
+bound method, so a driver dropped right after a statement could outlive one `gc.collect()` and its finalize
+(`close`) ran late. The sync bridge (`drivers/sync_bridge.py`) now hands the worker a wrapper that lets go of the call
+when it returns. Redshift, Snowflake and BigQuery share the bridge. A statement that failed lets go the same way: its
+error goes to the caller in the wrapper, never onto the worker's future, whose traceback would hold the driver. A
+statement whose caller left lets go of its result or error the moment it ends, and the Redshift terminate it then runs
+(its login and `pg_terminate_backend`) goes through the same wrapper (`sync_bridge.to_thread`).
+
+### datasources: a part that changed while it was read or exported is read again alone, after a doubling wait
+
+**Fixed:** `read_partitions` (and `read_partitions_arrow`) read a whole batch of parts again, at once, when one part's
+fingerprint moved or one of its pages came back over-full. Now only that part is read again, from fresh page starts,
+after a wait of 1 s doubled each read; the parts that held still are kept. Still three
+reads in all (`CHANGED_READ_ATTEMPTS`), and nothing of a batch is handed back until every part of it is proven. A read
+of named parts does the same for an over-full page. `read_all`'s re-read of a relation that changed waits the same way.
+
+**Fixed:** a page too large for one reply (`RESULT_TOO_LARGE`) sent its whole batch to be read again part by part,
+every page already read discarded. Now only that page's key range is read again, in smaller pages; the batch's other
+pages stand. After a refusal, the pager sizes its pages from the first whole page's bytes a row and the reply budget
+(the hub's announced cap or the bus's, the smaller), and the next read of the same relation starts at that size. It
+used to grow back to the asked size and be refused again. **Added:** `DatasourceQueryClient.bus_max_payload`, the
+bus's announced message limit (None while unknown).
+
+**Fixed:** `export_partitions` refused the whole export when one part's fingerprint moved, and the caller redid the
+whole UNLOAD. Now each moved part is exported again alone (to `<destination>-again<n>`), after the same doubling wait,
+up to three exports in all; the parts that held still keep their files, each held to the manifest's count of it. A part
+still moving on the third export, or a moved NULL part, refuses the read as before. Every export a read asked is
+deleted on the way out, refused, read or stopped.
+
+### core: a stopped load's answer and record say exactly what landed; a load that landed nothing changes nothing
+
+**Added:** `LoadOutcome` (`rows_committed`, `whole_files`, `stopped_file`, `stopped_file_rows`, `rows_in_doubt`,
+`not_started_from`; `nothing_landed` when none committed and no COMMIT is in doubt), the hub's `L3LoadOutcome` field
+for field. A stopped load's reply carries it as `outcome`, and each file's committed rows as `files`; the pod collects
+both as a `LoadAnswer` (`collecting_load_answers` now collects `LoadAnswer`s, not ints). The record the hub writes after
+a load stopped carries it beside the unconfirmed file: `EpochChange.unconfirmed_outcome`, read as
+`EpochChange.load_outcome`, passed by the broker through `advance_for_write(unconfirmed_outcome=)`
+(`advance_recording`, `epoch_change_body` and `EpochGenerationSource.advance_with_change` carry it). An outcome that
+does not read whole is read as none, never as a malformed record.
+
+**Fixed:** a load of a table with no delta file that failed with nothing landed still dropped its prefixes and advanced
+the table, so every replica read the prefixes back from L3. When every request's broker answered that nothing of it
+landed (or the request was never sent), nothing is dropped and nothing advanced, counted by
+`threetears_load_failures_nothing_landed_total{table}`. A cancel, a lost reply or a broker naming no outcome still
+drops and advances.
+
+**Fixed:** a pod kept a failed request's delta file only when its broker answered rows committed, so a load whose
+intent record or COMMIT in doubt named the file with 0 rows committed had that file swept, and the writer's confirm of
+it became a recovery by key. The file is now kept while any record may name it: rows committed, a COMMIT in doubt, or
+a file begun. `threetears_load_requests_failed_total{owner="hub"}` now counts a kept file and `owner="hub_none"` a load
+where nothing ran. A file kept although its answer says nothing landed is handed to the writer's fold once the record
+saying the same is heard, or at once if it was heard first, and deleted (in delete mode) only once every copy's
+position is past that record's epoch (decision 54), never by the orphan sweep; it used to stay on the volume for ever.
+
+**Fixed:** the writer confirmed every stopped load's file by reading the request's keys from L3 by key, 0 rows
+committed included. A file whose record says nothing landed is now written again empty under its name, marked
+confirmed, reading nothing from L3 or from the file. It is never folded, and is deleted as the pod's kept file is: in
+delete mode, once every copy is past the record's epoch; never by the orphan sweep. An ask for it whose record the
+writer's own registry heard is answered from that, with no read of the epoch log: one read of the file's keys each,
+the empty file written once.
+
+**Fixed:** every copy held a stopped load's states and asked the writer every few seconds until it confirmed a file of
+a load that wrote nothing. The registry now applies such a record as no change: nothing applied, dropped or waited
+for, the volume not read; a wait for the same file under the load's intent record ends too. Counted by
+`collection_unconfirmed_delta_files_landed_nothing_total{table}`. Each copy sends the writer one ask for the file
+(`DerivedCacheRegistration.on_file_landed_nothing`), never waited on and never sent again, whatever the answer;
+counted by its answer on `copy_follower_delta_file_recreate_requests_total`.
+
+**Fixed:** the writer's fold never folds such a file and never waits for it, so no full lists it open and no state is
+held back. A writer restarted while the load still ran (its walk read the intent record as the file's newest) lets go
+of the file once a newer record of the same incarnation saying nothing landed is heard; it used to list the file open
+in every full until the log's retention passed the table's states.
+
+**Fixed:** a file of a load that landed nothing that a restarted writer skips, at its start's walk or once its
+registry hears the record later, was never deleted: the orphan sweep is ruled out for it, and nothing else took it. It
+is now doomed at that record's epoch (the newest heard past the walk's, else the walk's own) and deleted exactly as
+such a file heard in steady state: once both fulls cover it by name and every copy is past the record.
+
+**Changed:** a fold that keeps its delta files (retention `keep`, the reports pod's) now deletes the file of a failed
+load whose record says nothing of it landed (the pod's file kept for that record, and the writer's empty confirm of
+it), by the same rule delete mode uses: both fulls cover it by name, nothing in use names it, it is not in flight, and
+every live copy's beat, read right before the delete, is past the record's epoch. No row of such a file reached L3, so
+it is no history; kept, each failed load's file stayed on the volume for ever, as large as every row its request sent
+(Pace's ruling, 2026-12-03; design decision 51's exception). Everything else `keep` kept it still keeps: every file
+whose rows landed, and every orphan whose commit's reply was lost. A fold given no copies' positions (`copies=None`)
+deletes nothing. A delete the volume fails keeps the file for the next round, counted by
+`delta_fold_deltas_kept_total{why="volume_error"}` (in delete mode it used to raise out of the round). Each such
+delete is counted by `delta_fold_landed_nothing_deleted_total{table,retention}`.
+
+**Changed:** a copy beating for its pins (`CopyBeats(marks=False)`, a keeping pod's) now says its marks in the puts it
+already makes (each interval, each pin and unpin, its first after the start), so a keeping fold can tell when every copy
+is past such a record; it is still never put after a change, so no L2 put is added. A mark said up to an interval late
+only keeps a file longer. A copy older than 0.96.6 says none: the fold keeps every such file while one runs.
+
+**Fixed:** a process holds four capped lists of its own saves (orphans, files awaiting their record, records saying a
+load landed nothing, files of loads that landed nothing held for the fold), each letting its oldest names go past its
+bound. The records' list let go with no trace. Every name let go from any of the four is now logged at WARNING and
+counted by `delta_files_own_saves_let_go_total{held}` (`held`: `orphans`, `awaiting_record`,
+`records_landed_nothing`, `landed_nothing`).
+
+**Rolling:** the reply's `outcome` and `files` and the record's `unconfirmed_outcome` are added fields. A pod older
+than this reads only the reply's `row_count`; a reader older than this ignores the record's field and confirms the file
+from L3 as before. A reply or record without them is read as today: any row may have landed. The hub passes
+`unconfirmed_outcome` only when its 3tears takes it. A writer older than this that restarted while the load ran holds
+the file waiting to be confirmed until a copy asks: a copy of this version sends one ask for each such record (the
+migrate step, removed once no 0.96.5 writer can run), which that writer confirms from L3 by key, ending its hold. A
+copy older than this still waits for such a file and asks; a writer of this version confirms it empty without reading
+L3, and the file stays on the volume until every copy is past the record's epoch, so that copy reads it.
+
+### core: a platform pool's wait for a connection is bounded, named when it runs out, and counted
+
+**Fixed:** asyncpg waits for a pool connection with no limit unless the caller names one, and every implicit acquire
+(`pool.fetch`, `execute`, `executemany`, `fetchval`, `fetchrow`, `fetchmany`, `copy_*`) names none. With every
+connection held, a request waited for ever: no error, no log line, no metric. Every pool
+`create_pool_with_startup_timeout` starts is now a `BoundedAcquirePool` (`threetears.core.utils`), whose wait for a
+connection that names no `timeout=` is cut off at `acquire_timeout` (new argument; default
+`DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS`, 30 s, the bound the hub pool's statements run under). A caller's own
+`acquire(timeout=...)` always wins, and asyncpg still keeps it as the release's bound. `acquire_timeout=None` waits
+without limit, an explicit opt-out; nothing in 3tears takes it.
+
+A wait that runs out, at the pool's limit or a caller's own, raises `PoolAcquireTimeoutError`, a `TimeoutError`
+carrying `pool_name`, `max_size`, `in_use` (connections checked out), `waited_seconds` and `limit_seconds`; logs one
+ERROR naming the pool, its size, the connections in use and the limit; and counts one
+`threetears_pg_pool_acquire_timeouts_total{pool}`. Every wait that gets a connection or runs out is one sample of
+`threetears_pg_pool_acquire_wait_seconds{pool}`, bucketed 1 ms, 5 ms, 25 ms, 100 ms, 0.5 s, 1, 2.5, 5, 10, 15, 20,
+25, 30 and 35 s: the whole range up to the 30 s limit and one past it, so a pool filling up shows before its waits run
+out (prometheus' default buckets stop at 10 s). A cancelled wait raises `CancelledError` and counts nothing; a `TimeoutError` from
+inside a wait under the pool's own limit (a connect's own bound) stays itself.
+
+**Fixed:** a release could hold its connection for ever. asyncpg spends a release's budget waiting for a cancelled
+statement's cancellation to be acknowledged and then on the reset, and takes that budget from the acquire's own
+`timeout`, which an acquire that named none left None: a statement cancelled on a peer that vanished without a TCP
+reset kept its connection checked out, and the pool looked full for ever. A wait that names no `timeout` now hands the
+pool's `acquire_timeout` to asyncpg as the acquire's timeout, so every release has that budget; when it runs out asyncpg
+terminates the connection, `BoundedAcquirePool.release` counts it in
+`threetears_pg_pool_connections_terminated_on_release_total{pool}` and logs one ERROR naming the pool, and asyncpg's
+`TimeoutError` reaches the caller as before. A caller's own `timeout=` stays its release's budget; a pool built with
+`acquire_timeout=None` keeps the unbounded release. (asyncpg 0.32.0 also ends a cancellation it cannot complete within
+the connection's `command_timeout` by terminating the connection, so a pool with a `command_timeout` was bounded on
+that path already; a pool without one, or a reset that never answers, was not.)
+
+A datasource driver answers it as it answered asyncpg's bare `TimeoutError`: a borrowed pool's (5 s,
+`BORROWED_POOL_ACQUIRE_TIMEOUT_SECONDS`) is `DriverPoolBusyError`, caused by it; the driver's own pool's is raised as
+itself, after 30 s where it used to wait without end.
+
+**Added:** `tests/enforcement/test_pools_are_built_by_the_helper.py` refuses, in every package's `src`, a call to
+`asyncpg.create_pool`, a construction of `asyncpg.Pool`, a `BoundedAcquirePool` built outside the helper, and a
+subclass of `asyncpg.Pool` outside `pg_pool_acquire.py`. The helper was the only site.
+
+### observe: `histogram()` takes the buckets it names
+
+**Added:** `threetears.observe.metrics.histogram(..., buckets=)`, the bucket upper bounds for a value whose range
+prometheus' default (5 ms to 10 s) does not resolve. Without it a histogram gets prometheus' default buckets exactly as
+before, so no existing metric changes. Every request for one name passes the same buckets: a second request with
+other buckets, or with none after some, raises prometheus' `ValueError` (`Duplicated timeseries`), as a second
+request with another kind or other label names already did; one name never carries two shapes.
+
+### core: a load the hub answers busy is raised as nothing ran; a count mismatch names each file
+
+**Added:** the pod reads `LOAD_FILES_BUSY`, the hub's answer to an `l3.load_files` request that queued on its broker
+past its whole wait, as what it is: nothing ran (no file fetched, no row committed, no record written). The client sends
+the request once and raises `LoadFilesBusyError`, a `DataLayerUnavailableError`, logged at WARNING; its collected answer
+says nothing landed, so a load of a table with no delta file drops nothing and advances nothing, and a load's delta file
+is left to the orphan sweep (no record names it). The caller sends the same request again after a wait of its own. The
+client never sends it again itself: the hub dates each request's whole-load deadline from that request's own arrival
+and answers busy only in the last half second of it, so no second send fits inside the load's one wait, and one past it
+could commit rows after the pod stopped waiting. Rolling: a hub before this never answers it; a pod before this raises it
+as a refused load.
+
+**Changed:** a load answered a success whose row count is not its files' raises `LoadCountMismatchError`, a
+`DataLayerUnavailableError` as before, carrying `declared` and `committed` (each file's rows, in request order),
+`rows` and `files_in_question` (every file when the reply named no file's count).
+
+### core: a failed fold round is tried again from the volume; a failed rebuild keeps the tables it read; an open file holds back only its states
+
+**Fixed:** three failed fold rounds in a row handed every queued table to a recovery by key, an L3 read of every change
+since the full, for a fault of the volume or the worker that the same round gets past once it clears. A failed round now
+keeps its files and is tried again, the same round from the volume, after a wait of 1 s doubling to 60 s (the copy
+follower's `RETRY_WAITS`; `DeltaFolds(retry_waits=)` sets it). Only a file the volume no longer has, or has unreadable,
+is handed to a recovery, as a lost file, and the round of the rest is tried again at once without it. The
+`delta_fold_queue_capped_total` counter and the `rounds_failed` why of `delta_fold_recoveries_total` are gone.
+
+**Fixed:** every commit pokes the fold, and a poke tried a failed round at once, so under a steady flow of commits a
+failing round was tried commit after commit, each a worker round and an ERROR with its traceback, and the doubling wait
+did nothing. No fold round is now tried until the wait ends, however often it is poked; what is told meanwhile joins
+the round tried then. A rebuild, a recovery or a start's walk still runs during the wait. `DeltaFolds(retry_sleep=)`
+sets how the wait is slept (`asyncio.sleep` by default). **Changed:** `DeltaFolds.fold_open` answers False while that
+wait runs: its asks are queued, not folded, and join the round tried once the wait ends; it used to answer True with
+nothing folded.
+
+**Fixed:** a delta file on the volume whose bytes are damaged (a checksum that does not hold, no checksum trailer, Arrow
+refusing bytes whose checksum holds) failed every round the same way, and one round folds every table, so one such file
+stopped every opted-in table's fold. The round's failure now names the file, and the writer hands that file alone to
+the lost-file recovery by key, as it does a file gone from the volume, counted by
+`delta_fold_unreadable_files_total{table}`; the rest is folded. A volume error carrying an errno (EIO, ESTALE, a mount
+gone) is not the file's damage: the round keeps every file, waits and is tried again.
+
+**Fixed:** a failed round's check of which files the volume still has read any volume error (EIO, ESTALE) as "gone", so
+during an outage every file of the round was handed to a recovery by key, an L3 read for a file still there. Only "no
+such file" is gone now; any other error hands nothing on, and the round takes its wait. A writer's start whose walk
+of the epoch log meets such an error raises it, where it used to leave the file out of the files it folds.
+
+**Fixed:** a rebuild of fulls from L3 that failed on one table's read cleared every file it had staged, and the next
+try read every table again. A table read whole before the failure now keeps its files, and the next try publishes it
+without reading it again, while the writer's term, the why it was owed for and the asks applied to it are unchanged.
+
+**Fixed:** a table with any file outside the fold's round (a commit not ended, a failed load's file waiting to be
+confirmed) had no part marked current and was never asked to refold, so one long open file kept every other state's
+part at its version until the table's floor aged past the log's retention and a recovery by key was owed. Now only the
+states that file reaches are held back; the rest are marked current and refolded. A file whose states cannot be read
+still holds back the whole table.
+
+### core: a dead writer's window: its run deleted names each prefix's delete epoch, and a table that failed is tried again after a doubling wait
+
+**Added:** `EpochChange.run_deleted_at`: on the whole-table record of a run deleted that the lost-write backstop
+announces for a dead writer's window, each prefix's newest run marker epoch, one a prefix in its order (L3 hides every
+row under the prefix stamped below it). `advance_recording`, `epoch_change_body` and
+`EpochGenerationSource.advance_with_change` carry it, handed only to a source that takes it; it is refused on any
+record but one of prefixes naming no file and no reason. No follower reads it yet: a copy of a table that opts in to
+delta files still refuses such a record and reloads the table from the next full. The window's whole changes are now
+recorded before its named or bracketed rows. Rolling: a reader before this ignores the field; one that does not read
+whole is read as none.
+
+**Fixed:** a dead writer's window that failed for one table was announced again whole at every pass (every 5 s beat),
+every table of it, each costing every follower a re-read of the window's keys. Now only the tables that failed are
+announced again, after a wait of one beat doubling to 60 s, logged at WARNING. `collection_lost_write_writers{state=
+"stale"}` counts the windows waiting too. The memory of a window announced in part is the recovering process's own: a
+recoverer that takes the lease over announces the window whole once, as before.
+
+### core: a scope epochs read continues a full leg past its cut
+
+**Fixed:** when one leg of `ScopeEpochs`' changed-scopes read filled its half page, both legs were read again from
+their start and the first statement's rows thrown away. Each leg is now continued past the last row the statement read
+of it, the pending leg first.
+
+### core: the registry reads a commit marked complete that names no state as empty; a whole-table note is read once a stretch
+
+**Fixed:** `complete_scopes` answered None (not known, read as the whole table) for a record marked complete that names
+no state, a commit whose delta files hold no row and no delete marker. It answers `()` now, and `WantedFile.scopes` is
+empty: nothing to reload. The writer's lost-file recovery still reads such a record as every state.
+
+**Fixed:** a copy behind on a table whose change notes name a whole-table write read the same notes again at every
+pass, from the same `since`, a bracket that only grew, for the same `notes_whole` answer. The registry now answers a
+pass from the same `since` `notes_whole` with no notes read, says so once at WARNING, and reads again from a new
+`since` or once the table is caught up. `BEHIND_REASONS["notes_whole"]` says what ends it.
+
+### core: a copy reloads only what a lost file, a refused prefix, a lost log or a whole-table note moved
+
+**Fixed:** a covered or lost delta file of a load or a clear reloaded the whole table from the full, since its record
+names no scopes. It now reloads the states its prefixes name, and a refused prefix record does the same; either reloads
+the whole table when a prefix does not name the state column or the key does not hold it.
+
+**Fixed:** a lost file whose commit is known to have written no state (`complete_scopes` empty) sent the table waiting
+for the whole table's full, every state held. It is no longer waited for, and a wait whose states are known and none
+ends with nothing reloaded. A wait past the held cap merged with a lost or covered file's keeps the states it still
+has to name, instead of widening to the whole table.
+
+**Fixed:** a wait for the writer's full kept one reason, the newest heard. A covered or lost file's wait, or a refused
+partition's, joining a wait past the held cap or past a whole-table note took over: the bar stayed, but the ask for
+the states stopped, as did the moved-parts-only reload, a lost log's end of the wait and the counts. A merged wait now
+keeps every reason that joined it, and each policy is read off all of them. **Added:** module `copy_full_wait`:
+`FullWait` (the wait), `merged_wait` (two waits joined: reasons and states united, the bar never lowered on a keeping
+join) and `ReloadWhy` (the reasons).
+
+**Fixed:** a lost epoch log replaced only a wait past a whole-table note. It now replaces any wait whose full must be of
+the lost log's incarnation (a reset's, a schema change's, a file's, a refused partition's or a held cap's), which the
+writer's recovery, publishing under the new incarnation, would never meet; such a wait lasted until a restart.
+
+**Fixed:** a copy whose epoch log was lost reloaded the whole table from the writer's recovered full. It now loads only
+the parts whose file, fingerprint or version differ from those it loaded and has applied since, and reads nothing when
+none differ; any doubt (a key of no known state, a table back filling its start, a table with no state split) reloads
+the table whole. The reload is counted once it lands, as what it reloaded: `collection_whole_reloads_total{why=
+"lost_log"}` for every part, the new `lost_log_parts` for some (their number at WARNING), nothing for none.
+
+**Fixed:** a copy behind on a table whose change notes name a whole-table write stayed behind until a restart. A table
+that starts from the volume now waits for a full holding it at or past the generation it read (the new reload why
+`notes_whole`), asks the writer to fold every state to there (the ask a wait past the held cap makes), and reloads the
+table from it as a lost log's reload does, never from L3; its next catch-up walks the log from the full's version.
+Counted as `notes_whole` or `notes_whole_parts`. A lost log replaces such a wait for a full of an older incarnation.
+
+### core: a copy's failures back off and keep what they finished
+
+**Fixed:** a poke ended a failed pass's retry wait, and every key heard pokes, so under a steady flow of changes a
+failing pass was tried again at once, pass after pass. The wait (1 s doubling to 60 s, `retry_waits`) is now kept,
+poked or not; what is heard meanwhile joins the next pass.
+
+**Fixed:** a reload from the volume that failed was tried again every `poll_seconds` (1 s), staging the table from the
+volume each time. It now waits from the first of `retry_waits` (or `poll_seconds`, the longer), doubling to the
+longest; the status says when it looks again.
+
+**Fixed:** a writer that answered `no_writer` or `failed` to a copy's ask for a file was asked again at every file
+poll, for as long as the wait lasted. Each such answer in a row now doubles the wait before the next ask, from
+`file_poll_seconds` to the longest of `retry_waits`; the file itself is still looked for at every poll.
+
+**Fixed:** a lost stage (`LookupError`) or a delta file staged by name that left the volume made the copy forget every
+table's stage and read every change again. Now only the tables whose stage the backend no longer lists
+(`staged_stages`), or whose staged file is gone, are forgotten; every other table keeps its stage. When nothing names
+what was lost, every stage is forgotten as before.
+
+**Fixed:** a pass that failed mid-read of a table (an L3 timeout, a file error) dropped the table's whole stage,
+earlier passes' included. The pages it finished, each with its keys and rows staged, are now kept with the earlier
+stage, and the next pass reads only the keys not staged. A keys page staged without its rows, or rows staged from files
+after the pages, still drops the stage.
+
+**Changed:** the drift check does not read again a state it found equal to the same part, version and fingerprint,
+until a change, a reload or a start writes the state's rows. Counted as the new `unchanged` outcome of
+`copy_follower_drift_checks_total`.
+
+### core: a copy's start defers settles before its first apply, and plans a part whose runs are not ranges of it as one range
+
+**Fixed:** a start from the volume deferred its settles only after the start returned, so its newest-first steps each
+re-derived pages that the whole settle after the start derives again (cobalt prod 2026-12-03: six steps at 64-68 s
+each, a reports pod 13.5 min to start). The backend is now told before the start's first apply, and the whole settle
+runs once, at a pass after the start.
+
+**Fixed:** one part of a per-run table whose runs are not ranges of it made the whole table load whole, with no newest
+first and no back fill. That part is now planned as one range of all its rows, loaded first; the rest of the table
+loads newest first (`VolumeFulls.part_plan(..., whole=True)`, said at WARNING).
+
+**Fixed:** a back fill that met a part a newer full had swept planned that state's part of the current full by its
+runs alone, so a part not ranged by run answered nothing: the state's runs still to load were dropped with an ERROR and
+missing from the copy until a restart or a reload. That state's part of the current full is now planned as a start
+plans it, and a part not ranged by run loads whole, as one range, from the volume.
+
+**Added:** INFO lines for a start's timing: a per-run table's start plan (parts, runs, seconds), and an apply's derived
+pages after its settle hooks (hook seconds, page seconds, pages, rows). `test_copy_start_prod_shape` (loop_timing)
+times a start at a reports pod's shape, a tenth of its rows by default (`THREETEARS_PROD_SHAPE_SCALE=full` for all),
+under an 8 GiB memory guard.
+
+### core: a back fill that meets a swept state's unranged part asks the writer to cut it, then reads only the runs it lacks
+
+**Fixed:** a back fill that met a part a newer full had swept, whose state's current part is not cut by run (an older
+writer's), loaded that part whole: 100% of the state's rows, since no fold rewrites a state with no open deltas. The
+copy now holds that state's missing runs out of its back fill (the log's catch-up still waits for them: stale, never
+missing) and asks the writer, through the delta-files ask, to cut that one part by run
+(`DeltaRecreateRequester.ranged_part`, body `{"table", "want": "full", "range": <scope>}`). The writer's next fold
+round rewrites it in its worker process, its rows and version as they were, beside the old part, and publishes it
+(`DeltaFolds.range_part` answers `ranged`, `ranging` or `unranged`). The copy asks once a wait, the wait doubling over
+`RETRY_WAITS` (never per pass, poke or commit), and plans only the pieces holding a missing run, from the manifest. One
+rewrite however many copies ask. A rewrite holding fewer rows than the part, or not cut by run, is deleted and never
+published; that state is then answered `unranged` and the copy loads it whole, as before. Design: decision 57.
+
+**Fixed:** a back fill replanning from a part already cut in pieces took the pieces whose highest run was still to
+load, so a piece whose highest run was not, though it held runs that were, was dropped. Pieces are now taken by their
+run range (`FullPart.cut_by_run`, new).
+
+**Bounded:** the copy's hold for the writer's cut ends for each state at its own bound, never later: the asks of the
+doubling waits up to and including the first at the longest of `retry_waits`, with `RETRY_WAITS` 8 asks over 123 s.
+Not cut by then (a writer answering `failed`, `no_writer` or `ranging` every time, or a 0.96.5 writer with no `fulls`
+wired, whose refusal the copy hears as `failed`), the state's part loads whole as for an older writer, counted
+`why=gave_up` once and said in one WARNING naming each state, its runs, its asks, the last answer and what happened
+to it (`planned`: `whole`, or `nothing_owed` when the current full holds no row of the state: L3 held none at that
+full's version, and the log's catch-up applies every change since). That no-part line is a WARNING, no longer an ERROR
+saying runs were not back filled: none are owed. A stopped copy sets the held gauge to 0. While any state
+is held the copy applies no log change; the bound caps that too. The writer answers every ask a round takes: a skipped
+ask (its table owed a rebuild, no such table or part, a round that published nothing) is said at INFO with why and
+counted `skipped`, no longer `rewrite`; `rewrite` is counted when the round rewrote the part. An asked state the same
+round folds by reusing its delta file as the part (no pieces) is cut in that round, where it was skipped.
+
+Counted: `copy_follower_ranged_part_requests_total{table,outcome}`,
+`copy_follower_ranged_part_fallbacks_total{table,why}` (`not_supported`, `unranged`, `no_asks`, `gave_up`),
+`copy_follower_ranged_part_held_states{table}` (gauge),
+`delta_part_range_requests_total{table,outcome}` (`rewrite`, `shared`, `unranged`, `skipped`) and
+`delta_fold_states_total{how="ranged"}`.
+
+**Rolling:** a 0.96.6 copy beside a 0.96.5 writer: the old writer reads the ask as an ask for the table's full and
+answers `present`, which a 0.96.6 writer never answers to it; the copy then never asks that writer again
+(`why="not_supported"`, once) and loads each such state's part whole, as before. A 0.96.5 copy never sends the ask; a
+0.96.6 writer answers every older ask as before. Nothing for a consumer to change.
+
+### core: a per-scope reload staged under a rule the table no longer has is re-cut, never read again
+
+**Fixed:** a per-scope reload staged under a table's rule that changed meanwhile (the table crossed the tier floor) was
+refused with `ReloadStale` and read again from the volume. The shared copy now applies it under the rule now, as a
+change: the scope values' held rows deleted by key, the staged rows upserted. Cost: the scope values' own held rows,
+read for their keys. `ReloadStale` is no longer raised; it stays for callers that name it.
+
+### core: a volume error is never read as a gone file
+
+**Fixed:** the copy, the fold and the fulls looked a file up with `Path.is_file` / `is_dir` / `exists`, which answer
+False on any `OSError` (Python 3.13+), so during a volume outage (EIO, ESTALE) a file still there acted as gone: a
+copy's back fill replanned parts still on the volume from the current full; an apply that met a missing file forgot the
+stage of every table whose file could not be looked up, and read its change again; the writer's list of fulls' files to
+delete dropped a pinned or previous manifest and listed the parts a live copy reads; the manifests directory read as no
+full published; a recovery's listing of leftover delta files left a file or a table's directory out. Only "no such
+file" (`FileNotFoundError`, `NotADirectoryError`) is gone now (`threetears.core.collections.volume_lookup`). Any other
+error raises: the copy's pass and the fold's round take their doubling wait with plan and stages kept, the recovery
+takes its own wait, and the list of fulls' files to delete is empty that round, logged at WARNING. Three places count
+the error and carry on instead of raising: a copy's start meeting it at its look at the full looks again at the volume's
+pace, keeping the tables it applied and asking the writer for nothing; a rebuild meeting it after its publish (listing
+the old delta files it covers, sizing its parts) stands, hands back no old delta file that round, and logs at WARNING
+(`delta_fold_rebuild_volume_errors_total`); a later rebuild of the table lists those files again.
+
+**Changed:** a failed rebuild or recovery is tried again after a doubling wait of its own (1 s to 60 s): no rebuild or
+recovery runs until it ends, however many commits come meanwhile. It was tried again at every commit, each an ERROR with
+its traceback, a rebuild's each a whole read of its tables from L3. That wait gates rebuilds and recoveries alone: fold
+rounds of every other table and the quiet passes run during it, and a failed round's wait never holds back a rebuild or
+recovery. A start whose rebuild or recovery fails answers without that table (it used to try once more before
+answering), and the table is tried once the wait ends.
+
+### core: a shared Arrow worker past its bound that gives its memory back in place is kept
+
+**Changed:** a `SharedArrowPool` worker whose private memory passed `private_bytes` during a job was replaced after it,
+and the new worker mapped the version again (every back-fill step of a copy's start did so). After such a job the
+worker now collects Python's cycles, releases Arrow's unused pages and trims glibc's heap, then reads what it holds; the
+pool replaces it only if that is still past the bound, and otherwise keeps it with its mapped version and counts it
+(`kept_in_place`). The job's peak is still read as `last_private` and logged at WARNING as it crosses. Without `/proc`
+the measure is the process's peak, so nothing changes there. Hosts need do nothing.
+
+### core: a shared Arrow worker's replacement starts on the side; a dead worker's starts as its death is heard
+
+**Fixed:** a `SharedArrowPool` worker still past `private_bytes` after its in-place release left its pool stale, and the
+next job threw the pool away and waited for a fresh one's processes: 13-147 ms a job right after a replacement on an
+M4 laptop against 6-8 ms steady, more on a loaded host (2026-12-03). The replacement now starts on a thread as the job
+that tripped the bound returns; the old workers keep taking jobs, unjudged (no release after each job: it cost 71 ms
+median a job), until every new worker has started and answered a job; then the new generation takes over and the old
+one finishes its jobs and exits. A job right after a replacement: 1.6-1.8 ms median (12 ms before, same laptop). A
+worker that dies breaks its whole executor (`BrokenProcessPool`), so there is nothing to serve on: its replacement
+now starts as the death is heard (each worker holds a lifeline pipe the pool watches), not at the next job, which waits
+only for what is left of the start. One replacement at a time; `close()` waits for one in flight and shuts both
+generations. The worst memory with two generations is what it was: the old workers as they are plus the new ones idle,
+at most `workers` jobs across both. New diagnostics `replacing` and `waited_for_start`; metrics
+`threetears_shared_arrow_worker_starts_begun`, `_ready`, `_failed`, `threetears_shared_arrow_worker_start_seconds` and
+`threetears_shared_arrow_jobs_waited_for_start` (0 for a worker past its bound), each by `pool`. Hosts need do nothing.
+
+### core: a shared Arrow generation whose idle worker died is reaped whole
+
+**Fixed:** the reaping of a `SharedArrowPool` generation one of whose idle workers died could wait for ever, and
+`close()` with it, the old generation's other worker left running. An idle worker waits for a job holding the
+executor's call queue's read lock; when the dead one held it, the survivor never reads its shutdown sentinel, and the
+executor terminates the survivors only when it hears the death before the shutdown (it hears a forked worker's death
+from the fork server, the pool from the worker's lifeline, which can come first). 3 and 7 of 10 such reapings hung with
+the fork server held meanwhile (2026-12-04). The reaping now kills the broken generation's live workers before its
+waiting shutdown, so the wait joins only dead processes; the executor fails every job of a broken pool anyway, so no
+caller sees a difference. A generation retired whole (replaced or closed) keeps its polite shutdown. Hosts need do
+nothing.
+
+**Fixed:** `close()` right after an idle worker died could still wait for ever: the pool heard the worker's end once
+the close had begun and took it for one of the close's own exits, so nothing was killed and the close's polite
+shutdown joined the survivor (3 of 10 closes in a script; 7 of 10 in a test that holds the order, 2026-12-04). A
+worker that exits as asked now says goodbye on its lifeline first (from `atexit`, which the fork server's child runs
+on its own exit and never on a kill, a signal or `os._exit`); an end with no goodbye is a death whenever it comes,
+before or during a retirement or close, and the pool's watch then marks the generation dead and kills its other
+workers itself, which releases a shutdown already waiting. A healthy close stays polite: every worker says goodbye and
+exits by itself. Hosts need do nothing.
+
+### core: a bulk upsert and a versioned table's gone markers go through the hub's Arrow write door
+
+**Changed:** `SqlL3Backend.upsert_many` (every `save_rows` upsert, and `save_arrow` where its own Arrow plan declines)
+sends each batch to a hub that announced `write_arrow` as an Arrow `l3.tx.copy` naming the statement its multi-row
+`INSERT` stood for: `on_conflict: "update"` with the key and the mutable columns sent (`DO UPDATE`; the hub rises a
+stamped table's epoch as the `INSERT` did), an empty update list for an ignoring table (`DO NOTHING`), a plain copy for
+a raising one, an append for a versioned one. Why: the `INSERT` of 1,000 rows binds up to 32,000 parameters, and the
+hub's database driver prepares and encodes each on its event loop, about 20 ms held a statement; through the door a
+worker process encodes the rows. The staged write is 2-3 statements at the hub against 1, even with the `INSERT` or
+faster from 64 rows up. The rows keep the caller's order (the lock order) and become Arrow once, on the copy build
+thread. Through the door `upsert_many` answers the rows the hub counted (a held row `DO NOTHING` left alone is not
+among them); as the `INSERT`, the rows sent, as before.
+
+The `INSERT` stays, counted as the slow path `sql.upsert_many_statement` on the rail, only where the door is declined:
+a jsonb or vector column to a hub without `write_arrow_json_vector`, an update moving a row between tenants (the same
+rule `arrow_write_plan` declines by), a hub without `write_arrow`, no pyarrow, and one row whose Arrow alone is past
+one request (the sections below: a write handed no transaction opens one of its own; a batch past one request is
+halved). A direct pool's `INSERT` is not counted. A failed copy raises what the `INSERT` raised (`asyncpg.UniqueViolationError`
+and the rest of class 23, `DataLayerUnavailableError`); nothing is sent again.
+
+**Changed:** `mark_gone` of a versioned table (`delete_rows`) sends its gone markers to a hub with the door as a copy
+that appends (`append: true`, `max_rows` a request), never the multi-row `INSERT`.
+
+**Added:** `_ProxyConnection.copy_records_to_table(conflict_columns=, update_columns=)`: given a conflict target, the rows
+go only as the door's Arrow envelope; with no door, no pyarrow or Arrow past the budget nothing is sent and
+`ArrowWriteDoorClosedError` (a `ValueError`, with its `reason`) says so. `write_arrow_rows` raises the same for no door.
+A JSON copy never carries the conflict fields.
+
+Rolling (expand only, nothing new on the wire): a 0.96.6 pod beside a hub with `write_arrow` upserts through the door; a
+0.96.6 pod beside a hub without it sends today's `INSERT`, counted; a 0.96.5 pod sends today's `INSERT` to any hub.
+The pod reads `write_arrow` from every `tx.begin` reply, so it never sends a hub the fields it does not read.
+
+### core: a bulk write handed no transaction goes through the door too; a batch past one request is halved; each slow write is counted once
+
+**Changed:** `SqlL3Backend.upsert_many` handed no transaction (`conn=None`) on the L3 rail runs in a transaction of the
+store's own: `tx.begin`, every batch through the hub's Arrow write door, `tx.commit` naming the rows' lowest stamp; a
+failure rolls it back. Before, each batch went as the multi-row `INSERT` on `l3.query`, its own commit. **What changes
+for a caller:** a failure now lands none of the write's rows, where earlier batches stayed. The one such caller, the
+L2-first saver (`SchemaBackedCollection.save_many_to_store`), relies on no part landing: on any failure it saves the
+window again an epoch at a time, a carry being safe repeated. The session runs under the backend's statement timeout,
+the one each `l3.query` statement ran under. Rows the door declines whatever the hub (a tenant move, no pyarrow) open
+no transaction and go as before; a hub without `write_arrow` gets the `INSERT` inside the transaction, counted. A jsonb
+or vector column opens one too, since only the hub's `tx.begin` reply says whether it carries them
+(`write_arrow_json_vector`): through the door when it does, else the `INSERT` inside the transaction, counted with the
+reason `NO_JSON_VECTOR_DOOR`. A request-bound connection and a direct pool are unchanged. Why: Pace, 2026-12-03, a big write
+outside a transaction left on the `INSERT` is a time bomb.
+
+**Changed:** a batch whose Arrow is past one request (the batches are cut by the copy's JSON measure, and Arrow lays out
+some rows wider) is halved and each half sent through the door in turn, in the caller's order, until a piece fits or one
+row remains. One halving for every write to a hub with the door (`SqlL3Backend._copy_halving`): `upsert_many`'s
+upserts and plain copies, `copy_many`'s copies and appends, `mark_gone`'s appended markers, with or without a jsonb or
+vector column. Only one row whose Arrow alone is past the request goes as the `INSERT`, counted at its write's site
+(`sql.upsert_many_statement`, `sql.copy_many_statement`, `sql.mark_gone_statement`). To a hub with the door,
+`_ProxyConnection.copy_records_to_table` sends a plain copy or an append past one request no longer as a JSON copy:
+it answers `ArrowWriteDoorClosedError` with `past_budget` (new), nothing sent, for the store to halve; the connection
+answers for one request, since a connection that cut a batch and failed part way would leave its first parts sent. To a
+hub without the door that reads an Arrow copy, such rows still go as JSON, counted `nats_proxy.copy_json`.
+
+**Added:** the slow-path site `sql.copy_many_statement`: one row of `copy_many` whose Arrow alone is past one request to
+a hub with the door, sent as an `INSERT` with no conflict clause.
+
+**Added:** the slow-path site `sql.mark_gone_statement`: a versioned table's gone markers sent on the rail as the
+multi-row `INSERT` (a hub without the door, no pyarrow, a jsonb or vector key column to a hub without
+`write_arrow_json_vector`), counted as the bulk upsert's is.
+The `INSERT` needs no pyarrow. A versioned table's gone markers handed no transaction are refused before anything is
+sent, as before (`UntouchedScopesError`: their scopes are touched only in a `CallerTransaction`).
+
+**Fixed:** `SchemaBackedCollection.save_arrow` falling back to `save_rows` counted `schema_backed.save_arrow` and then
+the write counted `sql.upsert_many_statement`: one slow write, counted twice. It now counts its own only where the write
+it falls back to counts nothing itself (`ArrowWritingStore.counts_slow_write`, new on `SqlL3Backend`): the count stays
+where the cause is known, with its reason. A replay that refuses slow paths sees one site per slow write.
+
+### core: tables with jsonb and vector columns go through the hub's Arrow write door too
+
+**Changed:** to a hub whose `tx.begin` reply says `write_arrow_json_vector: true`, a table with a jsonb or vector column
+is no longer declined by the Arrow write door. `upsert_many` (`DO UPDATE`, `DO NOTHING`, a raising table's plain copy, a
+versioned table's append), `copy_many` (`save_rows(..., copy=True)`), `mark_gone`'s appended gone markers and
+`arrow_write_plan` (`save_arrow`, `delete_arrow`) send it as an Arrow `l3.tx.copy`, each such column an Arrow `string`
+(never `large_string`, never in `json_columns`) holding the text today's `INSERT` binds: jsonb
+`json.dumps(transport_param(encode_jsonb(v)), default=json_default)`, vector `encode_vector(v)`, an Arrow null exactly
+where that is None (so the jsonb text `"null"` is SQL NULL, as today). The hub casts the text to the column's type, the
+input function the `INSERT`'s `::jsonb` / `::text::public.vector` reached, so rows land or are refused exactly as
+before. Why: the owner's ruling of 2026-12-03, that no table is left writing through a workaround because the door
+lacked these types. This supersedes "a jsonb or vector column" among the declines in the section above.
+
+Costs, measured (Apple M-series, CPython 3.14, CPU per 1,000 rows, on the copy build thread taking turns with the
+loop): `save_rows`' jsonb values of ~250 bytes, 6.6 ms for the whole Arrow build (6.2 ms before, as a JSON column);
+vector(1024) already text, 28 ms, no value converted. `save_arrow` converts a value at a time, counted as the slow path
+`arrow_copy.converted_column`, only where no Arrow kernel gives the same text: jsonb given as text (8.9 ms: today's
+`INSERT` re-encodes it, `json.loads` then `json.dumps`), as a struct or list (6.3 ms). A vector given as text or as a
+list of float32 or float64 (next section), and a column of nulls, are laid out by Arrow alone.
+
+**Added:** `WRITE_ARROW_JSON_VECTOR_FIELD`, `NO_JSON_VECTOR_DOOR`, `text_cast_type` in
+`threetears.core.backends.arrow_copy`; `ArrowWritePlan.text_cast`; `copy_rows_arrow(text_cast=)`,
+`planned_write_table(text_cast=, loop=)`; `_ProxyConnection.write_arrow_json_vector` and
+`copy_records_to_table(text_cast=)`. A copy, an append or an upsert with such a column goes only as Arrow (the JSON copy
+refuses those columns): one whose Arrow is past a request is halved by the store as any door write is (above), and one
+row alone past it goes as the `INSERT`, counted.
+
+Rolling (expand only): the field is read at every `tx.begin`; a missing one is false. A 0.96.6 pod beside a hub without
+it sends such a table as today's `INSERT`, counted `sql.upsert_many_statement` with its own reason
+(`NO_JSON_VECTOR_DOOR`); `save_arrow` falls back to `save_rows` as before. Nothing for a consumer to change.
+
+### core: `save_arrow` turns a vector given as a list of floats to text by Arrow alone, storing the same float4
+
+**Changed:** a vector column handed to `save_arrow` / `delete_arrow` as Arrow `list`, `large_list` or `fixed_size_list`
+of float32 or float64 is turned to the text the hub casts by Arrow compute (each float cast to text, joined `[x,y,...]`),
+no longer by `to_pylist` and `json.dumps` a vector at a time, and is no longer counted `arrow_copy.converted_column`.
+The text is spelled differently (`1e-7`, `-0`, `1`, no space where `json.dumps` writes `1e-07`, `-0.0`, `1.0`, `, `),
+but pgvector stores the same float4 for every number, bit for bit: pgvector's `vector_in` reads each number with
+`strtof` (decimal straight to the nearest float32), and Arrow's float text is the shortest round-trip text of the value
+(double-conversion `ToShortest` / `ToShortestSingle`), the same decimal Python's `repr` gives a float64, and for a
+float32 a decimal whose nearest float32 is the value itself. Proven over awkward and random values in
+`tests/unit/backends/test_vector_text_float4.py`. A vector holding a null, a NaN or an infinity, or a float64 past
+float32's range, keeps today's text exactly, so the database refuses it as it does today, counted as before. Measured
+per 1,000 vectors of 1,024 float32 (CPU, median of 7, back to back at load 9-12, Apple M4, CPython 3.14, pyarrow 25):
+124-130 ms, from 660 ms; 61 ms at load 3. Nothing for a consumer to change.
+
+### core: `copy_keyed_batch` copies the rows a key batch names as COPY text, its Arrow keys one text a statement
+
+**Added:** `threetears.core.keyed.copy_keyed_batch(conn, table, *, keys, columns, by=None, where=(), force_quote=(),
+batch=None, with_gone=False) -> bytes`: `read_keyed`'s statements for a `KeyBatch`, each run as an asyncpg
+`copy_from_query` (CSV, no header) and their text joined, rows in no promised order. A key column handed as an Arrow
+array binds as `read_keyed` binds one: ONE text a column a statement, split back in SQL, its distinct keys found by
+Arrow's kernels (in the keyed worker process from 10,000 keys), never a Python object a key. `batch` defaults to
+`key_batch_for(conn)` (10,000 on asyncpg). A versioned table read live is refused (`read_keyed_arrow` reads its newest
+versions); `with_gone=True` reads it as stored. For the hub's connection fence, whose cold pass reads tens of thousands
+of principals and pod-sessions by key and hands the text to a worker (design-connection-fence-off-the-loop, O1).
+`copy_keyed(by={"id": AnyOf(arrow_ids)})` does not do this: a set filter binds `list(values)`, so an Arrow array there is
+a list of Arrow scalars, a Python object a key, unchunked and not a value asyncpg encodes. The no-whole-reads rule
+judges a call as the `read_keyed` it sends. Nothing for a consumer to change; existing callers are untouched.
+
+### core: a key batch can be keyed by an expression an index holds
+
+**Added:** a `KeyBatch` key column may be a `Pin` (`Pin.expr("metadata->>'tool_pod_id'")`, the type `by=` already pins
+an expression with) in place of a column name. `read_keyed`, `read_keyed_arrow`, `copy_keyed_batch` and
+`read_keyed_statements` (one statement builder) name it in its own parentheses, as an expression index holds it, and
+bind its values as a column's: ONE array a statement (`(metadata->>'tool_pod_id') = ANY($1::text[])`, an Arrow column's
+one text split back in SQL), never a Python object a key. Beside plain columns it is joined as rows as any multi-column
+key is. For the hub's provider nodes by a batch of pods, through `idx_namespaces_tool_provider_pod` (namespace_type,
+row_scope, (metadata->>'tool_pod_id')), where the only other way was `AnyOf`, a Python list:
+
+```python
+read_keyed(
+    l3, "namespaces",
+    keys=KeyBatch((Pin.expr("metadata->>'tool_pod_id'"),), [pod_ids]),
+    columns=["namespace_id", "name", Selected("metadata->>'tool_pod_id'", "tool_pod_id")],
+    by={"namespace_type": "tool_provider", "row_scope": "platform"},
+)
+```
+
+The expression is not added to the columns read: a caller grouping the rows by it selects it (`Selected`, above).
+Refused with `ValueError`: an expression key on a versioned table, and in a keyed write (`update_keyed`,
+`delete_keyed`): each names its rows by its key columns. A plain column name is quoted as before; every existing
+statement is byte for byte the same. The no-whole-reads rule judges such a call against the purposed index holding the
+expression, as it judges a `Pin` in `by=`. Nothing for a consumer to change.
+
+### nats: `build_permissions` takes the namespace it derives a grant in
+
+**Added:** `build_permissions(..., ns=None)`. Given `ns`, every subject, bucket and stream of the grant is built in it
+and the process-wide namespace (`get_default_namespace`) is never read, so the grant is a pure function of the
+arguments: byte-equal to what the process default gives for that namespace, and nothing of another. For the hub's grant
+derivation in its worker process, which no longer has to guard against a worker that resolved a different namespace.
+Omitted, the process default as before. Under it, the same optional keyword: `namespace=` on each `Subjects` builder the
+grant uses that lacked one (51 of them, `agent_register` through `workspaces_create`), `ns=` on `retired_subscriptions`
+and on `threetears.nats.result_delivery.result_stream_name`. Nothing for a consumer to change; existing callers are
+untouched.
+
+### core: a jsonb value's bytes, datetimes, UUIDs and Decimals are stored in one form at every depth
+
+**Fixed:** `encode_jsonb` (and so `normalize_write_value` of a jsonb column) gives a dict or list value's platform
+values the storage handler's form (`json_default`) at every depth before any transport sees it: bytes base64, a
+datetime `json_datetime`'s fixed-width UTC text, a UUID or a Decimal its string, a tuple a list. Before, on the L3 rail
+a jsonb LIST's own elements (at every list depth) crossed as the statement parameter's form (`transport_param`: bytes
+`\x` hex, a datetime `isoformat()`), while the same values nested in a dict went in the storage handler's, and the
+Arrow write door sent the same rail form. A hub that stores a jsonb parameter exactly as sent (0.6.0) stored the two
+spellings; one that re-typed it (0.5.x) turned a list's `\x` strings back into bytes, so stored base64 by accident,
+and kept its datetimes as `isoformat()`. Now the statement path, the door and a direct pool's codec store one text.
+
+Stored forms that change, for a jsonb value bound on the rail, a value at any list depth not inside a dict:
+
+| Input | 0.96.5 pod, hub 0.5.x | 0.96.5 pod, hub 0.6.0 | 0.96.6 pod, either hub |
+|---|---|---|---|
+| bytes `b"hi"` | `"aGk="` | `"\\x6869"` | `"aGk="` |
+| aware datetime on a whole second, `04:05:06+00:00` | `"…T04:05:06+00:00"` | `"…T04:05:06+00:00"` | `"…T04:05:06.000000+00:00"` |
+| aware datetime in another zone, `04:05:06.789-05:00` | `"…T04:05:06.789000-05:00"` | same | `"…T09:05:06.789000+00:00"` |
+| naive datetime | `"…T04:05:06"` | same | refused on the pod (`ValueError`), as in a dict |
+
+Unchanged: an aware UTC datetime with a fraction, a UUID, a Decimal, a date (one text either way), every value inside a
+dict, a direct pool's writes (its codec always used `json_default`), and every read (a read decodes the stored JSON;
+no encoder is on that path). A jsonb scalar string is sent as it is either way; hub 0.5.x's re-typing of one that
+looks like a datetime or starts `\x` is the hub's, gone in 0.6.0. A value with nothing to convert is passed through
+uncopied; the walk costs 1.1 ms per 1,000 plain values of ~200 bytes, 3.5 ms when each holds a datetime, a UUID and a
+Decimal (Apple M-series, CPython 3.14), on a bulk write's build thread.
+
+### core: a statement described for its parameter types runs through the connection's own methods, tracked
+
+**Added:** `describe_statement(conn, query, *, timeout=None) -> DescribedStatement` and `DescribedStatement` in
+`threetears.core.utils` (defined in `threetears.core.utils.described_statement`). `describe_statement` sends the Parse
+and Describe asyncpg's own `execute` sends first; `DescribedStatement.parameter_types` is the database's answer (a
+tuple of `asyncpg.types.Type`, one per `$n`); `DescribedStatement.execute(*args, timeout=None)`, `.fetch(...)` and
+`.fetchrow(...)` call the connection's own `execute`, `fetch` and `fetchrow` with the same text, the described statement
+handed to them so it is not described again. So a statement run this way is recorded by the writer ledger and seen by
+the session-settings tracker exactly as the same statement through `conn.execute` / `fetch` / `fetchrow`, inside a
+transaction or not, on failure and on cancellation, and asyncpg's query loggers (the Yugabyte pool recycler's watch)
+see it too. asyncpg's `PreparedStatement`, which the hub ran to the same end, goes past all of them. Round trips are
+`conn.execute`'s: two with `statement_cache_size=0` and no named statement left on the server; with the cache on, the
+cache's own statement, two the first time and one after.
+
+**Changed:** `write_ledger_connection_class` and `session_settings_connection_class` build their classes on the
+handover `describe_statement` needs (an override of asyncpg's `Connection._get_statement`, kept with asyncpg's other
+private names in `threetears.core.utils._asyncpg_internals`). Same signatures; every other statement runs as before.
+`describe_statement` refuses a connection of any other class with `TypeError` before anything is sent.
+
+Nothing for a consumer to change. The hub's `statement_bound.py` and `typed_params.py` move to it after taking 0.96.6,
+for writes and reads with no transaction as well as inside one.
+
+### epoch: a standing set is found by a column it declares, every match, never a walk
+
+**Added:** `Standing(found_by=..., found_by_types=...)` and `StandingRows.found_by(column, value) ->
+list[tuple]`: a set whose `Standing` declares a column up front (a key column of its key type, or a held column, with
+its SQL type: `uuid`, `text`, `bigint`, `integer`; several may be declared) answers the whole keys of every held row
+whose column has a value, in key order, `[]` when none does. One value is never assumed to be one row's; two rows with
+it are both answered and never an error. Each declared column is a second `SortedMap` kept beside the held rows, keyed
+by `(value, *key)`, made anew in the same places they are (the cold read, in bounded steps; each followed change and
+slice, from the row before and after; a reset's next cold read), so a value's rows are one range read: 32, 29 and 35
+value comparisons for a one-match value at 1,000, 10,000 and 100,000 rows, where a walk compares every row. About 90
+bytes a held row a column (100,000 two-UUID rows: 26.7 MB held, 35.7 MB with `id` declared); a set that declares
+nothing builds and changes no second map. A NULL value is found by nothing. Asking a column the `Standing` did not
+declare raises `ValueError` (never a walk), as does a value of another type (None included); a declaration naming a
+column the set does not hold, one twice, a type it does not know, or a key column as another type raises `ValueError`
+when the `Standing` is built; a held row whose declared column carries a value of another type is refused as read (a
+cold read raises, a followed row is read again before the next answer), never held half-indexed.
+
+**Added:** `StandingRows.held_row(key) -> dict | None`: one held row's key and held columns (a copy) by the same
+lookup as `holds`, where `held()` copies every row.
+
+Consumer note: a set asked "which rows have this value in one column" (`count(where=lambda row: row["id"] == x) > 0`,
+`keys(where=...)` naming one value) declares that column in its `Standing` and asks `found_by(column, value)`. The
+hub's `RbacReaders._is_agent` (at each tool pod that leaves and each reader membership deleted) walks every
+undeleted agent today:
+`ACTIVE_AGENTS` gains `found_by=("id",), found_by_types=("uuid",)` and `_is_agent` asks
+`bool(await self.agents.found_by("id", principal_id))`. Nothing changes for a set that declares nothing.
+
+### epoch: `StandingRows.holds(key)` answers whether one key stands, with one lookup
+
+**Added:** `StandingRows.holds(key) -> bool`: whether the row of one whole key stands, answered by one lookup in the
+held `SortedMap` (log n: 25, 37 and 44 key-value comparisons at 1,000, 10,000 and 100,000 rows), no held row walked,
+read or copied. Asked as `keys()` and `count()` are: under the set's lock, once the set is settled (read cold when
+nothing is held, a missed row read again first), so an answer is never taken half-way through a followed change. The
+key is a tuple in declared order (`(id,)` for a one-column key); one of another length or with a part of another type
+(the id's text for a `uuid` column) raises `ValueError`, never a quiet `False`.
+
+Consumer note: ask `holds(key)` instead of `count(where=lambda row: row[...] == ...) > 0` for "is this key held"; the
+`count` form walks every held row (the hub's `RbacReaders._is_tool_pod`, at every agent that leaves).
+
+### epoch: a standing set's change costs its key, not the set
+
+**Fixed:** `StandingRows` held its rows as a map replaced whole on every followed change, so one added, re-read or let-go
+row copied every held key: at 100,000 rows 9.3 ms CPU and 7.9-8.7 MB at peak a change, at 10,000 rows 0.3-0.7 ms
+(median of 7). It now holds them as a `SortedMap` (below): a change makes anew only its key's path, 5-8 us and 10-63 KB
+at peak (its read included) at both sizes, and a snapshot taken before a change still never sees it. `keys()` reads the
+held keys in order instead of sorting them at every question (1.6 ms at 100,000, from 350 ms), and a slice a load or a
+clear reaches is found as a range of the held keys instead of a walk of every one. `held()` answers its rows in key
+order. Nothing for a consumer to change.
+
+The cold read builds the map in bounded steps, letting the event loop run between them, where the dict it replaced
+was built in one turn of the loop (147 ms CPU at 100,000 two-UUID keys) and a one-pass build of the tree took 336 ms
+in one turn. Each step judges, keys and copies 4,096 rows, or sorts, merges, places or frees about as many; each key
+is sorted as one int (two UUIDs packed together, compared in C). At 100,000 two-UUID keys the busiest turn takes 2-9 ms
+CPU over about 250 turns (a host at load 19-25, 2026-12-03). In all it costs 1.4-2.2x the dict's build measured beside
+it: the dict never sorted (`keys()` sorted at every question instead). A question asked during the cold read waits for
+the whole set, as before. A table reset heard while the cold read runs now leaves the set to be read cold again at the
+next question; it was forgotten when the read ended.
+
+**Added:** `SortedMap`, `sorted_map(entries)` and `sorted_map_steps(keys, values, order, step=)` (the same map built
+a bounded step at a time, for a caller on an event loop; `SORTED_MAP_STEP` entries a step by default) in
+`threetears.core.frozen_state`: a read-only map that grows with rows or keys, as a persistent B-tree (nodes of at most
+64), read in key order, with `items_from(low)` for a range.
+A change makes anew at most a small multiple of log2(n) keys and children (at most 179 at 100,000 keys over 3,000
+random changes); what it stores is its live keys and the nodes above them, however long it changes. `with_entry` and
+`without_entry` keep one a `SortedMap`. Its keys must be ordered against each other.
+
+### core, mcp: maps read a key at a time stop growing; the MCP grant cache among them
+
+**Fixed:** the log-structured map behind `frozen_state.logged()` (dict chunks merged while no larger, each at most 4,096
+keys) never merged its chunks of 4,096 again, so a map that kept changing grew for as long as it ran: 200,000 random
+sets and unsets over 100,000 keys left 50 chunks and 272,420 stored slots for 125,581 live keys, and a miss read every
+chunk. Its three users move to `HashedMap` (below): the MCP grant cache's four maps (`LocalGrantAuthorizer`), the
+advances `GenerationMarks` has heard past its mark, and the fake KV bucket's maps. At 20,000 grants (CPU, median of 7,
+logged -> hashed): `allows()` 0.49 -> 0.61 us granted, 1.74 -> 2.28 us denied after five lookups; a changed grant
+24.9 -> 16.3 us; the whole fill 85.3 -> 38.3 ms, one turn of the serving loop. The fake bucket's 33,786-write refill
+407 -> 235 ms; 20,000 advances heard and passed 237 -> 150 ms. Nothing for a consumer to change.
+
+**Changed:** `FakeKvBucket.keys()` and `list_keys()` list the live keys in stream order, by the revision of each key's
+latest message, as the real bucket's listing does: a key written again moves to the end (it kept its first place).
+
+**Added:** `HashedMap` and `hashed_map(entries)` in `threetears.core.frozen_state`: a read-only map that grows with rows
+or keys, read a key at a time, as a persistent hash trie (32 children a level, leaves dicts of at most 64 keys). A
+change makes anew its leaf and one tuple a level (at most 2 x 64 + 33 x 5 slots at 100,000 keys); what it stores is
+its live keys and the tuples over them, however long it changes (1.28x its live keys after the churn above); an `in`
+is a hash, a tuple index a level and a dict lookup (0.28 us at 20,000 keys; a `SortedMap`'s 2.75 us). Any hashable
+key; no order to rely on. `with_entry` and `without_entry` keep one a `HashedMap`.
+
+**Removed:** `frozen_state.logged()` (no caller outside 3tears). A map read by range is a `SortedMap`, one read a key
+at a time a `HashedMap`.
+
+### mcp: the grant cache's read marks are held only while a read they order is in flight
+
+**Fixed:** `LocalGrantAuthorizer` kept, per grant, the number its newest keyed read landed at (so a slower read that
+started earlier cannot put back what a newer one found) until the next fill, which comes only at the cold start and a
+whole-table change: one mark a grant ever changed, revoked ones included, growing for as long as grants changed. A mark
+now goes as soon as no read in flight (a keyed read or a fill) started before it: none while nothing is in flight, at
+most one a keyed read landed since the oldest read in flight otherwise. 50,000 keyed changes over 3,000 grants with no
+fill held 3,000 marks before and none at rest now, at most one batch's while one read of it was held open. Every
+ordering holds as before. Every read the cache makes is now bounded (`read_timeout_seconds`, 60 s by default, twice
+the hub L3 pool's 30 s statement bound): a read that never ended, such as one waiting for a pool connection, which
+asyncpg's `Pool.fetch` does with no bound, held its number in flight and with it every mark landed after it; past the
+bound it fails and is owed, as any failed read is, and its marks go. The reads held for `stop()` are a `HashedMap`, so
+starting or ending one makes anew its leaf and path, not the whole set: with 10,000 reads in flight one more read
+allocated 527,445 bytes at its peak before (a frozenset copied whole), 16,309 now. **Added:** the gauges
+`threetears_mcp_grant_reads_in_flight` and `threetears_mcp_grant_read_marks_held`, changed where the maps change.
+Nothing for a consumer to change.
+
+### core: `bare_loop_lateness_beside(load)`, a loop-lateness baseline taken beside the test's own off-loop load
+
+**Added:** `threetears.core.testing.calibrate.bare_loop_lateness_beside(load, *, at_least=0.5, every=0.002)`. It runs
+the same ticker as `bare_loop_lateness` and answers the same statistic: the worst wake past `every`, in seconds. The
+ticker ticks while the loop does nothing but await `load()`, the work under test's own off-loop load (worker jobs,
+database reads). `bare_loop_lateness` loads the machine with GIL-free threads of its own instead. A load shorter than
+`at_least` (`LOOP_LATENESS_AT_LEAST`, the 0.5 s window callers already give `bare_loop_lateness`) runs again, back to
+back. An error the load raises propagates; a cancelled call cancels the run in flight and waits for it. It refuses to
+start in a 3tears test not marked `loop_timing`, as `best_seconds()` does. Its consumer is the hub's
+`tests/unit/hub/security/test_connection_fence_scale.py`, whose wall-clock bound (`bare + 2 ms`) takes it as `bare`,
+adopted in the same release. `bare_loop_lateness` is unchanged: it shares the ticker's code.
+
+### ci: pull requests into `release/0.96.x` run the checks
+
+**Changed:** `ci.yml` runs on pull requests into `release/0.96.x`, the 0.96 maintenance line cut from v0.96.5, and
+`web.yml` on pushes to it, as for `develop` and `main`. Hosts need do nothing.
+
 ## v0.96.5 -- 2026-12-02
 
 ### core: a copy starts from a volume that numbers its files above 2**63
@@ -1130,7 +8788,7 @@ always sent, and is abandoned as before. Lanes only (the default lane's record i
 
 **Fixed:** per-row Python work in the serving process for every committed write. Measured on a 12-run LSF load of
 722,000 rows (reports evidence-2026-12-01-lsf-load): 1.44M `BaseCollection._fence_key` calls (11.0 s) and 707,699
-`CollectionRegistry._apply_row_message` calls (9.4 s). Pace, 2026-12-01: "batch at a time for everyone".
+`CollectionRegistry._apply_row_message` calls (9.4 s). Pace, 2026-12-01: batch at a time, for every caller.
 
 - A many-key L1 eviction (a write's `save_arrow` eviction, every `CallerTransaction` settle) makes no key's fence text
   while no read is in flight: the fence only counts the change then, so the text was never used. With a read in flight
@@ -1158,7 +8816,7 @@ one new scope (`test_a_kept_stage_past_the_pass_bound_never_holds_back_a_change_
 
 **Added:** `test_copy_start_budget` (a `loop_timing` test): the real follower over the shared copy starts from a full
 on the volume at election-night size plus every delta a night holds between folds, and fails past 120 s from its
-start to current, scaled by the host's factor (Pace, 2026-12-01: "2m is good"). Fold timing is unchanged.
+start to current, scaled by the host's factor (Pace, 2026-12-01: two minutes is the bar). Fold timing is unchanged.
 
 - The scale: `lsf_projections` 9.0M rows over 51 states and `results` 4.4M rows (13.4M; the 0.96.1 start that night
   held 11.2M), plus half that again in deltas by the fold's half rule (a state folds once its changes reach half its
@@ -1187,8 +8845,8 @@ report answered empty (cobalt prod, 09:23-09:43 2026-12-01). Pace's standing rul
 
 **Fixed:** a running copy's whole change of a table it holds (a reload from the writer's full) wrote every new part
 into its result while the version it replaces held every old one, so the copy's shared memory doubled during the
-publish (2 x 2.5-3 GB at LSF size; cobalt prod, 2026-12-01). Pace, 2026-12-01: "yes as long as the state data isn't
-partial".
+publish (2 x 2.5-3 GB at LSF size; cobalt prod, 2026-12-01). Pace, 2026-12-01: approved, provided no state's data
+is ever served partial.
 
 - `SharedCopyBackend` lands such a change a part file at a time (`_land_by_state`): one apply job and one publish
   each, on the version current then, the store settled (the superseded version retired, its replaced parts removed)

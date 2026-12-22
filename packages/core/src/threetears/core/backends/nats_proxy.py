@@ -27,7 +27,7 @@ import functools
 import json
 import os
 from datetime import UTC, datetime, timedelta
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn
 from uuid import UUID, uuid7
@@ -44,8 +44,11 @@ from threetears.core.backends.arrow_copy import (
     ON_CONFLICT_FIELD,
     ROWS_DIGEST_FIELD,
     UPDATE_COLUMNS_FIELD,
+    NO_JSON_VECTOR_DOOR,
     WRITE_ARROW_FIELD,
+    WRITE_ARROW_JSON_VECTOR_FIELD,
     ArrowCopyRows,
+    ArrowWriteDoorClosedError,
     arrow_copy_available,
     copy_rows_arrow,
     first_request_rows,
@@ -57,8 +60,11 @@ from threetears.core.backends.json_in_turns import loads_in_turns
 from threetears.core.backends.broker_generation import (
     CHANGED_ROWS_FIELD,
     CLEANUP_DELETE_FIELD,
+    COMMIT_LISTED_FIELD,
+    COMMIT_S_MAX_FIELD,
     COMMIT_S_MIN_FIELD,
     COMMIT_SCOPES_FIELD,
+    COPY_PREFIXES_FIELD,
     DELTA_FILES_FIELD,
     GENERATION_UNAVAILABLE_ERROR_CODE,
     GENERATIONS_FAILED_REPLY_FIELD,
@@ -68,9 +74,12 @@ from threetears.core.backends.broker_generation import (
     HUB_CAPABILITIES_FIELD,
     forget_reply_generations,
     named_changed_rows,
+    named_commit_s_max,
     named_commit_s_min,
     named_commit_scopes,
+    named_copy_prefixes,
     named_delta_files,
+    named_listed_tables,
     note_load_answer,
     note_sent_request,
     refuse_cleanup_non_delete,
@@ -78,8 +87,8 @@ from threetears.core.backends.broker_generation import (
     record_reply_generations,
 )
 from threetears.core.backends.read_bounds import read_setting_fields
-from threetears.core.backends import request_timing
-from threetears.core.backends.request_timing import built_here, note_round_trip, timed_build
+from threetears.core import request_timing
+from threetears.core.request_timing import built_here, note_round_trip, timed_build
 from threetears.core.ddl.row_epoch import lane_record
 from threetears.core.backends.protocol import (
     L3AnswerCutError,
@@ -87,7 +96,9 @@ from threetears.core.backends.protocol import (
     L3Page,
     LOAD_FILES_MAX_WAIT_SECONDS,
     FileLoad,
+    LoadAnswer,
     LoadFile,
+    LoadOutcome,
     LoadResult,
     RowcountUnreadableError,
     load_wait_seconds,
@@ -104,6 +115,8 @@ from threetears.core.exceptions import (
     DataLayerUnavailableError,
     DataVersionNotReadyError,
     DataVersionSupersededError,
+    LoadCountMismatchError,
+    LoadFilesBusyError,
 )
 from threetears.core.namespaces import PLURAL_PREFIX_AGENT, build_namespace_name
 from threetears.core.security.delegated_token import L3_DOOR
@@ -183,7 +196,7 @@ _COPY_BUILDS.submit(int).result()
 
 async def _on_copy_thread(build: Callable[..., Any], *args: Any) -> Any:
     """``build(*args)`` on the copy build thread, in the caller's context (as ``asyncio.to_thread`` runs it), timed as
-    an encode: its wait for the thread and its run (:mod:`~threetears.core.backends.request_timing`).
+    an encode: its wait for the thread and its run (:mod:`~threetears.core.request_timing`).
 
     :param build: the build
     :ptype build: Callable[..., Any]
@@ -234,6 +247,20 @@ _COPY_ENVELOPE_ALLOWANCE_BYTES = 64 * 1024
 #: optionally, ``detail`` -- from which the proxy rebuilds the asyncpg exception a direct pool
 #: raises. the hub imports this name, so the two halves of the contract spell it once.
 CONSTRAINT_VIOLATION_ERROR_CODE = "CONSTRAINT_VIOLATION"
+
+#: the hub's answer to an ``l3.load_files`` request that queued on its broker replica past its pod's whole wait: nothing
+#: ran (no file fetched, no row committed, no record written), and the same request may be sent again as it is. The
+#: pod raises it, :class:`~threetears.core.exceptions.LoadFilesBusyError`, its answer saying nothing landed, and never
+#: sends it again itself: the hub dates a request's whole-load deadline from that request's own arrival and answers
+#: busy only once less than half a second of it is left, so the answer comes at the end of the pod's wait, with no time
+#: left in it for a second send, and a send past the wait could commit rows after the pod stopped waiting. The caller
+#: sends it again after a wait of its own. A hub before it never answers it
+_LOAD_FILES_BUSY_ERROR_CODE: Final = "LOAD_FILES_BUSY"
+
+#: what a load answered busy left in the table: nothing (no file begun, nothing committed, nothing in doubt)
+_BUSY_OUTCOME: Final = LoadOutcome(
+    rows_committed=0, whole_files=0, stopped_file=None, stopped_file_rows=0, rows_in_doubt=0, not_started_from=0
+)
 
 #: the broker's ``error_code`` for a statement whose ``NOWAIT`` lock another transaction holds
 #: (SQLSTATE 55P03). a reply carrying it also carries that ``sqlstate``; the proxy rebuilds the
@@ -796,6 +823,44 @@ def _format_execute_tag(operation: str, row_count: Any) -> str:
     return f"{verb} {count}"
 
 
+def _load_answer(response: Mapping[str, Any], files: int) -> LoadAnswer:
+    """the broker's answer to an ``l3.load_files`` request, success or failure, read defensively: a count that is not
+    one is read as 0 rows (as before), each file's counts as none unless the reply names exactly one count per file of
+    the request, and the stopped load's outcome as none unless the reply names one whole
+    (:meth:`LoadOutcome.from_wire`). A reply from a hub before a field is read as it was before it.
+
+    :param response: the broker's reply
+    :ptype response: Mapping[str, Any]
+    :param files: the request's file count
+    :ptype files: int
+    :return: the answer
+    :rtype: LoadAnswer
+    """
+    committed = response.get("row_count")
+    rows = committed if isinstance(committed, int) and not isinstance(committed, bool) and committed >= 0 else 0
+    named = response.get("files")
+    each: tuple[int, ...] | None = None
+    if isinstance(named, list) and len(named) == files:
+        counts = [0] * files
+        seen: set[int] = set()  # function-local: the indexes named, each once
+        for entry in named:
+            index = entry.get("index") if isinstance(entry, Mapping) else None
+            loaded = entry.get("rows_loaded") if isinstance(entry, Mapping) else None
+            if (
+                isinstance(index, int)
+                and not isinstance(index, bool)
+                and 0 <= index < files
+                and index not in seen
+                and isinstance(loaded, int)
+                and not isinstance(loaded, bool)
+                and loaded >= 0
+            ):
+                counts[index] = loaded
+                seen.add(index)
+        each = tuple(counts) if len(seen) == files else None
+    return LoadAnswer(rows=rows, files=each, outcome=LoadOutcome.from_wire(response.get("outcome")))
+
+
 def _load_result(response: Mapping[str, Any]) -> LoadResult:
     """the :class:`LoadResult` an ``l3.load_files`` reply carries.
 
@@ -1016,6 +1081,9 @@ class NatsProxyL3Backend:
         self.ns = namespace_prefix
         self.agent_id = agent_id
         self._identity_token = identity_token
+        #: the writer's tables with a durable list of delta files, asked on each commit and load
+        #: (:meth:`tell_listed_tables`); None names none, and the requests carry no such field, as before
+        self._listed_tables: Callable[[], Collection[str]] | None = None
         self._pop_key = pop_key
         self._unproven_logged = False
         self._on_superseded = on_superseded
@@ -1384,6 +1452,12 @@ class NatsProxyL3Backend:
         payload = self._truncate_payload(table, namespace)
         if reason is not None:
             payload["reason"] = reason
+        named = named_delta_files()
+        if named:
+            # a reset's file, saved before the request (the clear alone, the empty prefix): a broker that knows the field
+            # names it in the reset's record, as for a commit's (DELTA_FILES_FIELD); one that does not ignores it, and its
+            # record names none, read as before (expand only)
+            payload[DELTA_FILES_FIELD] = named
         subject = Subjects.l3_truncate(namespace=self.ns).path
         response = await self.nats_request(subject, payload)
         if not response.get("success", False):
@@ -1548,7 +1622,10 @@ class NatsProxyL3Backend:
             lane's name or comes without ``write_version``
         :raises asyncpg.UniqueViolationError: when a row names a key the table already holds
         :raises DataLayerUnavailableError: if the broker refuses or does not answer (a hub before lanes, for a lane's
-            load), or answers a count other than the files'
+            load); :class:`~threetears.core.exceptions.LoadFilesBusyError` (one) if it answers ``LOAD_FILES_BUSY``: the
+            request queued past its wait and nothing ran, so the caller may send it again after a wait of its own;
+            :class:`~threetears.core.exceptions.LoadCountMismatchError` (one) if it answers a count other than the
+            files', carrying each file's declared and committed rows
         """
         if lane is not None:
             lane_record(lane)
@@ -1569,11 +1646,19 @@ class NatsProxyL3Backend:
             payload["key_prefixes"] = [
                 {column: transport_param(value) for column, value in prefix.items()} for prefix in key_prefixes
             ]
+        # the writer's listed tables: the broker keeps the load's records of them until each list holds them (T7b)
+        self.name_listed_tables(payload)
         named = named_delta_files()
         if named:
             # saved before this request (a table that opts in to delta files): the broker names it in the epoch record
             # it writes for the load, as for a commit's (DELTA_FILES_FIELD)
             payload[DELTA_FILES_FIELD] = named
+            copied = named_copy_prefixes()
+            if copied:
+                # the load's last request (SchemaBackedCollection.load_files): the key prefixes the load drops from the
+                # copy only, and its reach. The broker runs no statement for them, and names them on the request's
+                # record (EpochChange.copy_prefixes) only when every transaction of the request committed
+                payload[COPY_PREFIXES_FIELD] = {table: dict(entry) for table, entry in copied.items()}
         if lane is None:
             subject = Subjects.l3_load_files(namespace=self.ns).path
         else:
@@ -1613,17 +1698,35 @@ class NatsProxyL3Backend:
             )
             raise
         # the broker answered, success or failure: it owns the request's epoch record (a failure that committed rows
-        # names the request's delta file unconfirmed), and the caller is told the rows it committed
-        committed = response.get("row_count")
-        note_load_answer(committed if isinstance(committed, int) and committed >= 0 else 0)
+        # names the request's delta file unconfirmed), and the caller is told the rows it committed, each file's, and,
+        # from a hub that names it, exactly what of a stopped request landed
+        answer = _load_answer(response, len(files))
+        if response.get("error_code") == _LOAD_FILES_BUSY_ERROR_CODE and answer.outcome is None and not answer.rows:
+            # the hub's word for nothing ran: no row landed and no record names the request
+            answer = LoadAnswer(rows=0, files=answer.files, outcome=_BUSY_OUTCOME)
+        note_load_answer(answer.rows, files=answer.files, outcome=answer.outcome)
         if not response.get("success", False):
+            if response.get("error_code") == _LOAD_FILES_BUSY_ERROR_CODE:
+                _logger.warning(
+                    "l3.load_files answered busy: it queued on its broker past its wait and nothing ran; raised for the "
+                    "caller to send again",
+                    extra={"extra_data": detail},
+                )
+                raise LoadFilesBusyError(
+                    f"L3 load_files of {table!r} answered LOAD_FILES_BUSY: nothing ran (no file fetched, no row "
+                    f"committed); the same request may be sent again: {response.get('error_message', '')}"
+                )
             self.raise_for_failed_reply(response, "L3 load_files")
         record_reply_generations(response, ends_write=True)
         result = _load_result(response)
         expected = sum(file.rows for file in files)
         if result.row_count != expected:
-            raise DataLayerUnavailableError(
-                f"L3 load_files of {table!r} answered {result.row_count} rows; its files hold {expected}"
+            # each file's counts on the error, so the files that landed whole are told apart from the ones in question
+            raise LoadCountMismatchError(
+                f"L3 load_files of {table!r} answered {result.row_count} rows; its files hold {expected}",
+                declared=tuple(file.rows for file in files),
+                committed=answer.files or (),
+                rows=result.row_count,
             )
         return result
 
@@ -1681,6 +1784,36 @@ class NatsProxyL3Backend:
             # a load of a table that stamps carries its one stamp: the broker commits the load, so its records name it
             **stamp_fields(),
         }
+
+    def tell_listed_tables(self, listed: Callable[[], Collection[str]] | None) -> None:
+        """name, on each commit and load this backend sends, the writer's tables that have a durable list of delta files
+        (:data:`~threetears.core.backends.broker_generation.COMMIT_LISTED_FIELD`): the broker appends those tables'
+        records kept until the list holds them (plan 2 T7b; the owner's ruling). The writer hands in its fold's
+        :meth:`~threetears.core.collections.delta_fold.DeltaFolds.listed_tables`; ``None`` stops naming them.
+
+        :param listed: asked on each request for the table names; never cached, so a table the fold starts listing is
+            named from the next commit on
+        :ptype listed: Callable[[], Collection[str]] | None
+        :return: None
+        :rtype: None
+        """
+        self._listed_tables = listed
+
+    def name_listed_tables(self, payload: dict[str, Any]) -> None:
+        """put the writer's listed tables on ``payload`` (:meth:`tell_listed_tables`, and any named in this context by
+        :func:`~threetears.core.backends.broker_generation.naming_listed_tables`); nothing when none is, so the request
+        is byte for byte as before.
+
+        :param payload: a commit's or a load's request
+        :ptype payload: dict[str, Any]
+        :return: None
+        :rtype: None
+        """
+        named = set(named_listed_tables())
+        if self._listed_tables is not None:
+            named.update(self._listed_tables())
+        if named:
+            payload[COMMIT_LISTED_FIELD] = sorted(named)
 
     def forwarded_identity_token(self) -> str:
         """the CURRENT hub-minted identity token to forward on an L3 request.
@@ -2396,6 +2529,10 @@ class _ProxyConnection:
         #: WRITE_ARROW_FIELD`): an Arrow table upserted, copied or deleted as it is (:meth:`write_arrow_rows`); set at
         #: each begin
         self.write_arrow = False
+        #: whether that hub also announced that its Arrow writes carry json, jsonb and vector columns, each as the text
+        #: it casts (:data:`~threetears.core.backends.arrow_copy.WRITE_ARROW_JSON_VECTOR_FIELD`); a missing field is
+        #: false, and such a table's rows go as statements. Set at each begin
+        self.write_arrow_json_vector = False
         #: the open transaction's deadline, in milliseconds, as its ``tx.begin`` asked it (its statements' timeout,
         #: and how long the hub lets each of its requests wait for a slot); None for the backend's ``timeout_ms``.
         #: Set at each begin
@@ -2617,7 +2754,13 @@ class _ProxyConnection:
         )
 
     async def delete_prefixes(
-        self, table: str, prefixes: Sequence[Mapping[str, Any]], *, epoch: int | None = None, scope: str | None = None
+        self,
+        table: str,
+        prefixes: Sequence[Mapping[str, Any]],
+        *,
+        epoch: int | None = None,
+        scope: str | None = None,
+        source_version: int | None = None,
     ) -> int:
         """delete every row of ``table`` whose key leads with one of ``prefixes``, in the open transaction: the
         ``l3.tx.delete_prefixes`` request, which names the table and the prefixes and carries no SQL.
@@ -2636,6 +2779,10 @@ class _ProxyConnection:
         :ptype epoch: int | None
         :param scope: with ``epoch``, the versioned table's scope column, which every prefix names
         :ptype scope: str | None
+        :param source_version: with ``epoch``, the write's version for each run marker and for a reset marker
+            (``RUN_MARKER_VERSION``): sent only when given, so a broker that does not write it reads the request as
+            before (the expand step)
+        :ptype source_version: int | None
         :return: the rows deleted, or for a versioned table the run markers written
         :rtype: int
         :raises ValueError: outside an open transaction
@@ -2655,6 +2802,8 @@ class _ProxyConnection:
         if epoch is not None:
             payload["epoch"] = epoch
             payload["scope"] = scope
+            if source_version is not None:
+                payload["source_version"] = source_version
         subject = Subjects.l3_tx("delete_prefixes", namespace=self._backend.ns).path
         response = await self.tx_request(subject, payload)
         if not response.get("success", False):
@@ -2809,12 +2958,16 @@ class _ProxyConnection:
         _uncut(response, query, "tx.fetch")
         return rows
 
-    def _copy_payload(self, table: str, columns: Sequence[str], records: Sequence[Sequence[Any]]) -> dict[str, Any]:
+    def _copy_payload(
+        self, table: str, columns: Sequence[str], records: Sequence[Sequence[Any]], *, append: bool = False
+    ) -> dict[str, Any]:
         """the ``l3.tx.copy`` request for rows of ``table`` in the open transaction, saying whether its rows stamp row
         epochs (:func:`~threetears.core.backends.broker_generation.stamp_fields`).
 
         each row's values cross the rail as a statement's parameters do
-        (:func:`~threetears.core.backends.schema_sql.transport_param`), in the order of ``columns``.
+        (:func:`~threetears.core.backends.schema_sql.transport_param`), in the order of ``columns``. The rows come
+        last: a hub reads a large request's other fields from its head alone, before its rows, and refuses a field
+        named after them, which that head cannot see.
 
         :param table: the table copied into
         :ptype table: str
@@ -2822,7 +2975,9 @@ class _ProxyConnection:
         :ptype columns: Sequence[str]
         :param records: the rows' values, each in the order of ``columns``
         :ptype records: Sequence[Sequence[Any]]
-        :return: the request payload
+        :param append: the rows are a versioned table's new versions (:data:`APPEND_FIELD`)
+        :ptype append: bool
+        :return: the request payload, its rows its last field
         :rtype: dict[str, Any]
         """
         return {
@@ -2831,8 +2986,9 @@ class _ProxyConnection:
             "tx_id": str(self.tx_id),
             "table": table,
             "columns": list(columns),
-            "rows": [[transport_param(value) for value in record] for record in records],
             **stamp_fields(),
+            **({APPEND_FIELD: True} if append else {}),
+            "rows": [[transport_param(value) for value in record] for record in records],
         }
 
     def _copy_envelope(self, table: str, columns: Sequence[str], rows: ArrowCopyRows) -> dict[str, Any]:
@@ -2862,12 +3018,14 @@ class _ProxyConnection:
         }
 
     def _copy_arrow_rows(
-        self, columns: Sequence[str], records: Sequence[Sequence[Any]], loop: asyncio.AbstractEventLoop
+        self, table: str, columns: Sequence[str], records: Sequence[Sequence[Any]], loop: asyncio.AbstractEventLoop
     ) -> ArrowCopyRows | None:
         """a copy's rows as Arrow, when they fit one request: within its budget (:meth:`copy_budget_bytes`, or the
         ceiling and the server's ``max_payload`` when the hub announced none) with room for the envelope. Rows Arrow
         lays out wider than their JSON (small integers, nulls) may not; those are sent as JSON, which the budget sized.
 
+        :param table: the table copied into, named in the log line of a column that takes a slow path
+        :ptype table: str
         :param columns: the columns each row supplies, in order
         :ptype columns: Sequence[str]
         :param records: the rows' values
@@ -2877,15 +3035,42 @@ class _ProxyConnection:
         :return: the rows, or None to send them as JSON
         :rtype: ArrowCopyRows | None
         """
-        rows = copy_rows_arrow(columns, records, loop=loop)
+        rows = self._fitting_arrow_rows(table, columns, records, loop)
+        if rows is None:
+            slow_path("nats_proxy.copy_json", len(records), "the arrow rows are past the request budget")
+        return rows
+
+    def _fitting_arrow_rows(
+        self,
+        table: str,
+        columns: Sequence[str],
+        records: Sequence[Sequence[Any]],
+        loop: asyncio.AbstractEventLoop,
+        text_cast: Mapping[str, str] | None = None,
+    ) -> ArrowCopyRows | None:
+        """the rows as Arrow (:func:`~threetears.core.backends.arrow_copy.copy_rows_arrow`) when they fit one request:
+        within its budget (:meth:`copy_budget_bytes`, or the ceiling and the server's ``max_payload`` when the hub
+        announced none) with room for the envelope; None, uncounted, when they do not. Blocking: the copy build thread.
+
+        :param table: the table copied into, named in the log line of a column that takes a slow path
+        :ptype table: str
+        :param columns: the columns each row supplies, in order
+        :ptype columns: Sequence[str]
+        :param records: the rows' values
+        :ptype records: Sequence[Sequence[Any]]
+        :param loop: the caller's event loop, handed the build's turns
+        :ptype loop: asyncio.AbstractEventLoop
+        :param text_cast: the jsonb and vector columns, each to its type tag, sent as the text the hub casts
+        :ptype text_cast: Mapping[str, str] | None
+        :return: the rows, or None
+        :rtype: ArrowCopyRows | None
+        """
+        rows = copy_rows_arrow(columns, records, loop=loop, text_cast=text_cast, table=table)
         budget = self.copy_budget_bytes() or _copy_request_budget(
             _COPY_REQUEST_CEILING_BYTES, self._backend.broker_max_payload
         )
         fits = budget is None or len(rows.ipc) + _COPY_ENVELOPE_ALLOWANCE_BYTES <= budget
-        if not fits:
-            slow_path("nats_proxy.copy_json", len(records), "the arrow rows are past the request budget")
-            return None
-        return rows
+        return rows if fits else None
 
     def copy_budget_bytes(self) -> int | None:
         """the bytes one ``l3.tx.copy`` request is sized to: the hub's announced request cap, or its reply cap when
@@ -2936,6 +3121,9 @@ class _ProxyConnection:
         schema_name: str | None = None,
         timeout: float | None = None,
         append: bool = False,
+        conflict_columns: Sequence[str] = (),
+        update_columns: Sequence[str] = (),
+        text_cast: Mapping[str, str] | None = None,
     ) -> str:
         """bulk-insert ``records`` into ``table_name`` with ``COPY``, in the open transaction.
 
@@ -2943,6 +3131,30 @@ class _ProxyConnection:
         transaction's pinned connection (the ``l3.tx.copy`` request). insert-only: a key already
         held fails the copy, and so the transaction. only inside a transaction, where the broker
         holds a connection to copy on; the table is resolved in the namespace bound at ``tx.begin``.
+
+        **An upsert** (``conflict_columns``, the table's key): the rows go only through the hub's Arrow write door
+        (:data:`~threetears.core.backends.arrow_copy.WRITE_ARROW_FIELD`), the envelope saying ``on_conflict:
+        "update"`` with the key and ``update_columns`` (none makes it ``DO NOTHING``), so the hub stages them and merges
+        them in one ``INSERT ... ON CONFLICT`` statement, the one :meth:`write_arrow_rows` sends for an Arrow table. A
+        JSON request never carries those fields (the hub refuses them there). When the hub announced no door, this
+        process has no pyarrow, or the rows' Arrow is past one request's budget, nothing is sent and
+        :class:`~threetears.core.backends.arrow_copy.ArrowWriteDoorClosedError` says so: the caller writes the rows
+        another way.
+
+        **A plain copy or an append to a hub with the door** (``write_arrow``): the rows go only as Arrow. Rows whose
+        Arrow is past one request are answered :class:`~threetears.core.backends.arrow_copy.ArrowWriteDoorClosedError`
+        with ``past_budget``, nothing sent, for the caller to halve (``SqlL3Backend._copy_halving``, the one halving of
+        every door write). To a hub without the door that reads an Arrow copy (``copy_arrow``) they go as JSON, which
+        the copy's measure sized, counted (``nats_proxy.copy_json``).
+
+        **A jsonb or vector column** (``text_cast``): the rows go only as Arrow, to a hub that announced
+        ``write_arrow_json_vector``, each such column an Arrow ``string`` holding the text today's ``INSERT`` binds
+        (:func:`~threetears.core.backends.arrow_copy.copy_rows_arrow`), never among ``json_columns``: the hub casts it to
+        the column's type. Never JSON (the hub's JSON copy refuses those columns): rows whose Arrow is past one request,
+        a plain copy's, an append's or an upsert's, are answered
+        :class:`~threetears.core.backends.arrow_copy.ArrowWriteDoorClosedError` with ``past_budget``, nothing sent, for
+        the caller to halve (``SqlL3Backend._copy_halving``). To a hub without the announcement nothing is sent and that
+        error says so (:data:`~threetears.core.backends.arrow_copy.NO_JSON_VECTOR_DOOR`).
 
         :param table_name: the table copied into
         :ptype table_name: str
@@ -2957,9 +3169,20 @@ class _ProxyConnection:
         :param append: the rows are a versioned table's new versions (:data:`APPEND_FIELD`): the broker notes them a row
             each, never marking the transaction whole
         :ptype append: bool
-        :return: the asyncpg-shape status tag, ``"COPY <rows>"``
+        :param conflict_columns: an upsert's conflict target, the table's primary key; empty for new rows
+        :ptype conflict_columns: Sequence[str]
+        :param update_columns: the columns an upsert's ``DO UPDATE`` sets; empty for ``DO NOTHING``
+        :ptype update_columns: Sequence[str]
+        :param text_cast: the jsonb and vector columns, by name, each to its type tag (``"jsonb"``, ``"vector"``), their
+            values as bound (``normalize_write_value``'s): sent as the text the hub casts
+        :ptype text_cast: Mapping[str, str] | None
+        :return: the asyncpg-shape status tag, ``"COPY <rows>"``: the rows the hub's statement counted (an upsert's
+            inserted and updated, a held row it left alone not among them), else the rows sent
         :rtype: str
-        :raises ValueError: when no transaction is open, or ``schema_name`` is given
+        :raises ValueError: when no transaction is open, ``schema_name`` is given, or ``update_columns`` or ``append``
+            is given beside no conflict target or beside one
+        :raises ArrowWriteDoorClosedError: for an upsert the hub's door does not take, rows past one request to a hub
+            with the door, or a jsonb or vector column to a hub that did not announce it; nothing sent
         :raises DataLayerUnavailableError: on broker error
         """
         del timeout
@@ -2973,13 +3196,40 @@ class _ProxyConnection:
                 "schema_name= is not allowed on the L3 rail; the namespace is declared at "
                 "conn.transaction(namespace=...) and bound on the broker for the session"
             )
+        if update_columns and not conflict_columns:
+            raise ValueError(f"{table_name}: update_columns are an upsert's, which names its conflict_columns")
+        if conflict_columns and append:
+            raise ValueError(f"{table_name}: an append is no upsert")
+        if text_cast and not (self.write_arrow_json_vector and arrow_copy_available()):
+            raise ArrowWriteDoorClosedError(
+                f"{table_name}: the hub holding this transaction announced no Arrow write of jsonb or vector columns "
+                f"({WRITE_ARROW_JSON_VECTOR_FIELD})",
+                reason=NO_JSON_VECTOR_DOOR,
+            )
+        if conflict_columns:
+            return await self._upsert_records(table_name, records, columns, conflict_columns, update_columns, text_cast)
+        if text_cast:
+            return await self._copy_text_cast(table_name, records, columns, text_cast, append=append)
         # a page of rows: its values converted and the request encoded on a thread, never the loop; as Arrow to a
         # hub that reads it (laid out by Arrow, its rows never JSON), else as JSON
-        rows = (
-            await _on_copy_thread(self._copy_arrow_rows, columns, records, asyncio.get_running_loop())
-            if self.copy_arrow and arrow_copy_available()
-            else None
-        )
+        if self.write_arrow and self.copy_arrow and arrow_copy_available():
+            # a hub with the write door: Arrow or nothing, the caller halving rows past one request
+            # (SqlL3Backend._copy_halving), as an upsert's are; never the JSON request
+            rows = await _on_copy_thread(
+                self._fitting_arrow_rows, table_name, columns, records, asyncio.get_running_loop()
+            )
+            if rows is None:
+                raise ArrowWriteDoorClosedError(
+                    f"{table_name}: the rows' Arrow is past one copy request's budget",
+                    reason="the arrow rows are past the request budget",
+                    past_budget=True,
+                )
+        else:
+            rows = (
+                await _on_copy_thread(self._copy_arrow_rows, table_name, columns, records, asyncio.get_running_loop())
+                if self.copy_arrow and arrow_copy_available()
+                else None
+            )
         subject = Subjects.l3_tx("copy", namespace=self._backend.ns).path
         appending: dict[str, bool] = {APPEND_FIELD: True} if append else {}
         if rows is None:
@@ -2987,8 +3237,10 @@ class _ProxyConnection:
                 slow_path("nats_proxy.copy_json", len(records), "the hub reads no arrow copy")
             elif not arrow_copy_available():
                 slow_path("nats_proxy.copy_json", len(records), "pyarrow is not installed")
-            payload = await _on_copy_thread(self._copy_payload, table_name, columns, records)
-            response = await self.tx_request(subject, {**payload, **appending}, offload_encode="copy")
+            payload = await _on_copy_thread(
+                functools.partial(self._copy_payload, append=append), table_name, columns, records
+            )
+            response = await self.tx_request(subject, payload, offload_encode="copy")
         else:
             envelope = self._copy_envelope(table_name, columns, rows)
             response = await self.tx_request(
@@ -2999,6 +3251,126 @@ class _ProxyConnection:
         row_count = response.get("row_count")
         copied = row_count if isinstance(row_count, int) and not isinstance(row_count, bool) else len(records)
         return f"COPY {copied}"
+
+    async def _copy_text_cast(
+        self,
+        table_name: str,
+        records: Sequence[Sequence[Any]],
+        columns: Sequence[str],
+        text_cast: Mapping[str, str],
+        *,
+        append: bool,
+    ) -> str:
+        """:meth:`copy_records_to_table`'s plain copy or append of rows with a jsonb or vector column: one Arrow request,
+        each such column the text the hub casts, or nothing sent. Rows whose Arrow is past one request (Arrow lays some
+        rows out wider than the JSON that sized them: small integers, nulls) are answered
+        :class:`~threetears.core.backends.arrow_copy.ArrowWriteDoorClosedError` with ``past_budget``, as an upsert's
+        are: the JSON request, a plain copy's other answer to that, is one the hub refuses for these columns. The
+        caller halves them (``SqlL3Backend._copy_halving``, the one halving of every door write), never this
+        connection, which answers for one request.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param records: the rows' values, each in the order of ``columns``
+        :ptype records: Sequence[Sequence[Any]]
+        :param columns: the columns each row supplies
+        :ptype columns: Sequence[str]
+        :param text_cast: the jsonb and vector columns, each to its type tag
+        :ptype text_cast: Mapping[str, str]
+        :param append: the rows are a versioned table's new versions (:data:`APPEND_FIELD`)
+        :ptype append: bool
+        :return: ``"COPY <rows>"``, the rows the hub's statement counted
+        :rtype: str
+        :raises ArrowWriteDoorClosedError: when the rows' Arrow is past one request's budget; nothing is sent
+        :raises DataLayerUnavailableError: on broker error
+        """
+        rows = await _on_copy_thread(
+            self._fitting_arrow_rows, table_name, columns, records, asyncio.get_running_loop(), text_cast
+        )
+        if rows is None:
+            raise ArrowWriteDoorClosedError(
+                f"{table_name}: the rows' Arrow is past one copy request's budget",
+                reason="the arrow rows are past the request budget",
+                past_budget=True,
+            )
+        subject = Subjects.l3_tx("copy", namespace=self._backend.ns).path
+        appending: dict[str, bool] = {APPEND_FIELD: True} if append else {}
+        envelope = self._copy_envelope(table_name, columns, rows)
+        response = await self.tx_request(subject, {**envelope, **appending}, offload_encode="copy", rows_ipc=rows.ipc)
+        if not response.get("success", False):
+            self._backend.raise_for_failed_reply(response, "tx.copy")
+        row_count = response.get("row_count")
+        copied = row_count if isinstance(row_count, int) and not isinstance(row_count, bool) else len(records)
+        return f"COPY {copied}"
+
+    async def _upsert_records(
+        self,
+        table_name: str,
+        records: Sequence[Sequence[Any]],
+        columns: Sequence[str],
+        conflict_columns: Sequence[str],
+        update_columns: Sequence[str],
+        text_cast: Mapping[str, str] | None = None,
+    ) -> str:
+        """:meth:`copy_records_to_table`'s upsert: one Arrow ``l3.tx.copy`` through the write door, or nothing sent.
+
+        Why the door and not a multi-row ``INSERT``: an ``INSERT`` of a thousand rows binds up to 32,000 parameters,
+        and the hub's database driver prepares and encodes each value on its event loop, about 20 ms held a statement.
+        Through the door a worker process encodes the rows; the hub's loop reads a small envelope. The staged write is
+        2-3 statements at the hub against one, even with the ``INSERT`` or faster from 64 rows up on both engines.
+
+        The rows are Python values here, converted to Arrow once, on the copy build thread taking turns with the loop
+        (:func:`~threetears.core.backends.arrow_copy.copy_rows_arrow`), never on the loop.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param records: the rows' values, each in the order of ``columns``, sent in this order (the hub locks them so)
+        :ptype records: Sequence[Sequence[Any]]
+        :param columns: the columns each row supplies
+        :ptype columns: Sequence[str]
+        :param conflict_columns: the conflict target, the table's primary key
+        :ptype conflict_columns: Sequence[str]
+        :param update_columns: the columns the ``DO UPDATE`` sets; empty for ``DO NOTHING``
+        :ptype update_columns: Sequence[str]
+        :param text_cast: the jsonb and vector columns, each to its type tag, sent as the text the hub casts
+        :ptype text_cast: Mapping[str, str] | None
+        :return: ``"COPY <rows>"``, the rows the hub's statement counted
+        :rtype: str
+        :raises ArrowWriteDoorClosedError: when the hub announced no door, pyarrow is missing, or the rows' Arrow is
+            past one request's budget; nothing is sent
+        :raises DataLayerUnavailableError: on broker error
+        """
+        if not self.write_arrow:
+            raise ArrowWriteDoorClosedError(
+                f"{table_name}: the hub holding this transaction announced no Arrow write door (write_arrow)",
+                reason="the hub announced no arrow write door",
+            )
+        if not arrow_copy_available():
+            raise ArrowWriteDoorClosedError(
+                f"{table_name}: an upsert through the Arrow write door needs pyarrow", reason="pyarrow is not installed"
+            )
+        rows = await _on_copy_thread(
+            self._fitting_arrow_rows, table_name, columns, records, asyncio.get_running_loop(), text_cast
+        )
+        if rows is None:
+            raise ArrowWriteDoorClosedError(
+                f"{table_name}: the rows' Arrow is past one copy request's budget",
+                reason="the arrow rows are past the request budget",
+                past_budget=True,
+            )
+        envelope = {
+            **self._copy_envelope(table_name, columns, rows),
+            ON_CONFLICT_FIELD: "update",
+            CONFLICT_COLUMNS_FIELD: list(conflict_columns),
+            UPDATE_COLUMNS_FIELD: list(update_columns),
+        }
+        subject = Subjects.l3_tx("copy", namespace=self._backend.ns).path
+        response = await self.tx_request(subject, envelope, offload_encode="copy", rows_ipc=rows.ipc)
+        if not response.get("success", False):
+            self._backend.raise_for_failed_reply(response, "tx.copy")
+        row_count = response.get("row_count")
+        counted = row_count if isinstance(row_count, int) and not isinstance(row_count, bool) else len(records)
+        return f"COPY {counted}"
 
     async def write_arrow_rows(
         self,
@@ -3045,8 +3417,8 @@ class _ProxyConnection:
         :ptype append: bool
         :return: the rows the hub's statements counted: inserted, upserted or deleted
         :rtype: int
-        :raises ValueError: when no transaction is open, the hub announced no write door, one row alone is past the
-            budget, or ``max_rows`` is under one
+        :raises ValueError: when no transaction is open, one row alone is past the budget, or ``max_rows`` is under one
+        :raises ArrowWriteDoorClosedError: when the hub announced no write door (a ``ValueError``)
         :raises DataLayerUnavailableError: on broker error
         """
         if self.tx_id is None:
@@ -3054,8 +3426,9 @@ class _ProxyConnection:
         if max_rows is not None and max_rows < 1:
             raise ValueError(f"{table_name}: max_rows must be at least 1, got {max_rows}")
         if not self.write_arrow:
-            raise ValueError(
-                "the hub holding this transaction announced no Arrow write door (write_arrow): it would insert the rows"
+            raise ArrowWriteDoorClosedError(
+                "the hub holding this transaction announced no Arrow write door (write_arrow): it would insert the rows",
+                reason="the hub announced no arrow write door",
             )
         if append and (delete or conflict_columns):
             raise ValueError(f"{table_name}: an append is neither an upsert nor a delete")
@@ -3223,6 +3596,8 @@ class _ProxyTransaction:
         self._connection.copy_arrow = response.get(COPY_ARROW_FIELD) is True
         # and one with the Arrow write door says so too; one without it is sent no Arrow upsert or delete
         self._connection.write_arrow = response.get(WRITE_ARROW_FIELD) is True
+        # and one whose Arrow writes carry jsonb and vector columns says so too; missing (an older hub) is false
+        self._connection.write_arrow_json_vector = response.get(WRITE_ARROW_JSON_VECTOR_FIELD) is True
         # a hub that announces its caps here sizes the session's copies from its first request
         self._backend.remember_reply_cap(response.get("max_reply_bytes"))
         request_cap = response.get("max_request_bytes")
@@ -3321,6 +3696,11 @@ class _ProxyTransaction:
         if files:
             # saved before this commit; the broker names each in the epoch records it writes for the commit
             payload[DELTA_FILES_FIELD] = files
+            copied = named_copy_prefixes()
+            if copied:
+                # key prefixes the commit dropped from the copy only, and its writes' reach of each such table: the
+                # broker records each such table whole by them, running no statement for the copy prefixes
+                payload[COPY_PREFIXES_FIELD] = {table: dict(entry) for table, entry in copied.items()}
             scopes = named_commit_scopes()
             if scopes:
                 # the states the commit touched: a record the broker writes keys unknown names them, so a lost
@@ -3331,6 +3711,16 @@ class _ProxyTransaction:
             # the lowest row epoch the commit stamped: the broker names it on every epoch record of the commit, so a
             # restore's scrub proves its margin held (design-append-only-l3.md, decision 3)
             payload[COMMIT_S_MIN_FIELD] = s_min
+        s_max = named_commit_s_max() if action == "commit" else None
+        if s_max is not None:
+            # the highest: with s_min the commit's bracket, which the durable list of delta files keeps so the writer
+            # reads the commit's rows back by an epoch range once its record has left the log (plan T9). A broker
+            # built before the field drops it
+            payload[COMMIT_S_MAX_FIELD] = s_max
+        if action == "commit":
+            # the writer's tables with a durable list: the broker keeps their records until each list holds them, so no
+            # record leaves the log unlisted (plan 2 T7b). A broker built before the field drops it
+            self._backend.name_listed_tables(payload)
         subject = Subjects.l3_tx(action, namespace=self._backend.ns).path
         if action == "rollback":
             # nothing the session wrote lands, so no collection settling it may be handed a token

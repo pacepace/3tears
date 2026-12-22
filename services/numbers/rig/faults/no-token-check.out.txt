@@ -1,0 +1,15 @@
+# go run ./rig -seed 9 -rounds 5, with rig/faults/no-token-check.patch applied to store.go (2026-12-13)
+rig: seed=9 rounds=5 rate=20/s per log writers=4 logs=2
+rig: replay with: go run ./rig -seed 9 -rounds 5 -rate 20 -writers 4 -logs 2
+    0.0s  building the service binary from .
+    9.0s  three copies ready in /private/tmp/claude-501/-Users-pace-crypt-pub-dev-wsl-vscode-3tears-reports-wt-plans/ba48ecbf-707c-4fe8-b621-c754caf07021/scratchpad/fault2
+   12.8s  FAIL: stale pass accepted: log rig_log_1, w4's old token 3, expect_head 1 answered committed (number 2)
+rig: 5 rounds in 13s; events kill-9-copy=0 kill-writer=0 stale-writer=1 restart-all=0 restart-one-by-one=0
+rig: appends acknowledged 75, refused 1, unknown answers 0, settled by repeating 0
+rig: writers killed mid-append 0 (just after the reply 0): committed 0, not committed 0
+rig: stale passes refused 1; entries checked after the full restart 0 (x3 copies); checker reads skipped on a down copy 0
+rig: failure: stale pass accepted: log rig_log_1, w4's old token 3, expect_head 1 answered committed (number 2)
+rig: FAIL seed=9. Data and copy logs kept in /private/tmp/claude-501/-Users-pace-crypt-pub-dev-wsl-vscode-3tears-reports-wt-plans/ba48ecbf-707c-4fe8-b621-c754caf07021/scratchpad/fault2
+rig: replay with: go run ./rig -seed 9 -rounds 5 -rate 20 -writers 4 -logs 2
+exit status 1
+exit=1

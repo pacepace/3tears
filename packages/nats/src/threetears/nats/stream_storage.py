@@ -39,6 +39,8 @@ from typing import Any, Final, Protocol
 
 from threetears.observe import get_logger
 
+from threetears.nats._kv_markers import is_kv_removal
+
 __all__ = [
     "StreamMove",
     "StreamMoveRefused",
@@ -52,9 +54,6 @@ log = get_logger(__name__)
 
 #: a KV bucket's backing stream carries this prefix
 _KV_PREFIX: Final = "KV_"
-
-#: the KV header that marks a delete or a purge; such a message is not a value
-_KV_OPERATION_HEADER: Final = "KV-Operation"
 
 #: headers a copy drops: they describe the publish into the old stream, and an expectation would be
 #: refused by the new one
@@ -296,7 +295,9 @@ async def _plan(
         sequence = int(stored.seq) + 1
         headers = dict(stored.headers or {})
         why: str | None = None
-        if kv and headers.get(_KV_OPERATION_HEADER) in ("DEL", "PURGE"):
+        # a client's DEL/PURGE marker, or one the server placed when the key expired (ADR-43/48): copied, it would
+        # land in the new stream as a live key holding an empty value
+        if kv and is_kv_removal(headers):
             why = "kv marker"
         elif not kv and any(_matches(stored.subject, f) for f in read_filters):
             why = "consumed"

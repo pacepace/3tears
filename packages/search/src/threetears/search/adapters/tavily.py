@@ -116,7 +116,9 @@ from threetears.search.contracts import (
     Candidate,
     CandidateSet,
     ContentSlot,
+    Converter,
     Criterion,
+    FetchRecord,
     LocalCapExceeded,
     Locator,
     MalformedResponse,
@@ -1226,7 +1228,7 @@ class TavilyAdapter:
                 spend=spend,
                 provider_instance=self._provider_instance,
             )
-        content = self._content(plan, raw)
+        content = self._content(plan, raw, url=url, retrieved_at=retrieved_at)
         return Candidate(
             identity=url,
             locators=(Locator(url=url, rel="canonical"),),
@@ -1242,19 +1244,29 @@ class TavilyAdapter:
             fidelity_achieved=FIDELITY_CONTENT if content is not None else FIDELITY_SNIPPET,
             content=content,
             facets={FACET_HAS_DOWNLOADABLE_DATA: False, FACET_LOCATOR_KIND: LOCATOR_KIND_CONTAINING_PAGE},
+            fetches=() if content is None or content.fetch is None else (content.fetch,),
         )
 
-    def _content(self, plan: _Plan, raw: Mapping[str, object]) -> ContentSlot | None:
-        """The page text Tavily already sold us, when it sent any (SR-A2).
+    def _content(
+        self, plan: _Plan, raw: Mapping[str, object], *, url: str, retrieved_at: datetime
+    ) -> ContentSlot | None:
+        """The page text Tavily already sold us, when it sent any (SR-A2), with the record of where it came from.
 
         The origin is what Extract reads to know it has nothing to do: this
         content arrived with the search response, so re-fetching it would be
-        paying twice for one page.
+        paying twice for one page. Its record names Tavily as what made the
+        text, with the format asked for, and holds no body facts: no bytes of
+        the page reached us. Nor does it say how much of the page the text
+        covers: Tavily does not say.
 
         :param plan: the planned request, which knows the format asked for
         :ptype plan: _Plan
         :param raw: one provider result object
         :ptype raw: Mapping[str, object]
+        :param url: the page the text is of
+        :ptype url: str
+        :param retrieved_at: when the search response arrived
+        :ptype retrieved_at: datetime
         :return: the content slot, or None when the provider sent no page text
         :rtype: ContentSlot | None
         """
@@ -1266,7 +1278,16 @@ class TavilyAdapter:
         # size_bytes stays unset on purpose: it records what a *fetch* moved,
         # and no fetch happened here -- the bytes are already counted once, in
         # the call's own bytes_transferred.
-        return ContentSlot(text=text, origin="provider-response", mime_type=mime)
+        record = FetchRecord(
+            url=url,
+            acquisition="provider-supplied",
+            fetched_at=retrieved_at,
+            media_type=mime,
+            converter=Converter(
+                name=TAVILY_PROVIDER, settings={} if requested is None else {"include_raw_content": requested}
+            ),
+        )
+        return ContentSlot(text=text, origin="provider-response", mime_type=mime, fetch=record)
 
     def _provenance(
         self,

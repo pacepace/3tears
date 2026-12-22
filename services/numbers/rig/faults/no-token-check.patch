@@ -1,0 +1,11 @@
+--- a/services/numbers/store.go
++++ b/services/numbers/store.go
+@@ -186,7 +186,7 @@
+ 	n := e.Number
+ 	resp, err := s.cli.Txn(ctx).If(
+ 		headCompare(r.Log, r.ExpectHead),
+-		clientv3.Compare(clientv3.CreateRevision(writerKey(r.Log)), "=", r.Token),
++		// FAULT FOR THE RIG: the token check is gone, so a stale pass can commit.
+ 	).Then(
+ 		clientv3.OpPut(headKey(r.Log), strconv.FormatUint(n, 10)),
+ 		clientv3.OpPut(entryKey(r.Log, n), string(b)),

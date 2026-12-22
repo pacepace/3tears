@@ -56,7 +56,7 @@ import asyncio
 import hashlib
 import threading
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any, Final
 
@@ -64,22 +64,38 @@ import pyarrow as pa
 
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange
 from threetears.core.collections.copy_follower import is_reload_stage
+from threetears.core.collections.copy_key_work import (
+    MERGED_PIECE_BYTES,
+    StagedFullParts,
+    merged_slot_of,
+    merged_slot_plain,
+)
 from threetears.core.collections.copy_lane import ApplyLane
+from threetears.core.collections.copy_key_work import RECORD_BUCKET, RecordSpec
+from threetears.core.collections.copy_pieces import APPLY_PIECE_BYTES
 from threetears.core.collections.copy_reload import Reload, ReloadLane
 from threetears.core.collections.delta_files import CheckedFile
 from threetears.core.declared import whole_read_block
 from threetears.core.collections.shared_copy import (
+    DROPS,
     KEYS,
     LEAVE,
     PARTS,
     ROWS,
+    STORED,
+    TRIM,
     Applied,
     ApplyHooks,
     ChangePage,
+    ReloadScope,
     SharedCopyBackend,
     part_files_page,
+    reload_of_states,
+    ruled_schema,
 )
-from threetears.core.frozen_state import EMPTY, with_entry, without_entries
+from threetears.core.frozen_state import EMPTY, frozen, with_entry, without_entries
+from threetears.core.process_memory import ArrowHeld, HolderSize, register_holder, unregister_holders
+from threetears.core.shared_arrow import SharedLease
 from threetears.interfaces.keyed.rows import DeclaredKey
 from threetears.observe import get_logger
 
@@ -102,11 +118,21 @@ class _Stage:
 
 @dataclass(frozen=True, slots=True)
 class _Prepared:
-    """a reload given to the reload lane held, for the stages it was staged from."""
+    """a reload given to the reload lane held, for the stages it was staged from.
+
+    :ivar stages: every stage naming it: those it was staged from, and each state's not yet published
+    :ivar reload: the reload
+    :ivar loop: the loop it was given on
+    :ivar column: for a reload landed state by state (:meth:`SharedCopyStages.prepare_landing`), its table's scope
+        column; None for a reload published whole
+    :ivar states: each state's stage not yet published, and the scope value it names
+    """
 
     stages: frozenset[str]
     reload: Reload
     loop: asyncio.AbstractEventLoop
+    column: str | None = None
+    states: Mapping[str, str] = EMPTY
 
 
 def _named(stage: str) -> str:
@@ -155,6 +181,30 @@ class SharedCopyStages:
         #: the next place a change's first page takes (``ChangePage.places``): rising, so the changes a reload's watch
         #: keeps stay in order when applied over it together. On the loop alone
         self._places = 0
+        #: each table kept across scopes the publishes since :meth:`take_derived_keys` last took them derived rows of,
+        #: onto the key batches they named (``Applied.derived_keys``): replaced whole, on the loop alone
+        self._derived_keys: Mapping[str, tuple[pa.Table, ...]] = EMPTY
+        #: what the stages' pages keep alive, measured on the memory report's thread alone (:meth:`_pages_size`)
+        self._measure = ArrowHeld()
+        register_holder(self, "copy_stages.pages", SharedCopyStages._pages_size)
+
+    def _pages_size(self) -> HolderSize:
+        """the stages' pages held until their change is applied: the bytes they keep alive (each root buffer once:
+        a page over a file of the shared store keeps its mapping, a page over a worker's answer keeps the answer), the
+        pages, and the table holding most. One lookup a page seen before, never a walk of its rows.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        stages = self._stages
+        tables = {stage.table for stage in stages.values()}
+        found = self._measure.measure_by(
+            (table, tuple(page.rows for stage in stages.values() if stage.table == table for page in stage.pages))
+            for table in tables
+        )
+        pages = sum(len(stage.pages) for stage in stages.values())
+        best = max(found.items(), key=lambda item: (item[1], item[0]), default=None)
+        return HolderSize(nbytes=sum(found.values()), count=pages, top=None if best is None or not best[1] else best[0])
 
     @property
     def backend(self) -> SharedCopyBackend:
@@ -192,7 +242,36 @@ class SharedCopyStages:
         :rtype: None
         """
         if self._backend.store.current is None:
-            await self._lane.apply(())
+            self._heard(await self._lane.apply(()))
+
+    def _heard(self, applied: Applied | None) -> Applied | None:
+        """count a publish's keys of the tables kept across scopes (``Applied.derived_keys``) for
+        :meth:`take_derived_keys`. On the loop.
+
+        :param applied: what a publish published; None for none
+        :ptype applied: Applied | None
+        :return: ``applied``
+        :rtype: Applied | None
+        """
+        if applied is not None and applied.derived_keys:
+            held = dict(self._derived_keys)  # function-local: the snapshot replaced whole below
+            for table, keys in applied.derived_keys.items():
+                held[table] = (*held.get(table, ()), keys)
+            self._derived_keys = frozen(held)
+        return applied
+
+    def take_derived_keys(self) -> Mapping[str, pa.Table]:
+        """the keys each table kept across scopes (``FollowedTable.across_scopes``) had rows derived, replaced or
+        deleted by since the last call, by every publish of this copy (a change's, a reload's, a whole settle's), and
+        forget them: what the follower's checkpoint patches each such table's one part by. On the loop: called by the
+        follower right after the apply that published them, no await between.
+
+        :return: each such table and its keys (its key columns as text, a key perhaps more than once), read-only;
+            empty for none
+        :rtype: Mapping[str, pyarrow.Table]
+        """
+        taken, self._derived_keys = self._derived_keys, EMPTY
+        return frozen((table, pa.concat_tables(batches)) for table, batches in sorted(taken.items()))
 
     # -- staging: on a thread, the stages replaced whole --------------------------------------------------------------
 
@@ -241,6 +320,29 @@ class SharedCopyStages:
             self._added(_named(stage), table, [ChangePage(ROWS, table, rows)] if rows.num_rows else [])
         return int(rows.num_rows)
 
+    def stage_stored_rows(self, stage: str, table: str, rows: Any, key: Annotated[Sequence[str], DeclaredKey]) -> int:
+        """add rows of ``table`` the pod reads back from its own files (a checkpoint's part) to ``stage``: a page of
+        stored rows (``shared_copy.STORED``), applied as a rows page is with its text as stored. Why (owner's ruling,
+        2026-12-14): only rows newly written take an instant's one spelling; a start loading what it holds pays no pass
+        over a column for it.
+
+        :param stage: the stage, named with ``STAGE_PREFIX``
+        :ptype stage: str
+        :param table: the table
+        :ptype table: str
+        :param rows: the rows
+        :ptype rows: pyarrow.Table
+        :param key: the table's key columns
+        :ptype key: Annotated[Sequence[str], DeclaredKey]
+        :return: the rows staged
+        :rtype: int
+        :raises ValueError: for an unknown table, a stage of another table or a name not a stage's
+        """
+        self._known(table)
+        with self._lock:
+            self._added(_named(stage), table, [ChangePage(STORED, table, rows)] if rows.num_rows else [])
+        return int(rows.num_rows)
+
     def stage_part_file(
         self,
         stage: str,
@@ -253,6 +355,7 @@ class SharedCopyStages:
         lengths: Any = None,
         checked: CheckedFile | None = None,
         part: str | None = None,
+        side: str | None = None,
     ) -> int:
         """add one of a full's part files to ``stage`` (as ``VolumeFulls.stage`` asks a backend that can): a page naming the
         file (``shared_copy.part_files_page``), never its rows. The apply worker maps the file and loads it as it is, a part
@@ -283,13 +386,24 @@ class SharedCopyStages:
         :param part: the copy's part the file is written as (``volume_fulls.STORE_LAYOUT``): the apply worker takes its
             bytes as that part when its rule holds the table so; None converts it
         :ptype part: str | None
+        :param side: with ``part``, the piece's side file, absolute, whose footer carries its run list: the apply
+            worker adopts a per-run piece by that list, and converts one with none (``shared_copy._side_run_list``)
+        :ptype side: str | None
         :return: the rows staged
         :rtype: int
         :raises ValueError: for an unknown table, a stage of another table or a name not a stage's
         """
         self._known(table)
         page = part_files_page(
-            table, str(path.absolute()), rows, nbytes, starts=starts, lengths=lengths, checked=checked, part=part
+            table,
+            str(path.absolute()),
+            rows,
+            nbytes,
+            starts=starts,
+            lengths=lengths,
+            checked=checked,
+            part=part,
+            side=side,
         )
         with self._lock:
             self._added(_named(stage), table, [page])
@@ -324,6 +438,71 @@ class SharedCopyStages:
             self._added(_named(stage), table, [page])
         return int(rows)
 
+    def merged_rows_slot(self) -> tuple[str, str, int, int, str, bytes, int]:
+        """a slot of the copy's store for one table's pass, as plain data (``copy_key_work.merged_slot_plain``): the
+        copy's worker merges the pass there and writes its stage into it (``copy_key_work.merged_job`` with
+        ``staging``); claimed by :meth:`merged_rows`, or let go by :meth:`discard_merged_rows`. Reserved a piece at a
+        time (``SharedArrowStore.reserve_pieces``): counted against the store's bound as it grows. Blocking (a sweep):
+        on a thread.
+
+        Why the store (cobalt prod 2026-12-06, ``diagnosis-serving-cold-start-memory-2026-12-06``): the merge's rows
+        came back to the serving process as one pickled ``bytes`` and were cut and held here until the apply: one pass
+        of 1.44M rows took the serving process from 2.9 to 4.96 GiB for three minutes.
+
+        :return: the slot
+        :rtype: tuple[str, str, int, int, str, bytes, int]
+        :raises SharedArrowFullError: when the store has no room for its first piece
+        """
+        slot = self._backend.store.reserve_pieces(MERGED_PIECE_BYTES, grow_to=APPLY_PIECE_BYTES)
+        return merged_slot_plain(slot)
+
+    def merged_rows_version(self) -> SharedLease:
+        """the copy's current version, leased for one table's pass: the copy's worker reads the copy's rows of the
+        pass's keys off it, by key (``copy_key_work.merged_job`` with ``held_at``), in the store its slot is in
+        (:meth:`merged_rows_slot`). The caller releases it once the job is over or no longer awaited. Blocking (the
+        version's lock taken): on a thread.
+
+        Why (a whole load, 2026-12-06): the serving process read those rows and copied them to the worker; on a warm
+        copy they are as many as the merged rows, and it held 3.1-3.9 GiB private, 2-2.7 GiB in blocks of 64 MiB or
+        more.
+
+        :return: the lease; ``lease.version.name`` names the version, ``self.backend.store.root`` its store
+        :rtype: SharedLease
+        :raises LookupError: when nothing is published
+        """
+        return self._backend.store.lease()
+
+    def merged_rows(self, slot: tuple[str, str, int, int, str, bytes, int]) -> Mapping[str, Any]:
+        """a merged slot's tables (``copy_key_work.merged_job``), claimed and mapped: each a table over the store's
+        files, never read into this process. The claim is let go at once: a table staged from it keeps its files (the
+        store counting them, ``MappedSegment``) until the stage lets it go, and the store's next sweep then removes
+        them. Blocking (the files mapped): on a thread.
+
+        :param slot: the slot (:meth:`merged_rows_slot`)
+        :ptype slot: tuple[str, str, int, int, str, bytes, int]
+        :return: its tables, by name
+        :rtype: Mapping[str, pyarrow.Table]
+        :raises LookupError: when the worker wrote nothing into it
+        """
+        segment = self._backend.store.claim(merged_slot_of(slot))
+        if segment is None:
+            raise LookupError(f"merged slot {slot[1]} holds nothing: its pass is read again")
+        try:
+            return frozen(dict(segment.tables))
+        finally:
+            segment.close()
+
+    def discard_merged_rows(self, slot: tuple[str, str, int, int, str, bytes, int]) -> None:
+        """let a merged slot go unclaimed (its job failed, was abandoned, or its worker died): whatever it holds goes.
+        Harmless on a slot claimed already. Blocking (a sweep): on a thread.
+
+        :param slot: the slot (:meth:`merged_rows_slot`)
+        :ptype slot: tuple[str, str, int, int, str, bytes, int]
+        :return: nothing
+        :rtype: None
+        """
+        self._backend.store.discard(merged_slot_of(slot))
+
     def stage_keys(
         self,
         stage: str,
@@ -357,6 +536,83 @@ class SharedCopyStages:
             if rows_stage is not None:
                 self._added(_named(rows_stage), table, page)
         return int(keys.num_rows)
+
+    def stage_drops(self, stage: str, table: str, key: Annotated[Sequence[str], DeclaredKey], keys: Any) -> int:
+        """add keys of ``table`` a writer's copy-only drop removed to ``stage``, after its pages: a drops page
+        (``shared_copy.DROPS``), deleted as a keys page is, each held row it deletes counted as let go by the apply
+        (``SharedCopyBackend.let_go``). A later page writing a key again (a rows page) is the last word on it.
+
+        :param stage: the stage, named with ``STAGE_PREFIX``
+        :ptype stage: str
+        :param table: the table
+        :ptype table: str
+        :param key: its key columns
+        :ptype key: Annotated[Sequence[str], DeclaredKey]
+        :param keys: the keys, a column per key column, as text or typed
+        :ptype keys: pyarrow.Table
+        :return: the keys staged
+        :rtype: int
+        :raises ValueError: for an unknown table, a stage of another table or a name not a stage's
+        """
+        self._known(table)
+        page = [ChangePage(DROPS, table, keys.select(list(key)))] if keys.num_rows else []
+        with self._lock:
+            self._added(_named(stage), table, page)
+        return int(keys.num_rows)
+
+    def record_spec(self, table: str) -> RecordSpec | None:
+        """what a merge builds ``table``'s record of recent deletes by (``SharedCopyBackend.record_spec``); None for a
+        table the backend keeps no record of (``records=``).
+
+        :param table: the table
+        :ptype table: str
+        :return: the spec, or None
+        :rtype: RecordSpec | None
+        """
+        return self._backend.record_spec(table)
+
+    def stage_record(self, stage: str, table: str, rows: Any) -> int:
+        """add rows of ``table``'s record of recent deletes (``SharedCopyBackend.record_page``'s, built where the
+        merge ran) to ``stage``, a stage of ``table``, after its pages: a rows page of the record table, so the record
+        and the deletes it names publish in one change.
+
+        :param stage: the stage, named with ``STAGE_PREFIX``
+        :ptype stage: str
+        :param table: the table the record is of
+        :ptype table: str
+        :param rows: the record's rows
+        :ptype rows: pyarrow.Table
+        :return: the rows staged
+        :rtype: int
+        :raises ValueError: for a table the backend keeps no record of, a stage of another table or a name not a
+            stage's
+        """
+        name = self._backend.record_table(table)
+        page = [ChangePage(ROWS, name, rows)] if rows.num_rows else []
+        with self._lock:
+            self._added(_named(stage), table, page)
+        return int(rows.num_rows)
+
+    def stage_record_trim(self, stage: str, table: str, minute: int) -> None:
+        """add to ``stage``, a stage of ``table``, the trim of its record of recent deletes: every minute bucket wholly
+        below ``minute`` is let go whole in the same change (``shared_copy.TRIM``), read off the version's manifest in
+        the apply worker. One row, no row of the record read.
+
+        :param stage: the stage, named with ``STAGE_PREFIX``
+        :ptype stage: str
+        :param table: the table the record is of
+        :ptype table: str
+        :param minute: the floor's wall minute: buckets below it go, its own stays
+        :ptype minute: int
+        :return: nothing
+        :rtype: None
+        :raises ValueError: for a table the backend keeps no record of, a stage of another table or a name not a
+            stage's
+        """
+        name = self._backend.record_table(table)
+        page = ChangePage(TRIM, name, pa.table({RECORD_BUCKET: pa.array([minute], pa.int64())}))
+        with self._lock:
+            self._added(_named(stage), table, [page])
 
     def unstage_keys(
         self, stages: Sequence[str], table: str, key: Annotated[Sequence[str], DeclaredKey], keys: Any
@@ -470,8 +726,10 @@ class SharedCopyStages:
         """
         dropped = frozenset(_named(stage) for stage in stages)
         with self._lock:
-            self._stages = without_entries(self._stages, dropped)
             cancelled = tuple(held for held in self._prepared if held.stages & dropped)
+            # a reload cancelled takes every stage naming it (a reload landed by state is dropped by its states')
+            gone = dropped.union(*(held.stages for held in cancelled))
+            self._stages = without_entries(self._stages, gone)
             self._prepared = tuple(held for held in self._prepared if not held.stages & dropped)
         for held in cancelled:
             held.loop.call_soon_threadsafe(held.reload.cancel)
@@ -538,7 +796,7 @@ class SharedCopyStages:
             and is_reload_stage(change.rows)
             and rows is not None
             and not rows.prepared
-            and all(page.kind in (ROWS, PARTS) for page in rows.pages)
+            and all(page.kind in (ROWS, STORED, PARTS) for page in rows.pages)
             for change, _keys, rows in held
         )
         if not reloadable:
@@ -551,9 +809,134 @@ class SharedCopyStages:
             self._stages = _let_pages_go(self._stages, names)
             self._prepared = (*self._prepared, _Prepared(names, reload, asyncio.get_running_loop()))
 
+    def lands_by_state(self, table: str, column: str) -> bool:
+        """whether a reload of ``table`` can be published a state at a time (:meth:`prepare_landing`): this copy splits
+        it by ``column`` with no locator, a part a scope value, so one value's parts swap in alone.
+
+        :param table: the table
+        :ptype table: str
+        :param column: the table's scope column
+        :ptype column: str
+        :return: whether it can
+        :rtype: bool
+        """
+        rule = self._backend.rules.get(table)
+        return rule is not None and rule.scope_column == column and rule.locator is None
+
+    async def prepare_landing(
+        self, change: StagedChange, column: str, states: Mapping[str, str], *, states_only: bool = False
+    ) -> bool:
+        """give a whole table's reload (one whole change, staged under a reload stage, rows pages alone) to the reload
+        lane held, to be published a state at a time: each state's stage (``states``, the stage named and the scope
+        value it lands) is a change of its own to :meth:`apply_staged`, which publishes that state's staged parts with
+        the rest of its call in one version (:meth:`_published`). Staged unpacked, a part a scope value. Taken by state
+        only for a table this copy splits by ``column`` with no locator (:meth:`lands_by_state`); any other is prepared
+        whole (:meth:`prepare_staged`) and ``False`` is answered: its change is the reload's own stage. Why (the owner's
+        ruling of 2026-12-14): a copy follower lands each state of a reload in the pass that finds it quiet.
+
+        ``states_only``: ``change`` holds the full's parts of ``states``' values alone (a reload of some states: a
+        covered or lost file's, one held past the cap; order 5 of the label fix), staged under a reload stage with the
+        copy's keys of them, which this does not take (the parts of a value published replace the version's parts of
+        it whole). Only ever published by state: a table that cannot be is refused, never published whole (that would
+        replace the table with those states alone).
+
+        :param change: the reload's change
+        :ptype change: StagedChange
+        :param column: the table's scope column
+        :ptype column: str
+        :param states: each state's stage and the scope value it publishes
+        :ptype states: Mapping[str, str]
+        :param states_only: the change holds those states' parts alone
+        :ptype states_only: bool
+        :return: whether it is published state by state
+        :rtype: bool
+        :raises LookupError: when a stage is not held
+        :raises ValueError: for a reload of some states of a table not landed by state, or naming none
+        """
+        by_state = bool(states) and self.lands_by_state(change.table, column)
+        if not by_state:
+            if states_only:
+                raise ValueError(
+                    f"the reload of some states of {change.table!r} cannot be published a state at a time: it is "
+                    "never published whole"
+                )
+            await self.prepare_staged([change])
+            return False
+        ((_, _keys, rows),) = self._held([change])
+        if not (
+            (change.whole or states_only)
+            and change.rows is not None
+            and is_reload_stage(change.rows)
+            and rows is not None
+            and not rows.prepared
+            and all(page.kind in (ROWS, STORED, PARTS) for page in rows.pages)
+        ):
+            raise LookupError(f"the reload of {change.table!r} is not a whole reload's rows: it is read again")
+        named = frozenset(_named(stage) for stage in states)
+        reload = await self._reloads.reload(
+            rows.pages, tables=frozenset({change.table}), held=True, unpacked=frozenset({change.table})
+        )
+        with self._lock:
+            self._stages = _let_pages_go(self._stages, (change.rows,))
+            self._prepared = (
+                *self._prepared,
+                _Prepared(
+                    frozenset({change.rows}) | named,
+                    reload,
+                    asyncio.get_running_loop(),
+                    column=column,
+                    states=frozen(states.items()),
+                ),
+            )
+        return True
+
+    async def staged_full_parts(self, stage: str, table: str, values: Collection[str] | None = None) -> StagedFullParts:
+        """``table``'s full as the reload :meth:`prepare_staged` gave the reload lane from ``stage`` staged it, once
+        staged (awaited here), and before it publishes: its parts' files in the store with the rule they were cut by,
+        as plain data for a worker to read by key (``copy_key_work.merged_job``'s ``staged_full``). So the changes the
+        table heard after its full fold onto the full before it is shown (owner's ruling of 2026-12-14). The reload
+        holds the files until it publishes or ends. On the event loop.
+
+        Why the reload's own parts: the reload worker cut the full into the store's layout already, in key order, a
+        part a scope; read there by binary search they cost the changed keys, as a published version's do
+        (``copy_key_work._held_in_version``). Before this they were reachable only by the publish.
+
+        :param stage: the reload's rows stage (the name the follower staged the full under), or a state's stage of a
+            reload landed state by state (:meth:`prepare_landing`)
+        :ptype stage: str
+        :param table: the table
+        :ptype table: str
+        :param values: only these scope values' parts (those of a reload landed state by state not yet published);
+            None for every part
+        :ptype values: Collection[str] | None
+        :return: the staged parts, plain
+        :rtype: tuple
+        :raises LookupError: when no reload prepared from ``stage`` waits to publish, or it ended without staging (the
+            follower reads its full again, never the copy's rows in its place)
+        """
+        with self._lock:
+            prepared = next((held for held in self._prepared if stage in held.stages), None)
+        if prepared is None:
+            raise LookupError(f"no reload of {table!r} prepared from stage {stage!r} waits to publish")
+        staged = await asyncio.shield(prepared.reload.staged)
+        if staged is None:
+            raise LookupError(f"the reload of {table!r} from stage {stage!r} ended without staging")
+        reloaded = next((each for each in staged.reloads if each.table == table), None)
+        if reloaded is None or reloaded.scope is not None:
+            raise LookupError(f"the reload from stage {stage!r} staged no whole full of {table!r}")
+        if values is not None:
+            if prepared.column is None:
+                raise LookupError(f"the reload of {table!r} from stage {stage!r} is not landed by state")
+            # the parts of the values asked alone, by name: never another state's
+            reloaded = reload_of_states(reloaded, ReloadScope(prepared.column, frozenset(values)))
+        columns = ruled_schema(self._backend.schemas[table], reloaded.rule)
+        return (reloaded.parts, reloaded.located, reloaded.packed, columns.serialize().to_pybytes())
+
     async def apply_staged(self, changes: Sequence[StagedChange], *, mark: int | None = None) -> int:
         """apply every change staged as one change, published as one version with ``mark``: through the apply lane,
-        or, for a reload :meth:`prepare_staged` gave the reload lane, its publish. Its stages are dropped once applied.
+        or, when the call names a reload :meth:`prepare_staged` or :meth:`prepare_landing` gave the reload lane (its
+        stage, or some of its states' stages), that reload's publish with every other change of the call applied over
+        it in the same version (:meth:`_published`). Its stages are dropped once applied.
 
         :param changes: each table's change
         :ptype changes: Sequence[StagedChange]
@@ -567,10 +950,19 @@ class SharedCopyStages:
         """
         names = frozenset(stage for change in changes for stage in (change.keys, change.rows) if stage is not None)
         with self._lock:
-            prepared = next((held for held in self._prepared if held.stages == names), None)
-        if prepared is not None:
-            return await self._published(prepared, names, mark)
-        held = self._held(changes)
+            # a prepared reload whose stages the call names: published with the rest of the call (order 4 of the
+            # label fix's landing: a reload lands in the version of the pass that lands it)
+            found = tuple(held for held in self._prepared if held.stages & names)
+        if len(found) > 1:
+            raise LookupError("a change names two prepared reloads: the change is read again")
+        rest = changes
+        if found:
+            rest = [
+                change
+                for change in changes
+                if not {stage for stage in (change.keys, change.rows) if stage is not None} & found[0].stages
+            ]
+        held = self._held(rest)
         if any(stage is not None and stage.prepared for _change, *stages in held for stage in stages):
             raise LookupError("a reload's stages went to the reload lane without it: the change is read again")
         pages: list[ChangePage] = []
@@ -600,16 +992,6 @@ class SharedCopyStages:
                         speed="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_keeps_its_budget",
                     ):
                         whole.add(change.table)
-                elif change.whole_kind == "rolling_upgrade":
-                    with whole_read_block(
-                        kind="rolling_upgrade",
-                        reason="an older writer's whole record read mid-roll replaces the shared copy's table, so it is marked whole",
-                        until="0.98.0",
-                        ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.96.4 still records a migration this way mid-roll; kept in 0.97.0, derived 2026-12-03 from the 2026-11-12 rolling_upgrade ruling: a 0.97.0 copy reads what a 0.96.3 hub announces); coordinator 2026-11-26: the shared copy's apply marks it whole under the same kind",
-                        proof="packages/core/tests/unit/collections/test_copy_stages.py::test_the_apply_marks_a_table_whole_only_for_a_whole_change_never_on_a_keyed_pass",
-                        speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
-                    ):
-                        whole.add(change.table)
                 else:
                     with whole_read_block(
                         kind="cold_start",
@@ -623,8 +1005,11 @@ class SharedCopyStages:
                 pages.extend(keys.pages)
             if rows is not None:
                 pages.extend(rows.pages)
+        if found:
+            return await self._published(found[0], names, pages, frozenset(whole), mark)
         first, self._places = self._places, self._places + len(pages)
         applied = await self._lane.apply(_joined(pages, first), whole=whole, mark=mark)
+        self._heard(applied)
         self._dropped(names)
         return int(applied.rows)
 
@@ -652,15 +1037,46 @@ class SharedCopyStages:
         :rtype: Applied | None
         :raises ValueError: as ``SharedCopyBackend.settle_whole``
         """
-        return await self._lane.settle_whole()
+        return self._heard(await self._lane.settle_whole())
 
-    async def _published(self, prepared: _Prepared, names: frozenset[str], mark: int | None) -> int:
-        """a prepared reload's publish, with ``mark``; its stages dropped however it ends (its pages went with it)."""
+    async def _published(
+        self,
+        prepared: _Prepared,
+        names: frozenset[str],
+        pages: Sequence[ChangePage],
+        whole: frozenset[str],
+        mark: int | None,
+    ) -> int:
+        """a prepared reload's publish, with ``mark`` and the rest of its call (``pages``, ``whole``) over it in the
+        same version; the call's stages dropped however it ends (the reload's pages went with it). A reload landed state
+        by state publishes the states the call names; the others stay staged, the reload with them, until the last.
+
+        :raises LookupError: when a reload landed by state is named by none of its states' stages, or its publish
+            failed (its full is read again)
+        """
+        states = None
+        last = True
+        left: Mapping[str, str] = EMPTY
+        if prepared.column is not None:
+            landing = frozenset(value for stage, value in prepared.states.items() if stage in names)
+            if not landing:
+                raise LookupError(f"the reload of {sorted(prepared.reload.tables)} is landed by state: none was named")
+            (table,) = prepared.reload.tables
+            states = frozen([(table, ReloadScope(prepared.column, landing))])
+            left = frozen((stage, value) for stage, value in prepared.states.items() if stage not in names)
+            last = not left
         with self._lock:
-            self._prepared = tuple(held for held in self._prepared if held is not prepared)
+            others = tuple(held for held in self._prepared if held is not prepared)
+            self._prepared = (
+                others if last else (*others, replace(prepared, stages=prepared.stages - names, states=left))
+            )
+        first, self._places = self._places, self._places + len(pages)
         try:
             try:
-                applied = await asyncio.shield(prepared.reload.publish(mark))
+                applied = await asyncio.shield(
+                    prepared.reload.publish(mark, pages=_joined(pages, first), whole=whole, states=states, last=last)
+                )
+                self._heard(applied)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -669,7 +1085,8 @@ class SharedCopyStages:
                     "its full is read again"
                 ) from exc
         finally:
-            self._dropped(names)
+            # the reload's own stages go once its last state is published
+            self._dropped(names | prepared.stages if last else names)
         return int(applied.rows)
 
     def _dropped(self, names: Collection[str]) -> None:
@@ -689,6 +1106,7 @@ class SharedCopyStages:
         await self._reloads.close()
         await self._lane.close()
         await self._backend.close()
+        unregister_holders(self)
 
 
 def _joined(pages: Sequence[ChangePage], first: int) -> tuple[ChangePage, ...]:
@@ -727,6 +1145,10 @@ def _joined(pages: Sequence[ChangePage], first: int) -> tuple[ChangePage, ...]:
             lead.table,
             pa.concat_tables([page.rows for _place, page in held]),
             places=tuple((place, page.rows.num_rows) for place, page in held),
+            # its pages' sizes summed, never measured here: a joined page is a chunk for each page it joined
+            # (ChangePage's why). Arrow's nbytes counts each chunk's buffers, so the sum is the joined page's own
+            nbytes=sum(page.nbytes for _place, page in held),
+            file_bytes=sum(page.file_bytes for _place, page in held),
         )
         for lead, held in groups
     )
