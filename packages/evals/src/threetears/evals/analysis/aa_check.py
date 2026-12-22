@@ -44,7 +44,7 @@ from threetears.evals.analysis.bundle.observations import measure_definition_lev
 from threetears.evals.analysis.bundle.schema import FamilyComparison, JudgedMeasure
 from threetears.evals.analysis.checks import Check
 from threetears.evals.analysis.reporting import ScoreRecord
-from threetears.evals.analysis.stats import luck_p
+from threetears.evals.analysis.stats import luck_misled, luck_p
 from threetears.evals.analysis.aspects import AspectDeclaration
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.evidence_tiers import CriterionState
@@ -283,7 +283,9 @@ def _pair_checks(pair: AaPair, comparisons: Sequence[FamilyComparison]) -> list[
             delta=comparison.delta,
             interval=comparison.interval,
             p_adjusted=comparison.p_adjusted,
-            luck=luck_p(*samples, paired=comparison.test == "paired"),
+            luck=None
+            if comparison.case_observations is not None and luck_misled(*comparison.case_observations)
+            else luck_p(*samples, paired=comparison.test == "paired"),
             reading=check_reading(comparison.reading, comparison.name),
             sample_cases=comparison.contrast.n_cases,
         )

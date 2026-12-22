@@ -12,18 +12,17 @@
 **Page one.**
 - Headline: "Keep September: both candidates cost more for no gain in character." Cost leads: it settles the call, and the judge doesn't score it.
 - The table compares both candidates with September on in-character rate and cost per reply.
-- *Against them:* qwen3.8-flash stays in character 7 points less often (clear). The margin allows a drop that size; it is still a drop.
+- *Against them:* in-character rate: qwen3.8-flash is 7 points lower (clear). The margin allows a drop that size; it is still a drop.
 - *Watch:* 1017 reasons less than September, which may explain part of its drop and of its cost. It sits beside both of 1017's readings, not in a page-level flag.
 - *Next:* fix how off-lane asks are handled, then re-test.
-- Caveats, each one clause: the judge's scoring is unchecked, "which matters if it misreads one model's replies more than another's"; the aspect and control were chosen afterward, "which matters if another choice would have favoured a candidate". The late margin is checked, not open: the call holds at every margin.
+- Caveats, each one clause on what would change the decision: the judge's scoring is unchecked, "which matters if a candidate in fact holds character better, making its cost a trade"; the aspect and control were chosen afterward, "which matters if another choice would have favoured a candidate". The late margin is checked, not open: the call holds at every margin.
 
 **Claims under it.**
 - The cost gaps, drawn as paired gaps against September, not each arm's level. Any percent beside them is read on the same paired basis. The caption says how many trials had a cost, and that the order holds if every missing one cost nothing.
 - Where the loss lives: off-lane asks, the largest kind of listener message, carry about half of each candidate's loss, and they are September's weakest area too (66%). That turned a "keep" memo into one with a real next step.
 
 **What I left out, and why.**
-- Depth, pass^k and precision tables: method, in the appendix.
-- Strata under 10 cases: full table only.
+- Depth, pass^k and strata under 10 cases: the appendix.
 - Latency: not comparable, because runs shared the machine. One line in Method.
 
 **Next steps, each with what it settles.**

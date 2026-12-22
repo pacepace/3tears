@@ -119,9 +119,9 @@ FILLED_LOOKS = "looks"
 
 
 #: What an analyst's input states since the move and a page's own never does: how often luck alone would give each
-#: contrast's gap, every contrast beside the deciding ones, and what each arm's cost is made of. Set apart so the pins
+#: contrast's gap, every contrast beside the deciding ones, tested or only described, and what each arm's cost is made of. Set apart so the pins
 #: still hold that nothing else moved; ``test_luck.py`` and ``test_cost_sources.py`` hold what they say.
-ANALYSTS_OWN = frozenset({"exploratory", "cost_sources"})
+ANALYSTS_OWN = frozenset({"exploratory", "descriptive", "cost_sources"})
 
 
 def _without_the_analysts_own(document: dict[str, Any]) -> dict[str, Any]:

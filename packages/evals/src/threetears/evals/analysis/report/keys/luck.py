@@ -170,7 +170,7 @@ def arms_contrast(
     aspect: str | None = None,
     kind: str | None = None,
 ) -> Contrast | None:
-    """The one contrast the input holds of two arms on a measure and aspect, corrected or exploratory, where one of them
+    """The one contrast the input holds of two arms on a measure and aspect, whatever its standing, where one of them
     is the control.
 
     :param report_input: The report input.
@@ -190,7 +190,7 @@ def arms_contrast(
     lead = read_on == lead_aspect(report_input)
     held = [
         contrast
-        for contrast in (*report_input.contrasts, *report_input.exploratory)
+        for contrast in report_input.every_contrast
         if (contrast.arm, contrast.measure) == (candidate, measure)
         and kind in (None, contrast.kind)
         and contrast.control in (None, control.id)

@@ -8,8 +8,9 @@ Every campaign report is written this way. [GENERATOR.md](GENERATOR.md) holds th
 
 A campaign report is written by an **expert analyst**: an agent on the host's analyst model (Opus or Sonnet so far) with tools, a skill and a feedback loop. It reads the whole campaign, works out what it means, and writes the report as one story, led by the single most important takeaway for the reader's decision (`.prawduct/artifacts/information-architecture.md` §3.4; owner, 2026-12-10).
 
-- The analyst chooses that takeaway and its words by judgment: a call, a trade, a gain with its price, "no difference" when that is the news, or what is unresolved. Cost leads when it is the takeaway.
-- Five truth lines bind every takeaway (`writing.md`, What must hold): every figure through a figure key; nothing stronger than its evidence; words agree with their figures; a caveat that could reverse the takeaway travels with it; arms named as the reader knows them. Every other writing rule is a consideration with its reason.
+- The analyst chooses that takeaway and its words by judgment: a call, a trade, a gain with its price, "no clear gain" when that is the news, or what is unresolved. Cost leads when it is the takeaway.
+- Page one is a decision a busy reader who is no statistician takes in under a minute: the answer, why, how sure, and what could overturn it. How sure is said once, by code, as how often luck alone would give each gap; after that a finding carries a tag ("10 points lower (likely)").
+- Five truth lines bind every takeaway (`writing.md`, What must hold): every figure through a figure key; nothing stronger or weaker than its evidence; words agree with their figures; a caveat that could reverse the call on page one; arms named as the reader knows them. Every other writing rule is a consideration with its reason.
 - What doesn't matter is left out of the body; the appendix still has everything.
 
 Code is the analyst's toolbox and its editor's checklist. **Code computes and verifies. It never chooses structure, emphasis or framing.**
@@ -37,14 +38,15 @@ A skill made of modular prompt files, loaded together. They carry expertise, not
 ```
 packages/evals/src/threetears/evals/analysis/analyst/skill/
   SKILL.md            role, the workflow (§4), the output format (§5), tool overview
-  principles.md       what a report is for (the takeaway), honest emphasis, elision, confounds, confidence, next steps
+  principles.md       what a report is for, reading both sides, explaining a gap before a confound, elision, caveats and confidence, next steps
   stories.md          story forms: decision, tradeoff, diagnosis, status, exploratory, and mixing them
   charts.md           the block catalog: each kind, what question it answers, when it misleads
-  statistics.md       reading intervals, margins, corrected vs. uncorrected, small strata, zero counts
-  writing.md          the truth lines T1 to T5, the considerations with their reasons, the takeaway, reader names
+  statistics.md       the luck figure and its three bands, a finding against a lead, margins and gates on the strict interval, small strata, zero counts
+  writing.md          the truth lines T1 to T5, page one's parts and caps, claims, plain words, reader names
   exemplars/
     INDEX.md          one line per exemplar: the eval, the story, the trap, and its structure
     kairo-round2.md   reasoning note for Kairo round 2 (Appendix A points at it)
+    kairo-round-b.md  reasoning note for a control, one candidate and an arm nobody would pick
     r1 … r4.md        reasoning notes for the four synthetic references
   editor.md           the report editor's system text: the rubric (§7) and the review it returns
   README.md           for the skill's maintainers: what each role reads, adding a note
@@ -69,13 +71,13 @@ Reports can mix forms: for example, a decision on cost with a diagnosis on the j
 ## 4. Workflow
 
 1. **Understand.** What the eval tried to learn, who decides, what was declared before the run and what was decided after it. Read prior insights.
-2. **Investigate.** Use the tools until the story is clear, or until it's clear there isn't a clean one. Typical probes:
+2. **Investigate.** First read every aspect's differences for each compared arm, in both directions, and sort findings from leads; then explain each gap that matters by what it is made of and what the arm did, before any confound. Then use the tools until the story is clear, or until it's clear there isn't a clean one. Typical probes:
    - Is the call sensitive to the margin?
    - Where is the loss concentrated?
    - What do the failures look like?
    - Is a confound large enough to matter?
    - What would settle an open question?
-3. **Outline.** The takeaway, then the claims in reading order, each with the evidence it needs. Decide what to omit and why.
+3. **Outline.** Page one first (the headline, what its table compares, at most four entries), then the claims that add evidence, in reading order. Decide what to omit and why; "exploratory" is never a reason to omit a clear loss.
 4. **Draft.** Write the report document (§5) with figure keys, never typed numbers.
 5. **Render and check.** Draw each claim's block with `block_render` and read its values table. Then send the whole draft to `report_check`: it returns every mechanical verdict the store would refuse it for, then the page as a reader and the editor will read it, as text. Fix every verdict, reread the page as a reader and fix what's unclear, crowded or misleading, and check again. No browser runs at storage time; `check.py` holds the rendered pages in the package's browser tests.
 6. **Submit.** A submission that fails a mechanical check comes straight back with each fault and its remedy (a bounce), and costs no review. One that passes goes to the editor. If the editor returns findings, address them and resubmit, at most two revisions. Unresolved findings are stored with the report and shown in Method.
@@ -191,6 +193,8 @@ This list is fixed. It doesn't grow with new eval types.
 5. **Confounds handled.** Each one is either shown not to matter or carried into the story and the next steps.
 6. **Actionable next steps.** Each names an experiment or a declaration and says what it would settle.
 7. **Evidence fits claims.** Each block is the clearest way to show its claim, and the counterfactual holds: if the values flipped, the claim would have to change.
+
+The item lines are fixed, since the scoring judge's recordings are keyed by them; `editor.md` says how they are read on this page: item 1 on page one, a difference between arms as strong as its luck figure supports (only a gate, floor or margin is held to the interval), and emphasis and elision both ways, so a hidden finding costs as much as a promoted lead. The editor never asks for a hedge: an overclaim is fixed by the right strength word or tag.
 
 Each finding carries a severity, and a `must_fix` sends the report back whatever the scores. Code adds the scores and decides the pass, never the model: a report passes when no item scores 0, the total is at least 11 of 14, and no finding is a must-fix. A report is stored finished only when its review passes with no blocking finding open, and one stored with a blocking finding open is a draft, which its page says first (owner rulings 2026-10-29). Every `must_fix` blocks, and so does a finding first raised in the first review as a `must_fix` while a later review marks it still open at `should_fix` (each finding names the earlier finding it continues, or says `new`): downgraded is not resolved. Any other `should_fix` never blocks, a first-review one included, new or carried: it is sent back for one more revision while a revision remains, then listed open on a finished page, whose top line counts the findings left open (owner rulings 2026-10-31 and 2026-11-09). Where a revision a cleared review sent ends on the budget, on its faults or on an unreadable review, the cleared report is stored finished. These thresholds are starting points; the calibration dataset sets them.
 

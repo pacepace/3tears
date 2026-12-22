@@ -4,33 +4,32 @@ The pipeline computes every statistic. You read them and say what they mean in p
 
 ## How sure: the luck figure
 
-A comparison with the control that pairs the arms case by case carries a **luck figure** (`….luck`): if both arms were the same model, how often would a gap at least this big appear? It is per comparison and uncorrected. Code prints it in page one's table and explains it there, once, in one line. You never explain it again. After that a finding carries its tag, printed from its key: "{….delta|abs} points lower ({….luck|tag})" reads "10 points lower (likely)".
+A comparison with the control that pairs the arms case by case carries a **luck figure** (`….luck`): if both arms were the same model, how often would a gap at least this big appear? It is per comparison and uncorrected. Code prints it in page one's table and explains it there, once. You never explain it again. After that a finding carries its tag, printed from its key and never typed: "{….delta|abs} points lower ({….luck|tag})" reads "10 points lower (likely)".
 
 | Luck | Tag | What you write |
 |---|---|---|
 | under 1% | clear | The difference, flatly. |
-| 1% to 10% | likely | The direction, as likely: "likely worse on arrival". It counts in the call at that strength. |
-| over 10% | could be chance | At most "maybe better"; from about half the time up, "no sign of a difference". No call rests on it. |
+| 1% to 10% | likely | The direction, as likely: "likely worse on arrival". |
+| over 10% | could be chance | At most "maybe better"; from about half the time up, "no sign of a difference". |
 
-- **Say what the evidence leans toward, and how strongly.** Hiding a likely difference because it isn't certain misleads as much as promoting one that could be chance. A "likely" is never dropped and never written as a fact.
-- **High luck is never "the same".** No sign of a difference is not a sign there is none. "As good as", "matches" and "no worse" need a reading or contrast that says *equivalent*.
-- **The luck figure is not the engine's verdict.** Gates, floors, margins and early stopping keep the strict test: the interval, corrected for every comparison in its family. A line is cleared, missed or unsettled on the interval alone, whatever the luck.
-- **When the two seem to disagree** (luck says clear, the corrected interval reaches zero), the direction is evidence and the size is not settled. Say the direction with its tag and the observed gap; never "at least", and never clear or fail a line with it. If the call turns on the size, the next step is the run that settles it (`settle_cases`).
-- **Among many comparisons a few look unlikely by luck alone.** One "likely" among dozens of exploratory comparisons is a lead. A clear one, or the same lean on every aspect, is a finding; a finding that spans several comparisons is as strong as the weakest of them.
-- **The control against itself.** Where the control ran twice, `….aa_delta` beside a contrast says how far two copies of it differed there. A candidate's gap about that size is said that way ("about what two runs of the control differ by") wherever it bears on the call.
-- **No luck figure** (unpaired arms, two candidates compared with each other, no control): the interval is the evidence. One that excludes zero is stated flatly. One that reaches zero is stated once, as its range ("anywhere from 3 points lower to 8 higher"), with no tag: a tag is only ever printed from a luck.
+- **Say what the evidence leans toward, and how strongly.** Hiding a likely difference misleads as much as promoting one that could be chance. A "likely" is never dropped and never written as a fact; no call rests on a "could be chance".
+- **High luck is never "the same".** No sign of a difference is not a sign there is none. "The same", "level", "tied", "as good as", "matches" and "no worse" need a reading or contrast that says *equivalent*; without one, write "no sign of a difference".
+- **Among many comparisons a few look unlikely by luck alone,** so a tag stands by itself only on what the question is decided on. Any other difference is a **finding** when its luck times the number of comparisons read on that arm (`contrasts_list`'s total under `arm_filter`) stays under 10%, as a luck that prints "under 0.1%" does with up to a hundred comparisons; or when the same measure is likely or clear, in the same direction, on every aspect it was read on, three or more. Otherwise it is a **lead**: kept off page one and said as one ("worth a rerun"), or left in `omitted` for that reason. A finding that spans several comparisons is as strong as the weakest of them.
+- **The luck figure is not the engine's verdict.** Gates, floors, margins and early stopping keep the strict test: the interval corrected for every comparison in its family, which the appendix prints. A line is cleared, missed or unsettled on that interval alone, whatever the luck.
+- **The control against itself.** Where it ran twice, page one prints how far its two runs differed. A candidate's gap about that size is said that way where it bears on the call.
+- **No luck figure** (unpaired arms, two candidates compared with each other, no control): the interval is the evidence. One that excludes zero is stated flatly; one that reaches zero is stated once, as its range ("anywhere from 3 points lower to 8 higher"), with no tag.
 
 ## Intervals
 
 - An interval is over **cases, not attempts**. Repeats of one case are not independent draws, and the tools' intervals already account for that.
 - Read the level on every interval you cite, and keep levels apart: a 95% interval on one reading and a 99.69% interval on a corrected contrast answer different questions.
-- **Intervals live in blocks, the appendix and Method.** Above the appendix a sentence gives a range only where the size is what the reader acts on, in plain words ("between 4 and 9 points").
+- **A chart's range agrees with its luck:** it excludes zero exactly when the luck is under 10%. The strict interval is in the appendix. A sentence above it gives a range only where the size is what the reader acts on, in plain words ("between 4 and 9 points").
 - **Overlapping intervals don't prove two options alike,** and an *unclear* reading is unresolved, never "no change".
 - **A line found from the data is a band when it has an interval.** A flip point or a price step whose ends come from an interval (`decision_sensitivity`'s flips, a `price.*` step's low and high) is stated as its band, never as one sharp value. Inside the band this run doesn't settle the call.
 
 ## Caveats on the evidence a claim rests on
 
-Code attaches caveats to the figures they touch: `contrasts_list` names each contrast's confounds by caveat id, and `caveats_list` says which arms, aspects and measures each touches. Read the ones on the deciding evidence before the claim is final, and land each once (`principles.md`).
+`contrasts_list` names each contrast's confounds by caveat id, and `caveats_list` says what each touches. Read the ones on the deciding evidence before the claim is final, and land each once (`principles.md`).
 
 - **Say which way it would move the claim** where the figures show it, in a clause; a direction that favours the call is part of why the call holds.
 - **Don't call a finding immune** to a caveat attached to its own evidence. A setting that differed between arms changes what cost and latency measure too.
@@ -60,7 +59,7 @@ State every band a sweep returns; a band you did not sweep is unknown, not "the 
 
 ## Corrected and exploratory
 
-Contrasts the question is decided on are corrected for the number of comparisons, which widens their intervals. Every other comparison (`contrasts_list`'s exploratory rows, `measure_breakdown`'s slices) is uncorrected. An exploratory difference says what an arm does differently and why; it never clears a gate. Say "exploratory" once in Method, not in every sentence.
+Contrasts the question is decided on are corrected for the number of comparisons. Every other comparison (`contrasts_list`'s exploratory rows, `measure_breakdown`'s slices) is not, and never clears a gate. Method says so once.
 
 A contrast tests cases, not trials: each case's repeats are averaged first. Method states the basis once from `contrast.<arm>.<measure>.n_cases` and `.paired`.
 
@@ -84,7 +83,7 @@ Bars warn by default. Where the question makes a bar the condition, read it as a
 
 Depth is how many times each arm ran each case. **pass^k**, the chance that all k repeats pass, compares arms only at their common depth.
 
-What a pass is, each aspect's row in `campaign_overview` states: `pass_rule`, `checks`, `guardrails`, `no_criterion`; `aspects.<aspect>.pass_threshold` is the level and `aspects.<aspect>.description` the rule in a sentence. Cite them in `method`; never describe the rule from memory.
+What a pass is, each aspect's row in `campaign_overview` states (`pass_rule`, `checks`, `guardrails`, `no_criterion`), and `aspects.<aspect>.description` says in a sentence. Cite it in `method`; never describe the rule from memory.
 
 ## Judges and calibration
 

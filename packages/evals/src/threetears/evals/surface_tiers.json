@@ -1061,6 +1061,7 @@
 "threetears.evals.analysis.DeclaredCrossing": "provisional",
 "threetears.evals.analysis.DeclaredLevelCoverage": "provisional",
 "threetears.evals.analysis.Depth": "provisional",
+"threetears.evals.analysis.DescriptiveContrast": "provisional",
 "threetears.evals.analysis.DesignArm": "provisional",
 "threetears.evals.analysis.DifferentialExclusion": "provisional",
 "threetears.evals.analysis.DiffHeatmapCell": "provisional",

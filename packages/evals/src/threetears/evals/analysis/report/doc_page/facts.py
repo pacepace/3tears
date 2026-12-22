@@ -67,19 +67,28 @@ already hold:
   names who served each; whether the text does is the editor's, never this fact's. One fact for the document, naming
   the fields that compare costs and each arm they compare once, in the input's order: the routing is an arm's, not a
   field's.
-- ``cost_unexplained``: the document compares an arm's cost with the control's (a field reading both costs, a key reading
-  the change between them, or page one's table comparing production cost), and cites no key of what that arm's cost is
-  made of (``aspects.<aspect>.cost_source.<arm>.``). The fact states what the input holds of it, by aspect: the share
-  of the gap its tools are and the share its own calls are; or that the input holds no split, so what the gap is made
-  of is not known. An arm whose cost luck alone could easily set apart on every aspect has no gap to explain, and is no
-  part of the fact. One fact for the document.
+- ``cost_unexplained``, or ``cost_split``: the document compares an arm's cost with the control's: a field reading both
+  costs or a key reading the change between them, a field saying one costs more or less in words alone, or page one's
+  table comparing production cost. The fact always states what the input holds of what the gap is made of, by aspect,
+  so a cause the text names is read beside it: the share its tools are and the share its own calls are, or each one's
+  change in dollars where the gap has no shares; or that the input holds no split, so it is not known. It is
+  ``cost_unexplained`` where the document cites no key of what the arm's cost is made of
+  (``aspects.<aspect>.cost_source.<arm>.``), and ``cost_split`` where it cites one: one source cited is not the gap
+  explained. An arm whose cost luck alone could easily set apart on every aspect has no gap to explain, and is no part of
+  either. One fact of each kind for the document.
 - ``clear_difference_unsaid``: an arm the document compares (on page one, else by a figure key) or recommends differs
   clearly from the control (luck under 1%) on a measure outside the ones the question is decided on
-  (``ReportInput.exploratory``), and the document neither cites that measure on that aspect by key, draws it in a block
-  or in page one's table, nor names it in ``omitted``. The clearest few are named and the rest counted, an asked
+  (``ReportInput.exploratory``, ``ReportInput.descriptive``), and the document neither cites that measure on that aspect
+  by key nor draws it in a block or in page one's table. The clearest few are named and the rest counted, an asked
   aspect's first; two measures that moved alike on the same arm and aspect (one the other's complement) are one
-  difference, and so is a measure clear on several aspects. What it cost to measure the arm is no difference of the
-  arm. One fact per arm.
+  difference, and so is a measure clear on several aspects. What it cost to measure the arm is no difference of the arm.
+  One fact per arm. A difference the document names only in ``omitted`` is a fact of its own at that entry, carrying the
+  reason written there: whether the reason holds for a clear difference is the editor's.
+- ``strength_words``: prose above the appendix says in words how strong a finding is, which way it goes or that two arms
+  are the same (:data:`_STRENGTH`). The one fact lists each such field with its words, and beside them the luck of every
+  comparison the field's keys read, or that they read none. Whether each word fits its luck is the editor's: a word may
+  state a rule, or be about something no luck measures. The conditions a caveat is open on claim nothing, and are not
+  read.
 - ``high_over_open``: the confidence's form is ``high_if_immaterial``, so the page's confidence line reads "High",
   conditional, above caveats the confidence leaves open: each one listed with its ``material_if`` and none of them one
   code proves immaterial (an open caveat carries no ``checked``). One fact for the confidence, naming how many and
@@ -108,7 +117,7 @@ gate, warning, adoption or settled-loss fact names it, and the call fact writes 
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -126,7 +135,9 @@ from threetears.evals.analysis.analyst.facts import confound_caveat_id, contrast
 from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE
 from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS
 from threetears.evals.analysis.errors import UnresolvableReference
+from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES
 from threetears.evals.analysis.report.keys.figure import Figure
+from threetears.evals.analysis.report_margins import higher_is_better
 from threetears.evals.analysis.report.keys.names import reader_name
 from threetears.evals.analysis.report.keys.resolve import cost_arms, format_figure, resolve
 from threetears.evals.analysis.report.keys.weakest import WEAKEST_PREFIX
@@ -140,7 +151,7 @@ from threetears.evals.analysis.report.call import (
     shown_better,
 )
 from threetears.evals.analysis.report_input import Aspect, Contrast, Criterion, Reading, ReportInput
-from threetears.evals.analysis.report_margins import Margin, weakest_margin
+from threetears.evals.analysis.report_margins import Margin, lead_aspect, weakest_margin
 from threetears.evals.kernel.report_doc import Claim, ReportDoc, report_doc_prose
 from threetears.evals.kernel.chart_query import ChartQuery
 from threetears.evals.kernel.metrics import MEASURING_SPEND_MEASURES
@@ -162,7 +173,9 @@ EditorFactKind = Literal[
     "caveat_not_carried",
     "cost_served_by",
     "cost_unexplained",
+    "cost_split",
     "clear_difference_unsaid",
+    "strength_words",
     "high_over_open",
 ]
 
@@ -205,8 +218,9 @@ def editor_facts(doc: ReportDoc, report_input: ReportInput) -> list[EditorFact]:
     facts += _count_facts(doc)
     facts += _caveat_facts(doc, report_input)
     facts += _served_facts(doc, report_input)
-    facts += _unexplained_cost_facts(doc, report_input, keys)
+    facts += _cost_facts(doc, report_input, keys)
     facts += _unsaid_facts(doc, report_input, keys)
+    facts += _strength_facts(doc, report_input)
     facts += _high_facts(doc, report_input)
     return facts
 
@@ -737,6 +751,21 @@ def _compared(doc: ReportDoc) -> tuple[list[str], list[str]]:
     return ([], []) if compare is None else (list(compare.arms), list(compare.measures))
 
 
+#: Words that say what an arm costs, whether or not a key beside them reads it.
+_COST_SAID = re.compile(
+    r"\b(?:cost(?:s|ing|lier)?|cheap(?:er|ly)?|dearer|expensive|pric(?:e|es|ed|ier|ing)|spend(?:s|ing)?|charg(?:e|es|ing))\b",
+    re.I,
+)
+
+
+def _cost_said_arms(text: str, compared: Sequence[str], control: str) -> set[str]:
+    """The arms whose cost a field speaks of in words: the candidates it names, else the ones the document compares."""
+    if _COST_SAID.search(_KEY.sub(" ", text)) is None:
+        return set()
+    named = {match.group(1).removeprefix("arm:") for match in _KEY.finditer(text) if match.group(1).startswith("arm:")}
+    return (named - {control}) or set(compared)
+
+
 def _gap_arms(text: str, report_input: ReportInput, control: str) -> set[str]:
     """The arms whose cost gap against the control a prose field reads: every arm whose cost it reads beside another's,
     and the arm of each key reading a change in cost."""
@@ -753,55 +782,78 @@ def _gap_arms(text: str, report_input: ReportInput, control: str) -> set[str]:
     return named - {control}
 
 
-def _every_contrast(report_input: ReportInput) -> list[Contrast]:
-    return [*report_input.contrasts, *report_input.exploratory]
-
-
 def _cost_apart(report_input: ReportInput, arm: str) -> bool:
     """Whether an arm's cost is apart from the control's by more than luck easily gives, on some aspect or on one where
     the input states no luck."""
-    lucks = [c.luck for c in _every_contrast(report_input) if (c.arm, c.measure) == (arm, FLOOR_COST_MEASURE)]
+    lucks = [c.luck for c in report_input.every_contrast if (c.arm, c.measure) == (arm, FLOOR_COST_MEASURE)]
     return not lucks or any(luck is None or luck_band(luck) != "chance" for luck in lucks)
 
 
 def _made_of(report_input: ReportInput, arm: str) -> list[_Part]:
-    """What an arm's cost gap is made of on each aspect holding it: its tools' share, then its own calls'."""
+    """What an arm's cost gap is made of on each aspect holding it: its tools' share, then its own calls'; each one's
+    change, with its luck, where the gap has no shares."""
     said: list[_Part] = []
-    for aspect in report_input.cost_sources:
-        stem = f"aspects.{aspect}.cost_source.{arm}"
-        shares = [_Key(f"{stem}.tools.gap_share"), _Key(f"{stem}.candidate.gap_share")]
-        if arm not in report_input.cost_sources[aspect] or not all(_resolves(key.path, report_input) for key in shares):
+    for aspect, arms in report_input.cost_sources.items():
+        tools, own = (f"aspects.{aspect}.cost_source.{arm}.{source}" for source in ("tools", "candidate"))
+        if arm not in arms:
             continue
-        said += [
-            "; " if said else "",
-            f"on {_aspect_name(report_input, aspect)} its tools, and the models they call, are ",
-        ]
-        said += [shares[0], " of the gap and its own calls ", shares[1]]
+        shares = [_Key(f"{tools}.gap_share"), _Key(f"{own}.gap_share")]
+        changes = [_Key(f"{tools}.change"), _Key(f"{own}.change")]
+        parts: list[_Part]
+        if all(_resolves(key.path, report_input) for key in shares):
+            parts = [
+                " its tools, and the models they call, are ",
+                shares[0],
+                " of the gap and its own calls ",
+                shares[1],
+            ]
+        elif all(_resolves(key.path, report_input) for key in changes):
+            parts = [" no share of the gap can be stated; its tools, and the models they call, changed by ", changes[0]]
+            parts += [*_luck_beside(f"{tools}.luck", report_input), " and its own calls by ", changes[1]]
+            parts += _luck_beside(f"{own}.luck", report_input)
+        else:
+            continue
+        said += ["; " if said else "", f"on {_aspect_name(report_input, aspect)}", *parts]
     return said
 
 
-def _unexplained_cost_facts(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str]) -> Iterator[EditorFact]:
+def _luck_beside(path: str, report_input: ReportInput) -> list[_Part]:
+    return [" (luck ", _Key(path), ")"] if _resolves(path, report_input) else []
+
+
+def _cost_facts(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str]) -> Iterator[EditorFact]:
     control = control_arm(report_input)
     if control is None:
         return
+    compared, measures = _compared(doc)
     where: dict[str, list[str]] = {}
     for path, text in report_doc_prose(doc):
-        for arm in _gap_arms(text, report_input, control):
+        spoken = _cost_said_arms(text, compared, control) if _claims(path) else set()
+        for arm in _gap_arms(text, report_input, control) | spoken:
             where.setdefault(arm, []).append(path)
-    compared, measures = _compared(doc)
     for arm in compared if FLOOR_COST_MEASURE in measures else []:
         where.setdefault(arm, []).append("compare")
-    explained = [key for key in keys if _bounded("cost_source", key)]
-    arms = [
-        arm.id
-        for arm in report_input.arms
-        if arm.id in where and _cost_apart(report_input, arm.id) and not any(_bounded(arm.id, key) for key in explained)
-    ]
-    if not arms:
-        return
+    sourced = [key for key in keys if _bounded("cost_source", key)]
+    apart = [arm.id for arm in report_input.arms if arm.id in where and _cost_apart(report_input, arm.id)]
+    cited = [arm for arm in apart if any(_bounded(arm, key) for key in sourced)]
+    unsourced = [arm for arm in apart if arm not in cited]
+    if unsourced:
+        ending = ", and cites no figure of what the gap is made of"
+        yield _cost_fact("cost_unexplained", unsourced, ending, where, report_input, control)
+    if cited:
+        yield _cost_fact("cost_split", cited, ", whose gap is made of this", where, report_input, control)
+
+
+def _cost_fact(
+    kind: EditorFactKind,
+    arms: Sequence[str],
+    ending: str,
+    where: Mapping[str, Sequence[str]],
+    report_input: ReportInput,
+    control: str,
+) -> EditorFact:
     paths = ", ".join(dict.fromkeys(path for arm in arms for path in where[arm]))
-    parts: list[_Part] = [f"The document compares costs ({paths}) with what ", _arm(control), " costs, and cites no "]
-    parts.append("figure of what the gap is made of")
+    parts: list[_Part] = [f"The document compares costs ({paths}) with what ", _arm(control), f" costs{ending}"]
     unheld: list[str] = []
     for arm in arms:
         made = _made_of(report_input, arm)
@@ -811,8 +863,7 @@ def _unexplained_cost_facts(doc: ReportDoc, report_input: ReportInput, keys: Seq
             unheld.append(arm)
     if unheld:
         parts += ["; the input holds no split of it for ", *_arms_said(unheld, set(unheld)), ", so it is not known"]
-    parts.append(".")
-    yield _fact("cost_unexplained", "", parts, report_input)
+    return _fact(kind, "", [*parts, "."], report_input)
 
 
 # --- a clear difference the document says nothing of ---------------------------------------------------------------
@@ -827,8 +878,8 @@ def _queries(doc: ReportDoc) -> list[ChartQuery]:
 
 def _says(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str], contrast: Contrast) -> bool:
     """Whether the document says anything of a contrast's measure on its aspect: a key naming it (on that aspect, or on
-    none), a block or page one's table drawing it, or its name in ``omitted``. What an arm costs is said by any key
-    reading its cost, whatever the key reads it from."""
+    none), or a block or page one's table drawing it. What an arm costs is said by any key reading its cost, whatever
+    the key reads it from. Its name in ``omitted`` says it was seen, not what it was (:func:`_left_out`)."""
     if contrast.measure in _compared(doc)[1]:
         return True
     if contrast.measure == FLOOR_COST_MEASURE and any(
@@ -841,11 +892,16 @@ def _says(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str], contra
         for key in keys
     ):
         return True
-    if any(contrast.measure in query.measures and _block_reads(query, contrast) for query in _queries(doc)):
-        return True
+    return any(contrast.measure in query.measures and _block_reads(query, contrast) for query in _queries(doc))
+
+
+def _left_out(doc: ReportDoc, report_input: ReportInput, contrast: Contrast) -> int | None:
+    """Which entry of ``omitted`` names a contrast's measure, by its place; None where none does."""
     names = {contrast.measure.casefold(), _measure_said(report_input, contrast.measure).casefold()}
-    left_out = " ".join(f"{omitted.what} {omitted.why}" for omitted in doc.omitted).casefold()
-    return any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", left_out) for name in names)
+    named = re.compile("|".join(rf"(?<!\w){re.escape(name)}(?!\w)" for name in sorted(names)))
+    return next(
+        (at for at, entry in enumerate(doc.omitted) if named.search(f"{entry.what} {entry.why}".casefold())), None
+    )
 
 
 def _unsaid(
@@ -853,11 +909,11 @@ def _unsaid(
 ) -> list[Contrast]:
     """An arm's clear differences the document says nothing of, an asked aspect's first, then the least likely by luck.
     A difference said under one measure is said under every measure that moved exactly as it did."""
-    held = [contrast for contrast in _every_contrast(report_input) if contrast.arm == arm]
+    held = [contrast for contrast in report_input.every_contrast if contrast.arm == arm]
     said = [contrast for contrast in held if _says(doc, report_input, keys, contrast)]
     clear = [
         contrast
-        for contrast in report_input.exploratory
+        for contrast in (*report_input.exploratory, *report_input.descriptive)
         if contrast.arm == arm
         and contrast.luck is not None
         and luck_band(contrast.luck) == "clear"
@@ -896,30 +952,39 @@ def _same_move(one: Contrast, other: Contrast) -> bool:
 
 
 def _way(report_input: ReportInput, contrast: Contrast) -> str:
-    """Which way a contrast went for the arm, in words: better or worse, or higher or lower where neither is better."""
-    if contrast.verdict in ("improved", "regressed"):
-        return "better" if contrast.verdict == "improved" else "worse"
-    measure, judged = report_input.measures.get(contrast.measure), report_input.judged.get(contrast.measure)
+    """Which way a contrast went for the arm, in words: better or worse, or higher or lower where neither is better. The
+    direction is the one every table reads, so the editor is never told the opposite of the page."""
     up = (contrast.delta or 0.0) > 0
-    # A rubric dimension's higher level is the better one; a reading of claims may count what is wrong, and says nothing.
-    rubric = judged is not None and judged.instrument is None
-    higher_is_better = measure.higher_is_better if measure is not None else (True if rubric else None)
-    if higher_is_better is None:
+    higher = higher_is_better(report_input, contrast.measure, kind=contrast.kind)
+    if higher is None:
         return "higher" if up else "lower"
-    return "better" if up is higher_is_better else "worse"
+    return "better" if up is higher else "worse"
 
 
 def _unsaid_said(report_input: ReportInput, contrast: Contrast) -> list[_Part]:
     """One clear difference, in a sentence: its measure and aspect, its change where the grammar can name it, which way
     that is and its luck."""
     on = "" if contrast.aspect is None else f" on {_aspect_name(report_input, contrast.aspect)}"
-    said: list[_Part] = [f"{_measure_said(report_input, contrast.measure)}{on}"]
+    name = "pass rate" if contrast.kind == "trial" else _measure_said(report_input, contrast.measure)
+    said: list[_Part] = [f"{name}{on}"]
     prefix = contrast_key(report_input, contrast)
     delta, luck = _Key(f"{prefix}.delta"), _Key(f"{prefix}.luck")
-    if not all(_resolves(key.path, report_input) for key in (delta, luck)):
+    if not _resolves(delta.path, report_input):
         return [*said, f" ({_way(report_input, contrast)})"]
     points = " points" if resolve(delta.path, report_input).scale in ("share", "percent", "points") else ""
-    return [*said, " (", delta, f"{points}, {_way(report_input, contrast)}, luck ", luck, ")"]
+    held: list[_Part] = [", luck ", luck] if _resolves(luck.path, report_input) else [", no luck figure held"]
+    return [*said, " (", delta, f"{points}, {_way(report_input, contrast)}", *held, ")"]
+
+
+def _named(contrasts: Sequence[Contrast], report_input: ReportInput) -> list[_Part]:
+    """The first few differences of an arm, each said once, and how many more there are."""
+    groups = _alike(contrasts)
+    parts: list[_Part] = []
+    for index, group in enumerate(groups[:_UNSAID_NAMED]):
+        parts += ["; "] if index else []
+        parts += _unsaid_said(report_input, group[0])
+    more = len(groups) - _UNSAID_NAMED
+    return [*parts, f"; and {more} more" if more > 0 else ""]
 
 
 def _unsaid_facts(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str]) -> Iterator[EditorFact]:
@@ -927,16 +992,106 @@ def _unsaid_facts(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str]
     compared = {*named, *doc.recommends}
     asked = {aspect.id for aspect in report_input.aspects if aspect.asked}
     for arm in (held.id for held in report_input.arms if held.id in compared):
-        groups = _alike(_unsaid(doc, report_input, keys, arm, asked))
-        if not groups:
+        silent: list[Contrast] = []
+        left_out: dict[int, list[Contrast]] = {}
+        for contrast in _unsaid(doc, report_input, keys, arm, asked):
+            at = _left_out(doc, report_input, contrast)
+            (silent if at is None else left_out.setdefault(at, [])).append(contrast)
+        if silent:
+            head = " differs clearly from the control on what the document does not mention: "
+            parts = [_arm(arm), head, *_named(silent, report_input), "."]
+            yield _fact("clear_difference_unsaid", "", parts, report_input)
+        for at, contrasts in sorted(left_out.items()):
+            head = " differs clearly from the control on what the document only lists as left out: "
+            reason = _KEY.sub("{…}", doc.omitted[at].why)
+            parts = [_arm(arm), head, *_named(contrasts, report_input), f'. The reason given: "{reason}"']
+            yield _fact("clear_difference_unsaid", f"omitted[{at}]", parts, report_input)
+
+
+# --- words of strength, beside the luck they rest on ---------------------------------------------------------------
+
+#: The words that say how strong a finding is, which way it goes, or that there is none. Short and general on purpose:
+#: a word that is no claim costs the editor one line, and a missing one hides a claim.
+_STRENGTH = re.compile(
+    r"\b(?:clear(?:ly)?|likely|maybe|probabl[ey]|better|worse|best|worst|higher|lower|same|level|equal(?:ly)?|identical|"
+    r"match(?:es|ed)?|no (?:\w+ )?(?:difference|loss|gain|change|sign))\b",
+    re.IGNORECASE,
+)
+
+#: The most comparisons one field's words are set beside; the rest are counted.
+_LUCKS_NAMED = 4
+
+#: The prose that claims nothing of the arms on the page: the appendix, the conditions a caveat would matter on, and the
+#: steps proposed next.
+_NO_CLAIM = ("omitted[", "method[", "confidence.", "next[")
+
+
+def _claims(path: str) -> bool:
+    """Whether a prose field states something a reader takes from the page."""
+    return not path.startswith(_NO_CLAIM)
+
+
+def _reads_contrast(key: str, contrast: Contrast, report_input: ReportInput) -> bool:
+    """Whether a key reads a contrast's arm on its measure and aspect: the contrast itself, or the arm's own figure
+    there, which a sentence sets against the control's."""
+    lead = contrast.aspect in (None, lead_aspect(report_input))
+    on = key.startswith(f"aspects.{contrast.aspect}.") or (lead and not key.startswith("aspects."))
+    if not on or not _bounded(contrast.arm, key) or _bounded("cost_source", key):
+        return False
+    if contrast.measure == FLOOR_COST_MEASURE and _resolves(key, report_input):
+        return contrast.arm in cost_arms(key, report_input)
+    if contrast.kind == "trial" and re.search(r"(?:^|\.)(?:reading|pass_rate)\.", key):
+        return True
+    return _bounded(contrast.measure, key)
+
+
+def _cost_source_read(key: str, report_input: ReportInput) -> tuple[_Part, ...] | None:
+    """What a key reading one source of an arm's cost sets beside the control's: its change and luck; None for any other
+    key, and for the control's own."""
+    for aspect, arms in report_input.cost_sources.items():
+        for arm, source in ((arm, source) for arm in arms for source in COST_SOURCE_NAMES):
+            stem = f"aspects.{aspect}.cost_source.{arm}.{source}"
+            if key != stem and not key.startswith(f"{stem}."):
+                continue
+            if not _resolves(f"{stem}.change", report_input):
+                return None
+            on = f" on what {COST_SOURCE_NAMES[source]} cost on {_aspect_name(report_input, aspect)}, "
+            luck = f"{stem}.luck"
+            held = (", luck ", _Key(luck)) if _resolves(luck, report_input) else (", no luck figure held",)
+            return _arm(arm), on, _Key(f"{stem}.change"), *held
+    return None
+
+
+def _luck_said(report_input: ReportInput, contrast: Contrast) -> tuple[_Part, ...]:
+    """A comparison as the strength listing says it: its arm, measure and aspect, which way it went and its luck."""
+    name = "pass rate" if contrast.kind == "trial" else _measure_said(report_input, contrast.measure)
+    on = "" if contrast.aspect is None else f" on {_aspect_name(report_input, contrast.aspect)}"
+    luck = f"{contrast_key(report_input, contrast)}.luck"
+    held = (", luck ", _Key(luck)) if _resolves(luck, report_input) else (", no luck figure held",)
+    return _arm(contrast.arm), f" {_way(report_input, contrast)} on {name}{on}", *held
+
+
+def _strength_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[EditorFact]:
+    said: list[_Part] = []
+    for path, text in report_doc_prose(doc):
+        words = list(dict.fromkeys(match.group(0).lower() for match in _STRENGTH.finditer(_KEY.sub(" ", text))))
+        if not words or not _claims(path):
             continue
-        more = len(groups) - _UNSAID_NAMED
-        parts: list[_Part] = [_arm(arm), " differs clearly from the control on what the document does not mention: "]
-        for index, group in enumerate(groups[:_UNSAID_NAMED]):
-            parts += ["; "] if index else []
-            parts += _unsaid_said(report_input, group[0])
-        parts.append(f"; and {more} more." if more > 0 else ".")
-        yield _fact("clear_difference_unsaid", "", parts, report_input)
+        keys = [match.group(1) for match in _KEY.finditer(text)]
+        read: list[tuple[_Part, ...]] = [
+            _luck_said(report_input, contrast)
+            for contrast in report_input.every_contrast
+            if any(_reads_contrast(key, contrast, report_input) for key in keys)
+        ]
+        read += dict.fromkeys(source for key in keys if (source := _cost_source_read(key, report_input)) is not None)
+        said += ["; " if said else "", f"{path} says {', '.join(f'"{word}"' for word in words)} ("]
+        for index, comparison in enumerate(read[:_LUCKS_NAMED]):
+            said += [", and " if index else "", *comparison]
+        more = len(read) - _LUCKS_NAMED
+        said.append(f", and {more} more)" if more > 0 else ")" if read else "no luck read)")
+    if said:
+        lead = "Words of strength or sameness, each field's beside the luck of what its keys read: "
+        yield _fact("strength_words", "", [lead, *said, "."], report_input)
 
 
 # --- a high confidence over caveats it leaves open -----------------------------------------------------------------

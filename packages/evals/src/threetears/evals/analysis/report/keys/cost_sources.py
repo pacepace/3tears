@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import Final
 
 from threetears.evals.analysis.report.keys.figure import Figure
+from threetears.evals.analysis.report.keys.reads import _the_page_s_cost
 from threetears.evals.analysis.report.keys.settle import _ON_ASPECT, _family_of
 from threetears.evals.analysis.report.keys.vocabulary import (
     _Family,
@@ -36,7 +37,7 @@ COST_SOURCE_NAMES: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 #: What a source's keys read beside its dollars.
-_FIELDS = ("gap_share", "luck", "unpriced")
+_FIELDS = ("change", "gap_share", "luck", "unpriced")
 
 _SOURCES_SAID = "; ".join(f"`{source}`: {name}" for source, name in COST_SOURCE_NAMES.items())
 
@@ -57,8 +58,11 @@ def cost_source_keys(report_input: ReportInput, aspect: str, arm: str) -> list[s
         part: CostSource = getattr(held, source)
         stem = f"aspects.{aspect}.cost_source.{arm}.{source}"
         keys += [stem] if part.usd is not None else []
-        stated = {"gap_share": part.gap_share is not None, "luck": part.luck is not None, "unpriced": part.unpriced > 0}
-        keys += [f"{stem}.{field}" for field in _FIELDS if stated[field]]
+        keys += [
+            f"{stem}.{field}"
+            for field in _FIELDS
+            if (part.unpriced > 0 if field == "unpriced" else getattr(part, field) is not None)
+        ]
     return keys
 
 
@@ -77,6 +81,8 @@ def _cost_source(report_input: ReportInput, values: tuple[str, ...], path: str) 
     control = _control(report_input)
     if control is not None and arm == control.id:
         raise _unstated(path, "reads an arm's cost gap against the control, and names the control")
+    if field == "change":
+        return _number(path, part.change, "the source's dollars less the control's", "usd", change=True)
     if field == "luck":
         return replace(_number(path, part.luck, "how often luck alone would give the source's gap", "share"), luck=True)
     return _number(path, part.gap_share, "the source's share of the cost gap", "share", whole=True)
@@ -92,12 +98,14 @@ COST_SOURCE_FAMILY: Final[_Family] = _family_of(
         (*COST_SOURCE_NAMES, *(f"{source}.{field}" for source in COST_SOURCE_NAMES for field in _FIELDS)), "<source>"
     ),
     what="what an arm's production cost is made of on one aspect, so a cost gap is explained by what spent it: each "
-    f"source's dollars ({_SOURCES_SAID}), the first three summing to the arm's cost, then beside each its `gap_share`, "
-    "the share of the arm's cost gap against the control it is (over 100% or negative where the sources move apart), its "
-    "`luck`, how often luck alone would give its gap, and `unpriced`, the replies with a call nobody priced (its dollars "
-    "are then at least what is stated, and no share of the gap is)",
+    f"source's dollars ({_SOURCES_SAID}), the first three summing to the arm's cost, then beside each its `change` from "
+    "the control's, that change's `luck`, its `gap_share`, the share of the whole gap it is (stated only where luck would "
+    "not easily give the gap and no source moved far the other way: where it is refused, say each source's change), and "
+    "`unpriced`, the replies with a call nobody priced (its dollars are then at least what is stated, and no share is)",
     resolve=_cost_source,
     derived_statistics=tuple(f"{source}.gap_share" for source in COST_SOURCE_NAMES),
+    # A source's dollars are a part of the page's cost, held under its measure as the results table holds them.
+    ledger_as=_the_page_s_cost(*COST_SOURCE_NAMES),
     example="aspects.answers.cost_source.fast.v2.tools.gap_share",
 )
 

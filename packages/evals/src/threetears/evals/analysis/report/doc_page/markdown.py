@@ -29,6 +29,7 @@ from dataclasses import replace
 from threetears.evals.analysis.analyst.blocks import values_table
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.report.doc_page.compare_text import compare_rows
+from threetears.evals.analysis.report.doc_page.appendix import first_arm, pass_rules, result_tables
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
     DocClaim,
@@ -68,6 +69,8 @@ from threetears.evals.analysis.report.parts.appendix_words import (
     FINDINGS_SAID,
     METHOD_SAID,
     OMITTED_SAID,
+    PASS_RULE_HEADER,
+    PASS_RULE_TITLE,
     counted,
 )
 from threetears.evals.analysis.report.parts.full_results import LaidTable, laid_out
@@ -143,13 +146,33 @@ def _laid(laid: LaidTable, *, lead: str = "") -> list[str]:
     lines = _record(laid.title, laid.said)
     for line in (*([lead] if lead else []), *laid.lead):
         lines += [inert(one_line(line)), ""]
+    group = ""
     for one in laid.parts:
-        lines += [f"#### {escaped(one_line(one.heading))}", ""] if one.heading else []
+        if one.group and one.group != group:
+            lines += [f"#### {escaped(one_line(one.group))}", ""]
+        group = one.group
+        level = "#####" if one.group else "####"
+        lines += [f"{level} {escaped(one_line(one.heading))}", ""] if one.heading else []
+        lines += [inert(f"_{one_line(one.fold)}_"), ""] if one.fold else []
         lines += [said for line in one.lead for said in (inert(one_line(line)), "")]
         if one.table is not None:
             lines += [*table_lines(one.table), ""]
         lines += [said for line in one.notes for said in (inert(one_line(line)), "")]
     return lines[:-1]
+
+
+def _pass_rule_lines(rules: TableBlock) -> list[str]:
+    """What a pass is, an item of Method: one line, or a line per aspect under it."""
+    said = [f"{PASS_RULE_HEADER} {row['rule'].text}" for row in rules.rows]
+    if len(said) == 1:
+        return [f"- **{PASS_RULE_TITLE}** {escaped(one_line(said[0]))}"]
+    return [
+        f"- **{PASS_RULE_TITLE}**",
+        *(
+            f"  - {escaped(one_line(row['aspect'].text))}: {escaped(one_line(line))}"
+            for row, line in zip(rules.rows, said, strict=True)
+        ),
+    ]
 
 
 def _lines(page: DocPage) -> Iterator[list[str]]:
@@ -195,15 +218,17 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
     yield [f"## {APPENDIX_TITLE}"]
     key = page.arms_key
     yield _laid(replace(laid_out(key.table), title=key.eyebrow), lead=key.takeaway)
-    for table in page.full_results:
-        yield _laid(laid_out(table))
+    for table in result_tables(page):
+        yield _laid(laid_out(table, first=first_arm(page)))
     if page.omitted:
         yield [
             *_record(OMITTED_TITLE, OMITTED_SAID.format(count=counted(len(page.omitted), "thing"))),
             *(f"- **{escaped(one_line(item.what))}** {escaped(one_line(item.why))}" for item in page.omitted),
         ]
+    rules = pass_rules(page)
     yield [
-        *_record(METHOD_TITLE, METHOD_SAID.format(count=counted(len(page.method), "note"))),
+        *_record(METHOD_TITLE, METHOD_SAID.format(count=counted(len(page.method) + (rules is not None), "note"))),
+        *(_pass_rule_lines(rules) if rules is not None else []),
         *(
             f"- **{escaped(one_line(item.term))}** {escaped(one_line(item.text))}"
             + (f" _{escaped(one_line(_caveats(item.caveats)))}_" if item.caveats else "")
@@ -212,7 +237,7 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
     ]
     if page.checks:
         yield [
-            *_record(CHECKS_TITLE, CHECKS_SAID.format(count=counted(len(page.checks), "goal check"))),
+            *_record(CHECKS_TITLE, CHECKS_SAID.format(count=counted(len(page.checks), "check"))),
             *(
                 f'- <a id="{check_anchor(check.name)}"></a>**{escaped(one_line(check.name))}**: '
                 f"{check_definition([(check.expression, None)], span=code_span)}"
