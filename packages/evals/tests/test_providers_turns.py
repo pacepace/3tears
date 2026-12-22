@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Final
 
@@ -30,6 +30,7 @@ from threetears.evals.schema import (
     TurnMessage,
     block_from_json,
 )
+from threetears.interfaces.negotiation import SettingFacts, publish_request_facts
 
 #: The pinned cases, by name: each one's request body and the reply it is answered with.
 CASES: Final[dict[str, dict[str, Any]]] = {
@@ -253,6 +254,25 @@ async def test_a_turn_without_tools_or_system_marks_only_the_last_message() -> N
     ]
 
 
+#: Publishes what Anthropic's Models API says of a model, as ``threetears.models``' loader records it.
+Publish = Callable[[str, SettingFacts], None]
+
+
+@pytest.fixture
+def published() -> Iterator[Publish]:
+    """Publish a model's request facts for the test, and take them back after it: the client keeps no table of its
+    own, so what it knows of a model before a request is what the provider published."""
+    held: list[str] = []
+
+    def publish(model_id: str, facts: SettingFacts) -> None:
+        held.append(model_id)
+        publish_request_facts("anthropic", model_id, facts)
+
+    yield publish
+    for model_id in held:
+        publish_request_facts("anthropic", model_id, SettingFacts())
+
+
 def claude(model_id: str, server: Server, /, **options: Any) -> Model:
     """``model_id`` on Anthropic, sending through ``server``."""
     return Model(
@@ -278,23 +298,25 @@ async def test_a_thinking_budget_goes_as_enabled_thinking_and_must_sit_below_the
     assert len(server.bodies) == 1, "the refused turn sent nothing"
 
 
+#: Published: no thinking budget.
+NO_BUDGET: Final = SettingFacts(reasoning_budget=False)
+#: Published: thinking cannot be disabled.
+ALWAYS_THINKS: Final = SettingFacts(reasoning_disable=False)
+
+
 @pytest.mark.parametrize(
-    ("model_id", "effort", "refusal"),
+    ("model_id", "facts", "effort", "refusal"),
     [
-        ("claude-opus-5-5", 2048, r"claude-opus-5-5 takes no thinking budget \(2048 tokens\)"),
-        ("claude-haiku-5-5", 2048, r"claude-haiku-5-5 takes no thinking budget"),
-        ("claude-sonnet-5", 2048, r"claude-sonnet-5 takes no thinking budget"),
-        ("claude-opus-4-8", 2048, r"claude-opus-4-8 takes no thinking budget"),
-        ("claude-opus-4-7", 2048, r"claude-opus-4-7 takes no thinking budget"),
-        ("claude-opus-5-5", "none", r"claude-opus-5-5 cannot have thinking disabled \(effort='none'\)"),
-        ("claude-sonnet-5-5", "none", r"claude-sonnet-5-5 cannot have thinking disabled"),
-        ("claude-fable-5-1", "none", r"claude-fable-5-1 cannot have thinking disabled"),
-        ("claude-mythos-5", "none", r"claude-mythos-5 cannot have thinking disabled"),
+        ("claude-opus-5-5", NO_BUDGET, 2048, r"claude-opus-5-5 takes no thinking budget \(2048 tokens\)"),
+        ("claude-haiku-5-5", NO_BUDGET, 2048, r"claude-haiku-5-5 takes no thinking budget"),
+        ("claude-opus-5-5", ALWAYS_THINKS, "none", r"claude-opus-5-5 cannot have thinking disabled \(effort='none'\)"),
+        ("claude-sonnet-5-5", ALWAYS_THINKS, "none", r"claude-sonnet-5-5 cannot have thinking disabled"),
     ],
 )
 async def test_a_setting_the_model_s_facts_say_it_refuses_is_refused_before_anything_is_sent(
-    model_id: str, effort: int | str, refusal: str
+    published: Publish, model_id: str, facts: SettingFacts, effort: int | str, refusal: str
 ) -> None:
+    published(model_id, facts)
     server = Server(CASES["opening"]["reply"])
 
     with pytest.raises(ValueError, match=refusal):
@@ -304,6 +326,16 @@ async def test_a_setting_the_model_s_facts_say_it_refuses_is_refused_before_anyt
     with pytest.raises(ValueError, match=refusal):
         Model(model_id, provider="anthropic", api_key="k", effort=effort, turn_recording="unused-turns.jsonl")
     assert server.bodies == []
+
+
+async def test_a_model_nothing_is_published_of_is_sent_the_setting_as_given() -> None:
+    """No table: a model id the provider published nothing of is sent what it was built with, whatever its name."""
+    server = Server(CASES["opening"]["reply"])
+    await claude("claude-sonnet-5-5", server, effort="none").turn(
+        system=SYSTEM, messages=[TurnMessage("user", OPENING)], tools=TOOLS, max_tokens=4096
+    )
+
+    assert server.bodies[0]["thinking"] == {"type": "disabled"}
 
 
 @pytest.mark.parametrize("model_id", ["claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5"])
@@ -339,7 +371,8 @@ async def test_a_model_the_facts_do_not_cover_is_sent_the_setting_and_its_refusa
     assert [body["thinking"] for body in sent] == [{"type": "enabled", "budget_tokens": 2048}], "sent once, as given"
 
 
-async def test_a_completion_reads_the_same_facts_and_sends_a_budget_as_its_effort_word() -> None:
+async def test_a_completion_reads_the_same_facts_and_sends_a_budget_as_its_effort_word(published: Publish) -> None:
+    published("claude-opus-5-5", NO_BUDGET)
     server = Server(
         {
             "model": "claude-opus-5-5-20261001",
@@ -554,9 +587,10 @@ async def test_a_binding_rides_a_thinking_budget_and_no_turn_that_sends_thinking
     assert "anthropic-beta" not in disabled.headers[0]
 
 
-async def test_a_binding_on_a_model_built_with_no_effort_goes_where_the_model_thinks_anyway() -> None:
-    """Claude Opus 5.5 cannot turn thinking off, so sent none it thinks adaptively and replays its blocks: it is sent
-    adaptive thinking to carry the check. A model that may not think when sent none is sent neither."""
+async def test_a_binding_on_a_model_built_with_no_effort_goes_where_the_model_thinks_anyway(published: Publish) -> None:
+    """A model published as unable to turn thinking off thinks adaptively when sent none and replays its blocks: it is
+    sent adaptive thinking to carry the check. A model that may not think when sent none is sent neither."""
+    published(MODEL, ALWAYS_THINKS)
     always, maybe = Server(CASES["opening"]["reply"], CASES["opening"]["reply"]), Server(CASES["opening"]["reply"])
     sent: list[httpx.Request] = []
 

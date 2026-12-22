@@ -8,6 +8,11 @@ One module per domain:
   providers (``3tears-models``, ``3tears-object-store``) and consumers (``3tears-agent-tools``).
 - :mod:`threetears.interfaces.confirmation` -- a gated tool's confirmation rule, which
   ``3tears-agent-tools`` declares on a tool and ``3tears-conversations`` reads.
+- :mod:`threetears.interfaces.negotiation` -- request-settings negotiation: what a model takes, learned from what
+  its provider publishes and refuses, applied to a request's settings or its whole body. The one implementation
+  ``3tears-models`` (every chat model it builds) and ``3tears-evals`` (its completion client) share, here because
+  both depend on this package and on no other in common (owner ruling 2026-11-11), with the process's one store of
+  learned facts.
 - :mod:`threetears.interfaces.errors` -- an error that crosses a process boundary as itself. Its
   mixin, :class:`PicklesWhole`, is defined here: the search leaf's floor (D24,
   ``packages/search/tests/test_import_cost.py``) permits this ``__init__`` and the media tree, both of

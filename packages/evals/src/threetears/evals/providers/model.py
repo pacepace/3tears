@@ -53,7 +53,6 @@ from threetears.evals.providers.wire import (
     PriceSource,
     Reply,
     TurnRead,
-    declared_facts,
     directive_of,
     fallback_key_variables,
     in_body_error,
@@ -65,6 +64,7 @@ from threetears.evals.providers.wire import (
     turn_settings_refusal,
 )
 from threetears.evals.run import JUDGE_REQUEST_SETTINGS, SIMULATOR_REQUEST_SETTINGS
+from threetears.interfaces.negotiation import request_facts
 from threetears.evals.schema import (
     BoundCompletionClient,
     ClientRequestSettings,
@@ -464,7 +464,7 @@ class _Live:
 
     def turn_refusal(self) -> str | None:
         """Why the model's settings send no tool turn (:func:`turn_settings_refusal`), or ``None``."""
-        return turn_settings_refusal(self.model_name, self._asked)
+        return turn_settings_refusal(self.provider, self.model_name, self._asked)
 
     def http_client(self) -> httpx.AsyncClient:
         """The client it sends through: the one handed in, else the one it opens, once, and :meth:`aclose` closes."""
@@ -520,7 +520,8 @@ class _Live:
         return await self._catalogue.read(timeout=self._catalogue_fetch_timeout)
 
     def _declared(self) -> SettingFacts:
-        facts = declared_facts(self.model_name)
+        # What the provider published of the model and what its refusals taught the process, never a table of ours.
+        facts = request_facts(self.provider, self.model_name)
         if self.provider != "openrouter":
             return facts
         listed = facts_from_router_catalogue(self._catalogue.supported_parameters(self.model_name))
@@ -1179,7 +1180,7 @@ class Model:
         self._turns_replay = False
         if self.turn_recording is not None:
             self._refuse_turns_off_anthropic()
-            if (refused := turn_settings_refusal(id, asked)) is not None:
+            if (refused := turn_settings_refusal(self.provider, id, asked)) is not None:
                 raise ValueError(refused)
             # A turn recording that exists is only ever replayed, whatever RECORD says: it is never recorded again.
             if self.turn_recording.exists():

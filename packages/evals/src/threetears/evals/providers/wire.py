@@ -48,6 +48,7 @@ from threetears.evals.schema import (
     block_from_json,
 )
 from threetears.evals.schema.logs import get_logger
+from threetears.interfaces.negotiation import request_facts
 
 log = get_logger(__name__)
 
@@ -59,7 +60,6 @@ __all__ = [
     "Directive",
     "Reply",
     "TurnRead",
-    "declared_facts",
     "directive_of",
     "fallback_key_variables",
     "in_body_error",
@@ -151,25 +151,6 @@ BASE_URLS: Final[Mapping[Provider, str]] = {
     "openai": "https://api.openai.com/v1",
 }
 
-#: What is known of each model before any request, whatever its route: one row per fact, each a pattern searched in
-#: the lower-cased id (so a dated id, a router's ``anthropic/claude-opus-5.5`` and a cloud's prefix all match) and the
-#: facts it declares. A model no row names declares nothing: its settings go as asked, and a refusal the provider
-#: answers is learned (completions) or comes back to the caller (tool turns).
-#:
-#: - Claude 5.5 models take no temperature.
-#: - Claude 5 models, and Opus 4.7 and 4.8, take no thinking budget (``thinking.budget_tokens`` is a 400): they think
-#:   adaptively, on an effort word.
-#: - Opus 5.5, Sonnet 5.5, and the Fable 5 and Mythos 5 families cannot have thinking disabled. Sonnet 5, Opus 5 and
-#:   Haiku 5.5 can.
-_DECLARED_FACTS: Final[tuple[tuple[re.Pattern[str], SettingFacts], ...]] = (
-    (re.compile(r"claude-[a-z]+-5[.-]5"), SettingFacts(accepts_temperature=False)),
-    (re.compile(r"claude-[a-z]+-5(?![0-9])|claude-opus-4[.-][78](?![0-9])"), SettingFacts(reasoning_budget=False)),
-    (
-        re.compile(r"claude-(?:opus|sonnet)-5[.-]5(?![0-9])|claude-(?:fable|mythos)-5(?![0-9])"),
-        SettingFacts(reasoning_disable=False),
-    ),
-)
-
 #: Anthropic's stop reasons, in the engine's words. ``model_context_window_exceeded`` is the window filling and
 #: ``pause_turn`` a server-tool pause: output stopped early for a cause that is neither the cap nor a filter.
 _ANTHROPIC_STOPS: Final[Mapping[str, StopReason]] = {
@@ -195,25 +176,6 @@ _OPENAI_STOPS: Final[Mapping[str, StopReason]] = {
 #: The prefix of OpenRouter's own routers (``openrouter/auto``), which it resolves on its side as it does a ``~``
 #: pointer and a ``-latest`` alias: a reply naming the requested id back names the pointer, not the model.
 _ROUTERS: Final = "openrouter/"
-
-
-def declared_facts(model_id: str) -> SettingFacts:
-    """What the client knows of a model before any request, whatever its route, read off :data:`_DECLARED_FACTS`.
-
-    A completion's negotiation and a tool turn read the same facts: whether a temperature is taken, whether a
-    thinking budget is (``reasoning_budget``), and whether thinking can be disabled (``reasoning_disable``).
-
-    :param model_id: The model id.
-    :ptype model_id: str
-    :return: The facts; every one the table does not declare unknown.
-    :rtype: SettingFacts
-    """
-    plain = model_id.lower()
-    facts = SettingFacts()
-    for pattern, declared in _DECLARED_FACTS:
-        if pattern.search(plain):
-            facts = declared.over(facts)
-    return facts
 
 
 @dataclass(frozen=True, slots=True)
@@ -655,15 +617,19 @@ _TURN_STOPS: Final[Mapping[str, TurnStopReason]] = {
 }
 
 
-def turn_settings_refusal(model: str, sent: WireSettings) -> str | None:
+def turn_settings_refusal(provider: Provider, model: str, sent: WireSettings) -> str | None:
     """Why a model built with ``sent`` sends no tool turn, or ``None`` when it can send one.
 
-    A tool turn sends no temperature (a Claude 5.5 takes none, nor does thinking) and negotiates no setting, so a
-    thinking budget on a model whose facts say it takes none, or ``effort='none'`` on one whose facts say thinking
-    cannot be disabled (:func:`declared_facts`), is refused here, before anything is sent, naming what works. A model
-    the facts do not cover is sent the setting as given, and the provider's 400, if it refuses it, reaches the caller
-    as a :class:`~threetears.evals.providers.ProviderError` that is not resent.
+    A tool turn sends no temperature (thinking takes none) and negotiates no setting, so a thinking budget on a model
+    whose facts say it takes none, or ``effort='none'`` on one whose facts say thinking cannot be disabled, is refused
+    here, before anything is sent, naming what works. The facts are the process's
+    (:func:`threetears.interfaces.negotiation.request_facts`): what the provider published of the model (Anthropic's
+    Models API, read by ``threetears.models``), under what its refusals taught. A model they do not cover is sent the
+    setting as given, and the provider's 400, if it refuses it, reaches the caller as a
+    :class:`~threetears.evals.providers.ProviderError` that is not resent.
 
+    :param provider: The provider the turn goes to.
+    :ptype provider: Provider
     :param model: The model id.
     :ptype model: str
     :param sent: The model's settings.
@@ -672,11 +638,8 @@ def turn_settings_refusal(model: str, sent: WireSettings) -> str | None:
     :rtype: str | None
     """
     if sent.temperature is not None:
-        return (
-            "tool turns send no temperature (a Claude 5.5 model takes none, nor does thinking): build the model "
-            "without one"
-        )
-    facts = declared_facts(model)
+        return "tool turns send no temperature (thinking takes none): build the model without one"
+    facts = request_facts(provider, model)
     if sent.reasoning_max_tokens is not None and facts.reasoning_budget is False:
         return (
             f"{model} takes no thinking budget ({sent.reasoning_max_tokens} tokens): build the model with an effort "

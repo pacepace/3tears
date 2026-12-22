@@ -182,10 +182,6 @@ _COVARIATE_RATIO = (
 )
 _PHASE_TIMINGS = "stored phase timings, summed in milliseconds and rounded as arithmetic before they are kept"
 _JUDGE_SCORE = "a judge's criterion score normalised to its scale and rounded as arithmetic before it is kept"
-_TOKEN_BUDGET = "a token count: a share of the provider's cap rounded to whole tokens, sent to the provider"
-_NEGOTIATION_RATIO = (
-    "a settings note's ratio; the negotiation package may not import the kernel, so it cannot spell through numbers"
-)
 _FINGERPRINT = "a float written at fixed significant figures into a fingerprint, which moves if its form does"
 _SCHEMA_VALUE = (
     "a declared value echoed as written; the schema loads before the kernel and importing kernel.numbers from it "
@@ -397,8 +393,6 @@ _PERMANENT: dict[tuple[str, str, str], tuple[int, str]] = {
     ),
     ("threetears/evals/kernel/covariates.py", "_reasoning_ratio_of", "round()"): (1, _COVARIATE_RATIO),
     ("threetears/evals/kernel/covariates.py", "fold_phase_timings", "round()"): (1, _PHASE_TIMINGS),
-    ("threetears/evals/negotiation/settings.py", "_budget_for_word", "round()"): (1, _TOKEN_BUDGET),
-    ("threetears/evals/negotiation/settings.py", "_closest_reasoning", "f-string spec"): (2, _NEGOTIATION_RATIO),
     ("threetears/evals/ops/analysis.py", "_write_doc_analysis", "timed_out_detail()"): (1, _KERNEL_TIMEOUT),
     ("threetears/evals/ops/report_writer/tally.py", "ReportBudget.first_turn_refusal", "round()"): (1, _CENT_CEILING),
     ("threetears/evals/ops/sweeps.py", "_run_sweep", "timed_out_detail()"): (1, _KERNEL_TIMEOUT),
@@ -427,8 +421,9 @@ _PERMANENT: dict[tuple[str, str, str], tuple[int, str]] = {
 
 #: How many entries :data:`_PERMANENT` holds, pinned: an entry routed through ``forms.py`` lowers it in the same
 #: change, and a new exemption raises it only by an owner's decision, so no slack is ever refilled unseen. 119: the
-#: owner's per-measure precision ruling (2026-11-14) reads a host-built chart's column at one precision.
-_PERMANENT_CEILING = 119
+#: owner's per-measure precision ruling (2026-11-14) reads a host-built chart's column at one precision. 117: the
+#: negotiation's two settings-note figures left with it for threetears.interfaces.negotiation.
+_PERMANENT_CEILING = 117
 
 #: The one-line remedy every failure of the rule ends with.
 _REMEDY = (

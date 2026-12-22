@@ -8723,17 +8723,17 @@
     },
     "threetears.evals.negotiation.RefusedSetting": {
       "kind": "literal",
-      "signature": "'temperature'` | `'effort_word'` | `'effort'` | `'budget'` | `'adaptive'` | `'disable'` | `'format'` | `'max_tokens'` | `'enforcement'",
+      "signature": "'temperature'` | `'effort_word'` | `'effort'` | `'budget'` | `'adaptive'` | `'disable'` | `'format'` | `'max_tokens'` | `'tool_choice'` | `'parameter'` | `'thinking_binding'` | `'enforcement'",
       "tier": "host-contract"
     },
     "threetears.evals.negotiation.SettingFacts": {
       "kind": "dataclass",
-      "signature": "SettingFacts(accepts_temperature: bool | None = None, temperature_beside_reasoning: bool | None = None, reasoning_efforts: tuple[str, ...] | None = None, refused_efforts: frozenset[str] = frozenset(), reasoning_budget: bool | None = None, adaptive_reasoning: bool | None = None, reasoning_disable: bool | None = None, structured_output: bool | None = None, enforcement: bool | None = None, max_output_tokens: int | None = None)",
+      "signature": "SettingFacts(accepts_temperature: bool | None = None, temperature_beside_reasoning: bool | None = None, reasoning_efforts: tuple[str, ...] | None = None, refused_efforts: frozenset[str] = frozenset(), reasoning_budget: bool | None = None, adaptive_reasoning: bool | None = None, reasoning_disable: bool | None = None, structured_output: bool | None = None, enforcement: bool | None = None, max_output_tokens: int | None = None, refused_parameters: frozenset[str] = frozenset(), forced_tool_choice: bool | None = None, thinking_binding: str | None = None, thinking_binding_beta: str | None = None)",
       "tier": "host-contract"
     },
     "threetears.evals.negotiation.SettingRefusal": {
       "kind": "dataclass",
-      "signature": "SettingRefusal(setting: RefusedSetting, message: str, word: str | None = None, accepted: tuple[str, ...] | None = None, limit: int | None = None, beside_reasoning: bool = False)",
+      "signature": "SettingRefusal(setting: RefusedSetting, message: str, word: str | None = None, accepted: tuple[str, ...] | None = None, limit: int | None = None, beside_reasoning: bool = False, parameter: str | None = None, behavior: str | None = None, beta: str | None = None)",
       "tier": "host-contract"
     },
     "threetears.evals.negotiation.wire_settings_for": {

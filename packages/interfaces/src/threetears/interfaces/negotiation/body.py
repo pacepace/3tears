@@ -1,0 +1,533 @@
+"""The negotiation on a whole request body: what is known of a model, applied to the JSON a client is about to send.
+
+A client that builds its own request body (an SDK under a framework, or a host's own code) sends whatever its caller
+asked, and the model may not take all of it. :class:`BodyNegotiation` rewrites that body from what is known of the model
+(:class:`~threetears.interfaces.negotiation.SettingFacts`) before it goes, and :class:`BodyNegotiation` carries one
+request through the provider's refusals: read the refusal, teach it, rewrite the body from the original, send again,
+and once a body is served, learn what the call proved. Pure: nothing here sends. The client's own seam sends (an SDK
+middleware, an HTTP client's auth flow, a wrapped SDK call), which is why the same rules serve every route.
+
+What a body is sent without, or moved to, per fact:
+
+* **A refused parameter** (``refused_parameters``): the top-level key is dropped, on every family.
+* **A temperature** the model takes none of, or none beside reasoning while the body reasons: dropped.
+* **A forced tool call** (``forced_tool_choice`` ``False``): Anthropic's ``tool_choice`` ``any`` or ``tool`` becomes
+  ``auto`` (its other keys kept); OpenAI's and a router's ``required`` or named function becomes ``auto``.
+* **The output cap** above the model's own (``max_output_tokens``): lowered to it, and an Anthropic thinking budget
+  the lowered cap no longer exceeds lowered below it.
+* **Anthropic thinking**: disabled on a model that cannot turn it off becomes adaptive (temperature and ``top_k``
+  then dropped, which the API takes with no thinking only); a budget on a model that takes none becomes adaptive;
+  adaptive on a model that takes no adaptive thinking is dropped. Each one falls back to sending no ``thinking``,
+  the model's own default, where the model takes no adaptive thinking either.
+* **An effort word** the model does not take: the closest one it does
+  (:func:`~threetears.interfaces.negotiation.closest_effort`), or none.
+* **A strict reply schema** on a model that takes none (``structured_output`` ``False``): OpenAI's and a router's
+  ``json_schema`` goes with ``strict`` false. Anthropic's ``output_config.format`` is what the reply is, so it is
+  never dropped: its refusal reaches the caller.
+* **A router's enforcement** (``provider.require_parameters``) no endpoint can place: the call's temperature goes
+  first, then enforcement, for that call alone, as :func:`~threetears.interfaces.negotiation.negotiate` answers it.
+* **A replayed thinking block bound to another conversation** (``thinking_binding``): on Anthropic, thinking carries
+  ``block_binding`` with the behavior the provider asked for, under its beta header (a body with no ``thinking``
+  that replays thinking blocks gets adaptive thinking to carry it); on a router, which has no binding parameter, the
+  assistant messages are sent without their ``reasoning_details``, which is what ``drop_block`` does on the
+  provider's side.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Final
+
+from threetears.interfaces.negotiation.loop import MAX_RESENDS, LearnedSettings
+from threetears.interfaces.negotiation.readers import read_anthropic_refusal, read_openai_refusal, read_router_refusal
+from threetears.interfaces.negotiation.refusals import SettingRefusal
+from threetears.interfaces.negotiation.settings import (
+    ANTHROPIC_MIN_THINKING_BUDGET,
+    ProviderFamily,
+    SettingFacts,
+    closest_effort,
+)
+
+__all__ = ["BodyNegotiation", "PreparedBody"]
+
+#: The keys that hold a body's output cap, per family.
+_CAP_KEYS: Final[Mapping[ProviderFamily, tuple[str, ...]]] = {
+    "anthropic": ("max_tokens",),
+    "openai": ("max_tokens", "max_completion_tokens"),
+    "router": ("max_tokens", "max_completion_tokens"),
+}
+
+#: The readers of each family's refusal, by status and body.
+_READERS: Final[Mapping[ProviderFamily, Callable[[int, object], SettingRefusal | None]]] = {
+    "anthropic": read_anthropic_refusal,
+    "openai": read_openai_refusal,
+    "router": read_router_refusal,
+}
+
+#: The refusals of a reasoning effort: at most two are answered in one call, the second as the parameter.
+_EFFORT_REFUSALS: Final = frozenset({"effort_word", "effort"})
+
+#: The thinking types that think.
+_THINKS: Final = frozenset({"adaptive", "enabled"})
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedBody:
+    """A request body as it is to be sent.
+
+    :ivar body: The JSON body. The caller's own mapping is never changed: a rewritten key is a new object.
+    :ivar betas: Header values the body needs (Anthropic's ``anthropic-beta``), in order, each once.
+    :ivar notes: One sentence per change from the body asked, for a log.
+    """
+
+    body: dict[str, Any]  # Any: a JSON body
+    betas: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
+def _mapping(value: object) -> Mapping[str, Any] | None:  # Any: JSON
+    return value if isinstance(value, Mapping) else None
+
+
+def _reasons(family: ProviderFamily, body: Mapping[str, Any]) -> bool:  # Any: JSON
+    """Whether ``body`` asks the model to reason."""
+    if family == "anthropic":
+        thinking = _mapping(body.get("thinking"))
+        return thinking is not None and thinking.get("type") in _THINKS
+    if body.get("reasoning_effort") not in (None, "none"):
+        return True
+    reasoning = _mapping(body.get("reasoning"))
+    if reasoning is None:
+        return False
+    return (
+        reasoning.get("effort") not in (None, "none")
+        or reasoning.get("max_tokens") is not None
+        or reasoning.get("enabled") is True
+    )
+
+
+def _replays_thinking(body: Mapping[str, Any]) -> bool:  # Any: JSON
+    """Whether an Anthropic body's assistant messages carry a thinking block."""
+    messages = body.get("messages")
+    if not isinstance(messages, Sequence):
+        return False
+    for message in messages:
+        held = _mapping(message)
+        content = held.get("content") if held is not None and held.get("role") == "assistant" else None
+        if isinstance(content, Sequence) and not isinstance(content, str):
+            for block in content:
+                block_map = _mapping(block)
+                if block_map is not None and block_map.get("type") in ("thinking", "redacted_thinking"):
+                    return True
+    return False
+
+
+def _unforced(family: ProviderFamily, choice: object) -> object | None:
+    """``choice`` as ``auto`` when it forces a tool call, else ``None`` (nothing to change)."""
+    if family == "anthropic":
+        held = _mapping(choice)
+        if held is None or held.get("type") not in ("any", "tool"):
+            return None
+        return {**{key: value for key, value in held.items() if key not in ("type", "name")}, "type": "auto"}
+    if choice == "required":
+        return "auto"
+    held = _mapping(choice)
+    if held is not None and held.get("type") == "function":
+        return "auto"
+    return None
+
+
+def _anthropic_thinking(body: dict[str, Any], facts: SettingFacts, notes: list[str], betas: list[str]) -> None:  # Any
+    """Apply the thinking, effort and binding rules to an Anthropic body, in place on the (already copied) body."""
+    thinking = _mapping(body.get("thinking"))
+    kind = thinking.get("type") if thinking is not None else None
+    switched_on = False
+    if thinking is not None and kind == "disabled" and facts.reasoning_disable is False:
+        switched_on = _rethink(body, thinking, facts, notes, "thinking disabled: the model cannot turn thinking off")
+    elif thinking is not None and kind == "enabled" and facts.reasoning_budget is False:
+        _rethink(body, thinking, facts, notes, "a thinking budget: the model takes none")
+    elif thinking is not None and kind == "adaptive" and facts.adaptive_reasoning is False:
+        del body["thinking"]
+        notes.append("adaptive thinking sent as no thinking: the model takes no adaptive thinking")
+    thinking = _mapping(body.get("thinking"))
+    cap = body.get("max_tokens")
+    if thinking is not None and thinking.get("type") == "enabled" and isinstance(cap, int):
+        budget = thinking.get("budget_tokens")
+        if isinstance(budget, int) and budget >= cap:
+            if cap - 1 >= ANTHROPIC_MIN_THINKING_BUDGET:
+                body["thinking"] = {**thinking, "budget_tokens": cap - 1}
+                notes.append(f"thinking budget {budget} sent as {cap - 1}, below max_tokens {cap}")
+            else:
+                del body["thinking"]
+                notes.append(f"thinking budget {budget} sent as no thinking: max_tokens {cap} leaves no room for one")
+    output = _mapping(body.get("output_config"))
+    word = output.get("effort") if output is not None else None
+    if output is not None and isinstance(word, str):
+        sent = closest_effort(word, facts, "anthropic")
+        if sent != word:
+            rest = {key: value for key, value in output.items() if key != "effort"}
+            if sent is not None:
+                rest["effort"] = sent
+            if rest:
+                body["output_config"] = rest
+            else:
+                del body["output_config"]
+            notes.append(f"effort {word!r} sent as {sent!r}" if sent else f"effort {word!r} sent as none")
+    if switched_on:
+        for dropped in ("temperature", "top_k"):
+            if body.pop(dropped, None) is not None:
+                notes.append(f"{dropped} dropped: the API takes it only with thinking off")
+    if facts.thinking_binding is not None:
+        _bind(body, facts.thinking_binding, facts.thinking_binding_beta, notes, betas)
+
+
+def _rethink(
+    body: dict[str, Any],  # Any: a JSON body
+    thinking: Mapping[str, Any],  # Any: JSON
+    facts: SettingFacts,
+    notes: list[str],
+    why: str,
+) -> bool:
+    """Replace a thinking type the model does not take with adaptive thinking, or no thinking; ``True`` for adaptive."""
+    if facts.adaptive_reasoning is not False:
+        kept = {key: value for key, value in thinking.items() if key not in ("type", "budget_tokens")}
+        body["thinking"] = {"type": "adaptive", **kept}
+        notes.append(f"{why}; sent as adaptive thinking")
+        return True
+    del body["thinking"]
+    notes.append(f"{why}; sent as no thinking")
+    return False
+
+
+def _bind(
+    body: dict[str, Any],  # Any: a JSON body
+    behavior: str,
+    beta: str | None,
+    notes: list[str],
+    betas: list[str],
+) -> None:
+    """Put ``block_binding`` on the thinking an Anthropic body carries or replays, and its beta among the headers."""
+    thinking = _mapping(body.get("thinking"))
+    if thinking is None:
+        if not _replays_thinking(body):
+            return
+        thinking = {"type": "adaptive"}
+        notes.append("adaptive thinking sent to carry the block binding: the body replays thinking blocks")
+    elif thinking.get("type") not in _THINKS:
+        return
+    if "block_binding" not in thinking:
+        body["thinking"] = {**thinking, "block_binding": {"prefix_mismatch_behavior": behavior}}
+        notes.append(f"thinking sent with block_binding {behavior!r}")
+    if beta is not None and beta not in betas:
+        betas.append(beta)
+
+
+def _openai_shaped(
+    family: ProviderFamily,
+    body: dict[str, Any],  # Any: a JSON body
+    facts: SettingFacts,
+    notes: list[str],
+) -> None:
+    """Apply the effort, format, enforcement and replay rules to an OpenAI-shaped (OpenAI or router) body, in place."""
+    word = body.get("reasoning_effort")
+    if isinstance(word, str):
+        sent = closest_effort(word, facts, family)
+        if sent != word:
+            if sent is None:
+                del body["reasoning_effort"]
+            else:
+                body["reasoning_effort"] = sent
+            notes.append(
+                f"reasoning_effort {word!r} sent as {sent!r}" if sent else f"reasoning_effort {word!r} dropped"
+            )
+    reasoning = _mapping(body.get("reasoning"))
+    if reasoning is not None:
+        _router_reasoning(body, reasoning, facts, notes)
+    response_format = _mapping(body.get("response_format"))
+    schema = _mapping(response_format.get("json_schema")) if response_format is not None else None
+    if (
+        response_format is not None
+        and schema is not None
+        and schema.get("strict") is True
+        and facts.structured_output is False
+    ):
+        body["response_format"] = {**response_format, "json_schema": {**schema, "strict": False}}
+        notes.append("the reply schema sent unenforced: the model takes no strict schema")
+    provider = _mapping(body.get("provider"))
+    if (
+        family == "router"
+        and provider is not None
+        and provider.get("require_parameters")
+        and facts.enforcement is False
+    ):
+        rest = {key: value for key, value in provider.items() if key != "require_parameters"}
+        if rest:
+            body["provider"] = rest
+        else:
+            del body["provider"]
+        notes.append("sent without require_parameters: no endpoint serves the request under it")
+    if family == "router" and facts.thinking_binding is not None:
+        _drop_replayed_reasoning(body, notes)
+
+
+def _router_reasoning(
+    body: dict[str, Any],  # Any: a JSON body
+    reasoning: Mapping[str, Any],  # Any: JSON
+    facts: SettingFacts,
+    notes: list[str],
+) -> None:
+    """Apply the effort and budget rules to a router body's ``reasoning`` object, in place."""
+    rest = dict(reasoning)
+    word = rest.get("effort")
+    if isinstance(word, str):
+        sent = closest_effort(word, facts, "router")
+        if sent != word:
+            if sent is None:
+                del rest["effort"]
+            else:
+                rest["effort"] = sent
+            notes.append(
+                f"reasoning effort {word!r} sent as {sent!r}" if sent else f"reasoning effort {word!r} dropped"
+            )
+    if rest.get("max_tokens") is not None and (facts.reasoning_budget is False or facts.reasoning_efforts == ()):
+        notes.append(f"reasoning budget {rest.pop('max_tokens')} dropped: the model takes none")
+    if rest == reasoning:
+        return
+    if rest:
+        body["reasoning"] = rest
+    else:
+        del body["reasoning"]
+
+
+def _drop_replayed_reasoning(body: dict[str, Any], notes: list[str]) -> None:  # Any: a JSON body
+    """Send a router body's assistant messages without their ``reasoning_details``."""
+    messages = body.get("messages")
+    if not isinstance(messages, Sequence) or isinstance(messages, str):
+        return
+    kept: list[object] = []
+    dropped = 0
+    for message in messages:
+        held = _mapping(message)
+        if held is not None and held.get("role") == "assistant" and "reasoning_details" in held:
+            kept.append({key: value for key, value in held.items() if key != "reasoning_details"})
+            dropped += 1
+        else:
+            kept.append(message)
+    if dropped:
+        body["messages"] = kept
+        notes.append(f"{dropped} assistant message(s) sent without their replayed reasoning: the provider refused it")
+
+
+def _prepare_body(
+    provider_family: ProviderFamily,
+    body: Mapping[str, Any],  # Any: a JSON body
+    facts: SettingFacts,
+) -> PreparedBody:
+    """``body`` as it is to be sent to a model of which ``facts`` are known (the module's rules).
+
+    Pure: the same inputs give the same answer, a fact left unknown changes nothing, and ``body`` itself is never
+    changed.
+
+    :param provider_family: The request shape the body is in.
+    :ptype provider_family: ProviderFamily
+    :param body: The JSON body the client built.
+    :ptype body: Mapping[str, Any]
+    :param facts: What is known of the model.
+    :ptype facts: SettingFacts
+    :return: The body to send, the headers it needs, and why it changed.
+    :rtype: PreparedBody
+    """
+    sent: dict[str, Any] = dict(body)  # Any: a JSON body
+    notes: list[str] = []
+    betas: list[str] = []
+    for name in sorted(facts.refused_parameters):
+        if name in sent:
+            del sent[name]
+            notes.append(f"{name} dropped: the model refuses it")
+    if facts.forced_tool_choice is False and "tool_choice" in sent:
+        unforced = _unforced(provider_family, sent["tool_choice"])
+        if unforced is not None:
+            sent["tool_choice"] = unforced
+            notes.append("a forced tool call sent as tool_choice auto: the model takes no forced tool call")
+    if facts.max_output_tokens is not None:
+        for key in _CAP_KEYS[provider_family]:
+            cap = sent.get(key)
+            if isinstance(cap, int) and cap > facts.max_output_tokens:
+                sent[key] = facts.max_output_tokens
+                notes.append(f"{key} {cap} sent as {facts.max_output_tokens}, the model's output cap")
+    if provider_family == "anthropic":
+        _anthropic_thinking(sent, facts, notes, betas)
+    else:
+        _openai_shaped(provider_family, sent, facts, notes)
+    if "temperature" in sent:
+        if facts.accepts_temperature is False:
+            del sent["temperature"]
+            notes.append("temperature dropped: the model takes no temperature")
+        elif facts.temperature_beside_reasoning is False and _reasons(provider_family, sent):
+            del sent["temperature"]
+            notes.append("temperature dropped: the model takes no temperature beside reasoning")
+    return PreparedBody(body=sent, betas=tuple(betas), notes=tuple(notes))
+
+
+def _carries_effort_word(family: ProviderFamily, body: Mapping[str, Any]) -> str | None:  # Any: JSON
+    """The effort word ``body`` carries, or ``None``."""
+    if family == "anthropic":
+        output = _mapping(body.get("output_config"))
+        word = output.get("effort") if output is not None else None
+    else:
+        word = body.get("reasoning_effort")
+        reasoning = _mapping(body.get("reasoning"))
+        if word is None and reasoning is not None:
+            word = reasoning.get("effort")
+    return word if isinstance(word, str) else None
+
+
+def _enforced(body: Mapping[str, Any]) -> bool:  # Any: JSON
+    provider = _mapping(body.get("provider"))
+    return provider is not None and provider.get("require_parameters") is True
+
+
+class BodyNegotiation:
+    """One request's negotiation on its body: what to send first, what to send after a refusal, and what to learn.
+
+    Built for one request (and so one model), from the body the client built. :meth:`first` is the body to send.
+    When the provider answers with an error, :meth:`answer` reads it (the family's reader) and, when it is a refusal
+    of something the body carried that this call has not answered, returns the body to send instead, rebuilt from
+    the original under what the refusals taught; ``None`` means raise the provider's error as it came. At most
+    :data:`~threetears.interfaces.negotiation.MAX_RESENDS` resends per request, once per setting: the rules of
+    :func:`~threetears.interfaces.negotiation.negotiate`, a router's 404 included (the temperature first, keeping
+    enforcement, then enforcement, for this call alone). :meth:`served` keeps what the served body proved in
+    ``learned``, enforcement never.
+
+    A refused request generated nothing, so a resend is not a hidden retry; a streaming request is refused before
+    its first chunk, so its resend is safe too.
+    """
+
+    def __init__(
+        self,
+        provider_family: ProviderFamily,
+        model: str,
+        body: Mapping[str, Any],  # Any: a JSON body
+        *,
+        learned: LearnedSettings,
+        provider: str | None = None,
+        declared: SettingFacts | None = None,
+        read_refusal: Callable[[int, object], SettingRefusal | None] | None = None,
+    ) -> None:
+        """Hold the request.
+
+        :param provider_family: The request shape the body is in.
+        :ptype provider_family: ProviderFamily
+        :param model: The model id, as ``learned`` keys it.
+        :ptype model: str
+        :param body: The JSON body the client built; never changed.
+        :ptype body: Mapping[str, Any]
+        :param learned: The store of learned facts.
+        :ptype learned: LearnedSettings
+        :param provider: The provider as ``learned`` keys it; ``None`` for the family.
+        :ptype provider: str | None
+        :param declared: What the provider publishes of the model, below what was learned; ``None`` for nothing.
+        :ptype declared: SettingFacts | None
+        :param read_refusal: The reading of a failed response's status and body; ``None`` for the family's reader.
+        :ptype read_refusal: Callable[[int, object], SettingRefusal | None] | None
+        """
+        self._family: ProviderFamily = provider_family
+        self._model = model
+        self._key = provider if provider is not None else provider_family
+        self._original = body
+        self._learned = learned
+        self._declared = declared if declared is not None else SettingFacts()
+        self._read = read_refusal if read_refusal is not None else _READERS[provider_family]
+        self._refusals: list[SettingRefusal] = []
+        self._guess: SettingRefusal | None = None
+        self._resends = 0
+        self._sent: PreparedBody | None = None
+
+    def _facts(self, refusals: Sequence[SettingRefusal]) -> SettingFacts:
+        facts = self._learned.facts(self._key, self._model).over(self._declared)
+        for refusal in refusals:
+            facts = refusal.teach(facts)
+        return facts
+
+    def first(self) -> PreparedBody:
+        """The body to send first: the original under what is known of the model.
+
+        :return: The prepared body.
+        :rtype: PreparedBody
+        """
+        self._sent = _prepare_body(self._family, self._original, self._facts(self._refusals))
+        return self._sent
+
+    def answer(self, status: int, error: object) -> PreparedBody | None:
+        """The body to send after the provider answered ``status`` with ``error``, or ``None`` to raise its error.
+
+        :param status: The HTTP status.
+        :ptype status: int
+        :param error: The error body, parsed or as text or bytes.
+        :ptype error: object
+        :return: The body to resend, or ``None``.
+        :rtype: PreparedBody | None
+        """
+        sent = self._sent if self._sent is not None else self.first()
+        if self._resends >= MAX_RESENDS:
+            return None
+        read = self._read(status, error)
+        if read is None:
+            return None
+        refusals = list(self._refusals)
+        guess = self._guess
+        answer = read
+        if read.setting == "enforcement":
+            if not _enforced(sent.body):
+                return None
+            if "temperature" in sent.body and not any(done.setting == "temperature" for done in refusals):
+                answer = SettingRefusal("temperature", read.message)
+            elif guess is not None:
+                # Dropping the temperature alone did not place the request: it was not the temperature. Put it back.
+                refusals = [done for done in refusals if done is not guess]
+                guess = None
+        if answer.setting == "effort_word":
+            if any(done.setting in _EFFORT_REFUSALS for done in refusals):
+                answer = SettingRefusal("effort", answer.message)
+            elif answer.word is None:
+                answer = replace(answer, word=_carries_effort_word(self._family, sent.body))
+        if answer.setting == "temperature" and _reasons(self._family, sent.body):
+            answer = replace(answer, beside_reasoning=True)
+        if any(_same(done, answer) for done in refusals):
+            return None
+        candidate = _prepare_body(self._family, self._original, self._facts([*refusals, answer]))
+        if candidate.body == sent.body and candidate.betas == sent.betas:
+            return None  # the body did not carry what was refused: nothing closer to send
+        if read.setting == "enforcement" and answer.setting == "temperature":
+            guess = answer
+        refusals.append(answer)
+        self._refusals = refusals
+        self._guess = guess
+        self._resends += 1
+        self._sent = candidate
+        return candidate
+
+    def served(self) -> None:
+        """Keep what the served body proved: every refusal answered but enforcement, and a temperature dropped for a
+        router's 404 only when the body without it alone was the one served."""
+        proved = [
+            refusal
+            for refusal in self._refusals
+            if refusal.setting != "enforcement" and (refusal is not self._guess or refusal is self._refusals[-1])
+        ]
+        if not proved:
+            return
+        sent = self._sent
+        said = "; ".join(sent.notes) if sent is not None and sent.notes else "the body as asked"
+        self._learned.learn(self._key, self._model, proved, declared=self._declared, sent=f"a body with {said}")
+
+
+def _same(done: SettingRefusal, refusal: SettingRefusal) -> bool:
+    """Whether ``refusal`` is of a setting the call already answered."""
+    return (done.setting, done.word, done.beside_reasoning, done.parameter) == (
+        refusal.setting,
+        refusal.word,
+        refusal.beside_reasoning,
+        refusal.parameter,
+    )

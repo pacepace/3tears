@@ -624,7 +624,11 @@ def test_the_anthropic_reader_takes_the_listed_words_and_the_named_cap() -> None
             },
             ("format", None),
         ),
-        ({"message": "Unsupported parameter: 'top_k'.", "param": "top_k", "code": "unsupported_parameter"}, None),
+        # Any other parameter the model refuses is read by its name, so a client can send without it.
+        (
+            {"message": "Unsupported parameter: 'top_k'.", "param": "top_k", "code": "unsupported_parameter"},
+            ("parameter", None),
+        ),
         (
             {
                 "message": "max_tokens is too large: 200000. This model supports at most 128000 completion tokens, "
@@ -643,6 +647,8 @@ def test_the_openai_reader(body: object, expected: tuple[str, object] | None) ->
     assert read_openai_refusal(429, body) is None
     if refusal is not None and refusal.setting == "max_tokens":
         assert refusal.limit == 128000
+    if refusal is not None and refusal.setting == "parameter":
+        assert refusal.parameter == "top_k"
 
 
 async def test_an_effort_word_the_reader_left_unnamed_is_the_one_the_request_carried() -> None:
