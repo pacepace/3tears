@@ -1,44 +1,39 @@
 # Reasoning note: Kairo round 2
 
-The first reasoning note. This is the form every exemplar takes. The point is the thinking, not the page.
+**The eval.** Production persona model ("September") against two candidates, 1017 and qwen3.8-flash, on one aspect, character adherence. The question allowed a candidate to be up to 15 points worse. 299 cases, three repeats each, a judge no person had checked, and four criteria set after the results were visible.
 
-**The eval.** Production persona model ("September") against two candidates on one aspect, character adherence. The question allowed a candidate to be up to 15 points worse. 299 cases, three repeats each, a judge with no human calibration, and four criteria set after the results were visible.
+**Both sides, read first.**
+- Against the candidates: each costs more per reply, and each paired cost gap is clear. qwen3.8-flash stays in character clearly less often.
+- In their favour: nothing clear or likely, on any measure. Neither candidate is better on anything.
+- Why they cost more: this snapshot splits no cost by source and names no provider, so the page can't say, and Method says the routing is unknown. One thing an arm did differently is recorded: 1017 spends less of its output reasoning than September (55% against 76%). The snapshot attaches that to 1017's cost contrast as well as its judged ones. At a matched budget 1017 would likely cost more, not less, so it points the call's way, and the cost claim says so.
 
-**What I noticed first.**
-- Neither candidate is better on anything.
-- Both cost more per reply as this run served them, and each paired cost gap against September is clear of zero.
-- Those costs are this run's provider routing's, not the models' own. The snapshot names no provider for any arm, so the routing is unknown, and the cost claim says so.
-- That ends the decision before any judged evidence matters. The call rests on cost measured at this run's routing.
-- Measured is not untouched. The snapshot attaches the reasoning-ratio confound to 1017's cost contrast, not only to its judged ones. 1017 spends less of its output reasoning than September (55% against 76%), so at a matched budget it would likely cost more, not less. The confound's likely direction favours the call, and the cost claim carries it and says so.
-- Cost was read on most trials, not all. The cost claim says how many, and that the order holds even if every missing trial cost nothing.
+**The trap.** The pipeline reads qwen3.8-flash as "no worse than the margin". True, and it is clearly worse, by an amount the margin happens to allow. Leading with the margin verdict would make a regression read as a pass. Size first, then the margin.
 
-**The trap.** The pipeline reads qwen3.8-flash as "no worse than the margin". That's true, but its interval (−10.8 to −3.4) excludes zero: it is clearly worse, by an amount the margin happens to allow. Leading with the margin verdict would make a regression read as a pass. So the lede states the size first, then the margin.
+**Page one.**
+- Headline: "Keep September: both candidates cost more for no gain in character." Cost leads: it settles the call, and the judge doesn't score it.
+- The table compares both candidates with September on in-character rate and cost per reply.
+- *Against them:* qwen3.8-flash stays in character 7 points less often (clear). The margin allows a drop that size; it is still a drop.
+- *Watch:* 1017 reasons less than September, which may explain part of its drop and of its cost. It sits beside both of 1017's readings, not in a page-level flag.
+- *Next:* fix how off-lane asks are handled, then re-test.
+- Caveats, each one clause: the judge's scoring is unchecked, "which matters if it misreads one model's replies more than another's"; the aspect and control were chosen afterward, "which matters if another choice would have favoured a candidate". The late margin is checked, not open: the call holds at every margin.
 
-**Story.** Decision. "Keep September: both candidates cost more per reply, and qwen3.8-flash stays in character clearly less often." Cost leads: it settles the call, and the uncalibrated judge cannot touch it. The decided regression is said as one, not softened to "no better". Confidence is high, if the caveats aren't material:
-- **The judge is uncalibrated.** This only matters if it misreads in-character replies, and the deciding finding (cost) doesn't depend on it.
-- **The aspect and control were chosen afterward.** This only matters if a different choice would have favored a candidate.
-- **The late margin:** checked, not open. The call holds at every margin.
-
-**Lead evidence.** A forest of change against September with the margin band, beside the paired cost gaps against September with their intervals. The forest shows the asked question is answered; the cost gaps show why the answer is "keep". The cost claim is about gaps, so its block draws the gaps, not each arm's cost level, and any percent beside them is read on the same paired basis. One chart alone would hide half the reason.
-
-**What I looked for and found.**
-- **Where the loss lives.** I broke in-character rate down by kind of listener message. Off-lane asks, the largest stratum, carry about half of each candidate's loss, and they are also September's weakest area (66%).
-- That turned a "keep" memo into one with a real next step: fix off-lane handling, then re-test.
+**Claims under it.**
+- The cost gaps, drawn as paired gaps against September, not each arm's level. Any percent beside them is read on the same paired basis. The caption says how many trials had a cost, and that the order holds if every missing one cost nothing.
+- Where the loss lives: off-lane asks, the largest kind of listener message, carry about half of each candidate's loss, and they are September's weakest area too (66%). That turned a "keep" memo into one with a real next step.
 
 **What I left out, and why.**
-- **Depth, pass^k and precision tables.** They describe the method; none changes the call. They go to the appendix.
-- **Small strata** (under 10 cases) with noisy deltas: shown only in the full table, never as leads.
-- **Latency.** Not comparable, because runs shared the machine. One line in Method.
-
-**What I'd watch.** 1017 spends much less of its output reasoning (55% against 76%). Its in-character drop may partly be the effort budget, not the model, and its cost may be too: a matched budget would likely raise it. That goes in Watch beside both of 1017's readings, its in-character drop and its cost, not in the page-level flag. The next step that re-runs 1017 at a matched budget settles both.
+- Depth, pass^k and precision tables: method, in the appendix.
+- Strata under 10 cases: full table only.
+- Latency: not comparable, because runs shared the machine. One line in Method.
 
 **Next steps, each with what it settles.**
 - Fix off-lane brush-offs in the directives: does that close most of the gap?
-- Calibrate the judge with 20 human ratings: turns the judge caveat into evidence.
+- Have people rate 20 replies: turns the judge caveat into evidence.
+- Re-run 1017 at a matched reasoning budget: settles both its drop and its cost.
 - Find out why qwen3.8-flash cost more than an earlier campaign found: reconciles a prior insight this run contradicts.
 
 **What doesn't transfer.**
-- The call rested on cost because the control cost less as served here *and* nothing beat it. Another routing could reorder the costs, so a keep that rests on cost holds for the routing measured. Where a candidate is cheaper, the judged evidence decides, and the uncalibrated judge becomes material.
-- Off-lane asks mattered because they were both the largest stratum and the control's weakest. A large stratum that every arm handles well is not a lead.
-- The late margin was checkable only because the call held at every margin. A late aspect or control can't be checked that way and stays open.
-- The confound on 1017's cost pointed the call's way. A caveat on the deciding evidence that points the other way can reverse the call, and then the report may be a diagnosis.
+- The call rested on cost because the control cost less as served here *and* nothing favoured a candidate. Where a candidate is cheaper, the judged evidence decides, and the unchecked judge becomes the caveat that could reverse the call.
+- Off-lane asks mattered because they were both the largest stratum and the control's weakest. A large stratum every arm handles well is not a lead.
+- The late margin was checkable only because the call held at every margin. A late aspect or control can't be checked that way.
+- The reasoning gap pointed the call's way. A caveat on the deciding evidence that points the other way can reverse the call, and then the report may be a diagnosis.

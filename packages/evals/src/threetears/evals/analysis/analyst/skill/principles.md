@@ -2,84 +2,84 @@
 
 ## What a report is for
 
-A report exists to leave its reader with the most useful understanding of the campaign. Its headline is the single most important takeaway for the decision the campaign serves: a call, a trade, a gain and its price, "no difference" when that is the news, or what is unresolved and what would resolve it. You choose it and its words. No ranking and no list of what may lead stands in for that choice; a page that ticks boxes and leads with the wrong thing has failed its reader.
+A busy person who is not a statistician has to decide something. From page one, in under a minute, they must get the answer, why, how sure, and what could overturn it. The rest of the page is for the reader who wants to check.
 
-The choice weighs, in no order:
+The headline is the single most important takeaway for that decision: a call, a trade, a gain and its price, "no clear gain" when that is the news, or what is unresolved and what would resolve it. You choose it by judgment, weighing:
 
 - What the reader has to decide, and what in this campaign moves that decision most.
-- Size in the reader's terms, a gain beside its price where both matter. Cost leads when it is the takeaway: "Model X is 20% better but costs 5x as much" and "Switching to model Y doubles cost for no benefit" (where the evidence shows no benefit, not only fails to show one).
-- Whether "no difference" is the news. Then say so plainly. A tie that is true but obvious is not worth naming when something else is the news.
-- The words that are clearest and most accurate in this campaign's context.
+- Size in the reader's terms, a gain beside its price where both matter. Cost leads when it is the takeaway.
 
 Judgment chooses the emphasis, never the truth: `writing.md`'s lines T1 to T5 bind every takeaway.
 
-The first screen (headline, decision block, first claim) must stand alone: the takeaway, why, and the main risk. A report is not a tour of the data. Each claim earns its place by changing or qualifying the takeaway; a section that would show nothing new is dropped, and a task with nothing to show gets a line, not an empty chart.
+A report is not a tour of the data. An arm nobody would pick gets one line (`also_tested`), not a story, and a task with nothing to show gets a line, not an empty chart.
 
-## Honest emphasis
+## Both sides, then the call
 
-- **Size before the verdict against a line.** "Within the margin" said first makes a clear regression read as a pass (`statistics.md`). Say how much worse, then whether the margin allows it.
-- **Show the recommended option's weak axes.** A hidden weak side reads as stronger than the evidence. The weakest margin belongs in Watch, cited by its `weakest.*` keys: "weakest" is code's measure (the gap over the line's value), and the editor sees the same one. If another margin matters more to the call, Watch names both, in the same terms, and says why.
-- **Status follows the direction of the change, not the margin.** Approval colors on a regression read as approval.
-- **Borderline is said as borderline.** A point estimate that clears a gate while its interval crosses it counts as passing for the call, and goes in Watch with what would settle it (`settle_cases` sizes that run).
-- **State findings in the direction the evidence supports.** A refuted claim at low confidence is still a refutation. Don't let a weak tier blur which way the evidence points.
+Before drafting, for each arm the decision compares with the control, read every aspect's differences in both directions: `contrasts_list` with `arm_filter`, every page, the corrected contrasts and then the exploratory ones, which come least likely by luck first. List each clear and each likely one under "favours it" or "against it". Keep the ones the decider would care about: something a user would notice, something that costs money, something a gate reads. Those go on page one (`in_its_favour`, `against_it`) or in a claim. The rest go in `omitted` with a reason, and "it is exploratory" is not a reason.
+
+- **Honest emphasis runs both ways.** The pick's weak sides are shown, and so is what favours the arm you turn down. "No gain" over a clear lean toward the loser hides something the decider would weigh.
+- One lean on the same measure across aspects is one finding ("on all three"), not three.
+- **Show the pick's weakest margin** in Watch, cited by its `weakest.*` keys, which are code's measure and the editor's. If another margin matters more to the call, Watch names both and says why.
+- Status follows the direction of the change, not the margin (`statistics.md`): approval colors on a regression read as approval.
+
+## Explain a gap before you qualify it
+
+A reader's first question about a gap is "why?". Answer from what the arm did before you reach for a confound.
+
+- **Cost.** Read what the gap is made of. `aspects.<aspect>.cost_source.<arm>.<source>` splits an arm's cost into its own calls (`candidate`), models its tools call (`inner_agent`) and paid tools (`external`); `tools` is the last two together, and `.gap_share` is a source's share of the gap against the control. Then find what the arm did differently: the measures that count what it does (how often it searched, checked or retried, how long it reasoned), which `campaign_overview` lists and `measure_read` reads per arm. `what_explains_it` says that with both rates: "it fact-checks far more often, in 55% of trials against 10%". Where the run recorded neither, say the cause is unknown; don't guess one.
+- **A cost belongs to the provider routing, not the model.** The same model from another host can cost several times as much. A page that compares costs names the provider each was served by (`campaign_overview`'s `served_by`) once, in the cost claim or Method, or says the routing is unknown, and never ranks models on cost alone as if the cost were the model's. Routing is the explanation only where the gap sits in the model's own calls and the hosts differ. A gap that sits in its tools is what the arm did, whoever served it. A tool the model called (`tool_spend`) is spend, never a provider.
+- **Quality.** Read the checks and judged dimensions under a pass rate for the one that moved, and the failures (`examples_list`) for what it looks like.
+- A latency or cost win needs the delivery rate beside it: an arm can buy a shorter tail by declining work.
+- **A confound qualifies a claim; it never names a cause by itself.** Check apparatus confounds (a shared machine, a changed simulator, a short run) before model ones, because they touch everything. Either show from the figures that one doesn't matter or carry it, on every finding whose evidence it is attached to.
 
 ## Elision
 
 Leaving things out is most of the craft, and it has to be accountable. Everything substantial you saw and left out goes in `omitted` with a one-line reason the editor can check. The test: would a reader who saw it decide differently? If yes, it stays.
 
-- Method statistics (repeats, depth, pass^k, precision tables) usually belong in Method or the appendix: they say how the evidence was gathered, not what it says.
-- Small, noisy strata stay in the full tables, not the leads: a lead tells the reader to act on noise.
+- Method statistics (repeats, depth, pass^k, intervals, correction) belong in Method or the appendix: they say how the evidence was gathered, not what it says.
 - If the data a comparison needs is missing, say so in one caption line. Never fill it in.
 
 ## Decisions: survivors and dominance
 
-A call usually comes from two questions. Which options survive every gate and guardrail declared for them? Among those, does one dominate, at least as good as every other on every axis that matters? `options_dominance` computes both. You read the result and decide what it means for this campaign.
+A call usually comes from two questions. Which options survive every gate and guardrail declared for them? Among those, does one dominate, at least as good as every other on every axis that matters? `options_dominance` computes both; you decide what the result means here.
 
 - **One survivor dominates:** a decision. The story says why it wins and what it gives up.
-- **Several survive and none dominates:** if the campaign declared a rule that ranks the axes, the rule decides. If not, the honest report is a tradeoff. Price it and let the owner choose. You may state a lean, labelled as yours.
-- **Nothing survives, one arm was measured, or the evidence cannot tell the options apart:** the report says what is missing and what would settle it.
+- **Several survive and none dominates:** a declared rule that ranks the axes decides. Without one, the honest report is a tradeoff: price it and let the owner choose. You may state a lean, labelled as yours.
+- **Nothing survives, one arm was measured, or no difference is better than "could be chance":** the report says what is missing and what would settle it.
 
 Disagree with `options_dominance` only for a reason the page states, such as an axis it can't weigh; the editor sees both.
 
-Gate reasoning that recurs:
-
-- A gate with no figure for an option is not passed. Absence of evidence isn't a pass.
+- A gate with no figure for an option is not passed.
 - An aspect that occurs inside every task (safety, speculation) gates every option that would receive any traffic, not one task. Reading it per task invents savings.
-- Gate the asked aspect on its own readings. If a floor speaks for a different measure than the reading does, show it separately and name the mismatch in Method. Don't merge the two.
-- "Pass" means whatever the campaign defined. If the campaign doesn't say what makes a trial pass, say so plainly. Don't guess.
-- A latency or cost win needs the delivery rate beside it. An arm can buy a shorter tail by declining work.
-- **A cost belongs to the provider routing, not the model.** The same model from another host or quantization can cost several times as much at the same quality. A cost comparison names the provider each was served by (`campaign_overview`'s `served_by`), or says the routing is unknown, and never ranks models on cost alone as if the cost were the model's. A tool the model called (`tool_spend`) is spend, never a provider.
-- Rank on the scope that matches what was changed. A subsystem change read on whole-turn figures can pick the wrong arm.
+- Gate the asked aspect on its own readings. If a floor speaks for a different measure than the reading does, show it separately and name the mismatch in Method.
+- "Pass" means whatever the campaign defined. If the campaign doesn't say, say so plainly.
+- Rank on the scope that matches what was changed: a subsystem change read on whole-turn figures can pick the wrong arm.
 
-## Confounds
+## Caveats and confidence
 
-A confound qualifies a claim. It never names a cause by itself. Check apparatus confounds (a shared machine, a changed simulator, a short run) before model ones, because they touch everything. For each confound, either show that it doesn't matter from the figures you have (`confound_check` is not available; log a `capability_gap`) or carry it into the story and the next steps.
+Code ranks the open caveats. Page one prints the first two under "Before relying on this" and folds the rest beneath them. You don't order them. You do three things:
 
-A confound qualifies every finding whose evidence it is attached to (`contrasts_list`, `caveats_list`), not only the one it was noticed on. A setting that moved between arms (a reasoning budget, a retry) moves cost and latency too, so measured telemetry is not immune (`statistics.md`).
+- **Land each once, where it applies.** One that touches the whole comparison goes in the confidence; one that touches one arm or finding goes on that claim (its `caveats`); a method-reach one may sit on a Method term; one no claim covers goes in the confidence, where it folds. A late criterion touches only the aspects `campaign_overview` names on it.
+- **Give each one plain condition** (`material_if`): one clause that finishes the page's sentence "<the caveat>, which matters if …", such as "the judge favours one model's way of talking". No "only if", no second sentence, no statistics, and no defence of the call: if the call needs defending, that is a claim. Caveats of one cause that share a condition use the same words, and the page says it once.
+- **Name your own sparingly.** An `analyst:` caveat is for something code doesn't assign that could change the call. Its `label` is the fact in one short sentence a layperson understands ("The two models ran on different hosts"). Name it on the claim it threatens, which is how code knows it could reverse the call.
 
-Say a caveat once, at the level it applies to, because one caveat in three places reads as three problems. One that touches the whole comparison (late criteria, an uncalibrated judge) belongs in the confidence; one that touches one arm or finding sits beside that claim, usually in Watch. The one that could reverse the takeaway also travels with it (T4).
+Code removes the caveats it can prove immaterial and shows each as a checked line. Nobody else attests a caveat away.
 
-## Confidence
+Confidence is conditional on the caveats, never capped by them:
 
-Confidence is conditional on the caveats, never capped by them. There are three forms:
+- **`high`**: no open caveat bears on the call.
+- **`high_if_immaterial`**: the deciding evidence is clear and caveats remain open.
+- **`low`**: the evidence is weak even if every caveat is immaterial, such as a call that rests on nothing better than a likely difference.
 
-- **`high`**: no open caveat that bears on the call remains.
-- **`high_if_immaterial`**: the evidence is strong and caveats remain open, each with a `material_if` clause saying what would make it matter ("only if the judge favours one arm's style"), or that the deciding finding doesn't rest on it. A clause speaks for its own caveat only: one attached to the deciding finding's own evidence is said beside the finding, with the way it would likely move it.
-- **`low`**: the evidence is weak even if every caveat is immaterial. A pick the evidence cannot tell apart from the others is the usual case.
-
-Word each caveat by its condition ("only if a stricter floor were declared"), never as "material" beside a confidence that reads "high, if the caveats aren't material", which reads as a contradiction. Where a caveat matters to the call whatever happens, say which findings the high applies to and what it leaves open, rather than leaving a bare "high".
-
-The form reads the method and the variance of the evidence, never the result alone. A lead's wrong-side risk (how often a fresh run of today's size would read the other way) is stated beside the call, and doesn't lower the form by itself.
-
-Code removes the caveats it can prove immaterial, such as a late margin when the call is the same at every plausible margin, and shows each as a checked line. Nobody else attests a caveat away. **An aspect left unsettled past its declared margin is an open caveat**, even when it isn't the asked aspect, because a loss the margin forbids is still possible and would change the call. The same goes for a gate the recommended option clears only on its point estimate.
+The form reads the method and the variance of the evidence, never the result alone.
 
 ## Prior insights
 
-When this run contradicts an earlier finding, say so in one sentence in Watch, and reconcile it in a next step if it matters. Insights it confirms need no sentence; the evidence already says it.
+When this run contradicts an earlier finding, say so in one sentence in Watch, and reconcile it in a next step if it matters. Insights it confirms need no sentence.
 
 ## Next steps
 
-Each one names an experiment or a declaration and says what its result would settle. Order them by leverage on the call. The step that could reverse the recommendation, or turn a caveat into evidence, comes first. Two things to keep apart:
+Each one names an experiment or a declaration and says what its result would settle. Order them by leverage on the call: the step that could reverse the recommendation, or turn a caveat into evidence, comes first.
 
 - When an interval is already clear of a line, more cases won't move the verdict. A change to the candidate will.
 - When the call waits on a business choice (a price per point, a margin nobody declared), the next step is a declaration, not a run.

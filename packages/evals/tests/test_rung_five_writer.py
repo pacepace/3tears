@@ -126,8 +126,9 @@ def test_the_control_is_a_frozen_copy_of_a_shipped_skill_and_the_variant_differs
     assert differs == {"SKILL.md"} and variant.digest != control.digest
     # The variant shares the control's notes, so every case runs on both.
     assert variant.analyst().exemplars == control.analyst().exemplars
-    # The shipped skill may move on; the copy is what was recorded. Today they are the same.
-    assert set(control.files) == set(load_skill().files)
+    # The shipped skill moves on (it holds notes written since); the copy is what was recorded, and every file it
+    # holds the shipped skill still has.
+    assert set(control.files) <= set(load_skill().files)
 
 
 def test_writer_py_is_short_and_reaches_the_engine_only_through_public_roots() -> None:
