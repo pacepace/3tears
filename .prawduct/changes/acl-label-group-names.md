@@ -25,8 +25,9 @@ in its scope, and v008 swaps those indexes to live-only.
 
 - The `groups` keyset keys follow the setting: off, `group_names_are_labels()` (new, `collections`) withdraws
   `(customer_id, name)` and `(name,)` through `threetears.interfaces.keyed.withdraw_table_keys` (new); `(group_id,)`
-  stays and holds every read ending in `group_id`, so no name-plus-id key is registered. Test:
-  `test_acl_migrations.py::test_a_keyset_read_by_name_must_break_its_ties_by_id`.
+  stays and holds every read ending in `group_id`, so no name-plus-id key is registered. Its integration test (a
+  read by name alone refused, one ending in `group_id` reading both) is not yet green under the test suite's
+  declaration-isolation plugin and is not in this branch yet.
 
 ## Consumer note
 Nothing to change; the default keeps the uniqueness. A label deployment resolves a group by `group_id`; a serving
