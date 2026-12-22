@@ -1386,6 +1386,19 @@ def test_a_case_set_over_a_retired_template_is_named_archived_not_failed_and_is_
     assert not storage.query_case_sets(TOYHOST_SCOPE, name="persona_monitor")
 
 
+def test_a_set_listing_a_template_case_an_operator_archived_is_withheld_on_every_boot() -> None:
+    storage, _ = memory_storage()
+    _boot(storage, _own_corpus(_own("a"), _own("b"), _own("c")))
+    retired = next(case for case in _cases_on(storage, _subject(storage)) if case.name == "b")
+    storage.save_test_case(retired.model_copy(update={"archived": True}))
+
+    for outcome in (_boot(storage, _monitored("a", "b")), _boot(storage, _monitored("a", "b"))):
+        assert outcome.archived == {"case_set": ["persona_monitor"]} and outcome.failed["case_set"] == 0
+        assert outcome.skipped["template_case"] == 3, "the archived case is stored, so its slot is taken"
+    assert not storage.query_case_sets(TOYHOST_SCOPE, name="persona_monitor")
+    assert _boot(storage, _monitored("a", "c")).created_keys["case_set"] == ["persona_monitor v1"]
+
+
 def test_a_case_set_over_a_template_name_the_store_holds_as_a_judge_is_named_conflicted_not_failed() -> None:
     storage, _ = memory_storage()
     storage.save_template(

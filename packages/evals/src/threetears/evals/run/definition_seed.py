@@ -543,10 +543,12 @@ class SeedOutcome:
     #: cases runs were measured against, under the same revision id), and a case set listing such a case. Reported on
     #: every boot until ``reset_definitions`` writes the template's next revision with every corpus case of it.
     needs_reset: dict[str, list[str]] = field(default_factory=dict)
-    #: Natural keys NOT written because the template they belong to is retired, per doc type: a template case whose
-    #: template has no live revision (every revision archived). Archiving is how an operator says a template is gone,
-    #: so it is absent to the seed, as an archived rubric dim or judge config is: nothing is written into any of its
-    #: revisions, and it is neither counted as created, skipped nor failed. Reported on every boot.
+    #: Natural keys NOT written because an operator archived what they belong to or list, per doc type: a template case
+    #: whose template has no live revision (every revision archived), and a case set over such a template or listing a
+    #: case stored only archived. Archiving is how an operator says a definition is gone, so it is absent to the seed,
+    #: as an archived rubric dim or judge config is: nothing is written into a retired template's revisions, no set is
+    #: minted over a retired case, and neither is counted as created, skipped nor failed. A set some version of which
+    #: is stored is left as it is. Reported on every boot.
     archived: dict[str, list[str]] = field(default_factory=dict)
     #: Natural keys of stored cases whose EMPTY ``name`` the seed filled from the corpus case of the same content, per
     #: doc type (``template_case``). Fill-only: a stored non-empty name is never overwritten.
@@ -599,7 +601,7 @@ class SeedOutcome:
 
     @property
     def total_archived(self) -> int:
-        """Definitions withheld because their template is retired (every revision archived)."""
+        """Definitions withheld because their template is retired, or a case they list is archived."""
         return sum(len(keys) for keys in self.archived.values())
 
     @property
@@ -693,7 +695,8 @@ class SeedOutcome:
                     f"({', '.join(needs_reset)})"
                 )
             if archived := self.archived.get(doc_type):
-                part += f", {len(archived)} not written, its template is archived ({', '.join(archived)})"
+                why = "its template or a case it lists" if doc_type == "case_set" else "its template"
+                part += f", {len(archived)} not written, {why} is archived ({', '.join(archived)})"
             if named := self.named.get(doc_type):
                 part += f", {len(named)} nameless, named from the corpus ({', '.join(named)})"
             if fill_failed := self.name_fill_failed.get(doc_type):
@@ -821,7 +824,7 @@ def seed_eval_definitions(host: EvalHost, corpus: SeedCorpus) -> SeedOutcome:
     holds no version of is minted over its cases' stored ids (judge cases or template cases, as it lists them)
     through ``mint_case_set``, the path ``case_set_mint`` takes, reported under ``case_set`` keyed by its label
     (``<name> v1``); one listing a case withheld under ``needs_reset``, ``archived`` or ``conflicted`` is withheld
-    with it, by name, and one whose cases did not all land (a write the store refused) is counted failed and minted
+    with it, by name, one listing a case stored only archived is withheld under ``archived``, and one whose cases did not all land (a write the store refused) is counted failed and minted
     on the next boot.
 
     :param host: The host: the store being seeded, the profile a template is held to, and the template checks
@@ -1351,9 +1354,12 @@ def _seed_judge_cases(
             continue
         if judge.id not in held:
             # Read once per revision, before this pass writes into it: what it held when the boot began.
-            held[judge.id] = {
-                c.content_hash or "": c.id for c in storage.query_test_cases(scope_id, template_id=judge.id)
-            }
+            # Archived first, so a live case of one content is the id the index keeps.
+            ordered = sorted(
+                storage.query_test_cases(scope_id, template_id=judge.id),
+                key=lambda stored_case: not stored_case.archived,
+            )
+            held[judge.id] = {c.content_hash or "": c.id for c in ordered}
         digest = JudgeCase.from_authored(authored).content_digest()
         if (case, authored) in drifted:
             if digest in held[judge.id]:
@@ -1403,8 +1409,8 @@ def _seed_case_sets(
 ) -> None:
     """Mint each corpus case set whose name the scope holds no version of, recording it under ``case_set``: created
     (as ``<name> v<version>``), already present (some version is stored), withheld (``needs_reset``: it lists a case
-    only a reset writes; ``archived`` or ``conflicted``: its template's cases are, as ``template_case`` records them),
-    or failed (a case of it, or its template, did not land, or the store refused the set; the next boot retries it).
+    only a reset writes; ``archived``: its template is retired, or a case it lists is archived; ``conflicted``: its
+    template's cases are, as ``template_case`` records them), or failed (a case of it, or its template, did not land, or the store refused the set; the next boot retries it).
 
     Every case a set lists was refused at build unless the corpus carries it for the set's template, so a set reaching
     here names only cases this seed stored, or failed to: a judge case by its corpus name (``frozen``), a template
@@ -1437,8 +1443,14 @@ def _seed_case_sets(
             ids = [own.get((case_set.template, name)) for name in case_set.template_cases]
         else:
             ids = [frozen.get(name) for name in case_set.judge_cases]
-        if template is None or None in ids:
+        listed_ids = [case_id for case_id in ids if case_id is not None]
+        if template is None or len(listed_ids) < len(ids):
             failed += 1
+            continue
+        if any(case.archived for case in storage.load_test_cases_by_ids(listed_ids, corpus.scope_id)):
+            # An archived case still fills its slot, so it has an id to list; a set over it would have every launch of
+            # the set run, and pay for, a case an operator retired.
+            archived.append(case_set.name)
             continue
         try:
             minted = mint_case_set(
@@ -1446,7 +1458,7 @@ def _seed_case_sets(
                 scope_id=corpus.scope_id,
                 name=case_set.name,
                 template_id=template.id,
-                test_case_ids=[case_id for case_id in ids if case_id is not None],
+                test_case_ids=listed_ids,
                 tracked=case_set.tracked,
                 seed_digest=seed_case_set_digest(case_set, authored, corpus.template_cases),
             )
