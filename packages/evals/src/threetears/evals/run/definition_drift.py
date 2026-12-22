@@ -87,6 +87,7 @@ from threetears.evals.run.definition_digests import (
     current_revisions,
     judge_config_digest,
     rubric_dim_digest,
+    template_case_content_digest,
     template_digest,
 )
 from threetears.evals.run.definition_seed import (
@@ -711,8 +712,12 @@ class _Survey:
             return self._reading(key, "case_set", seed, None, "", None)
         storage, scope = self.host.storage, self.corpus.scope_id
         template = storage.load_template(stored.template_id, scope)
+        # A template's own case is digested off the row, as the seed digested the corpus's: the host's own seed wrote
+        # some with no `content_hash`. A judge case's `content_hash` is its content's digest.
+        judged = template is not None and template.candidate_kind == JUDGE_KIND
         held = {
-            case.id: case.content_hash or "" for case in storage.load_test_cases_by_ids(stored.test_case_ids, scope)
+            case.id: case.content_hash or "" if judged else template_case_content_digest(case)
+            for case in storage.load_test_cases_by_ids(stored.test_case_ids, scope)
         }
         stored_digest = case_set_digest(
             name=stored.name,

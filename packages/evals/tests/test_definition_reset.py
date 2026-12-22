@@ -1140,6 +1140,25 @@ def test_a_set_over_a_template_s_own_cases_seeds_v1_listing_exactly_them_in_orde
     assert _states(_drift(storage, _monitored("c", "a")))[MONITOR_KEY] == "current"
 
 
+def test_a_set_over_cases_the_host_s_own_seed_stored_with_no_content_hash_reads_current_until_one_is_edited() -> None:
+    storage = _host_seeded_before_32()
+    corpus = SeedCorpus(
+        scope_id=TOYHOST_SCOPE,
+        templates=(_template(),),
+        template_cases=(_own("a"), _own("b", host_payload={"persona": "an old buyer b"})),
+        case_sets=(_monitor("b", "a"),),
+    )
+
+    assert _boot(storage, corpus).created_keys["case_set"] == ["persona_monitor v1"]
+
+    assert {case.content_hash for case in _cases_on(storage, _subject(storage))} == {None}
+    drift = _drift(storage, corpus)
+    assert set(_states(drift).values()) == {"current"}, drift.render()
+    (edited, _) = _cases_on(storage, _subject(storage))
+    storage.save_test_case(edited.model_copy(update={"host_payload": {"persona": "another buyer"}}))
+    assert _states(_drift(storage, corpus))[MONITOR_KEY] == "customized", "the set's cases are read as they are stored"
+
+
 def test_a_set_over_a_template_s_cases_already_stored_lists_the_stored_ones() -> None:
     storage, _ = memory_storage()
     _boot(storage, _own_corpus(_own("a"), _own("b"), _own("c")))

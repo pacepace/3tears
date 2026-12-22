@@ -70,7 +70,8 @@ def case_set_digest(*, name: str, template: str, tracked: bool, cases: Sequence[
     :param name: The set's name.
     :param template: Its template's name: every revision of the template shares it.
     :param tracked: Whether it is followed over time.
-    :param cases: The content digest of each case it lists, in order (a stored case's ``content_hash``).
+    :param cases: The content digest of each case it lists, in order: a judge case's ``content_hash``, and a
+        template's own case's :func:`template_case_content_digest`.
     """
     return canonical_digest(
         {"case_set": {"name": name, "template": template, "tracked": tracked, "cases": list(cases)}}
