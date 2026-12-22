@@ -437,13 +437,20 @@ def test_the_code_only_page_prints_a_computed_name_by_the_same_rule() -> None:
 # --- the arms key's Configuration column ---------------------------------------------------------------------------
 
 
-def test_the_configuration_column_names_each_setting_by_its_reader_name_and_keeps_values_as_written() -> None:
-    """A setting reads by the package's reader name (``chunk tokens``, never ``chunk_tokens``), the model and every
-    value as written."""
-    settings = dict(zip(_cells(_page().arms_key.table, "arm"), _cells(_page().arms_key.table, "settings"), strict=True))
-    assert settings["control"] == "extractor-v2 · chunk tokens 256tok · retriever top k 3"
-    assert settings[_PRINTED[2]] == "extractor-v2 · chunk tokens 1024tok · retriever top k 5"
-    assert not any("_" in cell for cell in settings.values())
+def _settings(table: TableBlock) -> dict[str, dict[str, str]]:
+    """Each arm's settings on the arms key, by the arm's name, then each setting's head."""
+    columns = [column for column in table.columns if column.key.startswith("setting:")]
+    return {row["arm"].figure: {column.header: row[column.key].text for column in columns} for row in table.rows}
+
+
+def test_the_arms_key_heads_each_setting_by_its_reader_name_and_keeps_values_as_written() -> None:
+    """Each setting is a column headed by the package's reader name (``Chunk tokens``, never ``chunk_tokens``), the
+    model and every value as written."""
+    table = _page().arms_key.table
+    settings = _settings(table)
+    assert settings["control"] == {"Model": "extractor-v2", "Chunk tokens": "256tok", "Retriever top k": "3"}
+    assert settings[_PRINTED[2]] == {"Model": "extractor-v2", "Chunk tokens": "1024tok", "Retriever top k": "5"}
+    assert not any("_" in column.header for column in table.columns)
 
 
 def test_a_setting_the_input_names_reads_by_that_name() -> None:
@@ -453,8 +460,11 @@ def test_a_setting_the_input_names_reads_by_that_name() -> None:
         update={"factors": [Factor(id="chunk_tokens", name="Chunk size", levels=[Level(id="256tok")])]}
     )
     page = build(_draft(named), named, strict=True)
-    (control,) = [row for row in page.arms_key.table.rows if row["arm"].value == "control"]
-    assert control["settings"].value == "extractor-v2 · Chunk size 256tok · retriever top k 3"
+    assert _settings(page.arms_key.table)["control"] == {
+        "Model": "extractor-v2",
+        "Chunk size": "256tok",
+        "Retriever top k": "3",
+    }
 
 
 def test_on_r2_both_columns_read_the_declared_names() -> None:
@@ -464,15 +474,14 @@ def test_on_r2_both_columns_read_the_declared_names() -> None:
     held = fixture_inputs()["r2"]
     factors = {factor.id: factor.name for factor in held.factors}
     assert (factors["reasoning"], factors["retry"]) == ("Reasoning budget", "Retry on failure"), "the control"
-    rows = {
-        row["arm"].value: row["settings"].value
-        for row in arms_key(held, block_look(held, fact_arms(held)), forms=PageForms.of(held)).table.rows
-    }
+    rows = _settings(arms_key(held, block_look(held, fact_arms(held)), forms=PageForms.of(held)).table)
     for arm in held.arms:
         settings = arm.settings
-        assert rows[printed_arm_name(arm)] == (
-            f"{settings['model']} · Reasoning budget {settings['reasoning']} · Retry on failure {settings['retry']}"
-        )
+        assert rows[printed_arm_name(arm)] == {
+            "Model": str(settings["model"]),
+            "Reasoning budget": str(settings["reasoning"]),
+            "Retry on failure": str(settings["retry"]),
+        }
 
 
 def test_a_computed_name_and_a_setting_read_one_lever_reader_name() -> None:

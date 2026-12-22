@@ -74,8 +74,6 @@ __all__ = [
     "EXPECTED_TERM",
     "EXPLORE_HEADERS",
     "EXPLORE_TITLE",
-    "FIGURES_BY_ASPECT_ORDER",
-    "FIGURES_TABLE_ORDER",
     "FULL_RESULTS_HEADERS",
     "FULL_RESULTS_TITLES",
     "GATE_UNKNOWN",
@@ -187,15 +185,6 @@ ASPECT_HEADER_TEMPLATE = "{aspect} {header}"
 
 #: The by-measure table's row order where it lays out more than one aspect.
 ASPECTS_TABLE_ORDER = "by aspect in the campaign's aspect order, then in the campaign's arm order"
-
-#: The order of every arm by measure as a page lays it out, a figure per row and an arm per column.
-FIGURES_TABLE_ORDER = "each figure in the input's order; the arms as columns in the campaign's arm order"
-
-#: The same, where more than one aspect holds figures.
-FIGURES_BY_ASPECT_ORDER = (
-    "by aspect in the campaign's aspect order, then each figure in the input's order; the arms as columns in the "
-    "campaign's arm order"
-)
 
 #: A count out of a total, as a cell's marker reads it: passes over usable trials, usable trials over those run.
 PASSES_TEMPLATE = "{passed} of {usable}"
