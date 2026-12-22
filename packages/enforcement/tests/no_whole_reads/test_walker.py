@@ -3985,6 +3985,48 @@ def test_an_index_a_read_ranges_or_orders_from_its_first_column_is_declared_rang
     assert bool(found) == (not declared_ddl), found
 
 
+_PRUNED_SQLALCHEMY = """
+    from sqlalchemy import Column, DateTime, Index, MetaData, Table, Text, text
+    from threetears.core.keyed import delete_before
+
+    LINKS = Table(
+        "links",
+        MetaData(),
+        Column("token_id", Text(), primary_key=True),
+        Column("expires_at", DateTime()),
+        Index("links_by_expiry", ITEM, info={"purpose": "src/links.py::prune"}),
+    )
+
+    async def prune(conn, cutoff):
+        await delete_before("links", collection=None, conn=conn, key=["token_id"], column="expires_at", before=cutoff)
+"""
+
+
+@pytest.mark.parametrize(
+    ("item", "hashed"),
+    [('"expires_at"', True), ('text("expires_at ASC")', False), ('text("expires_at DESC NULLS LAST")', False)],
+    ids=["bare", "asc", "desc-nulls-last"],
+)
+def test_a_sqlalchemy_index_item_written_with_its_order_names_its_column_range_sharded(
+    tmp_path: Path, item: str, hashed: bool
+) -> None:
+    """Flips if a SQLAlchemy ``Index`` item written with its order (``text("expires_at ASC")``, as a factory states a
+    migration's range-sharded index) is read as a column named with the order, so the read its purpose names no longer
+    uses it, or is not taken as range-sharded; or if a bare first column stops being held to the declaration."""
+    module = _PRUNED_SQLALCHEMY.replace("ITEM", item)
+    found = [
+        f
+        for f in no_whole_reads_findings(_config(tmp_path, {"links.py": module}))
+        # the fixture names no plan test, which is another rule's concern
+        if "links_by_expiry" in f and "index-no-plan-test" not in f
+    ]
+    if hashed:
+        assert [f for f in found if "index-hashed-range" in f] == found, found
+        assert found, found
+    else:
+        assert not found, found
+
+
 _STEPS = """
     from threetears.core import keyed
     from threetears.core.collections.schema_backed import TableSchema

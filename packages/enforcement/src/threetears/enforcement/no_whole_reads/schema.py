@@ -945,6 +945,10 @@ def _listed(value: Any) -> list[Any]:
 _OPERATOR_AFTER: Final = re.compile(r"(?:->>?|#>>?|\|\||::|[-+*/%<>=!~@#&|^?])")
 
 
+#: an index item's trailing order (``ASC``, ``DESC NULLS LAST``), which says nothing of the column it names
+_ITEM_ORDER: Final = re.compile(r"\s+(?:ASC|DESC)(?:\s+NULLS\s+(?:FIRST|LAST))?\s*$", re.IGNORECASE)
+
+
 def _column_of(item: str) -> str:
     """the column a key or index item names (``(a) HASH`` -> ``a``, ``"b" DESC`` -> ``b``, ``lower(c)`` as written).
 
@@ -1662,6 +1666,10 @@ def _index_from_call(call: ast.Call, values: _Values, table: str, origin: str, *
             spelled = (dotted(argument) or "?").rsplit(".", 1)[-1] if not isinstance(argument, ast.Starred) else "?"
             found.extend(known if known is not None else [spelled])
         columns = tuple(found)
+    # an item written with its order (SQLAlchemy's ``text("group_id ASC")``) names the column without it, and an
+    # ordered first item is range-sharded on YugabyteDB, as ``ASC`` in a CREATE INDEX is
+    ordered = bool(columns) and _ITEM_ORDER.search(columns[0]) is not None
+    columns = tuple(_ITEM_ORDER.sub("", column) for column in columns)
     # a column the index holds in an explicit collation (``collate={"signal": "C"}``) serves only comparisons in it,
     # as ``(signal COLLATE "C")`` does in a CREATE INDEX
     collations = _collations(_keyword(call, "collate"), values)
@@ -1687,7 +1695,8 @@ def _index_from_call(call: ast.Call, values: _Values, table: str, origin: str, *
         where=_predicate(call, values),
         method=(values.text(_keyword(call, "using")) or "").lower(),
         speed=values.text(_keyword(call, "speed")) or _info(call, values, "speed"),
-        ranged=bool(columns)
+        ranged=ordered
+        or bool(columns)
         and columns[0].lower()
         in {
             column.lower()
