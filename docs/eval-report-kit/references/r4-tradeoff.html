@@ -113,7 +113,7 @@ code,.mono{font-family:var(--f-mono)}
 [data-page="doc"]>.mast .name{flex-basis:auto}
 [data-page="doc"]>.mast :is(.kind,b){color:inherit;font-weight:400}
 [data-page="doc"]>.mast+.callout{margin-top:.75rem}
-[data-page="doc"]>.bluf>h1,.versus .id,.versus tbody th span{overflow-wrap:anywhere}
+[data-page="doc"]>.bluf>h1,.versus .id,.versus .arm{overflow-wrap:anywhere}
 [data-page="doc"]>.bluf{gap:.9rem;padding-block:1.25rem 1.5rem}
 [data-page="doc"]>.bluf :is(p,li){max-width:var(--one)}
 [data-page="doc"]>.bluf :is(p:not(.how),li){text-wrap:pretty}
@@ -184,7 +184,9 @@ section>header .body{color:var(--ink-2)}
   .versus.stacks .tbl td.r::before{content:attr(data-of) " ";color:var(--muted)}
   .versus.stacks .tbl :is(tr.of,tr.quiet)::after{display:none}
   .versus.stacks .tbl td.luck::before{content:"luck ";color:var(--muted)}
-  .versus.stacks .tbl :is(th,td){overflow-wrap:anywhere}
+  .versus.stacks .tbl tr>*{overflow-wrap:anywhere}
+  .versus.stacks .tbl thead tr{padding-block:0;border:0}
+  .versus.stacks .tbl thead tr>*{flex-basis:100%;border-bottom:1px solid var(--ink-2);padding-bottom:.3rem}
   .versus.stacks .tbl .id{white-space:normal}
 }
 
