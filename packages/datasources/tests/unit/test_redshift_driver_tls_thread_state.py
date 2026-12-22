@@ -203,8 +203,10 @@ class _TlsConnection:
         :return: None
         :rtype: None
         """
-        readable, _, _ = select.select([self.socket], [], [], _WAIT_S)
-        assert readable, "the peer's reset never arrived"
+        # poll, not select: select refuses a descriptor past 1023, which a test process with many files open hands out
+        poller = select.poll()
+        poller.register(self.socket, select.POLLIN)
+        assert poller.poll(_WAIT_S * 1000), "the peer's reset never arrived"
 
 
 def _self_signed_certificate() -> tuple[bytes, bytes]:
