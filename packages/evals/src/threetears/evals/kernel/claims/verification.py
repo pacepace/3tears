@@ -227,22 +227,22 @@ from functools import cached_property
 from types import MappingProxyType
 from typing import Any, Final, Literal
 
-from pydantic import Field, ValidationError
+from pydantic import Field
 
 from threetears.evals.kernel.authored import strict_response_format
 from threetears.evals.kernel.capped_completion import call_ceiling, character_token_bound, text_token_bound
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
+from threetears.evals.kernel.claims.calls import SHAPE_FAULT, guided, recorded_reply, unreadable_reason
 from threetears.evals.kernel.claims.extraction import (
     ExtractedClaim,
     asserted_specific_world,
-    claim_call,
     echo_chars,
     filler,
 )
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.host.apparatus import ApparatusError
 from threetears.evals.kernel.claims.verbatim import QUOTATION_MARK, VERBATIM_FOLD, unicode_property
-from threetears.evals.kernel.provider import describe_incomplete_completion, extract_json
+from threetears.evals.kernel.provider import extract_json
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.schema.base import EvalBaseModel, VerbatimText
 from threetears.evals.schema.claims import Segment
@@ -572,7 +572,7 @@ _FAULTS: Final[Mapping[str, str]] = MappingProxyType(
             "shown for it"
         ),
         "correction": "{failure}; and the last correction could not be used: {why}",
-        "shape": "it is not the shape the response format states ({problems})",
+        "shape": SHAPE_FAULT,
         "answers": "it must answer claims {asked} once each, and it {problems}",
         "missing": "leaves out claims {missing}",
         "answered_twice": "answers claims {twice} more than once",
@@ -1328,17 +1328,6 @@ def _batches(claims: Sequence[ExtractedClaim]) -> list[tuple[int, ...]]:
     return [*batches, tuple(outside)] if outside else batches
 
 
-def _unreadable(refused: ValueError) -> str:
-    """Why a reply could not be read, in a line a model can act on."""
-    if isinstance(refused, ValidationError):
-        problems = "; ".join(
-            f"{'/'.join(str(part) for part in error['loc']) or 'the reply'}: {error['msg']}"
-            for error in refused.errors()[:5]
-        )
-        return _FAULTS["shape"].format(problems=problems)
-    return str(refused)
-
-
 @dataclass
 class _Checked:
     """One claim's answer under one step: the citations that passed, what is wrong with the rest, its call, the
@@ -1650,7 +1639,7 @@ class ClaimVerifier:
         return "\n\n".join([*facts, "x" * (passages + heading + numbering + block)])
 
     def _with_guidance(self, prompt: str) -> str:
-        return prompt + _GUIDANCE_HEADING + self.guidance.strip() if self.guidance.strip() else prompt
+        return guided(prompt, heading=_GUIDANCE_HEADING, guidance=self.guidance)
 
     def _system(self, step: _Step) -> str:
         return self._with_guidance(_TRUTH_SYSTEM if step == "truth" else _GROUND_SYSTEM)
@@ -1966,20 +1955,20 @@ class ClaimVerifier:
         :param reason: The failure the call names to the model, for a call that asks again; None for a first ask.
         :raises ClaimGradingFailed: The reply was cut short.
         """
-        completion = await self.client.generate(system=system, user=user, response_format=response_format)
-        ledger.add_llm_result(completion)
-        recorded = claim_call(role, completion)
-        calls.append(recorded)
-        if self.sink is not None:
-            self.sink.write(recorded, step=step, reason=reason)
-        cut_short = describe_incomplete_completion(completion)
-        if cut_short is not None:
-            raise ClaimGradingFailed(
-                f"the claim verifier's {role} reply was cut short: {cut_short}",
-                loss="cut_short",
-                step=_failure_step(step),
-            )
-        return completion.content, len(calls) - 1
+        return await recorded_reply(
+            self.client,
+            role=role,
+            step=step,
+            system=system,
+            user=user,
+            response_format=response_format,
+            ledger=ledger,
+            calls=calls,
+            sink=self.sink,
+            reason=reason,
+            named=f"the claim verifier's {role} reply",
+            failure_step=_failure_step(step),
+        )
 
     async def _ask_batch(
         self,
@@ -2036,13 +2025,13 @@ class ClaimVerifier:
                 calls=calls,
                 ledger=ledger,
                 step=step or role,
-                reason=None if refused is None else _unreadable(refused),
+                reason=None if refused is None else unreadable_reason(refused),
             )
             try:
                 return read(content), call
             except ValueError as unusable:
                 refused = unusable
-                user = _AGAIN_TEMPLATE.format(user=first, failure=_unreadable(unusable))
+                user = _AGAIN_TEMPLATE.format(user=first, failure=unreadable_reason(unusable))
         raise ClaimGradingFailed(
             f"the claim verifier's {what} could not be used in {_ATTEMPTS} attempts",
             loss="unreadable",
@@ -2149,7 +2138,7 @@ class ClaimVerifier:
                         answer=before.answer,
                         call=before.call,
                         citations=before.citations,
-                        fault=_FAULTS["correction"].format(failure=before.fault, why=_unreadable(refused)),
+                        fault=_FAULTS["correction"].format(failure=before.fault, why=unreadable_reason(refused)),
                         shown=before.shown,
                         reply=content,
                     )
