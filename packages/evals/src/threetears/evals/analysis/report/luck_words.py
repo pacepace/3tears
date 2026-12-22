@@ -27,6 +27,7 @@ __all__ = [
     "LUCK_UNKNOWN",
     "LUCK_WITHHELD",
     "NO_LUCK",
+    "NO_SIGN_FROM",
     "RETIRED_UNDECIDED",
     "SO_HEADER",
     "STRICT_AND_LUCK",
@@ -54,7 +55,7 @@ _LIKELY: Final = LUCK_EDGE
 LIKELY_RANGE: Final = "likely range"
 
 #: From here up, chance does as much at least as often as not, so a direction is not worth naming.
-_NO_SIGN: Final = 0.50
+NO_SIGN_FROM: Final = 0.50
 
 #: From here up a cost is said as a multiple of the control's; under it, as a percentage more or less.
 _TIMES_FROM: Final = 1.5
@@ -141,7 +142,7 @@ def luck_share(luck: float) -> str:
     :param luck: The share, 0 to 1.
     :return: ``under 0.1%``, ``0.4%``, ``6%``, ``17%``.
     """
-    return _forms().banded_share(luck, under=(_CLEAR, _NO_SIGN, _ALWAYS), over=(_LIKELY,)).text
+    return _forms().banded_share(luck, under=(_CLEAR, NO_SIGN_FROM, _ALWAYS), over=(_LIKELY,)).text
 
 
 def luck_said(luck: float) -> str:
@@ -170,7 +171,7 @@ def luck_verdict(
         ``likely worse`` with no arm. For money spent, ``costs 2.6× as much (clear)``, ``costs 27% more (likely)``,
         ``no clear difference``, or, with no multiple held, ``1214 clearly costs more``.
     """
-    if luck >= _NO_SIGN:
+    if luck >= NO_SIGN_FROM:
         return "no sign of a difference"
     if spend and multiple is not None:
         return _spend_verdict(luck, multiple)

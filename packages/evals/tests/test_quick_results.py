@@ -722,7 +722,7 @@ def _missing(misses: int) -> Any:
 
 @pytest.mark.parametrize(
     ("misses", "reading", "words"),
-    [(0, "better", "shown better"), (30, "worse", "shown worse"), (15, "unclear", "undecided")],
+    [(0, "better", "shown better"), (30, "worse", "shown worse"), (15, "unclear", "No call")],
     ids=["shown-better", "shown-worse", "undecided"],
 )
 async def test_a_question_with_no_margin_reads_the_pass_rate_against_zero_and_files_no_margin(

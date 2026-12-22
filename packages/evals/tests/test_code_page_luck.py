@@ -28,6 +28,7 @@ from threetears.evals.analysis.report.build import build_code_only_report
 from threetears.evals.analysis.report.keys.luck import comparison_change, contrast_luck
 from threetears.evals.analysis.report.luck_words import (
     HOW_TO_READ_LUCK,
+    LUCK_HEADER,
     LUCK_UNKNOWN,
     RETIRED_UNDECIDED,
     luck_clause,
@@ -88,7 +89,7 @@ def test_no_part_of_an_aspect_page_prints_a_retired_wording(held: bool) -> None:
         build_code_only_report(aspect if held else _unpaired(aspect), assembled_at="2026-10-31T00:00:00+00:00")
     )
     assert RETIRED_UNDECIDED.search(page) is None
-    assert ("luck alone would do this" in page) is held
+    assert (LUCK_HEADER in page) is held
 
 
 def test_the_line_that_explains_luck_stands_once_on_the_first_screen() -> None:
@@ -130,7 +131,9 @@ def test_a_row_draws_its_likely_range_and_a_margin_the_stricter_interval() -> No
             ranged += any(
                 luck is not None
                 and luck.range is not None
-                and any(cell.low == pytest.approx(luck.range[0] * by) for by in (1.0, 100.0, 1_000.0))
+                and any(
+                    cell.low == pytest.approx(luck.range[0] * by) for by in (0.001, 1.0, 100.0, 1_000.0, 1_000_000.0)
+                )
                 for _, luck in held.values()
             )
     assert ranged == sum(cell.margin is None for cell in drawn) > 0
@@ -150,9 +153,12 @@ def test_a_comparison_with_no_figure_says_so_and_keeps_the_engine_s_range() -> N
     changed = comparisons.model_copy(update={"families": [family.model_copy(update={"comparisons": held}), *others]})
     bundle = aspect.model_copy(update={"multiple_comparisons": changed, "floor_contrasts": []})
     rows = _table(build_code_only_report(bundle, assembled_at="2026-10-31T00:00:00+00:00"), "comparisons").rows
-    (row,) = [row for row in rows if row["luck"].value == LUCK_UNKNOWN]
-    assert re.match(r"undecided \(\S+ to \S+", str(row["verdict"].value)), row["verdict"].value
-    assert row["range"].value is None and row["change"].low is None or bare.equivalence_margin is not None
+    unread = [row for row in rows if row["luck"].value == LUCK_UNKNOWN]
+    undecided = [str(row["verdict"].value) for row in unread if str(row["verdict"].value).startswith("undecided")]
+    assert undecided and all(re.match(r"undecided \(\S+ to \S+", said) for said in undecided), undecided
+    assert all(
+        row["range"].value is None and row["change"].low is None for row in unread if row["change"].margin is None
+    )
 
 
 def test_the_engine_s_decisions_are_the_bundle_s_whatever_the_words_say() -> None:

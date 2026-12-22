@@ -114,7 +114,7 @@ from threetears.evals.analysis.report.verdict import (
 )
 from threetears.evals.analysis.caveats import UnkeptPlan, unkept_plan
 from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition
-from threetears.evals.analysis.report.keys.luck import ChangeLuck, pass_rate_change
+from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change, pass_rate_change
 from threetears.evals.analysis.report.luck_words import (
     LIKELY_RANGE,
     LUCK_HEADER,
@@ -213,7 +213,7 @@ def _rate_change(forms: PageForms, change: float) -> Printed:
 
 def change_size(row: AspectReading, forms: PageForms) -> str:
     """How far a row's change is from none, in points as its cell prints it, unsigned: ``10 points``."""
-    size = _rate_change(forms, row.change).text.lstrip("+-\N{MINUS SIGN}").removesuffix(f" {POINTS}")
+    size = _rate_change(forms, row.change).digits.lstrip("+-\N{MINUS SIGN}")
     return f"{size} {'point' if size == '1' else 'points'}"
 
 
@@ -267,8 +267,25 @@ def row_luck(row: AspectReading, bundle: AnalysisContextBundle, control: str | N
     """
     if control is None or min(row.control_cases, row.arm_cases) < SMALL_N_BAND_FLOOR:
         return None
-    luck = pass_rate_change(bundle, control, row.arm)
+    luck = pass_rate_change(bundle, control, row.arm) or _luck_of_same_values(bundle, control, row.arm)
     return None if luck is None else replace(luck, within=row.reading == "within_margin")
+
+
+def _luck_of_same_values(bundle: AnalysisContextBundle, control: str, arm: str) -> ChangeLuck | None:
+    """The luck of the comparison that is the pass rate case for case, in points: where one check is all a trial has to
+    meet, the bundle compares that check and holds no second comparison of the same values, and the row's change is its
+    change. None where no comparison holds them."""
+    rate = aspect_pass_rate(bundle, control, arm)
+    if rate is None or rate.samples is None or not rate.paired:
+        return None
+    for comparison, _ in _contrasts(bundle, control, arm):
+        if comparison.sample is None or not _same_values(comparison.sample, rate.samples):
+            continue
+        luck = comparison_change(bundle, comparison)
+        if luck is None or luck.range is None:
+            return luck
+        return replace(luck, range=(luck.range[0] * 100.0, luck.range[1] * 100.0))
+    return None
 
 
 def _row_lucks(
@@ -550,13 +567,15 @@ def _with_equal_weight_row(
         if likely and unit == POINTS and cell.low_text is not None and cell.high_text is not None:
             level = _level_text(forms, INTERVAL_LEVEL)
             ends = f"{level} interval {cell.low_text} to {cell.high_text}"
-            row[column] = cell.model_copy(
+            said = cell.model_copy(
                 update={
                     "flag": _marks(cell.flag, ends),
                     **dict.fromkeys(("low", "high", "low_text", "high_text")),
                     "zero_line": False,
                 }
             )
+            # The copy is recorded under the pass rate again, as every cell of the row is.
+            row[column] = forms.of_measure(said, measure=TRIAL_PASS_NAME, kind="trial")
     return [row]
 
 

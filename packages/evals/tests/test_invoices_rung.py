@@ -22,6 +22,7 @@ from types import ModuleType
 
 import pytest
 
+from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK
 from threetears.evals import Eval, Result
 from threetears.evals.analysis.report.campaign.provenance import COST_ROUTING_CAVEAT
 from threetears.evals.analysis import AnalysisContextBundle, campaign_report_html
@@ -165,9 +166,9 @@ async def test_3b_a_margin_lets_total_read_equivalent(monkeypatch: pytest.Monkey
         "not_separated"
     }
     assert (
-        "| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | -13 to +13 pts | v2 level with v1, undecided (a "
+        "| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | almost always | v2 level with v1, undecided (a "
         "secondary reading, which the question leaves open); immaterial: the observed delta is inside the margin of "
-        "±20 pts on Total score, which does not show the true difference is that small | 30 paired |"
+        "±20 pts on Total score, which does not show the true difference is that small | -3 to +3 pts | 30 paired |"
     ) in campaign_report_markdown(result.page).splitlines()
 
 
@@ -192,8 +193,9 @@ async def test_3c_offline_it_replays_both_prompts_and_decides_the_guardrail_apar
     # prompts cost well under a cent per invoice, so the cost column reads per 1,000 replies. The page prints a cost,
     # and its provider routing is said in the methods, not between the result and the scoreboard (owner reading,
     # 2026-11-06): the scoreboard follows the result.
-    assert lines[7] == "**Scoreboard**" and COST_ROUTING_CAVEAT in report_markdown(result.report)
-    assert lines[9] == (
+    assert lines[7] == HOW_TO_READ_LUCK
+    assert lines[9] == "**Scoreboard**" and COST_ROUTING_CAVEAT in report_markdown(result.report)
+    assert lines[11] == (
         "| Arm | Ran | Usable | Passed | Failed by check | Failed by judge | Model failed | Cost per 1,000 replies |"
     )
     assert page_violations(result.report) == []

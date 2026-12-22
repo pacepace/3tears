@@ -567,8 +567,8 @@ def arm_display_name(name: str, levers: Iterable[str], declared: Mapping[str, st
 UNDECIDED_TERM = "undecided"
 
 #: The undecided reading where a sentence says it about its arms (``the evidence leaves v2 and v1 undecided``,
-#: :func:`left_undecided`) or a cell in its short form: what a page links to the glossary's entry.
-UNDECIDED_PHRASE = re.compile(r"\bleaves\b[^<>]{1,160}?\sundecided\b|^\s*undecided\b", re.IGNORECASE)
+#: :func:`left_undecided`): what a page links to the glossary's entry.
+UNDECIDED_PHRASE = re.compile(r"\bleaves\b[^<>]{1,160}?\sundecided\b", re.IGNORECASE)
 
 #: The glossary's term for how often chance alone would give a difference, which a page's verdicts are said by.
 LUCK_TERM = "luck"

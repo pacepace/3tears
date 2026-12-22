@@ -43,7 +43,7 @@ from threetears.evals.analysis.cells import CELL_MODEL_VERSION
 from threetears.evals.analysis.report.campaign.names import AspectNames, aspect_name, legend
 from threetears.evals.analysis.report.serialize_html import campaign_report_html
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
-from threetears.evals.analysis.report.words import reason_words
+from threetears.evals.analysis.report.words import reason_words, written_reason
 from threetears.evals.analysis.stats import (
     EQUIVALENCE_NEEDS_RANGE,
     GUARDRAIL_HELD_NEEDS_RANGE,
@@ -522,7 +522,9 @@ class TestAStoredReasonIsNeverReworded:
         assert said is not None and "can tell that from no move" in said and "not separated" not in said
         _, page = _page(named=False)
         markdown = campaign_report_markdown(page)
-        assert said in markdown
+        # Beside a luck figure, why the stricter test made no call is that test's, and says nothing is undecided.
+        beside_luck = written_reason(UNIFORM_MOVE_NEEDS_RANGE)
+        assert beside_luck is not None and beside_luck in markdown
         assert UNIFORM_MOVE_NEEDS_RANGE not in markdown
 
     def test_a_reading_s_stored_unseparated_sentence_says_the_evidence_cannot_tell_its_arms_apart(self) -> None:
