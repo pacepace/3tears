@@ -23,7 +23,11 @@ in its scope, and v008 swaps those indexes to live-only.
   `packages/agent/acl/tests/integration/test_acl_migrations.py` runs on a schema migrated each way, and each under the
   other setting; `test_sqlalchemy_table_parity.py` under both settings.
 
+- The `groups` keyset keys follow the setting: off, `group_names_are_labels()` (new, `collections`) withdraws
+  `(customer_id, name)` and `(name,)` through `threetears.interfaces.keyed.withdraw_table_keys` (new); `(group_id,)`
+  stays and holds every read ending in `group_id`, so no name-plus-id key is registered. Test:
+  `test_acl_migrations.py::test_a_keyset_read_by_name_must_break_its_ties_by_id`.
+
 ## Consumer note
-Nothing to change; the default keeps the uniqueness. A label deployment resolves a group by `group_id`. The `groups`
-keys agent-acl registers for keyset reads still name the default's uniqueness, so a label deployment's own keyset read
-of `groups` by name breaks its ties by `group_id`.
+Nothing to change; the default keeps the uniqueness. A label deployment resolves a group by `group_id`; a serving
+process of one that calls neither `register` nor `register_acl_tables` calls `group_names_are_labels()` at start.

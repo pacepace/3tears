@@ -56,6 +56,7 @@ from threetears.agent.acl.collections import (
     NamespaceCollection,
     RoleAssignmentCollection,
     RoleCollection,
+    group_names_are_labels,
 )
 from threetears.agent.acl.migrations.v001_create_acl_tables import ACL_TABLES_DDL, create_acl_tables
 from threetears.agent.acl.migrations.v002_reader_indexes import create_acl_reader_indexes
@@ -112,6 +113,8 @@ def register(runner: MigrationRunner, *, group_names_unique: bool = True) -> Pac
     ``uq_groups_platform_name`` / ``uq_groups_customer_name`` and v008 swaps the role name indexes alone; every other
     statement runs as before. v001 and v008 are registered under their functions' own names either way, so a schema
     migrated with either setting keeps the ledger it has, and the setting takes effect only where they have not run.
+    False also takes back the ``groups`` name keys for keyset reads in this process
+    (:func:`~threetears.agent.acl.collections.group_names_are_labels`).
     Hold a consumer's SQLAlchemy tables to the same setting (:func:`~threetears.agent.acl.l3_tables.
     register_acl_tables`).
 
@@ -122,6 +125,9 @@ def register(runner: MigrationRunner, *, group_names_unique: bool = True) -> Pac
     :return: populated package registration
     :rtype: PackageMigrations
     """
+    if not group_names_unique:
+        # this process reads groups by the same rule: no name key
+        group_names_are_labels()
     pkg = PackageMigrations(name=PACKAGE_NAME, scope=MigrationScope.PLATFORM)
     pkg.step(1, name=create_acl_tables.__name__)(_group_names(create_acl_tables, group_names_unique))
     pkg.version(2)(create_acl_reader_indexes)

@@ -115,6 +115,7 @@ __all__ = [
     "not_null_predicate",
     "null_predicate",
     "refuse_non_unique_order",
+    "withdraw_table_keys",
     "register_table_indexes",
     "register_table_keys",
     "serving_index",
@@ -251,6 +252,26 @@ def register_table_keys(table: str, keys: Iterable[TableKey]) -> None:
     # often its declarations are built
     global _KEYS
     _KEYS = (*_KEYS, *(pair for pair in {(relation, key) for key in keys} if pair not in _KEYS))
+
+
+def withdraw_table_keys(table: str, keys: Iterable[TableKey]) -> None:
+    """take back keys registered for the L3 table ``table`` names: a deployment whose table holds no such uniqueness
+    (agent-acl's ``groups`` where names are labels), so no keyset read is let through on a key the table lacks.
+
+    :param table: the table's name as declared: ``schema.table``, or bare for the one the search path finds
+    :ptype table: str
+    :param keys: the keys to take back; one not registered is ignored
+    :ptype keys: Iterable[TableKey]
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when ``table`` is no relation's name
+    """
+    relation = _relation(table)
+    if relation is None:
+        raise ValueError(f"{table!r} names no table (schema.table, or a bare table): its keys cannot be withdrawn")
+    withdrawn = {(relation, key) for key in keys}
+    global _KEYS
+    _KEYS = tuple(pair for pair in _KEYS if pair not in withdrawn)
 
 
 def _registered_keys(table: str) -> frozenset[TableKey]:

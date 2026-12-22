@@ -106,7 +106,7 @@ from threetears.core.keyed import (
 from threetears.core.namespaces import NAMESPACE_NAME_SEPARATOR, namespace_contains
 from threetears.core.tenancy import no_tenant, tenant_column
 from threetears.core.utils.serialization_retry import retry_serialization_conflicts
-from threetears.interfaces.keyed.keys import TableKey, declared_columns, register_table_keys
+from threetears.interfaces.keyed.keys import TableKey, declared_columns, register_table_keys, withdraw_table_keys
 from threetears.observe import get_logger
 from threetears.core.eviction import Declared, Policy
 
@@ -183,6 +183,7 @@ __all__ = [
     "NamespaceRescopeRefused",
     "RoleAssignmentCollection",
     "RoleCollection",
+    "group_names_are_labels",
 ]
 
 
@@ -258,14 +259,26 @@ class GroupCascade:
 #: ``uq_groups_customer_name`` (customer_id, name) WHERE customer_id IS NOT NULL, ``uq_groups_platform_name`` (name)
 #: WHERE customer_id IS NULL; both among live rows only since v008, AND NOT gone, which every keyset read of a stamped
 #: table adds): a keyset read by name within one customer, or across platform groups, reads every row
-register_table_keys(
-    "groups",
-    (
-        TableKey(("group_id",)),
-        TableKey(("customer_id", "name"), not_null=("customer_id",)),
-        TableKey(("name",), null=("customer_id",)),
-    ),
+_GROUP_NAME_KEYS: Final[tuple[TableKey, ...]] = (
+    TableKey(("customer_id", "name"), not_null=("customer_id",)),
+    TableKey(("name",), null=("customer_id",)),
 )
+register_table_keys("groups", (TableKey(("group_id",)), *_GROUP_NAME_KEYS))
+
+
+def group_names_are_labels() -> None:
+    """take back the ``groups`` name keys for this process: its deployment's group names are labels
+    (``register(runner, group_names_unique=False)``), so no keyset read of ``groups`` is let through on a name the table
+    does not hold unique. ``(group_id,)`` stays the one key; a read ending its order in ``group_id`` holds it, so
+    ``(customer_id, name, group_id)`` and ``(name, group_id)`` would add nothing and are not registered.
+
+    The migrations' and the SQLAlchemy tables' ``group_names_unique=False`` call it; a serving process that runs
+    neither calls it at its start.
+
+    :return: nothing
+    :rtype: None
+    """
+    withdraw_table_keys("groups", _GROUP_NAME_KEYS)
 
 
 class GroupCollection(SchemaBackedCollection[GroupEntity]):

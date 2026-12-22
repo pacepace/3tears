@@ -10,6 +10,7 @@ name two live groups share refuses to pick one.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
@@ -100,7 +101,8 @@ async def test_v001_leaves_out_the_group_name_indexes_and_nothing_else() -> None
 
 @pytest.mark.asyncio
 async def test_v001_creates_every_statement_by_default() -> None:
-    for run in (create_acl_tables, _registered(True).versions[1]):
+    runs: tuple[Callable[[Any], Awaitable[None]], ...] = (create_acl_tables, _registered(True).versions[1])
+    for run in runs:
         store = _RecordingStore()
         await run(store)
         assert store.executed == list(ACL_TABLES_DDL)
@@ -116,7 +118,8 @@ async def test_v008_swaps_the_role_name_indexes_alone() -> None:
 
 @pytest.mark.asyncio
 async def test_v008_swaps_the_group_and_role_name_indexes_by_default() -> None:
-    for run in (names_hold_live_rows_only, _registered(True).versions[8]):
+    runs: tuple[Callable[[Any], Awaitable[None]], ...] = (names_hold_live_rows_only, _registered(True).versions[8])
+    for run in runs:
         store = _RecordingStore()
         await run(store)
         asked = {index for index in store.asked if not index.endswith("_liveonly")}

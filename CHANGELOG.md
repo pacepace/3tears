@@ -25,10 +25,16 @@ falls between two groups of one name and skips the second. With names unique the
 `GroupCollection.get_by_name` reads every live row the name names and raises `LookupError` when there are two, rather
 than answer whichever row the database read first; with names unique there is never more than one.
 
+**Changed:** the `groups` keys for keyset reads follow the setting. With it on they are as before, `(group_id,)`,
+`(customer_id, name)` and `(name,)`. With it off, `register` and `register_acl_tables` call the new
+`threetears.agent.acl.collections.group_names_are_labels()`, which takes the two name keys back
+(`threetears.interfaces.keyed.withdraw_table_keys`, new): a keyset read of `groups` ordered by its name alone is then
+refused, and one ending in `group_id` reads every row. `(customer_id, name, group_id)` and `(name, group_id)` are not
+registered: `(group_id,)` already holds any read they would.
+
 **Consumers:** nothing to change: the default keeps the uniqueness. A label deployment resolves a group by
-`group_id`, never `get_by_name`. The `groups` keys agent-acl registers for keyset reads
-(`register_table_keys`: `(customer_id, name)` and `(name,)`) still name the uniqueness the default migrations give; a
-label deployment's own keyset read of `groups` by name must break its ties by `group_id` too.
+`group_id`, never `get_by_name`, and a serving process of one that calls neither `register` nor `register_acl_tables`
+calls `group_names_are_labels()` at its start.
 
 ### conversations: a request recorded or answered inside the caller's transaction, and one pending request per key
 

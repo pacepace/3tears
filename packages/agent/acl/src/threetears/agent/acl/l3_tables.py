@@ -51,6 +51,7 @@ from threetears.agent.acl.collections import (
     NamespaceCollection,
     RoleAssignmentCollection,
     RoleCollection,
+    group_names_are_labels,
 )
 from threetears.agent.acl.migrations.v001_create_acl_tables import GROUP_NAME_INDEXES
 from threetears.agent.acl.migrations.v006_access_tables_carry_their_epoch import STAMPED_TABLES
@@ -214,6 +215,7 @@ def _groups_table(metadata: MetaData, group_names_unique: bool) -> Table:
         info={L1_EVICTION_INFO: GroupCollection.schema.l1_eviction},
     )
     if not group_names_unique:
+        group_names_are_labels()
         # names as labels: v001 creates neither name index (declared above, beside the table, as the walk reads them)
         for index in [index for index in table.indexes if index.name in GROUP_NAME_INDEXES]:
             table.indexes.discard(index)
