@@ -45,6 +45,15 @@ is not set for markup echoed beside a call the model made, whose call runs. The 
 a written call that cannot run: its corrective rounds, then at the cap the reply's prose followed by a blank line and
 `fallback_text` (`fallback_text` alone when no prose is left). An unflagged capped reply still keeps its prose alone.
 
+**Fixed.** `WrittenToolCallMiddleware`'s capped reply reached only the saved thread: it swapped the reply in state
+after the model step, so a live stream carried the model's own tokens alone (`"Reading."`) while the thread saved
+`"Reading.\n\n<fallback_text>"`. The cap now happens in `wrap_model_call`, which hears the tokens the step streamed
+(a callback handler set for that call alone), and what the capped reply adds to them (`"\n\n" + fallback_text` after
+streamed prose, `fallback_text` alone, or the whole reply from a model that never streams) runs through the model
+chain as a one-message stand-in model, the mechanism `ToolLoopBudgetMiddleware` uses for its fallback (the stand-in now lives in
+`threetears.langgraph._said_text` and both use it). The streamed tokens, a stream's end content and the saved reply
+agree. A capped reply whose markup itself streamed (no `drop_unpromoted_written_calls`) streams nothing more.
+
 **Fixed.** `strip_written_tool_calls` left an opening tag the reply ended inside (`<invoke name="look_u`, before its
 `>`) in place, though `has_written_tool_call` detects it; it now cuts it, so `drop_unpromoted_written_calls` never
 shows one.

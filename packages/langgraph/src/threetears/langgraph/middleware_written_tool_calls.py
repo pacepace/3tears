@@ -17,8 +17,11 @@ so ``create_agent`` ends the turn on it, the person reads the markup, and nothin
   leaves is valid for the checkpointer and for any later turn. With ``last_try_tool_choice`` set,
   the last allowed retry is made with that ``tool_choice`` (``"any"`` on Anthropic, ``"required"``
   on OpenAI-style providers; the Claude subscription route ignores it).
-- **The cap.** A reply still written after the last correction keeps only its prose, so markup is
-  never the answer; with no prose left it says ``fallback_text``. Logged at WARNING.
+- **The cap** (``wrap_model_call``). A reply still written on the last allowed try keeps only its
+  prose, so markup is never the answer; with no prose left it says ``fallback_text``. Logged at
+  WARNING. Whatever the capped reply adds to what already streamed runs through the model chain as
+  a one-message stand-in model (the tool-loop budget's mechanism), so it streams and the streamed
+  text, a stream's end content and the saved reply agree.
 
 A reply whose unrunnable markup the model already cut (``drop_unpromoted_written_calls``) says so
 in ``response_metadata`` (:data:`~threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`, the
@@ -26,17 +29,18 @@ names of the cut calls), with or without prose left. It is handled as a written 
 run: corrective rounds, then at the cap its prose followed by ``fallback_text`` (``fallback_text``
 alone when no prose is left), because prose such as "Sure." promises an action that never came.
 
-``wrap_model_call`` only records which tools the step offered (and sets the last try's tool
-choice); it calls the model once, as the step would. The record and the count of corrections in a
-row live in a private agent-state field (``written_tool_calls``), reset when an invocation
-starts, so one instance serves every thread and a checkpoint carries it.
+``wrap_model_call`` records which tools the step offered (and sets the last try's tool choice),
+calls the model once, as the step would, and on the last try caps a reply that still cannot run.
+The record and the count of corrections in a row live in a private agent-state field
+(``written_tool_calls``), reset when an invocation starts, so one instance serves every thread and
+a checkpoint carries it.
 
 **Order.** ``after_model`` hooks run last-listed first. List this middleware after any middleware
 whose ``after_model`` reads the reply's tool calls -- ``HumanInTheLoopMiddleware`` above all -- so
 they see a promoted call as the call it is.
 
 **Streaming.** The markup of the reply this hook replaces has already streamed by the time
-``after_model`` runs. For a model from :func:`threetears.models.create_chat_model`, also pass
+``after_model`` runs, and a capped reply whose markup streamed streams nothing more. For a model from :func:`threetears.models.create_chat_model`, also pass
 ``recover_written_tool_calls=True`` there: the model then holds markup off the stream and promotes
 in its own output, and this middleware handles what is left (a call to a tool that was not offered,
 or a model from elsewhere).
@@ -47,14 +51,18 @@ Needs the ``models`` extra (``3tears-langgraph[models]``); ``threetears.langgrap
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Annotated, Any, Final, NotRequired, cast
 
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse, hook_config
 from langchain.agents.middleware.types import AgentState, ExtendedModelResponse, PrivateStateAttr
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.tracers.context import register_configure_hook
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
+from threetears.langgraph._said_text import SaidTextChatModel
 from threetears.models.written_tool_calls import (
     WRITTEN_CALLS_DROPPED,
     bound_tool_names,
@@ -62,6 +70,7 @@ from threetears.models.written_tool_calls import (
     match_bound_tool_name,
     parse_written_tool_calls,
     promote_written_tool_calls,
+    resolved_written_calls,
     strip_written_tool_calls,
 )
 from threetears.observe import get_logger
@@ -83,6 +92,33 @@ _DEFAULT_FALLBACK_TEXT = "I tried to use a tool and it didn't run, so I have no 
 
 #: The agent-state key the middleware keeps its record under.
 _STATE_KEY: Final = "written_tool_calls"
+
+
+class _Heard(BaseCallbackHandler):
+    """The text tokens a model step streamed, so the cap streams only what they did not say."""
+
+    run_inline = True
+
+    def __init__(self) -> None:
+        """start with nothing heard."""
+        super().__init__()
+        self.tokens: list[str] = []
+
+    def on_llm_new_token(self, token: str | list[str | dict[str, Any]], **kwargs: Any) -> None:
+        """record one streamed token's text.
+
+        :param token: the token; only a text token is recorded, as a reply's ``.text`` reads its text
+        :ptype token: str | list[str | dict[str, Any]]
+        :param kwargs: the callback's other arguments
+        :ptype kwargs: Any
+        """
+        if isinstance(token, str):
+            self.tokens.append(token)
+
+
+#: while set, every run started in this context reports its tokens to the handler it holds
+_HEARD: ContextVar[_Heard | None] = ContextVar("threetears_written_tool_calls_heard", default=None)
+register_configure_hook(_HEARD, inheritable=True)
 
 
 class _WrittenToolCallState(AgentState[Any]):
@@ -174,7 +210,9 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
         return request, corrections
 
     @staticmethod
-    def _recorded(response: ModelResponse, request: ModelRequest, corrections: int) -> ExtendedModelResponse:
+    def _recorded(
+        response: ModelResponse, request: ModelRequest, corrections: int, *, capped: bool
+    ) -> ExtendedModelResponse:
         """``response`` with the tools this step offered recorded for ``after_model``.
 
         :param response: the model step's response
@@ -183,16 +221,75 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
         :ptype request: ModelRequest
         :param corrections: the corrections so far, carried unchanged
         :ptype corrections: int
+        :param capped: whether this step capped its reply, which ``after_model`` then leaves alone
+        :ptype capped: bool
         :return: the response with the record as its command
         :rtype: ExtendedModelResponse
         """
-        record = {"offered": bound_tool_names(request.tools), "corrections": corrections}
+        record = {"offered": bound_tool_names(request.tools), "corrections": corrections, "capped": capped}
         return ExtendedModelResponse(model_response=response, command=Command(update={_STATE_KEY: record}))
+
+    def _capped_text(self, reply: AIMessage, written: list[str], not_offered: list[str]) -> str:
+        """The text a reply still written after the last correction ends the turn with; logged at WARNING.
+
+        :param reply: the reply
+        :ptype reply: AIMessage
+        :param written: the names its calls were written under
+        :ptype written: list[str]
+        :param not_offered: those that name no offered tool
+        :ptype not_offered: list[str]
+        :return: its prose, then ``fallback_text`` when its cut calls promised an action; ``fallback_text``
+            alone when no prose is left
+        :rtype: str
+        """
+        prose = strip_written_tool_calls(reply.text)
+        log.warning(
+            "the model still wrote a tool call that cannot run after %d corrections; its reply keeps only its prose",
+            self.max_corrections,
+            extra={"extra_data": {"prose_left": bool(prose), "written": written, "not_offered": not_offered}},
+        )
+        # the reply was shown as its prose; a cut call promised an action, so the fallback follows it
+        if prose and WRITTEN_CALLS_DROPPED in reply.response_metadata:
+            return f"{prose}\n\n{self.fallback_text}"
+        return prose or self.fallback_text
+
+    def _cap(
+        self, response: ModelResponse, request: ModelRequest, corrections: int, heard: str
+    ) -> tuple[ModelResponse, ModelRequest | None]:
+        """On the last try, ``response`` with a reply that still cannot run capped; and the stand-in to stream.
+
+        :param response: the model step's response
+        :ptype response: ModelResponse
+        :param request: the request the step ran
+        :ptype request: ModelRequest
+        :param corrections: the corrections so far
+        :ptype corrections: int
+        :param heard: the text the step streamed
+        :ptype heard: str
+        :return: the response (capped, or as it was) and the stand-in request that streams what the capped
+            reply adds to what already streamed, or ``None`` when nothing is capped or nothing is added
+        :rtype: tuple[ModelResponse, ModelRequest | None]
+        """
+        if corrections < self.max_corrections:
+            return response, None
+        reply = next((m for m in reversed(response.result) if isinstance(m, AIMessage)), None)
+        unrunnable = _unrunnable(reply, bound_tool_names(request.tools)) if reply is not None else None
+        if reply is None or unrunnable is None:
+            return response, None
+        text = self._capped_text(reply, *unrunnable)
+        capped = reply.model_copy(update={"content": text})
+        result = [capped if m is reply else m for m in response.result]
+        response = ModelResponse(result=result, structured_response=response.structured_response)
+        # only what the capped text adds to what streamed is still to say; all of it when nothing streamed, and
+        # nothing when the markup itself streamed, which no later token can take back
+        added = text[len(heard) :] if text.startswith(heard) else ""
+        stand_in = request.override(model=SaidTextChatModel(text=added), tool_choice=None) if added else None
+        return response, stand_in
 
     def wrap_model_call(
         self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]
     ) -> ExtendedModelResponse:
-        """Run the model step once, recording which tools it offered.
+        """Run the model step once, recording which tools it offered; on the last try, cap a reply that cannot run.
 
         :param request: the model request
         :ptype request: ModelRequest
@@ -202,12 +299,21 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
         :rtype: ExtendedModelResponse
         """
         to_run, corrections = self._prepared(request)
-        return self._recorded(handler(to_run), to_run, corrections)
+        heard = _Heard()
+        listening = _HEARD.set(heard)
+        try:
+            response = handler(to_run)
+        finally:
+            _HEARD.reset(listening)
+        capped, stand_in = self._cap(response, to_run, corrections, "".join(heard.tokens))
+        if stand_in is not None:
+            handler(stand_in)
+        return self._recorded(capped, to_run, corrections, capped=capped is not response)
 
     async def awrap_model_call(
         self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]
     ) -> ExtendedModelResponse:
-        """Run the model step once, recording which tools it offered.
+        """Run the model step once, recording which tools it offered; on the last try, cap a reply that cannot run.
 
         :param request: the model request
         :ptype request: ModelRequest
@@ -217,7 +323,16 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
         :rtype: ExtendedModelResponse
         """
         to_run, corrections = self._prepared(request)
-        return self._recorded(await handler(to_run), to_run, corrections)
+        heard = _Heard()
+        listening = _HEARD.set(heard)
+        try:
+            response = await handler(to_run)
+        finally:
+            _HEARD.reset(listening)
+        capped, stand_in = self._cap(response, to_run, corrections, "".join(heard.tokens))
+        if stand_in is not None:
+            await handler(stand_in)
+        return self._recorded(capped, to_run, corrections, capped=capped is not response)
 
     @hook_config(can_jump_to=["model"])
     def after_model(self, state: _WrittenToolCallState, runtime: Runtime[Any]) -> dict[str, Any] | None:
@@ -237,19 +352,14 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
         offered: list[str] = list(record.get("offered") or [])
         corrections = int(record.get("corrections", 0))
         settled = {_STATE_KEY: {"offered": offered, "corrections": 0}}
-        if not isinstance(reply, AIMessage) or reply.tool_calls or not offered:
-            return settled if corrections else None
-        # a reply whose unrunnable calls the model cut names them; it was a call that did not run
-        dropped = reply.response_metadata.get(WRITTEN_CALLS_DROPPED)
-        if dropped is None and not has_written_tool_call(reply.text):
+        if record.get("capped") or not isinstance(reply, AIMessage) or not _written(reply, offered):
             return settled if corrections else None
 
         promoted = reply.model_copy()
         if promote_written_tool_calls(promoted, offered):
             return {"messages": [promoted], **settled}
 
-        written = [call["name"] for call in parse_written_tool_calls(reply.text)] or [str(n) for n in dropped or []]
-        not_offered = [name for name in written if match_bound_tool_name(name, offered) is None]
+        written, not_offered = _names(reply, offered)
         if corrections < self.max_corrections:
             log.info(
                 "the model wrote a tool call that cannot run; asking it again",
@@ -268,12 +378,52 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
                 _STATE_KEY: {"offered": offered, "corrections": corrections + 1},
             }
 
-        prose = strip_written_tool_calls(reply.text)
-        # the reply was shown as its prose; a cut call promised an action, so the fallback follows it
-        answer = f"{prose}\n\n{self.fallback_text}" if prose and dropped is not None else prose or self.fallback_text
-        log.warning(
-            "the model still wrote a tool call that cannot run after %d corrections; its reply keeps only its prose",
-            self.max_corrections,
-            extra={"extra_data": {"prose_left": bool(prose), "written": written, "not_offered": not_offered}},
-        )
-        return {"messages": [reply.model_copy(update={"content": answer})], **settled}
+        # the step was capped in wrap_model_call unless another middleware changed the reply since
+        text = self._capped_text(reply, written, not_offered)
+        return {"messages": [reply.model_copy(update={"content": text})], **settled}
+
+
+def _written(reply: AIMessage, offered: list[str]) -> bool:
+    """Whether ``reply`` wrote a call instead of making one, with tools offered to make it with.
+
+    :param reply: the model's reply
+    :ptype reply: AIMessage
+    :param offered: the tools the step offered
+    :ptype offered: list[str]
+    :return: whether it did
+    :rtype: bool
+    """
+    if reply.tool_calls or not offered:
+        return False
+    # a reply whose unrunnable calls the model cut names them; it was a call that did not run
+    return WRITTEN_CALLS_DROPPED in reply.response_metadata or has_written_tool_call(reply.text)
+
+
+def _names(reply: AIMessage, offered: list[str]) -> tuple[list[str], list[str]]:
+    """The names ``reply``'s calls were written under, and those naming no offered tool.
+
+    :param reply: the model's reply
+    :ptype reply: AIMessage
+    :param offered: the tools the step offered
+    :ptype offered: list[str]
+    :return: ``(written, not offered)``
+    :rtype: tuple[list[str], list[str]]
+    """
+    dropped = reply.response_metadata.get(WRITTEN_CALLS_DROPPED) or []
+    written = [call["name"] for call in parse_written_tool_calls(reply.text)] or [str(name) for name in dropped]
+    return written, [name for name in written if match_bound_tool_name(name, offered) is None]
+
+
+def _unrunnable(reply: AIMessage, offered: list[str]) -> tuple[list[str], list[str]] | None:
+    """``reply``'s written and not-offered names when it wrote calls that cannot run; ``None`` otherwise.
+
+    :param reply: the model's reply
+    :ptype reply: AIMessage
+    :param offered: the tools the step offered
+    :ptype offered: list[str]
+    :return: the names, or ``None`` when it wrote no call or its calls are promoted
+    :rtype: tuple[list[str], list[str]] | None
+    """
+    if not _written(reply, offered) or resolved_written_calls(reply.text, offered) is not None:
+        return None
+    return _names(reply, offered)

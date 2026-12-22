@@ -17,7 +17,7 @@ import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, HumanInTheLoopMiddleware
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
@@ -275,6 +275,64 @@ class TestAModelThatCutsWhatItCannotRun:
         assert len(wire.bodies) == corrections + 1
         assert all("<invoke" not in m.text for m in state["messages"] if isinstance(m, AIMessage))
         assert ran == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finished model", "streaming model"])
+    @pytest.mark.parametrize("corrections", [0, 2], ids=["no corrections", "two corrections"])
+    @pytest.mark.parametrize(
+        ("reply", "prose", "final"),
+        [
+            (_UNKNOWN, "", _FALLBACK_TEXT),
+            (f"Sure.\n\n{_UNKNOWN}", "Sure.", f"Sure.\n\n{_FALLBACK_TEXT}"),
+            ('Reading.<tool_call>{"name": "read_sto', "Reading.", f"Reading.\n\n{_FALLBACK_TEXT}"),
+        ],
+        ids=["only the call", "prose then the call", "prose then a cut-off tool_call"],
+    )
+    async def test_a_live_stream_carries_the_capped_reply(
+        self, reply: str, prose: str, final: str, corrections: int, streaming: bool
+    ) -> None:
+        """Flips if the capped reply lands only in the saved thread: someone watching live saw "Reading." alone.
+
+        A stream's end content is its tokens summed, so tokens == saved is tokens == end content == saved. The
+        "finished model" is built with ``streaming=False``, so it never streams, even under ``astream_events``.
+        """
+        wire = ChatCompletionsWire(deltas=text_deltas(reply), message={"role": "assistant", "content": reply})
+        model = openai_model(
+            wire, recover_written_tool_calls=True, drop_unpromoted_written_calls=True, streaming=streaming
+        )
+        middleware = WrittenToolCallMiddleware(max_corrections=corrections)
+        agent = create_agent(model=model, tools=[read_note], middleware=[middleware], checkpointer=InMemorySaver())
+
+        tokens: list[str] = []
+        async for event in agent.astream_events({"messages": [HumanMessage(content="go")]}, _CONFIG, version="v2"):
+            if event["event"] == "on_chat_model_stream":
+                tokens.append(str(event["data"]["chunk"].content))
+        saved = (await agent.aget_state(_CONFIG)).values["messages"]
+
+        replies = [m for m in saved if isinstance(m, AIMessage)]
+        assert [m.content for m in replies] == [*([prose] * corrections), final]
+        # a streaming model's replies all streamed, and the cap added only the rest; a model that never streams
+        # showed nothing live, so the capped reply streamed whole
+        assert "".join(tokens) == ("".join(m.text for m in replies) if streaming else final)
+        assert ran == []
+
+    def test_a_sync_stream_carries_it_too(self) -> None:
+        """The sync seam caps and streams the same way. The scripted model streams nothing of its own, so the whole
+        capped reply streams; its reply is one a model cut (the flag set, the markup gone)."""
+        cut = AIMessage(content="Sure.", response_metadata={WRITTEN_CALLS_DROPPED: ["delete_everything"]})
+        agent = _agent(_ScriptedModel(replies=[cut]), WrittenToolCallMiddleware(max_corrections=0))
+
+        tokens = [
+            str(chunk.content)
+            for chunk, _meta in agent.stream(
+                {"messages": [HumanMessage(content="go")]}, _CONFIG, stream_mode="messages"
+            )
+            if isinstance(chunk, AIMessageChunk)
+        ]
+        saved = agent.get_state(_CONFIG).values["messages"]
+
+        assert saved[-1].content == f"Sure.\n\n{_FALLBACK_TEXT}"
+        assert "".join(tokens) == saved[-1].content
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("streaming", [False, True], ids=["finished", "streamed"])

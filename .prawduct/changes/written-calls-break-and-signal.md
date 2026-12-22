@@ -24,6 +24,12 @@ but not flagged. The middleware reads it, and at the cap answers with the reply'
 `TestAModelThatCutsWhatItCannotRun` drives a real `create_agent` over an OpenAI model on a scripted wire, finished and
 streamed, with 0 and 2 corrections, plus the echo staying unflagged.
 
+At the cap the middleware now ends the step in `wrap_model_call`, and streams what the capped reply adds to what
+already streamed through `SaidTextChatModel` (`threetears.langgraph._said_text`), the one-message stand-in
+`ToolLoopBudgetMiddleware` already ran its fallback through, moved there so both use it. Before, a live stream showed
+"Reading." while the thread saved "Reading.\n\n<fallback_text>" (scriob). `test_a_live_stream_carries_the_capped_reply`
+asserts tokens == saved replies, finished and streaming model, 0 and 2 corrections.
+
 `strip_written_tool_calls` also cuts an opening tag the reply ended inside, before its `>`, which it used to leave, and
 closes up a run of three or more CRLF line breaks as it does LF ones. It marks each cut and rejoins the text around it
 once every block is gone: one space inside a line, so `"Reading <call> now."` is `"Reading now."`, not
