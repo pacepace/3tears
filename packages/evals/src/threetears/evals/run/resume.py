@@ -78,6 +78,7 @@ from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.remedies import FIND_JOB, FIND_RUN
 from threetears.evals.kernel.run_pages import RUN_RESULTS_PAGE, iter_run_results
 from threetears.evals.kernel.storage import EvalStorage
+from threetears.evals.kernel.template_content import template_edited_since
 from threetears.evals.run.budget import EvalRunCostCap
 from threetears.evals.run.job_work import start_job_work
 from threetears.evals.run.launch import LaunchGroup, LaunchHost, admit_group, admit_resumed_run
@@ -430,7 +431,7 @@ def _resume_drift(stored: EvalRun, fresh: EvalRun, template: EvalTemplate, profi
             "variation axes, required tools, universal flag or another field a run measures; its name and "
             "description are not)"
         )
-    elif stored.template_digest is None and _edited_since(template, stored):
+    elif stored.template_digest is None and template_edited_since(template, stored):
         differences.append(
             f"template {template.id!r}: edited at {template.updated_at}, after the run was created at "
             f"{stored.created_at}, and the run was stored before runs froze what their template measures, so whether "
@@ -484,11 +485,6 @@ def _case_set_drift(was: Sequence[str], now: Sequence[str]) -> str:
         else "",
     ]
     return "; ".join(part for part in parts if part)
-
-
-def _edited_since(template: EvalTemplate, run: EvalRun) -> bool:
-    """Whether ``template`` was edited after ``run`` was created."""
-    return template.updated_at > run.created_at
 
 
 @dataclass(frozen=True)
@@ -555,7 +551,7 @@ class RunResumption:
                 "launch the template again (run_launch) to measure as things stand now, or restore what moved and call "
                 "job_resume again"
             )
-            if stored.template_digest is None and _edited_since(template, stored):
+            if stored.template_digest is None and template_edited_since(template, stored):
                 remedy += (
                     "; a run stored before runs froze their template's measured content is taken up only while its "
                     "template is unedited since the run was created"
@@ -595,7 +591,8 @@ class RunResumption:
             labels=dict(fresh.subject_snapshot.labels),
             run_labels=list(stored.labels),
             max_cost_usd=fresh.max_cost_usd,
-            template_edited_at=template.updated_at if _edited_since(template, stored) else None,
+            # Any edit, one in nothing measured included: the take-up went ahead past it, so the holding says when.
+            template_edited_at=template.updated_at if template.updated_at > stored.created_at else None,
             goal_check_proof_rules=fresh.goal_check_proof_rules,
         )
         reopened = stored.model_copy(

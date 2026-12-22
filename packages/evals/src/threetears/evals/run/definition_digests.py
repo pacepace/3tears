@@ -7,7 +7,8 @@ or a timestamp, since a reset writes the same content under a new id and revisio
 is not itself content. A field at its default is left out of the pre-image, so a field a later minor adds (default
 None) moves no digest of a record written before it.
 
-- A template, a rubric dim and a judge config digest their declared fields less the record's own (:data:`RECORD_FIELDS`),
+- A template, a rubric dim and a judge config digest their declared fields less the record's own
+  (:data:`~threetears.evals.kernel.template_content.RECORD_FIELDS`),
   a template less how a page prints it too
   (:data:`~threetears.evals.schema.models.TEMPLATE_PRESENTATION_FIELDS`).
 - A judge case digests as the frozen case it is (``JudgeCase.content_digest``), which a stored case already carries
@@ -25,6 +26,7 @@ from collections.abc import Iterable, Sequence
 
 from pydantic import BaseModel
 
+from threetears.evals.kernel.template_content import RECORD_FIELDS, measured_template_digest
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.models import (
     TEMPLATE_PRESENTATION_FIELDS,
@@ -32,22 +34,6 @@ from threetears.evals.schema.models import (
     EvalTemplate,
     JudgeConfig,
     current_revision,
-)
-
-#: The fields that say which record a definition is and how it was written, never what it says: left out of every
-#: definition digest.
-RECORD_FIELDS: frozenset[str] = frozenset(
-    {
-        "id",
-        "doc_type",
-        "schema_version",
-        "schema_minor",
-        "scope_id",
-        "created_at",
-        "updated_at",
-        "revision",
-        "seed_digest",
-    }
 )
 
 
@@ -66,41 +52,6 @@ def template_digest(template: EvalTemplate) -> str:
     (``template_update``), which keeps the template's id, revision and ``updated_at``.
     """
     return canonical_digest({"eval_template": _content(template, leave_out=TEMPLATE_PRESENTATION_FIELDS)})
-
-
-#: The fields of a template that cannot change what a run of it measures, each for its reason; every other field —
-#: one a later build adds included — is measured content (:func:`measured_template_digest`).
-_UNMEASURED_TEMPLATE_FIELDS: frozenset[str] = RECORD_FIELDS | {
-    # The record's own bookkeeping (:data:`RECORD_FIELDS`): which document it is, its scope, its revision number,
-    # what it was seeded from and when it was written. A run names its template by id already.
-    # Its name: what an operator finds it by, never shown to a judge, a simulator or a candidate.
-    "name",
-    # Its description: prose for a reader of the catalogue, read by no judge, simulator or candidate.
-    "description",
-    # Whether it is archived: curation, deciding only whether a new launch is offered.
-    "archived",
-    # How a page prints it (`TEMPLATE_PRESENTATION_FIELDS`): read by no judge, simulator or candidate.
-    *TEMPLATE_PRESENTATION_FIELDS,
-}
-
-
-def measured_template_digest(template: EvalTemplate) -> str:
-    """The digest of what a template says that a run of it measures: every field but
-    :data:`_UNMEASURED_TEMPLATE_FIELDS`, each left out at its default.
-
-    Named by exclusion, so a field a later build adds is measured content unless it is excluded on purpose: the
-    intent every judge call states, the rubric whose descriptions and scoring guides are the judge's prompt, the
-    conversation that drives the simulator, the preconditions, the goal checks and their controls, the world seed,
-    the tool bounds and the kind spec. A run freezes it at launch (``EvalRun.template_digest``), so a take-up can tell
-    an edit that changed the measurement from one that did not.
-
-    :param template: The template as a launch grades it.
-    :return: A sha256 hex digest.
-    """
-    declared = set(type(template).model_fields) - _UNMEASURED_TEMPLATE_FIELDS
-    return canonical_digest(
-        {"measured_template": template.model_dump(mode="json", include=declared, exclude_defaults=True)}
-    )
 
 
 def rubric_dim_digest(dim: CatalogRubricDim) -> str:

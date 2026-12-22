@@ -31,10 +31,13 @@ from threetears.evals.quick.one_call import (
     callable_host,
 )
 from threetears.evals.analysis import campaign_report, summarize_run
+from threetears.evals.analysis.judge_profiles import judged_criteria
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
-from threetears.evals.run import get_result_trace, list_results, list_runs, update_template
+from threetears.evals.kernel import ValidationFailedError
+from threetears.evals.run import SeedCorpus, get_result_trace, list_results, list_runs, reset_definitions
 from threetears.evals.run.authoring import get_template
 from threetears.evals.run.authoring import list_templates
+from threetears.evals.run.lifecycle import rejudge_result
 from threetears.evals.schema import JudgedArtifact, RubricDim, StopReason
 from threetears.evals.testing import RecordedCompletions
 
@@ -115,6 +118,10 @@ class _FakeJudgeClient:
             price_source="scripted rate" if self._priced else None,
             stop_reason=self._stop_reason,
         )
+
+    def answer_with(self, reply: str | None) -> None:
+        """Reply with ``reply`` from here on; ``None`` scores by the answer again."""
+        self._reply = reply
 
     async def aclose(self) -> None:
         self.aclose_calls += 1
@@ -390,23 +397,70 @@ async def test_two_judged_runs_stating_different_intents_each_keep_the_template_
 async def test_a_template_edited_since_the_run_no_longer_says_what_its_judge_read_so_no_intent_is_shown() -> None:
     host = callable_host()
     run = await _summary(CASES, answer, [_judge(_FakeJudgeClient())], host=host)
-    off_loop(
-        update_template,
-        dataclasses.replace(
-            host,
-            template_checks=TemplateChecks(
-                require_known_tools_allowed=lambda _tools: None,
-                refuse_undeclared_world_seed=lambda _template: None,
-                refuse_undeliverable_template=lambda _template: None,
-                kinds={},
-                refuse_inadmissible_template_case=lambda _case: None,
-            ),
-        ),
-        run.template_id or "",
-        SCOPE,
-        {"intent": "Edited after the run."},
-    )
+    stored = off_loop(get_template, host, run.template_id or "", SCOPE)
+    # Straight to the store: `update_template` refuses an edit of what a launched run measured.
+    off_loop(host.storage.save_template, stored.model_copy(update={"intent": "Edited after the run."}))
     assert off_loop(summarize_run, host, run.run_id, SCOPE).intent is None
+
+
+def _authoring(host: EvalHost) -> EvalHost:
+    """``host`` with template checks that admit everything, as a host that authors definitions supplies its own."""
+    return dataclasses.replace(
+        host,
+        template_checks=TemplateChecks(
+            require_known_tools_allowed=lambda _tools: None,
+            refuse_undeclared_world_seed=lambda _template: None,
+            refuse_undeliverable_template=lambda _template: None,
+            kinds={},
+            refuse_inadmissible_template_case=lambda _case: None,
+        ),
+    )
+
+
+@pytest.mark.parametrize("stamped_by_the_reset", [False, True], ids=["reset-now", "reset-by-an-older-build"])
+@pytest.mark.parametrize("digest_recorded", [True, False], ids=["digest-recorded", "before-digests"])
+async def test_a_run_of_a_template_since_reset_is_rejudged_from_the_revision_the_reset_archived(
+    digest_recorded: bool, stamped_by_the_reset: bool
+) -> None:
+    """A reset archives the revision a run was judged against with its content whole, so the run still re-judges and
+    keeps its intent and criteria. A run that froze its template's digest says so whatever the revision's stamp, which
+    a reset by an older build moved; one that froze none has only the stamp to go by."""
+    client = _FakeJudgeClient(reply="no json here")
+    host = _authoring(callable_host(clients=lambda _role, _model, *, temperature=None: client))
+    summary = await _summary(CASES[:1], answer, [_judge(client, rubric={"helpful": "Helps."})], host=host)
+    run = off_loop(host.storage.load_eval_run, summary.run_id, SCOPE)
+    assert run is not None and run.template_digest is not None, "the launch froze what the template measures"
+    if not digest_recorded:
+        run = run.model_copy(update={"template_digest": None})
+        off_loop(host.storage.save_eval_run, run)
+    judged = off_loop(get_template, host, summary.template_id or "", SCOPE)
+
+    corpus = SeedCorpus(scope_id=SCOPE, templates=(judged.model_copy(update={"intent": "Reworded since."}),))
+    off_loop(reset_definitions, host, corpus, [f"eval_template/{judged.name}"], overwrite_customized=True)
+
+    archived = off_loop(host.storage.load_template, judged.id, SCOPE)
+    assert archived is not None and archived.archived and archived.intent == judged.intent
+    left_alone = archived.updated_at == judged.updated_at
+    if stamped_by_the_reset:
+        archived = archived.model_copy(update={"updated_at": "2099-01-01T00:00:00+00:00"})
+        off_loop(host.storage.save_template, archived)
+    client.answer_with(None)
+    (result,) = off_loop(list_results, host.storage, run.id, SCOPE)
+    assert result.judge_error is not None and result.rubric_scores == []
+
+    if stamped_by_the_reset and not digest_recorded:
+        with pytest.raises(ValidationFailedError, match="was edited at"):
+            await rejudge_result(host, result.id, SCOPE)
+        assert off_loop(summarize_run, host, run.id, SCOPE).intent is None
+        return
+    rejudged = await rejudge_result(host, result.id, SCOPE)
+
+    assert [(score.dim, score.score) for score in rejudged.rubric_scores] == [("answer.helpful", 5)]
+    assert _intents_read(client) == {f"**Intent:** {judged.intent}"}, "the intent its first judge read"
+    assert off_loop(summarize_run, host, run.id, SCOPE).intent == judged.intent
+    criteria = judged_criteria([run], {run.id: [rejudged]}, {archived.id: archived})
+    assert criteria and None not in criteria.values(), "its judges' criterion is still known"
+    assert left_alone, "archiving changes no content, so the reset leaves the stamp"
 
 
 async def test_an_unjudged_run_shows_no_intent_since_nothing_that_grades_it_reads_one() -> None:

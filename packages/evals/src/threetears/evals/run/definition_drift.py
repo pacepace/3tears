@@ -1168,7 +1168,9 @@ def _reset_template(
     storage.save_template(written)
     for record in prior:
         if not record.archived:
-            storage.save_template(record.model_copy(update={"archived": True, "updated_at": now}))
+            # Archived with its stamp left alone: its content is whole, and a run stored before runs froze their
+            # template's digest has only the stamp to say whether it still reads what the run was judged against.
+            storage.save_template(record.model_copy(update={"archived": True}))
     reading = survey.readings[key]
     carrying = f", carrying {len(carry)} live case(s)" if carry else ""
     entries = [_entry(reading, written.id, f"revision {revision}{carrying}")]
