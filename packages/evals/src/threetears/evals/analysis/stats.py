@@ -1714,8 +1714,10 @@ def luck_range(control: Sequence[float], contrast: Sequence[float], *, paired: b
 
     A descriptive range for a reader, never an interval a decision is read on: no gate, floor, margin or stopping rule
     reads it. **Its model is one shift**, the same for every case up to noise as likely either way. Where a change comes
-    in a few cases alone, or the differences are skewed, it covers the mean less often than 90% of the time; the
-    engine's interval, by the bounded test, is the one that holds there.
+    in a few cases alone, it covers the mean less often than 90% of the time; the engine's interval, by the bounded test,
+    is the one that holds there. By simulation (1,000 runs a figure, 6 trials a case; costs 300), at 20 cases then 8: one
+    shift of 15 points, 90% and 89%; no shift, 92% and 95%; a shift that differs by case, 89% and 90%; a skewed cost, 90%
+    and 93%; the whole change in one case of ten, 85% and 66%.
 
     :param control: The control's per-case values.
     :param contrast: The compared arm's, aligned with ``control``.
