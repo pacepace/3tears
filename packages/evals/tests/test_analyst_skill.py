@@ -43,7 +43,7 @@ from threetears.evals.kernel.report_doc import (
     ENTRY_CHARS,
     HEADLINE_CHARS,
     LEDE_CHARS,
-    DecisionEntry,
+    TITLE_CHARS,
 )
 
 #: The package's root, and the workspace's: the release builds from the workspace root, whose ignore rules hatchling
@@ -76,7 +76,7 @@ PAGE_ONE_CAPS = {
     "headline": HEADLINE_CHARS,
     "also_tested": ALSO_TESTED_CHARS,
     "entry": ENTRY_CHARS,
-    "title": next(m.max_length for m in DecisionEntry.model_fields["title"].metadata if hasattr(m, "max_length")),
+    "title": TITLE_CHARS,
     "lede": LEDE_CHARS,
     "heading": CLAIM_HEADING_CHARS,
 }

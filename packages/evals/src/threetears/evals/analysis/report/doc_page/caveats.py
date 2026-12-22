@@ -315,7 +315,7 @@ def _confound_fact(
 def _short_label(caveat_ids: Sequence[str], report_input: ReportInput, look: PageLook, *, named_arms: bool) -> str:
     """The runs that lost measurements, counted, with the arms that ran them where the line does not open on those."""
     runs = {caveat_id.partition(":")[2] for caveat_id in caveat_ids}
-    ran = dict.fromkeys(run.arm for run in report_input.caveats.short_runs if run.run in runs and run.arm)
+    ran = dict.fromkeys(run.arm for run in report_input.caveats.short_runs if run.run in runs and run.arm in look.arms)
     arms = f" on {_and_list([look.arm(arm).name for arm in ran])}" if named_arms and ran else ""
     if len(caveat_ids) == 1:
         return CAVEAT_LABELS["short_run"].format(arms=arms)

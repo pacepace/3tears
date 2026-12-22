@@ -444,7 +444,7 @@ _PRINTED = [
     "compare.groups[0].measure",
     "compare.groups[0].rows[0].aspect",
     "compare.groups[0].rows[0].so",
-    "compare.reading",
+    "compare.notes[0]",
     "also_tested",
     "decision[0].title",
     "decision[0].text",
