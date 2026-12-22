@@ -590,7 +590,9 @@ _EVALS_BYTES = "538f6e57a849d0df313966208d23a451391b5f50a3c1a6a8d5125a13527b9334
 #: The editor's and the analyst's moved again when the grammar came to teach what an arm's cost is made of, a cost as a
 #: multiple of the control's, a contrast's likely `range` and its A/A check, and ``contrasts_list`` to list the
 #: exploratory comparisons beside the corrected ones.
-_EDITOR_BYTES = "472408f30d6659e7550fcbba30a103aabfddbdfb62f1371dc43f67eb5ab34889"
+#: The editor's and the analyst's moved again when the grammar came to name a measure recorded and not compared
+#: (``not_compared.<measure>``).
+_EDITOR_BYTES = "270e53962d2dc4e112882a9a99ac1ed0ced47202c4273f92513e5f784b9742b8"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -621,7 +623,7 @@ _ANALYST_ACTIONS_BEFORE = [
 #: Moved again when the grammar and the two contrast actions came to say how likely luck is, and again for
 #: the keys of cost sources, multiples and likely ranges, and a contrast between two arms where neither is the control
 #: (see _EDITOR_BYTES).
-_ANALYST_BYTES = "7631ef1aaef2a5ae29741fbffdee191b7997bebd800c00269a123cbec73aa649"
+_ANALYST_BYTES = "3d6a1b0af8b4e63bea8988410e1f07b59cb3350328d9447892ef387657a4454d"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

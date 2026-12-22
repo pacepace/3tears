@@ -132,6 +132,7 @@ from threetears.evals.analysis.report.doc_page.model import (
 )
 from threetears.evals.analysis.report.parts.model import (
     PageArmsKey,
+    PageSettingText,
     PageChart,
     PageMasthead,
     PageSlot,
@@ -199,6 +200,7 @@ __all__ = [
     "OutcomeBar",
     "OutcomeSegment",
     "PageArmsKey",
+    "PageSettingText",
     "PageChart",
     "PageMasthead",
     "PageSlot",
