@@ -8,6 +8,27 @@ packages (bumped in lock-step).
 
 ## v0.101.0 -- 2026-12-21
 
+### core: a takeover no longer drops an edit saved at a stale trailer's own number
+
+**Fixed.** `OpLogTail` decided "committed" from the `Op-Seq` number alone, with the stale-trailer verdict kept only
+in memory. When an op-log was made again (its stream deleted, numbering from 1) behind a history whose newest
+trailer was `Op-Seq: 1`, the first saved edit was op 1 too. A process taking the repository over read "trailer 1,
+log head 1" as committed, put the folder back as HEAD has it and replayed nothing: the edit was gone, with no
+error, and the sweep committed nothing. In the same process, any commit outside the folder (it moves HEAD) cleared
+the verdict, with the same loss at the next save. Each commit under a tail's folder now also carries
+`Op-Seq-Hash: <digest>`, a digest of the id and bytes of the op its `Op-Seq` names; the trailer counts only while
+the log holds that op at that number, so every process reads the same verdict from git and the log. A log that
+holds later ops but not the one the trailer names raises `GitStoreError` (what is committed cannot be told).
+
+**Consumers:** nothing to change; `Op-Seq` and `committed_seq_from` are unchanged, and a commit gains one trailer
+line. A trailer written before this release (`Op-Seq` alone) still counts as before, stale only when it is ahead
+of the log; until the first commit after the upgrade under that folder takes a saved op, a process restart in that
+window can still lose an edit saved at the stale number, as before. The log must keep the op the newest trailer
+names: `OpLog.replay` refuses a start it purged, so a stream trimmed up to and including that op now raises
+where it used to replay. One commit touching the folders of two pending tails was already refused ("commit them
+apart") when their `Op-Seq` values differed; it is now refused also when the two numbers match, since their
+digests differ.
+
 ### core: a commit listener can tell the sweep's commits from a caller's
 
 **Added.** `CommitResult.swept`: `True` on a commit the git store's own sweep made (saved edits left idle past

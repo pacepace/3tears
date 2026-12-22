@@ -555,6 +555,197 @@ async def test_a_second_desync_after_the_heal_is_found_again(make_repo: Any, git
     assert await three.committed_through(repo) == 5
 
 
+async def committed_by_another_log(
+    make_repo: Any, git_cli: Any, *, op_id: str = "new-1", line: str = "saved", **settings: Any
+) -> tuple[GitRepo, MemoryLog, OpLogTail[dict[str, str]]]:
+    """a repository whose newest trailer under ``stories/one`` (``Op-Seq: 1``) was written with a log since deleted
+    (its op: id ``old-1``, adding ``committed``), and the fresh log that replaced it, holding one saved edit at that
+    same sequence (1), not yet committed."""
+    repo = await seeded(make_repo, git_cli, **settings)
+    old = MemoryLog()
+    one = tail(old)
+    await repo.add_tail(one)
+    await one.save(repo, payload=op("stories/one/scene.md", add="committed"), op_id="old-1")
+    await repo.commit_intent("stories/one", "edit")
+    assert committed_seq_from(last_message(repo)) == 1
+
+    fresh = MemoryLog()  # the stream was deleted and made again: it numbers from 1
+    repo.remove_tail("stories/one")
+    again = tail(fresh)
+    await repo.add_tail(again)
+    saved = await again.save(repo, payload=op("stories/one/scene.md", add=line), op_id=op_id)
+    assert saved.seq == 1  # the same number the stale trailer names
+    return repo, fresh, again
+
+
+@pytest.mark.parametrize(
+    ("op_id", "line"),
+    [("new-1", "saved"), ("old-1", "saved"), ("new-1", "committed")],
+    ids=["another-op", "same-id-other-bytes", "same-bytes-other-id"],
+)
+async def test_a_takeover_keeps_an_edit_saved_at_the_stale_trailers_own_sequence(
+    make_repo: Any, git_cli: Any, layout: Any, op_id: str, line: str
+) -> None:
+    """Flips if a process taking the repository over reads "trailer 1, log head 1" as "op 1 is committed": the edit
+    saved in the fresh log at that sequence is put back as HEAD has it, and nothing ever commits it. An op is the
+    committed one only with the same id and the same bytes."""
+    repo, fresh, _ = await committed_by_another_log(
+        make_repo, git_cli, op_id=op_id, line=line, safety_idle=timedelta(0)
+    )
+    scene = repo.config.work_tree / "stories/one/scene.md"
+    expected = f"start\ncommitted\n{line}\n"
+    assert scene.read_text() == expected
+    await repo.aclose()  # the process stops before any commit
+
+    again = GitRepo(repo.config, layout, nats=None)
+    taking = tail(fresh)
+    await again.add_tail(taking)  # before open: open is the takeover
+    await again.open()
+    try:
+        assert scene.read_text() == expected
+        assert again.pending_paths() == {"stories/one/scene.md"}
+        made = await again.sweep()
+        assert [result.paths for result in made] == [("stories/one/scene.md",)]
+        assert again.git.show("HEAD", "stories/one/scene.md") == expected.encode()
+        assert committed_seq_from(last_message(again)) == 1
+        assert await taking.committed_through(again) == 1  # the new trailer names this log's op: it counts
+        assert await again.sweep() == []
+    finally:
+        await again.aclose()
+
+
+async def test_a_takeover_does_not_replay_an_op_its_trailer_took(make_repo: Any, git_cli: Any, layout: Any) -> None:
+    """Flips if a trailer that does name this log's op is not believed: the committed op would be replayed onto the
+    HEAD that already holds it, and committed twice."""
+    repo = await seeded(make_repo, git_cli)
+    log = MemoryLog()
+    one = tail(log)
+    await repo.add_tail(one)
+    await one.save(repo, payload=op("stories/one/scene.md", add="committed"), op_id="a")
+    await repo.commit_intent("stories/one", "edit")
+    assert "\nOp-Seq-Hash: " in last_message(repo)
+    await one.save(repo, payload=op("stories/one/scene.md", add="saved"), op_id="b")
+    await repo.aclose()
+
+    again = GitRepo(repo.config, layout, nats=None)
+    taking = tail(log)
+    await again.add_tail(taking)
+    await again.open()
+    try:
+        scene = repo.config.work_tree / "stories/one/scene.md"
+        assert scene.read_text() == "start\ncommitted\nsaved\n"  # op 1 once, op 2 replayed
+        assert await taking.committed_through(again) == 1
+        assert [record.op_id for record in await taking.pending_ops(again)] == ["b"]
+        await again.commit_intent("stories/one", "edit")
+        assert again.git.show("HEAD", "stories/one/scene.md") == b"start\ncommitted\nsaved\n"
+        assert committed_seq_from(last_message(again)) == 2
+        assert (await again.commit_intent("stories/one", "edit again")).sha is None
+    finally:
+        await again.aclose()
+
+
+async def test_a_trailer_without_a_digest_still_counts_and_takes_one_at_the_next_commit(
+    make_repo: Any, git_cli: Any
+) -> None:
+    """Flips if a history written before the digest (``Op-Seq`` alone) stops counting: every op it took would be
+    replayed onto a HEAD that holds it. The first commit that takes a saved op writes the checked form."""
+    repo = await seeded(make_repo, git_cli)
+    root = repo.config.work_tree
+    (root / "stories/one/scene.md").write_text("start\na\nb\n")
+    git_cli(root, "commit", "-qam", "edit\n\nOp-Seq: 2")
+    await repo.sync()
+    log = MemoryLog()
+    log.records += [
+        OpRecord(1, op("stories/one/scene.md", add="a"), "a"),
+        OpRecord(2, op("stories/one/scene.md", add="b"), "b"),
+    ]
+    one = tail(log)
+    await repo.add_tail(one)
+    assert await one.committed_through(repo) == 2
+    assert (root / "stories/one/scene.md").read_text() == "start\na\nb\n"
+    assert repo.pending_paths() == set()
+
+    await one.save(repo, payload=op("stories/one/scene.md", add="c"), op_id="c")
+    await repo.commit_intent("stories/one", "edit")
+    assert repo.git.show("HEAD", "stories/one/scene.md") == b"start\na\nb\nc\n"
+    assert committed_seq_from(last_message(repo)) == 3
+    assert "\nOp-Seq-Hash: " in last_message(repo)
+    assert await one.committed_through(repo) == 3
+
+
+async def test_a_trailer_without_a_digest_ahead_of_the_log_stays_stale_until_a_commit_under_the_folder(
+    make_repo: Any, git_cli: Any
+) -> None:
+    """Flips if a stale trailer of the old form (``Op-Seq`` alone, so only its number can be read) counts once the
+    log catches up with it, or once a commit outside the folder moves HEAD: the saved edits would be dropped."""
+    repo = await seeded(make_repo, git_cli)
+    root = repo.config.work_tree
+    (root / "stories/one/scene.md").write_text("start\nold\n")
+    git_cli(root, "commit", "-qam", "edit\n\nOp-Seq: 3")
+    await repo.sync()
+    fresh = MemoryLog()
+    one = tail(fresh)
+    await repo.add_tail(one)
+    for n in range(3):  # the log grows to the stale trailer's own number with no commit under the folder
+        await one.save(repo, payload=op("stories/one/scene.md", add=f"new {n}"), op_id=f"new{n}")
+    assert await one.committed_through(repo) == 0
+    await repo.commit_files({"stories/two/new.md": b"x\n"}, "create")  # HEAD moves; the folder's trailer does not
+    await one.save(repo, payload=op("stories/one/scene.md", add="new 3"), op_id="new3")
+    assert await one.committed_through(repo) == 0
+    lines = b"start\nold\nnew 0\nnew 1\nnew 2\nnew 3\n"
+    assert (root / "stories/one/scene.md").read_bytes() == lines
+
+    await repo.commit_intent("stories/one", "edit")
+    assert repo.git.show("HEAD", "stories/one/scene.md") == lines
+    assert await one.committed_through(repo) == 4
+
+
+async def test_a_commit_with_nothing_saved_keeps_the_digest_of_the_op_it_names(make_repo: Any, git_cli: Any) -> None:
+    """Flips if a commit under the folder that takes no saved op writes its sequence without the digest: the next
+    log to number an op 1 would read that bare trailer as naming its own op."""
+    repo = await seeded(make_repo, git_cli)
+    one = tail(MemoryLog())
+    await repo.add_tail(one)
+    await one.save(repo, payload=op("stories/one/scene.md", add="a"), op_id="a")
+    await repo.commit_intent("stories/one", "edit")
+    await repo.commit_files({"stories/one/other.md": b"x\n"}, "create")  # under the folder, nothing saved
+    assert committed_seq_from(last_message(repo)) == 1
+
+    fresh = MemoryLog()
+    fresh.records.append(OpRecord(1, op("stories/one/scene.md", add="b"), "b"))
+    assert await tail(fresh).committed_through(repo) == 0
+
+
+async def test_a_log_missing_the_op_its_trailer_names_is_refused(make_repo: Any, git_cli: Any) -> None:
+    """Flips if a log that lost the op git's trailer names, while holding later ones, is read as stale (every op
+    replayed onto HEAD again) or as current (an unchecked guess): neither can be told, so the tail says so."""
+    repo = await seeded(make_repo, git_cli)
+    one = tail(MemoryLog())
+    await repo.add_tail(one)
+    await one.save(repo, payload=op("stories/one/scene.md", add="a"), op_id="a")
+    await repo.commit_intent("stories/one", "edit")  # Op-Seq: 1, with its digest
+
+    trimmed = MemoryLog()
+    trimmed.records.append(OpRecord(2, op("stories/one/scene.md", add="b"), "b"))
+    with pytest.raises(GitStoreError, match="no longer holds"):
+        await tail(trimmed).committed_through(repo)
+
+
+async def test_a_commit_elsewhere_does_not_make_the_stale_trailer_count(make_repo: Any, git_cli: Any) -> None:
+    """Flips if a commit outside the folder (it moves HEAD, not the folder's trailer) clears the stale verdict: the
+    fresh log has caught up with the stale number, so the edit saved there would count as committed and the next
+    save, rebuilt from HEAD, would leave it out."""
+    repo, _, one = await committed_by_another_log(make_repo, git_cli)
+    await repo.commit_files({"stories/two/new.md": b"x\n"}, "create")  # HEAD moves; stories/one's trailer does not
+
+    await one.save(repo, payload=op("stories/one/scene.md", add="later"), op_id="new-2")
+    assert await one.committed_through(repo) == 0
+    result = await repo.commit_intent("stories/one", "edit")
+    assert result.paths == ("stories/one/scene.md",)
+    assert repo.git.show("HEAD", "stories/one/scene.md") == b"start\ncommitted\nsaved\nlater\n"
+    assert committed_seq_from(last_message(repo)) == 2
+
+
 def test_moves_cross_the_wire() -> None:
     request = ForwardedRequest(op="commit_files", files={}, moves={"a.md": "b.md"}, message="rename\n")
     assert decode_request(encode_request(request)).moves == {"a.md": "b.md"}

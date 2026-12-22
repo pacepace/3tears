@@ -15,22 +15,34 @@ coordinator. Each commit carries ``Op-Seq: <n>``: every op up to ``n`` is in git
 the tail; after a crash or a writer change they are replayed onto HEAD. The op type and how ops change
 a file stay the product's (``decode``, ``apply``).
 
-One repair is kept from scriob, where it fixed a real incident: when the op-log is younger than git
-(reset, purged, a fresh stream beside a cloned history), the last trailer names a sequence the log never
-reached. That trailer is stale; every op in the log is then uncommitted (committed-through 0), and it
-stays so until HEAD moves, however far the log grows meanwhile. A plain ``trailer > log head``
-comparison would flip once the log caught up with the stale number and drop saved edits silently.
+A sequence alone cannot say whether an op is in git. When the op-log is younger than git (its stream
+deleted and made again, a fresh stream beside a cloned history), the last trailer names a number the new
+log numbers again: ``trailer 1, log head 1`` reads as "op 1 is committed" when op 1 of this log is a
+saved edit no commit has, and a replay from HEAD drops it with no error. So each commit also carries
+``Op-Seq-Hash: <digest>``, a digest of the id and bytes of the op its ``Op-Seq`` names. The trailer counts
+only while the log holds that same op at that number; otherwise it is stale, and every logged op is
+uncommitted (committed-through 0) until a commit under the scope writes a trailer of its own. That is
+decided from git and the log each time, so a process taking the repository over reaches the same verdict
+as the one that saved the edit.
+
+A trailer from before the digest (``Op-Seq`` alone) cannot be checked that way. It is stale only when it
+is ahead of the log, and stays so, in this process, until a newer trailer commit under the scope; it
+becomes the checked form at the first commit that takes a saved op.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar, runtime_checkable
 
 from threetears.observe import get_logger
+
+from threetears.core.backends.git.errors import GitStoreError
 
 if TYPE_CHECKING:
     from threetears.core.backends.git.repo import GitRepo
@@ -45,6 +57,10 @@ OpT = TypeVar("OpT")
 #: the trailer key a commit records its committed-through sequence under.
 DEFAULT_TRAILER: Final[str] = "Op-Seq"
 _TRAILER_KEY: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
+#: what the companion trailer's key adds to the sequence trailer's (``Op-Seq-Hash``).
+_HASH_SUFFIX: Final[str] = "-Hash"
+#: hex digits of the op digest a commit records: 64 bits, against a handful of ops that could share a number.
+_HASH_DIGITS: Final[int] = 16
 
 
 @runtime_checkable
@@ -128,11 +144,55 @@ def committed_seq_from(message: str, trailer: str = DEFAULT_TRAILER) -> int:
     return int(found[-1]) if found else 0
 
 
+def _op_digest(record: OpRecord) -> str:
+    """the digest a commit records of the op its sequence trailer names: its id and its bytes.
+
+    :param record: the op
+    :ptype record: OpRecord
+    :return: hex digits
+    :rtype: str
+    """
+    op_id = record.op_id.encode("utf-8", "surrogatepass")
+    digest = hashlib.sha256(b"%d:" % len(op_id) + op_id + record.payload)
+    return digest.hexdigest()[:_HASH_DIGITS]
+
+
+def _recorded_digest(message: str, key: str) -> str | None:
+    """the op digest a commit message records: its last ``key`` line (none: ``None``).
+
+    :param message: the whole message
+    :ptype message: str
+    :param key: the companion trailer's key
+    :ptype key: str
+    :return: the digest
+    :rtype: str | None
+    """
+    found = re.findall(rf"^{re.escape(key)}:\s*([0-9a-f]+)\s*$", message, flags=re.MULTILINE)
+    return str(found[-1]) if found else None
+
+
+@dataclass(frozen=True, slots=True)
+class _Read:
+    """what git and the log say together: how far git reaches, the op it names there, and the ops after.
+
+    :ivar committed: the committed-through sequence
+    :ivar named: the op at ``committed``, when it was read (a checked trailer); ``None`` otherwise
+    :ivar pending: the logged ops after ``committed``
+    """
+
+    committed: int
+    named: OpRecord | None
+    pending: list[OpRecord]
+
+
 class OpLogTail(Generic[OpT]):
     """the uncommitted ops after the last commit's ``Op-Seq`` trailer, as a :class:`PendingTail`.
 
     Save an edit with :meth:`save` (on the writer: a product forwards its own save there with
     :meth:`GitRepo.serve` / :meth:`GitRepo.forward`); commit with :meth:`GitRepo.commit_intent`.
+
+    The log must keep every op after the newest trailer and the op that trailer names: the committed-through
+    check reads that op back (a :class:`threetears.nats.OpLog` refuses a replay from an op it no longer holds).
 
     :ivar scope: the folder its ops change; ``None`` for the whole repository
     :ivar oplog: the log
@@ -173,41 +233,77 @@ class OpLogTail(Generic[OpT]):
         self.trailer = trailer
         self._decode = decode
         self._apply = apply
-        #: HEAD when a stale trailer was found; committed-through stays 0 until HEAD moves from it
-        self._stale_head: str | None = None
-        #: the sequence the last replay reached, for the next commit's trailer
+        self._hash_key = trailer + _HASH_SUFFIX
+        #: the commit whose trailer was found stale: for a trailer without a digest it stays stale until a newer
+        #: trailer commit under the scope; for one with a digest it only keeps the warning to one per commit
+        self._stale_commit: str | None = None
+        #: the sequence the last replay reached, and the op there, for the next commit's trailers
         self._through: int | None = None
+        self._through_op: OpRecord | None = None
 
     async def committed_through(self, repo: GitRepo) -> int:
         """the last sequence git holds: the newest trailer under the scope, unless it is stale.
 
         :param repo: the repository
         :ptype repo: GitRepo
-        :return: the sequence; 0 when no commit records one, or the one found is ahead of the log
+        :return: the sequence; 0 when no commit records one, or the one found names an op this log does not hold
         :rtype: int
+        :raises GitStoreError: when the log holds ops after the trailer's but not the op it names
+        """
+        return (await self._read(repo)).committed
+
+    async def _read(self, repo: GitRepo) -> _Read:
+        """how far git reaches into this log, and the ops after: the newest trailer under the scope, checked.
+
+        A trailer with a digest counts when the log holds the op it names, at its number; a trailer without one
+        counts unless it is ahead of the log. A stale trailer counts as 0, every logged op uncommitted.
+
+        :param repo: the repository
+        :ptype repo: GitRepo
+        :return: the committed-through sequence, the op there when read, and the ops after it
+        :rtype: _Read
+        :raises GitStoreError: when the log holds ops after the trailer's but not the op it names
         """
         grep = rf"^{self.trailer}:[[:space:]]*[0-9]+"
         found = await asyncio.to_thread(repo.git.last_commit, self.scope, grep=grep)
-        in_git = 0 if found is None else committed_seq_from(found[2], self.trailer)
-        if self._stale_head is not None:
-            head = await asyncio.to_thread(repo.git.head)
-            if head == self._stale_head:
-                return 0
-            self._stale_head = None
+        if found is None:
+            return _Read(0, None, await self.records(0))
+        sha, _, message = found
+        in_git = committed_seq_from(message, self.trailer)
+        if self._stale_commit is not None and self._stale_commit != sha:
+            self._stale_commit = None
             log.info(
-                "git_store.tail.healed: a commit moved HEAD past the stale trailer",
+                "git_store.tail.healed: a commit under the folder wrote a trailer past the stale one",
                 extra={"extra_data": {"key": repo.config.key, "scope": self.scope}},
             )
-        log_head = await self.oplog.last_seq()
-        if in_git > log_head:
-            self._stale_head = await asyncio.to_thread(repo.git.head)
+        if in_git == 0:
+            return _Read(0, None, await self.records(0))
+        recorded = _recorded_digest(message, self._hash_key)
+        if recorded is None:
+            if self._stale_commit == sha:
+                return _Read(0, None, await self.records(0))
+            log_head = await self.oplog.last_seq()
+            if in_git <= log_head:
+                return _Read(in_git, None, await self.records(in_git))
+            why = f"the log's head is {log_head}"
+        else:
+            held = await self.records(in_git - 1)
+            if held and held[0].seq != in_git:
+                raise GitStoreError(
+                    f"{repo.config.key}: git's {self.trailer} trailer under {self.scope!r} names op {in_git}, which "
+                    f"the op-log no longer holds (it starts at {held[0].seq}); what is committed cannot be told"
+                )
+            if held and _op_digest(held[0]) == recorded:
+                return _Read(in_git, held[0], held[1:])
+            why = "another op holds that number" if held else "the log has not reached it"
+        if self._stale_commit != sha:
+            self._stale_commit = sha
             log.warning(
-                "git_store.tail.stale_trailer: git's trailer is ahead of the op-log; every logged op counts as "
-                "uncommitted until the next commit",
-                extra={"extra_data": {"key": repo.config.key, "scope": self.scope, "git": in_git, "log": log_head}},
+                "git_store.tail.stale_trailer: git's trailer names an op this log does not hold; every logged op "
+                "counts as uncommitted until a commit under the folder",
+                extra={"extra_data": {"key": repo.config.key, "scope": self.scope, "git": in_git, "why": why}},
             )
-            return 0
-        return in_git
+        return _Read(0, None, await self.records(0))
 
     async def records(self, after: int) -> list[OpRecord]:
         """the logged ops after sequence ``after``.
@@ -227,7 +323,7 @@ class OpLogTail(Generic[OpT]):
         :return: the records after the committed-through sequence
         :rtype: list[OpRecord]
         """
-        return await self.records(await self.committed_through(repo))
+        return (await self._read(repo)).pending
 
     async def head_seq(self, repo: GitRepo) -> int:
         """the sequence the next op is appended after: the tail's last, else the committed-through one.
@@ -237,23 +333,22 @@ class OpLogTail(Generic[OpT]):
         :return: the sequence
         :rtype: int
         """
-        committed = await self.committed_through(repo)
-        tail = await self.records(committed)
-        return tail[-1].seq if tail else committed
+        read = await self._read(repo)
+        return read.pending[-1].seq if read.pending else read.committed
 
-    async def _materialise(self, repo: GitRepo, committed: int, tail: Sequence[OpRecord]) -> list[str]:
-        """apply ``tail`` onto HEAD and remember how far it reaches.
+    async def _materialise(self, repo: GitRepo, read: _Read, tail: Sequence[OpRecord]) -> list[str]:
+        """apply ``tail`` onto HEAD and remember how far it reaches, and the op there.
 
         :param repo: the repository
         :ptype repo: GitRepo
-        :param committed: the committed-through sequence the tail follows
-        :ptype committed: int
+        :param read: the committed-through point the tail follows
+        :ptype read: _Read
         :param tail: the records
         :ptype tail: Sequence[OpRecord]
         :return: the paths written
         :rtype: list[str]
         """
-        self._through = tail[-1].seq if tail else committed
+        self._through, self._through_op = (tail[-1].seq, tail[-1]) if tail else (read.committed, read.named)
         if not tail:
             return []
         return list(await self._apply(repo, [self._decode(record.payload) for record in tail]))
@@ -266,22 +361,31 @@ class OpLogTail(Generic[OpT]):
         :return: the paths written
         :rtype: list[str]
         """
-        committed = await self.committed_through(repo)
-        return await self._materialise(repo, committed, await self.records(committed))
+        read = await self._read(repo)
+        return await self._materialise(repo, read, read.pending)
 
     async def trailers(self, repo: GitRepo) -> dict[str, str]:
-        """``{trailer: <the sequence the last replay reached>}``, for the commit that takes it.
+        """``{trailer: <the sequence the last replay reached>, trailer-Hash: <its op's digest>}``, for the commit
+        that takes it.
 
-        Every commit under the scope carries it, an empty tail's too, so the newest trailer always says
-        how far git reaches.
+        Every commit under the scope carries the sequence, an empty tail's too, so the newest trailer always says
+        how far git reaches. The digest of that op's id and bytes rides along whenever the op there is known, so a
+        later reader can tell this log's op at that number from another log's; at 0 there is none.
 
         :param repo: the repository
         :ptype repo: GitRepo
-        :return: the trailer
+        :return: the trailers
         :rtype: dict[str, str]
         """
-        through = self._through if self._through is not None else await self.committed_through(repo)
-        return {self.trailer: str(through)}
+        if self._through is None:
+            read = await self._read(repo)
+            through, op = read.committed, read.named
+        else:
+            through, op = self._through, self._through_op
+        trailers = {self.trailer: str(through)}
+        if op is not None:
+            trailers[self._hash_key] = _op_digest(op)
+        return trailers
 
     async def save(
         self,
@@ -315,15 +419,15 @@ class OpLogTail(Generic[OpT]):
         :raises NotTheWriterError: when this process isn't the writer
         """
         async with repo.pending(self.scope) as pending:
-            committed = await self.committed_through(repo)
-            prior = await self.records(committed)
+            read = await self._read(repo)
+            prior = read.pending
             if check is not None:
                 verdict = check([self._decode(record.payload) for record in prior], self._decode(payload))
                 if inspect.isawaitable(verdict):
                     await verdict
             expected = expected_last_seq
             if expected is None:
-                expected = prior[-1].seq if prior else committed
+                expected = prior[-1].seq if prior else read.committed
             result = await self.oplog.append(payload=payload, op_id=op_id, expected_last_seq=expected)
-            pending.wrote(await self._materialise(repo, committed, await self.records(committed)))
+            pending.wrote(await self._materialise(repo, read, await self.records(read.committed)))
         return result

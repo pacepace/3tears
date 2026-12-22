@@ -94,11 +94,14 @@ async with repo.change("aria: bank 3 keepers") as cs:   # ONE commit
   tail = OpLogTail(oplog, scope="stories/one", decode=decode_op, apply=rebuild_from_head)
   await repo.add_tail(tail)
   await tail.save(repo, payload=op_bytes, op_id=op_id)        # on the writer: logged + written, no commit
-  await repo.commit_intent("stories/one", "edit")              # one commit, trailer "Op-Seq: <n>"
+  await repo.commit_intent("stories/one", "edit")              # one commit, trailers "Op-Seq: <n>", "Op-Seq-Hash: <digest>"
   ```
 
   The ops after the folder's newest `Op-Seq` trailer are uncommitted; a new writer rebuilds them on
-  HEAD, so a pod that dies before the commit loses nothing.
+  HEAD, so a pod that dies before the commit loses nothing. `Op-Seq-Hash` is a digest of the id and
+  bytes of the op `<n>` names: the trailer counts only while the log holds that op at that number, so
+  a log made again (its stream deleted, numbering from 1) never reads as already committed. Keep the
+  op the newest trailer names in the log, with every op after it.
 
 Two things to get right when wiring it:
 
