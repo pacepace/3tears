@@ -20,13 +20,22 @@ asked again.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from typing import Final
+from urllib.parse import urlsplit
 
 from threetears.interfaces.negotiation.loop import LearnedSettings
 from threetears.interfaces.negotiation.settings import SettingFacts
 
-__all__ = ["DeclaredFacts", "declared_facts", "request_facts", "set_declared_facts_source", "shared_learned_settings"]
+__all__ = [
+    "DeclaredFacts",
+    "declared_facts",
+    "endpoint_provider",
+    "request_facts",
+    "set_declared_facts_source",
+    "shared_learned_settings",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +69,26 @@ _SHARED = LearnedSettings(
 _LOCK = threading.Lock()
 #: The registered source, rebound whole under the lock.
 _SOURCE: DeclaredFactsSource = _nothing_declared
+
+
+#: Each provider's own API host, whose models are kept under the provider's plain name.
+_HOMES: Final[Mapping[str, str]] = {"anthropic": "api.anthropic.com", "openai": "api.openai.com"}
+
+
+def endpoint_provider(provider: str, url: str | None) -> str:
+    """The key an endpoint's facts are kept under: ``provider`` on the provider's own API (or with no URL, the SDK's
+    default), else ``<provider>@<host>``, so a gateway's refusals never rewrite what is sent to the provider, nor the
+    reverse, and what a provider publishes applies to its own API only.
+
+    :param provider: The provider (``anthropic``, ``openai``; any other is keyed by host whenever a URL is given).
+    :ptype provider: str
+    :param url: The endpoint's base URL or a request's URL, or ``None``.
+    :ptype url: str | None
+    :return: The key.
+    :rtype: str
+    """
+    host = urlsplit(url).hostname if url else None
+    return provider if host in (None, _HOMES.get(provider)) else f"{provider}@{host}"
 
 
 def shared_learned_settings() -> LearnedSettings:

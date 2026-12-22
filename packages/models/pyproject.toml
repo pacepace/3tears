@@ -31,7 +31,9 @@ dependencies = [
     # answers successfully with a degenerate shape.
     "jsonschema>=4.26",
     "langchain-anthropic>=1.4",
-    "langchain-openai>=1.1",
+    # 1.6.7: the release the request negotiation's builds of ChatOpenAI's default HTTP clients are verified against
+    # (providers/_langchain_openai_internals.py calls its private client builders, recorded with that version).
+    "langchain-openai>=1.6.7",
     # imported directly, not just transitive-via-langchain-openai: the key pool's classifier reads the
     # SDK's error types. 3.26 is the release that is verified against.
     "openai>=3.26",

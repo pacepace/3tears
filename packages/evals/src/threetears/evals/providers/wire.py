@@ -617,7 +617,7 @@ _TURN_STOPS: Final[Mapping[str, TurnStopReason]] = {
 }
 
 
-def turn_settings_refusal(provider: Provider, model: str, sent: WireSettings) -> str | None:
+def turn_settings_refusal(provider: str, model: str, sent: WireSettings) -> str | None:
     """Why a model built with ``sent`` sends no tool turn, or ``None`` when it can send one.
 
     A tool turn sends no temperature (thinking takes none) and negotiates no setting, so a thinking budget on a model
@@ -628,8 +628,9 @@ def turn_settings_refusal(provider: Provider, model: str, sent: WireSettings) ->
     setting as given, and the provider's 400, if it refuses it, reaches the caller as a
     :class:`~threetears.evals.providers.ProviderError` that is not resent.
 
-    :param provider: The provider the turn goes to.
-    :ptype provider: Provider
+    :param provider: The key the model's facts are kept under
+        (:func:`threetears.interfaces.negotiation.endpoint_provider`).
+    :ptype provider: str
     :param model: The model id.
     :ptype model: str
     :param sent: The model's settings.

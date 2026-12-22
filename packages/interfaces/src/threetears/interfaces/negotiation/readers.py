@@ -74,7 +74,10 @@ _ESSENTIAL_PARAMETERS: Final = frozenset(
         "stream",
         "max_tokens",
         "max_completion_tokens",
+        "max_output_tokens",
         "response_format",
+        "text",
+        "instructions",
         "output_config",
         "thinking",
         "reasoning",
@@ -102,6 +105,9 @@ _ANTHROPIC_EFFORT_LIST: Final = re.compile(r"\beffort: input should be (?P<value
 #: Anthropic's refusal of an output cap above the model's own, which it names: ``max_tokens: 64001 > 64000, which is
 #: the maximum allowed number of output tokens for claude-...``.
 _ANTHROPIC_CAP: Final = re.compile(r"\bmax_tokens: \d+ > (?P<limit>\d+), which is the maximum allowed", re.IGNORECASE)
+
+#: The parameters an OpenAI request names its output cap by: chat completions' two, and the Responses API's.
+_OPENAI_CAP_PARAMETERS: Final = frozenset({"max_tokens", "max_completion_tokens", "max_output_tokens"})
 
 #: OpenAI's refusal of an output cap above the model's own, arriving with ``param`` naming the cap: ``max_tokens is
 #: too large: 200000. This model supports at most 128000 completion tokens, whereas you provided 200000.``
@@ -277,6 +283,10 @@ def read_openai_refusal(status: int, body: object) -> SettingRefusal | None:
     with such a code that a client may drop is that parameter refused (``parameter``). Read by ``param`` and ``code``,
     never by the message, except that list and that number.
 
+    The Responses API answers in the same envelope (the SDK reads one ``{"error": {...}}`` for every path,
+    ``openai._client.OpenAI._make_status_error``), naming its own parameters: ``reasoning.effort`` is read as
+    ``reasoning_effort``, ``text.format`` as ``response_format`` and ``max_output_tokens`` as an output cap.
+
     :param status: The HTTP status (``openai.APIStatusError.status_code``).
     :ptype status: int
     :param body: The JSON body, parsed or as text: ``{"error": {...}}`` as it arrives, or the inner error object an
@@ -292,15 +302,17 @@ def read_openai_refusal(status: int, body: object) -> SettingRefusal | None:
     message = _message(error) or f"{code}: {param}"
     if param == "temperature" and code in _OPENAI_NOT_TAKEN_CODES:
         return SettingRefusal("temperature", message)
-    if param == "reasoning_effort" and code in _OPENAI_NOT_TAKEN_CODES:
+    if param in ("reasoning_effort", "reasoning.effort") and code in _OPENAI_NOT_TAKEN_CODES:
         if code == "unsupported_parameter":
             return SettingRefusal("effort", message)
         listed = _SUPPORTED_VALUES.search(message)
         accepted = _listed_words(listed.group("values")) if listed else ()
         return SettingRefusal("effort_word", message, accepted=accepted or None)
-    if param == "response_format" and (code in _OPENAI_NOT_TAKEN_CODES or "not supported" in message.lower()):
+    if param in ("response_format", "text.format") and (
+        code in _OPENAI_NOT_TAKEN_CODES or "not supported" in message.lower()
+    ):
         return SettingRefusal("format", message)
-    if param in ("max_tokens", "max_completion_tokens") and (capped := _OPENAI_CAP.search(message)) is not None:
+    if param in _OPENAI_CAP_PARAMETERS and (capped := _OPENAI_CAP.search(message)) is not None:
         return SettingRefusal("max_tokens", message, limit=int(capped["limit"]))
     if param == "tool_choice" and (code in _OPENAI_NOT_TAKEN_CODES or "not supported" in message.lower()):
         return SettingRefusal("tool_choice", message)

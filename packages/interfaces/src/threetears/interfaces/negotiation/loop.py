@@ -19,6 +19,7 @@ import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import assert_never
 
 from threetears.interfaces.negotiation.answers import MAX_RESENDS, Answering, Carried
 from threetears.interfaces.negotiation.refusals import SettingRefusal
@@ -47,8 +48,9 @@ class LearnedSettings:
     client of its own keeps one per process or per client factory, as it chooses. **A
     learned fact lasts for the store's life**, which is the process, or the factory that keeps it: nothing expires
     it, except :meth:`forget`. Not persisted: a provider may start accepting
-    a setting, and each completion already records what its request carried. A refusal wins over what the caller
-    declared of the model, and a contradiction is logged as the declaration's error.
+    a setting, and each completion already records what its request carried. A refusal wins over what the provider
+    published of the model; a deployment's override wins over both. A lesson nothing declared is logged at INFO, and
+    one that contradicts a declaration (the override or the published facts) at WARNING, as the declaration's error.
 
     Only what a served request proved is kept (:func:`negotiate` decides which refusals those are), and never a
     router's refusal to place an enforced request (``enforcement``): a 404 can be an outage, so each call starts
@@ -76,7 +78,7 @@ class LearnedSettings:
         :ptype declared_by: str
         :param contradiction: What the log says when a refusal contradicts a declared fact: where to correct it.
         :ptype contradiction: str
-        :param logger: Where a learned fact's WARNING goes; ``None`` for this module's own logger.
+        :param logger: Where a learned fact's log line goes; ``None`` for this module's own logger.
         :ptype logger: logging.Logger | None
         """
         self._client = client
@@ -242,6 +244,7 @@ async def negotiate[R, W: WireSettings](
     read_refusal: Callable[[Exception], SettingRefusal | None],
     learned: LearnedSettings,
     declared: SettingFacts | None = None,
+    override: SettingFacts | None = None,
 ) -> Negotiated[R]:
     """Send the closest settings the model is known to take; on a recognised refusal, learn it and send again.
 
@@ -272,14 +275,17 @@ async def negotiate[R, W: WireSettings](
       answered and learned as a refusal beside reasoning only: a call that does not reason still sends one.
 
     **What is learned.** Once a request is served, what it proved is kept in ``learned`` for the store's life (the
-    process, or the factory that keeps it) and logged once at WARNING: every refusal it answered, except
+    process, or the factory that keeps it) and logged once (at INFO, or at WARNING where it contradicts what was
+    declared): every refusal it answered, except
     enforcement, which is never kept (a 404 can be an outage, and a client must not stay unenforced for life), and
     except a temperature dropped for a 404, which is kept only when the request that dropped it alone was the one
     served.
 
     **What propagates.** Anything ``read_refusal`` does not read as a refusal, a refusal of a setting the request
     did not carry or the call already answered, one that would teach nothing new, and the one after the
-    :data:`MAX_RESENDS`-th resend, is raised as ``send`` raised it, and nothing is learned from the call.
+    :data:`MAX_RESENDS`-th resend, is raised as ``send`` raised it. When what is raised is a refusal the reader
+    recognised, what the call's earlier resends proved is kept first (the provider refused something else once each
+    was gone), so a model refusing more settings than one call answers is sent right within a few calls.
 
     :param asked: What the client was asked for, ``strict_output`` being this call's own enforcement.
     :ptype asked: W
@@ -302,15 +308,19 @@ async def negotiate[R, W: WireSettings](
         catalogue through :func:`~threetears.interfaces.negotiation.facts_from_router_catalogue`), below what was
         learned; ``None`` for nothing.
     :ptype declared: SettingFacts | None
+    :param override: A deployment's override of the model, above what was learned (the order
+        :func:`~threetears.interfaces.negotiation.request_facts` reads in); ``None`` for none.
+    :ptype override: SettingFacts | None
     :return: The reply, with the settings the served request carried.
     :rtype: Negotiated[R]
     :raises Exception: What ``send`` raised, unchanged, for a failure the loop does not answer.
     """
     known = declared if declared is not None else SettingFacts()
+    above = override if override is not None else SettingFacts()
     key = provider if provider is not None else provider_family
     answering = Answering()
     while True:
-        facts = learned.facts(key, model).over(known)
+        facts = above.over(learned.facts(key, model)).over(known)
         for refusal in answering.refusals:
             facts = refusal.teach(facts)
         wire, notes = closest_settings(asked, facts, provider_family)
@@ -323,13 +333,16 @@ async def negotiate[R, W: WireSettings](
                 reasons=reasons(wire.reasoning_effort, wire.reasoning_max_tokens),
                 effort_word=wire.reasoning_effort,
             )
-            step = answering.answer(read_refusal(exc), carried)
+            read = read_refusal(exc)
+            step = answering.answer(read, carried)
             if step is None or not _carried(step[0], wire, facts, provider_family) or step[0].teach(facts) == facts:
+                if proved := answering.proved_before(read):
+                    learned.learn(key, model, proved, declared=above.over(known), sent=wire)
                 raise
             answering = step[1]
             continue
         if proved := answering.proved():
-            learned.learn(key, model, proved, declared=known, sent=wire)
+            learned.learn(key, model, proved, declared=above.over(known), sent=wire)
         return Negotiated(reply=reply, wire=wire, notes=notes, refusals=answering.refusals)
 
 
@@ -358,3 +371,5 @@ def _carried(refusal: SettingRefusal, wire: WireSettings, facts: SettingFacts, f
         case "tool_choice" | "parameter" | "thinking_binding":
             # Settings a body carries and these settings never do: a request built from them did not carry one.
             return False
+        case _:
+            assert_never(refusal.setting)

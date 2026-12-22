@@ -923,7 +923,7 @@ Request negotiation: a client that never fails a request because a model lacks a
 - **`facts_from_router_catalogue`** · *host contract* · function · The facts a router's catalogue row states of a model: each parameter it does not list, as not taken.
   <br>`facts_from_router_catalogue(supported_parameters: Collection[str] | None) -> SettingFacts`
 - **`negotiate`** · *host contract* · async function · Send the closest settings the model is known to take; on a recognised refusal, learn it and send again.
-  <br>`negotiate(asked: WireSettings, *, provider_family: ProviderFamily, model: str, provider: str | None = None, send: Callable[[WireSettings, SettingFacts], Awaitable[R]], read_refusal: Callable[[Exception], SettingRefusal | None], learned: LearnedSettings, declared: SettingFacts | None = None) -> Negotiated[R]`
+  <br>`negotiate(asked: WireSettings, *, provider_family: ProviderFamily, model: str, provider: str | None = None, send: Callable[[WireSettings, SettingFacts], Awaitable[R]], read_refusal: Callable[[Exception], SettingRefusal | None], learned: LearnedSettings, declared: SettingFacts | None = None, override: SettingFacts | None = None) -> Negotiated[R]`
 - **`read_anthropic_refusal`** · *host contract* · function · Whether Anthropic's answer refuses a request for a setting it carried, which, and in what words.
   <br>`read_anthropic_refusal(status: int, body: object) -> SettingRefusal | None`
 - **`read_openai_refusal`** · *host contract* · function · Whether OpenAI's answer refuses a request for a setting it carried, which, and in what words.

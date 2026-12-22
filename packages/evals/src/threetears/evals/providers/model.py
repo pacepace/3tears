@@ -64,7 +64,7 @@ from threetears.evals.providers.wire import (
     turn_settings_refusal,
 )
 from threetears.evals.run import JUDGE_REQUEST_SETTINGS, SIMULATOR_REQUEST_SETTINGS
-from threetears.interfaces.negotiation import request_facts
+from threetears.interfaces.negotiation import declared_facts, endpoint_provider, shared_learned_settings
 from threetears.evals.schema import (
     BoundCompletionClient,
     ClientRequestSettings,
@@ -439,6 +439,9 @@ class _Live:
         self._keys = keys
         self._url = (base_url or BASE_URLS[provider]).rstrip("/")
         self._direct_openai = provider == "openai" and base_url is None
+        #: The key the model's request facts are kept under: the provider on its own API, else per endpoint host, as
+        #: every chat model ``threetears.models`` builds keys them.
+        self._facts_key = endpoint_provider(provider, base_url)
         self._asked = asked
         self._catalogue = catalogue
         #: Where a call no pricer answers rates for is priced and bounded: the default's catalogue route.
@@ -464,7 +467,7 @@ class _Live:
 
     def turn_refusal(self) -> str | None:
         """Why the model's settings send no tool turn (:func:`turn_settings_refusal`), or ``None``."""
-        return turn_settings_refusal(self.provider, self.model_name, self._asked)
+        return turn_settings_refusal(self._facts_key, self.model_name, self._asked)
 
     def http_client(self) -> httpx.AsyncClient:
         """The client it sends through: the one handed in, else the one it opens, once, and :meth:`aclose` closes."""
@@ -519,14 +522,26 @@ class _Live:
             return made.read
         return await self._catalogue.read(timeout=self._catalogue_fetch_timeout)
 
+    def _layers(self) -> tuple[SettingFacts, SettingFacts]:
+        """What is known of the model before a call, as the override above what is learned and what lies below it.
+
+        The order every client of the family reads in (``threetears.interfaces.negotiation.request_facts``): a
+        deployment's override, then what refusals taught (this catalogue's store, which the negotiation reads itself,
+        then the process's), then what the provider published, then this catalogue's router row. Read at each call,
+        on purpose: a lesson another client of the process learned, or a refreshed published list, applies from the
+        next call, and each completion records the settings it sent (``sent_settings``), never a table of ours.
+        """
+        declared = declared_facts(self._facts_key, self.model_name)
+        below = shared_learned_settings().facts(self._facts_key, self.model_name).over(declared.published)
+        if self.provider == "openrouter":
+            listed = facts_from_router_catalogue(self._catalogue.supported_parameters(self.model_name))
+            cap = SettingFacts(max_output_tokens=self._catalogue.max_output_tokens(self.model_name))
+            below = below.over(listed).over(cap)
+        return declared.override, below
+
     def _declared(self) -> SettingFacts:
-        # What the provider published of the model and what its refusals taught the process, never a table of ours.
-        facts = request_facts(self.provider, self.model_name)
-        if self.provider != "openrouter":
-            return facts
-        listed = facts_from_router_catalogue(self._catalogue.supported_parameters(self.model_name))
-        cap = SettingFacts(max_output_tokens=self._catalogue.max_output_tokens(self.model_name))
-        return facts.over(listed).over(cap)
+        override, below = self._layers()
+        return override.over(below)
 
     def _json_mode(self) -> bool:
         listed = self._catalogue.supported_parameters(self.model_name)
@@ -752,7 +767,7 @@ class _Live:
     ) -> Completion:  # Any: a JSON directive
         directive = directive_of(response_format)
         read = await self._read_for_call()
-        declared = self._declared()
+        override, declared = self._layers()
         asked = replace(self._asked, strict_output=directive.asks_strict(self.provider))
         refused: list[tuple[dict[str, Any], ProviderError]] = []  # Any: a JSON body
         resent: list[str] = []
@@ -782,12 +797,13 @@ class _Live:
         negotiated = await negotiate(
             asked,
             provider_family=FAMILIES[self.provider],
-            provider=self.provider,
+            provider=self._facts_key,
             model=self.model_name,
             send=send,
             read_refusal=lambda exc: exc.refusal() if isinstance(exc, ProviderError) else None,
             learned=self._catalogue.learned,
             declared=declared,
+            override=override,
         )
         self._log_moves(negotiated.notes)
         status, body = negotiated.reply
@@ -1180,7 +1196,7 @@ class Model:
         self._turns_replay = False
         if self.turn_recording is not None:
             self._refuse_turns_off_anthropic()
-            if (refused := turn_settings_refusal(self.provider, id, asked)) is not None:
+            if (refused := turn_settings_refusal(endpoint_provider(self.provider, base_url), id, asked)) is not None:
                 raise ValueError(refused)
             # A turn recording that exists is only ever replayed, whatever RECORD says: it is never recorded again.
             if self.turn_recording.exists():

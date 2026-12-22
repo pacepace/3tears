@@ -9,7 +9,7 @@ one per common wire), and the negotiation loop (or a body negotiation) decides w
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Literal, assert_never
 
 from threetears.interfaces.negotiation.settings import SettingFacts
 
@@ -120,7 +120,9 @@ class SettingRefusal:
             if self.behavior is None:
                 return facts
             return replace(facts, thinking_binding=self.behavior, thinking_binding_beta=self.beta)
-        return replace(facts, enforcement=False)
+        if self.setting == "enforcement":
+            return replace(facts, enforcement=False)
+        assert_never(self.setting)
 
     @property
     def label(self) -> str:

@@ -1282,3 +1282,52 @@ def test_a_file_this_run_created_is_never_read_as_an_earlier_run_s(tmp_path: Pat
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "2", "the second model kept the first's line: the file is this run's"
+
+
+async def test_an_openai_compatible_endpoint_reads_its_own_request_facts_not_openai_s() -> None:
+    """The client keys a base_url's model per host, as every chat model ``threetears.models`` builds does: what is
+    declared of a model on OpenAI's own API says nothing of the same id on a gateway."""
+    from threetears.interfaces.negotiation import DeclaredFacts, SettingFacts, set_declared_facts_source
+
+    no_temperature = DeclaredFacts(published=SettingFacts(accepts_temperature=False))
+    before = set_declared_facts_source(
+        lambda provider, model_id: (
+            no_temperature if (provider, model_id) == ("openai", "keyed-m") else before(provider, model_id)
+        )
+    )
+    try:
+        gateway, direct = Scripted(chat()), Scripted(chat())
+        await model("keyed-m", gateway, base_url="https://gw.example/v1", temperature=0.3).generate(system="", user="x")
+        await model("keyed-m", direct, provider="openai", temperature=0.3).generate(system="", user="x")
+    finally:
+        set_declared_facts_source(before)
+
+    assert gateway.sent[0][2]["temperature"] == 0.3, "the gateway is told only what was declared of it"
+    assert "temperature" not in direct.sent[0][2], "OpenAI's own API is told what was declared of it"
+
+
+async def test_a_deployment_s_override_reaches_what_generate_sends_over_what_was_published() -> None:
+    """The client reads in the family's order: a deployment's override over what refusals taught over what the
+    provider published. Published says no temperature; the override says one is taken; the request carries it."""
+    from threetears.interfaces.negotiation import DeclaredFacts, SettingFacts, set_declared_facts_source
+
+    declared = {
+        "overridden-m": DeclaredFacts(
+            override=SettingFacts(accepts_temperature=True), published=SettingFacts(accepts_temperature=False)
+        ),
+        "published-m": DeclaredFacts(published=SettingFacts(accepts_temperature=False)),
+    }
+    before = set_declared_facts_source(
+        lambda provider, model_id: (
+            declared[model_id] if provider == "openai" and model_id in declared else before(provider, model_id)
+        )
+    )
+    try:
+        overridden, published = Scripted(chat()), Scripted(chat())
+        await model("overridden-m", overridden, provider="openai", temperature=0.3).generate(system="", user="x")
+        await model("published-m", published, provider="openai", temperature=0.3).generate(system="", user="x")
+    finally:
+        set_declared_facts_source(before)
+
+    assert overridden.sent[0][2]["temperature"] == 0.3, "the override wins over the published fact"
+    assert "temperature" not in published.sent[0][2], "with no override, the published fact holds"

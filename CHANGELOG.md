@@ -11,7 +11,7 @@ packages (bumped in lock-step).
 ### models, interfaces, evals: every chat model sends what the model takes, learned from the provider
 
 **Added.** Every chat model `threetears.models` builds over HTTP (Anthropic with an API key, OpenAI and compatible
-endpoints, OpenRouter) sends each request body as the model takes it, and answers a refusal it recognises with one
+endpoints, chat completions and the Responses API alike, OpenRouter) sends each request body as the model takes it, and answers a refusal it recognises with one
 resend per setting. No model is named anywhere: the facts come from what the provider publishes and what its 400s
 say, kept per (provider, endpoint, model) for the process. A forced tool call goes as `auto`, thinking disabled goes
 as adaptive on a model that cannot turn it off, a refused sampling parameter (`top_p`, `top_k`, `seed`, or any the
@@ -23,10 +23,13 @@ left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Own
 
 - One read of what is known of a model: `threetears.models.request_facts(provider, model)` (the same function as
   `threetears.interfaces.negotiation.request_facts`, which the evals client reads). Highest first: a deployment's
-  `CapabilityOverride`, what refusals taught this process, what the provider published, the static row.
+  `CapabilityOverride`, what refusals taught this process, what the provider published. A static capability row
+  decides nothing a request carries, its `max_output_tokens` included: it describes the model for whoever reads the
+  registry. The evals client and every chat model read in this one order.
 - interfaces: the negotiation moved here from `threetears.evals.negotiation`, stdlib only, and gained
   `BodyNegotiation`, `PreparedBody`, `closest_effort`, `request_facts`, `declared_facts`, `DeclaredFacts`,
-  `set_declared_facts_source` (which `threetears.models` sets on import), `shared_learned_settings`,
+  `set_declared_facts_source` (which `threetears.models` sets on import, over any source set before it),
+  `endpoint_provider`, `shared_learned_settings`, `negotiate(..., override=)`,
   `LearnedSettings.forget`, the `tool_choice`, `parameter` and `thinking_binding` refusals and their readers in the
   Anthropic, OpenAI and router shapes, and `SettingFacts.refused_parameters`, `forced_tool_choice`,
   `thinking_binding`, `thinking_binding_beta`.
@@ -35,13 +38,21 @@ left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Own
   the model's `max_output_tokens`.
 - models: a learned fact lasts for the process. A host clears one with
   `threetears.interfaces.negotiation.shared_learned_settings().forget(provider, model)`. Learning a fact nothing
-  declared logs at INFO; a refusal that contradicts a declared or published fact logs at WARNING.
+  declared logs at INFO; a refusal that contradicts a deployment's override or a published fact logs at WARNING.
+  A router catalogue states only what no endpoint takes, so a refusal of a parameter it lists logs at INFO. A call
+  that reaches `MAX_RESENDS` (4) keeps what its resends proved before the refusal is raised, so a model refusing more
+  settings than one call answers is sent right within a few calls.
 - models: each endpoint keeps its own facts. A model on Anthropic's or OpenAI's own API is keyed `anthropic` /
   `openai`; on any other base URL, `anthropic@<host>` / `openai@<host>`, and what a provider publishes applies to its
   own API only.
 - models: a Claude model built with no `max_tokens` takes the model's published or learned output cap instead of
-  `ChatAnthropic`'s 4,096 fallback, at build time and at each request that names no cap. A cap passed at build, bound,
-  or passed with the call is the caller's.
+  `ChatAnthropic`'s value (its model profile's cap, or 4,096 for a model it has no profile of), at build time and at
+  each request that names no cap. A cap passed at build, bound, or passed with the call is the caller's.
+- models: the Anthropic rows' `max_output_tokens` are langchain-anthropic 1.7.5's profile caps: 64,000 for
+  `claude-haiku-4-5-20251001` (was 8,192), 128,000 for `claude-opus-4-8`, `claude-sonnet-5` and `claude-sonnet-4-6`
+  (were 64,000). A test holds every Anthropic row with a profile to it.
+- models: the request-facts module is `threetears.models.provider_facts` (`threetears.models.request_facts` is the
+  function). langchain-openai's floor is 1.6.7, the release its private client builders are verified against.
 - models: no static row states `accepts_temperature`, `reasoning_*` or `structured_output` any more (the Anthropic,
   OpenAI and OpenRouter rows all carried some), and `deepseek/deepseek-v4-flash` lost its guessed 8,192 output cap,
   which OpenRouter does not publish. Prices, context windows and the other facts stay.
@@ -61,15 +72,28 @@ left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Own
 - Read `threetears.models.request_facts(provider, model)` before forcing a tool call: when `forced_tool_choice` is
   `False` the model takes none, and a forced call is sent as `auto`.
 - Know what is sent unnegotiated: an OpenAI model's own `http_client` / `http_async_client` that carries an auth of
-  its own, and every Claude CLI subscription model.
+  its own, and every Claude CLI subscription model. OpenAI's Responses API is negotiated (`max_output_tokens`,
+  `reasoning.effort`, `text.format`, `tool_choice`, `temperature`, `top_p` and the other top-level parameters); a
+  Responses request that continues a stored one (`previous_response_id`) is negotiated on what it sends, not on what
+  the stored response carried.
+- An evals host without `threetears.models` registers a declared-facts source of its own
+  (`threetears.interfaces.negotiation.set_declared_facts_source`), or knows nothing of a model before its first
+  refusal; its tool turns negotiate nothing, so a setting the model refuses there comes back as the provider's 400.
 - A match over `RefusedSetting` handles `tool_choice`, `parameter` and `thinking_binding`. Code that read a static
   row's `accepts_temperature`, `reasoning_*` or `structured_output` reads `request_facts` instead.
+- A client of its own that calls `threetears.interfaces.negotiation.negotiate` gets back a
+  `threetears.interfaces.negotiation.Negotiated`: its `reply`, the `wire` settings the served request carried (its
+  `temperature` among them), the `notes` on what moved and the `refusals` it answered. It reports `wire` as its
+  completion's settings; it has no `sent_settings`, which only the evals `Negotiated` (a subclass, from
+  `threetears.evals.negotiation`) adds. An evals host keeps importing `Negotiated` from `threetears.evals.negotiation`
+  and changes nothing.
 
 **Consumers checked (2026-12-22, the checkouts beside this one; nothing in them was changed):**
 
 - `14-eng-ai-bot`: `gateway/model_capabilities.py` registers each configured model over the built-in row
   (`capabilities_from_row`), and its record names the request fields. Where a record leaves one `null`, it no longer
-  inherits a value from the built-in row; the configured values now reach the negotiation as the static layer.
+  inherits a value from the built-in row, and the configured values describe the model only: no request reads
+  them.
   `gateway/provider_pool.py` builds Anthropic models with no `max_tokens` (they take the model's cap where one is
   known, where they had 4,096) and OpenAI and OpenRouter models with no client of their own.
 - `14-eng-ai-bot-agents`: passes `max_tokens` from its config to every model; builds no OpenAI model with a client of
@@ -80,6 +104,9 @@ left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Own
 - `14-eng-ai-bot-agent-admin` and `14-eng-ai-bot-agent-reports`: not checked out here.
 - metallm (develop `api/src`, per the review): reads none of the removed fields and passes its own
   `llm_max_completion_tokens`; it gains the default-client swap and the resends.
+- `discodon` (an evals host): builds tool turns on the evals `Model` and imports `threetears.models`, so its process
+  has the declared-facts source; it reads its facts from the Models API only once it calls
+  `load_published_request_facts`.
 
 ### core: a BigQuery dataset as an L3
 

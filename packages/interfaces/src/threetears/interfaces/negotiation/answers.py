@@ -24,7 +24,9 @@ __all__ = ["MAX_RESENDS", "Answering", "Carried"]
 
 #: The most times one call is resent for a refused setting. A refused send is not billed, so a call's price ceiling
 #: is one request's, but it is not free in time: each refused send can take as long as the caller's own timeout for
-#: one request before it is refused, so one call can take up to ``MAX_RESENDS + 1`` request timeouts.
+#: one request before it is refused, so one call can take up to ``MAX_RESENDS + 1`` request timeouts. The bound holds
+#: because a call that reaches it still keeps what its resends proved: a model refusing more settings than one call
+#: answers is sent right within ``ceil(settings / MAX_RESENDS)`` calls, and a time ceiling stays the caller's to hold.
 MAX_RESENDS: Final = 4
 
 #: The refusals of a reasoning effort: at most two are answered in one call, the second always as the parameter.
@@ -99,6 +101,22 @@ class Answering:
         if read.setting == "enforcement" and answer.setting == "temperature":
             guess = answer
         return answer, Answering(tuple([*refusals, answer]), guess, self.resends + 1)
+
+    def proved_before(self, read: SettingRefusal | None) -> tuple[SettingRefusal, ...]:
+        """What the call proved before a refusal it does not answer: :meth:`proved`, when ``read`` is a refusal of a
+        setting the call has not answered (the provider moved past every one answered); nothing when the reader
+        recognised nothing, or when the provider refused an answered setting again (the first reading was wrong).
+
+        :param read: What the reader made of the failure that ends the call.
+        :ptype read: SettingRefusal | None
+        :return: The refusals to learn.
+        :rtype: tuple[SettingRefusal, ...]
+        """
+        if read is None or any(
+            (done.setting, done.parameter) == (read.setting, read.parameter) for done in self.refusals
+        ):
+            return ()
+        return self.proved()
 
     def proved(self) -> tuple[SettingRefusal, ...]:
         """What a served request proved: every refusal answered but enforcement, and a temperature dropped on a guess

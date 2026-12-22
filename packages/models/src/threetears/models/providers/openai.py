@@ -49,11 +49,7 @@ from threetears.models.enums import ModelStatus, ModelTier, ModelType
 from threetears.models.providers._key_errors_unretried import BODY_READ_STATUS, UnretriedRule, mark_unretried
 from threetears.models.providers._name_translation_mixin import NameTranslatingChatMixin
 from threetears.models.providers._langchain_openai_internals import langchain_clients, langchain_socket_options
-from threetears.models.providers._request_negotiation import (
-    LegacyNegotiatingAuth,
-    NegotiatingAuth,
-    endpoint_provider,
-)
+from threetears.models.providers._request_negotiation import LegacyNegotiatingAuth, NegotiatingAuth
 from threetears.models.providers._structured_output_schema import ensure_valid_json_schema
 from threetears.observe import BuildOnce
 from threetears.models.providers._tool_call_provider_extra import (
@@ -302,18 +298,6 @@ def _hooked(client: Any, hook: Any) -> Any:  # noqa: ANN401 -- an httpx or httpx
     return client
 
 
-def negotiation_provider(base_url: str | None) -> str:
-    """The key a chat model's request facts are kept under: ``openai`` for OpenAI itself, else ``openai@<host>``, so
-    two OpenAI-compatible endpoints serving one model id never share what one refused.
-
-    :param base_url: the model's API base URL, or ``None`` for OpenAI's
-    :ptype base_url: str | None
-    :return: the provider key
-    :rtype: str
-    """
-    return endpoint_provider(OPENAI_PROVIDER_NAME, base_url)
-
-
 def _negotiating(client: Any) -> Any:  # noqa: ANN401 -- an httpx or httpx2 client, per the SDK
     """``client`` with the request negotiation as its auth flow; a client with an auth of its own keeps it.
 
@@ -434,7 +418,7 @@ def create_openai_chat(
     :rtype: ChatOpenAI
 
     **Request negotiation.** Every chat completions request is sent as the model takes it, through
-    the HTTP clients' auth flow (:mod:`threetears.models.request_facts`): a refused parameter
+    the HTTP clients' auth flow (:mod:`threetears.models.provider_facts`): a refused parameter
     dropped, a forced ``tool_choice`` sent as ``auto``, an effort word moved to one the model
     takes, the output cap lowered to the model's, and a refusal the family's reader recognises
     answered with one resend per setting. A caller's own ``http_client`` / ``http_async_client``

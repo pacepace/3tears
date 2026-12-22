@@ -349,10 +349,16 @@ transport error by the host it was sending to.
 
 **A model that lacks a setting still answers, sent the closest one it takes.** The choosing, the refusal reading and
 the resending are `threetears.evals.negotiation`'s, the same a client of your own uses (below), and each completion's
-`sent_settings` says what its request carried. What is known of a model before any request: a Claude 5.5 takes no
-temperature, and on OpenRouter the catalogue says which parameters no endpoint takes and the model's output cap;
-unknown is sent as asked. A refusal of a setting the request carried is answered by sending it once more with the
-closest setting the model then takes, learned for every model sharing the catalogue and logged once at WARNING; on
+`sent_settings` says what its request carried. What is known of a model before any request is
+`threetears.interfaces.negotiation.request_facts`: a deployment's override, what refusals taught the process, and what
+the provider published, and on OpenRouter the catalogue says which parameters no endpoint takes and the model's output
+cap; unknown is sent as asked. The published and override layers come from the source a package registers
+(`set_declared_facts_source`): importing `threetears.models` registers its capability registry, and a host then calls
+`threetears.models.load_published_request_facts` at startup and daily. A host without `threetears.models` registers a
+source of its own, or knows nothing of a model before its first refusal; a tool turn negotiates nothing, so there a
+setting the model refuses comes back as the provider's 400. A refusal of a setting the request carried is answered by
+sending it once more with the closest setting the model then takes, learned for every model sharing the catalogue and
+logged once (at INFO, or at WARNING where it contradicts what was declared); on
 OpenRouter a strict call no endpoint takes under `require_parameters` (a 404 naming nothing) is resent without its
 temperature, and only then without enforcement, for that call alone. The refused request generated nothing and is not
 billed, so the price ceiling is one request's, but each refused send can take up to a request timeout
