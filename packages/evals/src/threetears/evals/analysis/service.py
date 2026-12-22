@@ -63,7 +63,7 @@ from threetears.evals.analysis.report.campaign.answer_blocks import NO_LONGER_RE
 from threetears.evals.analysis.report.doc_page.store import StoredReportPage, read_report_doc
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.kernel.campaign import CampaignDeclaration, EvalAnalysisAttempt, EvalCampaign
-from threetears.evals.kernel.campaign_writes import serialized_campaign_write
+from threetears.evals.kernel.campaign_writes import rewrite_campaign
 from threetears.evals.kernel.declaration import (
     ArmDisposition,
     CampaignArm,
@@ -1484,7 +1484,8 @@ def record_campaign_call(
         another campaign's, archived, not the campaign's report, or frozen over a bundle of a shape this build no
         longer reads (generate it again); a broken floor or missed bar of the arm is not overridden, or an override names one the
         arm did not break or miss; or a floor or bar is named twice.
-    :raises ConflictError: The campaign changed while its readings were read.
+    :raises ConflictError: The campaign changed while its readings were read, or other writers kept changing it while
+        this was recorded; nothing was written.
     """
     _refuse_a_misnamed_maker(made_by, model, on_behalf_of, what="call")
     campaign = _load_campaign(host.storage, campaign_id, scope_id)
@@ -1638,7 +1639,8 @@ def record_arm_disposition(
     :raises ValidationFailedError: The arm is none of the campaign's; the reason is blank; a model is named on what no
         model decided, or a model's decision names none; the analysis is another campaign's, archived, not the
         campaign's report, or frozen over a bundle of a shape this build no longer reads.
-    :raises ConflictError: The campaign changed while its readings were read.
+    :raises ConflictError: The campaign changed while its readings were read, or other writers kept changing it while
+        this was recorded; nothing was written.
     """
     _refuse_a_misnamed_maker(made_by, model, on_behalf_of, what="disposition")
     campaign = _load_campaign(host.storage, campaign_id, scope_id)
@@ -1690,48 +1692,54 @@ def _reported_analysis(storage: AnalysisStore, campaign_id: str, scope_id: str, 
     return named
 
 
-@serialized_campaign_write
 def _save_call(storage: EvalStorage, read: EvalCampaign, call: CampaignCall) -> EvalCampaign:
     """Write ``call`` onto the campaign ``read`` was, refusing when it has changed since: the call was read against
     its readings then.
 
-    :raises ConflictError: The stored campaign's declaration or membership is no longer ``read``'s.
+    :return: The campaign as this wrote it.
+    :raises ConflictError: The stored campaign's declaration or membership is no longer ``read``'s, or other writers
+        kept changing it (:func:`~threetears.evals.kernel.campaign_writes.rewrite_campaign`).
     :raises NotFoundError: The campaign was deleted meanwhile.
     """
-    current = _unchanged_since(storage, read, what="call")
-    storage.save_campaign(current.model_copy(update={"call": call}))
+
+    def _called(current: EvalCampaign) -> EvalCampaign:
+        _refuse_changed_since(current, read, what="call")
+        return current.model_copy(update={"call": call})
+
+    recorded = rewrite_campaign(storage, read.id, read.scope_id, _called).after
     log.info("eval.record_campaign_call campaign=%s scope=%s arm=%s", read.id, read.scope_id, call.variant_key)
-    return _load_campaign(storage, read.id, read.scope_id)
+    return recorded
 
 
-def _unchanged_since(storage: EvalStorage, read: EvalCampaign, *, what: str) -> EvalCampaign:
-    """The campaign as stored now, refused where its declaration or membership is no longer ``read``'s: a decision
-    (``what``) read against ``read``'s readings would be recorded on another campaign.
+def _refuse_changed_since(current: EvalCampaign, read: EvalCampaign, *, what: str) -> None:
+    """Refuse the campaign as stored now (``current``) where its declaration or membership is no longer ``read``'s: a
+    decision (``what``) read against ``read``'s readings would be recorded on another campaign.
 
     :raises ConflictError: The question, arms, aspects or floors changed since ``read``.
-    :raises NotFoundError: The campaign was deleted meanwhile.
     """
-    current = _load_campaign(storage, read.id, read.scope_id)
     unchanged = ("question", "arms", "aspects", "floors")
     if any(getattr(current, field) != getattr(read, field) for field in unchanged):
         raise ConflictError(
             f"campaign {read.id} changed while its readings were read, so the {what} was read against another campaign",
             remedy=f"record the {what} again; it is read against the campaign as it stands",
         )
-    return current
 
 
-@serialized_campaign_write
 def _save_disposition(storage: EvalStorage, read: EvalCampaign, disposition: ArmDisposition) -> None:
     """Write ``disposition`` onto the campaign ``read`` was, replacing its arm's earlier one and keeping every other
     arm's, refusing when the campaign has changed since: the disposition was read against its readings then.
 
-    :raises ConflictError: The stored campaign's declaration or membership is no longer ``read``'s.
+    :raises ConflictError: The stored campaign's declaration or membership is no longer ``read``'s, or other writers
+        kept changing it (:func:`~threetears.evals.kernel.campaign_writes.rewrite_campaign`).
     :raises NotFoundError: The campaign was deleted meanwhile.
     """
-    current = _unchanged_since(storage, read, what="disposition")
-    kept = [held for held in current.dispositions if held.variant_key != disposition.variant_key]
-    storage.save_campaign(current.model_copy(update={"dispositions": [*kept, disposition]}))
+
+    def _disposed(current: EvalCampaign) -> EvalCampaign:
+        _refuse_changed_since(current, read, what="disposition")
+        kept = [held for held in current.dispositions if held.variant_key != disposition.variant_key]
+        return current.model_copy(update={"dispositions": [*kept, disposition]})
+
+    rewrite_campaign(storage, read.id, read.scope_id, _disposed)
     log.info(
         "eval.record_arm_disposition campaign=%s scope=%s arm=%s disposition=%s",
         read.id,

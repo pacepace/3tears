@@ -10,10 +10,12 @@ every surface reaches these, so they translate failures alike.
 Launching a campaign's arms is not here: it composes the run package with this one, and neither
 package may import the other, so the launch is the adapter's and calls these.
 
-**Every writer of an existing campaign holds the campaign write lock**
-(:func:`~threetears.evals.kernel.campaign_writes.serialized_campaign_write`). Campaign documents
-carry no ETag, so each edit is a blind read-modify-write, and the run-delete cascade in the run
-package detaches runs under the same lock.
+**Every writer of an existing campaign goes through one conditional write**
+(:func:`~threetears.evals.kernel.campaign_writes.rewrite_campaign`), as the run-delete cascade in the
+run package does: a campaign another writer changed meanwhile, in this process or another, is read
+again and the change made to what is there now. So what a write checks and stamps is in a function of
+the campaign that may run again (:func:`_amended`, :func:`_with_runs`, :func:`_without_runs`,
+:func:`_recontrolled`), and what it logs is logged once, after the write lands.
 
 **A campaign lives in one scope, and so do its runs.** ``scope_id`` is the engine's word for a
 partition it never interprets; the host chooses what a scope is and passes it through. Every
@@ -63,7 +65,7 @@ from threetears.evals.kernel.declaration import (
 from threetears.evals.kernel.identity import compute_variant_key
 from threetears.evals.schema.aspect_label import aspect_label_for
 from threetears.evals.schema.base import EvalBaseModel
-from threetears.evals.kernel.campaign_writes import serialized_campaign_write
+from threetears.evals.kernel.campaign_writes import rewrite_campaign
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.errors import ConflictError, NotFoundError, ValidationFailedError
 from threetears.evals.schema.logs import get_logger
@@ -108,8 +110,12 @@ class CampaignStore(Protocol):
         """Load one campaign within a scope, or ``None``."""
         ...
 
-    def save_campaign(self, campaign: EvalCampaign, /) -> None:
-        """Write a campaign; raises ``StorageError`` rather than returning a flag."""
+    def load_campaign_with_etag(self, campaign_id: str, scope_id: str, /) -> tuple[EvalCampaign | None, str | None]:
+        """Load one campaign plus the token a conditional write of it must present, or ``(None, None)``."""
+        ...
+
+    def save_campaign(self, campaign: EvalCampaign, /, *, if_match: str | None = None) -> None:
+        """Write a campaign; raises ``StorageError`` (``ConflictError`` on a lost ``if_match``) rather than returning a flag."""
         ...
 
     def list_campaigns(
@@ -1182,7 +1188,6 @@ def declarable_axes(profile: HostProfile) -> DeclarableAxes:
     )
 
 
-@serialized_campaign_write
 def update_campaign(
     storage: CampaignStore,
     campaign_id: str,
@@ -1242,7 +1247,8 @@ def update_campaign(
     :return: The persisted, updated :class:`~threetears.evals.kernel.campaign.EvalCampaign`.
     :raises NotFoundError: No campaign with that id in the scope, or an aspect names a template the scope lacks.
     :raises ConflictError: The campaign holds a run, and the update writes the declaration, clears its control, or
-        names a control where one is already named (:func:`_refuse_frozen_declaration`).
+        names a control where one is already named (:func:`_refuse_frozen_declaration`); or other writers kept
+        changing the campaign, and nothing was written.
     :raises ValidationFailedError: Nothing to change, a field that is not updatable, an aspect holding runs, a floor
         on an undeclared aspect, a declaration this host cannot honour; a
         withdrawal without ``exploratory``, or ``exploratory`` beside a design; ``arms`` on a declared campaign, beside
@@ -1272,7 +1278,49 @@ def update_campaign(
             remedy="send one: control_from_run_id to name the control, or clear_control alone to clear it",
         )
 
-    campaign = get_campaign(storage, campaign_id, scope_id)
+    updated = rewrite_campaign(
+        storage,
+        campaign_id,
+        scope_id,
+        lambda campaign: _amended(
+            storage,
+            campaign,
+            updates,
+            updated_by=updated_by,
+            profile=profile,
+            exploratory=exploratory,
+            control_from_run_id=control_from_run_id,
+            clear_control=clear_control,
+        ),
+    ).after
+    log.info(
+        "eval.update_campaign campaign=%s fields=%s control=%s by=%s",
+        campaign_id,
+        ",".join(sorted(updates)) or "(none)",
+        "(cleared)" if clear_control else f"from run {control_from_run_id}" if control_from_run_id else "(unchanged)",
+        updated_by,
+    )
+    return updated
+
+
+def _amended(
+    storage: CampaignStore,
+    campaign: EvalCampaign,
+    updates: Mapping[str, Any],
+    *,
+    updated_by: str,
+    profile: HostProfile,
+    exploratory: bool,
+    control_from_run_id: str | None,
+    clear_control: bool,
+) -> EvalCampaign:
+    """``campaign`` as :func:`update_campaign` amends it, held to every rule that reads the campaign itself.
+
+    :raises NotFoundError: As :func:`update_campaign` raises it for a template.
+    :raises ConflictError: The campaign holds a run and the update changes what it declared.
+    :raises ValidationFailedError: As :func:`update_campaign` raises it, for anything the campaign decides.
+    """
+    names_control = control_from_run_id is not None or clear_control
     writes = _DECLARATION_FIELDS & set(updates)
     _refuse_frozen_declaration(
         campaign,
@@ -1288,7 +1336,7 @@ def update_campaign(
     try:
         aspects = (
             [
-                _updated_aspect(storage, scope_id, aspect, label=label, at=now)
+                _updated_aspect(storage, campaign.scope_id, aspect, label=label, at=now)
                 for label, aspect in _labelled(
                     [AspectDefinition.model_validate(item) for item in updates["aspects"]], campaign.behavior
                 )
@@ -1318,14 +1366,14 @@ def update_campaign(
     declared = any(aspect.design is not None for aspect in aspects)
     if exploratory and declared:
         raise ValidationFailedError(
-            f"campaign '{campaign_id}' would declare a design after this update, so exploratory: true says something "
+            f"campaign '{campaign.id}' would declare a design after this update, so exploratory: true says something "
             "it would not be",
             remedy="withdraw the declaration with it (aspects that declare no design), or leave exploratory out",
         )
     if "arms" in updates:
         if declared:
             raise ValidationFailedError(
-                f"campaign '{campaign_id}' declares a design, and a declared campaign's arms are its declaration, "
+                f"campaign '{campaign.id}' declares a design, and a declared campaign's arms are its declaration, "
                 "named when it is created",
                 remedy=(
                     "name its control with control_from_run_id, and give its arms short names with arm_short_names; "
@@ -1359,7 +1407,7 @@ def update_campaign(
         except (ValidationError, TypeError) as e:
             raise ValidationFailedError(f"invalid campaign update: {e}", remedy=SCHEMA_REMEDY) from e
         _refuse_a_baseline_of_the_other_kind(defined, declared=False)
-        arms = _resolve_arms(storage, scope_id, aspects, defined, (), at=now, profile=profile, declared=False)
+        arms = _resolve_arms(storage, campaign.scope_id, aspects, defined, (), at=now, profile=profile, declared=False)
         changes["arms"] = arms
     if "arm_short_names" in updates:
         arms = _named_arms(arms, arm_names)
@@ -1389,7 +1437,7 @@ def update_campaign(
         if not declared:
             if control_from_run_id is not None:
                 raise ValidationFailedError(
-                    f"control_from_run_id names the run whose variant is the control, and campaign '{campaign_id}' "
+                    f"control_from_run_id names the run whose variant is the control, and campaign '{campaign.id}' "
                     + (
                         "would declare nothing once this update withdraws its declaration"
                         if writes
@@ -1421,15 +1469,6 @@ def update_campaign(
         updated = updated.model_copy(update={"aspects": _named_axes(updated.aspects, profile)})
         for aspect in updated.aspects:
             _gate_aspect(storage, updated, aspect, profile=profile)
-
-    storage.save_campaign(updated)
-    log.info(
-        "eval.update_campaign campaign=%s fields=%s control=%s by=%s",
-        campaign_id,
-        ",".join(sorted(updates)) or "(none)",
-        "(cleared)" if clear_control else f"from run {control_from_run_id}" if control_from_run_id else "(unchanged)",
-        updated_by,
-    )
     return updated
 
 
@@ -1570,7 +1609,6 @@ def list_campaigns(
     )
 
 
-@serialized_campaign_write
 def add_runs_to_campaign(
     storage: CampaignStore, campaign_id: str, scope_id: str, run_ids: list[str], *, aspect: str | None = None
 ) -> EvalCampaign:
@@ -1584,7 +1622,7 @@ def add_runs_to_campaign(
     A run the campaign already holds in the aspect it would join is ignored; one it holds in another aspect is
     refused, since a run belongs to one aspect. A run that does not resolve in the campaign's scope is refused, as at
     creation, and so is an aspect that would hold runs of two revisions of one template. Every refusal is
-    all-or-nothing. Loads, merges and re-saves here, so a failed persist raises ``StorageError``.
+    all-or-nothing.
 
     :param storage: The campaign store.
     :param campaign_id: Campaign to attach to.
@@ -1596,9 +1634,24 @@ def add_runs_to_campaign(
     :raises ValidationFailedError: The aspect is not the campaign's; a run is outside the scope, held by another
         aspect, or of a template no aspect or several aspects are gathered on; or an aspect would hold two revisions
         of one template. Nothing was attached.
+    :raises ConflictError: Other writers kept changing the campaign; nothing was attached.
     :raises StorageError: The updated campaign failed to persist.
     """
-    campaign = get_campaign(storage, campaign_id, scope_id)
+    before, after = rewrite_campaign(
+        storage, campaign_id, scope_id, lambda campaign: _with_runs(storage, campaign, run_ids, aspect=aspect)
+    )
+    attached = len(after.run_ids) - len(before.run_ids)
+    log.info("eval.add_runs_to_campaign campaign=%s attached=%d", campaign_id, attached)
+    return after
+
+
+def _with_runs(
+    storage: CampaignStore, campaign: EvalCampaign, run_ids: Sequence[str], *, aspect: str | None
+) -> EvalCampaign:
+    """``campaign`` with each of ``run_ids`` it does not hold joined to its aspect, as :func:`add_runs_to_campaign` says.
+
+    :raises ValidationFailedError: As :func:`add_runs_to_campaign` raises it.
+    """
     target = _named_aspect(campaign, aspect)
     requested = list(dict.fromkeys(run_ids))
     fresh = [run_id for run_id in requested if campaign.aspect_of_run(run_id) is None]
@@ -1615,7 +1668,7 @@ def add_runs_to_campaign(
             + f" cannot join aspect {target.label!r}: a run belongs to one aspect of a campaign — nothing was attached",
             remedy="remove the run from its aspect first (campaign_runs_remove), or leave it where it is",
         )
-    _refuse_runs_outside_scope(storage, fresh, scope_id)
+    _refuse_runs_outside_scope(storage, fresh, campaign.scope_id)
     routed = (
         {run_id: target.label for run_id in fresh}
         if target is not None
@@ -1636,13 +1689,13 @@ def add_runs_to_campaign(
     for joined in aspects:
         if any(routed.get(run_id) == joined.label for run_id in fresh):
             _refuse_pooled_revisions(
-                storage, joined.run_ids, scope_id, what=f"aspect {joined.label!r} of campaign {campaign.name!r}"
+                storage,
+                joined.run_ids,
+                campaign.scope_id,
+                what=f"aspect {joined.label!r} of campaign {campaign.name!r}",
             )
     _refuse_another_template(storage, campaign, routed)
-    campaign = campaign.model_copy(update={"aspects": aspects})
-    storage.save_campaign(campaign)
-    log.info("eval.add_runs_to_campaign campaign=%s attached=%d", campaign_id, len(fresh))
-    return campaign
+    return campaign.model_copy(update={"aspects": aspects})
 
 
 def _refuse_another_template(storage: CampaignStore, campaign: EvalCampaign, routed: Mapping[str, str]) -> None:
@@ -1719,7 +1772,14 @@ def _route_by_template(storage: CampaignStore, campaign: EvalCampaign, run_ids: 
     return routed
 
 
-def _departure(storage: CampaignStore, run_id: str, scope_id: str, *, at: str) -> MembershipChange:
+class _Departure(NamedTuple):
+    """A run leaving an aspect, and each of its results' stored times that could not be ordered."""
+
+    change: MembershipChange
+    unordered: list[str]
+
+
+def _departure(storage: CampaignStore, run_id: str, scope_id: str, *, at: str) -> _Departure:
     """A run leaving an aspect at ``at``, holding what its look is counted by once it is gone: when its first result was
     scored, and the launch group it was launched in (one read of its result keys, one of the run).
 
@@ -1727,7 +1787,8 @@ def _departure(storage: CampaignStore, run_id: str, scope_id: str, *, at: str) -
     :param run_id: The run leaving.
     :param scope_id: The scope it lives in.
     :param at: When it leaves.
-    :return: The departure.
+    :return: The departure, with the result times that could not be ordered: which result came first is then not
+        known, so it records no first result.
     """
     run = storage.load_eval_run(run_id, scope_id)
     scored: list[tuple[datetime, str]] = []
@@ -1737,27 +1798,16 @@ def _departure(storage: CampaignStore, run_id: str, scope_id: str, *, at: str) -
             scored.append((aware_instant(key.scored_at, "a result's scored_at"), key.scored_at))
         except ValueError:
             unordered.append(key.scored_at)
-    if unordered:
-        # Which result came first is then not known, so the departure records no first result and the aspect's
-        # looks read as the lower bound they are; the operator is told which stored times could not be ordered.
-        log.warning(
-            "eval.membership_departure run=%s scope=%s left with %d result time(s) that cannot be ordered (%s): "
-            "its first result is not recorded, so the aspect's looks are a lower bound",
-            run_id,
-            scope_id,
-            len(unordered),
-            ", ".join(repr(stamp) for stamp in unordered[:3]),
-        )
-    return MembershipChange(
+    change = MembershipChange(
         run_id=run_id,
         change="left",
         at=at,
         first_result_at=min(scored)[1] if scored and not unordered else None,
         launch=run.launch_group_id if run is not None else None,
     )
+    return _Departure(change, unordered)
 
 
-@serialized_campaign_write
 def remove_runs_from_campaign(
     storage: CampaignStore, campaign_id: str, scope_id: str, run_ids: list[str], *, aspect: str | None = None
 ) -> EvalCampaign:
@@ -1781,16 +1831,53 @@ def remove_runs_from_campaign(
     :return: The persisted, updated :class:`~threetears.evals.kernel.campaign.EvalCampaign`.
     :raises NotFoundError: No campaign with that id in the scope.
     :raises ValidationFailedError: The aspect is not the campaign's, or an id is not attached (to it).
+    :raises ConflictError: Other writers kept changing the campaign; nothing was detached.
     :raises StorageError: The updated campaign failed to persist.
     """
-    campaign = get_campaign(storage, campaign_id, scope_id)
+    # The departures of the attempt that landed: an earlier one's are dropped with it.
+    departures: list[_Departure] = []
+
+    def _detached(campaign: EvalCampaign) -> EvalCampaign:
+        departures.clear()
+        return _without_runs(storage, campaign, run_ids, aspect=aspect, departures=departures)
+
+    campaign = rewrite_campaign(storage, campaign_id, scope_id, _detached).after
+    for change, unordered in departures:
+        if unordered:
+            # The aspect's looks read as the lower bound they are; the operator is told which stored times could not
+            # be ordered.
+            log.warning(
+                "eval.membership_departure run=%s scope=%s left with %d result time(s) that cannot be ordered (%s): "
+                "its first result is not recorded, so the aspect's looks are a lower bound",
+                change.run_id,
+                scope_id,
+                len(unordered),
+                ", ".join(repr(stamp) for stamp in unordered[:3]),
+            )
+    log.info("eval.remove_runs_from_campaign campaign=%s detached=%d", campaign_id, len(departures))
+    return campaign
+
+
+def _without_runs(
+    storage: CampaignStore,
+    campaign: EvalCampaign,
+    run_ids: Sequence[str],
+    *,
+    aspect: str | None,
+    departures: list[_Departure],
+) -> EvalCampaign:
+    """``campaign`` with ``run_ids`` detached, as :func:`remove_runs_from_campaign` says, each departure appended to
+    ``departures``.
+
+    :raises ValidationFailedError: As :func:`remove_runs_from_campaign` raises it.
+    """
     target = _named_aspect(campaign, aspect)
     held = set(target.run_ids) if target is not None else set(campaign.run_ids)
     if missing := [run_id for run_id in run_ids if run_id not in held]:
         where = (
-            f"aspect {target.label!r} of campaign '{campaign_id}'"
+            f"aspect {target.label!r} of campaign '{campaign.id}'"
             if target is not None
-            else f"campaign '{campaign_id}'"
+            else f"campaign '{campaign.id}'"
         )
         raise ValidationFailedError(
             f"{where} does not hold run(s) {', '.join(repr(m) for m in missing)} — nothing was detached",
@@ -1799,35 +1886,27 @@ def remove_runs_from_campaign(
     removing = set(run_ids)
     # Each departure is recorded with what its look is counted by once the run is gone: its look happened.
     left_at = utc_now_iso()
-    campaign = campaign.model_copy(
-        update={
-            "aspects": [
-                kept.model_copy(
-                    update={
-                        "run_ids": [run_id for run_id in kept.run_ids if run_id not in removing],
-                        "membership": membership_changed(
-                            kept.membership,
-                            left=[
-                                _departure(storage, run_id, scope_id, at=left_at)
-                                for run_id in kept.run_ids
-                                if run_id in removing
-                            ],
-                            at=left_at,
-                        ),
-                    }
-                )
-                if removing & set(kept.run_ids)
-                else kept
-                for kept in campaign.aspects
-            ]
-        }
-    )
-    storage.save_campaign(campaign)
-    log.info("eval.remove_runs_from_campaign campaign=%s detached=%d", campaign_id, len(removing))
-    return campaign
+    aspects = []
+    for kept in campaign.aspects:
+        leaving = [
+            _departure(storage, run_id, campaign.scope_id, at=left_at) for run_id in kept.run_ids if run_id in removing
+        ]
+        departures.extend(leaving)
+        aspects.append(
+            kept.model_copy(
+                update={
+                    "run_ids": [run_id for run_id in kept.run_ids if run_id not in removing],
+                    "membership": membership_changed(
+                        kept.membership, left=[departure.change for departure in leaving], at=left_at
+                    ),
+                }
+            )
+            if leaving
+            else kept
+        )
+    return campaign.model_copy(update={"aspects": aspects})
 
 
-@serialized_campaign_write
 def set_campaign_control(
     storage: CampaignStore,
     campaign_id: str,
@@ -1860,18 +1939,43 @@ def set_campaign_control(
     :param profile: The host whose vocabulary this reads.
     :return: The persisted campaign — or the campaign untouched when CLEARING a control on one that names none.
     :raises NotFoundError: No campaign with that id in the scope.
-    :raises ConflictError: The campaign holds a run and already names a control (:func:`_refuse_frozen_declaration`).
+    :raises ConflictError: The campaign holds a run and already names a control (:func:`_refuse_frozen_declaration`);
+        or other writers kept changing the campaign, and nothing was written.
     :raises ValidationFailedError: A designation on an exploratory campaign, or ``run_id`` is not a member.
     :raises LeverCoordinateError: The run recorded no lever map, and the host's variant map disagrees with its own
         registry.
     :raises StorageError: The updated campaign failed to persist.
     """
-    campaign = get_campaign(storage, campaign_id, scope_id)
+    before, after = rewrite_campaign(
+        storage, campaign_id, scope_id, lambda campaign: _recontrolled(storage, campaign, run_id, profile=profile)
+    )
+    if after is before:
+        return before
+    log.info(
+        "eval.set_campaign_control campaign=%s control=%s was=%s from_run=%s by=%s",
+        campaign_id,
+        after.control.variant_key if after.control is not None else "(cleared)",
+        before.control.variant_key if before.control is not None else "(none)",
+        run_id or "(n/a)",
+        set_by,
+    )
+    return after
+
+
+def _recontrolled(
+    storage: CampaignStore, campaign: EvalCampaign, run_id: str | None, *, profile: HostProfile
+) -> EvalCampaign | None:
+    """``campaign`` with its control named from ``run_id`` or cleared, as :func:`set_campaign_control` says; None when
+    clearing a control it does not name.
+
+    :raises ConflictError: The campaign holds a run and already names a control.
+    :raises ValidationFailedError: As :func:`set_campaign_control` raises it.
+    """
     if run_id is None and campaign.control is None:
-        return campaign
+        return None
     if campaign.exploratory:
         raise ValidationFailedError(
-            f"campaign '{campaign_id}' declares no design on any aspect, and a control is the reference point of a "
+            f"campaign '{campaign.id}' declares no design on any aspect, and a control is the reference point of a "
             "comparison, so there is nothing for it to reference yet",
             remedy="declare a design on an aspect with campaign_update, which names the control in the same call "
             "(control_from_run_id)",
@@ -1879,7 +1983,6 @@ def set_campaign_control(
     _refuse_frozen_declaration(
         campaign, writes_declaration=False, clears_control=run_id is None, names_control=run_id is not None
     )
-    previous = campaign.control
     arms = _with_control(storage, campaign, list(campaign.arms), run_id, profile=profile)
     _hold_relative_terms_to_a_control(
         has_control=any(arm.role == "control" for arm in arms),
@@ -1888,19 +1991,9 @@ def set_campaign_control(
         floors=[floor.key for floor in campaign.floors],
     )
     try:
-        campaign = edited_core_document(EvalCampaign, campaign, {"arms": arms})
+        return edited_core_document(EvalCampaign, campaign, {"arms": arms})
     except ValidationError as e:
         raise ValidationFailedError(f"invalid control: {e}", remedy=SCHEMA_REMEDY) from e
-    storage.save_campaign(campaign)
-    log.info(
-        "eval.set_campaign_control campaign=%s control=%s was=%s from_run=%s by=%s",
-        campaign_id,
-        campaign.control.variant_key if campaign.control is not None else "(cleared)",
-        previous.variant_key if previous is not None else "(none)",
-        run_id or "(n/a)",
-        set_by,
-    )
-    return campaign
 
 
 def _with_control(

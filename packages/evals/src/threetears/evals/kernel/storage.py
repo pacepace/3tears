@@ -1590,7 +1590,7 @@ class EvalStorage:
     # EvalCampaign — the analysis hub
     # =========================================================================
 
-    def save_campaign(self, campaign: EvalCampaign) -> None:
+    def save_campaign(self, campaign: EvalCampaign, *, if_match: str | None = None) -> None:
         """Persist a campaign in the scope it names, once the document it writes is shown to read back.
 
         Every scope's campaign listing reads every campaign, so one campaign that could not be read back would
@@ -1598,8 +1598,11 @@ class EvalStorage:
         instance can hold what its stored read refuses; the write is held to the stored read before it is made.
 
         :param campaign: The campaign.
+        :param if_match: The etag the campaign was loaded with (:meth:`load_campaign_with_etag`): the write lands only
+            if nothing wrote since. None writes whatever is stored, which only a create may ask for.
         :raises ValidationFailedError: The document would not read back; nothing was written.
-        :raises StorageError: The write failed.
+        :raises ConflictError: ``if_match`` was given and the stored campaign has moved on, or is gone.
+        :raises StorageError: Any other write failure.
         """
         document = campaign.to_dict()
         try:
@@ -1610,11 +1613,24 @@ class EvalStorage:
                 f"written: {unreadable}",
                 remedy=SCHEMA_REMEDY,
             ) from unreadable
-        self._save(document)
+        self._save(document, if_match=if_match)
 
     def load_campaign(self, campaign_id: str, scope_id: str) -> EvalCampaign | None:
         """Load a campaign by id within a scope."""
         return self._load(EvalCampaign, campaign_id, scope_id)
+
+    def load_campaign_with_etag(self, campaign_id: str, scope_id: str) -> tuple[EvalCampaign | None, str | None]:
+        """Load a campaign plus the token a conditional write of it must present (:meth:`save_campaign`).
+
+        :param campaign_id: The campaign's id.
+        :param scope_id: The scope it lives in.
+        :return: ``(campaign, etag)``, or ``(None, None)`` when no campaign resolves there.
+        """
+        data, etag = self._store.get_with_etag(campaign_id, scope_id)
+        data = self._of_type(EvalCampaign, data)
+        if data is None:
+            return None, None
+        return self._hydrate(EvalCampaign, data), etag
 
     def list_campaigns(
         self,
