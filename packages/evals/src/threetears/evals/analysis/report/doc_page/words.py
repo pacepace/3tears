@@ -46,6 +46,8 @@ __all__ = [
     "NOT_READ",
     "LUCK_WITHHELD_ON",
     "MANY_ARMS",
+    "ALL_ALIKE",
+    "ALL_ALIKE_ON",
     "ALL_PASSED",
     "NOTHING_MISSING",
     "RESULTS_MISSING",
@@ -152,6 +154,9 @@ OTHERS_ALIKE: Final = "{arms}, {said}"
 
 #: Under the table: an aspect with too few cases to say anything, with what passed on it where that is one count.
 TOO_FEW_ON: Final = "{aspect}: {said}{passed}."
+#: Under the table: a measure every version compared read at one end of, on an aspect with too few cases.
+ALL_ALIKE_ON: Final = "{measure} on {aspect}"
+ALL_ALIKE: Final = " ({value} on each version compared)"
 ALL_PASSED: Final = " (every version passed {passed} of {usable})"
 
 #: Under the table: the arm and aspect whose figures leave out the one case the two did not both run.

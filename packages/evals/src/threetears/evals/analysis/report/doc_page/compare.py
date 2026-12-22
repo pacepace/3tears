@@ -18,6 +18,10 @@ ways.
 one line per measure rather than given a row each, so what differs, the entries and the caveats stay near the first
 screen; the appendix holds every one.
 
+**A row that compares nothing is a line under the table.** An aspect with too few cases to say anything, and a measure
+every arm reads at 0% or 100% on one, would open the page on a gap of nothing: each is said once, small, wherever the
+table still has a row without it.
+
 **Under the table, a small line each**: how to read luck; then how far one version run twice read apart on the first
 measure, the scale a reader weighs the gaps above by, with how many trials each pass rate is over and what one has to do
 to pass; then what was not read. Each is said only where the input holds it.
@@ -37,6 +41,8 @@ from typing import Literal, cast
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.report.doc_page.model import DocCompare, DocCompareGroup, DocCompareRow
 from threetears.evals.analysis.report.doc_page.words import (
+    ALL_ALIKE,
+    ALL_ALIKE_ON,
     ALL_PASSED,
     BEST_OF,
     OTHERS_ALIKE,
@@ -264,19 +270,48 @@ def _silent(read: _Rows, places: Sequence[_Place]) -> list[_Place]:
     return silent if held - set(silent) else []
 
 
-def _too_few_said(report_input: ReportInput, place: _Place, read: _Rows, look: PageLook, forms: PageForms) -> str:
+def _at_one_end(
+    compared: Sequence[Contrast], read: _Rows, places: Sequence[_Place], silent: Sequence[_Place]
+) -> list[tuple[str, _Place]]:
+    """The measures every arm reads at one end of (none or all of a share) on an aspect with too few cases to say
+    anything: such rows compare nothing, and first on the page they would open it on nothing, so a line under the table
+    says each. None where that would leave the table no row."""
+    ended = []
+    for measure, place in dict.fromkeys((measure, place) for measure, place, _ in read):
+        rows = {key: row for key, row in read.items() if key[:2] == (measure, place) and row is not None}
+        held = [_contrast(compared, place[0], arm, measure) for _, _, arm in rows]
+        ends = {one.baseline if one is not None and not one.delta else None for one in held}
+        shares = all(value.endswith("%") for row in rows.values() for value in (row.control_value, row.value))
+        if place not in silent and len(ends) == 1 and ends <= {0.0, 1.0} and shares:
+            if all(row.too_few for row in rows.values()):
+                ended.append((measure, place))
+    kept = [key for key, row in read.items() if row is not None and key[1] not in silent and key[:2] not in ended]
+    return ended if kept else []
+
+
+def _too_few_said(
+    report_input: ReportInput,
+    place: _Place,
+    read: _Rows,
+    look: PageLook,
+    forms: PageForms,
+    measure: str | None = None,
+) -> str:
     """An aspect with too few cases, in a line: ``Career arc: only 5 cases, too few to tell (every version passed 0 of
-    5).``, what passed said where every arm's count is one count."""
-    said = next(row.so for (_, on, _), row in read.items() if on == place and row is not None)
+    5).``, what passed said where every arm's count is one count; or, given a ``measure``, that measure alone on the
+    aspect, with what every arm read (:func:`_at_one_end`)."""
+    row = next(row for (key, on, _), row in read.items() if on == place and measure in (None, key) and row is not None)
     board = aspect_board(report_input, place[0])
     counts = {(row.passed, row.usable) for arm, row in board.items() if arm in look.arms}
     passed, usable = counts.pop() if len(counts) == 1 else (None, None)
-    alike = (
-        ALL_PASSED.format(passed=forms.count(passed).text, usable=forms.count(usable).text)
-        if passed is not None and usable
-        else ""
-    )
-    return TOO_FEW_ON.format(aspect=label_case(place[1]), said=said, passed=alike)
+    alike = ALL_ALIKE.format(value=row.value) if measure is not None else ""
+    if measure in (None, TRIAL_PASS_NAME) and passed is not None and usable:
+        alike = ALL_PASSED.format(passed=forms.count(passed).text, usable=forms.count(usable).text)
+    aspect = label_case(place[1])
+    if measure is not None:
+        name = label_case(_reader_name(report_input, measure, look))
+        aspect = ALL_ALIKE_ON.format(measure=name, aspect=aspect) if place[0] is not None else name
+    return TOO_FEW_ON.format(aspect=aspect, said=row.so, passed=alike)
 
 
 def _shared_notes(
@@ -470,11 +505,15 @@ def compare_table(
         for arm in arms
     }
     silent = _silent(read, places)
+    ended = _at_one_end(compared, read, places, silent)
+    few = [_too_few_said(report_input, place, read, look, forms) for place in places if place in silent]
+    few += [_too_few_said(report_input, place, read, look, forms, measure) for measure, place in ended]
     shared = _shared_notes(report_input, compared, read, control.name, look, forms, several=arms_said)
     groups: list[DocCompareGroup] = []
     unread: list[str] = []
     for measure in compare.measures:
-        held = [(place, arm, read[measure, place, arm]) for place in places if place not in silent for arm in arms]
+        shown = [place for place in places if place not in silent and (measure, place) not in ended]
+        held = [(place, arm, read[measure, place, arm]) for place in shown for arm in arms]
         rows, unit = _unit_once([row for _, _, row in held if row is not None])
         name = label_case(_reader_name(report_input, measure, look))
         if rows:
@@ -484,6 +523,12 @@ def compare_table(
                 unread.append(NOT_READ_ON.format(measure=name, places=named))
     if not groups:
         return None
+    # What the lines under the table say of its first measure is of the first one it still holds a row of.
+    drawn = [
+        measure
+        for measure in compare.measures
+        if any(place not in silent and (measure, place) not in ended for place in places)
+    ]
     withheld = [
         label_case(name)
         for (place, name), arm in ((place, arm) for place in places for arm in arms)
@@ -495,7 +540,8 @@ def compare_table(
     if withheld:
         unread.append(LUCK_WITHHELD_ON.format(places=listed(list(dict.fromkeys(withheld)))))
     figured = any(row.strength != "none" for group in groups for row in group.rows)
-    first, shown = compare.measures[0], [place for place in places if place not in silent]
+    first = drawn[0]
+    shown = [place for place in places if place not in silent and (first, place) not in ended]
     aspects = [place for place, _ in shown]
     others = {contrast.arm for contrast in compared if contrast.arm != control.id}
     tried = ""
@@ -506,10 +552,7 @@ def compare_table(
         left = _others_said(report_input, compared, shown, sorted(others - set(arms)), first, control.name, look, forms)
     # A reader takes the points of a line that also says what a pass is for the pass rate's; any other measure is named.
     scale = _scale_said(report_input, compared, aspects, arms, first, look, forms, named=first != TRIAL_PASS_NAME)
-    passed = (
-        _pass_said(report_input, [control.id, *arms], aspects, forms) if TRIAL_PASS_NAME in compare.measures else ""
-    )
-    few = [_too_few_said(report_input, place, read, look, forms) for place in places if place in silent]
+    passed = _pass_said(report_input, [control.id, *arms], aspects, forms) if TRIAL_PASS_NAME in drawn else ""
     notes = [
         HOW_TO_READ_LUCK if figured else "",
         " ".join(said for said in (left, tried) if said),

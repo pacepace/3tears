@@ -343,6 +343,30 @@ def test_an_aspect_with_too_few_cases_is_one_line_under_the_table_unless_the_tab
     assert rows is not None and [row.so for row in rows.groups[0].rows] == ["only 5 cases, too few to tell"]
 
 
+@pytest.mark.parametrize(("level", "delta", "gathered"), [(0.0, 0.0, True), (1.0, 0.0, True), (0.4, 0.2, False)])
+def test_a_measure_every_arm_reads_at_one_end_of_on_few_cases_is_a_line_not_the_first_row(
+    level: float, delta: float, gathered: bool
+) -> None:
+    held = analyst_input(_bundle(cases=5))
+    document = held.model_dump(mode="json", by_alias=True)
+    for part in ("contrasts", "exploratory"):
+        for contrast in document[part]:
+            if contrast["measure"] == TRIAL_PASS_NAME:
+                contrast.update(delta=delta, luck=1.0, luck_range=None, baseline=level)
+    for board in (document["scoreboard"], *(one["scoreboard"] for one in document["aspects"] if one.get("scoreboard"))):
+        for arm, row in board.items():
+            row["passed"] = round(row["usable"] * (level + (delta if arm == DEAR else 0.0)))
+    changed = ReportInput.model_validate(document)
+    table = _table(changed, arms=[DEAR], measures=[TRIAL_PASS_NAME, FLOOR_COST_MEASURE])
+    assert table is not None and len(table.groups) == (1 if gathered else 2)
+    said = f"Pass rate on {ASPECT.capitalize()}: only 5 cases, too few to tell (every version passed "
+    assert any(note.startswith(said) for note in table.notes) is gathered
+    assert any("passes when" in note or "per rate" in note for note in table.notes) is not gathered
+    # Alone, it is the table: a page with no row at all says less.
+    alone = _table(changed, arms=[DEAR], measures=[TRIAL_PASS_NAME])
+    assert alone is not None and len(alone.groups[0].rows) == 1
+
+
 # --- runs that stopped ----------------------------------------------------------------------------------------------
 
 
