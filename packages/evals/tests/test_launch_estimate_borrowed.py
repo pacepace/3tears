@@ -682,3 +682,66 @@ def test_a_sibling_whose_matching_run_prices_nothing_is_named_by_its_own_closest
         "here)"
     ) in basis, basis
     assert "'persona_far'" not in basis, "only the closest priced run is named"
+
+
+# =============================================================================
+# A run that recorded whether its results are priced is answered from its own document
+# =============================================================================
+
+
+def _recording(storage: EvalStorage, *, but: frozenset[str] = frozenset()) -> None:
+    """Record on every run of the scope whether its results are priced, as its loop does as it ends; ``but`` names
+    templates whose runs were stored before runs recorded it."""
+    for run in storage.query_eval_runs(TOYHOST_SCOPE):
+        if run.template_id not in but:
+            results = storage.query_eval_results_by_run(run.id, TOYHOST_SCOPE)
+            priced = any(result.cost_usd is not None for result in results)
+            storage.save_eval_run(run.model_copy(update={"results_priced": priced}))
+
+
+@pytest.mark.parametrize("engine_only", [False, True], ids=["store-path", "engine-path"])
+@pytest.mark.parametrize("priced_run", [True, False], ids=["one-priced", "none-priced"])
+def test_a_history_that_records_whether_it_is_priced_reads_out_alike_and_no_result_is_read(
+    engine_only: bool, priced_run: bool
+) -> None:
+    """The same arm over the same history, before its runs recorded it and after: the same words, no count."""
+    counting = CountingStore()
+    storage = EvalStorage(EngineOnlyStore(counting) if engine_only else counting)
+    host, _client = toyhost_launch_host(storage=storage)
+    new = _template(storage, "persona_new")
+    for index in range(PROBE_BATCH + 2):
+        _unpriced_run(storage, _template(storage, f"persona_{index:03d}").id, "m-other")
+    if priced_run:
+        _ran_on(storage, _template(storage, "persona_priced").id, "m-other", cassette_mode="replay")
+    pricer = history_launch_pricer(host.eval_host)
+    counted = pricer(_quote(new.id))
+    _recording(storage)
+    counting.grouped_runs.clear()
+    counting.result_key_runs.clear()
+
+    recorded = pricer(_quote(new.id))
+
+    assert recorded == counted and recorded.predicted_usd is None
+    assert ("'persona_priced'" in recorded.basis) is priced_run
+    assert _probes(counting, engine_only=engine_only) == []
+
+
+def test_only_the_runs_that_recorded_nothing_are_counted_and_only_those_nearer_than_a_recorded_priced_run() -> None:
+    """A history part of which was stored before runs recorded it: what the count of every run named is named."""
+    counting = CountingStore()
+    storage = EvalStorage(counting)
+    host, _client = toyhost_launch_host(storage=storage)
+    new = _template(storage, "persona_new")
+    unrecorded = frozenset({"persona_nearer", "persona_farther"})
+    _unpriced_run(storage, _template(storage, "persona_nearer").id, "m-other")
+    _unpriced_run(storage, _template(storage, "persona_recorded_unpriced").id, "m-other")
+    _ran_on(storage, _template(storage, "persona_priced").id, "m-other", cassette_mode="replay")
+    _ran_on(storage, _template(storage, "persona_farther").id, "m-other", cassette_mode="replay", overlays={"x": 1})
+    _recording(storage, but=unrecorded)
+    [nearer] = [run.id for run in storage.query_eval_runs(TOYHOST_SCOPE) if run.template_id == "persona_nearer"]
+    counting.grouped_runs.clear()
+
+    basis = _unpriced(history_launch_pricer(host.eval_host)(_quote(new.id)), new)
+
+    assert _probes(counting) == [[nearer]]
+    assert "template 'persona_priced' ('persona_priced')'s priced runs differ in" in basis, basis

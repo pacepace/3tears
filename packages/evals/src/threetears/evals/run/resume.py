@@ -196,6 +196,7 @@ _UNPINNED_FIELDS: frozenset[str] = frozenset(
         # How the run stands and ended, which a take-up reopens, and its curation.
         "status",
         "completeness",
+        "results_priced",
         "progress",
         "cancellation_reason",
         "budget_stop_reason",
@@ -613,6 +614,8 @@ class RunResumption:
                 "failed_because": None,
                 "exhausted_because": None,
                 "completeness": None,
+                # What the last holding's results said of the run's stops holding once this one stores more.
+                "results_priced": None,
                 # The cap it was stopped under is replayed as named, so a cap it inherited keeps saying so unless the
                 # take-up raised it.
                 "max_cost_usd": fresh.max_cost_usd,

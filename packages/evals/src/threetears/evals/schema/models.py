@@ -5250,6 +5250,18 @@ class EvalRun(CoreDocumentModel):
             "never evidence that nothing was delivered: read it as unknown."
         ),
     )
+    results_priced: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Whether any result this run stored carries a cost (`EvalResult.cost_usd`), written with `completeness` as "
+            "the run's loop ends, so a launch pricer finds the runs it could draw on without reading their results. "
+            "A re-judge, a re-grade and a re-measure leave it true: what each costs is recorded apart from the "
+            "result's cost. None = not recorded: a run still going, one lost before its loop ended, one whose loop "
+            "did not account for every result it holds, or one stored before the field existed; count its results "
+            "instead. Left out of the document when unset, and in no identity, key or digest."
+        ),
+    )
     progress: dict[str, Any] = Field(default_factory=dict)
     cancellation_reason: str | None = Field(
         default=None,

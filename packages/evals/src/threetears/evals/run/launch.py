@@ -4123,6 +4123,23 @@ def _refuse_wiring_the_request_contradicts(request: LaunchRequest, wiring: KindW
     return candidate_model
 
 
+def _results_priced(cells: Sequence[CellSummary], *, resuming: bool, observed: bool) -> bool | None:
+    """Whether any result a run stored carries a cost, from what its loop accounted for (``EvalRun.results_priced``).
+
+    :param cells: One summary per cell the loop ended with, the ones it was handed as done among them.
+    :param resuming: Whether the run is taken up again: the rows it was to write over are not among ``cells``, and any
+        it did not reach still stand.
+    :param observed: Whether the cells it was handed are another run's, whose results are that run's.
+    :return: The answer; ``None`` where the cells do not say: they count another run's among its own, or none is priced
+        and the run may hold rows beside them.
+    """
+    if observed:
+        return None
+    if any(cell.persisted and cell.cost_usd is not None for cell in cells):
+        return True
+    return None if resuming else False
+
+
 def _cap_checked_on_estimates(request: LaunchRequest, cap_usd: float | None) -> Literal[True] | None:
     """``True`` when the run's cap is in force and its arm's largest call was bounded on an estimate; else ``None``.
 
@@ -4539,6 +4556,9 @@ async def launch_run(host: LaunchHost, request: LaunchRequest, wiring: KindWirin
                             run.scope_id,
                             cells,
                             metered=metered_calls.tally(),
+                            results_priced=_results_priced(
+                                cells, resuming=request.resuming is not None, observed=wiring.observed is not None
+                            ),
                             leases=job_manager.leases,
                         )
                     )

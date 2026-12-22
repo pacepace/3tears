@@ -1578,19 +1578,20 @@ _PRICED_PROBE_RUNS = 8
 def _priced_runs(host: EvalHost, scope_id: str, runs: Sequence[EvalRun]) -> frozenset[str]:
     """Which of ``runs`` hold a priced result (one whose ``cost_usd`` is set), from one grouped count of their results
     by run: no result is hydrated, and of each only its run and its cost are read. A count costs what its runs hold, so
-    callers name a bounded batch (:data:`_PRICED_PROBE_RUNS`).
+    callers name a bounded batch (:data:`_PRICED_PROBE_RUNS`). A run that recorded whether its results are priced
+    (``EvalRun.results_priced``) is answered from its own document and not counted.
 
     :param host: The host whose store holds the results.
     :param scope_id: The scope the runs live in.
-    :param runs: The runs to ask about. None asks the store nothing.
+    :param runs: The runs to ask about. None to count asks the store nothing.
     :return: The ids of those holding a priced result.
     """
-    if not runs:
-        return frozenset()
-    groups = host.storage.result_groups(
-        [run.id for run in runs], scope_id, by=("eval_run_id",), measures=_PRICED_COUNTS
-    ).groups
-    return frozenset(group["eval_run_id"] for group in groups if group["results"] > group["unpriced"])
+    recorded = frozenset(run.id for run in runs if run.results_priced)
+    unrecorded = [run.id for run in runs if run.results_priced is None]
+    if not unrecorded:
+        return recorded
+    groups = host.storage.result_groups(unrecorded, scope_id, by=("eval_run_id",), measures=_PRICED_COUNTS).groups
+    return recorded | {group["eval_run_id"] for group in groups if group["results"] > group["unpriced"]}
 
 
 def _closest_priced(
@@ -1601,9 +1602,11 @@ def _closest_priced(
 
     **The answer is the one a count over every run gives.** The closest differs in the fewest conditions, and is the
     first in ``runs``' order among as few. **What it reads is bounded by that answer, not by how many runs there
-    are.** Every run's differences come off its own document. The runs are then asked about in that order
-    (:func:`_priced_runs`), :data:`_PRICED_PROBE_RUNS` at a time, and the read stops at the first batch holding a
-    priced run: no run after it can be closer. Only where no run is priced is every run asked about, a batch at a time.
+    are.** Every run's differences come off its own document, and so does whether it is priced, for a run that recorded
+    it (``EvalRun.results_priced``). The runs that did not are counted in that order (:func:`_priced_runs`),
+    :data:`_PRICED_PROBE_RUNS` at a time, and only those standing before the closest run recorded as priced: no run
+    after it can be closer, so a history that records it costs no read. The read stops at the first batch holding
+    a priced run. Only where no run is priced is every unrecorded run asked about, a batch at a time.
 
     :param host: The host whose store holds the results.
     :param scope_id: The scope the runs live in.
@@ -1613,7 +1616,12 @@ def _closest_priced(
     :return: The closest priced run and its differences, or ``None``.
     """
     # A stable sort on the count alone keeps the listing's order among runs differing in as many conditions.
-    ranked = sorted(((differences_of(run), run) for run in runs), key=lambda pair: len(pair[0]))
+    ranked = sorted(
+        ((differences_of(run), run) for run in runs if run.results_priced is not False), key=lambda pair: len(pair[0])
+    )
+    recorded = next((place for place, (_differences, run) in enumerate(ranked) if run.results_priced), None)
+    if recorded is not None:
+        del ranked[recorded + 1 :]
     for start in range(0, len(ranked), _PRICED_PROBE_RUNS):
         batch = ranked[start : start + _PRICED_PROBE_RUNS]
         priced_runs = _priced_runs(host, scope_id, [run for _differences, run in batch])
