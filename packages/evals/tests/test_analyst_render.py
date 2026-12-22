@@ -52,7 +52,7 @@ from threetears.evals.analysis.report.figure_keys import figure_key_grammar, fig
 from threetears.evals.analysis.report.keys.reads import held_means
 from threetears.evals.analysis.report.parts.charting import figure_stat, money_words
 from threetears.evals.analysis.report.parts.look import figure_text, quantity, quantity_of
-from threetears.evals.analysis.report.parts.resolve import resolve_chart
+from threetears.evals.analysis.report.parts.resolve import as_drawn, resolve_chart
 from threetears.evals.analysis.report.parts.words import ASPECT_MEASURE_TEMPLATE, GROUP_LEVEL_TEMPLATE
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report_margins import aspect_board
@@ -194,7 +194,8 @@ def test_each_anchor_plans_charts_read_the_same_through_block_render_as_through_
         assert block.next_offset is None, where
         assert (block.columns, [row.cells for row in block.rows]) == _values(shown.chart), where
         assert block.notes == shown.notes, where
-        assert (block.level, block.unit) == (spec.level, spec.unit), where
+        # A block states the level it draws: none where the chart draws no interval at it.
+        assert (block.level, block.unit) == (as_drawn(shown.chart, spec)[0], spec.unit), where
         assert block.domain == (f"{spec.domain[0]:g} to {spec.domain[1]:g}" if spec.domain else ""), where
         assert (block.reference.key if block.reference else None) == (spec.reference[0].key if spec.reference else None)
 

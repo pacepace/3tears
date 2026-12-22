@@ -123,10 +123,16 @@ FILLED_LOOKS = "looks"
 #: still hold that nothing else moved; ``test_luck.py`` and ``test_cost_sources.py`` hold what they say.
 ANALYSTS_OWN = frozenset({"exploratory", "descriptive", "cost_sources"})
 
+#: What an analyst's input states of each contrast's luck: the figure, the range it leaves likely, why it is withheld,
+#: and the control's mean over the cases it was read on.
+CONTRASTS_LUCK = frozenset({"luck", "luck_range", "luck_withheld", "baseline", "baseline_n_cases"})
+
 
 def _without_the_analysts_own(document: dict[str, Any]) -> dict[str, Any]:
     """An input's document with what only an analyst's states since the move set apart."""
-    contrasts = [{key: value for key, value in held.items() if key != "luck"} for held in document["contrasts"]]
+    contrasts = [
+        {key: value for key, value in held.items() if key not in CONTRASTS_LUCK} for held in document["contrasts"]
+    ]
     return {**{key: value for key, value in document.items() if key not in ANALYSTS_OWN}, "contrasts": contrasts}
 
 
@@ -197,10 +203,15 @@ def test_each_stored_input_s_digest_is_what_it_was_before_the_move() -> None:
 @pytest.mark.parametrize("name", WITH_BUNDLES)
 def test_a_built_input_and_bundle_hold_no_key_the_move_added(name: str) -> None:
     bundle = _campaign(name)
-    for built in (report_input(bundle), report_input(bundle, counted=True)):
-        document = _without_looks(
-            {key: value for key, value in built.model_dump(mode="json", by_alias=True).items() if key not in FILLED}
+    page, analyst = (
+        _without_looks({key: value for key, value in document.items() if key not in FILLED})
+        for document in (
+            report_input(bundle).model_dump(mode="json", by_alias=True),
+            report_input(bundle, counted=True).model_dump(mode="json", by_alias=True),
         )
+    )
+    assert not _keys(page) & (ANALYSTS_OWN | CONTRASTS_LUCK), "a page's own input states none of what an analyst's does"
+    for document in (page, _without_the_analysts_own(analyst)):
         assert not _keys(document) & INPUT_KEYS, sorted(_keys(document) & INPUT_KEYS)
         assert not any("checks" in judged for judged in document["judged"].values())
     assert not set(bundle.frame()) & FILLED, "the campaign bundle holds its list in memory and dumps none of it"

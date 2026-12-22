@@ -129,7 +129,8 @@ from threetears.evals.analysis.report_input import (
     Stratum,
     Unanswered,
 )
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, LUCK_EDGE, contrast_samples, luck_misled, luck_p, luck_range
+from threetears.evals.analysis.luck import LUCK_EDGE, luck_misled, luck_p, luck_range
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, contrast_samples
 from threetears.evals.analysis.style import (
     check_held,
     declared_arm_names,

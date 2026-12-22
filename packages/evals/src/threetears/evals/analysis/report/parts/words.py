@@ -603,7 +603,7 @@ NO_LUCK_NOTE = "No luck figure is held for {which}."
 NO_LUCK_FOR_ANY = "these changes"
 
 #: The same where the arms were compared case by case and the figure was withheld (:func:`~threetears.evals.analysis.
-#: stats.luck_misled`): the reader is told why, since it is the run's design and a rerun can mend it.
+#: luck.luck_misled`): the reader is told why, since it is the run's design and a rerun can mend it.
 LUCK_WITHHELD_NOTE = "No luck figure for {which}: the two ran different numbers of repeats."
 
 #: A forest of likely ranges where some row has none: every case of it moved alike, or it ran under five cases.

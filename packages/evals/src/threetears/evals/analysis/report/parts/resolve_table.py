@@ -71,7 +71,7 @@ from threetears.evals.analysis.quantities import MONEY, is_money
 from threetears.evals.analysis.report.blocks import CellValue, TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import OPEN_ABOVE
 from threetears.evals.analysis.report.cost_unit import MoneyRuler
-from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LIKELY_RANGE_LEVEL, LUCK_UNKNOWN, LUCK_WITHHELD, UNDECIDED, UNDECIDED_NO_LUCK, luck_said
+from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_UNKNOWN, LUCK_WITHHELD, UNDECIDED, UNDECIDED_NO_LUCK, luck_said, likely_range_level
 from threetears.evals.analysis.report.number_forms.printed import ColumnMoney
 from threetears.evals.analysis.report.parts.charting import (
     ChartContext,
@@ -602,7 +602,7 @@ def _likely(context: ChartContext, luck: ChangeLuck | None, key: str) -> _LaidRo
     if luck is None or luck.range is None:
         return None
     ends = context.forms.interval(key, *luck.range, kind=figure_kind(context, key), change=True)
-    return {"interval": _words(ends.text), "level": _words(f"{LIKELY_RANGE}, {LIKELY_RANGE_LEVEL}")}
+    return {"interval": _words(ends.text), "level": _words(f"{LIKELY_RANGE}, {likely_range_level()}")}
 
 
 def _compare(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
@@ -869,7 +869,7 @@ def _table(context: ChartContext) -> Drawn:
     # prints each figure as its key reads it (this module's docstring), and every other is recorded as it prints.
     laid = money if context.query.source in _AS_KEYED else context.forms.as_printed(money, bare=bare_columns(columns))
     headed = (
-        f"{LIKELY_RANGE}, {LIKELY_RANGE_LEVEL}"
+        f"{LIKELY_RANGE}, {likely_range_level()}"
         if context.query.source in ("contrasts", "readings") and _ranged(context)
         else INTERVAL_HEADER.format(level=context.spec.level).strip()
     )

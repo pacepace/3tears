@@ -584,10 +584,13 @@ _EVALS_BYTES = "538f6e57a849d0df313966208d23a451391b5f50a3c1a6a8d5125a13527b9334
 #: The editor's and the analyst's moved again when ``count.failures`` came to count the trials the pass rule failed, the
 #: scoreboard's ``failed``: the counts family's line reads "the examples kept and the trials the pass rule failed", and,
 #: in the editor's, the count and scoreboard keys say the two count the same trials.
-#: The editor's and the analyst's moved again when the grammar came to teach how likely luck is (a contrast's `luck` and
-#: `verdict`, the `said` and `tag` filters), an arm's key to print its name alone, and ``contrasts_list`` and
+#: The editor's and the analyst's moved again when the grammar came to teach how likely luck is (a contrast's `luck`,
+#: `range` and `verdict`, the `said` and `tag` filters), an arm's key to print its name alone, and ``contrasts_list`` and
 #: ``arms_compare`` to say which question the luck answers and which the interval.
-_EDITOR_BYTES = "53f81bca2b9dfe500633d98590aa13a32f5d3062909d54872b9312f9a0019438"
+#: The editor's and the analyst's moved again when the grammar came to teach what an arm's cost is made of, a cost as a
+#: multiple of the control's, a contrast's likely `range` and its A/A check, and ``contrasts_list`` to list the
+#: exploratory comparisons beside the corrected ones.
+_EDITOR_BYTES = "830ad39e8119f516faa6a38d6bddf7d1dc86259646bbded57cb4a2de88d2164f"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -615,8 +618,9 @@ _ANALYST_ACTIONS_BEFORE = [
 #: only when a writer asks (``{criteria.p95.fast.v2.gap|signed}`` reads "+520 ms").
 #: Moved again when ``count.failures`` came to count the trials the pass rule failed: the counts family's line reads
 #: "the examples kept and the trials the pass rule failed".
-#: Moved again when the grammar and the two contrast actions came to say how likely luck is (see _EDITOR_BYTES).
-_ANALYST_BYTES = "c2c683f6cfee600ebd9bbf3bcb9796bf2535dfc6f2cd01c87413238def81170f"
+#: Moved again when the grammar and the two contrast actions came to say how likely luck is, and again for
+#: the keys of cost sources, multiples and likely ranges (see _EDITOR_BYTES).
+_ANALYST_BYTES = "8f4203ecd554dad75c6f8a20e7a779c51d59909f751dce29524f6b71b101a3b2"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:
