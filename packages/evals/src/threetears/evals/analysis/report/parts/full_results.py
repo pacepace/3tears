@@ -74,7 +74,7 @@ from threetears.evals.analysis.report.keys.reads import (
     cost_ruler,
 )
 from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change
-from threetears.evals.analysis.report.keys.names import input_check_name
+from threetears.evals.analysis.report.keys.names import arms_shown, input_check_name
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure, resolve
 from threetears.evals.analysis.report.keys.vocabulary import looks_of
 from threetears.evals.analysis.report.forms import PageForms
@@ -666,7 +666,7 @@ def _verdict(report_input: ReportInput, contrast: Contrast) -> TableCell:
     read = contrast_luck(report_input, contrast)
     if read is None:
         strict = _strict_verdict(contrast)
-        return strict.model_copy(update={"flag": contrast.reason}) if contrast.verdict == _UNTESTED else strict
+        return strict.model_copy(update={"flag": arms_shown(contrast.reason, report_input) if contrast.reason else None}) if contrast.verdict == _UNTESTED else strict
     flag: str | None
     status: ChartStatus
     if contrast.verdict == "equivalent":

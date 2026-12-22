@@ -188,6 +188,49 @@ def page_arm_names(report_input: ReportInput) -> dict[str, str]:
     return dict(kept_for(report_input).get(_page_arm_names, lambda: _page_arm_names(report_input)))
 
 
+#: A character that marks an arm's id as an id where the page prints the arm by another name: every id mark, and a
+#: hyphen or a digit. Prose joins words with a hyphen ("cost-per-reply"), so a hyphen alone marks nothing in an
+#: aspect's or a measure's id; an arm's id is the campaign's label for a run (``fanout-1``), and where the page prints
+#: the arm otherwise (``fanout 1``), that label is never a reader's word.
+_ARM_ID_MARKS = re.compile(r"[-\d_.:/=()\[\]\"]")
+
+
+def internal_arm_ids(report_input: ReportInput) -> dict[str, str]:
+    """Each arm's id a reader is never shown: one that differs, case-folded, from the name the page prints for its arm
+    (:func:`page_arm_names`), its alias and its served model, and holds
+    an id mark, a hyphen or a digit. A model arm, whose id is its served model's name, is the reader's word; a lever
+    arm's id is not. The alias exempts nothing beyond the printed name it falls back to: an input built from a run
+    sets every arm's alias to its id.
+
+    :param report_input: The report input.
+    :return: Each such id, to the name the page prints for its arm.
+    """
+    found: dict[str, str] = {}
+    page = page_arm_names(report_input)
+    for arm in report_input.arms:
+        printed = page[arm.id]
+        names = {name.casefold() for name in (printed, printed_arm_name(arm), arm.served_model) if name}
+        if arm.id.casefold() not in names and _ARM_ID_MARKS.search(arm.id):
+            found[arm.id] = printed
+    return found
+
+
+def arms_shown(text: str, report_input: ReportInput) -> str:
+    """A sentence the pipeline stored, naming each arm as the page does: its sentences name an arm by its id, which is
+    the campaign's label for it, and a page that prints one is refused by its own check (:func:`internal_arm_ids`).
+
+    :param text: The stored sentence, code's own words.
+    :param report_input: The report input.
+    :return: The sentence, each id a reader is never shown replaced by the name the page prints.
+    """
+    shown = internal_arm_ids(report_input)
+    if not shown:
+        return text
+    # The longest first, so an id another opens on is never cut in two.
+    ids = "|".join(re.escape(arm) for arm in sorted(shown, key=len, reverse=True))
+    return re.sub(rf"(?<![\w-])(?:{ids})(?![\w-])", lambda found: shown[found.group()], text)
+
+
 def _page_arm_names(report_input: ReportInput) -> dict[str, str]:
     """The names :func:`page_arm_names` reads, worked out of the input."""
     arms = report_input.arms
@@ -232,7 +275,9 @@ def printed_arm_name(arm: Arm) -> str:
 
 __all__ = [
     "NamedKind",
+    "arms_shown",
     "input_check_name",
+    "internal_arm_ids",
     "known_capitals",
     "page_arm_names",
     "printed_arm_name",

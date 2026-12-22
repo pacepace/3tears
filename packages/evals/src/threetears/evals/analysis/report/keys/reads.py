@@ -27,7 +27,7 @@ from threetears.evals.analysis.report.keys.figure import (
 )
 from threetears.evals.analysis.report.keys.luck import contrast_said, printed_change, reading_said
 from threetears.evals.analysis.report.keys.multiples import cost_multiple
-from threetears.evals.analysis.report.keys.names import _measure_reader_name, reader_name
+from threetears.evals.analysis.report.keys.names import _measure_reader_name, arms_shown, reader_name
 from threetears.evals.analysis.report.keys.vocabulary import (
     _LedgerAs,
     _arm,
@@ -286,7 +286,7 @@ def _reading_figure(report_input: ReportInput, aspect: Aspect, arm_id: str, stat
     if statistic == "verdict":
         return _text(path, reading_said(report_input, aspect.id, reading), "the reading")
     if statistic == "why":
-        return _text(path, written_reason(reading.why), "the reading's why")
+        return _text(path, _reason(report_input, reading.why), "the reading's why")
     return _text(path, getattr(reading, statistic), f"the reading's {statistic}")
 
 
@@ -330,6 +330,12 @@ _CONTRAST_STATISTICS = (
 
 def _contrasted(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
     return list(dict.fromkeys(c.measure for c in report_input.contrasts if c.arm == prior[0]))
+
+
+def _reason(report_input: ReportInput, reason: str | None) -> str | None:
+    """A stored reason as the page says it, its arms by the names the page prints."""
+    said = written_reason(reason)
+    return arms_shown(said, report_input) if said is not None else None
 
 
 def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: str, path: str) -> Figure:
@@ -383,7 +389,7 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
     if statistic == "pairing_r":
         return _number(path, contrast.pairing_r, "the arms' correlation across the paired cases", "plain")
     if statistic == "reason":
-        return _text(path, written_reason(contrast.reason), "the contrast's reason")
+        return _text(path, _reason(report_input, contrast.reason), "the contrast's reason")
     return _text(path, getattr(contrast, statistic), f"the contrast's {statistic}")
 
 

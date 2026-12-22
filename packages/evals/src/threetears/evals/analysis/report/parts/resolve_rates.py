@@ -49,6 +49,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from threetears.evals.analysis.quantities import MONEY
+from threetears.evals.analysis.report.keys.names import arms_shown
 from threetears.evals.analysis.report.cost_unit import priced_in_part
 from threetears.evals.analysis.report.blocks import ChartBlock
 from threetears.evals.analysis.report.charts import (
@@ -514,7 +515,7 @@ def _bar_read_strips(context: ChartContext) -> tuple[list[_Strip], str, tuple[st
                 drawn=drawn,
                 measure=measure,
             )
-            words = [read.status, *([read.why] if read.why else [])]
+            words = [read.status, *([arms_shown(read.why, context.report_input)] if read.why else [])]
             dots.append(dataclasses.replace(dot, tip=[*dot.tip, *words], hollow=read.status == "missed"))
         name = money_words(report_input, measure, drawn)
         title = f"{context.look.reader('aspect', aspect)} · {name}" if several_aspects else name
