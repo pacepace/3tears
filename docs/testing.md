@@ -362,7 +362,8 @@ GitHub either way.
 verdict, since GitHub's runners have no YugabyteDB to stand in when the pool cannot take the run:
 
 - ci.yml's `yugabyte` job, on a pull request into `develop` or `main` (on the pool route only, and
-  skipping its steps for a doc-only change);
+  skipping its steps for a doc-only change).
+  Merging or closing the pull request cancels it, with the rest of that pull request's CI (`cancel-closed.yml`).
 - `.github/workflows/yugabyte-nightly.yml`, every night over `develop` and `evals/main`, one matrix
   entry a ref, each checked out by name (a schedule runs against the default branch, and runs the
   workflow file as the default branch holds it). `TESTAMENT_CI=off` keeps it off the pool, and with

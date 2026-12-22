@@ -5,6 +5,11 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-22 (a merged pull request's CI is cancelled).** Two YugabyteDB CI runs of merged pull requests (#1558, #1629)
+had held the testament pool for up to 100 minutes. Asked whether to cancel both, and whether CI should cancel such runs
+when a pull request merges, as a small pull request of its own: "1 yes", then "2 yes". Lands in
+`.github/workflows/cancel-closed.yml`.
+
 **2026-12-22 (the unit suite's retry goes back).** Asked whether to restore the retry in #1558 and #1447: "Yes retry
 back in both, after confirming it does not in fact hide flaky tests. I think the opposite is true: without the retry,
 nothing logs the fact failed once and passed the second time, because models or scripts will just retry themselves or
