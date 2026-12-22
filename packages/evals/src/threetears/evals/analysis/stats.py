@@ -34,9 +34,10 @@ from __future__ import annotations
 import functools
 import math
 import sys
-from collections.abc import Collection, Hashable, Mapping, Sequence
+from collections.abc import Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
 from functools import lru_cache
+from itertools import accumulate
 from statistics import NormalDist
 from types import MappingProxyType
 from typing import Final, Literal, NamedTuple
@@ -139,7 +140,7 @@ def _sample_std(values: list[float]) -> float:
     if n < 2:
         return 0.0
     mean = sum(values) / n
-    return math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1))
+    return math.sqrt(sum([(v - mean) ** 2 for v in values]) / (n - 1))
 
 
 def standard_error_of_mean(values: list[float]) -> float | None:
@@ -1185,6 +1186,7 @@ def holm_adjust(p_values: Sequence[float], *, max_true: int | None = None) -> li
     return adjusted
 
 
+@functools.lru_cache(maxsize=1024, typed=True)
 def hedges_j(df: int) -> float | None:
     """Hedges' small-sample factor ``J(df) = Γ(df/2) / (√(df/2) · Γ((df − 1)/2))`` (Hedges 1981).
 
@@ -1450,6 +1452,9 @@ def exact_decimal(value: float | Fraction) -> Fraction:
     :param value: A float, or an exact value already.
     :return: The exact rational.
     """
+    # A float is the common case and is never a Fraction: asked first, it skips the abstract-class check.
+    if type(value) is float:
+        return _decimal_of(value)
     return value if isinstance(value, Fraction) else _decimal_of(float(value))
 
 
@@ -1486,12 +1491,13 @@ def no_spread_p(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -
     :param paired: Whether the two are one-to-one.
     :return: The exact p, or ``None`` when the values have spread and a t-test reads them.
     """
-    tolerance = _rounding_tolerance(a, b)
     if paired:
-        diffs = [y - x for x, y in zip(a, b)]
-        if not _all_equal(diffs, tolerance=tolerance):
+        if _differences_vary(a, b):
             return None
+        tolerance = _rounding_tolerance(a, b)
+        diffs = [y - x for x, y in zip(a, b)]
         return 1.0 if _all_equal([Fraction(0), *diffs], tolerance=tolerance) else _sign_flip_p(len(diffs))
+    tolerance = _rounding_tolerance(a, b)
     if not (_all_equal(a, tolerance=tolerance) and _all_equal(b, tolerance=tolerance)):
         return None
     return 1.0 if abs(a[0] - b[0]) <= tolerance else _constant_split_p(len(a), len(b))
@@ -1725,7 +1731,7 @@ def bounded_difference_interval(
     low, high = exact_decimal(value_range[0]), exact_decimal(value_range[1])
     a = [exact_decimal(v) for v in sample_a]
     b = [exact_decimal(v) for v in sample_b]
-    if any(not low <= v <= high for v in (*a, *b)):
+    if _floats_inside((*sample_a, *sample_b), low, high) is None and any(not low <= v <= high for v in (*a, *b)):
         return None
     tail = (1.0 - confidence) / 2.0
     if paired:
@@ -1856,10 +1862,16 @@ def separation_test(
     _check_mixture(mixture, paired=paired)
     if mixture and value_range is None:
         raise ValueError("a mixture bet reads a declared range: give value_range with mixture")
+    _require_exact(sample_a)
+    _require_exact(sample_b)
+    if len(sample_a) < 2 or len(sample_b) < 2 or (paired and len(sample_a) != len(sample_b)):
+        return SeparationTest(None, None)
+    if paired and not mixture and _differences_vary(sample_a, sample_b):
+        # Spread, so the t-test reads it: on the floats themselves, which are their exact decimals read back.
+        t_p = composite_significance([float(x) for x in sample_a], [float(y) for y in sample_b], paired=True).p_value
+        return SeparationTest(t_p, None if t_p is None else "t")
     a = [exact_decimal(x) for x in sample_a]
     b = [exact_decimal(y) for y in sample_b]
-    if len(a) < 2 or len(b) < 2 or (paired and len(a) != len(b)):
-        return SeparationTest(None, None)
     exact = no_spread_p(a, b, paired=paired)
     if exact == 1.0:
         return SeparationTest(1.0, "identical")
@@ -1876,6 +1888,36 @@ def separation_test(
     # The spread is exactly nonzero, so the t statistic exists unless its float residue vanishes.
     t_p = composite_significance([float(x) for x in a], [float(y) for y in b], paired=paired).p_value
     return SeparationTest(t_p, None if t_p is None else "t")
+
+
+def _require_exact(sample: Sequence[float | Fraction]) -> None:
+    """Raise wherever reading a value exactly (:func:`exact_decimal`) would: every finite float has an exact decimal, so
+    only the rest are read here.
+
+    :raises ValueError: A value that is not a number (``nan``, an infinity).
+    """
+    if _finite_floats(sample):
+        return
+    for value in sample:
+        if type(value) is not float or not math.isfinite(value):
+            exact_decimal(value)
+
+
+def _differences_vary(sample_a: Sequence[float | Fraction], sample_b: Sequence[float | Fraction]) -> bool:
+    """Whether two aligned samples' paired differences, each value read exactly (:func:`exact_decimal`), are not one
+    amount: some difference lies further from the first than the rounding their operands carry
+    (:func:`_rounding_tolerance`). The one rule of a paired spread: :func:`no_spread_p` paired is None exactly where
+    this is True, and :func:`separation_test` asks it first, over the values as given.
+
+    Read one pair at a time, so values with spread are told apart at the second pair rather than after reading every
+    value exactly. Floats or their exact decimals give the same answer: the tolerance over the floats is the one over
+    their exact values read back (a float's shortest decimal round-trips to it), and an exact value reads as itself.
+    """
+    tolerance = _rounding_tolerance(sample_a, sample_b)
+    first = exact_decimal(sample_b[0]) - exact_decimal(sample_a[0])
+    return any(
+        abs((exact_decimal(y) - exact_decimal(x)) - first) > tolerance for x, y in zip(sample_a, sample_b, strict=False)
+    )
 
 
 def separation_p(
@@ -2205,10 +2247,10 @@ def bet_decided_at(
     down = _mixture_log_path([1.0 - z for z in scaled], 0.5)
     threshold = math.log(1.0 / alpha)
     log_up, log_down = math.log(toward), math.log1p(-toward)
-    for index, (u, d) in enumerate(zip(up, down)):
-        if _log_add_exp(u + log_up, d + log_down) >= threshold:
-            upward = u + log_up >= d + log_down
-            return index + 1, upward, math.exp(u if upward else d)
+    for index, hedged in enumerate(_log_add_exps([u + log_up for u in up], down, log_down)):
+        if hedged >= threshold:
+            upward = up[index] + log_up >= down[index] + log_down
+            return index + 1, upward, math.exp(up[index] if upward else down[index])
     return None
 
 
@@ -2246,13 +2288,67 @@ def _scaled_to_unit(
     low, high = exact_decimal(value_range[0]), exact_decimal(value_range[1])
     if high <= low:
         raise ValueError(f"value_range {value_range} is empty")
-    exact = [exact_decimal(v) for v in values]
-    if any(not low <= v <= high for v in exact):
-        raise ValueError(f"a value lies outside value_range {value_range}")
+    floats = _floats_inside(values, low, high)
+    if floats is None:
+        exact = [exact_decimal(v) for v in values]
+        if any(not low <= v <= high for v in exact):
+            raise ValueError(f"a value lies outside value_range {value_range}")
+        floats = [float(v) for v in exact]
     # Checked exactly above; the betting itself is float arithmetic, clamped so a rounding cannot leave the range.
     low_f, width = float(low), float(high - low)
-    scaled = [min(1.0, max(0.0, (float(v) - low_f) / width)) for v in exact]
+    # min(1.0, max(0.0, x)) spelled as comparisons, which pick the same floats, without two builtin calls per value.
+    scaled = [
+        floored if (floored := x if (x := (value - low_f) / width) > 0.0 else 0.0) < 1.0 else 1.0 for value in floats
+    ]
     return scaled if planned_n is not None or ordered else [scaled[i] for i in bet_order(len(scaled))]
+
+
+def _floats_inside(values: Sequence[float | Fraction], low: Fraction, high: Fraction) -> list[float] | None:
+    """Each value as the float the betting reads (its exact value's float), where every one is a float or an exact
+    value lying inside ``[low, high]`` exactly; None otherwise, and the caller reads the values exactly, which raises
+    where they must.
+
+    A float is compared as a float where ``low`` and ``high`` are exact decimals of floats (a range declared in floats):
+    the exact decimals of finite floats are ordered as the floats are (a float's shortest decimal rounds back to it,
+    and rounding never reverses an order), so the float comparison is the exact one, at a fraction of its cost. An
+    exact value strictly inside the floats of the bounds is strictly inside the bounds (rounding never reverses an
+    order); only one that rounds onto a bound is compared exactly.
+    """
+    low_f, high_f = float(low), float(high)
+    floats_compare = _decimal_of(low_f) == low and _decimal_of(high_f) == high
+    if floats_compare and values and set(map(type, values)) == {float}:
+        # Every value a float, compared as one: the least and the most against the bounds, and a nan, which no
+        # comparison catches, by the sum it poisons.
+        if min(values) >= low_f and max(values) <= high_f and not math.isnan(sum(values)):
+            return list(map(float, values))
+        return None
+    floats = []
+    for value in values:
+        if type(value) is float and floats_compare:
+            # A nan compares false, so it falls to the exact read, which refuses it.
+            if not low_f <= value <= high_f:
+                return None
+            floats.append(value)
+        elif type(value) is Fraction:
+            numerator, denominator = value.numerator, value.denominator
+            if abs(numerator).bit_length() - denominator.bit_length() >= 1000:
+                # Too large for a float to hold, or nearly: read exactly.
+                return None
+            # float(value), spelled as the division it is: one correctly rounded quotient of two integers.
+            as_float = numerator / denominator
+            # Fraction's own comparison, cross-multiplied (its denominators are positive), at a bound the float meets.
+            if not (
+                low_f < as_float < high_f
+                or (
+                    low.numerator * denominator <= numerator * low.denominator
+                    and numerator * high.denominator <= high.numerator * denominator
+                )
+            ):
+                return None
+            floats.append(as_float)
+        else:
+            return None
+    return floats
 
 
 @lru_cache(maxsize=256)
@@ -2287,12 +2383,17 @@ def _plug_in_stakes(scaled: Sequence[float], alpha: float, horizon: int) -> list
     """Each value's predictable plug-in stake before its cap, ``sqrt(2 ln(1/α) / (N σ̂²))``, with N the cases the bet
     was fixed for (``horizon``): it does not depend on the null, nor on how many values have been read."""
     n = horizon
-    stakes = []
+    stakes: list[float] = []
+    append, sqrt = stakes.append, math.sqrt
     total = squares = 0.0
-    for t, z in enumerate(scaled):
-        stakes.append(math.sqrt(2.0 * math.log(1.0 / alpha) / (n * ((0.25 + squares) / (t + 1)))))
+    numerator = 2.0 * math.log(1.0 / alpha)
+    # The values read so far, plus one, counted as a float: the same divisor as the integer, which converts exactly.
+    count = 1.0
+    for z in scaled:
+        append(sqrt(numerator / (n * ((0.25 + squares) / count))))
         total += z
-        squares += (z - (0.5 + total) / (t + 2)) ** 2
+        count += 1.0
+        squares += (z - (0.5 + total) / count) ** 2
     return stakes
 
 
@@ -2303,29 +2404,35 @@ def _betting_p_staked(scaled: Sequence[float], stakes: Sequence[float], m: float
         return 0.0 if any(z > 0.0 for z in scaled) else 1.0
     if m >= 1.0:
         return 1.0
-    return _capital_p(_log_capital_path(scaled, stakes, m))
+    # _capital_p of the bet's path: the most its log capital reaches, its start (0.0) among the capitals compared, so
+    # a capital that never rises above its start reads p = 1.
+    return min(1.0, math.exp(-max(_log_capitals(scaled, stakes, m))))
 
 
-def _log_capital_path(scaled: Sequence[float], stakes: Sequence[float], m: float) -> list[float]:
-    """The one bet every test by betting here makes: its log capital after each value, against the rescaled null ``m``
-    in ``(0, 1)``, each value multiplying the capital by ``1 + λ (z − m)`` with ``λ`` its stake capped at
-    :data:`_BET_CAP` ``/ m``, so no value at the bottom of the range can ruin it.
+def _log_capitals(scaled: Sequence[float], stakes: Sequence[float] | float, m: float) -> Iterator[float]:
+    """The one bet every test by betting here makes: its log capital against the rescaled null ``m`` in ``(0, 1)``,
+    first the 0.0 it starts at (a capital of 1), then after each value, each value multiplying the capital by
+    ``1 + λ (z − m)`` with ``λ`` its stake capped at :data:`_BET_CAP` ``/ m``, so no value at the bottom of the range can
+    ruin it.
+
+    Every reading of a bet reads it here: :func:`_betting_p_staked` its peak, :func:`_mixture_log_path` each of its
+    stakes' paths (dropping the start).
 
     :param scaled: The values on ``[0, 1]``, in the order bet on.
-    :param stakes: Each value's stake before its cap.
+    :param stakes: Each value's stake before its cap, or one stake staked on every value.
     :param m: The rescaled null mean, strictly inside ``(0, 1)``.
-    :return: The log capital after each value, in order.
+    :return: The log capital at the start and after each value, in order, as it is read.
     """
     cap = _BET_CAP / m
-    log1p = math.log1p
-    log_capital = 0.0
-    path = []
-    # min() spelled as a comparison, which picks the same float, without a builtin call per value: a bisection runs
-    # this loop over every value 33 times a bound.
-    for z, stake in zip(scaled, stakes):
-        log_capital += log1p((cap if cap < stake else stake) * (z - m))
-        path.append(log_capital)
-    return path
+    # min() spelled as a comparison, which picks the same float, without a builtin call per value: a bisection reads
+    # this over every value 33 times a bound, and a mixture ten times a reading. One stake on every value is capped once,
+    # and multiplies each value's distance from the null without a stake read beside it.
+    if isinstance(stakes, float):
+        bet = cap if cap < stakes else stakes
+        moves = [bet * (z - m) for z in scaled]
+    else:
+        moves = [(cap if cap < stake else stake) * (z - m) for z, stake in zip(scaled, stakes)]
+    return accumulate(map(math.log1p, moves), initial=0.0)
 
 
 def _capital_p(log_path: Sequence[float]) -> float:
@@ -2346,6 +2453,8 @@ _MIXTURE_STAKES = 10
 #: lost nothing measured to n = 100; where only the smallest stake grows (a tiny effect over very many cases) it can
 #: need more cases, since that stake's weight falls from 1/10 to 1/55. Any fixed weighting is valid.
 _MIXTURE_WEIGHTS = tuple(j / (_MIXTURE_STAKES * (_MIXTURE_STAKES + 1) / 2) for j in range(1, _MIXTURE_STAKES + 1))
+#: Each weight's log, which every mixed capital adds to its bet's.
+_LOG_MIXTURE_WEIGHTS = tuple(math.log(weight) for weight in _MIXTURE_WEIGHTS)
 
 #: The share of a declared direction's capital on that direction (:func:`_hedged_log_path`'s ``toward``): the rest
 #: is staked the other way, so a gross move against the question is still shown, at ten times the evidence. A one-sided
@@ -2369,17 +2478,22 @@ ADVICE_BARS: Mapping[Literal["easy", "hard"], float] = MappingProxyType(
 )
 
 
-def _log_add_exp(a: float, b: float) -> float:
-    """``log(e^a + e^b)``, without overflow."""
-    if a == -math.inf:
-        return b
-    high, low = (a, b) if a >= b else (b, a)
-    return high + math.log1p(math.exp(low - high))
+def _log_add_exps(a: Iterable[float], b: Iterable[float], weight: float) -> list[float]:
+    """``log(e^x + e^(weight + y))`` for each pair ``x``, ``y`` of ``a`` and ``b`` taken together, without overflow:
+    ``weight + y`` where ``x`` is ``-inf`` (nothing yet), else the larger plus ``log1p`` of ``e`` to their difference.
+    The one sum of capitals held as logs, ``b``'s each scaled by ``e^weight`` (a log weight); a list at a time, so a
+    path's values cost no call each."""
+    log1p, exp, nothing = math.log1p, math.exp, -math.inf
+    return [
+        y if x == nothing else (x + log1p(exp(y - x)) if x >= y else y + log1p(exp(x - y)))
+        for x, log_capital in zip(a, b, strict=True)
+        for y in (weight + log_capital,)
+    ]
 
 
 def _mixture_log_path(scaled: Sequence[float], m: float) -> list[float]:
     """The mixture stake's log capital after each value against the rescaled null ``m``: the weighted mean of
-    :data:`_MIXTURE_STAKES` bets (:func:`_log_capital_path`), the j-th staking ``j / D`` of the cap :data:`_BET_CAP`
+    :data:`_MIXTURE_STAKES` bets (:func:`_log_capitals`), the j-th staking ``j / D`` of the cap :data:`_BET_CAP`
     ``/ m`` on every value with weight :data:`_MIXTURE_WEIGHTS` (in proportion to ``j``). No stake or weight depends on
     a declared count, on α or on the values, so the mixture is one capital however many values follow (Waudby-Smith and
     Ramdas 2024, §5.6).
@@ -2400,17 +2514,13 @@ def _mixture_log_path(scaled: Sequence[float], m: float) -> list[float]:
         return path
     if m >= 1.0:
         return [0.0] * len(scaled)
-    n = len(scaled)
-    paths = [
-        _log_capital_path(scaled, [j / _MIXTURE_STAKES * _BET_CAP / m] * n, m) for j in range(1, _MIXTURE_STAKES + 1)
-    ]
-    log_weights = [math.log(weight) for weight in _MIXTURE_WEIGHTS]
-    mixed = []
-    for column in zip(*paths):
-        total = -math.inf
-        for log_weight, log_capital in zip(log_weights, column):
-            total = _log_add_exp(total, log_weight + log_capital)
-        mixed.append(total)
+    # Each value's mix adds the bets in order of j, a bet at a time across every value rather than a value at a time,
+    # from nothing (-inf), so each value's sum is the same float a value-at-a-time loop makes.
+    mixed = [-math.inf] * len(scaled)
+    for j, log_weight in enumerate(_LOG_MIXTURE_WEIGHTS, start=1):
+        bet = _log_capitals(scaled, j / _MIXTURE_STAKES * _BET_CAP / m, m)
+        next(bet)  # the start, which no value has moved
+        mixed = _log_add_exps(mixed, bet, log_weight)
     return mixed
 
 
@@ -2428,7 +2538,7 @@ def _hedged_log_path(scaled: Sequence[float], m: float, toward: float = 0.5) -> 
     up = _mixture_log_path(scaled, m)
     down = _mixture_log_path([1.0 - z for z in scaled], 1.0 - m)
     log_up, log_down = math.log(toward), math.log1p(-toward)
-    return [_log_add_exp(u + log_up, d + log_down) for u, d in zip(up, down)]
+    return _log_add_exps([u + log_up for u in up], down, log_down)
 
 
 def _hedged_p(scaled: Sequence[float], m: float, toward: float = 0.5) -> float:
@@ -2602,7 +2712,9 @@ def bounded_separation_p(
     if len(a) < 2 or len(b) < 2 or (paired and len(a) != len(b)):
         return None
     low, high = exact_decimal(value_range[0]), exact_decimal(value_range[1])
-    if high <= low or any(not low <= v <= high for v in (*a, *b)):
+    if high <= low or (
+        _floats_inside((*sample_a, *sample_b), low, high) is None and any(not low <= v <= high for v in (*a, *b))
+    ):
         return None
     if paired:
         width = float(high - low)
@@ -2818,15 +2930,26 @@ def _all_equal(values: Sequence[float | Fraction], *, tolerance: Fraction = Frac
     return all(abs(Fraction(value) - first) <= tolerance for value in values)
 
 
-def _rounding_tolerance(*samples: Sequence[Fraction]) -> Fraction:
+def _rounding_tolerance(*samples: Sequence[float | Fraction]) -> Fraction:
     """How far apart two exact values of these samples, or two differences of them, may be and still be one amount.
 
     Each operand came out of float arithmetic and carries up to half a unit in its last place, and a difference of two
     carries both, so :data:`_ROUNDING_ULPS` units in the last place of the largest operand bounds what rounding alone
     can put between them, with room for the arithmetic that made the operands.
     """
-    largest = max((abs(float(value)) for sample in samples for value in sample), default=0.0)
+    if all(_finite_floats(sample) for sample in samples):
+        # The same largest magnitude, found at C speed where every value is a finite float already.
+        largest = max((max(map(abs, map(float, sample))) for sample in samples if sample), default=0.0)
+    else:
+        largest = max((abs(float(value)) for sample in samples for value in sample), default=0.0)
     return Fraction(_ROUNDING_ULPS * math.ulp(largest))
+
+
+def _finite_floats(sample: Sequence[float | Fraction]) -> bool:
+    """Whether every value is a finite float (an empty sample is): asked at C speed, the types by a set and the
+    finiteness by the sum, which an infinity or a nan makes not finite (as an overflowing sum does, a false no that only
+    sends the caller the slow way)."""
+    return not sample or (set(map(type, sample)) == {float} and math.isfinite(sum(sample)))
 
 
 def level_difference[Case: Hashable](

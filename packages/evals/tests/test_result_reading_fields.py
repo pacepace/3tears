@@ -414,12 +414,6 @@ def read_bundle(read: Campaign, part: str) -> list[str]:
     return [report_read(read.host, read.campaign_id, read.scope_id, format=form, trials=trials).body]
 
 
-def read_whole_bundle(read: Campaign) -> list[str]:
-    """The bundle family whole, its parts in :data:`BUNDLE_PARTS` order: every aspect's bundle and its fingerprint, the
-    campaign's frame, then the code-only pages."""
-    return [output for part in BUNDLE_PARTS for output in read_bundle(read, part)]
-
-
 def regressed_steps(read: Campaign) -> list[tuple[str, str]]:
     """Each tracked measure's first run whose step into it reads ``regressed``, as ``(measure, run_id)``.
 
@@ -442,34 +436,110 @@ def regressed_steps(read: Campaign) -> list[tuple[str, str]]:
     return found
 
 
-def read_aggregates(read: Campaign, steps: list[tuple[str, str]], *, lenses: bool = True) -> list[str]:
-    """The aggregates family: the regression watch on ``steps``, then each lens over the campaign's scope (unless
-    ``lenses`` is off)."""
+#: The aggregates family's reads in pieces, in the family's order (:func:`read_aggregates`): a test that reads the family
+#: twice over (on both read paths, or as results and as readings) compares it a piece at a time, so the pool spreads
+#: the pieces and no test reads the whole family twice. The regression watch reads in :data:`WATCH_PIECE`, the only
+#: piece a family read without its lenses holds.
+AGGREGATE_PIECES = (
+    "watch-pivots",
+    "pivots",
+    "more-pivots",
+    "histories",
+    "histories-frontiers",
+    "spend-comparison-sets",
+)
+WATCH_PIECE, _PIVOTS, _MORE_PIVOTS, _HISTORIES, _FRONTIERS, _SPEND = AGGREGATE_PIECES
+
+#: The piece each measure's pivot is read in, by measure: one for each of :data:`PIVOT_MEASURES`.
+_PIVOT_PIECES = {
+    METRIC_COMPOSITE: WATCH_PIECE,
+    METRIC_TRANSCRIPT: WATCH_PIECE,
+    METRIC_OUTCOME: _PIVOTS,
+    "goal_state": _PIVOTS,
+    "cost_usd": _MORE_PIVOTS,
+    "score": _MORE_PIVOTS,
+}
+
+#: The piece each measure's history is read in, by measure: one for each of :data:`MEASURES`.
+_HISTORY_PIECES = {
+    METRIC_COMPOSITE: _HISTORIES,
+    METRIC_TRANSCRIPT: _HISTORIES,
+    METRIC_OUTCOME: _HISTORIES,
+    "cost_usd": _FRONTIERS,
+    "total_ms": _FRONTIERS,
+}
+
+
+def _pieces_by_measure(pieces: dict[str, str], measures: tuple[str, ...], what: str) -> dict[str, str]:
+    """``pieces``, checked to give each of ``measures`` exactly one piece of :data:`AGGREGATE_PIECES` and no other
+    measure one: a measure added to ``measures`` and given no piece fails here by name, never read in no piece."""
+    unmapped = [measure for measure in measures if measure not in pieces]
+    assert not unmapped, f"{what} measures read in no piece of the aggregates family: {unmapped}; give each a piece"
+    unread = sorted(set(pieces) - set(measures))
+    assert not unread, f"{what} pieces for measures the family does not read: {unread}"
+    strays = {measure: piece for measure, piece in pieces.items() if piece not in AGGREGATE_PIECES}
+    assert not strays, f"{what} measures in a piece that is not one of AGGREGATE_PIECES: {strays}"
+    return pieces
+
+
+def _aggregate_reads(
+    read: Campaign, steps: list[tuple[str, str]], *, lenses: bool
+) -> list[tuple[str, Callable[[], str]]]:
+    """Each read of the aggregates family, in its order, beside the piece (:data:`AGGREGATE_PIECES`) it is read in."""
     host, scope_id = read.host, read.scope_id
-    outputs = []
+    reads: list[tuple[str, Callable[[], str]]] = []
     for measure, run_id in steps:
-        watch = RegressionWatch(host=host, sink=_unused_sink, measures=(measure,))
-        outputs.append(_json([alert.model_dump(mode="json") for alert in watch.check(run_id, scope_id)]))
+
+        def checked(measure: str = measure, run_id: str = run_id) -> str:
+            watched = RegressionWatch(host=host, sink=_unused_sink, measures=(measure,))
+            return _json([alert.model_dump(mode="json") for alert in watched.check(run_id, scope_id)])
+
+        reads.append((WATCH_PIECE, checked))
     if not lenses:
-        return outputs
+        return reads
+    pivot_pieces = _pieces_by_measure(_PIVOT_PIECES, PIVOT_MEASURES, "pivot")
     for measure in PIVOT_MEASURES:
-        pivoted = scope_pivot(host, scope_id, row_factor="model", column_factor="test_case_id", metric=measure)
-        outputs.append(pivoted.model_dump_json())
+
+        def pivoted(measure: str = measure) -> str:
+            return scope_pivot(
+                host, scope_id, row_factor="model", column_factor="test_case_id", metric=measure
+            ).model_dump_json()
+
+        reads.append((pivot_pieces[measure], pivoted))
+    history_pieces = _pieces_by_measure(_HISTORY_PIECES, MEASURES, "history")
     for measure in MEASURES:
-        outputs.append(scope_history(host, scope_id, metric=measure).model_dump_json())
-    outputs.append(scope_frontier(host, scope_id).model_dump_json())
-    outputs.append(scope_frontier(host, scope_id, bar=0.5).model_dump_json())
-    outputs.append(_json(program_budget(host.storage, scope_id, list_runs=_lister(host))))
-    outputs.append(_json(orphaned_runs(host.storage, scope_id, list_runs=_lister(host))))
-    outputs.append(_json(comparison_sets(host.storage, scope_id, list_runs=_lister(host), profile=host.profile)))
-    outputs.append(
-        _json(
-            comparison_sets(
-                host.storage, scope_id, list_runs=_lister(host), profile=host.profile, campaign_id=read.campaign_id
-            )
-        )
-    )
-    return outputs
+
+        def seriesed(measure: str = measure) -> str:
+            return scope_history(host, scope_id, metric=measure).model_dump_json()
+
+        reads.append((history_pieces[measure], seriesed))
+    reads += [
+        (_FRONTIERS, lambda: scope_frontier(host, scope_id).model_dump_json()),
+        (_FRONTIERS, lambda: scope_frontier(host, scope_id, bar=0.5).model_dump_json()),
+        (_SPEND, lambda: _json(program_budget(host.storage, scope_id, list_runs=_lister(host)))),
+        (_SPEND, lambda: _json(orphaned_runs(host.storage, scope_id, list_runs=_lister(host)))),
+        (
+            _SPEND,
+            lambda: _json(comparison_sets(host.storage, scope_id, list_runs=_lister(host), profile=host.profile)),
+        ),
+        (
+            _SPEND,
+            lambda: _json(
+                comparison_sets(
+                    host.storage, scope_id, list_runs=_lister(host), profile=host.profile, campaign_id=read.campaign_id
+                )
+            ),
+        ),
+    ]
+    return reads
+
+
+def read_aggregates(
+    read: Campaign, steps: list[tuple[str, str]], *, lenses: bool = True, piece: str | None = None
+) -> list[str]:
+    """The aggregates family: the regression watch on ``steps``, then each lens over the campaign's scope (unless
+    ``lenses`` is off); or only its reads in ``piece`` (:data:`AGGREGATE_PIECES`), in the family's order."""
+    return [output() for at, output in _aggregate_reads(read, steps, lenses=lenses) if piece in (None, at)]
 
 
 async def _unused_sink(alert: RegressionAlert) -> None:

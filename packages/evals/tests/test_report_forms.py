@@ -963,8 +963,9 @@ def test_the_control_cell_issues_only_the_level_it_prints(two_aspects: bool) -> 
     candidates' baselines compared, not issued), each candidate's level beside its change, and each baseline a cell
     names in words; on the row across the aspects, the control's level across them in place of its own figure; and
     each arm's pass rate the cost and pass rate chart states."""
-    forms, _ = _ledger_and_page(lambda: _scaled_page(two_aspects=two_aspects))
-    rows = _named(_scaled_page(two_aspects=two_aspects).blocks, "scorecard").rows
+    # The page and the one forms it was built with, built once: every check below reads that page.
+    page, forms = _page_and_forms(lambda: _scaled_page(two_aspects=two_aspects))
+    rows = _named(page.blocks, "scorecard").rows
     assert len(rows) == (3 if two_aspects else 1), "two aspects and the row across them, or one aspect"
     printed = [
         cell
@@ -975,9 +976,7 @@ def test_the_control_cell_issues_only_the_level_it_prints(two_aspects: bool) -> 
     named = sum((cell.flag or "").count("'s ") for cell in printed if cell.level is not None)
     # The cost and pass rate chart states each arm's pass rate across the aspects too, in its values table.
     charted = sum(
-        len(block.points)
-        for block in _scaled_page(two_aspects=two_aspects).blocks
-        if isinstance(block, ChartBlock) and block.chart == "cost_quality"
+        len(block.points) for block in page.blocks if isinstance(block, ChartBlock) and block.chart == "cost_quality"
     )
     levels = forms.issued("passed", kind="trial", role="level")
     assert len(levels) == len(printed) + named + charted
@@ -1649,12 +1648,17 @@ def test_the_key_walk_reaches_every_family() -> None:
             if not unreached:
                 break
             try:
+                # A key of a family already reached reaches nothing more, so its figure is not read: which family a key
+                # is of is read off its path alone (every key of every fixture is resolved by the test below).
+                form = key_form(key, held).form
+                if form not in unreached:
+                    continue
                 resolve(key, held)
             except UnresolvableReference:
                 # NOSILENT: a key the input states no figure for reaches no family; the walk reads every combination of
                 # the input's ids, and skips these.
                 continue
-            unreached.discard(key_form(key, held).form)
+            unreached.discard(form)
     assert len(forms) > 100, "the grammar lists every family, so this must read them"
     assert not unreached, sorted(unreached)
 

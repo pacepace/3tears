@@ -97,8 +97,13 @@ WHOLE_OBJECT_READS = frozenset(
 #: Where the source tree a call site is reported relative to starts.
 _SRC = Path(evals_package.__file__).resolve().parent
 
-#: Each call site's name, by code object and line.
-_SITES: dict[tuple[CodeType, int], str] = {}
+#: Every code object a read was made from, by ``id()``, held so that no other object takes its id: the caches below are
+#: keyed by a code's id, since a code object hashes its whole contents on every lookup.
+_CODES: dict[int, CodeType] = {}
+
+#: Each call site's name, by its code's id and the instruction offset: an offset lies on one line, and a frame's offset
+#: is read as it is, where its line is computed from the code's line table on every read.
+_SITES: dict[tuple[int, int], str] = {}
 
 #: Where pydantic's own source lives: a read it makes (a ``model_copy`` copying, a ``model_dump`` serializing) is not a
 #: reader's.
@@ -150,11 +155,15 @@ class ResultAccess:
 
 
 class _Session:
-    """The one recording block running: what it read, and the frame read last with its code (see :func:`_caller`)."""
+    """The one recording block running: what it read, the frame read last with its code (see :func:`_caller`), and each
+    read of a field that is not prose already recorded, by its code, instruction offset, recording class and name (see
+    :func:`_note`)."""
 
-    access: ResultAccess | None = None
-    frame: FrameType | None = None
-    code: CodeType | None = None
+    def __init__(self) -> None:
+        self.access: ResultAccess | None = None
+        self.frame: FrameType | None = None
+        self.code: CodeType | None = None
+        self.noted: set[tuple[int, int, type, str]] = set()
 
 
 _SESSION = _Session()
@@ -163,14 +172,20 @@ _SESSION = _Session()
 #: when its object is collected (``weakref.finalize``), so an id reused later is never mistaken for it.
 _OWNERS: dict[int, str] = {}
 
+#: Each model class's fields, beside the path each sits at, by the class and the path its instances sit at.
+_FIELD_PATHS: dict[tuple[type[BaseModel], str], tuple[tuple[str, str], ...]] = {}
+
+#: Whether each model class declares a prose field, as each is first recorded.
+_BEARS_PROSE: dict[type[BaseModel], bool] = {}
+
 #: Each recording class, by the class it records and the path its instances sit at.
 _CLASSES: dict[tuple[type[BaseModel], str], type[BaseModel]] = {}
 
 #: Each source file parsed for prose classification: its Attribute nodes by position, and each node's parent.
 _PARSED: dict[str, tuple[dict[tuple[int, int, int, int], ast.Attribute], dict[ast.AST, ast.AST]]] = {}
 
-#: Each call site's truth-only verdict, by code object and instruction offset.
-_TRUTH: dict[tuple[CodeType, int], bool] = {}
+#: Each call site's truth-only verdict, by its code's id and the instruction offset.
+_TRUTH: dict[tuple[int, int], bool] = {}
 
 
 def _joined(prefix: str, name: str) -> str:
@@ -179,7 +194,7 @@ def _joined(prefix: str, name: str) -> str:
 
 def _site(frame: FrameType, code: CodeType) -> str:
     """``frame``'s call site: its file relative to the evals source (or its name, outside it), line and function."""
-    key = (code, frame.f_lineno)
+    key = (id(code), frame.f_lasti)
     site = _SITES.get(key)
     if site is None:
         path = Path(code.co_filename).resolve()
@@ -211,6 +226,7 @@ def _caller() -> tuple[FrameType, CodeType] | None:
     else:
         code = frame.f_code
         _SESSION.frame, _SESSION.code = frame, code
+        _CODES.setdefault(id(code), code)
     if code is None or code.co_filename.startswith(_PYDANTIC):
         return None
     return frame, code
@@ -255,7 +271,7 @@ def _in_truth_context(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
 
 def _truth_only(frame: FrameType, code: CodeType) -> bool:
     """Whether the read ``frame`` (running ``code``) is making is a truth test of the value (see the module docstring)."""
-    key = (code, frame.f_lasti)
+    key = (id(code), frame.f_lasti)
     verdict = _TRUTH.get(key)
     if verdict is None:
         positions = list(code.co_positions())
@@ -288,6 +304,13 @@ def _note(owner: object, name: str, *, prose: bool = False) -> None:
     if caller is None:
         return
     frame, code = caller
+    if not prose:
+        # A read made again where it was made before, of the same field at the same path, records nothing new: a
+        # reader's loop makes it once per result, so it is known by what makes it, before its site or path is spelled.
+        seen = (id(code), frame.f_lasti, type(owner), name)
+        if seen in _SESSION.noted:
+            return
+        _SESSION.noted.add(seen)
     site = _site(frame, code)
     read = _joined(type(owner).__recorded_path__, name)  # type: ignore[attr-defined]
     if prose:
@@ -396,18 +419,35 @@ def _recording_class(base: type[BaseModel], path: str) -> type[BaseModel]:
     return held
 
 
+def _field_paths(base: type[BaseModel], path: str) -> tuple[tuple[str, str], ...]:
+    """Each field of ``base``, beside the path it sits at under ``path``: spelled once, as every model of a result
+    hydrated has each of them walked."""
+    held = _FIELD_PATHS.get((base, path))
+    if held is None:
+        held = _FIELD_PATHS[(base, path)] = tuple((name, _joined(path, name)) for name in base.model_fields)
+    return held
+
+
 def _record(model: BaseModel, path: str, owner: str) -> None:
     """Swap ``model``'s class, and each nested model's, for its recording subclass at ``path``, in place."""
     base = type(model)
     if isinstance(model, RecordingModel):
         return
-    for name in base.model_fields:
-        value = model.__dict__.get(name)
-        _record_value(value, _joined(path, name), owner)
+    held = model.__dict__
+    for name, at in _field_paths(base, path):
+        _record_value(held.get(name), at, owner)
     object.__setattr__(model, "__class__", _recording_class(base, path))
-    if PROSE_FIELDS & set(base.model_fields):
+    if _bears_prose(base):
         _OWNERS[id(model)] = owner
         weakref.finalize(model, _OWNERS.pop, id(model), None)
+
+
+def _bears_prose(base: type[BaseModel]) -> bool:
+    """Whether ``base`` declares a prose field (:data:`PROSE_FIELDS`), noted once per class."""
+    bears = _BEARS_PROSE.get(base)
+    if bears is None:
+        bears = _BEARS_PROSE[base] = bool(PROSE_FIELDS & set(base.model_fields))
+    return bears
 
 
 def _record_value(value: object, path: str, owner: str) -> None:
@@ -463,8 +503,10 @@ def recording() -> Iterator[ResultAccess]:
         raise RuntimeError("a recording block is already running; they do not nest")
     access = ResultAccess()
     _SESSION.access = access
+    _SESSION.noted = set()
     try:
         yield access
     finally:
         _SESSION.access = None
         _SESSION.frame = _SESSION.code = None
+        _SESSION.noted = set()

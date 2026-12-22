@@ -1171,3 +1171,9 @@ had one red outside the 12-18 version-check ruling: #1555 (`test_rebuild_streams
 against its 2.0x margin, both on markpace-mbp). The `.31` to `.32` diff touches only evals, which that test does not run.
 #1549 failed once and passed when retaken. Asked whether `discodon-search-extract.32` may be tagged past #1555 on this
 tag only, the owner: "Yes please do". It covers that one red on this tag only.
+
+**2026-12-09 (test long poles).** Asked whether to `--force` the verify pass on review rev-20261209T082953Z-635adec1
+for perf/evals-test-long-poles, whose saved suite evidence holds 3 failures (the v0.96.7-sections tests, red on clean
+`evals/main` too, request 6ef36ece; they clear when the evals line takes develop after #1447), or wait for #1447. The
+owner said "Yes to recommendations": force the verify pass, then commit and push the review fixes. Not granted:
+merging any PR.
