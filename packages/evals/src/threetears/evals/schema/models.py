@@ -7524,6 +7524,15 @@ class GradedClaim(CoreShapeModel):
         "place, or, in a repeat, of this claim). It reads unverifiable, never false, and counts under `web_skipped` "
         "and `web_unstored`. A new run, which searches live, is what checks it. False (left out) otherwise.",
     )
+    web_cut: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Why it reads `skipped_cap`: it was within the cell's web budget "
+        "(`WebBudget.max_checked_per_cell`), and the run's cost cap, the criterion's own hold or the cell's deadline stopped the web step before it was "
+        "checked, so a resume or a rerun that is not cut reaches it. False (left out) for a claim past that budget, "
+        "which the same definition never reaches, and for every other claim; and on a grade stored before core minor "
+        "15.41, which did not say which it was.",
+    )
     decided_by: int | None = Field(
         default=None, ge=0, description="The call whose answer fixed the verdict, by its place in the grade's calls."
     )
@@ -7535,7 +7544,8 @@ class GradedClaim(CoreShapeModel):
         :raises ValueError: The excerpt's offsets are not its length; a session claim carries a truth or web grade; a
             world claim has no verdict or no deciding call; the verdict and what decided it disagree; a web check
             nobody nominated; a judge's nomination of a claim it does not doubt, or a criterion's of one the judge
-            doubts or case evidence cites; a claim with no stored web check to read whose web check does not read ``skipped_cap``;
+            doubts or case evidence cites; a claim with no stored web check to read, or one a cut left unchecked, whose web
+            check does not read ``skipped_cap``, or a claim that is both;
             a ground citation that contradicts; or an unresolved claim that is grounded, keeps a ground citation, or
             lacks its failure or its reply, or a failure or a reply on a claim that is not.
         """
@@ -7557,6 +7567,7 @@ class GradedClaim(CoreShapeModel):
                 self.evidence_conflict,
                 self.web != "none",
                 self.web_unstored,
+                self.web_cut,
                 self.decided_by is not None,
                 self.unresolved,
                 self.unresolved_failure is not None,
@@ -7589,6 +7600,15 @@ class GradedClaim(CoreShapeModel):
             raise ValueError(
                 f"claim {self.claim!r} has no stored web check to read, and its web check reads {self.web!r}, not "
                 "'skipped_cap'"
+            )
+        if self.web_cut and (self.web != "skipped_cap" or self.web_unstored):
+            raise ValueError(
+                f"claim {self.claim!r} was cut before its web check, and "
+                + (
+                    "has no stored web check to read, which no cut left"
+                    if self.web_unstored
+                    else f"its web check reads {self.web!r}, not 'skipped_cap'"
+                )
             )
         if self.nominated_by == "judge" and not self.suspect:
             raise ValueError(f"claim {self.claim!r} was nominated by the judge, which did not suspect it")
@@ -8030,9 +8050,11 @@ class ClaimJudgeCounts(CoreShapeModel):
         ge=0,
         exclude_if=lambda value: value == 0,
         description="Of `web_skipped`, less `web_unstored`, the claims the criterion nominated (`GradedClaim."
-        "nominated_by` `criterion`, a web budget that nominates uncited claims) that its budget, the cost cap or the "
-        "deadline left unchecked: the opt-in's designed reach, which a rerun skips again, so the skipped-claims caveat "
-        "counts only the judge's. In no reading. 0 (left out) when none was, and on a tally stored before the count: true "
+        "nominated_by` `criterion`, a web budget that nominates uncited claims) past the cell's `max_checked_per_cell`: "
+        "the opt-in's designed reach, which a rerun skips again, so the skipped-claims caveat leaves them out. One the "
+        "cost cap, the criterion's hold or the deadline cut (`GradedClaim.web_cut`) is not among them, since a resume or "
+        "a rerun reaches it; on a grade stored before core minor 15.41, which did not say, it is. In no reading. 0 (left "
+        "out) when none was, and on a tally stored before the count: true "
         "of one stored before core minor 15.39, when no criterion nominated a claim; one a 15.39 build stored under "
         "`uncited` may have left the criterion's nominations unchecked, which it reads as 0 and the caveat counts as "
         "the judge's until its cell's claims are counted again (a re-judge, a re-grade, or a re-measure that re-cuts "

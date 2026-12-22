@@ -527,7 +527,9 @@ are not run on every build. Instead:
   (`null_newcomers.py`: the package's own statistics functions over the same seeded answers, no `Eval.run`), which
   the `restated-as-product` claims hold read for read to several hundred newcomers through `Eval.run`. The claims
   that depend on time (which cells an interrupt finds in flight) run through the product: a drained stop draws
-  nothing afresh, so each drained engine comparison is held exactly to the uninterrupted reading of its first draws
+  nothing afresh, so each drained engine comparison is held exactly to the uninterrupted reading of its first draws (each
+  coin is drawn from a seed of its own, so its count is the same in every run; a cut row's is not, since the clock says
+  which cells a cut strikes)
   and each drained quick-path watcher to the bet over its whole committed path, whose rate the `horizon` claims
   bound; a stop that cuts is counted. Every one runs at the simulation's full size (engine 800 or 500 a cell,
   watchers 300 or 1,000). The trade against the simulations they replace: each comparison is held to equality, not
@@ -561,10 +563,15 @@ arithmetic over seeded answers) and the product shards (through `Eval.run` or th
 an xdist group of its own so the pool spreads them. Nothing runs on this machine but the request, so the certification
 does not load it. Each shard records the counts its claims read as metrics named by the run's key, which the command
 reads back, asking again for up to ten minutes while the pool's metrics catch up with a request that has passed, and
-naming any shard still missing a count at that limit. A shard that fails fails the command. It exits 1 if a claim
-fails its target, and the certificate it wrote then fails `test_stats_certificate.py` too: a claim that fails is
-reported with its evidence, never re-run until it passes. With the pool down, `--local` runs every shard here, each in a
-process of its own (an hour or more, and it loads this machine).
+naming any shard still missing a count at that limit. testament tries once more, alone, each shard that did not pass:
+one that errored or ran out of time counts if it then passes, and is named in the log; one that failed has broken what
+it holds, so the command fails even where the second try passes, and writes nothing. The files are digested before they
+are sent, and the certificate names those digests: a file of the closure changed by the time the request is accepted, or
+when the run ends, fails the command the same way, naming it. So leave the tree as it is until the command ends, or run
+it from a worktree of its own. It exits 1 if a claim fails its target, and the certificate it wrote then fails
+`test_stats_certificate.py` too: a claim that fails is reported with its evidence, never re-run until it passes. With
+the pool down, `--local` runs every shard here, each in a process of its own (an hour or more, and it loads this
+machine).
 
 The command never hangs silently. It prints, flushed as it goes: a start line with its pid; the pool request's id once
 testament accepts it; where the request stands every minute (its state, and how many shards are done, passed and
@@ -575,10 +582,10 @@ limit, which stops a queued request too. The run stalls when the coordinator sto
 (`--stall-minutes`), when the request is gone from the coordinator with no verdict for as long, when the request has
 batches running and none finishes for thirty minutes, or, before the request is accepted, under `--local` and while its
 modules load, when nothing moves for ten minutes. A stall writes every thread's stack to its log, names the phase
-(`loading`, `pool request`, `metrics read-back` or `local shards`) and which of those it was (the coordinator's own
-error, when it stopped answering), stops its subprocesses, removes its key file and exits 3. A signal (`timeout`'s
-SIGTERM, a hang-up) stops it with its last line written and its key file removed. A key file left by a killed run is
-replaced at the next run's start, and said so.
+(`loading`, `sources`, `pool request`, `metrics read-back`, `local shards` or `sources again`) and which of those it was
+(the coordinator's own error, when it stopped answering), stops its subprocesses, removes its key file and exits 3. A
+signal (`timeout`'s SIGTERM, a hang-up) stops it with its last line written and its key file removed. A key file left by
+a killed run is replaced at the next run's start, and said so.
 
 **On a stall**, before stopping the run, take its stacks and attach them to the report: `kill -USR1 <pid>` (the pid is
 on its first line, and the signal is caught from then on) writes every thread's stack into its log, and `py-spy dump --pid <pid>` shows the same from

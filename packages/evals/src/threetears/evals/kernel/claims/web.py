@@ -47,7 +47,8 @@ budget read ``lost`` and unverifiable, the claims past the budget, which it woul
 ``skipped_cap`` as they do in a step that does not fail, the checks already decided stand, and the loss is the grade's
 ``web_loss``. "Later" is the step's own order (:func:`web_order`); the grade keeps its records in claim order. A cost-cap refusal of a call
 or a search stops it too, as no loss, and so does the criterion's own hold refusing one (``hold_exceeded``): those
-claims read ``skipped_cap``. A replay's miss and a completion breaking
+claims read ``skipped_cap``, and, within the cell's budget, are stored as cut (``GradedClaim.web_cut``), since a step
+that is not cut reaches them where it never reaches one past the budget. A replay's miss and a completion breaking
 the protocol fail the run.
 
 Engine-internal: the claims grading of the judge phase builds and calls it, and nothing here is exported.
@@ -754,6 +755,19 @@ class WebChecker:
             )
         return sorted(position for position, by in nominated.items() if by == "judge"), criterion
 
+    def unreached(self, claims: Sequence[ExtractedClaim], nominated: Mapping[int, Nominator]) -> dict[int, WebGraded]:
+        """What a web step that never ran leaves each nominated claim, for a cell whose deadline strikes before or
+        during it: every one ``skipped_cap``, those :meth:`check` would have reached within the cell's budget cut
+        (:attr:`WebGraded.cut`) and the rest past it.
+
+        :param claims: The cell's claims, as listed.
+        :param nominated: The claims nominated, by position, with who nominated each, as :meth:`check` reads them.
+        :return: Each nominated claim's outcome.
+        """
+        doubted, uncited = self._tiers(nominated)
+        budgeted = set(web_order(tuple(claims), doubted, later=uncited)[: self.budget.max_checked_per_cell])
+        return {position: WebGraded("skipped_cap", cut=position in budgeted) for position in nominated}
+
     async def check(
         self,
         claims: Sequence[ExtractedClaim],
@@ -795,7 +809,8 @@ class WebChecker:
             they would had it not failed; the checks already decided stand, and so does every verdict case evidence decided, since how
             many claims the judge doubts differs by arm and must not decide whether a cell keeps its truth reading. A
             budget's refusal, the run's cost cap (``cost_cap``) or the criterion's own hold (``hold_exceeded``), is no
-            loss: the claim it struck and every one after it read ``skipped_cap``, counted under ``web_skipped``.
+            loss: the claim it struck and every one after it within the cell's budget read ``skipped_cap`` and cut
+            (:attr:`WebGraded.cut`), counted under ``web_skipped``.
         :raises ValueError: ``ledger`` is not the ``judge`` role's, a nominated position is no world claim that
             restates nothing, or the criterion nominates a claim under a budget that nominates only doubted claims.
         :raises ApparatusError: The rig could not serve a call or a search (a replay's miss), which fails the run.
@@ -1010,7 +1025,7 @@ class WebChecker:
         """Check each claim of ``order`` in turn, stopping at the first failure or budget refusal.
 
         :return: The records made, each decided claim's record and deciding call (its place among the step's calls),
-            and what stopped the step: the claims it left, each ``skipped_cap`` (a budget's refusal) or ``lost``,
+            and what stopped the step: the claims it left, each ``skipped_cap`` and cut (a budget's refusal) or ``lost``,
             with the failure where one was lost.
         """
         records: list[WebCheckRecord] = []
@@ -1021,7 +1036,7 @@ class WebChecker:
             except ClaimGradingFailed as failed:
                 # Recorded, never swallowed: the claim it struck and every later one read what stopped the step.
                 if failed.loss in _BUDGET_STOPS:
-                    return records, decided, _Stopped({later: WebGraded("skipped_cap") for later in order[at:]})
+                    return records, decided, _Stopped(dict.fromkeys(order[at:], WebGraded("skipped_cap", cut=True)))
                 lost = failed
             except ApparatusError:
                 # A replay's miss is no grading outcome: it fails the run, naming the call or search.
