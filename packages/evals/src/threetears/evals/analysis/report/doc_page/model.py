@@ -109,6 +109,10 @@ class DocCompareRow(EvalDocumentModel):
 
     aspect: str = Field(description="The aspect, by its reader name.")
     arm: str = Field(description="The arm, by its name.")
+    over: str = Field(
+        default="",
+        description="What its two values are over, where they are not the arms' own figures; empty where they are.",
+    )
     control_value: str = Field(description="What the control scored, or why it has no figure.")
     value: str = Field(description="What the arm scored, or why it has no figure.")
     luck: str = Field(

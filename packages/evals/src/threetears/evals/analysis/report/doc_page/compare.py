@@ -21,9 +21,9 @@ screen; the appendix holds every one.
 measure, the scale a reader weighs the gaps above by, with how many trials each pass rate is over and what one has to do
 to pass; then what was not read. Each is said only where the input holds it.
 
-Each value is spelled by the page's forms, as every other table of the page spells it. Where the two arms' own means are
-over different cases than the comparison is, the row states the levels over the cases both ran, so its two values always
-differ by the change its verdict is about.
+Each value is the arm's own figure on the aspect, as every other table of the page states and spells it, so a reader never
+meets two. Where those two would mislead beside the verdict (:func:`~threetears.evals.analysis.report.keys.luck.
+contrast_levels`), the row states the levels over the cases both arms ran, and says so beside its aspect.
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ from threetears.evals.analysis.report.luck_words import (
 from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.parts.tables import pass_rate_cell
-from threetears.evals.analysis.report.parts.words import NOT_RUN
+from threetears.evals.analysis.report.parts.words import NOT_RUN, SHARED_CASES
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
@@ -142,6 +142,12 @@ def _ran(report_input: ReportInput, aspect: str | None, arm: str) -> bool:
     return not board or arm in board
 
 
+def _shared_said(contrast: Contrast) -> str:
+    """That a row's two values are over the cases both arms ran, with how many where the input counts them."""
+    count = contrast.baseline_n_cases
+    return " ".join(SHARED_CASES.format(cases=f"{count:,}" if count is not None else "").split())
+
+
 def _row(
     report_input: ReportInput,
     aspect: tuple[str | None, str],
@@ -155,10 +161,10 @@ def _row(
 ) -> DocCompareRow | None:
     place, place_name = aspect
     contrast = _contrast(report_input, place, arm, measure)
-    levels = (contrast_levels(contrast) if contrast is not None else None) or (None, None)
+    shared = contrast_levels(report_input, contrast) if contrast is not None else None
     values = {
         held: _value(report_input, place, held, measure, forms, level)
-        for held, level in zip((control, arm), levels, strict=True)
+        for held, level in zip((control, arm), shared or (None, None), strict=True)
     }
     if all(value is None for value in values.values()):
         return None
@@ -175,6 +181,8 @@ def _row(
     if None not in values.values():
         luck = LUCK_UNKNOWN
         read = contrast_luck(report_input, contrast) if contrast is not None else None
+        if read is not None and read.multiple is not None and shared is not None and shared[0] > 0:
+            read = dataclasses.replace(read, multiple=shared[1] / shared[0])
         if read is not None:
             luck, so, strength = luck_said(read.luck), read.verdict(said_arm), luck_band(read.luck)
         elif contrast is not None:
@@ -182,6 +190,7 @@ def _row(
     return DocCompareRow(
         aspect=label_case(place_name),
         arm=name,
+        over=_shared_said(contrast) if shared is not None and contrast is not None else "",
         control_value=said[control],
         value=said[arm],
         luck=luck,

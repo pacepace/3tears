@@ -710,9 +710,8 @@ def _contrast_change(
 ) -> tuple[Quantity, _Change]:
     """One contrast as a change, and the quantity it is drawn as: the one row every source draws a contrast's gap by.
 
-    What it is a change from is the control's level the page prints elsewhere, but where the delta is not the difference
-    of the two arms' printed means (:func:`contrast_levels`), the control's over the cases both ran: the level beside a
-    change is always one it starts at.
+    What it is a change from is the control's level the page prints elsewhere, but where the two arms' own
+    figures would mislead beside the change (:func:`contrast_levels`), the control's over the cases both ran.
 
     :param keys: The measures the chart draws, whose money shares one ruler.
     :param ranged: Whether the chart draws likely ranges (:func:`_draws_ranges`).
@@ -729,7 +728,7 @@ def _contrast_change(
     )
     direction = {"regressed": "worse", "improved": "better"}.get(contrast.verdict, "")
     printed = forms.chart_note(value, here, measure=key, kind=kind)
-    levels = contrast_levels(contrast)
+    levels = contrast_levels(report_input, contrast)
     if levels is not None:
         share = kind == "trial"
         level = forms.chart_quantity("share", measure=key, kind=kind) if share else _level_quantity(context, key, keys)

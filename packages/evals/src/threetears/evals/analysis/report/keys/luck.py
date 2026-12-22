@@ -21,7 +21,7 @@ from threetears.evals.analysis.report.keys.multiples import cost_multiple
 from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
 from threetears.evals.analysis.report.luck_words import UNDECIDED_NO_LUCK, WITHIN_MARGIN, luck_verdict
 from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput
-from threetears.evals.analysis.report_margins import higher_is_better, lead_aspect
+from threetears.evals.analysis.report_margins import aspect_board, higher_is_better, lead_aspect, on_aspect
 
 __all__ = [
     "ChangeLuck",
@@ -119,17 +119,44 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
     )
 
 
-def contrast_levels(contrast: Contrast) -> tuple[float, float] | None:
-    """The two levels a contrast's delta is the difference of, where they are not the means the measure states: the
-    control's and the arm's over the cases both ran, each case counted once. A surface that prints a contrast's delta or
-    verdict beside two levels prints these, since the measure's own means weigh every trial of every case an arm ran and
-    can differ from the delta, even in direction where the two arms' cases do not match.
+def _own_figure(report_input: ReportInput, contrast: Contrast, arm: str) -> tuple[float, int | None] | None:
+    """An arm's own figure on a contrast's measure and aspect, as every table of the page states it, and the cases it
+    covers; None where the input holds none."""
+    if contrast.kind == "trial":
+        row = aspect_board(report_input, contrast.aspect).get(arm)
+        return (
+            (row.passed / row.usable, row.cases) if row is not None and row.usable and row.passed is not None else None
+        )
+    judged = contrast.kind == "judged" or contrast.measure not in report_input.measures
+    table = (report_input.judged if judged else report_input.measures).get(contrast.measure)
+    stat = on_aspect(report_input, table, contrast.aspect).get(arm) if table is not None else None
+    return (float(stat.mean), stat.n_cases) if stat is not None and stat.mean is not None else None
 
+
+def contrast_levels(report_input: ReportInput, contrast: Contrast) -> tuple[float, float] | None:
+    """The two levels to print beside a contrast in place of the arms' own figures, where those would mislead.
+
+    An arm has one figure on a measure and aspect, and the page states it everywhere. A contrast is read over the cases
+    both arms ran, each counted once, so its change can differ from the two figures' difference by a few trials that
+    returned nothing, which is no reason to print a second figure. It is one where an arm's figure covers cases the
+    other never returned, which compares two sets of cases, and where the two figures differ the other way than the
+    change does. There the levels are over the shared cases, and a surface that prints them says so.
+
+    :param report_input: The report input.
     :param contrast: The contrast.
-    :return: ``(the control's level, the arm's)``, in the measure's units; None where the measure's own means already
-        differ by the delta, or the levels are not held.
+    :return: ``(the control's level, the arm's)`` over the shared cases, in the measure's units; None where the arms'
+        own figures stand, or the levels are not held.
     """
-    if contrast.delta_note != "paired_cases" or contrast.baseline is None or contrast.delta is None:
+    held = _control(report_input)
+    control = contrast.control or (held.id if held is not None else None)
+    if control is None or contrast.baseline is None or contrast.delta is None:
+        return None
+    base, own = (_own_figure(report_input, contrast, arm) for arm in (control, contrast.arm))
+    if base is None or own is None:
+        return None
+    shared = contrast.baseline_n_cases
+    unshared = shared is not None and any(cases is not None and cases > shared for _, cases in (base, own))
+    if not unshared and (own[0] - base[0]) * float(contrast.delta) >= 0:
         return None
     return float(contrast.baseline), float(contrast.baseline) + float(contrast.delta)
 

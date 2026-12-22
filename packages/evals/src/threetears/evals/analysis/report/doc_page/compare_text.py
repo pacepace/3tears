@@ -31,7 +31,7 @@ def compare_rows(compare: DocCompare) -> tuple[list[str], list[list[str]]]:
             rows.append([group.measure, *[""] * (len(headers) - 1)])
         rows += [
             [
-                f"{row.aspect}, {row.arm}" if compare.several else row.aspect,
+                ", ".join(part for part in (row.aspect, row.arm if compare.several else "", row.over) if part),
                 row.control_value,
                 row.value,
                 row.luck or "—",
