@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from functools import cache
 
 import pytest
@@ -54,15 +55,25 @@ from threetears.evals.kernel import claim_readings as public_claim_readings
 from threetears.evals.kernel.claims.readings import (
     CLAIM_LOST_OUTCOME,
     CLAIM_PENDING_OUTCOME,
+    claim_reading_names,
+    ranked_claim_reading_names,
     template_claim_readings,
 )
-from threetears.evals.kernel.declaration import BarOverride, UnreadableBarName, resolve_bar_name
+from threetears.evals.kernel.declaration import (
+    BarOverride,
+    DesignRefused,
+    UnreadableBarName,
+    refuse_an_undeclarable_design,
+    resolve_bar_name,
+)
+from threetears.evals.kernel.host import HostProfile, MeasureRegistry
 from threetears.evals.kernel.identity import IDENTITY_VERSION
+from threetears.evals.kernel.metrics import MetricDescriptor
 from threetears.evals.kernel.result_condition import resolve_result_condition
 from threetears.evals.kernel.result_reading import ResultView
 from threetears.evals.kernel.scoring import result_composite
 from threetears.evals.schema import ClaimCriterion, EvalResult, EvalRun, EvalTemplate, PageBudget, RepairBudget
-from threetears.evals.schema.models import ClaimCut, ClaimJudgeCounts, ClaimTally, EvalCaseStratum
+from threetears.evals.schema.models import ClaimCut, ClaimJudgeCounts, ClaimTally, EvalCaseStratum, RubricDim
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.factories import (
     fixture_variant_key,
@@ -73,7 +84,7 @@ from packages.evals.tests.factories import (
     minimal_aspect_design,
 )
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
-from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
+from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
 
 #: The rules-answer rung's criterion (grounded in the arm's own documents) and the fiction rung's (grounded in none).
 RULES = "rules.claims"
@@ -248,14 +259,16 @@ class _StratifiedStorage(ToyhostStorage):
         return [EvalCaseStratum(id=case, stratum="early" if case < "tc-06" else "late") for case in test_case_ids]
 
 
-def _bundle(memory: Any = _memory_cell, lookup: Any = _lookup_cell, *, strata: bool = False) -> AnalysisContextBundle:
+def _bundle(
+    memory: Any = _memory_cell, lookup: Any = _lookup_cell, *, strata: bool = False, primary: Sequence[str] = ()
+) -> AnalysisContextBundle:
     runs, results = _campaign(memory, lookup)
     asked = min(run.created_at for run in runs)
     campaign = make_aspect_campaign(
         label="rules",
         template_id="tpl-rules",
         run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(merit_axes=["quality"]),
+        design=minimal_aspect_design(merit_axes=["quality"], primary_readings=list(primary)),
         question="does looking the rules up make answers truer?",
         asked_at=asked,
         control=CampaignArm(
@@ -1236,3 +1249,108 @@ def test_the_grounded_share_reads_as_a_screen_until_a_claim_read_checks_the_grad
     assert any(screen in said for said in read("true")), "a read of truth alone leaves support unchecked"
     assert not any(screen in said for said in read("grounded"))
     assert f"{RULES}_grounded_share" in uncalibrated_judges(report_input(campaign_bundle(_placed())))
+
+
+# --- what a claims-only eval may declare ----------------------------------------------------------------------------
+
+#: A unit dimension the claims-only template declares beside its criteria: its rate ranks, its number of units does not.
+_UNIT_DIM = "rules.answers_the_question"
+#: Readings a host derives from the rules criterion: one with a better end, and one with none.
+_DERIVED_RANKED = f"{RULES}_rules_cited"
+_DERIVED_UNDIRECTED = f"{RULES}_rules_mentioned"
+
+
+def _claims_only_template() -> EvalTemplate:
+    return make_template(
+        id="tpl-claims-only",
+        rubric=[],
+        claim_criteria=[_criterion(RULES, grounded=True), _criterion(SCOUT, grounded=False)],
+        unit_rubric=[
+            RubricDim(name=_UNIT_DIM, description="the answer says the rule", scale="pass_fail", judge="builtin")
+        ],
+    )
+
+
+def _derived(name: str, higher_is_better: bool | None) -> MetricDescriptor:
+    return MetricDescriptor(
+        name=name,
+        reader_name=name.rsplit("_", 2)[-1].capitalize() + f" of the rules ({name[-5:]})",
+        data_type="numeric",
+        family="claims",
+        transferability_class="judge_mediated",
+        attribution_scope="end_to_end",
+        description="A reading the host derives from the rules criterion's claims.",
+        higher_is_better=higher_is_better,
+        derived_from=RULES,
+    )
+
+
+def _deriving_profile() -> HostProfile:
+    base = toyhost_profile()
+    derived = [_derived(_DERIVED_RANKED, True), _derived(_DERIVED_UNDIRECTED, None)]
+    return replace(
+        base,
+        measures=MeasureRegistry([*TOYHOST_MEASURES, *derived], families=base.measures.families),
+        claim_readers={RULES: lambda _view: {}},
+    )
+
+
+#: Every reading of the claims-only template that can decide: its criteria's ranked readings, its unit dimension's rate
+#: and the derived reading with a better end.
+_DECIDING = [
+    *ranked_claim_reading_names(RULES, grounded=True),
+    *ranked_claim_reading_names(SCOUT, grounded=False),
+    _UNIT_DIM,
+    _DERIVED_RANKED,
+]
+
+
+def _gate(**design: Any) -> None:
+    refuse_an_undeclarable_design(
+        minimal_aspect_design(**design),
+        behavior="b",
+        template=_claims_only_template(),
+        profile=_deriving_profile(),
+    )
+
+
+def test_a_claims_only_eval_may_lead_with_each_of_its_claim_readings() -> None:
+    for name in _DECIDING:
+        _gate(measure_order=[name])
+
+    with pytest.raises(DesignRefused, match="measure_order names 'rules.claims_false_per_untt'") as refused:
+        _gate(measure_order=["rules.claims_false_per_untt"])
+
+    listed = [name for name in _DECIDING if name not in refused.value.remedy]
+    assert not listed, f"the refusal lists every name the template's claims give, and leaves out {listed}"
+
+
+def test_every_reading_that_can_decide_is_a_primary_reading() -> None:
+    _gate(merit_axes=["quality"], primary_readings=_DECIDING)
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [
+        *sorted(set(claim_reading_names(RULES, grounded=True)) - set(ranked_claim_reading_names(RULES, grounded=True))),
+        f"{_UNIT_DIM}_units",
+        _DERIVED_UNDIRECTED,
+    ],
+)
+def test_a_reading_with_no_better_end_is_no_primary_reading_and_is_refused_saying_so(reading: str) -> None:
+    """Named alone, it would leave the decision family empty once the runs were paid for."""
+    with pytest.raises(DesignRefused, match=f"primary_readings names '{re.escape(reading)}'") as refused:
+        _gate(merit_axes=["quality"], primary_readings=[reading])
+
+    assert f"'{reading}' declares no better end" in refused.value.fault
+    assert f"'{reading}'" not in refused.value.remedy and f"'{_DERIVED_RANKED}'" in refused.value.remedy
+
+
+def test_a_campaign_stored_with_a_reading_that_cannot_decide_still_loads_and_reads() -> None:
+    """The gate is on authoring writes alone, so a campaign accepted before this rule keeps reading."""
+    bundle = _bundle(primary=[f"{RULES}_claims"])
+
+    (family,) = bundle.multiple_comparisons.families
+    assert family.primary_readings == [f"{RULES}_claims"] and family.comparisons == []
+    report = build_code_only_report(bundle, assembled_at="2026-12-22T00:00:00+00:00", campaign_name="c")
+    assert f"{RULES}_claims was declared primary and no contrast carried it" in report_markdown(report)
