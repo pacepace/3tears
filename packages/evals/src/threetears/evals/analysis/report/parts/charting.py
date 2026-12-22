@@ -88,7 +88,7 @@ from threetears.evals.analysis.report.cost_unit import REPLIES, per_count, per_n
 from threetears.evals.analysis.report.keys.figure import Figure
 from threetears.evals.analysis.report.keys.names import input_check_name, reader_name, known_capitals
 from threetears.evals.analysis.report.keys.resolve import figure_unit, held_kind, resolve
-from threetears.evals.analysis.report.parts.look import PageLook, Quantity, quantity, series_token
+from threetears.evals.analysis.report.parts.look import ArmLook, PageLook, Quantity, quantity, series_token
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.style import judged_name
 from threetears.evals.analysis.report.parts.model import WRITER_SECTION
@@ -190,6 +190,12 @@ class ChartContext:
         """The report input the plan was written against (a configs chart's, its grid): the forms', so the chart never
         reads one input in another's forms."""
         return self.forms.report_input
+
+    @property
+    def base(self) -> ArmLook | None:
+        """The arm a change is drawn from: the control, else the campaign's reference arm; None where it names neither."""
+        base = self.report_input.base_arm
+        return self.look.arm(base.id) if base is not None else None
 
     @property
     def query(self) -> ChartQuery:

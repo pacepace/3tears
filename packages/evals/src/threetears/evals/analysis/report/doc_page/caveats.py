@@ -73,7 +73,6 @@ __all__ = [
     "code_condition",
     "condition_clause",
     "page_order",
-    "restates",
 ]
 
 #: The caveat kinds whose id names something by a reader name, and which kind of name it is.
@@ -145,28 +144,6 @@ def condition_clause(text: str) -> str:
     clause = " ".join(text.split())
     opening = _CONDITION_OPENING.match(clause)
     return (clause[opening.end() :] if opening else clause).rstrip(".")
-
-
-#: Words that carry no fact, so a condition made of its caveat's words and these says nothing more.
-_EMPTY_WORDS = frozenset(
-    "a an and are be been being by did does for had has have if in is it its matter matters no not of on or that the "
-    "then there this to was were which with yet".split()
-)
-
-
-def restates(clause: str, label: str) -> bool:
-    """Whether a condition only says its caveat again: every word of it that carries a fact is the caveat's own.
-
-    :param clause: The condition (:func:`condition_clause`).
-    :param label: The caveat's sentence.
-    :return: Whether it adds nothing; False for an empty clause.
-    """
-
-    def facts(text: str) -> set[str]:
-        return {word.strip(".,;:'’\"()") for word in text.casefold().split()} - _EMPTY_WORDS - {""}
-
-    said = facts(clause)
-    return bool(said) and said <= facts(label)
 
 
 # --- the order -----------------------------------------------------------------------------------------------------

@@ -585,7 +585,12 @@ def _listed_then_finished(host: EvalHost, campaign_id: str, analysis_id: str | N
     assert listed.report is not None and listed.report_state == "written"
     # While the run stands unfinished, the page it is served says what stopped it, and nothing has moved.
     served = campaign_report(host, campaign_id, TOYHOST_SCOPE).doc_page
-    assert served is not None and served.stopped and served.moved == ""
+    assert served is not None and served.moved == ""
+    assert (
+        served.stopped.startswith("One run was cancelled; how many results are missing")
+        and run_id not in served.stopped
+    )
+    assert any(run_id in term.text for term in served.method), "Method lists the run and why it ended"
     assert f" was cancelled{NO_VERDICT}{REASON_SAID}" in listed.report.headline
     assert listed.outcome_short == "Did not finish"
     assert listed.verdict_short is not None and listed.verdict_short.removeprefix("Draft: ") == "No call"

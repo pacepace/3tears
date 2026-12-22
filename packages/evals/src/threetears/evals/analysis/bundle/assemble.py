@@ -109,6 +109,7 @@ from threetears.evals.analysis.bundle.caps import (
     MAX_REFUSED_MERGES,
 )
 from threetears.evals.analysis.bundle.schema import (
+    RunSummary,
     AnalysisContextBundle,
     ClaimCheckReading,
     ClaimQuestionCheck,
@@ -478,6 +479,22 @@ def assemble_aspects(
     return [bundle for bundle, _pairs in assembled]
 
 
+def _with_shortfall(summaries: list[RunSummary], runs: Sequence[EvalRun], paused: Collection[str]) -> list[RunSummary]:
+    """The run summaries, each with how many results it was launched to produce and how many are missing, where a run of
+    them did not finish; as they are where every run did. What a taken-up run (``paused``) left undone a later launch
+    ran, so it was launched, as it turned out, for what it delivered."""
+    if all(run.status == "completed" or run.id in paused for run in runs):
+        return summaries
+    counted: list[RunSummary] = []
+    for summary, run in zip(summaries, runs, strict=True):
+        if (record := run.completeness) is not None:
+            delivered = record.measured_cells
+            planned = delivered if run.id in paused else max(record.expected_cells, delivered)
+            summary = summary.model_copy(update={"n_planned": planned, "n_missing": planned - delivered})
+        counted.append(summary)
+    return counted
+
+
 def _assembled(
     campaign: EvalCampaign,
     *,
@@ -793,7 +810,9 @@ def _assembled(
         archived_run_ids=archived,
         model_versions=model_versions(runs, projection.records),
         window=derive_window([run.created_at for run in runs]),
-        run_summaries=[digest_run(run, results_by_run[run.id], reportable, profile=profile) for run in runs],
+        run_summaries=_with_shortfall(
+            [digest_run(run, results_by_run[run.id], reportable, profile=profile) for run in runs], runs, paused
+        ),
         # WITH the results, because the pinned-role badge reads result-level declarations
         # (``judge_config_ids`` is observed ACROSS a run's results, not declared on the run).
         # Called without them, this surface was blind to exactly the difference a judge A/B is

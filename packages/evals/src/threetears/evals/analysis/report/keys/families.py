@@ -130,6 +130,10 @@ from threetears.evals.analysis.report.keys.reads import (
     _aspect_contrast,
     _aspect_contrast_arms,
     _aspect_contrasted,
+    _pair_arms,
+    _pair_contrast,
+    _pair_contrasted,
+    _pair_others,
     _aspect_depth,
     _aspect_family,
     _aspect_flip_margin,
@@ -429,11 +433,25 @@ _FAMILIES: tuple[_Family, ...] = (
     _family_of(
         *_ON_ASPECT,
         _Word("contrast"),
+        _Ids("<to>", _pair_arms),
+        _Word("from"),
+        _Ids("<from>", _pair_others),
+        _Ids("<measure>", _pair_contrasted),
+        _Statistic(_CONTRAST_STATISTICS),
+        what="where the campaign names no control and marks no reference arm, one arm against another on one aspect: "
+        "`<to>` minus `<from>`, untested, as contrasts_list lists the pairs",
+        resolve=_pair_contrast,
+        compares=lambda ri, values: _means_of(ri, values[3]),
+    ),
+    _family_of(
+        *_ON_ASPECT,
+        _Word("contrast"),
         _Ids("<arm>", _aspect_contrast_arms),
         _Ids("<measure>", _aspect_contrasted),
         _Statistic(_CONTRAST_STATISTICS),
         what="a contrast on one aspect: an exploratory one, which `contrast.` never reads, or a corrected one, where "
-        "`contrast.` reads an arm and measure the input holds on more than one",
+        "`contrast.` reads an arm and measure the input holds on more than one; in a campaign with no control, the arm "
+        "against its reference arm, untested",
         resolve=_aspect_contrast,
         example="aspects.answers.contrast.fast.v2.tone.kept.delta|pts",
         compares=lambda ri, values: _means_of(ri, values[2]),

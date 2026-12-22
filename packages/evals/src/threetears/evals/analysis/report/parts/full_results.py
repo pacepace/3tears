@@ -74,7 +74,7 @@ from threetears.evals.analysis.report.keys.reads import (
     cost_ruler,
 )
 from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change
-from threetears.evals.analysis.report.keys.names import input_check_name
+from threetears.evals.analysis.report.keys.names import arms_shown, input_check_name
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure, resolve
 from threetears.evals.analysis.report.keys.vocabulary import looks_of
 from threetears.evals.analysis.report.forms import PageForms
@@ -666,7 +666,7 @@ def _verdict(report_input: ReportInput, contrast: Contrast) -> TableCell:
     read = contrast_luck(report_input, contrast)
     if read is None:
         strict = _strict_verdict(contrast)
-        return strict.model_copy(update={"flag": contrast.reason}) if contrast.verdict == _UNTESTED else strict
+        return strict.model_copy(update={"flag": arms_shown(contrast.reason, report_input) if contrast.reason else None}) if contrast.verdict == _UNTESTED else strict
     flag: str | None
     status: ChartStatus
     if contrast.verdict == "equivalent":
@@ -704,9 +704,15 @@ def _range_cell(forms: PageForms, contrast: Contrast) -> TableCell:
 
 
 def _comparisons(
-    name: str, held: Sequence[Contrast], order: str, report_input: ReportInput, look: PageLook, forms: PageForms
+    name: str,
+    held: Sequence[Contrast],
+    order: str,
+    report_input: ReportInput,
+    look: PageLook,
+    forms: PageForms,
+    named: Callable[[Contrast], TableCell] | None = None,
 ) -> list[TableBlock]:
-    """A table of comparisons with the control, one a row in the order given. Where some hold a luck figure, each says
+    """A table of comparisons with the control, one a row in the order given, its arm named by ``named`` where given. Where some hold a luck figure, each says
     how often luck alone would do it, what that comes to and the real gaps the evidence leaves likely, then what the
     strict test reads: its interval, level and p, and what it calls."""
     if not held:
@@ -735,7 +741,7 @@ def _comparisons(
     for contrast in held:
         change, interval = _change(report_input, forms, contrast)
         cells = {
-            "arm": _chip(look, contrast.arm),
+            "arm": _chip(look, contrast.arm) if named is None else named(contrast),
             "measure": TableCell(value=_named(report_input, forms, contrast.measure, kind=contrast.kind)),
             "change": change,
             "interval": interval,
@@ -774,7 +780,19 @@ def _contrasts(report_input: ReportInput, look: PageLook, forms: PageForms) -> l
 
 def _exploratory(report_input: ReportInput, look: PageLook, forms: PageForms) -> list[TableBlock]:
     order = "aspect by aspect, the least likely by luck first"
-    return _comparisons(_EXPLORATORY, [*report_input.exploratory, *report_input.descriptive], order, report_input, look, forms)
+    held, base = [*report_input.exploratory, *report_input.descriptive], report_input.base_arm
+
+    def pair(contrast: Contrast) -> TableCell:
+        other = look.arm(contrast.control).name if contrast.control is not None else ""
+        return TableCell(value=words.PAIR_OF.format(arm=look.arm(contrast.arm).name, base=other))
+
+    tables = _comparisons(
+        _EXPLORATORY, held, order, report_input, look, forms, named=pair if base is None else None
+    )
+    if base is not None and base.role == "control":
+        return tables
+    title = words.PAIRS_TITLE if base is None else words.COMPARED_WITH_TITLE.format(base=look.arm(base.id).name)
+    return [table.model_copy(update={"title": title}) for table in tables]
 
 
 # --- strata, tasks and cells -----------------------------------------------------------------------------------------

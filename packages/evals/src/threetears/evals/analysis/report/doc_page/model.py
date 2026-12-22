@@ -123,6 +123,7 @@ class DocCompareRow(EvalDocumentModel):
         description="The luck's band, which sets how strongly the words are set and nothing else; none with no luck."
     )
     quiet: bool = Field(default=False, description="Whether luck gives the gap at least as often as not.")
+    too_few: bool = Field(default=False, description="Whether its cases are too few to say anything either way.")
 
 
 class DocCompareGroup(EvalDocumentModel):
@@ -258,9 +259,9 @@ class DocPage(EvalDocumentModel):
         default="",
         exclude_if=lambda said: not said,
         description=(
-            "Code's line where a run the document was written over did not finish: what stopped it, and that there is "
-            "no verdict. The page's first line under its masthead, before anything the document says; empty where "
-            "every run completed."
+            "Code's line where a run the document was written over did not finish: what stopped, and how many results "
+            "are missing because of it. The page's first line under its masthead, before anything the document says; "
+            "empty where every run completed, or stopped with nothing missing, which Method then says."
         ),
     )
     # Left out of the document while empty, so the page of a report over the campaign's current evidence is the page

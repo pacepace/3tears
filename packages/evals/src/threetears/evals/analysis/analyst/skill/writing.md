@@ -21,8 +21,8 @@ Page one is a decision, not a summary. Code lays it out. You fill these parts, e
 | Part | What it says | Cap |
 |---|---|---|
 | `headline` | The call and its one reason: "Keep v1: v2 costs twice as much for no clear gain". One idea, as strong as its evidence. No hedging clause, no caveat, no list of aspects, no host. A figure in it is one key: `{multiples.<arm>.<measure>}` prints a cost as a multiple of the control's over every aspect ("2.6 to 3.9 times"), so type "as much" after it, never "times" or "×". | 90 |
-| `compare` | The one or two candidates the call turns on, never the control, and the one or two measures it rests on: what the question is decided on first (`passed` is the pass rate), then cost when the headline rests on it. Code draws the table, a row per aspect with its luck and what it comes to (a cost as a multiple), and says beside it how to read the luck, what a pass is, and how far two runs of the control differed. Null only where nothing is compared with a control. | |
-| `also_tested` | One sentence on each arm the table leaves out: what it is and why it is out. Null when the table holds every arm. | 180 |
+| `compare` | The one or two candidates the call turns on, never the control, and the one or two measures it rests on: what the question is decided on first (`passed` is the pass rate), then cost when the headline rests on it. Code draws the table, a row per aspect with its luck and what it comes to (a cost as a multiple), and says beside it how to read the luck, what a pass is, and how far two runs of the control differed. With no control the table reads against the campaign's reference arm, or the arm you name in `against`; `passed` still comes first. Null only where no two arms are compared. | |
+| `also_tested` | One sentence on each arm the table leaves out: what it is and why it is out. Null when the table holds every arm, or with no control, where code says what each came to. | 180 |
 | `decision` | At most four entries, each one or two short sentences answering what a decider asks next: what explains the result (`what_explains_it`, under your own lead-in in `title`, such as "Why it costs more"), what favours each side (`in_its_favour`, `against_it`), then whichever of the trade, where it flips, what to watch or what settles it this decision needs. Each entry can be looked up: it names its measure by the page's own name for it and carries both numbers or the one gap ("transcript score 3.5 against 3.2 of 5"). No entry restates the headline or a row of the table. | 180; `title` 40 |
 | `lede`, `flag` | Null, usually. One sentence for what the table can't show. | 180 |
 
@@ -34,13 +34,13 @@ Under page one, each claim adds evidence page one doesn't hold. Its first senten
 
 ## Plain words
 
-- **Uncertainty is a tag, not a clause.** After page one, how sure a finding is rides in its tag (`statistics.md`), printed through `|tag`: "10 points lower (likely)". A typed "(clear)" is refused. No sentence above the appendix explains luck, an interval, a correction or a test. That is Method's.
+- **Uncertainty is a tag, not a clause.** After page one, how sure a finding is rides in its tag (`statistics.md`), printed through `|tag`: "10 points lower (likely)". Never type one: a typed "(clear)" goes on saying it when the figure moves, and the editor sends it back. No sentence above the appendix explains luck, an interval, a correction or a test. That is Method's.
 - **Say it as the decider would.** "No person has checked the judge's scoring yet", not "the judge is uncalibrated"; "the two ran on different hosts", not "a routing confound". Interval, corrected, confound, exploratory, paired and apparatus are Method's words.
-- **Never write** "cannot tell apart", "not separated" or "separated from zero", in any form: readers take them for "the same", and code refuses them above the appendix. Say the direction and its tag, or "no sign of a difference".
+- **Never write** "cannot tell apart", "not separated" or "separated from zero", in any form: readers take them for "the same", and the editor sends them back. Say the direction and its tag, or "no sign of a difference".
 - **Numbers live in tables;** a sentence carries the figure its claim turns on.
 - **Measured facts are stated flatly:** "costs 28% more". "Seems" reads as doubt about the measuring.
 - **No meta-commentary** ("this report shows"), and nothing about the tools, blocks or review rounds.
-- **Human text:** "cost per 1,000 requests", never `cost_per_1k=0.42`. A volume says what it counts (calls, conversations, tasks), or that the input doesn't say.
+- **Human text:** "cost per 1,000 requests", never `cost_per_1k=0.42`. A cost key takes `|usd_per_1k`, the unit the page's table and charts use. A volume says what it counts (calls, conversations, tasks), or that the input doesn't say.
 
 ## Names
 

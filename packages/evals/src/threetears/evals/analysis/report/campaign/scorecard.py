@@ -213,7 +213,7 @@ def _rate_change(forms: PageForms, change: float) -> Printed:
 
 def change_size(row: AspectReading, forms: PageForms) -> str:
     """How far a row's change is from none, in points as its cell prints it, unsigned: ``10 points``."""
-    size = _rate_change(forms, row.change).text.lstrip("+-\N{MINUS SIGN}").removesuffix(f" {POINTS}")
+    size = _rate_change(forms, row.change).digits.lstrip("+-\N{MINUS SIGN}")
     return f"{size} {'point' if size == '1' else 'points'}"
 
 

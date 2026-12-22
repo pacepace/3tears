@@ -27,7 +27,7 @@ from threetears.evals.analysis.report.keys.figure import (
 )
 from threetears.evals.analysis.report.keys.luck import contrast_said, printed_change, reading_said
 from threetears.evals.analysis.report.keys.multiples import cost_multiple
-from threetears.evals.analysis.report.keys.names import _measure_reader_name, reader_name
+from threetears.evals.analysis.report.keys.names import _measure_reader_name, arms_shown, reader_name
 from threetears.evals.analysis.report.keys.vocabulary import (
     _LedgerAs,
     _arm,
@@ -286,7 +286,7 @@ def _reading_figure(report_input: ReportInput, aspect: Aspect, arm_id: str, stat
     if statistic == "verdict":
         return _text(path, reading_said(report_input, aspect.id, reading), "the reading")
     if statistic == "why":
-        return _text(path, written_reason(reading.why), "the reading's why")
+        return _text(path, _reason(report_input, reading.why), "the reading's why")
     return _text(path, getattr(reading, statistic), f"the reading's {statistic}")
 
 
@@ -330,6 +330,12 @@ _CONTRAST_STATISTICS = (
 
 def _contrasted(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
     return list(dict.fromkeys(c.measure for c in report_input.contrasts if c.arm == prior[0]))
+
+
+def _reason(report_input: ReportInput, reason: str | None) -> str | None:
+    """A stored reason as the page says it, its arms by the names the page prints."""
+    said = written_reason(reason)
+    return arms_shown(said, report_input) if said is not None else None
 
 
 def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: str, path: str) -> Figure:
@@ -383,7 +389,7 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
     if statistic == "pairing_r":
         return _number(path, contrast.pairing_r, "the arms' correlation across the paired cases", "plain")
     if statistic == "reason":
-        return _text(path, written_reason(contrast.reason), "the contrast's reason")
+        return _text(path, _reason(report_input, contrast.reason), "the contrast's reason")
     return _text(path, getattr(contrast, statistic), f"the contrast's {statistic}")
 
 
@@ -407,6 +413,8 @@ def _contrast(report_input: ReportInput, values: tuple[str, ...], path: str) -> 
 
 
 def _aspect_contrast_arms(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
+    if _in_pairs(report_input):
+        return []
     return list(dict.fromkeys(c.arm for c in _every_contrast(report_input) if c.aspect == prior[0]))
 
 
@@ -421,6 +429,36 @@ def _aspect_contrast(report_input: ReportInput, values: tuple[str, ...], path: s
     held = [c for c in _every_contrast(report_input) if (c.aspect, c.arm, c.measure) == (aspect_id, arm_id, measure)]
     if len(held) > 1:
         raise _refuse(path, f"names {arm_id}'s contrast on {measure}, which aspect {aspect_id} holds {len(held)} times")
+    return _contrast_figure(report_input, held[0], statistic, path)
+
+
+def _in_pairs(report_input: ReportInput) -> bool:
+    """Whether the input compares its arms in pairs, no one of them the arm the rest are read against: an arm and a
+    measure then name several contrasts, and a key names both arms (:func:`_pair_contrast`)."""
+    return report_input.base_arm is None and any(c.control is not None for c in _every_contrast(report_input))
+
+
+def _pair_arms(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
+    if not _in_pairs(report_input):
+        return []
+    return list(dict.fromkeys(c.arm for c in _every_contrast(report_input) if c.aspect == prior[0]))
+
+
+def _pair_others(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
+    held = _every_contrast(report_input)
+    return list(dict.fromkeys(c.control for c in held if (c.aspect, c.arm) == prior and c.control is not None))
+
+
+def _pair_contrasted(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
+    held = _every_contrast(report_input)
+    return list(dict.fromkeys(c.measure for c in held if (c.aspect, c.arm, c.control) == prior))
+
+
+def _pair_contrast(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
+    *place, statistic = values
+    held = [c for c in _every_contrast(report_input) if [c.aspect, c.arm, c.control, c.measure] == place]
+    if len(held) > 1:
+        raise _refuse(path, f"names a contrast the aspect holds {len(held)} times")
     return _contrast_figure(report_input, held[0], statistic, path)
 
 

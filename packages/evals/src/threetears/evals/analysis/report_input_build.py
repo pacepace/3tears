@@ -63,8 +63,11 @@ from threetears.evals.analysis.arms import writer_arms
 from threetears.evals.analysis.bundle.caps import capped_text
 from threetears.evals.analysis.bundle.comparisons import described_measures
 from threetears.evals.analysis.bundle.schema import (
+    FLOOR_COST_MEASURE,
     SEPARATED_VERDICTS,
+    TRIAL_PASS_NAME,
     AnalysisContextBundle,
+    ArmCases,
     ArmCostSources,
     ArmPricing,
     CostSourceSpend,
@@ -86,7 +89,7 @@ from threetears.evals.analysis.depth_reading import AspectDepth, aspect_depth
 from threetears.evals.kernel.numbers import format_number
 from threetears.evals.schema.reading_states import Coordinate, StateOf
 from threetears.evals.analysis.comparison_luck import comparison_luck, luck_read
-from threetears.evals.analysis.completeness import unfinished_opening
+from threetears.evals.analysis.completeness import bundle_stopped_short, unfinished_opening
 from threetears.evals.analysis.caveats import evidence_of, gate_of, raise_caveats, screen
 from threetears.evals.analysis.report_input import (
     SHARE_UNIT,
@@ -110,6 +113,7 @@ from threetears.evals.analysis.report_input import (
     Example,
     FailedTrials,
     FloorRead,
+    GateRun,
     Judged,
     LateCriterion,
     Measure,
@@ -127,11 +131,12 @@ from threetears.evals.analysis.report_input import (
     ScoreboardRow,
     ShortRun,
     Stat,
+    StoppedRuns,
     Stratum,
     Unanswered,
 )
 from threetears.evals.analysis.luck import LUCK_EDGE, luck_p
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, contrast_samples
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, contrast_cases, contrast_samples
 from threetears.evals.analysis.style import (
     check_held,
     declared_arm_names,
@@ -312,7 +317,7 @@ class _Builder:
                 "contrast_families": self.families(),
                 "strata": strata,
                 "examples": shown,
-                "caveats": self.caveats(),
+                "caveats": self.caveats(counted=counted),
                 "lever_names": bundle.lever_names,
                 "prior_insights": [
                     PriorInsight(statement=insight.statement, confidence=insight.confidence)
@@ -975,9 +980,11 @@ class _Builder:
 
     def exploratory(self) -> list[Contrast]:
         """Every contrast beside the ones the question is decided on, aspect by aspect, the least likely by luck first,
-        so a clear difference nobody asked about leads the listing instead of hiding in a table."""
+        so a clear difference nobody asked about leads the listing instead of hiding in a table; with no control, every
+        one :meth:`side_by_side` reads on a measure with a better direction."""
         found: list[Contrast] = []
         for aspect in self.bundle.aspects:
+            found.extend(row for row in self.side_by_side(aspect) if not self.undirected(aspect, row))
             family = aspect.multiple_comparisons.exploratory
             if family is None:
                 continue
@@ -994,8 +1001,84 @@ class _Builder:
         for aspect in self.bundle.aspects:
             held = aspect.multiple_comparisons.descriptive
             rows = [self.described(aspect, one) for one in held] if held else self.described_by_means(aspect)
+            rows += [row for row in self.side_by_side(aspect) if self.undirected(aspect, row)]
             found.extend(sorted(rows, key=lambda row: (row.luck is None, row.luck)))
         return found
+
+    def base(self) -> str | None:
+        """The arm every other is read against, by label: the control, else the arm the campaign marks its reference."""
+        control = self.bundle.control()
+        marked = control if control is not None else next((arm for arm in self.bundle.arms if arm.reference), None)
+        return self.arm(marked.variant_key) if marked is not None else None
+
+    def side_by_side(self, aspect: AnalysisContextBundle) -> list[Contrast]:
+        """In a campaign with no control, an aspect's arms compared over the cases they share, the least likely by luck
+        first: what a reader is told of two arms no test compared, so each reads untested and its reason says so.
+
+        Each arm against the campaign's reference on everything the bundle holds case by case. With no arm marked, every
+        pair of arms on what page one's table opens on (the pass rate, cost per reply and the primary judged dimension),
+        the arm the campaign lists later against the earlier. Pairs grow with the square of the arms, so past
+        :data:`_EVERY_PAIR` arms each is read against the first listed alone: the campaign's own order, never the arm
+        that came out best, which would build the luckiest arm's luck into every figure.
+        """
+        held = aspect.multiple_comparisons.arm_cases
+        if not held or self.bundle.control() is not None:
+            return []
+        base, order = self.base(), [arm.id for arm in self.arms()]
+        named = {arm: [cell for cell in held if self.arm(cell.variant_key) == arm] for arm in order}
+        ran = [arm for arm in order if named[arm]]
+        against = [base] if base is not None else ran if len(ran) <= _EVERY_PAIR else ran[:1]
+        opens = {TRIAL_PASS_NAME, FLOOR_COST_MEASURE, self.primary_judged(self.judged())}
+        rows = [
+            self.apart(aspect, kind, name, (first, second))
+            for control in against
+            for arm in ran
+            if arm != control and (base is not None or ran.index(arm) > ran.index(control))
+            for first in named.get(control, [])
+            for second in named[arm]
+            if first.apparatus_class_id == second.apparatus_class_id
+            for kind, names in first.values.items()
+            for name in names
+            if name in second.values.get(kind, {}) and (base is not None or name in opens)
+        ]
+        return sorted(rows, key=lambda row: (row.luck is None, row.luck))
+
+    def undirected(self, aspect: AnalysisContextBundle, contrast: Contrast) -> bool:
+        """Whether neither direction of a contrast's measure is better."""
+        return contrast.kind == "measure" and contrast.measure in described_measures(aspect.measure_catalog)
+
+    def apart(
+        self,
+        aspect: AnalysisContextBundle,
+        kind: Literal["trial", "measure", "judged"],
+        name: str,
+        cells: tuple[ArmCases, ArmCases],
+    ) -> Contrast:
+        """One arm against another on one reading, from what each scored case by case."""
+        theirs, ours = (
+            {case: read for case, read in zip(cell.cases, cell.values[kind][name], strict=True) if read is not None}
+            for cell in cells
+        )
+        values = [{case: value for case, (value, _) in side.items()} for side in (theirs, ours)]
+        before, after, paired = contrast_samples(*values)
+        cases = contrast_cases(*values)
+        counts = [theirs[case][1] for case in cases[0]], [ours[case][1] for case in cases[1]]
+        base, arm = cells
+        return Contrast(
+            arm=self.arm(arm.variant_key),
+            control=self.arm(base.variant_key),
+            kind=kind,
+            measure=name,
+            aspect=aspect.aspect,
+            verdict="untested",
+            delta=math.fsum(after) / len(after) - math.fsum(before) / len(before),
+            reason=_NO_CONTROL,
+            n_cases=len(after),
+            control_n_cases=len(before) if len(before) != len(after) else None,
+            paired=paired,
+            aa=_aa_check(aspect.checks, check_reading(kind, name), arm.variant_key),
+            **luck_read((before, after) if paired else None, counts),
+        )
 
     def described(self, aspect: AnalysisContextBundle, one: DescriptiveContrast) -> Contrast:
         """One descriptive contrast, from its per-case values."""
@@ -1046,13 +1129,14 @@ class _Builder:
         return found
 
     def cost_sources(self) -> dict[str, dict[str, CostSources]]:
-        """What each arm's cost per reply is made of, by aspect and arm (:func:`_cost_parts`), against the control's.
+        """What each arm's cost per reply is made of, by aspect and arm (:func:`_cost_parts`), against the control's, or
+        the reference's where the campaign has no control.
 
         An arm whose cost is withheld (:meth:`scoreboard`, split on the answering model) has no parts either, and an
         aspect no arm of which holds them is left out: a bundle read before the split was is not one that spent nothing.
         """
         found: dict[str, dict[str, CostSources]] = {}
-        control = next((arm.id for arm in self.arms() if arm.role == "control"), None)
+        base = self.base()
         for aspect in self.bundle.aspects:
             split = split_arms(aspect.cells)
             held = {
@@ -1060,10 +1144,10 @@ class _Builder:
                 for row in aspect.scoreboard
                 if row.cost_sources is not None and "served_model" not in split.get(row.variant_key, {})
             }
-            against = held.get(control) if control is not None else None
+            against = held.get(base) if base is not None else None
             if held:
                 found[aspect.aspect] = {
-                    arm: _cost_parts(sources, None if arm == control else against) for arm, sources in held.items()
+                    arm: _cost_parts(sources, None if arm == base else against) for arm, sources in held.items()
                 }
         return found
 
@@ -1071,7 +1155,8 @@ class _Builder:
         self, aspect: AnalysisContextBundle, comparison: FamilyComparison, level: str | None, *, counted: bool
     ) -> Contrast:
         """One comparison of an arm against the control, as the report input holds it."""
-        aa = _aa_check(aspect.checks, comparison)
+        reading = check_reading(comparison.reading, comparison.name)
+        aa = _aa_check(aspect.checks, reading, comparison.contrast.variant_key)
         return Contrast(
             arm=self.arm(comparison.contrast.variant_key),
             control=self.arm(comparison.control.variant_key),
@@ -1243,7 +1328,7 @@ class _Builder:
 
     # ------------------------------------------------------------------ caveats
 
-    def caveats(self) -> Caveats:
+    def caveats(self, *, counted: bool) -> Caveats:
         """Every disclosure the flag and the method section may need, each said once across the aspects."""
         late: dict[tuple[str, str | None, str, str | None, str | None], list[str]] = {}
         tiers: dict[str, str] = {}
@@ -1318,7 +1403,29 @@ class _Builder:
             short_runs=list(short.values()),
             unreported=list(unreported),
             unfinished=unfinished,
+            stopped=self.stopped() if counted else [],
         )
+
+    def stopped(self) -> list[StoppedRuns]:
+        """Each aspect's runs that did not finish, with how many of the aspect's planned results are missing."""
+        found: list[StoppedRuns] = []
+        for aspect in self.ordered:
+            short = bundle_stopped_short(aspect)
+            if short is None:
+                continue
+            planned = [summary.n_planned for summary in aspect.run_summaries]
+            missing = [summary.n_missing for summary in aspect.run_summaries]
+            found.append(
+                StoppedRuns(
+                    aspect=aspect.aspect,
+                    runs=[
+                        GateRun(run=one.run_id, status=one.status, ended_because=one.reason) for one in short.endings
+                    ],
+                    planned=None if None in planned else sum(count or 0 for count in planned),
+                    missing=None if None in missing else sum(count or 0 for count in missing),
+                )
+            )
+        return found
 
 
 def _grade(facts: MetricDescriptor) -> Literal["pass_fail", "class_label"] | None:
@@ -1358,6 +1465,12 @@ def _analyst_only(declared: frozenset[str], counted: bool, fields: Callable[[], 
 
 #: Why a contrast on a measure with no better direction carries no verdict.
 _NO_BETTER_END = "Neither direction is better on this measure, so it is described and never tested."
+
+#: Why a contrast in a campaign with no control carries no verdict.
+_NO_CONTROL = "The campaign names no control, so no test compared these arms: a lead, never a finding."
+
+#: The most arms every pair of which is compared where no arm is the reference: 28 pairs.
+_EVERY_PAIR = 8
 
 #: Why one of them carries no luck either, where its bundle holds no figure case by case.
 _NOT_BY_CASE = "Its figures case by case are not held, so how often luck alone would do this is not known."
@@ -1541,7 +1654,7 @@ def _pass_rule_sentence(rule: PassRule) -> str:
     return f"A trial passes when {', '.join(held[:-1])} and {held[-1]}."
 
 
-def _aa_check(checks: Sequence[Check], comparison: FamilyComparison) -> Check | None:
+def _aa_check(checks: Sequence[Check], reading: str, arm: str) -> Check | None:
     """The A/A check covering a contrast: of the checks of the rig on its reading that speak for its arm, the one that
     says most against the contrast, or None where no arm was set up again.
 
@@ -1552,13 +1665,11 @@ def _aa_check(checks: Sequence[Check], comparison: FamilyComparison) -> Check | 
     held; then ``undecided``; then any other (``insufficient``, ``not available``). Within a rank, the first listed.
 
     :param checks: The aspect's checks of the rig.
-    :param comparison: The contrast.
+    :param reading: The contrast's reading, as a check names one.
+    :param arm: The contrast's arm, by variant key.
     :return: The check, or None.
     """
-    reading = check_reading(comparison.reading, comparison.name)
-    covering = [
-        check for check in checks if check.reading == reading and comparison.contrast.variant_key in check.covers_arms
-    ]
+    covering = [check for check in checks if check.reading == reading and arm in check.covers_arms]
     return min(covering, key=_says_against, default=None)
 
 

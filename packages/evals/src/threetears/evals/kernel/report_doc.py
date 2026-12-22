@@ -300,10 +300,16 @@ class DecisionEntry(_Doc):
 
 
 class PageCompare(_Doc):
-    """What page one's table compares with the control: code draws a row for each aspect, arm and measure."""
+    """What page one's table compares with the control, or with no control another arm: code draws a row for each aspect, arm and measure."""
 
     arms: list[_DocId] = Field(
         min_length=1, max_length=2, description="The one or two candidates the call turns on, by id; never the control."
+    )
+    against: _DocId | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="In a campaign with no control, the arm those are read against, by id: null for the reference arm, "
+        "where the campaign marks one.",
     )
     measures: list[_DocId] = Field(
         min_length=1,
@@ -435,8 +441,8 @@ class ReportDoc(_Doc):
     )
     compare: PageCompare | None = Field(
         default=None,
-        description="What page one's table compares with the control. Null only where the snapshot compares no arm "
-        "with a control.",
+        description="What page one's table compares with the control, or with no control another arm. Null only where the "
+        "snapshot compares no two arms.",
     )
     also_tested: ModelProse | None = Field(
         default=None,
@@ -533,6 +539,9 @@ def report_doc_validity(doc: ReportDoc, *, arms: Collection[str], caveats: Colle
         for i, arm in enumerate(doc.compare.arms if doc.compare is not None else ())
         if arm not in arms
     ]
+    if doc.compare is not None and doc.compare.against is not None and doc.compare.against not in arms:
+        why = f"names arm {doc.compare.against!r}, which the snapshot does not hold; {_ARM_REMEDY}"
+        faults.append(("compare.against", why))
     faults += [
         (where, f"names caveat {named!r}, which code does not assign on the snapshot; {_CAVEAT_REMEDY}")
         for where, named in _caveat_mentions(doc)

@@ -27,7 +27,10 @@ __all__ = [
     "CONFOUNDS_NOTE",
     "COULD_BE_CHANCE",
     "DECIDED_TITLE",
+    "COMPARED_WITH_TITLE",
     "EXPECTED_BY_LUCK",
+    "PAIRS_TITLE",
+    "PAIR_OF",
     "EXPLORATORY_LEAD",
     "EXPLORATORY_TITLE",
     "FEWER_THAN_ONE",
@@ -104,6 +107,10 @@ ARM_NOT_HERE: Final = "No figures here for {arms}."
 #: The tables of comparisons: what the campaign's question was decided on, and everything else.
 DECIDED_TITLE: Final = "The comparisons the question was decided on"
 EXPLORATORY_TITLE: Final = "Everything else compared with the control"
+#: The same in a campaign with no control: against its reference arm, or, with none marked, a pair at a time.
+COMPARED_WITH_TITLE: Final = "Everything compared with {base}"
+PAIRS_TITLE: Final = "The versions compared in pairs"
+PAIR_OF: Final = "{arm} against {base}"
 EXPLORATORY_LEAD: Final = "Leads to follow up: the question was not decided on any of these."
 
 #: What luck alone would make of this many comparisons, beside what was found: the warning a list this long needs.

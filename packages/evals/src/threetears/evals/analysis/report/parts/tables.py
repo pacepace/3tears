@@ -179,8 +179,8 @@ def _costs(
     An arm's cost is its cost per 1,000 of what the cost counts on the aspect
     (:func:`~threetears.evals.analysis.report.figure_keys.aspect_costs_per_thousand`) scaled to ``per``. The form is
     chosen from every cost stated (:func:`~threetears.evals.kernel.numbers.money_form`), never one cell's, so the
-    aspects' costs read side by side: per ``per`` in dollars, or, where some cost is under a cent there, per 1,000
-    times as many (and again), which the header says, so the cells are written without the mark. A partly priced arm
+    aspects' costs read side by side: per 1,000 of what it counts, as every chart of the page states it, or, where some
+    cost is under a cent there, per 1,000 times as many, which the header says, so the cells are written without the mark. A partly priced arm
     is left out of the choice and states its priced share in place of a cost.
     """
     costs: dict[tuple[str | None, str], float] = {}
@@ -191,9 +191,8 @@ def _costs(
                 continue
             if arm in held:
                 costs[aspect, arm] = held[arm] * per / 1000
-    # The one owner of money's scale states the column: per ``per``, or per 1,000 (1,000,000) times as many where a
-    # cost is under a cent there.
-    ruler = money_ruler(costs.values(), per=per, start=per, reconciles=report_input.meta.volume_per_month is not None)
+    # The one owner of money's scale states the column.
+    ruler = money_ruler(costs.values(), per=per, start=max(per, 1000), reconciles=report_input.meta.volume_per_month is not None)
     noun = cost_basis(report_input).noun
     return COST_HEADER.format(per=per_one(noun) if ruler.counted == 1 else ruler.words(noun)), costs, ruler
 

@@ -4916,6 +4916,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.analysis.ArmCases": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.analysis.ArmCostSources": {
       "kind": "model",
       "signature": "",
@@ -6431,6 +6436,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.analysis.StoppedRuns": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.analysis.StratumSummary": {
       "kind": "model",
       "signature": "",
@@ -6603,7 +6613,7 @@
     },
     "threetears.evals.analysis.Verdict": {
       "kind": "model",
-      "signature": "Verdict(kind: VerdictKind, outcome: ContrastOutcome | BarOutcome | GuardrailOutcome, reason: VerdictReason, reason_detail: str | None = None, reading: Literal['measure', 'judged', 'trial'], name: str, heading: str, arm: str, variant_key: str, apparatus_class_id: str, control: str | None = None, aspect: str | None = None, delta: float | None = None, interval: tuple[float, float] | None = None, interval_level: float | None = None, p_adjusted: float | None = None, value: float | None = None, threshold: float | None = None, margin: float | None = None, margin_source: Literal['measure', 'run', 'campaign'] | None = None, materiality: Literal['material', 'immaterial'] | None = None, guardrail: bool = False, words: str)",
+      "signature": "Verdict(kind: VerdictKind, outcome: ContrastOutcome | BarOutcome | GuardrailOutcome, reason: VerdictReason, reason_detail: str | None = None, reading: Literal['measure', 'judged', 'trial'], name: str, heading: str, arm: str, variant_key: str, apparatus_class_id: str, control: str | None = None, aspect: str | None = None, delta: float | None = None, interval: tuple[float, float] | None = None, interval_level: float | None = None, p_adjusted: float | None = None, luck: float | None = None, value: float | None = None, threshold: float | None = None, margin: float | None = None, margin_source: Literal['measure', 'run', 'campaign'] | None = None, materiality: Literal['material', 'immaterial'] | None = None, guardrail: bool = False, words: str)",
       "tier": "stable"
     },
     "threetears.evals.analysis.VerdictKind": {

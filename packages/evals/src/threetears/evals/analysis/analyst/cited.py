@@ -187,6 +187,9 @@ def contrast_key(report_input: ReportInput, contrast: Contrast) -> str:
     :param contrast: One of its contrasts.
     :return: The key's path, before its statistic (``contrast.<arm>.<measure>``).
     """
+    if report_input.base_arm is None and contrast.control is not None:
+        # No arm is the one the others are read against, so the key names both.
+        return f"aspects.{contrast.aspect}.contrast.{contrast.arm}.from.{contrast.control}.{contrast.measure}"
     held = [c for c in report_input.contrasts if (c.arm, c.measure) == (contrast.arm, contrast.measure)]
     if (len(held) != 1 or contrast not in held) and contrast.aspect is not None:
         return f"aspects.{contrast.aspect}.contrast.{contrast.arm}.{contrast.measure}"

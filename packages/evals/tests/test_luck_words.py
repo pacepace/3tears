@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import pytest
 
+from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
 from threetears.evals.analysis.report.luck_words import (
     HOW_TO_READ_LUCK,
-    RETIRED_UNDECIDED,
     luck_band,
     luck_beside,
     luck_said,

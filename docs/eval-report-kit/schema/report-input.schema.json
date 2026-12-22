@@ -60,12 +60,12 @@
   "exploratory": {
    "type": "array",
    "items": {"$ref": "#/$defs/Contrast"},
-   "description": "Every other measure and judged dimension of each arm against the control, aspect by aspect, the least likely by luck first: leads for the analyst, never what the question is decided on."
+   "description": "Every other measure and judged dimension of each arm against the control, aspect by aspect, the least likely by luck first: leads for the analyst, never what the question is decided on. In a campaign with no control, each arm against the reference arm, untested; with no reference either, every pair of up to eight arms (of more, each against the first listed) on the pass rate, cost per reply and the primary judged dimension."
   },
   "descriptive": {
    "type": "array",
    "items": {"$ref": "#/$defs/Contrast"},
-   "description": "Each arm against the control on each measure with no better direction (how often it called a tool), aspect by aspect, the least likely by luck first: what may explain a result, never one itself. No test ran on any, so each reads untested, and its reason says so."
+   "description": "Each arm against the control, or with none the reference arm, on each measure with no better direction (how often it called a tool), aspect by aspect, the least likely by luck first: what may explain a result, never one itself. No test ran on any, so each reads untested, and its reason says so."
   },
   "cost_sources": {
    "type": "object",
@@ -415,11 +415,11 @@
     },
     "gap_share": {
      "type": ["number", "null"],
-     "description": "Its share of the arm's cost gap against the control, 1 for all of it: a source that moved the other way by no more than a twentieth of the gap counts 0, and the shares are of what the rest moved. None on the control, where luck could easily give the whole gap, where a source moved the other way by more, and where either arm made a call nobody priced."
+     "description": "Its share of the arm's cost gap against the control (with none, the reference arm), 1 for all of it: a source that moved the other way by no more than a twentieth of the gap counts 0, and the shares are of what the rest moved. None on the control, where luck could easily give the whole gap, where a source moved the other way by more, and where either arm made a call nobody priced."
     },
     "change": {
      "type": ["number", "null"],
-     "description": "Its dollars per reply less the control's. None on the control, and where either is not known."
+     "description": "Its dollars per reply less the control's, or with none the reference arm's. None on that arm, and where either is not known."
     },
     "luck": {
      "type": ["number", "null"],
@@ -501,6 +501,11 @@
      "type": "array",
      "items": {"type": "string"},
      "description": "What stopped each run that did not finish, a sentence each in code's words, then what the readings cover: what a page opens with in place of a verdict. Empty where every run completed."
+    },
+    "stopped": {
+     "type": "array",
+     "items": {"$ref": "#/$defs/StoppedRuns"},
+     "description": "The same runs counted, by aspect: what a written report says of them. Empty where every run completed, and on an input built before they were counted."
     }
    },
    "additionalProperties": false,
@@ -568,7 +573,7 @@
    "required": ["arm", "measure", "verdict"],
    "properties": {
     "arm": {"type": "string", "description": "The arm's id."},
-    "control": {"type": ["string", "null"], "description": "The control's id."},
+    "control": {"type": ["string", "null"], "description": "The id of the arm it is compared with: the control's; in a campaign with none, its reference arm's, or, with no arm marked, that of the earlier listed of the two."},
     "kind": {"type": ["string", "null"], "description": "measure or judged."},
     "measure": {"type": "string", "description": "The measure or judged dimension, by key."},
     "aspect": {"type": ["string", "null"], "description": "The aspect it is read on."},
@@ -3083,6 +3088,18 @@
     }
    },
    "title": "FirstScreen",
+   "type": "object"
+  },
+  "StoppedRuns": {
+   "additionalProperties": false,
+   "description": "The runs of one aspect that did not finish, and what is missing because of it.",
+   "properties": {
+    "aspect": {"type": "string", "description": "The aspect, by id."},
+    "runs": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/GateRun"}, "description": "Each, with its status and why it ended."},
+    "planned": {"type": ["integer", "null"], "description": "The results every run of the aspect was launched to produce, finished runs included; none where a run's record does not say."},
+    "missing": {"type": ["integer", "null"], "description": "How many of those left no usable measurement; none where a run's record does not say."}
+   },
+   "required": ["aspect", "runs"],
    "type": "object"
   },
   "Gate": {

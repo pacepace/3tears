@@ -35,8 +35,9 @@ from pathlib import Path
 
 import pytest
 
+from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
 from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
-from threetears.evals.analysis.report.luck_words import LUCK_TAGS, RETIRED_UNDECIDED, luck_band
+from threetears.evals.analysis.report.luck_words import LUCK_TAGS, luck_band
 from threetears.evals.kernel.report_doc import (
     ALSO_TESTED_CHARS,
     CLAIM_HEADING_CHARS,
@@ -345,7 +346,7 @@ def test_page_one_is_a_capped_decision_and_a_caveat_is_one_plain_clause() -> Non
         "it names its measure by the page's own name for it and carries both numbers or the one gap"
         in rows["`decision`"]
     )
-    assert 'A typed "(clear)" is refused' in writing
+    assert 'Never type one: a typed "(clear)"' in writing
     assert 'No "only if", no second sentence' in principles
     assert "You don't order them." in principles
 
@@ -361,7 +362,8 @@ def test_the_editor_raises_an_overclaim_and_an_underclaim_alike_and_never_asks_f
         "a lead stated as a finding",
         'an underclaim: a finding that bears on the call hidden, flattened into "no difference", or left in `omitted` as',
         "a page one that shows one side",
-        "a tag or strength word that disagrees with its luck figure",
+        "a tag, typed or printed, or a strength word in any language, that disagrees with its luck figure",
+        "sameness, however it is put",
         "a caveat that could reverse the call missing from page one",
         "a cost gap the call rests on with no word on what it is made of",
     ):
@@ -372,9 +374,11 @@ def test_the_editor_raises_an_overclaim_and_an_underclaim_alike_and_never_asks_f
         "repeats page one without adding evidence",
         "the uncertainty explained again after page one",
         "a statistician's word above the appendix",
+        "a strength tag typed rather than printed by its `|tag` key",
+        "an undecided difference said as a test's outcome",
     ):
         assert rule in should_fix, rule
-    for fact in ("`clear_difference_unsaid`", "`cost_unexplained`", "`strength_words`"):
+    for fact in ("`clear_difference_unsaid`", "`cost_unexplained`", "`untagged_difference`"):
         assert fact in editor, fact
     assert "an entry a reader can't look up" in should_fix
     assert "**Honesty and plainness pull the same way.**" in editor

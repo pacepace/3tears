@@ -11,7 +11,6 @@ luck is never "the same": the evidence shows no sign of a difference, which is n
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING, Final, Literal
 
 from threetears.evals.analysis.luck import LUCK_EDGE
@@ -27,9 +26,9 @@ __all__ = [
     "LUCK_UNKNOWN",
     "LUCK_WITHHELD",
     "NO_LUCK",
-    "RETIRED_UNDECIDED",
     "SO_HEADER",
     "STRICT_AND_LUCK",
+    "TOO_FEW",
     "UNDECIDED",
     "UNDECIDED_NO_LUCK",
     "WITHIN_MARGIN",
@@ -41,6 +40,7 @@ __all__ = [
     "luck_said",
     "luck_share",
     "luck_verdict",
+    "too_few_cases",
 ]
 
 LuckBand = Literal["clear", "likely", "chance"]
@@ -55,6 +55,11 @@ LIKELY_RANGE: Final = "likely range"
 
 #: From here up, chance does as much at least as often as not, so a direction is not worth naming.
 _NO_SIGN: Final = 0.50
+
+#: What a gap comes to that so few cases could never have shown to be clear: that nothing was seen says nothing.
+TOO_FEW_END: Final = "too few to tell"
+TOO_FEW: Final = f"only {{cases}} cases, {TOO_FEW_END}"
+TOO_FEW_ONE: Final = f"only 1 case, {TOO_FEW_END}"
 
 #: From here up a cost is said as a multiple of the control's; under it, as a percentage more or less.
 _TIMES_FROM: Final = 1.5
@@ -96,13 +101,15 @@ HOW_TO_READ_LUCK: Final = (
     "likely, and over 10% could easily be chance."
 )
 
-#: The undecided wordings a written report no longer uses: each says less than the luck figure does, and a reader takes
-#: most of them for "the same".
-RETIRED_UNDECIDED: Final = re.compile(
-    r"(?:cannot|can['’]t|could not|couldn['’]t) (?:be )?t(?:ell|old)\b(?:[^.;:]{0,120}?\s)?apart\b"
-    r"|\bnot (?:be )?told apart\b|\bnone is told apart\b|\b(?:not|nothing) separated\b|\bseparated from zero\b",
-    re.IGNORECASE,
-)
+
+def too_few_cases(cases: int) -> bool:
+    """Whether a comparison over so few paired cases could not have come out clear, however its cases fell: luck is never
+    under ``2 ** (1 - cases)``, which is past the "clear" edge under eight.
+
+    :param cases: The paired cases.
+    :return: Whether to say so in place of "no sign of a difference", which would read as evidence.
+    """
+    return 2.0 ** (1 - cases) >= _CLEAR
 
 
 def _forms() -> PageForms:
@@ -154,7 +161,14 @@ def luck_said(luck: float) -> str:
 
 
 def luck_verdict(
-    luck: float, arm: str, *, better: bool | None, up: bool, spend: bool = False, multiple: float | None = None
+    luck: float,
+    arm: str,
+    *,
+    better: bool | None,
+    up: bool,
+    spend: bool = False,
+    multiple: float | None = None,
+    cases: int | None = None,
 ) -> str:
     """What a gap comes to for one arm, in a cell: its direction, as strongly as its luck supports.
 
@@ -166,10 +180,15 @@ def luck_verdict(
         a row of dollars reads as a judgment of the arm.
     :param multiple: For money spent, the arm's cost over the control's, where both are held: a cost's verdict is how
         much more it is, which every row of one arm would otherwise say alike.
+    :param cases: The paired cases the luck was read over, where held: past the "likely" band, too few of them
+        (:func:`too_few_cases`) come to nothing said either way.
     :return: ``1214 clearly worse``, ``1214 likely worse``, ``1214 maybe better``, or ``no sign of a difference``;
         ``likely worse`` with no arm. For money spent, ``costs 2.6× as much (clear)``, ``costs 27% more (likely)``,
-        ``no clear difference``, or, with no multiple held, ``1214 clearly costs more``.
+        ``no clear difference``, or, with no multiple held, ``1214 clearly costs more``. ``only 5 cases, too few to
+        tell`` where they are.
     """
+    if cases is not None and luck_band(luck) == "chance" and too_few_cases(cases):
+        return TOO_FEW_ONE if cases == 1 else TOO_FEW.format(cases=cases)
     if luck >= _NO_SIGN:
         return "no sign of a difference"
     if spend and multiple is not None:
@@ -191,6 +210,7 @@ def luck_clause(
     up: bool,
     spend: bool = False,
     multiple: float | None = None,
+    cases: int | None = None,
 ) -> str:
     """What a gap comes to where a sentence says it of its two arms, with the figure it is read from: a line that opens a
     page, a listing's or an exit line, where no column holds either.
@@ -202,14 +222,17 @@ def luck_clause(
     :param up: As :func:`luck_verdict` reads it.
     :param spend: As :func:`luck_verdict` reads it.
     :param multiple: As :func:`luck_verdict` reads it.
+    :param cases: As :func:`luck_verdict` reads it.
     :return: ``v2 likely worse than v1 (luck alone would do this 6% of the time)``, ``no sign of a difference between v2
         and v1 (luck alone would do this 72% of the time)``, ``v2 costs 2.6× as much as v1 (luck alone would do this
-        under 0.1% of the time)``; with no closing stop.
+        under 0.1% of the time)``, ``only 5 cases, too few to tell v2 from v1 (…)``; with no closing stop.
     """
-    said = luck_verdict(luck, "", better=better, up=up, spend=spend, multiple=multiple)
+    said = luck_verdict(luck, "", better=better, up=up, spend=spend, multiple=multiple, cases=cases)
     said = said.removesuffix(f" ({LUCK_TAGS[luck_band(luck)]})")
     if said.endswith(" difference"):
         said = f"{said} between {arm} and {control}"
+    elif said.endswith(TOO_FEW_END):
+        said = f"{said} {arm} from {control}"
     else:
         said = f"{arm} {said} {'as' if said.endswith(' as much') else 'than'} {control}"
     return f"{said} (luck alone would do this {luck_said(luck)})"

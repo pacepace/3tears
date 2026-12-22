@@ -20,7 +20,6 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _Ids,
     _Statistic,
     _Word,
-    _control,
     _number,
     _unstated,
 )
@@ -75,9 +74,10 @@ def cost_source_keys(report_input: ReportInput, aspect: str, arm: str) -> list[s
 
 
 def _times_without(report_input: ReportInput, aspect: str, arm: str) -> float | None:
-    """An arm's cost over the control's with the paid tools left out of both; None on the control, and where either
+    """An arm's cost over the control's (with none, the reference arm's) with the paid tools left out of both; None on
+    that arm, and where either
     arm's own calls or its tools' models spent nothing or made a call nobody priced."""
-    control = _control(report_input)
+    control = report_input.base_arm
     held = report_input.cost_sources[aspect]
     if control is None or arm == control.id or control.id not in held:
         return None
@@ -137,9 +137,10 @@ def _cost_source(report_input: ReportInput, values: tuple[str, ...], path: str) 
         return _number(path, part.usd, "what the source cost, which nobody priced", "usd")
     if field == "unpriced":
         return _number(path, part.unpriced, "the replies with a call nobody priced", "count")
-    control = _control(report_input)
-    if control is not None and arm == control.id:
-        raise _unstated(path, "reads an arm's cost gap against the control, and names the control")
+    base = report_input.base_arm
+    if base is not None and arm == base.id:
+        named = "the control" if base.role == "control" else "the reference arm"
+        raise _unstated(path, f"reads an arm's cost gap against {named}, and names {named}")
     if field == "change":
         return _number(path, part.change, "the source's dollars less the control's", "usd", change=True)
     if field == "luck":

@@ -19,6 +19,7 @@ import re
 
 import pytest
 
+from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
 from packages.evals.tests.campaign_page_support import kairo_page, page_of
 from packages.evals.tests.fixtures.report_inputs.dataset import kairo_bundle
 from threetears.evals.analysis.analyst.snapshot import analyst_input
@@ -29,7 +30,6 @@ from threetears.evals.analysis.report.keys.luck import comparison_change, contra
 from threetears.evals.analysis.report.luck_words import (
     HOW_TO_READ_LUCK,
     LUCK_UNKNOWN,
-    RETIRED_UNDECIDED,
     luck_clause,
 )
 from threetears.evals.analysis.report.model import Report
