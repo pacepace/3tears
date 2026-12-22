@@ -401,7 +401,7 @@ function lineChart(el,w,cats,series,opt){const narrow=w<480;const h=opt.h||(narr
   return s;}
 
 // ---------- forest plot: change against a control, with interval and an optional margin ----------
-// rows:[{label, value, lo, hi, color, strong?, note?, group?, tip?}] opt:{domain:[a,b], fmt, ref?:{value,label} (margin band from value up), head?, zeroLabel?, better?}
+// rows:[{label, value, lo, hi, color, strong?, muted?, note?, group?, tip?}] opt:{domain:[a,b], fmt, ref?:{value,label} (margin band from value up), head?, zeroLabel?, better?}
 // every row's end label is its note where every row has one, else its value, so the labels read alike; a note too wide
 // for the margin wraps at its spaces, never cut to a coarser number than it states
 function forest(el,w,rows,opt){const narrow=w<480,need=Math.max(...rows.map(r=>r.label.length))*6.6+18,lw=opt.labelW||Math.min(need,narrow?w*.42:Math.min(230,w*.32));
@@ -433,7 +433,7 @@ function forest(el,w,rows,opt){const narrow=w<480,need=Math.max(...rows.map(r=>r
     const cy=y0+rowH/2;y0+=rowH;const g=S("g",{},s);const cl=v=>x(Math.max(d0,Math.min(d1,v)));
     kLabelText(g,lines(r),m.l-10,cy,r.strong);
     S("line",{x1:cl(r.lo),x2:cl(r.hi),y1:cy,y2:cy,style:`stroke:var(${r.color||"--s1"});stroke-width:3;stroke-linecap:round`},g);
-    S("rect",{x:cl(r.value)-5,y:cy-5,width:10,height:10,rx:2,style:`fill:var(${r.color||"--s1"});stroke:var(--surface);stroke-width:2`},g);
+    S("rect",{x:cl(r.value)-5,y:cy-5,width:10,height:10,rx:2,style:`fill:var(${r.color||"--s1"});stroke:var(--surface);stroke-width:2${r.muted?";opacity:.45":""}`},g);
     const nl=noted?kWrap(r.note,m.r-10):[kAs(r.value_text,opt.fmt,r.value)];const nt=S("text",{x:w-m.r+8,y:cy+4-6*(nl.length-1),class:r.strong?"lbl-strong":"tick"},g);
     nl.forEach((l,i)=>S("tspan",{x:w-m.r+8,dy:i?12:0,text:l},nt));
     hit(g,0,cy-rowH/2,w,rowH,tipHTML(r.tip||[r.label,`${kAs(r.value_text,opt.fmt,r.value)} (${kAs(r.lo_text,opt.fmt,r.lo)} to ${kAs(r.hi_text,opt.fmt,r.hi)})`]));});
@@ -547,7 +547,7 @@ function kDotInterval(el,w,d){kNeed(d,["domain","fmt"]);const rows=kList(d,"rows
   for(const v of tv){kVLine(s,x(v),m.t,h-m.b,clear,{class:"grid"});S("text",{x:x(v),y:h-6-bh,"text-anchor":"middle",class:"tick",text:tl(v)},s);}
   if(zl){kVLine(s,x(0),m.t-4,h-m.b,clear,{class:"axis",style:"stroke-width:1.5"});kZeroDraw(s,x(0),zl,m.t-4,"stroke-width:1.5",clear);}
   rows.forEach((r,i)=>{const cy=m.t+rowH*i+rowH/2,c=kTok(r.color,"--s1"),g=S("g",{},s),st=r.strong||kIsEm(d,r.id);
-    kLabelText(g,lines(r),m.l-8,cy,st);kDotRow(g,x,d0,d1,r,cy,c,kShape(r.shape),r.hollow,w-m.r+8,m.r-10,st);
+    kLabelText(g,lines(r),m.l-8,cy,st);const mk=kDotRow(g,x,d0,d1,r,cy,c,kShape(r.shape),r.hollow,w-m.r+8,m.r-10,st);if(r.muted)mk.style.opacity=.45;
     hit(g,m.l,cy-rowH/2,w-m.l-m.r,rowH,tipHTML(r.tip||[r.label,kAs(r.value_text,f,r.value)+(r.lo!=null&&r.hi!=null?` (${kAs(r.lo_text,f,r.lo)} to ${kAs(r.hi_text,f,r.hi)})`:"")]));});
   if(d.reference){const rx=x(d.reference.value);kVLine(s,rx,m.t-4,h-m.b,clear,{class:"floor"});if(rl)kRefText(s,rl,m.t-8-(rl.raised||0)*K_RAISED,true);}
   if(head)S("text",{x:hx,y:m.t-8,"text-anchor":"end",class:"tick",text:head},s);

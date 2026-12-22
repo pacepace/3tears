@@ -281,7 +281,7 @@ def _known(value: str | None, held: Iterable[str], what: str) -> None:
 class ArmRow(_Fact):
     """One arm: who it is, how it is set up, and how its trials came out."""
 
-    arm: CitedFigure = Field(description="The arm, as `arm:<id>`: its short name and letter tag.")
+    arm: CitedFigure = Field(description="The arm, as `arm:<id>`: its short name.")
     role: str = Field(description="control, or challenger: a candidate measured against the control.")
     short_name: str | None = Field(description="The arm's short name, where the input gives one.")
     served_model: str | None = Field(description="The model that served its replies.")

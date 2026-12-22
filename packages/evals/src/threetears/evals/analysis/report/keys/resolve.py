@@ -31,9 +31,8 @@ from threetears.evals.analysis.report.keys.figure import (
     _WHOLE_DOLLARS_FROM,
     _count,
     _listed,
-    written_arm,
 )
-from threetears.evals.analysis.report.keys.names import page_arm_names
+from threetears.evals.analysis.report.keys.names import prose_arm_names
 from threetears.evals.analysis.report.keys.prices import _KEPT_UNITS
 from threetears.evals.analysis.report.keys.reads import (
     _SLICE_DERIVED,
@@ -57,8 +56,8 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _refuse,
 )
 from threetears.evals.analysis.report.keys.weakest import _COMPARISONS_SLOT
+from threetears.evals.analysis.report.luck_words import LUCK_TAGS, luck_band, luck_said, luck_share
 from threetears.evals.analysis.per_input import kept_for
-from threetears.evals.analysis.report.words import arm_tags
 from threetears.evals.analysis.report_input import SHARE_UNIT, ReportInput
 from threetears.evals.kernel.numbers import CENT
 
@@ -798,7 +797,7 @@ _GROUP_OF: Final[Mapping[_Family, str]] = {
 }
 
 #: An arm key's form, as a key check names it.
-_ARM_FORM = KeyForm(form="arm:<id>", what="an arm, printed by its short name and letter tag", group="campaign")
+_ARM_FORM = KeyForm(form="arm:<id>", what="an arm, printed by its short name", group="campaign")
 
 
 def key_form(key: str, report_input: ReportInput) -> KeyForm:
@@ -969,6 +968,19 @@ def _spell(
     return _Spelled(f"{text} {figure.unit}")
 
 
+def _luck_text(figure: Figure, value: float, filters: tuple[str, ...]) -> str:
+    """A luck figure's text (:attr:`Figure.luck`): its share, or by ``said`` or ``tag`` its phrase or its band; every
+    other filter is refused, since each would print it as something its band does not say."""
+    refused = [name for name in filters if name not in ("pct", "said", "tag")]
+    if refused:
+        raise _refuse(
+            figure.path, f"is how often luck alone would do this, which `said` or `tag` spells, not {refused[0]}"
+        )
+    if "said" in filters:
+        return luck_said(value)
+    return LUCK_TAGS[luck_band(value)] if "tag" in filters else luck_share(value)
+
+
 def format_figure(figure: Figure, filters: Sequence[str] = (), *, forms: PageForms) -> str:
     """Spell a figure for a sentence, by its filters or, without one, by its scale.
 
@@ -1013,6 +1025,8 @@ def _formatted_figure(figure: Figure, filters: tuple[str, ...], forms: PageForms
                 f"{word} {_formatted_figure(_count(figure.path, count), (), forms)}" for word, count in figure.counts
             )
         return str(figure.value)
+    if not figure.luck and (own := next((name for name in chosen if name in ("said", "tag")), None)):
+        raise _refuse(figure.path, f"is no luck figure, and `{own}` spells one")
     if "signed" in chosen:
         if not figure.change:
             raise _refuse(figure.path, "is no change, and `signed` signs a change")
@@ -1025,6 +1039,8 @@ def _formatted_figure(figure: Figure, filters: tuple[str, ...], forms: PageForms
             raise _refuse(figure.path, "is one number, and `interval` reads an interval")
         if not isinstance(figure.value, float):
             raise TypeError(f"{figure.path} is a number figure holding {figure.value!r}, not a float")
+        if figure.luck:
+            return _luck_text(figure, figure.value, chosen)
         spelled = _spell(figure.value, figure, spelling, absolute, forms)
         return spelled.number + spelled.suffix
     if not isinstance(figure.value, tuple):
@@ -1044,7 +1060,8 @@ def _formatted_figure(figure: Figure, filters: tuple[str, ...], forms: PageForms
 
 
 def render(text: str, arm_names: Mapping[str, str], *, forms: PageForms) -> str:
-    """Replace every figure key in report prose with its value, and every ``{arm:<id>}`` with the arm's name and tag.
+    """Replace every figure key in report prose with its value, and every ``{arm:<id>}`` with the arm's name
+    (:func:`~threetears.evals.analysis.report.keys.names.prose_arm_names`), its letter tag left to tables and charts.
 
     :param text: Report prose.
     :param arm_names: Each arm's computed short name, by id (GENERATOR §6.1). An arm declaring a short name
@@ -1057,9 +1074,7 @@ def render(text: str, arm_names: Mapping[str, str], *, forms: PageForms) -> str:
     :raises ValueError: The forms are a code page's or an off-page surface's, which carry no report input.
     """
     report_input = forms.report_input
-    control = _control(report_input)
-    tags = arm_tags([arm.id for arm in report_input.arms], control.id if control else None)
-    page: dict[str, str] | None = None
+    named: dict[str, str] | None = None
     pieces: list[str] = []
     at = 0
     for key in keys_in(text):
@@ -1068,11 +1083,9 @@ def render(text: str, arm_names: Mapping[str, str], *, forms: PageForms) -> str:
         start, end = key.span
         figure = resolve(key.path, report_input)
         if figure.kind == "arm":
-            arm = _arm(report_input, str(figure.value))
-            if page is None:
-                page = page_arm_names(report_input)
-            name = arm.short_name or arm_names.get(arm.id) or page[arm.id]
-            written = written_arm(name, tags[arm.id])
+            if named is None:
+                named = prose_arm_names(report_input, arm_names)
+            written = named[str(figure.value)]
         else:
             written = format_figure(figure, key.filters, forms=forms)
             if "words" in key.filters and _opens_sentence(text[:start]) and text[end:].strip():

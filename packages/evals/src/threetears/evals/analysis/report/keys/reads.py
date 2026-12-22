@@ -24,6 +24,7 @@ from threetears.evals.analysis.report.keys.figure import (
     _count,
     _listed,
 )
+from threetears.evals.analysis.report.keys.luck import contrast_said, reading_said
 from threetears.evals.analysis.report.keys.names import _measure_reader_name, reader_name
 from threetears.evals.analysis.report.keys.vocabulary import (
     _LedgerAs,
@@ -51,7 +52,7 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _unstated,
 )
 from threetears.evals.analysis.report.number_forms.kinds import Role
-from threetears.evals.analysis.report.words import given_name
+from threetears.evals.analysis.report.words import given_name, written_reason
 from threetears.evals.analysis.report_input import (
     Arm,
     Aspect,
@@ -264,7 +265,8 @@ _READING_STATISTICS = (
 )
 
 
-def _reading_figure(reading: Reading, statistic: str, path: str) -> Figure:
+def _reading_figure(report_input: ReportInput, aspect: Aspect, arm_id: str, statistic: str, path: str) -> Figure:
+    reading = _reading(aspect, arm_id)
     if statistic == "change":
         return _number(path, reading.change, "the change", "points", change=True)
     if statistic == "interval":
@@ -280,7 +282,9 @@ def _reading_figure(reading: Reading, statistic: str, path: str) -> Figure:
         stated = INTERVAL_LEVEL if reading.within_interval is not None else None
         return _level(path, stated, "the interval's level")
     if statistic == "verdict":
-        return _text(path, reading.reading, "the reading")
+        return _text(path, reading_said(report_input, aspect.id, reading), "the reading")
+    if statistic == "why":
+        return _text(path, written_reason(reading.why), "the reading's why")
     return _text(path, getattr(reading, statistic), f"the reading's {statistic}")
 
 
@@ -290,12 +294,12 @@ def _reading_arms(aspect: Aspect | None) -> list[str]:
 
 def _asked_reading(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
     arm_id, statistic = values
-    return _reading_figure(_reading(_asked_or_refuse(report_input, path), arm_id), statistic, path)
+    return _reading_figure(report_input, _asked_or_refuse(report_input, path), arm_id, statistic, path)
 
 
 def _named_reading(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
     aspect_id, arm_id, statistic = values
-    return _reading_figure(_reading(aspect_of(report_input, aspect_id), arm_id), statistic, path)
+    return _reading_figure(report_input, aspect_of(report_input, aspect_id), arm_id, statistic, path)
 
 
 _CONTRAST_STATISTICS = (
@@ -330,11 +334,11 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
         end = _end(path, contrast.interval, statistic, "the interval")
         return _number(path, end, f"the interval's {statistic} end", scale, unit=unit, change=True)
     if statistic == "verdict":
-        return _text(path, contrast.verdict, "the verdict")
+        return _text(path, contrast_said(report_input, contrast), "the verdict")
     if statistic == "p_adjusted":
         return _number(path, contrast.p_adjusted, "the adjusted p", "plain")
     if statistic == "luck":
-        return _number(path, contrast.luck, "how often luck alone would give the delta", "share")
+        return replace(_number(path, contrast.luck, "how often luck alone would give the delta", "share"), luck=True)
     if statistic == "level":
         return _text(path, contrast.level, "the interval's level")
     if statistic in ("n_cases", "control_n_cases"):
@@ -348,6 +352,8 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
         return _text(path, paired, "whether the contrast's test paired the arms")
     if statistic == "pairing_r":
         return _number(path, contrast.pairing_r, "the arms' correlation across the paired cases", "plain")
+    if statistic == "reason":
+        return _text(path, written_reason(contrast.reason), "the contrast's reason")
     return _text(path, getattr(contrast, statistic), f"the contrast's {statistic}")
 
 

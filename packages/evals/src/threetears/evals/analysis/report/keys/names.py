@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal
 
 from threetears.evals.analysis.report.keys.vocabulary import _criterion, _printed_stratum, _stratum, _task
@@ -179,10 +180,25 @@ def _page_arm_names(report_input: ReportInput) -> dict[str, str]:
     return told_apart(names, tags, {key for key in names if names[key] != printed[key]})
 
 
+def prose_arm_names(report_input: ReportInput, computed: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The name prose writes for each arm: its page name alone. Its letter tag stays in tables and charts, where a
+    reader looks it up; in a sentence it is a code the reader has to skip. Only where another arm would read alike does
+    prose carry the tag, since the sentence would otherwise name either.
+
+    :param report_input: The report input.
+    :param computed: Each arm's short name as its page computed it, by id, for an arm that declares none.
+    :return: Arm id -> its name in a sentence.
+    """
+    arms, page = report_input.arms, page_arm_names(report_input)
+    control = next((arm.id for arm in arms if arm.role == "control"), None)
+    names = {arm.id: arm.short_name or (computed or {}).get(arm.id) or page[arm.id] for arm in arms}
+    return told_apart(names, arm_tags([arm.id for arm in arms], control), names.keys())
+
+
 def printed_arm_name(arm: Arm) -> str:
     """The name a page prints for an arm: its declared short name, else its alias, else its id.
 
-    Every page passes these names to :func:`render`, so ``{arm:<id>}`` prints this beside the arm's tag.
+    Every page passes these names to :func:`render`, so ``{arm:<id>}`` prints this.
 
     :param arm: The arm.
     :return: Its name on the page.
@@ -195,6 +211,7 @@ __all__ = [
     "input_check_name",
     "page_arm_names",
     "printed_arm_name",
+    "prose_arm_names",
     "reader_name",
     "reader_names",
 ]

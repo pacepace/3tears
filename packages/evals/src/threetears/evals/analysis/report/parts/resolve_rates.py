@@ -57,6 +57,7 @@ from threetears.evals.analysis.report.charts import (
     DotIntervalChart,
     DotIntervalPanel,
     DotIntervalRow,
+    LuckRead,
     RangeBarsChart,
     RangeGroup,
     RangeRow,
@@ -94,6 +95,7 @@ from threetears.evals.analysis.report.parts.charting import (
     unit_quantities,
     unit_refusal,
 )
+from threetears.evals.analysis.report.keys.luck import higher_is_better
 from threetears.evals.analysis.report.keys.resolve import figure_unit
 from threetears.evals.analysis.report.parts.look import (
     Quantity,
@@ -159,6 +161,8 @@ class _Dot:
     hollow: bool = False
     short_label: str | None = None
     note: str | None = None
+    read: LuckRead | None = None
+    muted: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -252,7 +256,10 @@ def _change_strips(context: ChartContext) -> tuple[list[_Strip], str, tuple[str,
                 # A change with no interval reads as an open mark, never surer than one whose interval holds zero.
                 hollow=interval is None and bool(data.dots),
                 short_label=row.short_label,
-                note=row.note if data.dots else None,
+                # A change's luck is said at its row's end wherever it is held; its value alone only where it is a dot's.
+                note=row.note if data.dots or row.read is not None else None,
+                read=row.read,
+                muted=row.muted if row.read is not None else None,
             )
         )
     fmt_unit = Quantity(1.0, data.fmt or unit.fmt, unit.unit, change=True)
@@ -524,6 +531,8 @@ def _dot_row(context: ChartContext, dot: _Dot, line: ChartReference | None) -> D
         strong=dot.strong,
         short_label=dot.short_label,
         note=dot.note,
+        read=dot.read,
+        muted=dot.muted,
         tip=dot.tip,
     )
 
@@ -739,7 +748,7 @@ def _higher_is_better(context: ChartContext, key: str) -> bool | None:
     figure's by what it counts, else the criteria on it; None where nothing says."""
     if context.query.source == "scoreboard":
         return key not in _SCOREBOARD_LOWER
-    return resolve_changes.higher_is_better(context.report_input, key)
+    return higher_is_better(context.report_input, key)
 
 
 def _axes(context: ChartContext, keys: Sequence[str]) -> tuple[str, str]:

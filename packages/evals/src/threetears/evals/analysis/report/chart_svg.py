@@ -1296,7 +1296,10 @@ def _forest(d: ForestChart, w: float) -> _Drawn:
                     "width": 10,
                     "height": 10,
                     "rx": 2,
-                    "style": f"fill:var({color});stroke:var(--surface);stroke-width:2",
+                    # The mark alone fades where luck could easily give the change; its interval keeps the 3:1 it is
+                    # read at, as a dot's does (:func:`_dot_row`).
+                    "style": f"fill:var({color});stroke:var(--surface);stroke-width:2"
+                    + (";opacity:.45" if r.muted else ""),
                 },
             ),
             _lines_text(w - mr + 8, cy + 4 - 6 * (len(lines) - 1), lines, "lbl-strong" if strong else "tick"),
@@ -1698,7 +1701,8 @@ def _dot_interval(d: _DotLike, w: float) -> _Drawn:
         cy, color = mt + row_h * i + row_h / 2, _tok(r.color, "--s1")
         strong = bool(r.strong) or (d.emphasis is not None and r.id == d.emphasis)
         marks = [_label_text(lines_of(r), ml - 8, cy, strong)]
-        marks += _dot_row(x, d0, d1, r, r.value, cy, color, r.shape, r.hollow, w - mr + 8, mr - 10, strong)
+        fade = ";opacity:.45" if r.muted else ""
+        marks += _dot_row(x, d0, d1, r, r.value, cy, color, r.shape, r.hollow, w - mr + 8, mr - 10, strong, fade)
         spread = (
             f" ({interval_beside(_as(r.lo_text, f, r.lo), _as(r.hi_text, f, r.hi))})"
             if r.lo is not None and r.hi is not None

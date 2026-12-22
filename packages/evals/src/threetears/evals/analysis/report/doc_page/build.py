@@ -86,8 +86,8 @@ from threetears.evals.analysis.report.doc_page.words import (
     SLOT_TITLES,
     UNRESOLVED,
 )
-from threetears.evals.analysis.report.keys.figure import Figure, written_arm
-from threetears.evals.analysis.report.keys.names import NamedKind, input_check_name
+from threetears.evals.analysis.report.keys.figure import Figure
+from threetears.evals.analysis.report.keys.names import NamedKind, input_check_name, prose_arm_names
 from threetears.evals.analysis.report.keys.resolve import format_figure, is_figure_key, render, resolve
 from threetears.evals.analysis.report.md_parts import one_line
 from threetears.evals.analysis.report.unit_once import interval_beside
@@ -376,7 +376,8 @@ class _Labels:
         if len(caveat_ids) == 1:
             return label
         named = [arm for caveat_id in caveat_ids for arm in self._arms_named(caveat_id)]
-        arms = [self.look.arm(arm) for arm in dict.fromkeys(named) if arm in self.look.arms]
+        names = prose_arm_names(self.reader.report_input, self.reader.arm_names)
+        arms = [names[arm] for arm in dict.fromkeys(named) if arm in names]
         count = format_figure(
             Figure(path="count", kind="number", value=float(len(caveat_ids)), scale="count"),
             ("words",),
@@ -384,8 +385,7 @@ class _Labels:
         )
         if not arms:
             return CAVEAT_REPEATED.format(label=label, count=count)
-        written = ", ".join(written_arm(arm.name, arm.tag) for arm in arms)
-        return CAVEAT_REPEATED_ON.format(label=label, count=count, arms=written)
+        return CAVEAT_REPEATED_ON.format(label=label, count=count, arms=", ".join(arms))
 
     def _arms_named(self, caveat_id: str) -> list[str]:
         """The arms a code caveat's own record names: a short run's arm, an implied caveat's arms; none otherwise."""

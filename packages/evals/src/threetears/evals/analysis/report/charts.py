@@ -54,6 +54,7 @@ from threetears.evals.analysis.quantities import (
     signed_with_unit,
     with_unit,
 )
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER, SO_HEADER
 from threetears.evals.analysis.report.unit_once import (
     ends_beside,
     interval_alone,
@@ -596,6 +597,36 @@ def _restates(note: str | None, value: float | None, said: str, spec: str, read_
     return note in spellings
 
 
+def _beside(
+    rows: Sequence[BarRow | ForestRow | DotIntervalRow],
+    values: Sequence[float | None],
+    said: Sequence[str],
+    spec: str,
+    read_at: str,
+) -> tuple[list[str], list[list[str]]]:
+    """What a values table says of its rows after each one's value and interval: the heads of the columns, and each
+    row's cells. Where a row carries its luck, how often luck alone would do this and what the change comes to stand in
+    columns of their own and the note keeps only what it says besides, so nothing is printed twice; else the note as the
+    picture prints it. A note that only restates its row's value is left out (:func:`_restates`), and so is a column no
+    row fills."""
+    lucky = any(row.read is not None for row in rows)
+    notes = [row.read.note if row.read is not None else row.note for row in rows]
+    kept = [
+        None if _restates(note, value, text, spec, read_at) else note
+        for note, value, text in zip(notes, values, said, strict=True)
+    ]
+    noted = any(kept)
+    heads = [*([LUCK_HEADER, SO_HEADER] if lucky else []), *(["Note"] if noted else [])]
+    cells = [
+        [
+            *([row.read.said, row.read.so] if row.read is not None else ["", ""] if lucky else []),
+            *([note or ""] if noted else []),
+        ]
+        for row, note in zip(rows, kept, strict=True)
+    ]
+    return heads, cells
+
+
 #: An interval open above, as a table cell or a tooltip writes it: its low end, and no upper bound.
 OPEN_ABOVE = "from {low} up, no upper bound"
 
@@ -687,6 +718,15 @@ class BarSegment(_KitModel):
     )
 
 
+class LuckRead(_KitModel):
+    """What a change comes to by how likely luck is, as a values table prints it in columns of its own; the picture
+    prints it in the row's note, which has no column to stand under."""
+
+    said: str = Field(description="How often luck alone would do this, in words, or that it was not measured.")
+    so: str = Field(description="What the change comes to: its direction, as strongly as its luck supports.")
+    note: str | None = Field(default=None, description="What the row's note says besides; none for nothing more.")
+
+
 class BarRow(_KitModel):
     """One bar: a value, or stacked segments, with an optional interval."""
 
@@ -712,6 +752,7 @@ class BarRow(_KitModel):
     note: str | None = Field(default=None, description="Printed at the bar's end; the formatted value when none.")
     tip: list[str] | None = Field(default=None, description="Tooltip lines, the first bold.")
     group: str | None = Field(default=None, description="Rows sharing a group sit under its heading.")
+    read: LuckRead | None = Field(default=None, description="How likely luck is for the change, for the values table.")
     value_text: str | None = Field(
         default=None,
         description="The bar's value (its segments' sum) as printed (tooltip, end label, values table); spelled from `fmt` when none.",
@@ -794,21 +835,17 @@ class _BarsFields(_Kind):
         intervals = any(row.lo is not None for row in rows)
         unit = _table_unit(self._format, read_at)
         said = [unit_after(_said(row.value_text), unit) for row in rows]
-        kept = [
-            None if _restates(row.note, row.total, text, self._format, read_at) else row.note
-            for row, text in zip(rows, said, strict=True)
-        ]
-        notes = any(kept)
+        beside, said_beside = _beside(rows, [row.total for row in rows], said, self._format, read_at)
         headers = [
             *(["Group"] if grouped else []),
             "Row",
             "Value",
             *(["Parts"] if stacked else []),
             *([_interval_head(self.level)] if intervals else []),
-            *(["Note"] if notes else []),
+            *beside,
         ]
         body: list[list[str]] = []
-        for row, text, note in zip(rows, said, kept, strict=True):
+        for row, text, more in zip(rows, said, said_beside, strict=True):
             parts = " · ".join(
                 (f"{names[seg.color, seg.pattern]} " if (seg.color, seg.pattern) in names else "")
                 + _said(seg.value_text)
@@ -821,7 +858,7 @@ class _BarsFields(_Kind):
                     text,
                     *([parts] if stacked else []),
                     *([_bar_interval(row.lo_text, row.hi_text, unit)] if intervals else []),
-                    *([note or ""] if notes else []),
+                    *more,
                 ]
             )
         reference = _reference_row(self.reference, len(headers) - grouped, unit)
@@ -871,9 +908,11 @@ class ForestRow(_KitModel):
     short_label: str | None = Field(default=None, description="Used when `label` does not fit.")
     color: Token | None = Field(default=None, description="The row's colour token.")
     strong: bool | None = Field(default=None, description="Bold label and note.")
+    muted: bool | None = Field(default=None, description="Faded mark.")
     note: str | None = Field(default=None, description="Printed at the row's right edge.")
     tip: list[str] | None = Field(default=None, description="Tooltip lines, the first bold.")
     group: str | None = Field(default=None, description="Rows sharing a group sit under its heading.")
+    read: LuckRead | None = Field(default=None, description="How likely luck is for the change, for the values table.")
     value_text: str | None = Field(
         default=None,
         description="The estimate as printed (tooltip, end label, values table); spelled from `fmt` when none.",
@@ -918,17 +957,13 @@ class ForestChart(_Drawable):
         grouped = any(row.group is not None for row in self.rows)
         unit = _table_unit(self.fmt, read_at)
         said = [unit_after(_said(row.value_text), unit) for row in self.rows]
-        kept = [
-            None if _restates(row.note, row.value, text, self.fmt, read_at) else row.note
-            for row, text in zip(self.rows, said, strict=True)
-        ]
-        notes = any(kept)
+        beside, said_beside = _beside(self.rows, [row.value for row in self.rows], said, self.fmt, read_at)
         headers = [
             *(["Group"] if grouped else []),
             "Row",
             "Change",
             _interval_head(self.level),
-            *(["Note"] if notes else []),
+            *beside,
         ]
         body = [
             [
@@ -936,9 +971,9 @@ class ForestChart(_Drawable):
                 row.label,
                 text,
                 _interval(row.lo_text, row.hi_text, unit),
-                *([note or ""] if notes else []),
+                *more,
             ]
-            for row, text, note in zip(self.rows, said, kept, strict=True)
+            for row, text, more in zip(self.rows, said, said_beside, strict=True)
         ]
         reference = _reference_row(self.reference, len(headers) - grouped, unit)
         return headers, body + [[""] * grouped + line for line in reference]
@@ -1205,8 +1240,10 @@ class DotIntervalRow(_KitModel):
         default=None, description="A hollow mark: a failure against a floor, or a change with no interval."
     )
     strong: bool | None = Field(default=None, description="A bold label.")
+    muted: bool | None = Field(default=None, description="Faded mark.")
     note: str | None = Field(default=None, description="Printed at the row's right edge; nothing when none.")
     tip: list[str] | None = Field(default=None, description="Tooltip lines, the first bold.")
+    read: LuckRead | None = Field(default=None, description="How likely luck is for the change, for the values table.")
     value_text: str | None = Field(
         default=None, description="The value as printed (tooltip, values table); spelled from `fmt` when none."
     )
@@ -1259,20 +1296,16 @@ class _DotIntervalFields(_Kind):
         rows = self.rows or []
         unit = _table_unit(self._format, read_at)
         said = [unit_after(_said(row.value_text), unit) for row in rows]
-        kept = [
-            None if _restates(row.note, row.value, text, self._format, read_at) else row.note
-            for row, text in zip(rows, said, strict=True)
-        ]
-        notes = any(kept)
-        headers = ["Row", "Value", *([_interval_head(self.level)] if self.level else []), *(["Note"] if notes else [])]
+        beside, said_beside = _beside(rows, [row.value for row in rows], said, self._format, read_at)
+        headers = ["Row", "Value", *([_interval_head(self.level)] if self.level else []), *beside]
         body = [
             [
                 row.label,
                 text,
                 *([_interval(row.lo_text, row.hi_text, unit)] if self.level else []),
-                *([note or ""] if notes else []),
+                *more,
             ]
-            for row, text, note in zip(rows, said, kept, strict=True)
+            for row, text, more in zip(rows, said, said_beside, strict=True)
         ]
         return headers, body + _reference_row(self.reference, len(headers), unit)
 
@@ -1973,6 +2006,7 @@ __all__ = [
     "LatticeRow",
     "LegendItem",
     "LineSeries",
+    "LuckRead",
     "LinesChart",
     "OPEN_ABOVE",
     "PriceLine",

@@ -11,10 +11,9 @@ from typing import Literal, get_args
 
 from threetears.evals.analysis.report.figures import PER_MILLION_REPLIES, PER_THOUSAND_LABEL, PER_THOUSAND_REPLIES
 from threetears.evals.analysis.report.number_forms.kinds import Role
-from threetears.evals.analysis.report.words import TOLD_APART
 
 
-#: What a figure is: a number, an interval (low, high), a piece of text, or an arm (rendered by name and tag).
+#: What a figure is: a number, an interval (low, high), a piece of text, or an arm (rendered by its name).
 FigureKind = Literal["number", "interval", "text", "arm"]
 
 #: The scale a figure's number is on, which decides the filters it takes. ``share``: 0 to 1. ``percent``: 0 to 100.
@@ -24,10 +23,26 @@ FigureKind = Literal["number", "interval", "text", "arm"]
 Scale = Literal["share", "percent", "points", "usd", "usd_per_1k", "usd_per_1m", "count", "plain"]
 
 #: The filters a key may carry. One spelling at most (``pct``, ``pts``, ``usd``, ``usd_per_1k``, ``int``,
-#: ``pct10``), plus ``abs`` and ``interval``, in any order.
-Filter = Literal["pct", "pts", "abs", "signed", "usd", "int", "pct10", "interval", "usd_per_1k", "usd_whole", "words"]
+#: ``pct10``, and a luck figure's own ``said`` and ``tag``), plus ``abs`` and ``interval``, in any order.
+Filter = Literal[
+    "pct",
+    "pts",
+    "abs",
+    "signed",
+    "usd",
+    "int",
+    "pct10",
+    "interval",
+    "usd_per_1k",
+    "usd_whole",
+    "words",
+    "said",
+    "tag",
+]
 _FILTERS: tuple[str, ...] = get_args(Filter)
-_SPELLINGS: frozenset[str] = frozenset({"pct", "pts", "usd", "usd_per_1k", "int", "pct10", "usd_whole", "words"})
+_SPELLINGS: frozenset[str] = frozenset(
+    {"pct", "pts", "usd", "usd_per_1k", "int", "pct10", "usd_whole", "words", "said", "tag"}
+)
 #: The filters that choose a key's spelling, at most one to a key, in the grammar's order.
 FILTER_SPELLINGS: tuple[str, ...] = tuple(name for name in _FILTERS if name in _SPELLINGS)
 
@@ -49,29 +64,13 @@ _FILTER_MEANS: dict[str, str] = {
     "usd_whole": "dollars to the whole dollar, thousands grouped, for a monthly or other large amount whose cents are "
     "noise; refused under $10, which it would round away",
     "words": "a count spelled as a word up to twenty, in grouped digits above",
+    "said": "on a luck figure alone, the figure as it completes `luck alone would do this`",
+    "tag": "on a luck figure alone, its band as the short tag a finding carries in parentheses: `clear` (under 1%), "
+    "`likely` (1% to 10%) or `could be chance` (over 10%)",
 }
 
 #: The least amount :data:`Filter` ``usd_whole`` reads: under it, whole dollars round away too much of the figure.
 _WHOLE_DOLLARS_FROM = 10.0
-
-#: The phrases a rendered figure is joined with, one template each, so a translation replaces them here; an interval's
-#: two ends are joined by :func:`~threetears.evals.analysis.report.unit_once.interval_beside`, and the phrase a cost's
-#: count reads in is :func:`~threetears.evals.analysis.report.cost_unit.per_count`'s.
-ARM_TEMPLATE = "{name} ({tag})"
-
-
-def written_arm(name: str, tag: str) -> str:
-    """An arm as prose writes it: its name, then its letter tag (:data:`ARM_TEMPLATE`, ``v2 (A)``). A name told apart
-    by its tag already (``Extractor instructions (B)``,
-    :data:`~threetears.evals.analysis.report.words.TOLD_APART`) is not tagged twice.
-
-    :param name: The arm's name on the page.
-    :param tag: Its letter tag.
-    :return: The arm, written.
-    """
-    told = TOLD_APART.format(name="", tag=tag)
-    return name if name.endswith(told) else ARM_TEMPLATE.format(name=name, tag=tag)
-
 
 #: How a count from zero to twenty reads as a word (the ``words`` filter), in order; a translation replaces them here.
 _COUNT_WORDS: tuple[str, ...] = (
@@ -190,6 +189,10 @@ class Figure:
     family's size, which the words print where they hold ``{comparisons}`` (``the 95% interval, adjusted for
     16 comparisons``, owner ruling); None for every other figure. The per-interval level a correction sets
     (``99.69%``) is no such figure: its own keys state it as the input does.
+
+    ``luck`` marks how often luck alone would give a contrast's delta, a share read in the words
+    :mod:`~threetears.evals.analysis.report.luck_words` holds and no other: a percent of one decimal would print a tiny
+    one as ``0%``, or as a string of zeros, and one near a band's edge as the next band's.
     """
 
     path: str
@@ -215,6 +218,7 @@ class Figure:
     counts: tuple[tuple[str, int], ...] = ()
     distance: bool = field(default=False, compare=False, repr=False)
     joint: tuple[float, int] | None = field(default=None, compare=False, repr=False)
+    luck: bool = field(default=False, compare=False, repr=False)
 
 
 def _count(path: str, value: int) -> Figure:
@@ -235,5 +239,4 @@ __all__ = [
     "PERCENTILE_NAMES",
     "Figure",
     "FigureKey",
-    "written_arm",
 ]

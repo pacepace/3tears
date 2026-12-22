@@ -4,7 +4,7 @@ The analyst never types a figure into a sentence (GENERATOR.md §6.2). It writes
 ``{<path>|<filter>|<filter>}`` — and :func:`render` replaces each with the value read from the
 :class:`~threetears.evals.analysis.report_input.ReportInput`, spelled by the package's number rule
 (:mod:`threetears.evals.kernel.numbers`, :mod:`threetears.evals.analysis.quantities`). ``{arm:<id>}`` prints an
-arm's short name with its letter tag.
+arm's short name alone: its letter tag is for tables and charts, where a reader looks it up.
 
 **Single braces only.** A double brace (``{{…}}``, the retired figure reference's grammar) is refused, never read
 as a key.
@@ -82,6 +82,12 @@ checked, and ``.description`` the rule in a sentence. An input that states no ru
 per case, ``.control_n_cases`` the control's where they differ, ``.paired`` the word ``paired`` or ``unpaired``, and
 ``.pairing_r`` the arms' correlation across the paired cases. An input that states none refuses them as unstated.
 
+**How likely luck is.** ``contrast.<arm>.<measure>.luck`` (under ``aspects.<aspect>.`` for an exploratory contrast)
+reads how often two identical arms would differ by at least the delta. It prints only in the words
+:mod:`~threetears.evals.analysis.report.luck_words` holds: its share, ``|said`` for the phrase that completes "luck
+alone would do this", ``|tag`` for its band. A contrast's ``.verdict`` and a reading's say the direction as strongly as
+that figure supports (``likely worse``) wherever the input holds it, so no sentence's verdict disagrees with its luck.
+
 **A figure held on more than one aspect is named by its aspect.** Every figure that sits on an aspect has an
 ``aspects.<aspect>.`` form. Where the input holds a contrast's arm and measure, a stratum id or a contrast family on
 more than one aspect, the unqualified form is refused, naming the qualified key for each aspect, rather than reading
@@ -109,7 +115,6 @@ from threetears.evals.analysis.report.keys.figure import (
     Figure,
     FigureKey,
     PERCENTILE_NAMES,
-    written_arm,
 )
 from threetears.evals.analysis.report.keys.grammar import figure_key_grammar, figure_key_index, figure_key_pages
 from threetears.evals.analysis.report.keys.levers import arm_settings, lever_of
@@ -118,6 +123,7 @@ from threetears.evals.analysis.report.keys.names import (
     input_check_name,
     page_arm_names,
     printed_arm_name,
+    prose_arm_names,
     reader_name,
     reader_names,
 )
@@ -209,7 +215,7 @@ __all__ = [
     "page_arm_names",
     "plus_signed",
     "printed_arm_name",
-    "written_arm",
+    "prose_arm_names",
     "reader_name",
     "reader_names",
     "render",
