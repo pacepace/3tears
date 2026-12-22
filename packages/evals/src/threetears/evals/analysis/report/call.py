@@ -65,7 +65,7 @@ caveat proved immaterial gets the one checked line code renders for it.
 **What a caveat touches** (:func:`caveat_touches`): the arms and the measures a caveat could move, read off the input,
 so a page ranks its caveats by whether each bears on what decides the call and never by a list of names. A setting that
 moved on its own is what an arm's comparison tests, never something tangled with it, so a confound on a setting touches
-only the arms that differ from the control in another setting too.
+only the arms that differ from the arm they are read against (the control, else the reference) in another setting too.
 """
 
 from __future__ import annotations
@@ -230,9 +230,11 @@ def report_caveats(report_input: ReportInput) -> list[Caveat]:
 
     :param report_input: The report input.
     :return: Late criteria, the judge, confounds, apparatus confounds, short runs, unsettled aspects, latency, then
-        unreported observations, each in the input's order.
+        unreported observations, each in the input's order; a confound that is only the change its comparisons test
+        is none (:func:`_under_test`).
     """
-    return [Caveat(entry.id, entry.kind, entry.reach) for entry in from_legacy(report_input)]
+    stated = [Caveat(entry.id, entry.kind, entry.reach) for entry in from_legacy(report_input)]
+    return [caveat for caveat in stated if not _under_test(report_input, caveat)]
 
 
 def _implied(report_input: ReportInput, entry: CaveatEntry) -> ImpliedCaveat:
@@ -334,20 +336,35 @@ _QUESTIONS = frozenset(
 
 
 def _moved_settings(report_input: ReportInput) -> dict[str, frozenset[str]]:
-    """The settings each candidate runs at another value than the control, by arm; empty with no control. An arm leaves
-    out a setting it shares with the control, and one the control does not state is a difference."""
-    control = next((arm for arm in report_input.arms if arm.role == "control"), None)
-    if control is None:
+    """The settings each arm runs at another value than the arm it is read against (the control, else the reference), by
+    arm; empty where the campaign names neither. An arm leaves out a setting it shares with a control, and one the arm it
+    is read against does not state is a difference."""
+    base = report_input.base_arm
+    if base is None:
         return {}
     return {
         arm.id: frozenset(
             lever
             for lever in arm.settings
-            if lever not in control.settings or level_of(control, lever) != level_of(arm, lever)
+            if lever not in base.settings or level_of(base, lever) != level_of(arm, lever)
         )
         for arm in report_input.arms
-        if arm.id != control.id
+        if arm.id != base.id
     }
+
+
+def _under_test(report_input: ReportInput, caveat: Caveat) -> bool:
+    """Whether a confound is only the change its comparisons test. With no control and no axis declared, every setting the
+    arms differ on is raised against every comparison; but where each arm that moved this one moved nothing else, a gap
+    can come from nothing else, so nothing is confounded. A campaign with a control states what it tests, and its
+    confounds are read as they are raised."""
+    if caveat.kind != "confound" or any(arm.role == "control" for arm in report_input.arms):
+        return False
+    dimension = caveat.id.partition(":")[2]
+    setting = report_input.caveats.knobs.get(dimension) or _setting_named(dimension)
+    moved = [settings for settings in _moved_settings(report_input).values() if setting in settings]
+    named = any(dimension in contrast.confounds for contrast in report_input.contrasts)
+    return bool(moved) and not named and all(settings == {setting} for settings in moved)
 
 
 def _setting_named(dimension: str) -> str:

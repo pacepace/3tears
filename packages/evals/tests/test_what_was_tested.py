@@ -31,7 +31,8 @@ from threetears.evals.analysis.arms import ELISION, elide_level
 from threetears.evals.analysis.campaign_bundle import CampaignBundle, build_campaign_bundle
 from threetears.evals.analysis.campaign_readings import campaign_readings
 from threetears.evals.analysis.report.block_spec import block_look
-from threetears.evals.analysis.report.doc_page.caveats import page_order
+from threetears.evals.analysis.report.call import caveat_touches, every_caveat
+from threetears.evals.analysis.report.doc_page.caveats import caveat_label, page_order
 from threetears.evals.analysis.report.doc_page.checks import check_report_doc
 from threetears.evals.analysis.report.doc_page.compare import compare_table
 from threetears.evals.analysis.report.doc_page.facts import editor_facts
@@ -319,6 +320,31 @@ def test_what_would_settle_it_rests_on_no_aspect_too_small_to_read(held: ReportI
 
     assert faults("small") == ["decision[0].text"]
     assert faults(ASPECT) == []
+
+
+def _confounded(held: ReportInput, *settings: str) -> ReportInput:
+    caveats = held.caveats.model_copy(update={"confounds": dict.fromkeys(settings, "moved")})
+    return held.model_copy(update={"caveats": caveats, "caveat_list": None})
+
+
+def test_the_one_setting_an_arm_moved_is_the_change_under_test_and_never_its_confound() -> None:
+    rules = {arm: {"rules": set_to["rules"]} if set_to else {} for arm, set_to in _ARMS.items()}
+    read = _confounded(analyst_input(_bundle(rules)), "speaker.rules")
+    assert not [caveat for caveat in every_caveat(read) if caveat.kind == "confound"]
+
+
+def test_settings_one_arm_moved_together_are_one_caveat_on_that_arm_alone(held: ReportInput) -> None:
+    read = _confounded(held, "speaker.rules", "speaker.tone")
+    both = ("confound:speaker.rules", "confound:speaker.tone")
+    touches = caveat_touches(read)
+    assert {touches[one].arms for one in both} == {("shorter",)} and len({touches[one].cause for one in both}) == 1
+    landed = [{"id": one, "material_if": "it matters"} for one in both]
+    leads, rest = page_order(_doc(confidence={"form": "low", "caveats": landed}), read)
+    # Page one compares another arm, so what is tangled on this one folds under its name.
+    assert not leads and [(caveat.ids, caveat.only) for caveat in rest] == [(both, ("shorter",))]
+    look = block_look(read, fact_arms(read))
+    caveats = [caveat for caveat in every_caveat(read) if caveat.kind == "confound"]
+    assert caveat_label(caveats, read, look) == "Rules and tone changed together on shorter"
 
 
 # --- an arm nobody labelled -----------------------------------------------------------------------------------------
