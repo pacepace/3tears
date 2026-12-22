@@ -2562,6 +2562,24 @@ class DescriptiveContrast(EvalDocumentModel):
     )
 
 
+class ArmCases(EvalDocumentModel):
+    """One arm's figures under one rig case by case, on an aspect no control resolved for: held, never tested.
+
+    With no control no family compares the arms, though they ran the same cases. What a reader is told of two arms is
+    read from these; no verdict, correction, gate, floor or call reads them.
+    """
+
+    variant_key: str = Field(min_length=1, description="The arm.")
+    apparatus_class_id: str = Field(min_length=1, description="The rig its results were measured under.")
+    cases: list[str] = Field(
+        description="The cases it ran, by id, in order: what each list of `values` is aligned with."
+    )
+    values: dict[Literal["trial", "measure", "judged"], dict[str, list[tuple[float, int] | None]]] = Field(
+        description="By kind of reading, then its key: for each case, its value and how many observations that is the mean "
+        "of, or None where the case holds none."
+    )
+
+
 class MultipleComparisons(EvalDocumentModel):
     """The aspect's comparisons: its question's family, or, asked none, one family over every reading; and, where its
     design declares primary readings, the question's other readings in a family of their own (:attr:`exploratory`)."""
@@ -2601,6 +2619,16 @@ class MultipleComparisons(EvalDocumentModel):
             "Each arm against the control on each measure with no better end, held for a reader and read by no family, "
             "verdict, gate or call. Empty where no measure is one, no control resolved, or the bundle was assembled "
             "before they were compared."
+        ),
+    )
+    # Left out of the document while empty, so a bundle with a control reads as it did.
+    arm_cases: list[ArmCases] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Where no control resolved, each arm's figures case by case on every reading a comparison with one would "
+            "read, held for a reader and read by no family, verdict, gate or call. Empty where a control resolved, or "
+            "the bundle was assembled before they were held."
         ),
     )
 
@@ -4756,8 +4784,9 @@ _ADDED_SINCE_V2: Final[frozenset[str]] = frozenset(
     # What each arm's cost per reply is made of (`scoreboard[].cost_sources`), which says where a cost comes from.
     | {"cost_sources"}
     # What a report's luck figure is read from (`FamilyComparison.paired_values`, `case_observations`), and the measures
-    # with no better end (`multiple_comparisons.descriptive`): held for a reader, and no statistic reads them.
-    | {"paired_values", "case_observations", "descriptive"}
+    # with no better end (`multiple_comparisons.descriptive`) or of arms with no control to compare them with
+    # (`multiple_comparisons.arm_cases`): held for a reader, and no statistic reads them.
+    | {"paired_values", "case_observations", "descriptive", "arm_cases"}
 )
 
 
@@ -5190,6 +5219,7 @@ __all__ = [
     "AliasedFactors",
     "AnalysisContextBundle",
     "ArmMechanismReading",
+    "ArmCases",
     "ArmCostSources",
     "ArmPricing",
     "ArmServedModel",

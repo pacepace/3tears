@@ -984,6 +984,7 @@
 "threetears.evals.analysis.AnalysisGenerationEstimate": "provisional",
 "threetears.evals.analysis.AnswerSplit": "provisional",
 "threetears.evals.analysis.ArmAggregate": "provisional",
+"threetears.evals.analysis.ArmCases": "provisional",
 "threetears.evals.analysis.ArmCostSources": "provisional",
 "threetears.evals.analysis.ArmExclusions": "provisional",
 "threetears.evals.analysis.ArmMechanismReading": "provisional",

@@ -721,10 +721,15 @@ class Judged(_Part):
 
 
 class Contrast(_Part):
-    """One multiple-comparison-corrected contrast of an arm against the control on one measure."""
+    """One contrast of an arm against the control on one measure, multiple-comparison-corrected where a test ran; in a
+    campaign with no control, against the arm it names, and untested."""
 
     arm: str = Field(description="The arm's id.")
-    control: str | None = Field(default=None, description="The control's id.")
+    control: str | None = Field(
+        default=None,
+        description="The id of the arm it is compared with: the control's; in a campaign with none, its reference arm's, "
+        "or, with no arm marked, that of the earlier listed of the two.",
+    )
     kind: str | None = Field(default=None, description="measure or judged.")
     measure: str = Field(description="The measure or judged dimension, by key.")
     aspect: str | None = Field(default=None, description="The aspect it is read on.")
@@ -903,7 +908,7 @@ class CostSource(_Part):
     gap_share: Number | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="Its share of the arm's cost gap against the control, 1 for all of it: a source that moved the other way "
+        description="Its share of the arm's cost gap against the control (with none, the reference arm), 1 for all of it: a source that moved the other way "
         "by no more than a twentieth of the gap counts 0, and the shares are of what the rest moved. None on the control, "
         "where luck could easily give the whole gap, where a source moved the other way by more, and where either arm made "
         "a call nobody priced.",
@@ -911,7 +916,7 @@ class CostSource(_Part):
     change: Number | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="Its dollars per reply less the control's. None on the control, and where either is not known.",
+        description="Its dollars per reply less the control's, or with none the reference arm's. None on that arm, and where either is not known.",
     )
     luck: Number | None = Field(
         default=None,
@@ -1655,12 +1660,15 @@ class ReportInput(_Part):
         default_factory=list,
         exclude_if=lambda value: not value,
         description="Every other measure and judged dimension of each arm against the control, aspect by aspect, the "
-        "least likely by luck first: leads for the analyst, never what the question is decided on.",
+        "least likely by luck first: leads for the analyst, never what the question is decided on. In a campaign with no "
+        "control, each arm against the reference arm, untested; with no reference either, every pair of up to eight arms "
+        "(of more, each against the first listed) on the pass rate, cost per reply and the primary judged dimension.",
     )
     descriptive: list[Contrast] = Field(
         default_factory=list,
         exclude_if=lambda value: not value,
-        description="Each arm against the control on each measure with no better direction (how often it called a tool), "
+        description="Each arm against the control, or with none the reference arm, on each measure with no better direction "
+        "(how often it called a tool), "
         "aspect by aspect, the least likely by luck first: what may explain a result, never one itself. No test ran on "
         "any, so each reads untested, and its reason says so.",
     )
@@ -1733,6 +1741,14 @@ class ReportInput(_Part):
         """Every contrast the input holds: the corrected ones, then the exploratory, then the descriptive. For a surface
         that looks one up; what a question is decided on is :attr:`contrasts` alone."""
         return [*self.contrasts, *self.exploratory, *self.descriptive]
+
+    @property
+    def base_arm(self) -> Arm | None:
+        """The arm the others are read against: the control, else the arm the campaign marks its reference; None where it
+        names neither, and each contrast says which two arms it compares. Only the control is one a question is decided
+        against, so a surface that speaks of the control, or of what was decided, reads the arm's role."""
+        control = next((arm for arm in self.arms if arm.role == "control"), None)
+        return control if control is not None else next((arm for arm in self.arms if arm.reference), None)
 
 
 #: The keys of the document no digest reads: each a function of the rest of the input, of the bundle the input was

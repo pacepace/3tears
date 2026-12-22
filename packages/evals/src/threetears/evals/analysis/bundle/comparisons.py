@@ -99,6 +99,7 @@ from threetears.evals.kernel.surface import (
 )
 from threetears.evals.analysis.bundle.schema import (
     TRIAL_PASS_NAME,
+    ArmCases,
     ComparedCell,
     ComparisonFamily,
     ComparisonReading,
@@ -1931,12 +1932,25 @@ def multiple_comparisons(
         ``exploratory``); the exploratory family over every reading when no question is asked; or none, with the
         reason, when no control resolved. Beside it, every guardrail decided for each arm
         against the control, and the floors' per-case values; with no control, each pair of arms' pass rate per case
-        instead (:func:`_choice_contrasts`), what a choice reads.
+        instead (:func:`_choice_contrasts`), what a choice reads, and each arm's figures case by case
+        (:func:`_arm_cases`), what a reader of a report is told of two of them.
     """
     guardrail_readings = _guardrail_readings(catalog, measures_judged, declared.design if declared else None)
     if realized.control_arm is None:
         return (
-            MultipleComparisons(withheld=_NO_CONTROL_TO_COMPARE_AGAINST),
+            MultipleComparisons(
+                withheld=_NO_CONTROL_TO_COMPARE_AGAINST,
+                arm_cases=_arm_cases(
+                    results_by_cell,
+                    records,
+                    catalog=catalog,
+                    measures_judged=measures_judged,
+                    guardrails=guardrail_readings,
+                    contended=contended,
+                    rubric_threshold=rubric_threshold,
+                    profile=profile,
+                ),
+            ),
             _guardrails_of(
                 guardrail_readings,
                 [],
@@ -1957,9 +1971,7 @@ def multiple_comparisons(
     # control they would read the control against itself under another digest, so they are in no pair.
     not_contrasts = {control_variant} | ({realized.earlier_control.variant_key} if realized.earlier_control else set())
 
-    judged_rows: dict[str, list[ScoreRecord]] = {}
-    for record in records:
-        judged_rows.setdefault(record.result_id, []).append(record)
+    judged_rows = _by_result(records)
     values: dict[CellKey, dict[tuple[ComparisonReading, str], dict[str, float]]] = {}
     # Each cell's usable trials per case on the overall pass rate, carried beside its shares so a reading states each
     # side's depth case by case.
@@ -2288,6 +2300,63 @@ def identical_arms_family(pairs: Sequence[IdenticalArmsReadings]) -> list[list[F
 def _rig(key: CellKey, rigs: Mapping[str, str] | None) -> str:
     """The rig a cell was measured under: its class's rig where the class is split on the answering model."""
     return (rigs or {}).get(key[1], key[1])
+
+
+def _by_result(records: Iterable[ScoreRecord]) -> dict[str, list[ScoreRecord]]:
+    """The projected judged scores of each result, by its id."""
+    rows: dict[str, list[ScoreRecord]] = {}
+    for record in records:
+        rows.setdefault(record.result_id, []).append(record)
+    return rows
+
+
+def _arm_cases(
+    results_by_cell: Mapping[CellKey, list[ResultView]],
+    records: Iterable[ScoreRecord],
+    *,
+    catalog: dict[str, MetricDescriptor],
+    measures_judged: list[JudgedMeasure],
+    guardrails: Collection[tuple[ComparisonReading, str]],
+    contended: Collection[CellKey],
+    rubric_threshold: int,
+    profile: HostProfile,
+) -> list[ArmCases]:
+    """With no control, each cell's figures case by case on the readings a comparison with one would read: the pass rate,
+    every reading a family or a guardrail holds, and the measures with no better end (:func:`described_measures`).
+
+    What the families leave out is left out here: a cell that answered nothing, and a time read under concurrency.
+
+    :return: One entry per cell holding any, in cell order.
+    """
+    readings = sorted(
+        {
+            ("trial", TRIAL_PASS_NAME),
+            *_family_readings([], catalog, measures_judged),
+            *guardrails,
+            *(("measure", name) for name in described_measures(catalog)),
+        }
+    )
+    judged_rows = _by_result(records)
+    held: list[ArmCases] = []
+    for key, members in sorted(results_by_cell.items()):
+        if _answered_none(members, rubric_threshold=rubric_threshold, catalog=catalog):
+            continue
+        by_reading, counted = _per_case(members, judged_rows, profile=profile)
+        passes = _trial_pass_counts(members, rubric_threshold=rubric_threshold, catalog=catalog)
+        found: dict[tuple[ComparisonReading, str], dict[str, tuple[float, int]]] = {
+            ("trial", TRIAL_PASS_NAME): {case: (passed / usable, usable) for case, (passed, usable) in passes.items()}
+        }
+        for reading in readings:
+            if reading in by_reading and not _contended_sides(reading, (key, key), catalog, contended):
+                found[reading] = {case: (value, counted[reading][case]) for case, value in by_reading[reading].items()}
+        cases = sorted({case for by_case in found.values() for case in by_case})
+        values: dict[ComparisonReading, dict[str, list[tuple[float, int] | None]]] = {}
+        for (kind, name), by_case in sorted(found.items()):
+            if by_case:
+                values.setdefault(kind, {})[name] = [by_case.get(case) for case in cases]
+        if values:
+            held.append(ArmCases(variant_key=key[0], apparatus_class_id=key[1], cases=cases, values=values))
+    return held
 
 
 def _choice_contrasts(
