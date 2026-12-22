@@ -2,7 +2,7 @@
 artifact: build-plan
 version: 1
 scope: evals-develop-0100
-branch: evals/develop-0100-into-evals
+branch: evals/take-core-fixes
 base: evals/main
 partition: "serial, because it is one merge and four cherry-picks on one branch"
 last_validated: 2026-12-21
@@ -36,3 +36,12 @@ retry (#1576: fixed with that issue's second fix, so the certificate is made onc
 
 **Done when:** the unit, release and integration suites pass on the merged tree, lint and typecheck are clean, and the
 Critic's review has no blocking finding open.
+
+### Chunk 02: #1601's branch, and the ledger's note for #1618
+
+- Merge `fix/evals-line-core-fixes` (built on evals/main first, corrected for develop in #1601). Its test files stand: a
+  reused constant no longer halves the hold-cost test's 100,000 keys, and two helpers wait with `poll`.
+- `packages/evals/MIGRATIONS.toml`'s unreleased section says what #1618 changes for a host.
+
+**Done when:** the unit and release suites pass on the merged tree but for the version check, which waits on the
+maintainer's bump, and the Critic's review has no blocking finding open.
