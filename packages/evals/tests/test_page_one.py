@@ -28,6 +28,8 @@ from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
 from threetears.evals.analysis.report.doc_page.model import DocCompareRow, DocPage
 from threetears.evals.analysis.report.doc_page.prose import split_sentences
 from threetears.evals.analysis.report.doc_page.text import above_appendix_text
+from threetears.evals.analysis.report.figure_keys import render
+from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, LUCK_HEADER, LUCK_UNKNOWN
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.report_doc import ReportDoc
@@ -135,7 +137,7 @@ def test_an_arm_that_did_not_run_on_an_aspect_says_so_and_an_aspect_nobody_was_r
     assert (rows["Arrival"].luck, rows["Arrival"].so) == ("", "no verdict")
 
 
-def test_two_measures_are_two_groups_each_naming_its_unit_once_and_lower_is_better_where_the_measure_says_so() -> None:
+def test_two_measures_are_two_groups_each_naming_its_unit_once_and_money_spent_says_it_costs_more() -> None:
     def costed(held: dict[str, Any]) -> None:
         held["exploratory"] = [_contrast(_OTHER, "production_replicating_cost", 0.0001, 0.0005)]
         held["contrasts"] = [row for row in held["contrasts"] if row["measure"] != "production_replicating_cost"]
@@ -147,7 +149,7 @@ def test_two_measures_are_two_groups_each_naming_its_unit_once_and_lower_is_bett
     assert (passed.measure, cost.measure) == ("Pass rate", "Production cost, per 1,000 replies")
     (row,) = cost.rows
     assert re.fullmatch(r"\$[\d.]+", row.control_value) and re.fullmatch(r"\$[\d.]+", row.value)
-    assert row.so == "1017 clearly worse", "a dearer arm, read from the exploratory comparisons"
+    assert row.so == "1017 clearly costs more", "a dearer arm, read from the exploratory comparisons"
     drawn = doc_page_html(page).split('data-part="compare"')[1].split("</table>")[0]
     assert drawn.count('scope="rowgroup"') == 2 and drawn.count("per 1,000 replies") == 1
 
@@ -358,6 +360,36 @@ def test_a_claim_s_first_sentence_heads_it_and_the_rest_is_text_under_it() -> No
     )
     assert f'<h2>{lead.text}</h2><p class="body">{lead.body}</p>' in doc_page_html(page)
     assert f"## {lead.text}\n\n{lead.body}\n" in doc_page_markdown(page)
+
+
+def test_a_sentence_says_what_its_costs_are_per_once_and_the_next_sentence_says_it_again() -> None:
+    held = ReportInput.model_validate_json(_raw_input())
+    cost = "{scoreboard.%s.reply_cost_usd|usd_per_1k}"
+    text = (
+        f"It costs {cost % _QWEN} against {cost % _CONTROL}; {cost % _OTHER} for the other. It was {cost % _CONTROL}."
+    )
+
+    said = render(text, {}, forms=PageForms.of(held))
+
+    assert (
+        said == "It costs $2.43 per 1,000 replies against $1.89; $2.41 for the other. It was $1.89 per 1,000 replies."
+    )
+
+
+def test_a_block_is_titled_by_its_caption_above_it_and_what_its_lines_are_for_is_said_once_on_the_page() -> None:
+    def twice(doc: dict[str, Any]) -> None:
+        forest = next(e for claim in doc["claims"] for e in claim["evidence"] if e["block"] == "forest")
+        lead = {**forest, "caption": "First look."}
+        doc["claims"][0]["evidence"] = [lead, {**forest, "caption": "Second look."}]
+
+    page = _page(twice, _luck(_OTHER, 0.02, -0.03))
+    written, markdown, text = doc_page_html(page), doc_page_markdown(page), above_appendix_text(page)
+    for form in (written, markdown, text):
+        first, second = form.index("First look."), form.index("Second look.")
+        told = form.index("read luck for whether there is a difference")
+        assert first < told < second and form.count("read luck for whether there is a difference") == 1
+    drawn = written[written.index("First look.") - 40 :]
+    assert drawn.index("First look.") < drawn.index("<figure") < drawn.index("read luck for whether")
 
 
 @pytest.mark.parametrize(

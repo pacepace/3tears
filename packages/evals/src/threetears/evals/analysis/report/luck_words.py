@@ -104,7 +104,7 @@ def luck_share(luck: float) -> str:
     if percent < 0.1:
         return "under 0.1%"
     if luck < _CLEAR:
-        return f"{math.floor(percent * 10 + 1e-9) / 10:.1f}%"
+        return f"0.{math.floor(percent * 10 + 1e-9)}%"
     if luck <= _LIKELY:
         return f"{round(percent)}%"
     return f"{max(math.floor(percent + 0.5), math.floor(100 * _LIKELY) + 1)}%"

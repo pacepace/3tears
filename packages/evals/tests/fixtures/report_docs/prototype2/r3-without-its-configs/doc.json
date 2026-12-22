@@ -57,7 +57,7 @@
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:brisk-s.few} is the only configuration that passes the overall line. Every cell floor and the latency budget; each of the others fails at least one gate. {arm:nano-xs.few} would cost {cost_per_month.nano-xs.few|usd_whole} a month, but it misses the complex-news floor and clears the overall line by only {settle.criteria.overall.nano-xs.few.overall.distance|pts} points, inside noise, so only a fuller re-run could make it a contender. {arm:nano-xs.few} misses the complex-news floor by {criteria.cell_floor.nano-xs.few.complex.news.gap|abs|pts} points, clear of noise, and its overall pass is inside noise: a fresh run of today's size would read it under the line {settle.criteria.overall.nano-xs.few.overall.wrong_side} of the time. {arm:atlas-m.few} and both rubric-with-reasoning configurations on Atlas-M and Brisk-S run past the latency budget, the closest at {criteria.p95.atlas-m.few.value}. The zero-shot configurations and {arm:nano-xs.rubric} fall short on overall accuracy. Complex news is its weakest cell, {criteria.cell_floor.brisk-s.few.complex.news.gap|abs|pts} points above the floor and clear of it.",
+      "text": "{arm:brisk-s.few} is the only configuration that passes the overall line. Every cell floor and the latency budget; each of the others fails at least one gate. Use {arm:brisk-s.few} as the turn router: it is the only one of the {n_candidates|words} configurations that passes every gate, at {cost_per_month.brisk-s.few|usd_whole} a month. {arm:nano-xs.few} would cost {cost_per_month.nano-xs.few|usd_whole} a month, but it misses the complex-news floor and clears the overall line by only {settle.criteria.overall.nano-xs.few.overall.distance|pts} points, inside noise, so only a fuller re-run could make it a contender. {arm:nano-xs.few} misses the complex-news floor by {criteria.cell_floor.nano-xs.few.complex.news.gap|abs|pts} points, clear of noise, and its overall pass is inside noise: a fresh run of today's size would read it under the line {settle.criteria.overall.nano-xs.few.overall.wrong_side} of the time. {arm:atlas-m.few} and both rubric-with-reasoning configurations on Atlas-M and Brisk-S run past the latency budget, the closest at {criteria.p95.atlas-m.few.value}. The zero-shot configurations and {arm:nano-xs.rubric} fall short on overall accuracy. Complex news is its weakest cell, {criteria.cell_floor.brisk-s.few.complex.news.gap|abs|pts} points above the floor and clear of it.",
       "weight": "lead",
       "evidence": [
         {
@@ -109,7 +109,7 @@
     },
     {
       "id": "c3",
-      "text": "{arm:nano-xs.few} matches or beats the pick in most cells. Misses the floor in complex news by {criteria.cell_floor.nano-xs.few.complex.news.gap|abs|pts} points, its interval wholly below the line.",
+      "text": "{arm:nano-xs.few} matches or beats the pick in most cells but misses the floor in complex news by {criteria.cell_floor.nano-xs.few.complex.news.gap|abs|pts} points. Its interval wholly below the line.",
       "weight": "support",
       "evidence": [
         {

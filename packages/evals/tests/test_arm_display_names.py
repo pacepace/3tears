@@ -170,12 +170,16 @@ def _draft(report_input: ReportInput, words: str = "") -> ReportDoc:
     """A document recommending the first candidate, naming it by ``{arm:<id>}`` in its recommendation and its claim,
     the claim drawing every measure by arm; ``words`` appended to the recommendation."""
     first = _candidate(1)
+    contrast = next((held for held in (*report_input.contrasts, *report_input.exploratory) if held.arm == first), None)
+    compared = {"arms": [first], "measures": [contrast.measure]} if contrast is not None else None
     return ReportDoc.model_validate(
         {
             "schema": "report-doc/1",
             "story": "status",
             "headline": "The evidence supports no call yet.",
             "lede": "Each block below shows what the campaign read.",
+            "compare": compared,
+            "also_tested": "The other arms were also tested, and the tables below hold each." if compared else None,
             "recommends": [first],
             "confidence": {
                 "form": "low",

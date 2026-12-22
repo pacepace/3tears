@@ -79,3 +79,9 @@ def test_a_retired_wording_is_matched(retired: str) -> None:
 )
 def test_a_plain_wording_is_not(plain: str) -> None:
     assert not RETIRED_UNDECIDED.search(plain)
+
+
+def test_money_spent_says_it_costs_more_or_less_never_that_an_arm_is_worse() -> None:
+    assert luck_verdict(0.0001, "1214", better=False, up=True, spend=True) == "1214 clearly costs more"
+    assert luck_verdict(0.05, "", better=True, up=False, spend=True) == "likely costs less"
+    assert luck_verdict(0.8, "1214", better=False, up=True, spend=True) == "no sign of a difference"

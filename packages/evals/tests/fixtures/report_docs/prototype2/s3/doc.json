@@ -1,7 +1,7 @@
 {
   "schema": "report-doc/1",
   "story": "status",
-  "headline": "Don't rely on {arm:solo} for the clarity cases yet",
+  "headline": "Don't rely on {arm:solo} for the clarity cases yet: it is judged correct on only {aspects.clarity.bar.answer.correct.solo.value} of them",
   "lede": "The clarity-case shortfall is clear: its whole interval ({aspects.clarity.bar.answer.correct.solo.interval|interval}) sits below the bar.",
   "flag": "One arm, no control: both bars warn and never gate, so nothing here blocks a release by rule, and the judge behind every figure has no human calibration.",
   "compare": null,
@@ -55,7 +55,7 @@
   "claims": [
     {
       "id": "c1",
-      "text": "On the clarity cases, {arm:solo} is judged correct {aspects.clarity.bar.answer.correct.solo.value} of the time, and its whole interval sits below the {aspects.clarity.bar.answer.correct.solo.bar} bar. A calibration showing the judge marks right answers wrong on those cases would change the answer. Whether the cause is the model, the judge or the run setup stays open until the case check and the judge calibration come back. Settling it takes at least {settle.criteria.accuracy/bar/answer.correct.solo.overall.cases_needed_two_sided_80|int} trials drawn from new cases; that sizing treats trials as independent, so it is a lower bound.",
+      "text": "On the clarity cases, {arm:solo} is judged correct {aspects.clarity.bar.answer.correct.solo.value} of the time, and its whole interval sits below the {aspects.clarity.bar.answer.correct.solo.bar} bar. Don't rely on {arm:solo} for the clarity cases yet: it is judged correct on only {aspects.clarity.bar.answer.correct.solo.value} of them against a {aspects.clarity.bar.answer.correct.solo.bar} bar; its accuracy pass is unsettled. A calibration showing the judge marks right answers wrong on those cases would change the answer. Whether the cause is the model, the judge or the run setup stays open until the case check and the judge calibration come back. Settling it takes at least {settle.criteria.accuracy/bar/answer.correct.solo.overall.cases_needed_two_sided_80|int} trials drawn from new cases; that sizing treats trials as independent, so it is a lower bound.",
       "weight": "lead",
       "evidence": [
         {

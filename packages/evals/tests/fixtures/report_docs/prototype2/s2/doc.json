@@ -1,7 +1,7 @@
 {
   "schema": "report-doc/1",
   "story": "decision",
-  "headline": "Use {arm:beta}, provisionally: of the arms inside both bars it gets the total right most",
+  "headline": "Use {arm:beta}, provisionally: of the arms inside both bars it gets the total right most often",
   "lede": "{arm:beta} leads {arm:gamma} by {aspects.answers.pair.beta.gamma.change|pts} points on the right total, an interval that reaches below zero, while {arm:alpha}, the strongest answerer, misses both bars.",
   "flag": "Only the cost and turn-time bars were set in advance.",
   "compare": null,
@@ -141,7 +141,7 @@
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:alpha} misses both bars by its whole interval; {arm:beta} and {arm:gamma} clear both. If a larger run shows the lead is noise, {arm:gamma}, cheaper and faster, becomes the pick. Nothing separates it from {arm:gamma}, and the campaign's own rule for an unseparated pick falls back to cost, which would choose {arm:gamma}. This report departs from that rule because the question ranks answering inside the bars, and a saving the bars already allow buys nothing it asks for. Its answer lead over {arm:beta} is not clear either ({aspects.answers.pair.alpha.beta.interval|interval} points). It gets the total right in {pass_rate.gamma|pct} of trials, and both arms sit inside the bars, so its saving is not what the question ranks. If today's gap is the true one, a rerun of today's size still reads {arm:gamma} ahead {settle.beta.gamma.goal_state:reply.total == case.total.overall.wrong_side|pct} of the time. A larger run of {arm:beta} and {arm:gamma} on fresh cases, the same cases for both, at today's {repeats|int} repeats each: about {settle.beta.gamma.goal_state:reply.total == case.total.overall.cases_needed_80|int} trials per arm separates them in most such runs if today's gap is real. Repeating today's {cases|int} cases more often does not count toward it.",
+      "text": "{arm:alpha} misses both bars by its whole interval; {arm:beta} and {arm:gamma} clear both. Use {arm:beta}, provisionally: of the arms inside both bars it gets the total right most often, but this run cannot separate it from the cheaper {arm:gamma}. If a larger run shows the lead is noise, {arm:gamma}, cheaper and faster, becomes the pick. Nothing separates it from {arm:gamma}, and the campaign's own rule for an unseparated pick falls back to cost, which would choose {arm:gamma}. This report departs from that rule because the question ranks answering inside the bars, and a saving the bars already allow buys nothing it asks for. Its answer lead over {arm:beta} is not clear either ({aspects.answers.pair.alpha.beta.interval|interval} points). It gets the total right in {pass_rate.gamma|pct} of trials, and both arms sit inside the bars, so its saving is not what the question ranks. If today's gap is the true one, a rerun of today's size still reads {arm:gamma} ahead {settle.beta.gamma.goal_state:reply.total == case.total.overall.wrong_side|pct} of the time. A larger run of {arm:beta} and {arm:gamma} on fresh cases, the same cases for both, at today's {repeats|int} repeats each: about {settle.beta.gamma.goal_state:reply.total == case.total.overall.cases_needed_80|int} trials per arm separates them in most such runs if today's gap is real. Repeating today's {cases|int} cases more often does not count toward it.",
       "weight": "lead",
       "evidence": [
         {

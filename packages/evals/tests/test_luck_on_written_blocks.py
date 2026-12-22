@@ -119,7 +119,7 @@ def test_a_luck_key_refuses_every_other_filter_and_no_other_figure_takes_its_own
 
 def test_a_verdict_reads_its_measures_better_direction() -> None:
     held = _held({(_QWEN, _COST): 0.0001})
-    assert _said(f"{{contrast.{_QWEN}.{_COST}.verdict}}", held) == "clearly worse", "a cost that rose is worse"
+    assert _said(f"{{contrast.{_QWEN}.{_COST}.verdict}}", held) == "clearly costs more", "a cost says what it did"
 
 
 def test_an_equivalent_contrast_keeps_that_it_is_within_the_margin() -> None:

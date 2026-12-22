@@ -1,7 +1,7 @@
 {
   "schema": "report-doc/1",
   "story": "decision",
-  "headline": "Use {arm:brisk-s.few}: it is the only configuration of {n_candidates|int} that clears every",
+  "headline": "Use {arm:brisk-s.few}: it is the only configuration of {n_candidates|int} that clears every gate",
   "lede": "Every configuration more accurate than it misses the p95 latency budget, and the far cheaper {arm:nano-xs.few} misses the Complex × News floor clearly.",
   "flag": "Balanced accuracy, the overall gate's measure, has no stated interval; the cell accuracies it averages do, and they put the overall clearance outside the noise.",
   "compare": null,
@@ -51,7 +51,7 @@
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:brisk-s.few} is the only one of {n_candidates|int} model and prompt configurations that passes every gate. The narrow overall clearance is still wider than the noise the cell intervals imply, so what would change the call is a fresh sample that fails to reproduce it. {arm:nano-xs.few} costs {cost_per_month.nano-xs.few} a month and is nearly as accurate on the production traffic mix, but its Complex × News accuracy, {criteria.cell_floor.nano-xs.few.complex.news.value}, sits below the floor by more than its interval ({cells.complex.news.nano-xs.few.accuracy.half_width|abs|pts} points). Overall accuracy is the narrowest clearance, {criteria.overall.brisk-s.few.gap|abs|pts} points, and it belongs to the one configuration picked because it passed, which makes its estimate somewhat optimistic. Complex × News is its weakest cell, {criteria.cell_floor.brisk-s.few.complex.news.gap|abs|pts} points above the floor and known to within {cells.complex.news.brisk-s.few.accuracy.half_width|abs|pts} points. Confirm {arm:brisk-s.few} on a fresh sample of production turns: it settles whether the overall clearance survives outside the set it was picked on.",
+      "text": "{arm:brisk-s.few} is the only one of {n_candidates|int} model and prompt configurations that passes every gate. Use {arm:brisk-s.few}: it is the only configuration of {n_candidates|int} that clears every gate, by {criteria.overall.brisk-s.few.gap|abs|pts} points at its narrowest, on overall accuracy. The narrow overall clearance is still wider than the noise the cell intervals imply, so what would change the call is a fresh sample that fails to reproduce it. {arm:nano-xs.few} costs {cost_per_month.nano-xs.few} a month and is nearly as accurate on the production traffic mix, but its Complex × News accuracy, {criteria.cell_floor.nano-xs.few.complex.news.value}, sits below the floor by more than its interval ({cells.complex.news.nano-xs.few.accuracy.half_width|abs|pts} points). Overall accuracy is the narrowest clearance, {criteria.overall.brisk-s.few.gap|abs|pts} points, and it belongs to the one configuration picked because it passed, which makes its estimate somewhat optimistic. Complex × News is its weakest cell, {criteria.cell_floor.brisk-s.few.complex.news.gap|abs|pts} points above the floor and known to within {cells.complex.news.brisk-s.few.accuracy.half_width|abs|pts} points. Confirm {arm:brisk-s.few} on a fresh sample of production turns: it settles whether the overall clearance survives outside the set it was picked on.",
       "weight": "lead",
       "evidence": [
         {
