@@ -34,7 +34,8 @@ def cost_multiple(report_input: ReportInput, contrast: Contrast) -> float | None
     measure = report_input.measures.get(contrast.measure)
     if measure is None or measure.unit not in _DOLLARS or measure.higher_is_better is True:
         return None
-    control = contrast.control or next((arm.id for arm in report_input.arms if arm.role == "control"), None)
+    base = report_input.base_arm
+    control = contrast.control or (base.id if base is not None else None)
     stats = on_aspect(report_input, measure, contrast.aspect)
     means = [stats[arm].mean if arm in stats else None for arm in (contrast.arm, control or "")]
     spent, base = (float(mean) if mean is not None else 0.0 for mean in means)
@@ -44,6 +45,9 @@ def cost_multiple(report_input: ReportInput, contrast: Contrast) -> float | None
 def _held(report_input: ReportInput, arm: str) -> dict[str, list[float]]:
     """Each measure's multiples for an arm, one per aspect that holds one, in the input's order."""
     found: dict[str, list[float]] = {}
+    if report_input.base_arm is None:
+        # Each contrast is then from an arm of its own, and a range over them would be a multiple of none.
+        return found
     for contrast in (*report_input.contrasts, *report_input.exploratory):
         if contrast.arm == arm and (multiple := cost_multiple(report_input, contrast)) is not None:
             found.setdefault(contrast.measure, []).append(multiple)

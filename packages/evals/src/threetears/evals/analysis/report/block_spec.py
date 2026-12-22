@@ -102,7 +102,6 @@ from threetears.evals.analysis.report.parts.charting import (
 )
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.look import PageLook, page_look
-from threetears.evals.analysis.report.call import control_arm
 from threetears.evals.analysis.report_input import Cell, Contrast, Criterion, Reading, ReportInput, Stat, Stratum, Task
 from threetears.evals.analysis.report_margins import criterion_aspect, criterion_place, lead_aspect
 from threetears.evals.analysis.report.rows import (
@@ -837,22 +836,23 @@ def bare_key_faults(path: str, key: str, report_input: ReportInput) -> Iterator[
 
 
 def _no_control_faults(path: str, chart: ChartSpec, report_input: ReportInput) -> Iterator[_Fault]:
-    """A chart drawn as each arm less the control, on an input that names no control (this module's account)."""
-    if control_arm(report_input) is not None:
+    """A chart drawn as each arm less the control, on an input that names no control, nor a reference arm to stand in
+    its place (this module's account)."""
+    if report_input.base_arm is not None:
         return
     if chart.kind == "diverging_bars" and chart.query.source in _LESS_THE_CONTROL:
         yield (
             f"{path}.kind",
             (
                 f"is 'diverging_bars' over {chart.query.source!r}, which draws each arm less the control, and the "
-                "report input names no control"
+                "report input names no control and marks no reference arm"
             ),
         )
     elif chart.kind == "diff_heatmap" and len(chart.query.arms) < _COMPARED_PAIR:
         yield (
             f"{path}.query.arms",
             (
-                f"name {list(chart.query.arms)}, and a 'diff_heatmap' on an input with no control draws its second "
+                f"name {list(chart.query.arms)}, and a 'diff_heatmap' on an input with neither draws its second "
                 "arm less its first: name the two arms it compares"
             ),
         )

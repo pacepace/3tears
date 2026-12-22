@@ -408,9 +408,9 @@ def _compared(context: ChartContext) -> tuple[str, str]:
     named = list(context.query.arms)
     if len(named) >= 2:
         return named[0], named[1]
-    control = context.look.control
+    control = context.base
     if control is None:
-        raise context.refuse("it names fewer than two arms, and the input names no control to draw an arm less")
+        raise context.refuse("it names fewer than two arms, and the input names no control or reference arm to draw an arm less")
     if named:
         return control.id, named[0]
     candidates = [arm for arm in context.look.order if arm != control.id]

@@ -143,6 +143,8 @@ from threetears.evals.analysis.report.keys.resolve import cost_arms, format_figu
 from threetears.evals.analysis.report.keys.weakest import WEAKEST_PREFIX
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.luck_words import luck_band
+from threetears.evals.analysis.report.doc_page.compare import compared_with
+from threetears.evals.analysis.report.keys.luck import read_from
 from threetears.evals.analysis.report.call import (
     asked_standing,
     control_arm,
@@ -822,9 +824,10 @@ def _luck_beside(path: str, report_input: ReportInput) -> list[_Part]:
 
 
 def _cost_facts(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str]) -> Iterator[EditorFact]:
-    control = control_arm(report_input)
-    if control is None:
+    base = report_input.base_arm
+    if base is None:
         return
+    control = base.id
     compared, measures = _compared(doc)
     where: dict[str, list[str]] = {}
     for path, text in report_doc_prose(doc):
@@ -905,15 +908,17 @@ def _left_out(doc: ReportDoc, report_input: ReportInput, contrast: Contrast) -> 
 
 
 def _unsaid(
-    doc: ReportDoc, report_input: ReportInput, keys: Sequence[str], arm: str, asked: Collection[str]
+    doc: ReportDoc, report_input: ReportInput, keys: Sequence[str], arm: str, base: str, asked: Collection[str]
 ) -> list[Contrast]:
-    """An arm's clear differences the document says nothing of, an asked aspect's first, then the least likely by luck.
+    """An arm's clear differences from ``base`` the document says nothing of, an asked aspect's first, then the least likely by luck.
     A difference said under one measure is said under every measure that moved exactly as it did."""
-    held = [contrast for contrast in report_input.every_contrast if contrast.arm == arm]
+    decided = read_from(report_input, report_input.contrasts, base)
+    leads = read_from(report_input, [*report_input.exploratory, *report_input.descriptive], base)
+    held = [contrast for contrast in (*decided, *leads) if contrast.arm == arm]
     said = [contrast for contrast in held if _says(doc, report_input, keys, contrast)]
     clear = [
         contrast
-        for contrast in (*report_input.exploratory, *report_input.descriptive)
+        for contrast in leads
         if contrast.arm == arm
         and contrast.luck is not None
         and luck_band(contrast.luck) == "clear"
@@ -991,21 +996,33 @@ def _unsaid_facts(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str]
     named = _compared(doc)[0] or [a.id for a in report_input.arms if any(_bounded(a.id, key) for key in keys)]
     compared = {*named, *doc.recommends}
     asked = {aspect.id for aspect in report_input.aspects if aspect.asked}
-    for arm in (held.id for held in report_input.arms if held.id in compared):
+    base = compared_with(report_input, doc.compare)
+    if base is None:
+        return
+    control = control_arm(report_input)
+    against: list[_Part] = ["the control"] if control is not None else [_arm(base)]
+    for arm in (held.id for held in report_input.arms if held.id in compared and held.id != base):
         silent: list[Contrast] = []
         left_out: dict[int, list[Contrast]] = {}
-        for contrast in _unsaid(doc, report_input, keys, arm, asked):
+        for contrast in _unsaid(doc, report_input, keys, arm, base, asked):
             at = _left_out(doc, report_input, contrast)
             (silent if at is None else left_out.setdefault(at, [])).append(contrast)
         if silent:
-            head = " differs clearly from the control on what the document does not mention: "
-            parts = [_arm(arm), head, *_named(silent, report_input), "."]
+            head = " on what the document does not mention: "
+            parts = [_arm(arm), " differs clearly from ", *against, head, *_named(silent, report_input), "."]
             yield _fact("clear_difference_unsaid", "", parts, report_input)
         for at, contrasts in sorted(left_out.items()):
-            head = " differs clearly from the control on what the document only lists as left out: "
+            head = " on what the document only lists as left out: "
             # prose-canary: allow — takes the typed figure keys out of a quoted reason; it judges none of its words
             reason = _KEY.sub("{…}", doc.omitted[at].why)
-            parts = [_arm(arm), head, *_named(contrasts, report_input), f'. The reason given: "{reason}"']
+            parts = [
+                _arm(arm),
+                " differs clearly from ",
+                *against,
+                head,
+                *_named(contrasts, report_input),
+                f'. The reason given: "{reason}"',
+            ]
             yield _fact("clear_difference_unsaid", f"omitted[{at}]", parts, report_input)
 
 

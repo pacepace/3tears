@@ -46,6 +46,7 @@ __all__ = [
     "NOT_READ",
     "LUCK_WITHHELD_ON",
     "MANY_ARMS",
+    "BEST_OF",
     "NOT_COMPARED",
     "NOT_READ_ON",
     "NO_SIGN_ON",
@@ -127,6 +128,12 @@ SCALE_ON: Final = " on {measure}"
 ONE_VERSION: Final = "one version"
 LUCK_WITHHELD_ON: Final = "Luck is not measured on {places}: the two ran different numbers of repeats."
 NOT_READ_ON: Final = "{measure} was not read on {places}."
+
+#: Under the table of a campaign with no control, where nothing corrects for how many versions were tried.
+BEST_OF: Final = (
+    "Luck is read one comparison at a time. {others} versions were compared this way, so the best of them is partly the "
+    "luckiest."
+)
 
 #: What page one's caveats open on.
 BEFORE_RELYING: Final = "Before relying on this"

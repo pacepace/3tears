@@ -165,6 +165,7 @@ from threetears.evals.analysis.report.keys.luck import (
     contrast_levels,
     contrast_luck,
     printed_change,
+    read_against,
     reading_luck,
 )
 from threetears.evals.analysis.report.keys.resolve import figure_unit
@@ -523,13 +524,13 @@ def _level_quantity(context: ChartContext, key: str, keys: Sequence[str]) -> Qua
 
 
 def _passes(context: ChartContext, aspect: str | None) -> tuple[str | None, str]:
-    """The control's pass rate on an aspect (the lead's where None) as its scoreboard counts it, its passes over its
+    """The base arm's pass rate on an aspect (the lead's where None) as its scoreboard counts it, its passes over its
     usable trials beside it: what a reading or a pass-rate contrast is compared with."""
-    control = context.look.control
+    control = context.base
     try:
         board = aspect_board(context.report_input, aspect)
     except KeyError:
-        # NOSILENT: an aspect the input does not hold has no scoreboard; the chart names the control without a level.
+        # NOSILENT: an aspect the input does not hold has no scoreboard; the chart names the arm without a level.
         return None, ""
     row = board.get(control.id) if control is not None else None
     if row is None or row.passed is None or not row.usable:
@@ -564,14 +565,14 @@ def _figure_base(context: ChartContext, key: str, arm: str, aspect: str, keys: S
 
 def _reference_arm(context: ChartContext) -> tuple[str, str] | None:
     """What a change chart's rows are compared with, as a chart row names it and by its name: the query's second arm
-    for two arms compared, else the control; None for lever effects and a preference, whose zero is no one arm."""
+    for two arms compared, else the base arm; None for lever effects and a preference, whose zero is no one arm."""
     source = context.query.source
     if source in ("configs", "levers", "human_pref"):
         return None
     if source == "compare":
         second = context.query.arms[1]
         return _arm_label(context, second), _arm_name(context, second)
-    control = context.look.control
+    control = context.base
     return (control.name, control.name) if control is not None else None
 
 
@@ -750,7 +751,7 @@ def _contrast_change(
     elif kind == "trial":
         base, count = _passes(context, contrast.aspect)
     else:
-        control = contrast.control or (context.look.control.id if context.look.control else "")
+        control = read_against(report_input, contrast) or ""
         base, count = _figure_base(context, key, control, contrast.aspect or "", keys)
     change = _Change(
         id=contrast.arm,
@@ -776,7 +777,7 @@ def _contrast_change(
 def _missing_contrasts(context: ChartContext, contrasts: Sequence[Contrast]) -> tuple[str, ...]:
     """Each (arm, measure) the query asks for by name that no contrast holds, in words (GENERATOR §2: say so in one
     caption line; never fill it in)."""
-    control = context.look.control
+    control = context.base
     if not context.query.measures or control is None:
         return ()
     asked_arms = context.query.arms or [arm for arm in context.look.arms if arm != control.id]
@@ -795,9 +796,9 @@ def _missing_contrasts(context: ChartContext, contrasts: Sequence[Contrast]) -> 
 
 
 def _control_or_refuse(context: ChartContext) -> str:
-    control = context.look.control
+    control = context.base
     if control is None:
-        raise context.refuse("it draws each arm less the control, and the input names no control")
+        raise context.refuse("it draws each arm less the control, and the input names no control and no reference arm")
     return control.id
 
 

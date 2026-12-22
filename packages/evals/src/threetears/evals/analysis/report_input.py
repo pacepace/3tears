@@ -824,6 +824,29 @@ class Contrast(_Part):
         description="The A/A check covering the contrast: identical arms read on the same reading.",
     )
 
+    def turned(self) -> Contrast:
+        """The same comparison read from its other side: the arm the change was from, against the arm it was of. For two
+        arms neither of which is the control, where either can be the one a table reads the other against."""
+        flipped = {"improved": "regressed", "regressed": "improved"}
+
+        def other_way(ends: tuple[Number, Number] | None) -> tuple[Number, Number] | None:
+            return None if ends is None else (-ends[1], -ends[0])
+
+        baseline = None if self.baseline is None or self.delta is None else self.baseline + self.delta
+        return self.model_copy(
+            update={
+                "arm": self.control,
+                "control": self.arm,
+                "delta": None if self.delta is None else -self.delta,
+                "interval": other_way(self.interval),
+                "luck_range": other_way(self.luck_range),
+                "baseline": baseline,
+                "verdict": flipped.get(self.verdict, self.verdict),
+                "n_cases": self.control_n_cases if self.control_n_cases is not None else self.n_cases,
+                "control_n_cases": self.n_cases if self.control_n_cases is not None else None,
+            }
+        )
+
 
 #: The contrast fields only an analyst's input states: what its test counted. An uncounted input leaves each unset.
 ANALYST_CONTRAST_FIELDS: frozenset[str] = frozenset({"n_cases", "control_n_cases", "paired", "pairing_r"})

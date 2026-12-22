@@ -1,4 +1,5 @@
-"""Page one's comparison table: each arm the call turns on against the control, aspect by aspect.
+"""Page one's comparison table: each arm the call turns on against the control, aspect by aspect; in a campaign with no
+control, against its reference arm, or the arm the document names (:func:`compared_with`).
 
 The document names the arms and the measures (``ReportDoc.compare``); code reads every figure in it, so no value on the
 table is a writer's. A row is one aspect, one arm and one measure: what the control scored, what the arm scored, how
@@ -36,6 +37,7 @@ from typing import Literal, cast
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.report.doc_page.model import DocCompare, DocCompareGroup, DocCompareRow
 from threetears.evals.analysis.report.doc_page.words import (
+    BEST_OF,
     ENGINE_VERDICTS,
     LUCK_WITHHELD_ON,
     NO_SIGN_ON,
@@ -50,7 +52,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     TRIALS_SAID,
 )
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.keys.luck import contrast_levels, contrast_luck
+from threetears.evals.analysis.report.keys.luck import contrast_levels, contrast_luck, read_from
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.report.luck_words import (
@@ -68,7 +70,7 @@ from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.kernel.report_doc import NAME_CHARS, PageCompare
 
-__all__ = ["compare_table", "compared_measures"]
+__all__ = ["compare_table", "compared_measures", "compared_with"]
 
 #: The rows past which a table gathers the ones that show no sign of a difference.
 _MANY_ROWS = 8
@@ -82,23 +84,38 @@ _NO_SIGN_FROM = 0.5
 _UNIT_AFTER = re.compile(r"^(?P<number>\S+)(?P<unit> .+)$")
 
 
-def compared_measures(report_input: ReportInput, arm: str | None = None) -> list[str]:
-    """The measures and judged dimensions the input compares with the control, each once: the corrected ones first.
+def compared_with(report_input: ReportInput, compare: PageCompare | None) -> str | None:
+    """The arm the table reads the others against, by id: the control, which no document can set aside; else the arm the
+    document names, else the campaign's reference arm.
 
     :param report_input: The report input.
+    :param compare: What the document compares, where it does.
+    :return: The arm; None where the campaign and the document name none.
+    """
+    base = report_input.base_arm
+    if compare is not None and compare.against is not None and (base is None or base.role != "control"):
+        return compare.against
+    return base.id if base is not None else None
+
+
+def compared_measures(report_input: ReportInput, base: str, arm: str | None = None) -> list[str]:
+    """The measures and judged dimensions the input compares with one arm, each once: the corrected ones first.
+
+    :param report_input: The report input.
+    :param base: The arm they compare with (:func:`compared_with`).
     :param arm: The candidate they compare; None for any.
     :return: Their keys, which a document's ``compare.measures`` may name.
     """
-    held = [*report_input.contrasts, *report_input.exploratory]
+    held = read_from(report_input, [*report_input.contrasts, *report_input.exploratory], base)
     return list(dict.fromkeys(contrast.measure for contrast in held if arm is None or contrast.arm == arm))
 
 
-def _contrast(report_input: ReportInput, aspect: str | None, arm: str, measure: str) -> Contrast | None:
+def _contrast(held: Sequence[Contrast], aspect: str | None, arm: str, measure: str) -> Contrast | None:
     """The one comparison of an arm on a measure on an aspect, a corrected one before an exploratory one."""
     return next(
         (
             contrast
-            for contrast in (*report_input.contrasts, *report_input.exploratory)
+            for contrast in held
             if (contrast.arm, contrast.measure) == (arm, measure) and contrast.aspect in (aspect, None)
         ),
         None,
@@ -151,6 +168,7 @@ def _shared_said(contrast: Contrast, forms: PageForms) -> str:
 
 def _row(
     report_input: ReportInput,
+    compared: Sequence[Contrast],
     aspect: tuple[str | None, str],
     arm: str,
     measure: str,
@@ -161,7 +179,7 @@ def _row(
     several: bool,
 ) -> DocCompareRow | None:
     place, place_name = aspect
-    contrast = _contrast(report_input, place, arm, measure)
+    contrast = _contrast(compared, place, arm, measure)
     shared = contrast_levels(report_input, contrast) if contrast is not None else None
     values = {
         held: _value(report_input, place, held, measure, forms, level)
@@ -197,7 +215,7 @@ def _row(
         luck=luck,
         so=so,
         strength=strength,
-        quiet=read is not None and read.luck >= _NO_SIGN_FROM,
+        quiet=read is not None and read.luck >= _NO_SIGN_FROM and not read.too_few,
     )
 
 
@@ -274,6 +292,7 @@ def _printed(size: str) -> float:
 
 def _scale_said(
     report_input: ReportInput,
+    compared: Sequence[Contrast],
     aspects: Sequence[str | None],
     arms: Sequence[str],
     measure: str,
@@ -287,7 +306,7 @@ def _scale_said(
     contrasts at once, which only the control's copy does); empty where no such check is held."""
     held = []
     for aspect in aspects:
-        contrasts = [_contrast(report_input, aspect, arm, measure) for arm in arms]
+        contrasts = [_contrast(compared, aspect, arm, measure) for arm in arms]
         checks = [
             (one, one.aa) for one in contrasts if one is not None and one.aa is not None and one.aa.delta is not None
         ]
@@ -300,9 +319,8 @@ def _scale_said(
         change = forms.change(measure, float(check.delta or 0.0), kind=kind)
         sizes.append(change.text.lstrip("+-\N{MINUS SIGN}"))
     control = look.control
-    twice = (
-        control.name if control is not None and any(len(check.covers_arms) > 1 for _, check in held) else ONE_VERSION
-    )
+    several = any(len(check.covers_arms) > 1 for _, check in held)
+    twice = control.name if control is not None and several else ONE_VERSION
     on = SCALE_ON.format(measure=_reader_name(report_input, measure, look)) if named else ""
     return SCALE_SAID.format(version=twice, amounts=_spread(sizes), on=on)
 
@@ -316,11 +334,14 @@ def compare_table(
     :param compare: What the document compares; an arm or a measure the input does not hold draws no row.
     :param look: The page's look.
     :param forms: The page's forms, which spell each value.
-    :return: The table; None where the input has no control, or nothing named has a figure on it.
+    :return: The table; None where nothing says which arm to read the others against, or nothing named has a figure on
+        it.
     """
-    control = look.control
-    if control is None:
+    base = compared_with(report_input, compare)
+    if base is None or base not in look.arms:
         return None
+    control = look.arm(base)
+    compared = read_from(report_input, [*report_input.contrasts, *report_input.exploratory], base)
     arms = [arm for arm in compare.arms if arm in look.arms and arm != control.id]
     places: list[tuple[str | None, str]] = [
         (aspect.id, look.reader("aspect", aspect.id)) for aspect in report_input.aspects
@@ -329,7 +350,7 @@ def compare_table(
     unread: list[str] = []
     for measure in compare.measures:
         read = [
-            _row(report_input, place, arm, measure, look, control.id, forms, several=len(arms) > 1)
+            _row(report_input, compared, place, arm, measure, look, control.id, forms, several=len(arms) > 1)
             for place in places
             for arm in arms
         ]
@@ -347,7 +368,7 @@ def compare_table(
         for (place, name), arm in ((place, arm) for place in places for arm in arms)
         if any(
             contrast is not None and contrast.luck_withheld is not None
-            for contrast in (_contrast(report_input, place, arm, measure) for measure in compare.measures)
+            for contrast in (_contrast(compared, place, arm, measure) for measure in compare.measures)
         )
     ]
     if withheld:
@@ -355,9 +376,12 @@ def compare_table(
     figured = any(row.strength != "none" for group in groups for row in group.rows)
     first, aspects = compare.measures[0], [place for place, _ in places]
     # A reader takes the points of a line that also says what a pass is for the pass rate's; any other measure is named.
-    scale = _scale_said(report_input, aspects, arms, first, look, forms, named=first != TRIAL_PASS_NAME)
+    scale = _scale_said(report_input, compared, aspects, arms, first, look, forms, named=first != TRIAL_PASS_NAME)
     passed = _pass_said(report_input, [control.id, *arms], forms) if TRIAL_PASS_NAME in compare.measures else ""
     notes = [HOW_TO_READ_LUCK if figured else "", " ".join(said for said in (scale, passed) if said)]
+    others = {contrast.arm for contrast in compared}
+    if figured and look.control is None and len(others) > 1:
+        notes.append(BEST_OF.format(others=forms.count(len(others)).text))
     if sum(len(group.rows) for group in groups) > _MANY_ROWS:
         groups = [_gathered(group, several=len(arms) > 1) for group in groups]
     return DocCompare(

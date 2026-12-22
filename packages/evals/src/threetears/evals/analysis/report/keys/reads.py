@@ -407,6 +407,8 @@ def _contrast(report_input: ReportInput, values: tuple[str, ...], path: str) -> 
 
 
 def _aspect_contrast_arms(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
+    if _in_pairs(report_input):
+        return []
     return list(dict.fromkeys(c.arm for c in _every_contrast(report_input) if c.aspect == prior[0]))
 
 
@@ -421,6 +423,36 @@ def _aspect_contrast(report_input: ReportInput, values: tuple[str, ...], path: s
     held = [c for c in _every_contrast(report_input) if (c.aspect, c.arm, c.measure) == (aspect_id, arm_id, measure)]
     if len(held) > 1:
         raise _refuse(path, f"names {arm_id}'s contrast on {measure}, which aspect {aspect_id} holds {len(held)} times")
+    return _contrast_figure(report_input, held[0], statistic, path)
+
+
+def _in_pairs(report_input: ReportInput) -> bool:
+    """Whether the input compares its arms in pairs, no one of them the arm the rest are read against: an arm and a
+    measure then name several contrasts, and a key names both arms (:func:`_pair_contrast`)."""
+    return report_input.base_arm is None and any(c.control is not None for c in _every_contrast(report_input))
+
+
+def _pair_arms(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
+    if not _in_pairs(report_input):
+        return []
+    return list(dict.fromkeys(c.arm for c in _every_contrast(report_input) if c.aspect == prior[0]))
+
+
+def _pair_others(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
+    held = _every_contrast(report_input)
+    return list(dict.fromkeys(c.control for c in held if (c.aspect, c.arm) == prior and c.control is not None))
+
+
+def _pair_contrasted(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
+    held = _every_contrast(report_input)
+    return list(dict.fromkeys(c.measure for c in held if (c.aspect, c.arm, c.control) == prior))
+
+
+def _pair_contrast(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
+    *place, statistic = values
+    held = [c for c in _every_contrast(report_input) if [c.aspect, c.arm, c.control, c.measure] == place]
+    if len(held) > 1:
+        raise _refuse(path, f"names a contrast the aspect holds {len(held)} times")
     return _contrast_figure(report_input, held[0], statistic, path)
 
 

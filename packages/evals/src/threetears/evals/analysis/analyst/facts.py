@@ -1079,7 +1079,8 @@ def readings_list(
 
 
 class ContrastRow(_Fact):
-    """One contrast of an arm against the control: corrected, or exploratory."""
+    """One contrast of an arm against the control: corrected, or exploratory; in a campaign with none, against another
+    arm, and untested."""
 
     standing: Literal["corrected", "exploratory", "descriptive"] = Field(
         description="corrected: one the question is decided on. exploratory: every other measure on the aspect, a lead. "
@@ -1087,6 +1088,11 @@ class ContrastRow(_Fact):
         "and is never one."
     )
     arm: CitedFigure = Field(description="The arm contrasted.")
+    against: CitedFigure | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="In a campaign with no control, the arm it is compared with, and no test ran: a lead, never a finding.",
+    )
     measure: str = Field(description="The measure or judged dimension, by key.")
     aspect: str | None = Field(description="The aspect it is read on, where it names one.")
     confounds: list[str] = Field(description="Its confounds, by caveat id (caveats_list says what each touches).")
@@ -1178,11 +1184,12 @@ def contrasts_list(
         and aspect_filter in (None, contrast.aspect)
     ]
     page, next_offset = _page(kept, limit, offset)
-    caveats = report_caveats(report_input)
+    caveats, uncontrolled = report_caveats(report_input), _control(report_input) is None
     rows = [
         ContrastRow(
             standing=standing[id(contrast)],
             arm=cite(f"arm:{contrast.arm}", report_input),
+            against=cite(f"arm:{contrast.control}", report_input) if uncontrolled and contrast.control else None,
             measure=contrast.measure,
             aspect=contrast.aspect,
             confounds=[confound_caveat_id(caveats, dimension) for dimension in contrast.confounds],

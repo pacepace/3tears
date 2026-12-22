@@ -14,12 +14,19 @@ an arm is within its margin, and, where no luck figure is held, which way it dec
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.report.keys.multiples import cost_multiple
 from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
-from threetears.evals.analysis.report.luck_words import UNDECIDED_NO_LUCK, WITHIN_MARGIN, luck_verdict
+from threetears.evals.analysis.report.luck_words import (
+    UNDECIDED_NO_LUCK,
+    WITHIN_MARGIN,
+    luck_band,
+    luck_verdict,
+    too_few_cases,
+)
 from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board, higher_is_better, lead_aspect, on_aspect
 
@@ -32,6 +39,8 @@ __all__ = [
     "contrast_said",
     "gap_contrast",
     "printed_change",
+    "read_against",
+    "read_from",
     "reading_luck",
     "reading_said",
 ]
@@ -49,6 +58,7 @@ class ChangeLuck:
     :ivar multiple: For money spent, the first arm's cost over the second's, where both are held.
     :ivar range: How big the change could be by the same reading, low then high, from the first arm's side, in the
         contrast's units (a reading's in points); None where the contrast holds none.
+    :ivar cases: The paired cases it was read over, where the contrast counts them.
     """
 
     luck: float
@@ -58,6 +68,12 @@ class ChangeLuck:
     spend: bool = False
     range: tuple[float, float] | None = None
     multiple: float | None = None
+    cases: int | None = None
+
+    @property
+    def too_few(self) -> bool:
+        """Whether its cases are too few for a gap luck could easily give to say anything, one way or the other."""
+        return self.cases is not None and luck_band(self.luck) == "chance" and too_few_cases(self.cases)
 
     @property
     def said(self) -> str:
@@ -72,7 +88,15 @@ class ChangeLuck:
         :param arm: The arm, as the reader knows it; empty where the row or the sentence names it.
         :return: The words.
         """
-        words = luck_verdict(self.luck, arm, better=self.better, up=self.up, spend=self.spend, multiple=self.multiple)
+        words = luck_verdict(
+            self.luck,
+            arm,
+            better=self.better,
+            up=self.up,
+            spend=self.spend,
+            multiple=self.multiple,
+            cases=None if self.within else self.cases,
+        )
         return f"{words}, {WITHIN_MARGIN}" if self.within else words
 
 
@@ -120,6 +144,7 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
         spend=_is_spend(report_input, contrast.measure, higher),
         multiple=multiple,
         range=None if ends is None else (float(ends[0]), float(ends[1])),
+        cases=contrast.baseline_n_cases if contrast.baseline_n_cases is not None else contrast.n_cases,
     )
 
 
@@ -137,6 +162,29 @@ def _own_figure(report_input: ReportInput, contrast: Contrast, arm: str) -> tupl
     return (float(stat.mean), stat.n_cases) if stat is not None and stat.mean is not None else None
 
 
+def read_against(report_input: ReportInput, contrast: Contrast) -> str | None:
+    """The arm a contrast's change is from, by id: the one it names, else the one every arm is read against."""
+    if contrast.control is not None:
+        return contrast.control
+    base = report_input.base_arm
+    return base.id if base is not None else None
+
+
+def read_from(report_input: ReportInput, held: Iterable[Contrast], base: str) -> list[Contrast]:
+    """The contrasts with one arm, each read as the other arm's change from it.
+
+    :param report_input: The report input.
+    :param held: Its contrasts to read.
+    :param base: The arm the changes are from, by id.
+    :return: Them, in the order given; one the input holds the other way round is turned (:meth:`Contrast.turned`).
+    """
+    return [
+        contrast if read_against(report_input, contrast) == base else contrast.turned()
+        for contrast in held
+        if base in (read_against(report_input, contrast), contrast.arm if contrast.control is not None else None)
+    ]
+
+
 def contrast_levels(report_input: ReportInput, contrast: Contrast) -> tuple[float, float] | None:
     """The two levels to print beside a contrast in place of the arms' own figures, where those would mislead.
 
@@ -151,8 +199,7 @@ def contrast_levels(report_input: ReportInput, contrast: Contrast) -> tuple[floa
     :return: ``(the control's level, the arm's)`` over the shared cases, in the measure's units; None where the arms'
         own figures stand, or the levels are not held.
     """
-    held = _control(report_input)
-    control = contrast.control or (held.id if held is not None else None)
+    control = read_against(report_input, contrast)
     if control is None or contrast.baseline is None or contrast.delta is None:
         return None
     base, own = (_own_figure(report_input, contrast, arm) for arm in (control, contrast.arm))
@@ -177,8 +224,7 @@ def printed_change(report_input: ReportInput, contrast: Contrast) -> float | Non
     """
     if contrast.delta is None:
         return None
-    delta, held = float(contrast.delta), _control(report_input)
-    control = contrast.control or (held.id if held is not None else None)
+    delta, control = float(contrast.delta), read_against(report_input, contrast)
     if control is None or contrast.baseline is None or contrast_levels(report_input, contrast) is not None:
         return delta
     base, own = (_own_figure(report_input, contrast, arm) for arm in (control, contrast.arm))
@@ -197,8 +243,8 @@ def arms_contrast(
     aspect: str | None = None,
     kind: str | None = None,
 ) -> Contrast | None:
-    """The one contrast the input holds of two arms on a measure and aspect, whatever its standing, where one of them
-    is the control.
+    """The one contrast the input holds of two arms on a measure and aspect, whatever its standing, whichever of them it
+    reads the other from: the control, or in a campaign with none its reference arm, or either of a pair.
 
     :param report_input: The report input.
     :param first: One arm.
@@ -208,19 +254,17 @@ def arms_contrast(
     :param kind: The contrast's kind (``trial``, ``judged``, ``measure``) where the caller knows it.
     :return: The contrast; None where the input holds none, or several.
     """
-    control = _control(report_input)
-    if control is None or first == second or control.id not in (first, second):
+    if first == second:
         return None
-    candidate = first if second == control.id else second
     # A contrast naming no aspect is read on the lead one, as an arm's overall figures are.
     read_on = aspect or lead_aspect(report_input)
     lead = read_on == lead_aspect(report_input)
     held = [
         contrast
         for contrast in report_input.every_contrast
-        if (contrast.arm, contrast.measure) == (candidate, measure)
+        if contrast.measure == measure
+        and {contrast.arm, read_against(report_input, contrast)} == {first, second}
         and kind in (None, contrast.kind)
-        and contrast.control in (None, control.id)
         and (contrast.aspect == read_on or (lead and on_lead_aspect(report_input, contrast)))
     ]
     return held[0] if len(held) == 1 else None

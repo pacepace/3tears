@@ -20,7 +20,6 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _Ids,
     _Statistic,
     _Word,
-    _control,
     _number,
     _unstated,
 )
@@ -78,9 +77,9 @@ def _cost_source(report_input: ReportInput, values: tuple[str, ...], path: str) 
         return _number(path, part.usd, "what the source cost, which nobody priced", "usd")
     if field == "unpriced":
         return _number(path, part.unpriced, "the replies with a call nobody priced", "count")
-    control = _control(report_input)
-    if control is not None and arm == control.id:
-        raise _unstated(path, "reads an arm's cost gap against the control, and names the control")
+    base = report_input.base_arm
+    if base is not None and arm == base.id:
+        raise _unstated(path, "reads an arm's cost gap against the arm every other is read against, and names that arm")
     if field == "change":
         return _number(path, part.change, "the source's dollars less the control's", "usd", change=True)
     if field == "luck":
