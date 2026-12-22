@@ -65,7 +65,8 @@ Builder: integrator.
 #1576 (`packages/evals/scripts/certify_stats.py`: an assertion failure that passes on retry is refused; what is hashed is
 what was sent). #1561 (each coin drawn from its own seed; the exact check in place of the count bound). #1604
 (`GradedClaim.web_cut`). Chunks 01-03 then go to evals/main on their own, ahead of the rest,
-and Discodon is told: it merges evals/main into its report branch and certifies once for both (agreed 2026-12-22; it
+and Discodon is told: it merges evals/main into its report branch and certifies once for both (agreed 2026-12-22; until
+then `test_the_certificate_is_current` is red on evals/main, by that agreement; it
 expects to be ready 2026-12-23 and asks before going first). Delegate: Opus.
 
 ### Chunk 04: an estimate says what the launch will do
@@ -124,7 +125,8 @@ Delegate: Sonnet. Batch A.
 
 ### Chunk 15: certify only when a number moves
 #1522. A design note first: which platform or rounding makes a stored output comparable, and what a tag check can read
-with no checkout. Then build. Files: `packages/evals/tests/stats_certificate.py`, `packages/evals/scripts/certify_stats.py`,
+with no checkout. The owner ruled on 2026-12-18 that the 22 engine drain and cut claims re-certify when a file on their path
+changes, since their counts differed on every run; #1561 (chunk 03) may remove that cause, so read them again first. Then build. Files: `packages/evals/tests/stats_certificate.py`, `packages/evals/scripts/certify_stats.py`,
 `scripts/check-stats-certificate.py`. Delegate: Opus. Batch B, after chunk 03.
 
 ## What Discodon will see
