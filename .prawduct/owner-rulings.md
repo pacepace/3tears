@@ -5,6 +5,11 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-22 (monad-1 is ours to look after).** Asked to tell monad-1's owner about the YugabyteDB suite's stalls
+there, the owner: "We have to solve this ourselves, those slots were gifted in the condition he not have to manage it.
+What can we fix our side, or in testament?" So a fault that shows on a lent runner is fixed in this repo or in
+testament, and its owner is not asked to act.
+
 **2026-12-22 (the unit suite's retry goes back).** Asked whether to restore the retry in #1558 and #1447: "Yes retry
 back in both, after confirming it does not in fact hide flaky tests. I think the opposite is true: without the retry,
 nothing logs the fact failed once and passed the second time, because models or scripts will just retry themselves or
