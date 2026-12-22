@@ -317,6 +317,8 @@ _CONTRAST_STATISTICS = (
     "control_n_cases",
     "paired",
     "pairing_r",
+    "aa_delta",
+    "aa_luck",
 )
 
 
@@ -339,6 +341,14 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
         return _number(path, contrast.p_adjusted, "the adjusted p", "plain")
     if statistic == "luck":
         return replace(_number(path, contrast.luck, "how often luck alone would give the delta", "share"), luck=True)
+    if statistic in ("aa_delta", "aa_luck"):
+        # Another arm's figures beside this contrast: the control (or the arm) run twice, read on the same measure.
+        apart = "how far identical arms read apart on the measure"
+        if contrast.aa is None:
+            raise _unstated(path, f"names {apart}, and no arm behind the contrast was set up twice")
+        if statistic == "aa_delta":
+            return _number(path, contrast.aa.delta, apart, scale, unit=unit, change=True)
+        return replace(_number(path, contrast.aa.luck, "how often luck alone would give that", "share"), luck=True)
     if statistic == "level":
         return _text(path, contrast.level, "the interval's level")
     if statistic in ("n_cases", "control_n_cases"):

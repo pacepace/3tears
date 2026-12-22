@@ -233,6 +233,24 @@ def _example_input() -> ReportInput:
                     "per_arm": {"base": {"tone.kept": {"mean": 0.94}}, "fast.v2": {"tone.kept": {"mean": 0.9}}},
                 }
             },
+            "cost_sources": {
+                "answers": {
+                    "base": {
+                        "replies": 897,
+                        "candidate": {"usd": 0.001742},
+                        "inner_agent": {"usd": 0.00005},
+                        "external": {"usd": 0.0001},
+                        "tools": {"usd": 0.00015},
+                    },
+                    "fast.v2": {
+                        "replies": 895,
+                        "candidate": {"usd": 0.001777, "gap_share": 0.065, "luck": 0.41},
+                        "inner_agent": {"usd": 0.00015, "gap_share": 0.187, "luck": 0.012},
+                        "external": {"usd": 0.0005, "gap_share": 0.748, "luck": 0.0004},
+                        "tools": {"usd": 0.00065, "gap_share": 0.935, "luck": 0.0002},
+                    },
+                }
+            },
             "caveats": {
                 "late_criteria": [{"criterion": "floor", "name": "answers/rate_drop/*", "set_at": "25 Oct 2026"}]
             },

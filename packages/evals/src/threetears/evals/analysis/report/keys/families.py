@@ -197,6 +197,7 @@ from threetears.evals.analysis.report.keys.reads import (
     _uplift_range,
 )
 from threetears.evals.analysis.report.keys.separation import _asked_reading_arms, _aspects, _named_reading_arms
+from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_FAMILY
 from threetears.evals.analysis.report.keys.settle import (
     _ARM,
     _ASPECT_STRATUM,
@@ -259,7 +260,8 @@ _FAMILIES: tuple[_Family, ...] = (
         _Ids("<measure>", _contrasted),
         _Statistic(_CONTRAST_STATISTICS),
         what="a corrected contrast of an arm against the control on a measure or judged dimension; `luck` is how often "
-        "two identical arms would differ this much, and `verdict` what the delta comes to by it (`likely worse`)",
+        "two identical arms would differ this much, and `verdict` what the delta comes to by it (`likely worse`); "
+        "`aa_delta` and `aa_luck` are how far two copies of one arm read apart on it, where one was run twice",
         resolve=_contrast,
         compares=lambda ri, values: _means_of(ri, values[1]),
     ),
@@ -800,6 +802,7 @@ _FAMILIES: tuple[_Family, ...] = (
         derived=True,
         example="cost_per_month.base",
     ),
+    COST_SOURCE_FAMILY,
     *_SEPARATION_FAMILIES,
     *_ASSUMED_FAMILIES,
     _family_of(
@@ -1057,8 +1060,8 @@ _FAMILY_GROUPS: tuple[tuple[str, str, frozenset[str]], ...] = (
     (
         "cost",
         "cost per 1,000 of what the cost counts and per month, cost uplift, a cost some trials did not report, the calls "
-        "that went unanswered beside it, and a move between options priced per point",
-        frozenset({"cost_per_1k", "cost", "price", "cost_per_month", "calls"}),
+        "that went unanswered beside it, what each arm's cost is made of, and a move between options priced per point",
+        frozenset({"cost_per_1k", "cost", "cost_source", "price", "cost_per_month", "calls"}),
     ),
     (
         "separation",

@@ -50,8 +50,11 @@ from typing import ClassVar, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from threetears.evals.analysis.analyst.cited import CitedFigure, cite, cite_if, contrast_key
+from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE
+from threetears.evals.analysis.caveats import late_on
 from threetears.evals.analysis.cell_mean import NoCellMean, cell_mean_interval
 from threetears.evals.analysis.errors import UnstatedFigure
+from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES, cost_source_keys
 from threetears.evals.analysis.report.keys.names import NamedKind, reader_names
 from threetears.evals.analysis.report.call import (
     Caveat,
@@ -185,6 +188,8 @@ _CONTRAST = (
     "control_n_cases",
     "paired",
     "pairing_r",
+    "aa_delta",
+    "aa_luck",
 )
 
 #: A contrast family's figures.
@@ -366,6 +371,15 @@ class AspectRow(_Fact):
         description="Each arm's cases, trials and mean repeats on it (`aspects.<aspect>.depth.<arm>.<field>`), where "
         "its arms ran it to different depths."
     )
+    # Left out where the input holds no split, so an older snapshot's overview reads as it did.
+    cost_gap: list[CitedFigure] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="What each candidate's cost gap against the control is made of "
+        "(`aspects.<aspect>.cost_source.<arm>.<source>.gap_share`: candidate its own calls, inner_agent models its tools "
+        "call, external paid tools, tools the last two together). Read it before naming a cause for a cost gap; "
+        f"measure_read on {FLOOR_COST_MEASURE} holds each source's dollars and luck.",
+    )
     holds: list[str] = Field(
         description="The rows the input holds on it: readings, pairs, floors, bars, contrasts, strata, scoreboard."
     )
@@ -427,6 +441,13 @@ class LateRow(_Fact):
     criterion: str = Field(description="What was set: aspect, control, margin, floor, gate.")
     name: str | None = Field(description="Which one, where several could be.")
     set_at: CitedFigure = Field(description="When it was set (`late_criteria.<late>.set_at`).")
+    # Left out while empty, so a snapshot frozen before the input said it reads as it did.
+    aspects: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="The aspects it is late on, by id: their results came before it. On any other aspect it was set in "
+        "time, so a page never calls it late there.",
+    )
 
 
 #: What a caveat's kind is, as a row's field describes it: the kinds the input states, then the kinds its figures imply.
@@ -741,6 +762,14 @@ def campaign_overview(
             cases=cite_if(f"aspects.{aspect.id}.cases", report_input),
             repeats=cite_if(f"aspects.{aspect.id}.repeats", report_input),
             depth=_depths(report_input, aspect),
+            cost_gap=_figures(
+                (
+                    f"aspects.{aspect.id}.cost_source.{arm}.{source}.gap_share"
+                    for arm in report_input.cost_sources.get(aspect.id, {})
+                    for source in COST_SOURCE_NAMES
+                ),
+                report_input,
+            ),
             holds=_aspect_holds(report_input, aspect),
             same_cases=[
                 cite(f"overlap.{aspect.id}.{other.id}.same", report_input)
@@ -777,6 +806,7 @@ def campaign_overview(
             criterion=criterion.criterion,
             name=criterion.name,
             set_at=cite(f"late_criteria.{_late_name(criterion)}.set_at", report_input),
+            aspects=list(criterion.aspects),
         )
         for criterion in late
     ]
@@ -1060,7 +1090,9 @@ class ContrastRow(_Fact):
         description="Its delta, interval, verdict (what the delta comes to by its luck: `likely worse`), adjusted p, "
         "luck (how often two identical arms would differ this much; its key takes `|said` and `|tag`), level, "
         "materiality, why, and where the input states them, "
-        "the cases its test read, whether it paired them and the arms' correlation across them."
+        "the cases its test read, whether it paired them and the arms' correlation across them; and, where an arm was "
+        "run twice, how far its two copies read apart on the measure (aa_delta, and aa_luck where known): what a delta "
+        "of that size is worth here."
     )
 
 
@@ -1178,6 +1210,14 @@ class FigureRow(_Fact):
     derived: list[CitedFigure] = Field(
         description="The interval code derived for an overall figure that states none and is the plain mean of its "
         "target-matrix cells (overall_interval.<measure>.<arm>.*), each marked derived; empty where none is."
+    )
+    # Left out where empty: only the arm's production cost is made of anything.
+    cost_sources: list[CitedFigure] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="On the arm's production cost, what it is made of (`aspects.<aspect>.cost_source.<arm>.<source>`): "
+        "each source's dollars, its share of the gap against the control, how often luck alone would give "
+        "its gap, and any replies with a call nobody priced.",
     )
 
 
@@ -1310,6 +1350,14 @@ def _derived_overall(report_input: ReportInput, measure_key: str, arm: str) -> l
     return [cite(f"overall_interval.{measure_key}.{arm}.{field}", report_input) for field in _DERIVED_OVERALL]
 
 
+def _made_of(report_input: ReportInput, measure_key: str, aspect: str | None, arm: str) -> list[CitedFigure]:
+    """What an arm's production cost on one aspect (None: the lead) is made of; none for any other measure."""
+    on = aspect if aspect is not None else lead_aspect(report_input)
+    if measure_key != FLOOR_COST_MEASURE or on is None:
+        return []
+    return _figures(cost_source_keys(report_input, on, arm), report_input)
+
+
 def _slices_held(report_input: ReportInput, by: MeasureBy) -> bool:
     """Whether the input holds any slice of the kind a read is by (every input holds arms)."""
     held: dict[MeasureBy, bool] = {
@@ -1416,6 +1464,7 @@ def measure_read(
                 report_input,
             ),
             derived=_derived_overall(report_input, measure_key, arm) if interval_asked and aspect in overall else [],
+            cost_sources=_made_of(report_input, measure_key, aspect, arm) if by == "arm" else [],
         )
         for arm, aspect, slice_id, prefix, _stem in page
     ]
@@ -1682,20 +1731,25 @@ def _distinct(values: Iterable[str | None]) -> list[str]:
 
 
 def _late_touch(report_input: ReportInput, late: LateCriterion) -> _Touch:
-    """What a late criterion touches (the asked aspects, the control, the margined aspects, its floor's or bar's reads,
-    or the measure it names), and when it was set."""
+    """What a late criterion touches (the aspects it is late on, else the asked ones, the control, the margined aspects,
+    its floor's or bar's reads, or the measure it names), and when it was set."""
     criterion, name = late.criterion, late.name
     # Named by what it applies to, never by its key alone: two aspects' floors would otherwise read alike.
     on = " in ".join(part for part in reversed(late_subject(report_input, late)) if part) or name
-    said = f"the {criterion.replace('_', ' ')}{' on ' + on if on else ''} was set after the results"
+    some = late_on(report_input, late)
+    apart = f" on {' and '.join(some)} only" if some else ""
+    said = f"the {criterion.replace('_', ' ')}{' on ' + on if on else ''} was set after the results{apart}"
     keys = [f"late_criteria.{_late_name(late)}.set_at"]
     if criterion == "aspect":
-        return _Touch(aspects=[a.id for a in report_input.aspects if a.asked], says=said, keys=keys)
+        return _Touch(aspects=late.aspects or [a.id for a in report_input.aspects if a.asked], says=said, keys=keys)
     if criterion == "control":
-        return _Touch(arms=_distinct([_control(report_input)]), says=said, keys=keys)
+        return _Touch(arms=_distinct([_control(report_input)]), aspects=list(late.aspects), says=said, keys=keys)
     if criterion == "margin":
         margined = [
-            a.id for a in report_input.aspects if a.margin is not None or any(r.margin is not None for r in a.readings)
+            a.id
+            for a in report_input.aspects
+            if (a.margin is not None or any(r.margin is not None for r in a.readings))
+            and (not late.aspects or a.id in late.aspects)
         ]
         return _Touch(aspects=margined, says=said, keys=keys)
     if criterion == "floor":
@@ -1713,7 +1767,12 @@ def _late_touch(report_input: ReportInput, late: LateCriterion) -> _Touch:
             keys=keys,
         )
     named = next((c for c in report_input.criteria if c.id == name), None)
-    return _Touch(measures=_distinct([named.measure if named is not None else name]), says=said, keys=keys)
+    return _Touch(
+        aspects=list(late.aspects),
+        measures=_distinct([named.measure if named is not None else name]),
+        says=said,
+        keys=keys,
+    )
 
 
 def _confound_touch(report_input: ReportInput, dimension: str, says: str | None) -> _Touch:

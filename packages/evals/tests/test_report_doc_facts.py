@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -537,6 +538,184 @@ def test_a_document_citing_one_arms_cost_alone_is_no_cost_fact() -> None:
     assert not _of(_facts(_STORED_KAIRO, doc_change=one_cost, input_change=_priced), _SERVED)
 
 
+# --- what a cost gap is made of, and the clear differences the document leaves unsaid ------------------------------
+
+_UNEXPLAINED = "cost_unexplained"
+_UNSAID = "clear_difference_unsaid"
+
+#: Kairo's one aspect, whose control is September.
+_LEAD = "character adherence (v2)"
+
+
+def _split(data: dict[str, Any]) -> None:
+    """1017's cost split on the lead aspect: its tools are most of its gap on September."""
+    part = {"usd": 0.001}
+    data["cost_sources"] = {
+        _LEAD: {
+            "September": {"replies": 90, "candidate": part, "inner_agent": part, "external": part, "tools": part},
+            "1017": {
+                "replies": 90,
+                "candidate": {"usd": 0.0012, "gap_share": 0.1},
+                "inner_agent": {"usd": 0.001, "gap_share": 0.1},
+                "external": {"usd": 0.003, "gap_share": 0.8},
+                "tools": {"usd": 0.004, "gap_share": 0.9},
+            },
+        }
+    }
+
+
+def test_a_cost_gap_cited_with_nothing_it_is_made_of_is_told_what_the_input_holds() -> None:
+    """The stored Kairo document compares both candidates' costs with September's: the split says what 1017's gap is
+    made of, and is not held for qwen3.8-flash, whose gap is said to be unknown rather than left out."""
+    (fact,) = _of(_facts(_STORED_KAIRO, input_change=_split), _UNEXPLAINED)
+
+    stem = f"aspects.{_LEAD}.cost_source.1017"
+    assert fact.path == ""
+    assert fact.figures == [
+        "arm:September",
+        "arm:1017",
+        f"{stem}.tools.gap_share",
+        f"{stem}.candidate.gap_share",
+        "arm:qwen3.8-flash",
+    ]
+    assert "are 90% of the gap and its own calls 10%" in fact.fact
+    assert fact.fact.endswith("the input holds no split of it for qwen3.8-flash (A), so it is not known.")
+
+
+def test_a_document_citing_what_the_gap_is_made_of_is_no_unexplained_cost() -> None:
+    def explained(doc: dict[str, Any]) -> None:
+        doc["decision"][0]["text"] += f" Its tools are {{aspects.{_LEAD}.cost_source.1017.tools.gap_share|pct}} of it."
+
+    (fact,) = _of(_facts(_STORED_KAIRO, doc_change=explained, input_change=_split), _UNEXPLAINED)
+    assert "arm:1017" not in fact.figures, "the other candidate's gap is still unexplained"
+
+
+def test_a_cost_luck_could_easily_set_apart_is_no_gap_to_explain() -> None:
+    def level(data: dict[str, Any]) -> None:
+        _split(data)
+        costs = [held for held in data["contrasts"] if held["measure"] == "production_replicating_cost"]
+        assert len(costs) == 2, "each candidate's cost is contrasted with September's"
+        for contrast in costs:
+            contrast["luck"] = 0.4
+
+    assert not _of(_facts(_STORED_KAIRO, input_change=level), _UNEXPLAINED)
+
+
+#: An aspect planted beside Kairo's one.
+_OTHER = "queue"
+
+
+def _apart(arm: str, measure: str, delta: float, luck: float | None, aspect: str = _LEAD) -> dict[str, Any]:
+    """An exploratory contrast on September."""
+    return {
+        "arm": arm,
+        "control": "September",
+        "kind": "measure",
+        "measure": measure,
+        "aspect": aspect,
+        "verdict": "not_separated",
+        "delta": delta,
+        "luck": luck,
+    }
+
+
+def _unsaid(*contrasts: dict[str, Any], doc_change: Callable[[dict[str, Any]], None] | None = None) -> list[EditorFact]:
+    """The fact on Kairo's document recommending 1017, over the planted contrasts and a second aspect."""
+
+    def planted(data: dict[str, Any]) -> None:
+        data["exploratory"] = list(contrasts)
+        data["aspects"].append({"id": _OTHER, "asked": False, "readings": []})
+
+    return _of(
+        _facts(_STORED_KAIRO, recommends=["1017"], doc_change=doc_change, input_change=planted),
+        _UNSAID,
+    )
+
+
+def test_a_clear_difference_on_a_recommended_arm_the_document_never_mentions_is_a_fact() -> None:
+    (fact,) = _unsaid(_apart("1017", "speech_unreadable", 0.09, 0.0001), _apart("1017", "greeting_warmth", 0.1, 0.05))
+
+    assert fact.figures[0] == "arm:1017"
+    assert "`speech_unreadable`" in fact.fact and "greeting_warmth" not in fact.fact, "5% is likely, not clear"
+
+
+@pytest.mark.parametrize("said", ["key", "block", "omitted"])
+def test_a_clear_difference_the_document_cites_draws_or_leaves_out_by_name_is_no_fact(said: str) -> None:
+    def says(doc: dict[str, Any]) -> None:
+        if said == "key":
+            doc["decision"][0]["text"] += f" {{aspects.{_LEAD}.contrast.1017.speech_unreadable.delta|pts}} points."
+        elif said == "block":
+            doc["claims"][0]["evidence"][0]["query"].update(measures=["speech_unreadable"], arms=[], aspect="")
+        else:
+            doc["omitted"].append({"what": "speech_unreadable", "why": "Too few spoken replies to act on."})
+
+    assert not _unsaid(_apart("1017", "speech_unreadable", 0.09, 0.0001), doc_change=says)
+
+
+def test_a_difference_cited_on_another_aspect_is_still_unsaid_on_its_own() -> None:
+    def elsewhere(doc: dict[str, Any]) -> None:
+        doc["decision"][0]["text"] += f" {{aspects.{_OTHER}.contrast.1017.speech_unreadable.delta|pts}} points."
+
+    assert len(_unsaid(_apart("1017", "speech_unreadable", 0.09, 0.0001), doc_change=elsewhere)) == 1
+
+
+def test_differences_that_moved_alike_are_one_and_the_rest_past_three_are_counted() -> None:
+    (fact,) = _unsaid(
+        _apart("1017", "calls_three_times", -0.53, 0.0001),
+        _apart("1017", "never_topped_up", 0.53, 0.0001),
+        _apart("1017", "b", 0.2, 0.0002),
+        _apart("1017", "c", 0.3, 0.0003),
+        _apart("1017", "d", 0.4, 0.0004),
+        _apart("1017", "e", 0.5, 0.0005),
+        _apart("1017", "cost_usd", 0.5, 0.0001),
+    )
+
+    assert "`calls_three_times`" in fact.fact and "never_topped_up" not in fact.fact, "one difference, seen twice"
+    assert "cost_usd" not in fact.fact, "what it cost to measure an arm is no difference of the arm"
+    assert "`b`" in fact.fact and "`c`" in fact.fact and "`d`" not in fact.fact
+    assert fact.fact.endswith("; and 2 more.")
+
+
+def _comparing(
+    arms: list[str], measures: list[str], input_change: Callable[[dict[str, Any]], None]
+) -> list[EditorFact]:
+    """The facts on Kairo's document with page one's table comparing ``arms`` on ``measures``."""
+    doc = ReportDoc.model_validate(converted_doc(_STORED_KAIRO))
+    object.__setattr__(doc, "compare", SimpleNamespace(arms=arms, measures=measures))
+    return editor_facts(doc, _input(_STORED_KAIRO, input_change))
+
+
+def test_page_ones_table_says_which_arms_are_compared_and_what_it_draws_is_said() -> None:
+    def planted(data: dict[str, Any]) -> None:
+        data["exploratory"] = [
+            _apart("1017", "speech_unreadable", 0.09, 0.0001),
+            _apart("1017", "greeting_warmth", 0.2, 0.0001),
+            _apart("qwen3.8-flash", "speech_unreadable", 0.09, 0.0001),
+        ]
+
+    (fact,) = _of(_comparing(["1017"], ["passed", "greeting_warmth"], planted), _UNSAID)
+
+    assert fact.figures[0] == "arm:1017", "an arm the table leaves out is not compared, though the prose cites it"
+    assert "`speech_unreadable`" in fact.fact and "greeting_warmth" not in fact.fact, "the table draws it"
+
+
+def test_a_cost_page_ones_table_compares_is_a_gap_to_explain() -> None:
+    (fact,) = _of(_comparing(["1017"], ["production_replicating_cost"], _split), _UNEXPLAINED)
+    assert "compare)" in fact.fact
+
+
+def test_a_difference_said_under_its_complement_is_said_and_a_cost_is_said_by_any_key_reading_it() -> None:
+    def says(doc: dict[str, Any]) -> None:
+        doc["decision"][0]["text"] += f" {{aspects.{_LEAD}.contrast.1017.calls_three_times.delta|pts}} points."
+
+    assert not _unsaid(
+        _apart("1017", "calls_three_times", -0.53, 0.0001),
+        _apart("1017", "never_topped_up", 0.53, 0.0001),
+        _apart("1017", "production_replicating_cost", 0.001, 0.0001),
+        doc_change=says,
+    )
+
+
 def test_cost_arms_reads_which_arms_costs_a_key_compares() -> None:
     """A money figure's arm; an uplift's arm and the control it is on; a range over every arm; nothing for a rate."""
     held = _input(_STORED_KAIRO)
@@ -594,6 +773,9 @@ def test_a_confidence_that_does_not_read_high_over_open_caveats_is_no_fact(form:
 #:   two arms' costs per 1,000, a price gap), and its snapshot, converted before arms carried their pricing, states no
 #:   routing for any of them. True; whether the page says its costs' routing is unknown is the editor's. s3 compares
 #:   no costs.
+#: - cost_unexplained on the three whose snapshot has a control and whose prose compares a candidate's cost with its:
+#:   s1's split says the gap is all the arm's own calls, and Kairo's and r4's snapshots hold no split. True of each: none
+#:   says what its gap is made of.
 #: - Every document but s2 reads high, if the caveats aren't material, over caveats it leaves open (``high_over_open``,
 #:   added 2026-10-29 after a stored page printed that line above four uncleared caveats). True of each: s2 is low,
 #:   and every other one's form is high_if_immaterial; whether each high stands is the editor's.
@@ -602,14 +784,14 @@ _EXPECTED: dict[str, list[str]] = {
     "prototype2/r2-with-its-gates-read-in-each-task": [_SERVED, "high_over_open"],
     "prototype2/r2-with-one-gate": [_SERVED, "high_over_open"],
     "prototype2/r3-without-its-configs": [_SERVED, "high_over_open"],
-    "prototype2/s1": ["call_vs_dominance", "weakest_not_in_watch", _SERVED, "high_over_open"],
+    "prototype2/s1": ["call_vs_dominance", "weakest_not_in_watch", _SERVED, _UNEXPLAINED, "high_over_open"],
     "prototype2/s2": ["call_vs_dominance", _SERVED],
     "prototype2/s3": ["high_over_open"],
-    "prototype3/kairo": ["weakest_not_in_watch", _SERVED, "high_over_open"],
+    "prototype3/kairo": ["weakest_not_in_watch", _SERVED, _UNEXPLAINED, "high_over_open"],
     "prototype3/r1": [_SERVED, "high_over_open"],
     "prototype3/r2": [_SERVED, "high_over_open"],
     "prototype3/r3": [_SERVED, "high_over_open"],
-    "prototype3/r4": [_SERVED, "high_over_open"],
+    "prototype3/r4": [_SERVED, _UNEXPLAINED, "high_over_open"],
 }
 
 
@@ -644,7 +826,13 @@ def test_an_arm_the_snapshot_does_not_hold_is_written_as_the_document_wrote_it()
     facts = _facts(_KAIRO, recommends=["ghost"])
 
     # Kairo's cost comparisons raise cost_served_by whatever it recommends (the converted documents' pins say why).
-    assert [fact.kind for fact in facts] == ["call_vs_dominance", "weakest_not_in_watch", _SERVED, "high_over_open"]
+    assert [fact.kind for fact in facts] == [
+        "call_vs_dominance",
+        "weakest_not_in_watch",
+        _SERVED,
+        _UNEXPLAINED,
+        "high_over_open",
+    ]
     assert facts[0].fact.endswith("the document recommends `ghost`.")
 
 
@@ -678,12 +866,14 @@ def test_no_fact_tells_the_editor_what_to_conclude() -> None:
         *_facts(_R4, recommends=["f64"]),
         *_facts(_S1, recommends=["v2"], input_change=_unasked("billing")),
         *_facts(_EACH_TASK, doc_change=_uncite(*_UNDECIDED)),
+        *_unsaid(_apart("1017", "speech_unreadable", 0.09, 0.0001)),
     ]
     advice = ("should", "must", "ought", "consider", "needs to")
 
-    # The seven planted kinds, cost_served_by, which every one of these documents' cost comparisons raises, and
-    # high_over_open, which every one reading high over open caveats raises.
-    assert len({fact.kind for fact in facts}) == 9
+    # The seven planted kinds, cost_served_by, which every one of these documents' cost comparisons raises,
+    # cost_unexplained, which every one against a control raises, high_over_open, which every one reading high over open
+    # caveats raises, and the planted clear difference.
+    assert len({fact.kind for fact in facts}) == 11
     assert not [fact.fact for fact in facts if any(word in fact.fact.lower() for word in advice)]
 
 

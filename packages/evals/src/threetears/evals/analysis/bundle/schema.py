@@ -3216,6 +3216,43 @@ class ArmPricing(EvalDocumentModel):
     )
 
 
+class CostSourceSpend(EvalDocumentModel):
+    """What one source of an arm's production cost spent, over the replies the arm's cost per reply reads."""
+
+    usd: float | None = Field(
+        description=(
+            "Its dollars per reply, over every one of those replies: one it made no call in counts nothing. None where "
+            "it made calls and no price was observed for any of them: not known, never zero."
+        )
+    )
+    unpriced: int = Field(
+        default=0,
+        ge=0,
+        description="Replies in which it made a call no price was observed for. Above 0, `usd` is at least this much.",
+    )
+
+
+class ArmCostSources(EvalDocumentModel):
+    """What an arm's production cost per reply is made of, so a page can say why one arm costs more than another.
+
+    The three parts are means over the same replies `ArmScoreboard.reply_cost_usd` is the mean over, so they sum to it.
+    """
+
+    replies: int = Field(ge=1, description="The replies the parts, and the cost per reply, are means over.")
+    candidate: CostSourceSpend = Field(description="The arm's own model calls (the judge under test's, for a judge).")
+    inner_agent: CostSourceSpend = Field(description="The calls of the models its tools ran.")
+    external: CostSourceSpend = Field(description="The metered tools it called, such as a web search.")
+    by_case: dict[str, tuple[float, float, float]] = Field(
+        description="Each case's dollars per reply by source, in the three's order, by case id: the independent draws a "
+        "contrast of a source is read on. A call nobody priced counts nothing here, as in the source's own figure."
+    )
+
+    @property
+    def total(self) -> float:
+        """The parts' sum: the arm's cost per reply."""
+        return math.fsum(part.usd or 0.0 for part in (self.candidate, self.inner_agent, self.external))
+
+
 class ArmScoreboard(EvalDocumentModel):
     """One arm's census: how many trials it ran, lost, could use, passed and failed, and what it cost."""
 
@@ -3268,6 +3305,15 @@ class ArmScoreboard(EvalDocumentModel):
             "no row of a production role was recorded."
         ),
     )
+    # Left out of the document while unset, so an arm assembled before the field existed reads as not held.
+    cost_sources: ArmCostSources | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "What `reply_cost_usd` is made of, by who spent it. None = not held: no reply was priced, or the bundle was "
+            "assembled before the split was read; never that a source spent nothing."
+        ),
+    )
 
     @field_validator("lost", "failed")
     @classmethod
@@ -3292,6 +3338,21 @@ class ArmScoreboard(EvalDocumentModel):
         if self.passed + sum(self.failed.values()) != self.usable:
             raise ValueError(
                 f"arm {self.variant_key}: {self.passed} passed + {sum(self.failed.values())} failed != {self.usable} usable"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _the_sources_make_the_cost(self) -> ArmScoreboard:
+        """Refuse a cost split that is not of the cost beside it.
+
+        :raises ValueError: The sources do not sum to the cost per reply, or there is no cost for them to sum to.
+        """
+        if self.cost_sources is None:
+            return self
+        total = self.cost_sources.total
+        if self.reply_cost_usd is None or not math.isclose(total, self.reply_cost_usd, rel_tol=1e-9, abs_tol=1e-15):
+            raise ValueError(
+                f"arm {self.variant_key}: cost sources sum to {total}, not {self.reply_cost_usd} per reply"
             )
         return self
 
@@ -3423,6 +3484,8 @@ class AnalysisContextBundle(EvalDocumentModel):
     # Unmoved by pricing: each arm's `scoreboard[].pricing` (its price sources, providers and priced calls) is written
     # only when a production usage row was recorded, and is no part of the fingerprint whether written or not (owner
     # ruling, 2026-10-28), so a bundle over unchanged runs fingerprints as it did.
+    # Unmoved by cost sources: each arm's `scoreboard[].cost_sources` is additive and optional, a split of a cost the
+    # bundle already states, and no part of a version 2 pre-image (`_ADDED_SINCE_V2`).
     # Unmoved by case places: each trial's `case_place` (#1209) is additive and optional, read off the member runs'
     # frozen case lists, which the evidence already holds, and no part of a version 2 pre-image (`_ADDED_SINCE_V2`).
     # Nor is `case_lists_differ`, written only when those lists differ, a top-level field outside `_V2_FIELDS`.
@@ -4622,6 +4685,8 @@ _ADDED_SINCE_V2: Final[frozenset[str]] = frozenset(
     }
     # #1209: each trial's case's place in its runs' case lists (`trials[].case_place`), which only names a case.
     | {"case_place"}
+    # What each arm's cost per reply is made of (`scoreboard[].cost_sources`), which says where a cost comes from.
+    | {"cost_sources"}
 )
 
 
@@ -5054,6 +5119,7 @@ __all__ = [
     "AliasedFactors",
     "AnalysisContextBundle",
     "ArmMechanismReading",
+    "ArmCostSources",
     "ArmPricing",
     "ArmServedModel",
     "BundleInspection",
@@ -5086,6 +5152,7 @@ __all__ = [
     "JudgeIdentityLevel",
     "JudgedArm",
     "JudgedMeasure",
+    "CostSourceSpend",
     "LateCriterion",
     "LeverCoverageInput",
     "MeasureMovement",
