@@ -34,6 +34,7 @@ from typing import Any
 
 import pytest
 
+from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
 from threetears.evals.analysis import CampaignReport, campaign_report, campaign_report_html, report_html
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.report.serialize_md import report_markdown
@@ -44,7 +45,7 @@ from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock, Tabl
 from threetears.evals.kernel.chart_query import PlanChartKind
 from threetears.evals.analysis.report.figures import SHARE, UNITLESS
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.luck_words import LUCK_HEADER, RETIRED_UNDECIDED, SO_HEADER
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER, SO_HEADER
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.kernel.chart_query import ChartQuery, PlannedChart
 from threetears.evals.analysis.report.doc_page.build import build

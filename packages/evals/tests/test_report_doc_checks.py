@@ -355,22 +355,8 @@ _NEGATIVES = [
         8,
         (_set(_BODY, "It costs more, " + "whatever is asked of it, " * 5 + "today. It gains nothing."),),
     ),
-    _Negative("a retired undecided phrase", 8, (_append(_BODY, " The two cannot be told apart."),)),
-    _Negative(
-        "a retired undecided phrase around keys",
-        8,
-        (_append(_BODY, " The evidence cannot tell {arm:September} and {arm:qwen3.8-flash} apart."),),
-    ),
-    _Negative("a strength tag a writer typed", 8, (_append(_BODY, " It passes less often (Clear)."),)),
-    _Negative("a likely tag a writer typed", 8, (_append(_BODY, " It passes less often (likely)."),)),
-    _Negative("a chance tag a writer typed", 8, (_append(_BODY, " It passes less often (could be chance)."),)),
     _Negative(
         "a lead-in past its cap", 8, (_set(("decision", 0, "title"), "Why it costs more than anyone would like it to"),)
-    ),
-    _Negative(
-        "a condition that only says its caveat again",
-        8,
-        (_caveat("judge_uncalibrated", material_if="no person has checked the judge's scoring"),),
     ),
     _Negative(
         "the measure the question is decided on left out",
@@ -592,10 +578,20 @@ def test_a_condition_may_open_on_if_and_is_counted_without_it() -> None:
     assert _page_one(_caveat("judge_uncalibrated", material_if=f"Only if {clause}.")) == []
 
 
-def test_a_retired_phrase_in_the_appendix_and_one_a_key_prints_are_not_the_writer_s_fault() -> None:
-    """What was left out and Method keep the statistics' words; a key's words are code's, not the prose's."""
-    assert _page_one(_append(("method", 0, "text"), " The two cannot be told apart.")) == []
-    assert _page_one(_append(_BODY, " It reads {contrast.1017.passed.verdict}.")) == []
+@pytest.mark.parametrize(
+    "said",
+    [
+        "The two cannot be told apart.",
+        "It passes less often (clear).",
+        "Beide sind gleich gut (deutlich).",
+        "It is the same as {arm:September}, and nothing is separated.",
+    ],
+)
+def test_no_check_reads_how_a_document_words_a_difference(said: str) -> None:
+    """A host's analyst writes in the host's language, and a list of words reads one: what a sentence claims is the
+    editor's to judge, beside the luck its facts state."""
+    assert _page_one(_append(_BODY, f" {said}")) == []
+    assert _page_one(_caveat("judge_uncalibrated", material_if="no person has checked the judge's scoring")) == []
 
 
 def test_a_snapshot_with_no_control_asks_for_no_comparison() -> None:
