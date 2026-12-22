@@ -53,6 +53,13 @@ shows one.
 kept `"A.\r\n\r\n\r\nB."`. Both now close up the same way, in the run's own line breaks (`"A.\r\n\r\nB."`), streamed
 or finished.
 
+**Fixed.** `strip_written_tool_calls` cut a call from inside a line and left the spaces on both sides:
+`"Reading <call> now."` gave `"Reading  now."` on a finished reply, and, once the stream agreed with the finished
+reply (above), on a streamed one too, where the stream had hidden it. A cut
+inside a line now rejoins with one space (none when neither side had whitespace), and a cut across lines keeps the
+line breaks around it and drops the spaces beside them (`"A. <call>\nB."` gives `"A.\nB."`), in every syntax,
+DeepSeek's native block included.
+
 **Consumer note.** A host with `drop_unpromoted_written_calls` on and `WrittenToolCallMiddleware` in its agent needs
 no change: the corrective rounds and `fallback_text` now come instead of an empty reply or a bare "Sure.", and with
 `max_corrections=0` the turn ends at once on the prose and `fallback_text`. A host that reads the cut reply itself

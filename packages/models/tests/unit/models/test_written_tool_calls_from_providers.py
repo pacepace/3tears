@@ -278,6 +278,11 @@ _CUT_CASES = {
     "at the start": ("{c1}\n\nB.", "B."),
     "at the end": ("A.\n\n{c1}\n", "A."),
     "at the end, unclosed": ("A. {u1}", "A."),
+    "inside a line": ("Reading {c1} now.", "Reading now."),
+    "inside a line, DeepSeek V3.1": ("Reading {d1} now.", "Reading now."),
+    "inside a line, tool_call json": ("Reading {t1} now.", "Reading now."),
+    "inside a line, glued": ("Reading{c1}now.", "Readingnow."),
+    "before a line break": ("A. {c1}\nB.", "A.\nB."),
     "several blocks with prose between": ("A.\n\n{c1}\n\nmid.\n\n{c2}\n\nB.", "A.\n\nmid.\n\nB."),
     "crlf": ("A.\r\n{c1}\r\n{c2}\r\nB.", "A.\r\n\r\nB."),
     "crlf, blank lines kept": ("A.\r\n\r\n{c1}\r\n\r\nB.", "A.\r\n\r\nB."),
@@ -289,8 +294,20 @@ _CUT_CASES = {
 
 
 def _reply(template: str, name: str) -> str:
-    unclosed = f'<invoke name="{name}">\n<parameter name="expression">3+3'
-    return template.format(c1=_call("1+1", name), c2=_call("2+2", name), u1=unclosed)
+    blocks = {
+        "{c1}": _call("1+1", name),
+        "{c2}": _call("2+2", name),
+        "{u1}": f'<invoke name="{name}">\n<parameter name="expression">3+3',
+        # DeepSeek V3.1's native block, as scriob saw it through OpenRouter
+        "{d1}": (
+            f'<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>{name}<｜tool▁sep｜>{{"expression": "5+5"}}'
+            "<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+        ),
+        "{t1}": f'<tool_call>{{"name": "{name}", "arguments": {{"expression": "4+4"}}}}</tool_call>',
+    }
+    for slot, block in blocks.items():
+        template = template.replace(slot, block)
+    return template
 
 
 class TestTheStreamCutsAsTheWholeReplyIsCut:
@@ -311,10 +328,18 @@ class TestTheStreamCutsAsTheWholeReplyIsCut:
         finished = openai_model(ChatCompletionsWire(message={"role": "assistant", "content": reply}), **settings)
         result = await finished.bind_tools([DottedTool()]).ainvoke("hi")
 
+        # OpenRouter's invoke is collected from its stream (it has a deadline), as scriob's DeepSeek route is
+        routed = openrouter_model(ChatCompletionsWire(deltas=text_deltas(*parts)), **settings)
+        routed_result = await routed.bind_tools([DottedTool()]).ainvoke("hi")
+
         assert strip_written_tool_calls(reply) == expected
         assert "".join(_streamed_text(chunks)) == expected
         assert _text(result) == expected
-        assert bool(_summed(chunks).tool_calls) is (name == "threetears_calculator")
+        assert _text(routed_result) == expected
+        promoted = name == "threetears_calculator"
+        assert bool(_summed(chunks).tool_calls) is promoted
+        assert bool(result.tool_calls) is promoted
+        assert bool(routed_result.tool_calls) is promoted
 
 
 class TestACutCallThatCannotRunIsNamed:

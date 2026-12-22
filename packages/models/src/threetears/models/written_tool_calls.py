@@ -209,6 +209,19 @@ _BLANK_RUN_RE = re.compile(r"(\r?\n)(?:\r?\n){2,}")
 #: closing tags left behind when a model ends a bracketed call with the tag form's closers
 _STRAY_CLOSERS_RE = re.compile(r"</\s*(?:parameter|invoke|tool_use|function)\s*>", re.IGNORECASE)
 
+#: the block rules the stripper cuts by, in order, before the Hermes form, which runs to the end
+_CUT_RULES = (
+    _DS_CALLS_BLOCK_RE,
+    _DS_CALL_RE,
+    _DS_TOKEN_RE,
+    _DSML_INVOKE_RE,
+    _DSML_ANY_RE,
+    _TOOL_CALL_BLOCK_RE,
+    _INVOKE_BLOCK_RE,
+    _TOOL_USE_BLOCK_RE,
+    _FUNCTION_CALLS_TAG_RE,
+)
+
 #: The CLI's name for a tool it serves over MCP: ``mcp__<server>__<tool>``. The server name has no
 #: double underscore, so the first ``__`` after it ends the prefix.
 _MCP_PREFIX_RE = re.compile(r"^mcp__(?:[^_]|_(?!_))+__")
@@ -235,8 +248,10 @@ def strip_written_tool_calls(text: str) -> str:
     What is left is what the model said to the person, its paragraphs kept. Empty means the reply
     was a written call and nothing else, whichever syntax it was written in. A Hermes block runs to
     the end of the reply (it has no reliable end), so everything after a ``<function=`` goes, as does
-    an opening tag the reply ended inside, before its ``>``. Three or more line breaks in a row close
-    up to one blank line, in LF or CRLF as the run was written.
+    an opening tag the reply ended inside, before its ``>``. Where a cut sat inside a line, the text on
+    either side rejoins with one space (none when neither side had any); where it crossed lines, the
+    line breaks around it stay and the spaces beside them go. Three or more line breaks in a row
+    close up to one blank line, in LF or CRLF as the run was written.
 
     :param text: the model's reply text
     :ptype text: str
@@ -245,25 +260,49 @@ def strip_written_tool_calls(text: str) -> str:
     """
     if not text:
         return ""
+    # each cut leaves a mark, so the whitespace around it is judged once every block is gone
+    mark = _cut_mark(text)
     out = text
     for (start, end), _calls in reversed(_bracket_calls(text)):
-        out = out[:start] + out[end:]
-    out = _DS_CALLS_BLOCK_RE.sub("", out)
-    out = _DS_CALL_RE.sub("", out)
-    out = _DS_TOKEN_RE.sub("", out)
-    out = _DSML_INVOKE_RE.sub("", out)
-    out = _DSML_ANY_RE.sub("", out)
-    out = _TOOL_CALL_BLOCK_RE.sub("", out)
-    out = _INVOKE_BLOCK_RE.sub("", out)
-    out = _TOOL_USE_BLOCK_RE.sub("", out)
-    out = _FUNCTION_CALLS_TAG_RE.sub("", out)
+        out = out[:start] + mark + out[end:]
+    for rule in _CUT_RULES:
+        out = rule.sub(mark, out)
     opens = list(_FUNCTION_OPEN_RE.finditer(out))
     if opens:
         out = out[: opens[0].start()]
-    out = _PARAMETER_RE.sub("", out)
-    out = _STRAY_CLOSERS_RE.sub("", out)
-    out = _CUT_OFF_TAG_RE.sub("", out)
+    out = _PARAMETER_RE.sub(mark, out)
+    out = _STRAY_CLOSERS_RE.sub(mark, out)
+    out = _CUT_OFF_TAG_RE.sub(mark, out)
+    out = re.sub(r"(\s*)" + re.escape(mark) + r"(?:\s*" + re.escape(mark) + r")*(\s*)", _rejoined, out)
     return _BLANK_RUN_RE.sub(lambda run: run.group(1) * 2, out).strip()
+
+
+def _cut_mark(text: str) -> str:
+    """A character ``text`` does not hold, to mark where the stripper cut.
+
+    :param text: the model's reply text
+    :ptype text: str
+    :return: the mark: NUL, or the first private-use character ``text`` lacks
+    :rtype: str
+    """
+    return next(ch for ch in ("\x00", *map(chr, range(0xE000, 0xF900))) if ch not in text)
+
+
+def _rejoined(cut: re.Match[str]) -> str:
+    """What one cut (a run of marks and the whitespace around it) leaves between the text on its sides.
+
+    Only the whitespace outside the run counts: whitespace between two cut blocks was the markup's. Line
+    breaks there stay, so a paragraph break around a block is kept; otherwise one space, or none when
+    neither side had whitespace.
+
+    :param cut: the run, its leading and trailing whitespace as groups 1 and 2
+    :ptype cut: re.Match[str]
+    :return: the text that replaces it
+    :rtype: str
+    """
+    outside = cut.group(1) + cut.group(2)
+    breaks = "".join(re.findall(r"\r?\n", outside))
+    return breaks or (" " if outside else "")
 
 
 def _invoke_value(value: str) -> Any:

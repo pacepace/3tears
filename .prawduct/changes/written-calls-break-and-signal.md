@@ -11,8 +11,8 @@ The stream filter (`_written_tool_calls_stream.py`) let the prose before markup 
 `strip_written_tool_calls`, whose `.strip()` took the newline that separated the prose from what followed:
 `"A.\n<call>\n<call>\nB."` streamed as `"A.\nB."` and finished as `"A.\n\nB."`. It now cuts the held text as the tail
 of the prose already out, and holds trailing whitespace back until the text after it arrives, so stream and finished
-reply agree. `TestTheStreamCutsAsTheWholeReplyIsCut` (36 cases: between paragraphs, at the start, at the end, unclosed
-at the end, several blocks, three CRLF shapes; promoted and dropped; whole and per character) asserts streamed == finished ==
+reply agree. `TestTheStreamCutsAsTheWholeReplyIsCut` (56 cases: between paragraphs, at the start, at the end, unclosed
+at the end, inside a line in three syntaxes and glued, before a line break, several blocks, three CRLF shapes; promoted and dropped; whole and per character) asserts streamed == finished ==
 `strip_written_tool_calls(whole)`.
 
 With `drop_unpromoted_written_calls`, a reply that was only an unrunnable call came back empty, and one with prose
@@ -25,7 +25,9 @@ but not flagged. The middleware reads it, and at the cap answers with the reply'
 streamed, with 0 and 2 corrections, plus the echo staying unflagged.
 
 `strip_written_tool_calls` also cuts an opening tag the reply ended inside, before its `>`, which it used to leave, and
-closes up a run of three or more CRLF line breaks as it does LF ones.
+closes up a run of three or more CRLF line breaks as it does LF ones. It marks each cut and rejoins the text around it
+once every block is gone: one space inside a line, so `"Reading <call> now."` is `"Reading now."`, not
+`"Reading  now."` (scriob, DeepSeek V3.1 through OpenRouter); the line breaks across lines.
 
 ## Consumer note
 
