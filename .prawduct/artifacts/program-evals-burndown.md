@@ -41,7 +41,9 @@ would notice (#1440, #1189: runs stop splitting when an unrelated measure is dec
   evals/main.
 - One statistics certification is shared: Discodon says when its tree is final, before it certifies.
 
-## Decisions the owner owes, by the wave that needs them
+## Decisions, by the wave that needs them
+
+The owner accepted the recommendations for waves 1 to 3 on 2026-12-22 (`owner-rulings.md`). Wave 5's are still open.
 
 | Wave | Issue | Question | Recommendation |
 |---|---|---|---|

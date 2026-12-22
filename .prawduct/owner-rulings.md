@@ -5,6 +5,21 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-22 (the eval backlog burn-down, all six waves planned).** Shown the program (`program-evals-burndown.md`) and the
+plan for waves 0 and 1 (`build-plan-evals-burndown-w1.md`), and asked three things, the owner: "Yes accepted now".
+(1) Start waves 0 and 1: merge them into `evals/main` once reviewed and once Discodon has answered, and close the 12
+issues with nothing to build (#1618 only after #1447 merges, #1134 only after Discodon's report branch does). (2) Two
+quick-path behaviours stay: the function under test does not receive a case's id, stratum or world (#1224), and the
+"your runner returns nothing" refusal keeps reading the function's source, the one exception to "declaration read,
+never source" (#1216). (3) The recommendations for waves 2 and 3 in the program's decision table are accepted now. Four
+were put to the owner in full: a paid report goes on after one read action breaks, logged and named on the report, and a
+second failure of the same action ends it (#1635); a cell may reserve less than its web step's worst case where the host
+states an expected size, its last claims going unchecked if it outgrows that (#1588); an out-of-run spend row may store
+its search count, an optional core field (#1616), which the 2026-12-21 "no stored units for written-over attempts"
+ruling does not cover; and the late-question gap is fixed with one optional stored field (#926), replacing the
+2026-10-23 choice to disclose it only. *Not asked, so not granted:* wave 5 (the structure work paused 2026-11-24 and the
+re-root), any paid run, and moving a claim fingerprint before Discodon says so.
+
 **2026-12-22 (the unit suite's retry goes back).** Asked whether to restore the retry in #1558 and #1447: "Yes retry
 back in both, after confirming it does not in fact hide flaky tests. I think the opposite is true: without the retry,
 nothing logs the fact failed once and passed the second time, because models or scripts will just retry themselves or
