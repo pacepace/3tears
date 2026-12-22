@@ -137,7 +137,7 @@ from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES
 from threetears.evals.analysis.report.keys.figure import Figure
-from threetears.evals.analysis.report.keys.luck import higher_is_better
+from threetears.evals.analysis.report_margins import higher_is_better
 from threetears.evals.analysis.report.keys.names import reader_name
 from threetears.evals.analysis.report.keys.resolve import cost_arms, format_figure, resolve
 from threetears.evals.analysis.report.keys.weakest import WEAKEST_PREFIX
