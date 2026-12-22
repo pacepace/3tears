@@ -711,7 +711,7 @@ async def test_an_empty_listing_ends_on_its_own_fields_and_says_nothing_of_pagin
 
 async def test_a_complete_overview_says_all_of_it_is_shown() -> None:
     fixture, snapshots = off_loop(_seeded)
-    snapshot = snapshots[KAIRO]
+    snapshot = snapshots["r1 without its gates"]
     overview = await _call(fixture, {"action": "campaign_overview", "snapshot_id": snapshot.id})
     assert overview.structured is not None and overview.structured.get("next_offset") is None, overview.text
     assert overview.text.splitlines()[-1] == f"all {overview.structured['total']} rows shown"

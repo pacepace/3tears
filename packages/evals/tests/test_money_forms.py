@@ -764,7 +764,7 @@ def test_an_arms_key_whose_costs_are_a_cent_or_more_a_run_reads_per_1000_as_the_
     (column,) = [column for column in table.columns if column.key == "cost_per_1k"]
     assert column.header == "Cost per 1,000 replies"
     cells = [str(row["cost_per_1k"].value) for row in table.rows]
-    assert cells == [money_form([50, 60, 70, 80]).spell(50.0 + 10 * index) for index in range(len(arms))]
+    assert cells == [money_form([50, 60, 70, 80], rate=True).spell(50.0 + 10 * index) for index in range(len(arms))]
     assert cells[0] == "$50"
 
 

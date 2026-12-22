@@ -1003,7 +1003,7 @@ def test_a_page_prints_a_plan_s_level_only_where_keeping_it_is_shown_and_otherwi
 
     (family,) = once.multiple_comparisons.families
     head, lines, _ = _page_lines(once)
-    assert head == f"95% interval (adjusted for {family.family_size} comparisons)", "kept: the level is printed"
+    assert head == f"Stricter 95% interval (adjusted for {family.family_size} comparisons)", "kept: the level is printed"
     assert not _conditions(lines)
 
     (family,) = twice.multiple_comparisons.families
@@ -1011,7 +1011,7 @@ def test_a_page_prints_a_plan_s_level_only_where_keeping_it_is_shown_and_otherwi
     # An eval of one check: its pass rate is that check case for case, and the family holds it once, as the check.
     assert bases["field_accuracy"] == "t" and bases["goal_state:ok"] == "bounded" and "passed" not in bases
     head, lines, rows = _page_lines(twice)
-    assert head == "Interval", "not kept: the head prints no level"
+    assert head == "Stricter interval", "not kept: the head prints no level"
     assert not [row for row in rows if "adjusted for" in row["interval"]], "nor does any cell"
     assert _conditions(lines) == [
         f"95% (adjusted for {family.family_size} comparisons) is the level the intervals are read to hold together "
@@ -1029,13 +1029,13 @@ def test_looks_past_a_plan_or_short_counted_say_what_the_count_is_and_name_every
     (family,) = twice.multiple_comparisons.families
     level = f"95% (adjusted for {family.family_size} comparisons) is the level the intervals are read to hold together"
     head, lines, _ = _page_lines(_with_looks(twice, taken=3))
-    assert head == "Interval"
+    assert head == "Stricter interval"
     assert _conditions(lines) == [
         f"{level} over the 2 looks the design plans; the most looks any contrast behind Field accuracy and Ok check "
         "had is 3, past the plan, so it is not shown."
     ]
     head, lines, _ = _page_lines(_with_looks(twice, lower_bound=True))
-    assert head == "Interval"
+    assert head == "Stricter interval"
     assert _conditions(lines) == [
         f"{level} over the 2 looks the design plans; not every look behind Field accuracy and Ok check was counted, so "
         "more than planned may have been taken, and it is not shown."
@@ -1063,7 +1063,7 @@ def test_a_page_of_families_kept_and_not_prints_each_kept_family_s_level_in_its_
     ]
     comparisons = twice.multiple_comparisons.model_copy(update={"families": families})
     head, lines, rows = _page_lines(twice.model_copy(update={"multiple_comparisons": comparisons}))
-    assert head == "Interval"
+    assert head == "Stricter interval"
     cells = {row["reading"]: row["interval"] for row in rows}
     assert "adjusted for" not in cells["Field accuracy"] and "%" not in cells["Field accuracy"]
     assert cells["Ok check"].endswith(" at 95% (adjusted for 2 comparisons)")
@@ -1156,7 +1156,7 @@ def test_a_written_page_prints_no_level_for_a_family_of_one_where_its_plan_is_no
     )
     (family,) = bundle.multiple_comparisons.families
     assert (family.family_size, family.interval_level) == (1, 0.975)
-    assert _page_lines(bundle)[0] == "Interval", "the aspect page prints no level for this family"
+    assert _page_lines(bundle)[0] == "Stricter interval", "the aspect page prints no level for this family"
     unkept = _built(bundle, campaign)
     (written,) = unkept.contrast_families
     assert (written.family_size, written.level) == (1, "97.5%")
