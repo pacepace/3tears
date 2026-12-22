@@ -18,9 +18,16 @@ The mapping, published leaf to :class:`~threetears.models.capabilities.ModelCapa
 ``capabilities.thinking.types.adaptive.supported``         ``adaptive_reasoning``
 ``capabilities.thinking.types.disabled.supported``         ``reasoning_disable``
 ``capabilities.structured_outputs.supported``              ``structured_output``
+``max_tokens`` (the model object's own field)               ``max_output_tokens``
 ========================================================  =======================
 
-Temperature is not published, so ``accepts_temperature`` is never set here.
+Temperature is not published, so ``accepts_temperature`` is never set here. ``max_tokens`` is the Models API's
+"maximum value for the ``max_tokens`` parameter when using this model" (``anthropic.types.ModelInfo.max_tokens``),
+so it is the model's output cap.
+
+Each load also records the same facts in the family's request-facts store
+(:func:`threetears.interfaces.negotiation.publish_request_facts`, under ``anthropic``), which every chat model the
+family builds, and the evals client, read before a request.
 
 Three failure classes, handled differently on purpose:
 
@@ -63,6 +70,7 @@ from types import MappingProxyType
 from typing import Any
 from urllib.parse import quote, urlencode
 
+from threetears.interfaces.negotiation import SettingFacts, publish_request_facts
 from threetears.models.capabilities import (
     CapabilityOverride,
     get_published_capabilities,
@@ -223,7 +231,7 @@ def anthropic_published_facts(model: Mapping[str, Any]) -> CapabilityOverride:
     pure: no fetch, no registry write. only the fields the object publishes
     are set on the result, so recording it leaves every other field to the
     static entry. a model object with no ``capabilities`` key publishes
-    nothing and yields an empty result.
+    nothing but its output cap (``max_tokens``), when it carries one.
 
     :param model: one model object (``GET /v1/models/{id}`` or one ``data`` entry of ``GET /v1/models``)
     :ptype model: Mapping[str, Any]
@@ -232,9 +240,12 @@ def anthropic_published_facts(model: Mapping[str, Any]) -> CapabilityOverride:
     :raises PublishedCapabilityShapeError: when a key this function reads has a shape it cannot read
     """
     facts: dict[str, Any] = {}
+    cap = _output_cap(model)
+    if cap is not None:
+        facts["max_output_tokens"] = cap
     raw = model.get("capabilities")
     if raw is None:
-        return CapabilityOverride()
+        return CapabilityOverride(**facts)
     caps = _node(raw, "capabilities")
 
     if "effort" in caps:
@@ -265,6 +276,42 @@ def anthropic_published_facts(model: Mapping[str, Any]) -> CapabilityOverride:
         facts["structured_output"] = _supported(caps["structured_outputs"], "capabilities.structured_outputs")
 
     return CapabilityOverride(**facts)
+
+
+def _output_cap(model: Mapping[str, Any]) -> int | None:
+    """the model object's ``max_tokens``, its output cap, or ``None`` when it publishes none.
+
+    :param model: one model object
+    :ptype model: Mapping[str, Any]
+    :return: the cap
+    :rtype: int | None
+    :raises PublishedCapabilityShapeError: when ``max_tokens`` is there and is no positive count
+    """
+    cap = model.get("max_tokens")
+    if cap is None:
+        return None
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+        raise PublishedCapabilityShapeError("max_tokens", cap)
+    return cap
+
+
+def _request_facts(facts: CapabilityOverride) -> SettingFacts:
+    """the published capability facts as the request facts the family's negotiation reads.
+
+    :param facts: the published facts
+    :ptype facts: CapabilityOverride
+    :return: the same facts, every one the provider did not publish unknown
+    :rtype: SettingFacts
+    """
+    efforts = facts.reasoning_efforts
+    return SettingFacts(
+        reasoning_efforts=tuple(efforts) if efforts is not None else None,
+        reasoning_budget=facts.reasoning_budget,
+        adaptive_reasoning=facts.adaptive_reasoning,
+        reasoning_disable=facts.reasoning_disable,
+        structured_output=facts.structured_output,
+        max_output_tokens=facts.max_output_tokens,
+    )
 
 
 async def _get_json(client: HttpClient, url: str) -> Any:
@@ -315,6 +362,7 @@ def _record(facts: Mapping[str, CapabilityOverride]) -> None:
     now = time.monotonic()
     for model_id, model_facts in facts.items():
         register_published_capabilities(model_id, model_facts)
+        publish_request_facts("anthropic", model_id, _request_facts(model_facts))
     global _LOADED_AT
     with _CACHE_LOCK:
         _LOADED_AT = MappingProxyType({**_LOADED_AT, **dict.fromkeys(facts, now)})

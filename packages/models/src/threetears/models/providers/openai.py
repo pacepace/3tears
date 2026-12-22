@@ -36,8 +36,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
-import openai
+import httpx
 from langchain_core.messages import BaseMessage, convert_to_messages
 from langchain_core.prompt_values import PromptValue
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
@@ -47,7 +48,9 @@ from threetears.models.capabilities import ModelCapabilities, register_capabilit
 from threetears.models.enums import ModelStatus, ModelTier, ModelType
 from threetears.models.providers._key_errors_unretried import BODY_READ_STATUS, UnretriedRule, mark_unretried
 from threetears.models.providers._name_translation_mixin import NameTranslatingChatMixin
+from threetears.models.providers._request_negotiation import NegotiatingAuth
 from threetears.models.providers._structured_output_schema import ensure_valid_json_schema
+from threetears.observe import BuildOnce
 from threetears.models.providers._tool_call_provider_extra import (
     capture_result_extras,
     reinsert_payload_extras,
@@ -294,6 +297,77 @@ def _hooked(client: Any, hook: Any) -> Any:  # noqa: ANN401 -- an httpx or httpx
     return client
 
 
+#: The host whose models the request-facts store keys under plain ``openai``.
+_OPENAI_HOST = "api.openai.com"
+
+
+def negotiation_provider(base_url: str | None) -> str:
+    """The provider a chat model's request facts are kept under: ``openai`` for OpenAI itself, else
+    ``openai@<host>``, so two OpenAI-compatible endpoints serving one model id never share what one refused.
+
+    :param base_url: the model's API base URL, or ``None`` for OpenAI's
+    :ptype base_url: str | None
+    :return: the provider key
+    :rtype: str
+    """
+    host = urlsplit(base_url).hostname if base_url else None
+    return OPENAI_PROVIDER_NAME if host in (None, _OPENAI_HOST) else f"{OPENAI_PROVIDER_NAME}@{host}"
+
+
+#: The OpenAI SDK's own defaults for its HTTP clients (``openai._constants``), for the ``httpx`` clients the
+#: negotiation builds in their place.
+_DEFAULT_TIMEOUT = httpx.Timeout(timeout=600, connect=5.0)
+_DEFAULT_LIMITS = httpx.Limits(max_connections=1000, max_keepalive_connections=100)
+
+
+def _negotiating(client: Any, provider: str) -> Any:  # noqa: ANN401 -- an httpx or httpx2 client, per the SDK
+    """``client`` with the request negotiation as its auth flow. An ``httpx`` client with no auth of its own
+    gains it; any other (an ``httpx2`` client, or one with an auth) is sent as built.
+
+    :param client: the HTTP client the model's SDK client sends through
+    :ptype client: Any
+    :param provider: the provider the request facts are kept under
+    :ptype provider: str
+    :return: the same client
+    :rtype: Any
+    """
+    if isinstance(client, httpx.Client | httpx.AsyncClient) and client.auth is None:
+        client.auth = NegotiatingAuth(provider)
+    return client
+
+
+def _sync_client() -> httpx.Client:
+    """A sync client with the SDK's own timeout and limits."""
+    return httpx.Client(timeout=_DEFAULT_TIMEOUT, limits=_DEFAULT_LIMITS, follow_redirects=True)
+
+
+def _async_client() -> httpx.AsyncClient:
+    """An async client with the SDK's own timeout and limits."""
+    return httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT, limits=_DEFAULT_LIMITS, follow_redirects=True)
+
+
+#: The SDK's default HTTP clients with the negotiation's auth flow, one pair per provider key, shared by every
+#: model built for it as LangChain shares its own default clients: the flow reads the model off each request.
+_DEFAULT_CLIENTS: BuildOnce[str, tuple[Any, Any]] = BuildOnce()
+
+
+def _default_clients(provider: str) -> tuple[Any, Any]:
+    """The shared sync and async default clients for ``provider``, built once.
+
+    :param provider: the provider the request facts are kept under
+    :ptype provider: str
+    :return: the sync and the async client
+    :rtype: tuple[Any, Any]
+    """
+    return _DEFAULT_CLIENTS.get(
+        provider,
+        lambda: (
+            _negotiating(_sync_client(), provider),
+            _negotiating(_async_client(), provider),
+        ),
+    )
+
+
 def create_openai_chat(
     model_name: str,
     api_key: str,
@@ -339,6 +413,16 @@ def create_openai_chat(
     :ptype extra_kwargs: Any
     :return: configured ``ChatOpenAI`` (the name-translating subclass)
     :rtype: ChatOpenAI
+
+    **Request negotiation.** Every chat completions request is sent as the model takes it, through
+    the HTTP clients' auth flow (:mod:`threetears.models.request_facts`): a refused parameter
+    dropped, a forced ``tool_choice`` sent as ``auto``, an effort word moved to one the model
+    takes, the output cap lowered to the model's, and a refusal the family's reader recognises
+    answered with one resend per setting. A caller's own ``httpx`` client gains the flow unless it
+    carries an auth of its own; an ``httpx2`` client (the OpenAI SDK's own kind) is sent as built,
+    unnegotiated. Where the caller passes none, the model gets an ``httpx`` client with the flow
+    and the SDK's own timeout and connection limits, shared by every model for the same endpoint,
+    in place of LangChain's, which drops LangChain's TCP keepalive socket options for that model.
     """
     kwargs: dict[str, Any] = {
         "model": model_name,
@@ -350,15 +434,21 @@ def create_openai_chat(
     if base_url is not None:
         kwargs["base_url"] = base_url
     kwargs.update(extra_kwargs)
+    provider = negotiation_provider(base_url)
+    sync_client = kwargs.get("http_client")
+    async_client = kwargs.get("http_async_client")
     if unretried_key_errors is not None:
-        sync_client = kwargs.get("http_client")
-        async_client = kwargs.get("http_async_client")
-        if sync_client is None:
-            sync_client = openai.DefaultHttpxClient()
-        if async_client is None:
-            async_client = openai.DefaultAsyncHttpxClient()
-        kwargs["http_client"] = _hooked(sync_client, _MarkUnretried(unretried_key_errors))
-        kwargs["http_async_client"] = _hooked(async_client, _AMarkUnretried(unretried_key_errors))
+        # The rule's hook goes on the client, so a model in this mode gets clients of its own.
+        sync_client = _negotiating(_sync_client() if sync_client is None else sync_client, provider)
+        async_client = _negotiating(_async_client() if async_client is None else async_client, provider)
+        sync_client = _hooked(sync_client, _MarkUnretried(unretried_key_errors))
+        async_client = _hooked(async_client, _AMarkUnretried(unretried_key_errors))
+    else:
+        shared_sync, shared_async = _default_clients(provider)
+        sync_client = shared_sync if sync_client is None else _negotiating(sync_client, provider)
+        async_client = shared_async if async_client is None else _negotiating(async_client, provider)
+    kwargs["http_client"] = sync_client
+    kwargs["http_async_client"] = async_client
 
     model: ChatOpenAI = _NameTranslatingChatOpenAI(**kwargs)
     return model

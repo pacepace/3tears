@@ -40,6 +40,11 @@ from threetears.models.anthropic_capabilities import (
     load_all_anthropic_capabilities,
     load_anthropic_capabilities,
 )
+from threetears.models.request_facts import (
+    load_published_request_facts,
+    published_facts,
+    request_facts,
+)
 from threetears.models.capabilities import (
     CapabilityOverride,
     ModelCapabilities,
@@ -261,6 +266,9 @@ __all__ = [
     "list_provider_models",
     "load_all_anthropic_capabilities",
     "load_anthropic_capabilities",
+    "load_published_request_facts",
+    "published_facts",
+    "request_facts",
     "lookup_price",
     "match_price",
     "merge_chunks",

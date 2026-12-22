@@ -42,8 +42,10 @@ from threetears.models.enums import ModelStatus, ModelTier, ModelType
 from threetears.models.providers._key_errors_unretried import BODY_READ_STATUS, UnretriedRule, mark_unretried
 from threetears.models.providers._langchain_anthropic_internals import SdkMiddlewareChatAnthropic
 from threetears.models.providers._name_translation_mixin import NameTranslatingChatMixin
+from threetears.models.providers._request_negotiation import NegotiatingMiddleware
 from threetears.models.providers._structured_output_schema import StructuredOutputSchemaError
 from threetears.models.providers.claude_cli import create_subscription_chat, is_subscription_token
+from threetears.models.request_facts import request_facts
 
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel, LanguageModelInput
@@ -282,10 +284,25 @@ def create_anthropic_chat(
 
     Returns the :class:`_NameTranslatingChatAnthropic` subclass, not
     a vanilla ``ChatAnthropic``. Application code interacts with it
-    exactly the same way (it IS a ``ChatAnthropic``); the only
-    difference is the wire-side tool-name translation that hides
+    exactly the same way (it IS a ``ChatAnthropic``); the
+    differences are the wire-side tool-name translation that hides
     Anthropic's strict tool-name regex from the rest of the
-    codebase.
+    codebase, and the request-settings negotiation: every Messages
+    API request goes through an SDK middleware that sends the body as
+    the model takes it (what Anthropic published of the model, and
+    what its refusals taught this process: a refused parameter
+    dropped, a forced tool choice sent as ``auto``, thinking disabled
+    sent as adaptive, the output cap lowered to the model's, a thinking
+    block binding added under its beta), and answers a refusal it
+    recognises with one resend per setting
+    (:mod:`threetears.models.request_facts`).
+
+    **Output cap.** With no ``max_tokens`` from the caller,
+    ``ChatAnthropic`` falls back to 4,096 for a model it has no
+    profile of, which thinking can use up whole. A model built here
+    takes the model's published or learned cap instead
+    (:func:`~threetears.models.request_facts`), at build time when it
+    is known then and at each request once it becomes known.
 
     :param model_name: Anthropic model identifier (e.g. ``claude-sonnet-4-20250514``)
     :ptype model_name: str
@@ -309,7 +326,9 @@ def create_anthropic_chat(
     :param extra_kwargs: additional keyword arguments forwarded to ``ChatAnthropic``
     :ptype extra_kwargs: Any
     :return: configured ``ChatAnthropic`` (the name-translating subclass), or a Claude
-        **subscription**-backed model when ``api_key`` is an OAuth token (``sk-ant-oat…``).
+        **subscription**-backed model when ``api_key`` is an OAuth token (``sk-ant-oat…``). The
+        subscription route runs the Claude CLI, which builds its own requests: nothing here
+        negotiates them.
     :rtype: BaseChatModel
     :raises ValueError: when ``unretried_key_errors`` is asked of a subscription token, whose retries
         the Claude CLI makes
@@ -335,11 +354,24 @@ def create_anthropic_chat(
     }
     if cleaned_base_url is not None:
         kwargs["base_url"] = cleaned_base_url
+    negotiation = NegotiatingMiddleware()
+    kwargs["sdk_middleware"] = [negotiation]
     if unretried_key_errors is not None:
-        kwargs["sdk_middleware"] = [_KeyErrorsUnretried(unretried_key_errors)]
-    kwargs.update(extra_kwargs)
+        kwargs["sdk_middleware"].append(_KeyErrorsUnretried(unretried_key_errors))
+    capped = extra_kwargs.get("max_tokens") is not None or extra_kwargs.get("max_tokens_to_sample") is not None
+    known_cap = request_facts(ANTHROPIC_PROVIDER_NAME, model_name).max_output_tokens
+    if not capped and known_cap is not None:
+        kwargs["max_tokens"] = known_cap
+    # A caller's own middleware runs inside the negotiation, so it sees each body as it is sent.
+    callers = list(extra_kwargs.pop("sdk_middleware", None) or [])
+    kwargs["sdk_middleware"] = [*kwargs["sdk_middleware"], *callers]
+    kwargs.update({key: value for key, value in extra_kwargs.items() if not (key == "max_tokens" and value is None)})
 
     model: ChatAnthropic = _NameTranslatingChatAnthropic(**kwargs)
+    if not capped:
+        # The cap ChatAnthropic chose for a caller that named none: replaced at each request by the model's own once
+        # one is known (published after this build, or learned).
+        negotiation.default_max_tokens = model.max_tokens
     return model
 
 
@@ -348,20 +380,13 @@ def create_anthropic_chat(
 # canonical Anthropic chat models. extend with additional ids by calling
 # register_capabilities() externally at host-app boot time.
 #
-# request-settings facts (accepts_temperature .. structured_output) are filled
-# only where Anthropic's published model docs state them (the per-model
-# thinking/effort table and the structured-outputs model list, as cached
-# 2026-10-06); anything not stated stays None. the Models API
-# (threetears.models.anthropic_capabilities) is the authoritative source and
-# layers its published facts above these at runtime.
-#
-# temperature is never published by the Models API. it is False only where
-# the docs say sampling parameters were REMOVED (a 400); where the docs say
-# "allowed" it is left None, so a caller sends it and learns from a refusal
-# rather than trusting a static True that a later model rev could break.
+# no row states what a request may carry (temperature, thinking types, effort
+# words, structured outputs): those facts come from Anthropic itself, as the
+# Models API publishes them (threetears.models.load_published_request_facts)
+# or as a refusal it answers (threetears.models.request_facts), never from a
+# table kept here.
 #: a price per 1M tokens over this is the price per token
 _PER_MILLION = Decimal(1_000_000)
-_ANTHROPIC_EFFORTS_THROUGH_XHIGH = ["low", "medium", "high", "xhigh", "max"]
 _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
     "claude-opus-4-8": ModelCapabilities(
         model_name="claude-opus-4-8",
@@ -379,15 +404,6 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_openai_auto_cache=False,
         min_cacheable_tokens=1024,
         cache_ttl_seconds=300,
-        # docs: adaptive is the only on-mode, disabled accepted, budget_tokens
-        # and sampling parameters removed (400), effort low..max incl. xhigh,
-        # structured outputs supported.
-        accepts_temperature=False,
-        reasoning_efforts=list(_ANTHROPIC_EFFORTS_THROUGH_XHIGH),
-        reasoning_budget=False,
-        adaptive_reasoning=True,
-        reasoning_disable=True,
-        structured_output=True,
     ),
     "claude-sonnet-5": ModelCapabilities(
         model_name="claude-sonnet-5",
@@ -405,14 +421,6 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_openai_auto_cache=False,
         min_cacheable_tokens=1024,
         cache_ttl_seconds=300,
-        # docs: same request surface as claude-opus-4-8 (adaptive only,
-        # disabled accepted, budget and sampling removed, effort low..max).
-        accepts_temperature=False,
-        reasoning_efforts=list(_ANTHROPIC_EFFORTS_THROUGH_XHIGH),
-        reasoning_budget=False,
-        adaptive_reasoning=True,
-        reasoning_disable=True,
-        structured_output=True,
     ),
     "claude-sonnet-4-6": ModelCapabilities(
         model_name="claude-sonnet-4-6",
@@ -430,14 +438,6 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_openai_auto_cache=False,
         min_cacheable_tokens=1024,
         cache_ttl_seconds=300,
-        # docs: adaptive recommended, budget_tokens deprecated but still
-        # functional, thinking off unless asked, effort low/medium/high/max
-        # (xhigh arrived with Opus 4.7). sampling "allowed" -> left None (see
-        # above). not on the docs' structured-outputs model list -> None.
-        reasoning_efforts=["low", "medium", "high", "max"],
-        reasoning_budget=True,
-        adaptive_reasoning=True,
-        reasoning_disable=True,
     ),
     "claude-haiku-4-5-20251001": ModelCapabilities(
         model_name="claude-haiku-4-5-20251001",
@@ -455,18 +455,10 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_openai_auto_cache=False,
         min_cacheable_tokens=1024,
         cache_ttl_seconds=300,
-        # docs: thinking only via budget_tokens, no adaptive, the effort
-        # parameter errors (so [] = send none), thinking off unless asked,
-        # structured outputs supported. sampling "allowed" -> left None.
-        reasoning_efforts=[],
-        reasoning_budget=True,
-        adaptive_reasoning=False,
-        reasoning_disable=True,
-        structured_output=True,
     ),
     # the 5-5 family. prices: OpenRouter's catalogue, 2026-11-20 (https://openrouter.ai/api/v1/models),
-    # USD per 1M tokens (input/output), stored per token. temperature: refused (a 400) by the live API for
-    # every one of these, verified 2026-11-20, so False.
+    # USD per 1M tokens (input/output), stored per token. context window, output cap and vision are not verified
+    # for these ids, so None: the Models API publishes the cap.
     "claude-opus-5-5": ModelCapabilities(
         model_name="claude-opus-5-5",
         provider_name=ANTHROPIC_PROVIDER_NAME,
@@ -480,9 +472,6 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_openai_auto_cache=False,
         min_cacheable_tokens=1024,
         cache_ttl_seconds=300,
-        # the family's request surface; context window, output cap, vision and reasoning not
-        # verified for this id, so None
-        accepts_temperature=False,
         cost_per_input_token=Decimal("4") / _PER_MILLION,
         cost_per_output_token=Decimal("20") / _PER_MILLION,
     ),
@@ -499,9 +488,6 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_openai_auto_cache=False,
         min_cacheable_tokens=1024,
         cache_ttl_seconds=300,
-        # the family's request surface; context window, output cap, vision and reasoning not
-        # verified for this id, so None
-        accepts_temperature=False,
         cost_per_input_token=Decimal("2") / _PER_MILLION,
         cost_per_output_token=Decimal("10") / _PER_MILLION,
     ),
@@ -518,9 +504,6 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_openai_auto_cache=False,
         min_cacheable_tokens=1024,
         cache_ttl_seconds=300,
-        # the family's request surface; context window, output cap, vision and reasoning not
-        # verified for this id, so None
-        accepts_temperature=False,
         cost_per_input_token=Decimal("0.10") / _PER_MILLION,
         cost_per_output_token=Decimal("0.50") / _PER_MILLION,
     ),

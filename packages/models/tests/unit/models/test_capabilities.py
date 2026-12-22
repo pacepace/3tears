@@ -703,37 +703,34 @@ class TestRequestSettingsFields:
 class TestRegisteredRequestSettings:
     """the static entries carry the facts the providers' docs state, and nothing more."""
 
-    def test_the_large_and_chat_defaults_refuse_temperature_and_budgets(self) -> None:
-        """the adaptive-only Anthropic models: sampling and budget_tokens removed.
+    def test_no_anthropic_entry_states_what_a_request_may_carry(self) -> None:
+        """what an Anthropic request may carry comes from Anthropic (the Models API, or a refusal), never a row here.
 
         :return: nothing
         :rtype: None
         """
-        for model_id in (DEFAULT_LARGE_MODEL, DEFAULT_CHAT_MODEL):
-            caps = get_capabilities(model_id)
+        anthropic_ids = [
+            model_id
+            for model_id, caps in list_capabilities().items()
+            if caps.provider_name == "anthropic" and caps.model_type == ModelType.CHAT
+        ]
+        assert {DEFAULT_LARGE_MODEL, DEFAULT_CHAT_MODEL, DEFAULT_FAST_MODEL} <= set(anthropic_ids)
+        for model_id in anthropic_ids:
+            caps = get_registered_capabilities(model_id)
             assert caps is not None
-            assert caps.accepts_temperature is False
-            assert caps.reasoning_budget is False
-            assert caps.adaptive_reasoning is True
-            assert caps.reasoning_disable is True
-            assert caps.reasoning_efforts == ["low", "medium", "high", "xhigh", "max"]
-            assert caps.structured_output is True
-
-    def test_the_fast_default_takes_a_budget_and_no_effort_word(self) -> None:
-        """the budget-only Anthropic model: effort is a 400, so the list is empty.
-
-        temperature is "allowed" in the docs, which is not recorded as True:
-        only a documented removal is a static fact.
-
-        :return: nothing
-        :rtype: None
-        """
-        caps = get_capabilities(DEFAULT_FAST_MODEL)
-        assert caps is not None
-        assert caps.reasoning_efforts == []
-        assert caps.reasoning_budget is True
-        assert caps.adaptive_reasoning is False
-        assert caps.accepts_temperature is None
+            stated = {
+                name: getattr(caps, name)
+                for name in (
+                    "accepts_temperature",
+                    "reasoning_efforts",
+                    "reasoning_budget",
+                    "adaptive_reasoning",
+                    "reasoning_disable",
+                    "structured_output",
+                )
+                if getattr(caps, name) is not None
+            }
+            assert stated == {}, f"{model_id} states request facts of its own: {stated}"
 
     def test_openai_chat_models_are_not_reasoning_models(self) -> None:
         """gpt-4o takes no effort parameter and does take a strict schema.

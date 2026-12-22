@@ -67,14 +67,18 @@ from typing import TYPE_CHECKING, Any, Self
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
 from langchain_openrouter import ChatOpenRouter
+from openrouter.errors import OpenRouterError
 from pydantic import BaseModel, PrivateAttr, model_validator
 from pydantic.fields import FieldInfo
 
 from threetears.models.capabilities import ModelCapabilities, register_capabilities_batch
 from threetears.models.enums import ModelStatus, ModelTier, ModelType
 from threetears.models.errors import ModelProviderError, ModelRateLimitError
+from threetears.interfaces.negotiation import BodyNegotiation
 from threetears.models.providers._name_translation_mixin import NameTranslatingChatMixin
+from threetears.models.providers._request_negotiation import negotiation_for
 from threetears.models.providers._structured_output_schema import ensure_valid_json_schema
+from threetears.models.request_facts import log_prepared_body
 
 # The SDK classes the two declare_* functions below extend. Guarded rather than imported bare: a
 # release that moves one must fail the call that needs it, by name, not every import of the package.
@@ -447,12 +451,55 @@ class _ObservedAsyncStream:
         return getattr(self._inner, name)
 
 
+def _negotiated(kwargs: dict[str, Any]) -> tuple[BodyNegotiation | None, dict[str, Any]]:  # Any: the SDK's kwargs
+    """The negotiation of one ``chat.send`` call's keyword arguments (its body), and the arguments to send first.
+
+    :param kwargs: the call's keyword arguments, as LangChain passed them
+    :ptype kwargs: dict[str, Any]
+    :return: the negotiation (``None`` for a call that names no model) and the arguments to send
+    :rtype: tuple[BodyNegotiation | None, dict[str, Any]]
+    """
+    negotiation = negotiation_for("router", OPENROUTER_PROVIDER_NAME, kwargs)
+    if negotiation is None:
+        return None, kwargs
+    prepared = negotiation.first()
+    log_prepared_body(OPENROUTER_PROVIDER_NAME, str(kwargs.get("model")), prepared, resent=False)
+    return negotiation, prepared.body
+
+
+def _resend(negotiation: BodyNegotiation | None, refused: OpenRouterError, model: object) -> dict[str, Any] | None:
+    """The arguments to send after OpenRouter refused a call, or ``None`` to raise its error as it came.
+
+    :param negotiation: the call's negotiation
+    :ptype negotiation: BodyNegotiation | None
+    :param refused: what the SDK raised
+    :ptype refused: OpenRouterError
+    :param model: the model the call named, for the log
+    :ptype model: object
+    :return: the arguments, or ``None``
+    :rtype: dict[str, Any] | None
+    """
+    if negotiation is None:
+        return None
+    resend = negotiation.answer(refused.status_code, refused.body)
+    if resend is None:
+        return None
+    log_prepared_body(OPENROUTER_PROVIDER_NAME, str(model), resend, resent=True)
+    return resend.body
+
+
 class _ReplyObservingChat:
-    """the SDK's ``chat`` sub-client, its replies shown to the slot of the call that sent them.
+    """the SDK's ``chat`` sub-client, its replies shown to the slot of the call that sent them, and
+    each call's body sent as the model takes it.
 
     The slot is read once, when LangChain calls ``send`` / ``send_async``, and bound to what that
     send returns; a send with no slot (a call path that does not go through the model's own
-    generate or stream) passes through untouched.
+    generate or stream) is not observed. Every call goes through the request negotiation
+    (:mod:`threetears.models.request_facts`): the keyword arguments ARE the request body, so a
+    refused parameter is dropped, a forced ``tool_choice`` sent as ``auto``, and so on, and an
+    upstream refusal OpenRouter relays (or its own 404 under ``require_parameters``) is answered
+    with one resend per setting. The SDK raises a refusal before it returns a stream, so a
+    streamed call is resent the same way.
 
     :ivar _inner: the SDK's ``chat``
     """
@@ -471,7 +518,19 @@ class _ReplyObservingChat:
         :rtype: Any
         """
         slot = _CALL_REPLY.get()
-        reply = self._inner.send(*args, **kwargs)
+        negotiation, sent = (None, kwargs) if args else _negotiated(kwargs)
+        while True:
+            try:
+                reply = self._inner.send(*args, **sent)
+            except OpenRouterError as refused:
+                resend = _resend(negotiation, refused, kwargs.get("model"))
+                if resend is None:
+                    raise
+                sent = resend
+                continue
+            if negotiation is not None:
+                negotiation.served()
+            break
         if slot is None:
             return reply
         if hasattr(reply, "__next__"):
@@ -490,7 +549,19 @@ class _ReplyObservingChat:
         :rtype: Any
         """
         slot = _CALL_REPLY.get()
-        reply = await self._inner.send_async(*args, **kwargs)
+        negotiation, sent = (None, kwargs) if args else _negotiated(kwargs)
+        while True:
+            try:
+                reply = await self._inner.send_async(*args, **sent)
+            except OpenRouterError as refused:
+                resend = _resend(negotiation, refused, kwargs.get("model"))
+                if resend is None:
+                    raise
+                sent = resend
+                continue
+            if negotiation is not None:
+                negotiation.served()
+            break
         if slot is None:
             return reply
         if hasattr(reply, "__anext__"):

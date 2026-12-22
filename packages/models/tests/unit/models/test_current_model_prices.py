@@ -2,7 +2,8 @@
 
 A host prices each call from ``get_capabilities(<id>)`` (``cost_per_input_token`` / ``cost_per_output_token``);
 an id with no price records no cost at all. The prices are OpenRouter's catalogue of 2026-11-20, per 1M tokens;
-every one of these models refused a temperature on the live API that day.
+every one of these models refused a temperature on the live API that day. The OpenAI rows record that refusal; the
+Anthropic rows record no request fact at all, which comes from Anthropic itself (``threetears.models.request_facts``).
 """
 
 from __future__ import annotations
@@ -33,4 +34,4 @@ def test_each_current_model_resolves_with_its_prices_and_no_temperature(model_id
     per_input, per_output = _PRICES[model_id]
     assert caps.cost_per_input_token == Decimal(per_input) / Decimal(1_000_000)
     assert caps.cost_per_output_token == Decimal(per_output) / Decimal(1_000_000)
-    assert caps.accepts_temperature is False
+    assert caps.accepts_temperature is (None if caps.provider_name == "anthropic" else False)

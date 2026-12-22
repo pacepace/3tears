@@ -6,6 +6,46 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### models, interfaces, evals: every chat model sends what the model takes, learned from the provider
+
+**Added.** Every chat model `threetears.models` builds over HTTP (Anthropic with an API key, OpenAI and compatible
+endpoints, OpenRouter) sends each request body as the model takes it, and answers a refusal it recognises with one
+resend per setting. No model is named anywhere: the facts come from what the provider publishes and what its 400s
+say, kept per (provider, model) for the process. A forced tool call goes as `auto`, thinking disabled goes as adaptive
+on a model that cannot turn it off, a refused sampling parameter (`top_p`, `top_k`, `seed`, or any the provider names)
+is dropped, the output cap is lowered to the model's, and a replayed thinking block bound to another conversation gets
+`thinking.block_binding.prefix_mismatch_behavior: drop_block` under the `thinking-binding-controls-2026-08-01` beta (on
+OpenRouter, which has no binding parameter, the replayed reasoning is left out). This is what made every Claude
+Sonnet 5.5 and 5.6 tool turn fail.
+
+- interfaces: the negotiation moved here from `threetears.evals.negotiation`, stdlib only:
+  `threetears.interfaces.negotiation` adds `BodyNegotiation`, `PreparedBody`, `closest_effort`,
+  `request_facts`, `publish_request_facts`, `published_request_facts`, `shared_learned_settings`,
+  `LearnedSettings.forget`, the `tool_choice`, `parameter` and `thinking_binding` refusals and their readers in the
+  Anthropic, OpenAI and router shapes, and `SettingFacts.refused_parameters`, `forced_tool_choice`,
+  `thinking_binding`, `thinking_binding_beta`.
+- models: `request_facts(provider, model)` says what is known before a request is built (a forced tool call is
+  possible unless `forced_tool_choice` is `False`). `load_published_request_facts("anthropic", api_key=...)` reads the
+  Models API and `load_published_request_facts("openrouter")` OpenRouter's model list; a host calls it at startup and
+  daily. The Models API's `max_tokens` is now read as the model's `max_output_tokens`.
+- models: a Claude model built with no `max_tokens` takes the model's published or learned output cap instead of
+  `ChatAnthropic`'s 4,096 fallback, at build time and at each request once the cap is known.
+- models: the static Anthropic rows no longer state `accepts_temperature`, `reasoning_*` or `structured_output`;
+  prices and context windows stay.
+- models: an OpenAI model built with no HTTP client gets an `httpx` client with the negotiation's auth flow and the
+  SDK's timeout and limits, shared per endpoint, in place of LangChain's (LangChain's TCP keepalive socket options
+  are not applied). A caller's
+  own `httpx` client gains the flow unless it carries an auth of its own; an `httpx2` client is sent as built.
+- evals: the per-model facts table (`_DECLARED_FACTS`) is gone. The client reads the process's request facts, so a
+  tool turn refuses a setting before sending it only when the provider published or answered that the model takes
+  none. `threetears.evals.negotiation` keeps its names; `SettingFacts`, `SettingRefusal` and `RefusedSetting` grew.
+- The Claude CLI subscription route builds its own requests and is not negotiated.
+
+**Consumer note.** A host calls `threetears.models.load_published_request_facts("anthropic", api_key=key)` (and
+`"openrouter"`) at startup and daily, so the first request to a model is already sent right. A host that matched
+exhaustively on `RefusedSetting` handles `tool_choice`, `parameter` and `thinking_binding`. A host that relied on a
+Claude row's static `accepts_temperature=False` reads `request_facts` instead.
+
 ## v0.100.1 -- 2026-12-20
 
 ### core: a recreate's key work runs on a thread
