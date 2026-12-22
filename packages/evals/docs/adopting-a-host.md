@@ -2164,7 +2164,8 @@ quick path's `blind_read.html` uses:
 | `blind_read_sitting_answer` | a writer you attest | One person's answer to one item of a sitting, recorded on the read that holds it, under this action's own name for your `attests_person`. It returns the person's progress through the sitting, not a read's line |
 | `blind_read_review` | a writer | The declared reviewer model answers what it has not, priced against your out-of-run cap first, as a job; its answers enter the read only from inside that job |
 | `blind_read_close` | a writer | Every answer becomes a rating (a person's as theirs, naming the read and the caller who relayed it; a model's as an agent's), and later answers are refused. A close whose ratings were not all written (the store refused one, a 503 naming this remedy) is completed by closing again, which writes the ones missing |
-| `blind_read_get`, `blind_reads_list` | a reader | A read's line: who answered how far (each with their `sample`: random or not); once closed, the judge's checks (counts, below) and the preferences |
+| `blind_read_get` | a reader | A read's line: who answered how far (each with their `sample`: random or not); once closed, the judge's checks (counts, below), the preferences, and which of its ratings the store lacks (`ratings_stored`, `ratings_missing`), which closing again writes |
+| `blind_reads_list` | a reader | The scope's reads, oldest first, optionally one campaign's: a page of lines (`limit`, 100 unless named) and `next`, the `cursor` of the page after, None on the last. A line here does not count a closed read's stored ratings |
 
 **Several candidates in one sitting.** A pair read is the control against one candidate. For a campaign with several,
 `blind_read_sitting_create` draws one pair read per candidate (on one aspect, `read_aspect`, where its aspects ran
@@ -2627,7 +2628,10 @@ given the corpus's name, unless the stored template already gives that name to a
 seed reads on the stored template is never overwritten, only those two fields are written, and `updated_at` stays
 where it was, so no run reads the template as edited. Each template filled is reported under
 `SeedOutcome.presentation_named` with the entries written; a write your store refuses is reported under
-`SeedOutcome.presentation_fill_failed` with its reason, logged at WARNING, and tried again on the next boot. A second
+`SeedOutcome.presentation_fill_failed` with its reason, logged at WARNING, and tried again on the next boot. A name
+that cannot be given (the stored template holds no such goal check, or already gives the name to another check or
+stratum) is reported with why under `SeedOutcome.presentation_skipped`, and logged at WARNING, on every boot until the
+corpus or the stored template changes. A second
 boot writes nothing. The template write is not conditional, so a name an operator gives through `update_template`
 between the seed's read and its write can be lost, the same race two `update_template` calls have. A host pass at
 boot that fills these names through `update_template` can be dropped; `update_template` stays the seam for an
@@ -2640,8 +2644,8 @@ a stratum, leaves its `updated_at` where it was, so every run launched before it
 keeps the template's intent and its judges' criteria still read.
 `reset_definitions` runs the same pass after its writes, on
 every corpus template reading `current` after the reset (named in the call or not), so a release step's reset leaves
-no template waiting for the next boot for its names; it reports them under `DefinitionReset.presentation_named` and
-`DefinitionReset.presentation_fill_failed`, the same shapes as the seed's, and `DefinitionReset.render()` prints a
+no template waiting for the next boot for its names; it reports them under `DefinitionReset.presentation_named`,
+`DefinitionReset.presentation_fill_failed` and `DefinitionReset.presentation_skipped`, the same shapes as the seed's, and `DefinitionReset.render()` prints a
 line for each. A name holds at most `DECLARED_NAME_CHARS` characters. A
 check a run summary's or a report's line prints as `GOAL_CHECK` is one worth a declared name: declare it on the
 template (`goal_check_names`) and read it back on that line.

@@ -1096,6 +1096,8 @@ class ResultRegradeParams(EvalBaseModel):
             "fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd), and every criterion the cell "
             "lost under today's definition, with what it lost and the loss (claims_lost), graded again under the same "
             "definition; each with its web step priced on the web checks the cell stored, since it searches nothing. "
+            "`current` reads the criterion from the run's own template revision, so a change that landed as a later "
+            "revision is never applied. "
             "Reading today's fingerprints and prices makes no model "
             "call; grading them again spends, and is applied through result_regrade_claims under a "
             "max_regrade_cost_usd cap."

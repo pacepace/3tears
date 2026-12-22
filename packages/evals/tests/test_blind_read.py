@@ -1062,9 +1062,11 @@ def test_a_reference_reviewer_is_read_apart_and_its_ratings_are_never_a_person_s
         for n in range(24)
     ]
     closed = close_blind_read(_with(read, answers), results)
-    # Never a person's: an agent's rating, under the model's own id, with no relay record. That it is this read's
-    # model reviewer's is held beside the ratings, by id, and is in no rater's name.
-    assert {(r.rater, r.rater_kind, r.source) for r in closed.ratings} == {(reviewer, "agent", None)}
+    # Never a person's: an agent's rating, under the model's own id, naming the read it was given on and no one who
+    # relayed it. That it is this read's model reviewer's is held beside the ratings, by id, and is in no rater's name.
+    assert {(r.rater, r.rater_kind, r.source, r.collected_by) for r in closed.ratings} == {
+        (reviewer, "agent", f"blind_read:{read.id}", None)
+    }
     assert dict(closed.reviewed) == {rating.id: reviewer for rating in closed.ratings}
     report = closed.read.report
     assert report is not None
