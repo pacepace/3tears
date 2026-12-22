@@ -25,6 +25,7 @@ Raised out of a kind's ``invoke``, where a kind grades its output, the runner ex
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -219,11 +220,15 @@ class EntityExtractor:
         :raises ValueError: The reply is not the listing's shape, or an entity's fields are not exactly the declared
             ones.
         """
-        listed_as = _MarkedListing if self.mark_declined else _Listing
-        listing = listed_as.model_validate(extract_json(content))
+        reply = extract_json(content)
+        entities: Sequence[_ListedEntity] = (
+            _MarkedListing.model_validate(reply).entities
+            if self.mark_declined
+            else _Listing.model_validate(reply).entities
+        )
         declared = set(self.fields)
         named: list[NamedEntity] = []
-        for entity in listing.entities:
+        for entity in entities:
             if set(entity.fields) != declared:
                 raise ValueError(
                     f"a listed entity gave the fields {sorted(entity.fields)}, and the extractor asked for "
