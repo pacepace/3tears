@@ -36,6 +36,27 @@ that breaks it.
   call. The rest fold, most important first.
 - **Uncorrected:** the figure is per comparison. The one line says that among many comparisons a few look unlikely by luck alone.
 
+## Contract between the chunks (2026-12-22, fixed before they were built side by side)
+
+Names every chunk builds against; the agent's design unless marked. A chunk that finds one wrong says so, and does not quietly build another.
+
+- **Words** (`analysis/report/luck_words.py`, built): bands, tag, share, verdict, the one explaining line, and `RETIRED_UNDECIDED`.
+- **Figure-key filters** (chunk 02): on a key ending `.luck`, `|said` prints "6% of the time", `|tag` "likely", `|band` is not offered. A key
+  `...contrast.<arm>.<measure>.verdict` prints the luck verdict's words where the contrast holds a luck.
+- **`ReportDoc.compare`** (chunk 03): `{arms: [1-2 arm ids], measures: [1-2 measure keys]}`, what page one's table compares with the control. Code draws the
+  table: one row per aspect, arm and measure; columns the aspect, the control's value, the arm's value, "Luck alone would do this", "So". The owner's
+  specimen shows pass rates; a second measure (cost, where the headline rests on it) is the agent's addition.
+- **`ReportDoc.also_tested`** (chunk 03): one line on the arms page one's table leaves out; null for none.
+- **Decision slots** (chunk 03): the vocabulary gains `what_explains_it` ("What explains it", or the analyst's own lead-in through the entry's
+  optional `title`, "Why it costs more"), `in_its_favour`, `against_it`. Page one shows at most four entries, each short (a cap on the rendered text).
+- **Headline**: at most 90 characters as rendered. **Lede**: optional, one sentence.
+- **Caveats** (chunk 03): code ranks them; at most two on page one under "Before relying on this", the rest folded under their count, in rank order.
+- **Arm names**: prose names an arm by its name alone; the letter tag stays in tables and charts, where it is looked up.
+- **Cost by source** (chunk 04): `cost_sources` on the report input, per aspect and arm: `{candidate, inner_agent, external}` in dollars per reply, with
+  coverage; keys `aspects.<aspect>.cost_source.<arm>.<source>`; the reader names are "its own calls", "models its tools call", "paid tools".
+- **Editor facts** (chunk 04): `clear_difference_unsaid` (a clear exploratory difference on a compared arm the page neither cites nor omits with a reason)
+  and `cost_unexplained` (a cost gap the page cites with no source named).
+
 ## Chunks
 
 ### Chunk 01: The luck figure, and every comparison on each aspect
@@ -46,7 +67,7 @@ that breaks it.
 
 ### Chunk 02: The page says it
 - The bands' words, tags and the one-line explanation in code, printed by the blocks and tables of a written report in place of "cannot tell apart" and
-  "not separated". The code-only campaign page follows, since a reader meets both.
+  "not separated". The code-only campaign page is chunk 07, after the live rewrite: a reader meets both, but the rewrite does not wait on it.
 - Done when: no block of round B's report prints either phrase, and each verdict cell agrees with its luck.
 
 ### Chunk 03: Page one
@@ -63,8 +84,19 @@ that breaks it.
   `exploratory` for clear differences on both sides before drafting, and say what explains a cost gap before naming a host. The editor scores both. A ledger entry.
 - Done when: no instruction still asks for "cannot tell apart", and the skill's tests hold the new rules.
 
+### Chunk 05b: The appendix reads as a record, not a dump
+- The full-results half of a written page: every table folded under a one-line summary, rows that are zero or alike in every arm gathered in one line, the
+  luck beside each comparison, and settings printed as a person would say them, never raw JSON.
+- Done when: round B's appendix opens as a short list of folds, and nothing the input holds is dropped.
+
 ### Chunk 06: One live rewrite of round B's report
 - Discodon's owner approved one, at a $10 cap. Graded against the specimen.
+
+### Chunk 07: The code-only campaign page says it too
+- `report/campaign/` and `report/aspect/` print the luck words where a comparison holds its per-case values.
+- Done when: a campaign with no written report prints neither retired phrase where a luck is held.
+
+partition: chunks 02, 03, 04, 05 and 05b in parallel, one worktree each, off this commit; the main session integrates here; 06 waits on all, 07 follows it.
 
 ## Status
 - **Chunk 01 built.** On round B's stored bundle the input reads: Haiku 0.003% (arrival) and 0.03% (queue); 1214 100%, 5.5% and 16.7% on character, arrival and
