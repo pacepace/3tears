@@ -5301,6 +5301,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.analysis.DescriptiveContrast": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.analysis.DesignArm": {
       "kind": "model",
       "signature": "",

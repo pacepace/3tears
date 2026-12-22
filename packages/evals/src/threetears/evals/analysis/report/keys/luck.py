@@ -156,7 +156,7 @@ def gap_contrast(
     lead = read_on == lead_aspect(report_input)
     held = [
         contrast
-        for contrast in (*report_input.contrasts, *report_input.exploratory)
+        for contrast in report_input.every_contrast
         if (contrast.arm, contrast.measure) == (candidate, measure)
         and kind in (None, contrast.kind)
         and contrast.control in (None, control.id)

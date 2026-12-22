@@ -244,10 +244,10 @@ def _example_input() -> ReportInput:
                     },
                     "fast.v2": {
                         "replies": 895,
-                        "candidate": {"usd": 0.001777, "gap_share": 0.065, "luck": 0.41},
-                        "inner_agent": {"usd": 0.00015, "gap_share": 0.187, "luck": 0.012},
-                        "external": {"usd": 0.0005, "gap_share": 0.748, "luck": 0.0004},
-                        "tools": {"usd": 0.00065, "gap_share": 0.935, "luck": 0.0002},
+                        "candidate": {"usd": 0.001777, "change": 0.000035, "gap_share": 0.065, "luck": 0.41},
+                        "inner_agent": {"usd": 0.00015, "change": 0.0001, "gap_share": 0.187, "luck": 0.012},
+                        "external": {"usd": 0.0005, "change": 0.0004, "gap_share": 0.748, "luck": 0.0004},
+                        "tools": {"usd": 0.00065, "change": 0.0005, "gap_share": 0.935, "luck": 0.0002},
                     },
                 }
             },
