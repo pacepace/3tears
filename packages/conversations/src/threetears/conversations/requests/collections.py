@@ -107,6 +107,24 @@ DELIVERIES_TABLE: Final[str] = "conversation_request_deliveries"
 PENDING_DEDUPE_INDEX: Final[str] = "uq_conv_requests_pending_dedupe"
 
 
+def _refused_by(exc: asyncpg.UniqueViolationError, index: str) -> bool:
+    """whether a unique violation is ``index`` refusing the row.
+
+    Postgres names the index in ``constraint_name``; YugabyteDB raises the violation without it, and its message names
+    the index, quoted, as Postgres's does.
+
+    :param exc: the violation
+    :ptype exc: asyncpg.UniqueViolationError
+    :param index: the unique index's name
+    :ptype index: str
+    :return: ``True`` only for a refusal by ``index``
+    :rtype: bool
+    """
+    if exc.constraint_name is not None:
+        return bool(exc.constraint_name == index)
+    return f'"{index}"' in str(exc)
+
+
 class _RequestRow(BaseEntity):
     """one ``conversation_requests`` row; read through :meth:`BaseEntity.to_dict`."""
 
@@ -647,7 +665,7 @@ class CollectionRequestStore:
                 async with CallerTransaction(conn):
                     await self._write_new(request, deliveries, conn=conn)
         except asyncpg.UniqueViolationError as exc:
-            if exc.constraint_name != PENDING_DEDUPE_INDEX or request.dedupe_key is None:
+            if not _refused_by(exc, PENDING_DEDUPE_INDEX) or request.dedupe_key is None:
                 raise
             existing = await self.pending_with_key(request.customer_id, request.dedupe_key, conn=conn)
             raise DuplicatePendingError(
