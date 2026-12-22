@@ -530,9 +530,9 @@ class TestAStoredReasonIsNeverReworded:
         analysis's readings (test_campaign_readings holds the stored words); a page says it in the glossary's
         sentence (owner ruling), the arms as stored."""
         stored = "its interval reaches zero, so v2 and production are not separated"
-        assert reason_words(stored) == "its interval reaches zero, so the evidence cannot tell v2 and production apart"
+        assert reason_words(stored) == "its interval reaches zero, so the evidence leaves v2 and production undecided"
         assert reason_words(f"{stored}; more") == (
-            "its interval reaches zero, so the evidence cannot tell v2 and production apart; more"
+            "its interval reaches zero, so the evidence leaves v2 and production undecided; more"
         )
 
     def test_any_other_reason_reads_as_stored(self) -> None:

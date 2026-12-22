@@ -40,7 +40,7 @@ from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.html_parts import KIT_JS, check_header_links, escape, table_html
 from threetears.evals.analysis.report.model import TableCell, TableColumn
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.style import CANNOT_TELL_APART, CHECK_LINK_TITLE
+from threetears.evals.analysis.style import UNDECIDED_TERM, CHECK_LINK_TITLE
 from threetears.evals.kernel.report_doc import ReportDoc
 
 from packages.evals.tests.campaign_page_support import kairo_page
@@ -547,23 +547,23 @@ def test_the_undecided_reading_is_linked_once_inline_else_after_the_line() -> No
     """The verdict line links the undecided reading in its sentence form where that form stands whole in one piece of
     the line; where it does not (cut by the bold, or longer than the form allows), the line links the term after its
     words, so it is never left unlinked."""
-    bracketed = "(cannot tell apart)</a>"
+    bracketed = "(undecided)</a>"
     inline = _verdict_line(
         _lead(
-            "Pass rate: the evidence cannot tell v2 and production apart. Of 3.",
-            ["Pass rate: the evidence cannot tell v2 and production apart"],
-            CANNOT_TELL_APART,
+            "Pass rate: the evidence leaves v2 and production undecided. Of 3.",
+            ["Pass rate: the evidence leaves v2 and production undecided"],
+            UNDECIDED_TERM,
         )
     )
-    assert re.findall(r"<a\b[^>]*>(.*?)</a>", inline) == ["cannot tell v2 and production apart"], inline
+    assert re.findall(r"<a\b[^>]*>(.*?)</a>", inline) == ["leaves v2 and production undecided"], inline
     cut = _verdict_line(
         _lead(
-            "Pass rate: the evidence cannot tell v2 and production apart. Of 3.",
-            ["Pass rate: the evidence cannot tell v2"],
-            CANNOT_TELL_APART,
+            "Pass rate: the evidence leaves v2 and production undecided. Of 3.",
+            ["Pass rate: the evidence leaves v2"],
+            UNDECIDED_TERM,
         )
     )
-    long = _verdict_line(_lead(f"The evidence cannot tell {'v2, ' * 50}and production apart.", [], CANNOT_TELL_APART))
+    long = _verdict_line(_lead(f"The evidence leaves {'v2, ' * 50}and production undecided.", [], UNDECIDED_TERM))
     for line in (cut, long):
         assert line.endswith(bracketed) and len(re.findall(r"<a\b", line)) == 1, line
 
@@ -587,15 +587,15 @@ def test_the_campaign_lead_sets_its_decisions_in_bold_in_its_rows_and_pairs_form
     )
     assert bold[:2] == [
         "Pass rate on billing: v2 against production shown worse",
-        "Pass rate on billing: v3 against production unclear",
+        "Pass rate on billing: v3 is 5 points lower than production, no sign of a difference",
     ]
-    assert len(bold) == 9 and "Of 20 cases each, production passed 18 and v2 6." in regular, (bold, regular)
+    assert len(bold) == 9 and ": luck alone would do this almost always" in regular, (bold, regular)
     pairs = s2_choice()
     bold, regular = _bold_and_regular(
         campaign_report_html(build_campaign_report(pairs.campaign, pairs.readings, pairs.reports))
     )
     assert bold == [
-        "The evidence cannot tell alpha and beta apart, alpha ahead of gamma, the evidence cannot tell beta and gamma apart"
+        "The evidence leaves alpha and beta undecided, alpha ahead of gamma, the evidence leaves beta and gamma undecided"
     ], bold
     assert regular.strip() == ".", regular
 

@@ -218,6 +218,7 @@ _NUMBERS_MODULES = frozenset(
         "cell_mean",
         "cells",
         "checks",
+        "comparison_luck",
         "completeness",
         "confusion",
         "contention",

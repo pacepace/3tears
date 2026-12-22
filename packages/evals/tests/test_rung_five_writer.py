@@ -209,7 +209,7 @@ def test_the_shipped_recordings_replay_with_no_key_and_print_the_preference_and_
     # Re-pinned 2026-12-10, the judge recorded again when the shipped rubric renamed item 1 (its prompts moved): from
     # 68 · 32 · 26 to 98, 5 of 7, a lean of 18 points, 33 cases and $0.041, to 62 · 38 · 26 to 93, void, 4 of 7, a
     # lean of 23 points, no count and $0.14.
-    assert "| lead-first | every pair | cannot tell apart (void) | 62 | 38 | 26 to 93 |" in lines
+    assert "| lead-first | every pair | undecided (void) | 62 | 38 | 26 to 93 |" in lines
     assert "| lead-first | 57% (4 of 7) | 23 | 0 | — | $0.14 of $1.95 |" in lines
     assert "not separated" not in printed
     (promotion,) = [line for line in lines if line.startswith("promotion of lead-first: ")]

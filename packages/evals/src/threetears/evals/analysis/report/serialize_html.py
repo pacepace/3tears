@@ -100,8 +100,9 @@ from threetears.evals.analysis.report.html_parts import (
 from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.serialize_md import trial_summary, world_count
 from threetears.evals.analysis.style import (
-    CANNOT_TELL_APART,
-    CANNOT_TELL_APART_PHRASE,
+    LUCK_TERM,
+    UNDECIDED_TERM,
+    UNDECIDED_PHRASE,
     EVIDENCE_TERM,
     GLOSSARY,
     check_definition,
@@ -261,9 +262,9 @@ def _first_uses(markup: str, report: Report | CampaignReport, names: Sequence[st
     # A link's title names its term: a check's name carries one title for every check, so it is read off the link.
     by_definition = {GLOSSARY[term]: term for term in terms}
     pending = {
-        # The undecided reading is linked in its sentence form too: ``cannot tell v2 and v1 apart``.
-        term: CANNOT_TELL_APART_PHRASE
-        if term == CANNOT_TELL_APART
+        # The undecided reading is linked in its sentence form too: ``leaves v2 and v1 undecided``.
+        term: UNDECIDED_PHRASE
+        if term == UNDECIDED_TERM
         else re.compile(rf"(?<![\w-]){re.escape(escape(term))}(?![\w-])", re.IGNORECASE)
         for term in terms
     }
@@ -278,14 +279,14 @@ def _first_uses(markup: str, report: Report | CampaignReport, names: Sequence[st
                     held = {
                         term: pattern
                         for term, pattern in pending.items()
-                        if term == CANNOT_TELL_APART or term not in GLOSSARY
+                        if term == UNDECIDED_TERM or term not in GLOSSARY
                     }
                     token = _linked_once(token, held, named)
                     # A term linked here is pending no longer.
                     for term in [
                         term
                         for term in pending
-                        if (term == CANNOT_TELL_APART or term not in GLOSSARY) and term not in held
+                        if (term == UNDECIDED_TERM or term not in GLOSSARY) and term not in held
                     ]:
                         pending.pop(term)
                 else:
@@ -687,8 +688,9 @@ def _disclosure(block: DisclosureBlock) -> str:
 #: The terms a verdict line links where its own words say them, rather than after its words: the undecided reading in
 #: its sentence form, and the graded evidence a line leading on a contrast the bet read states.
 _LINKED_IN_PLACE: dict[str, re.Pattern[str]] = {
-    CANNOT_TELL_APART: CANNOT_TELL_APART_PHRASE,
+    UNDECIDED_TERM: UNDECIDED_PHRASE,
     EVIDENCE_TERM: re.compile(r"\bevidence\b"),
+    LUCK_TERM: re.compile(r"\bluck\b"),
 }
 
 

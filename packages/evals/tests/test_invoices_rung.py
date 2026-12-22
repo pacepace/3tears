@@ -268,7 +268,8 @@ async def test_3c_its_page_leads_on_its_question_s_measure_with_the_guardrail_v2
     assert not [line for line in lines if line.startswith("On classify, the evidence cannot tell a drop")]
     assert module.invoices.margin is None and result.margin is None
     assert (
-        "| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | -1 to +26 | — | cannot tell apart |"
+        "| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | 2% of the time | likely better | +6 to +27 "
+        "| -1 to +26 | — | No call |"
     ) in lines
     assert "no worse than the margin" not in "\n".join(lines)
 

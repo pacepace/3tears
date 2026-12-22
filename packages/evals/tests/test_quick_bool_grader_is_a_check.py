@@ -166,7 +166,7 @@ async def test_one_arm_of_two_that_raised_on_every_case_is_named_and_compared_wi
     assert first.startswith(f"one: Exploratory: {silent} failed on all {cases} cases, so no answer was graded: ")
     assert first.endswith(f". Nothing is compared with {silent}.")
     # Never a pass share compared with an arm that answered nothing, nor a count of cases "ran" beside it.
-    assert "often" not in first and "ran " not in first and "cannot tell" not in first
+    assert "often" not in first and "ran " not in first and "undecided" not in first and "luck alone" not in first
 
 
 async def test_two_arms_whose_runners_raised_on_every_case_each_say_so_and_compare_nothing() -> None:

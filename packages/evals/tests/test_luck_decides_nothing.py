@@ -24,6 +24,7 @@ _ANALYSIS = "packages/evals/src/threetears/evals/analysis/"
 #: The modules that read luck, each with what it does with it.
 _READERS = {
     "threetears/evals/analysis/aa_check.py": "states how often luck would part two identical arms, beside the check",
+    "threetears/evals/analysis/comparison_luck.py": "reads a stored comparison's luck, for the report input and code's page",
     "threetears/evals/analysis/report_input_build.py": "carries each contrast's luck to the report's analyst",
     "threetears/evals/analysis/report/luck_words.py": "says it in words",
 }

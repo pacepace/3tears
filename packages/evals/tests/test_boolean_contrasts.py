@@ -235,7 +235,8 @@ def test_the_report_states_the_boolean_s_contrast_in_points_of_a_share(bundle: A
     ]
     (stats,) = [row for row in folded.values() if row["reading"] == "Top up never"]
 
-    assert isinstance(row["interval"], str) and row["interval"].endswith(" pts")
+    assert isinstance(row["range"], str) and row["range"].endswith(" pts")
+    assert isinstance(stats["interval"], str) and stats["interval"].endswith(" pts")
     assert stats["control_mean"] == pytest.approx(100 * sum(_CONTROL_TRUE) / (K * len(_CONTROL_TRUE)))
 
 

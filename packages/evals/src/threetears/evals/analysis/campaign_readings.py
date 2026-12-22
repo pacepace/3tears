@@ -20,7 +20,7 @@ The sections below are a change's; a choice's pairs are read by the same step-do
 as one family at the campaign's α, separately for gains and for drops: a gain is the change tested against zero, a
 drop the change tested against the aspect's margin. **The question's type decides the margin**: a question asked with
 no margin is a superiority question, its drop tested against zero as its gain is, so its row reads shown better, shown
-worse or neither (the page says the evidence cannot tell them apart); a question with a margin is a non-inferiority
+worse or neither (the page then says how likely luck is, or that they are undecided); a question with a margin is a non-inferiority
 question, its drop tested against the margin its author declared; an aspect asked nothing (every reading a lead) with
 no margin tests no drop. Each direction's claims are one-sided, read off a two-sided
 interval, so each errs at most α/2 and the gains and drops together at most α, per candidate. **There is no error

@@ -56,9 +56,13 @@ def _on_one_step(sizes: Sequence[float]) -> list[int] | None:
 
 
 def _in_steps(values: Sequence[float]) -> tuple[list[int], int] | None:
-    """Values as whole numbers of one shared step and how many steps make one, or None where they share none."""
+    """Values as whole numbers of one shared step and how many steps make one, or None where they share none.
+
+    A step is near enough by the size of the values, never by a fixed amount: a cost under a billionth of a dollar would
+    otherwise read as no step at all, and its range as nothing."""
     steps = [Fraction(value).limit_denominator(_LUCK_STEPS) for value in values]
-    if any(abs(float(step) - value) > 1e-9 * max(1.0, abs(value)) for step, value in zip(steps, values)):
+    near = 1e-9 * max((abs(value) for value in values), default=0.0)
+    if any(abs(float(step) - value) > near for step, value in zip(steps, values)):
         return None
     shared = math.lcm(*(step.denominator for step in steps))
     return [int(step * shared) for step in steps], shared

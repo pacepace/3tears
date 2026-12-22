@@ -260,8 +260,7 @@ class Verdict(EvalDocumentModel):
 
     The source of truth for every verdict the report prints: the contrasts table's ``verdict`` cell and the
     guardrails table's ``decision`` cell are each a verdict's :attr:`words`, rendered from it, never the reverse; an
-    undecided contrast's cell in its short form (:data:`~threetears.evals.analysis.style.CANNOT_TELL_APART`), since
-    its row names both arms.
+    contrast's cell in its short form (``likely worse``), since its row names both arms and has a column for its luck.
     """
 
     kind: VerdictKind = Field(description="A contrast against the control, a bar on one cell, or a guardrail.")
@@ -302,6 +301,16 @@ class Verdict(EvalDocumentModel):
     )
     interval_level: float | None = Field(default=None, description="The interval's level, 0 to 1.")
     p_adjusted: float | None = Field(default=None, description="A contrast's Holm-adjusted p; None otherwise.")
+    luck: float | None = Field(
+        default=None,
+        ge=0,
+        le=1,
+        description=(
+            "How often luck alone would give two identical arms a contrast's difference, 0 to 1: what `words` says an "
+            "undecided contrast by, never what `outcome` was decided on. None where the arms were not paired case by "
+            "case, or ran too different numbers of repeats, and for a bar or guardrail."
+        ),
+    )
     value: float | None = Field(default=None, description="A bar's cell value; None otherwise.")
     threshold: float | None = Field(default=None, description="A bar's threshold; None otherwise.")
     margin: float | None = Field(

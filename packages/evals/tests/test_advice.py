@@ -163,7 +163,7 @@ def test_a_level_arm_keeps_the_control_and_never_says_there_is_not_enough_to_say
     result = asyncio.run(_eval(_HALF, level, "level", question=_QUESTION).run(store=":memory:"))
     first, second = result.render().splitlines()[:2]
     assert first == "level: Advice: keep v1."
-    assert second == "level: The evidence cannot tell v2 and v1 apart on any reading the question asks."
+    assert second == "level: The evidence leaves v2 and v1 undecided on any reading the question asks."
     assert "not enough" not in result.render()
 
 
@@ -204,8 +204,8 @@ def test_a_gate_reads_its_advice_against_its_margin_and_says_the_one_caveat() ->
     first, second = result.render().splitlines()[:2]
     assert first == "gate: Advice: switch to v2. At worst it is 10 points behind v1, past the 5 points you allow."
     # The arms read alike on the measure the bet reads, and the margin settles nothing: a switch the bet advises is
-    # no proof, so the line after the advice says the evidence cannot tell them apart, never that one leads.
-    assert second == "gate: The evidence cannot tell v2 and v1 apart on any reading the question asks."
+    # no proof, so the line after the advice says the evidence leaves them undecided, never that one leads.
+    assert second == "gate: The evidence leaves v2 and v1 undecided on any reading the question asks."
 
 
 def test_the_gate_stays_on_the_proof_whatever_the_advice_says() -> None:

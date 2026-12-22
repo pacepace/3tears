@@ -178,7 +178,7 @@ from threetears.evals.analysis.report.charts import (
 )
 from threetears.evals.analysis.report.md_parts import escaped, markdown_table, table_lines
 from threetears.evals.analysis.stats import PROJECTION_CASE_CAP, bet_order
-from threetears.evals.analysis.style import CANNOT_TELL_APART
+from threetears.evals.analysis.style import UNDECIDED_TERM
 from threetears.evals.kernel.capped_completion import PROMPT_FRAMING_TOKENS, prompt_token_bound, refresh_prices
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.eval_file import beside_eval_file
@@ -1817,8 +1817,8 @@ class WriterEval:
 
 def _pairwise_reads(verdict: Verdict) -> str:
     """What a pairwise verdict reads, as its cell prints it: its outcome, too few cases beside it when it was read on
-    fewer cases than a rate needs; the undecided outcome in the glossary's words, ``cannot tell apart``."""
-    outcome = CANNOT_TELL_APART if verdict.outcome == "not_separated" else verdict.outcome.replace("_", " ")
+    fewer cases than a rate needs; the undecided outcome in the glossary's words, ``undecided``."""
+    outcome = UNDECIDED_TERM if verdict.outcome == "not_separated" else verdict.outcome.replace("_", " ")
     if verdict.reason == "too_few_cases":
         return f"{outcome} (too few cases)"
     # An untested reading names why, in the one sentence its row has.

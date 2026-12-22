@@ -114,7 +114,9 @@ A change of two aspects, one regressing past its floor and one improving, with n
 
 production vs v2 · billing, tone
 
-**Pass rate on billing: v2 against production shown worse. Of 20 cases each, production passed 18 and v2 6. The interval puts v2 between 19 and 86 points worse. Pass rate on tone: v2 against production shown better. Of 20 cases each, production passed 10 and v2 18. The interval puts v2 between 4 and 66 points better.**
+**Pass rate on billing: v2 against production shown worse. v2 is 60 points lower. The stricter test calls it; luck alone would do this under 0.1% of the time. Pass rate on tone: v2 against production shown better. v2 is 40 points higher. The stricter test calls it; luck alone would do this 0.8% of the time.**
+
+How to read this: “luck” is how often two identical versions would differ this much. Under 1% is clear, 1–10% is likely, and over 10% could easily be chance.
 
 **Adopting v2 overrides the 10-point floor it breaks on billing.**
 ```
@@ -142,9 +144,9 @@ three candidates on three aspects, one aspect where the control passes nothing:
 
 | Aspect | Cases | ▸ production · pass rate | v2 · pass rate vs production | v3 · pass rate vs production | v4 · pass rate vs production |
 |---|---|---|---|---|---|
-| billing | 20 | 90% (18 of 20 cases) | 30% · -60 pts (shown worse) | 85% · -5 pts (unclear) | 95% · +5 pts (unclear) |
-| tone | 20 | 50% (10 of 20 cases) | 90% · +40 pts (shown better; floor unclear) | 50% · 0 pts (unclear) | 40% · -10 pts (unclear; floor broken) |
-| refunds | 20 | 0% (0 of 20 cases; cannot show a drop) | 25% · +25 pts (no worse than the margin) | 0% · 0 pts (unclear) | 10% · +10 pts (unclear) |
+| billing | 20 | 90% (18 of 20 cases) | 30% · -60 pts (shown worse (luck under 0.1%)) | 85% · -5 pts (no sign of a difference (luck 100%); unclear against the margin) | 95% · +5 pts (no sign of a difference (luck 100%); unclear against the margin) |
+| tone | 20 | 50% (10 of 20 cases) | 90% · +40 pts (shown better (luck 0.8%); floor unclear) | 50% · 0 pts (unclear, no luck figure) | 40% · -10 pts (no sign of a difference (luck 50%); unclear against the margin; floor broken) |
+| refunds | 20 | 0% (0 of 20 cases; cannot show a drop) | 25% · +25 pts (no worse than the margin (luck 6%)) | 0% · 0 pts (no sign of a difference (luck 100%); unclear against the margin) | 10% · +10 pts (no sign of a difference (luck 50%); unclear against the margin) |
 | All aspects (equal weight) | — | 47% (mean of the aspects above, each weighted equally) | 48% · +2 pts | 45% · -2 pts | 48% · +2 pts |
 ```
 
@@ -167,13 +169,23 @@ matrix's last row, `All aspects (equal weight)`.
 above zero), **shown worse** (its drop's interval lies wholly past the aspect's margin), **no worse than the margin**
 (neither, and its drop's interval at 95%, the floor's own, lies wholly within the margin: `within_margin` in the
 JSON) or **unclear**. An aspect declaring no margin is never no worse than one: asked a question it is a superiority
-question, shown worse where its drop's interval lies wholly below zero and **cannot tell apart** where neither
+question, shown worse where its drop's interval lies wholly below zero and **no call** where neither
 side clears; asked none, it is never shown worse. "Shown worse" is a
 drop past the margin, which is worse than the control; "no worse than the margin" says the margin, since within it
 the candidate may still be a little worse. A reading on an aspect the question does not ask about is
 marked `a lead`: worth chasing, not yet shown. A choice reads each pair: one arm **ahead** where the whole interval
 lies on one side of zero, else `no separation`; ahead is a reading, not a pick. A measurement reads each measure with
 its interval, the pass rate as a count (`45 of 60`).
+
+**What it comes to by luck.** Those readings are the stricter test's: gates, floors and margins use them, and at an
+eval's case counts it often calls nothing. So the page says a change first by its luck, how often two identical arms
+would differ this much: `1214 is 10 points lower than 1017, likely worse: luck alone would do this 5% of the time`.
+Under 1% is clear, 1–10% is likely, over 10% could easily be chance, and one line near the top says so. The matrix draws
+each change's **likely range**, which holds zero exactly where its luck is over 10%; where a margin is declared it draws
+the stricter interval, the one the margin is read on. `By aspect, arm by arm` holds both, the stricter test's interval
+and call beside the margin. A written report reads the same figures, so the two pages say one gap one way. A change
+whose arms were not paired case by case, or ran too different numbers of repeats, has no luck figure: it reads `luck not
+measured`, or `undecided, no luck figure`, with the engine's own range.
 
 **One error rate per candidate.** A change tests each candidate's rows, one per aspect, as one family, with gains and
 drops corrected apart (Holm), so each candidate's gains and its drops are each shown wrongly at most 2.5% of the time.
@@ -226,6 +238,8 @@ v1 (control) vs v2 · 7 Nov 2026 · 30 cases × 3 repeats
 
 **Advice: keep v1. v2 is behind it. Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
 
+How to read this: “luck” is how often two identical versions would differ this much. Under 1% is clear, 1–10% is likely, and over 10% could easily be chance.
+
 **Scoreboard**
 
 | Arm | Ran | Usable | Passed | Failed by check | Failed by judge | Model failed | Cost per 1,000 replies |
@@ -271,9 +285,11 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   interval allows v2 to be as much as 14 points worse or 12 better.`, its level the table's header), how strong the
   evidence is (`The evidence that v2 is worse is weak (1.2).`) and what the measure was on each arm, in its own verb
   (`Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2.`; only the pass rate's trials "passed"); a
-  comparison no bet read says `the evidence cannot tell v2 and v1 apart` and its figures; then what else the
+  comparison no bet read says what luck makes of it (`v2 likely worse than v1 (luck alone would do this 5% of the
+  time)`), its size and its likely range; then what else the
   evidence tells apart; with no question, `Exploratory:` (linked to the glossary) and the same, or `the
-  evidence cannot tell v2 and v1 apart on any reading`, never "no difference" and never "the same". A guardrail an
+  stricter test calls no difference on any reading; the least likely to be luck is …`, never "no difference" alone and
+  never "the same". A guardrail an
   arm is not shown safe on is the last sentence, what it means for the decision: `v2 may do worse than v1 on the No
   invented total score guardrail.` No floor writes this line.
 - **A broken floor**, where one is: one bold line per candidate under the verdict, never above the title (in HTML a
@@ -568,8 +584,9 @@ under one rig. How its columns, and the `Statistics` fold under it, are computed
   what the column's header states (`95% interval (adjusted for 5 comparisons)`); the per-interval level is in Method and the
   glossary, as stored. A separation needs both
   an adjusted p below 0.05 and an interval that excludes zero, so the two never disagree: a row Holm's later
-  steps would separate while its interval still touches zero reads cannot tell apart, its p below 0.05
-  notwithstanding.
+  steps would separate while its interval still touches zero is no call, its p below 0.05
+  notwithstanding. Where the table says each change by its luck, this interval sits in the fold under it, `Stricter test
+  and statistics`, with the adjusted p and what the test calls.
 - **Hedges' g** is the standardized difference, corrected for small samples. Cohen's d reads 0.88 for a
   true 0.5 at three paired cases; g reads 0.5. There is none at two pairs, where no unbiased estimate exists.
 - **Pairing r** is the correlation between the two arms' per-case means over the paired cases: what pairing
@@ -586,7 +603,7 @@ under one rig. How its columns, and the `Statistics` fold under it, are computed
 Each verdict is printed naming both arms by label, never "the control", with a reading's better end in brackets
 where it is the lower one: `v2 better than v1`, `v2 worse than v1 (lower is better)`, `v2 and v1 equivalent, within
 the measure's margin`, and, undecided, `v2 ahead of v1, undecided` (or `behind`, or `level with`; on a question's own
-reading, which its bet can still decide, `v2 ahead of v1, proof pending`) where the quick path's bet read it, else `the evidence cannot tell v2 and v1 apart` (in a table cell, `cannot tell apart`). The
+reading, which its bet can still decide, `v2 ahead of v1, proof pending`) where the quick path's bet read it; else what luck makes of it, `v2 likely worse than v1 (luck alone would do this 5% of the time)` (in a table cell, `likely worse`, the figure in its own column), or with no luck figure `the evidence leaves v2 and v1 undecided` (`undecided, no luck figure`). The
 verdict line names the reading first (`Accuracy: v2 better than v1`).
 
 | Verdict | Means | Do |
@@ -594,7 +611,7 @@ verdict line names the reading first (`Accuracy: v2 better than v1`).
 | better / worse (typed `improved` / `regressed`) | adjusted p < 0.05, in that direction | act on it, unless the row says *immaterial* (below the measure's margin) |
 | equivalent | the paired difference is shown inside ± the measure's margin by TOST, corrected in the same family | treat the arms as interchangeable on this reading |
 | ahead of, behind or level with, undecided (typed `not_separated`, the quick path's bet) | the change so far, with its interval and graded evidence; the evidence has not cleared the bar, or the reading is secondary and decides nothing (the row says so) | read the interval and the evidence; add cases and run it again, which keeps the error; never read it as a tie |
-| cannot tell apart (typed `not_separated`) | the cases could not tell the arms apart, which never means they are the same, or every shared case moved by exactly the same amount on a measure with no declared range, which no test of the mean can call (the row says so) | add cases, declare a margin, or declare `value_range`; never read it as a tie |
+| clearly, likely or maybe better or worse; no sign of a difference (typed `not_separated`) | the stricter test makes no call, and this is how the change reads by its luck; none of them means the arms are the same. Or every shared case moved by exactly the same amount on a measure with no declared range, which no test of the mean can call (the row says so) | weigh the luck against what the decision costs; to have the stricter test call it, add cases, declare a margin, or declare `value_range` |
 | untested | no test could decide: fewer than two cases on a side; the row says why | fix what it names (usually too few cases) |
 
 Latency read while other cells or runs executed beside it is never in this table: the bundle withholds it

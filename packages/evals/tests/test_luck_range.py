@@ -86,6 +86,15 @@ def test_past_the_cases_read_one_by_one_it_still_agrees_with_luck_about_zero(cas
     assert near, "some draw lands near the edge"
 
 
+def test_a_cost_under_a_billionth_of_a_dollar_reads_as_the_same_cost_at_any_size() -> None:
+    """A step near enough by a fixed amount takes every such cost for none, and its range then runs backwards."""
+    control, arm = [0.001, 0.002, 0.001, 0.002, 0.001, 0.002], [0.0014, 0.0025, 0.0013, 0.0024, 0.0015, 0.0023]
+    whole = luck_range(control, arm, paired=True)
+    tiny = luck_range([one * 1e-6 for one in control], [one * 1e-6 for one in arm], paired=True)
+    assert whole is not None and tiny is not None
+    assert tiny[0] < tiny[1] and [end * 1e6 for end in tiny] == pytest.approx(list(whole))
+
+
 def test_neither_the_order_of_the_cases_nor_the_side_read_from_moves_it() -> None:
     draw = random.Random(5)
     control, contrast = [draw.random() for _ in range(24)], [draw.random() for _ in range(24)]
