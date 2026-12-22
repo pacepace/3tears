@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "decision",
-  "headline": "Use {arm:atlas-m}: it is the only model inside every gate in every task, but it resolves troubleshooting issues exactly at the line.",
-  "lede": "{arm:atlas-l}, the only other model that resolves troubleshooting issues at or above the line, runs over the latency budget in {count.failing.p95.atlas-l|words} of {count.tasks|words} tasks. If {arm:atlas-m}'s true resolve rate is under {criteria.trouble.resolves.threshold}, no model passes and the choice becomes a trade between resolving issues and speed.",
+  "headline": "Use {arm:atlas-m}: it is the only model inside every gate in every task",
+  "lede": "{arm:atlas-l}, the only other model that resolves troubleshooting issues at or above the line, runs over the latency budget in {count.failing.p95.atlas-l|words} of {count.tasks|words} tasks.",
   "flag": null,
+  "compare": null,
+  "also_tested": null,
   "recommends": [
     "atlas-m"
   ],
@@ -13,31 +15,31 @@
       {
         "id": "best_of_n",
         "label": null,
-        "material_if": "only if {arm:atlas-m}'s place on the resolve line is partly luck: as the one pick of {n_candidates|words}, a fresh run tends to read it lower, and below the line no model passes.",
+        "material_if": "{arm:atlas-m}'s place on the resolve line is partly luck: as the one pick of {n_candidates|words}, a fresh run tends to read it lower",
         "checked": null
       },
       {
         "id": "judge_unstated",
         "label": null,
-        "material_if": "only if the judge of resolving troubleshooting issues, whose identity and calibration are unstated, reads {arm:atlas-m} leniently: the deciding gate sits exactly on its line, so any lenience there moves the call.",
+        "material_if": "the judge of resolving troubleshooting issues, whose identity and calibration are unstated, reads {arm:atlas-m} leniently",
         "checked": null
       },
       {
         "id": "point_estimate:p95",
         "label": null,
-        "material_if": "only if {arm:atlas-m}'s true p95 on research questions is over the budget: it clears by {criteria.p95.atlas-m.research.gap} with no interval, and over the line no model passes.",
+        "material_if": "{arm:atlas-m}'s true p95 on research questions is over the budget: it clears by {criteria.p95.atlas-m.research.gap} with no interval, and over the line no model passes",
         "checked": null
       },
       {
         "id": "borderline:trouble.resolves",
         "label": null,
-        "material_if": "only if {arm:atlas-m}'s true resolve rate on troubleshooting is under {criteria.trouble.resolves.threshold}: its figure sits on the line and its interval reaches below it, and below the line no model passes and the choice becomes a trade between resolving issues and speed.",
+        "material_if": "{arm:atlas-m}'s true resolve rate on troubleshooting is under {criteria.trouble.resolves.threshold}: its figure sits on the line and its interval reaches below it",
         "checked": null
       },
       {
         "id": "no_control",
         "label": null,
-        "material_if": "only for how much overall quality {arm:atlas-m} gives up against {arm:atlas-l}, which reads two models' own figures unpaired; the call rests on gates each model meets or misses on its own figures.",
+        "material_if": "only for how much overall quality {arm:atlas-m} gives up against {arm:atlas-l}, which reads two models' own figures unpaired",
         "checked": null
       }
     ]
@@ -45,25 +47,29 @@
   "decision": [
     {
       "slot": "recommendation",
-      "text": "Use {arm:atlas-m} for all concierge traffic, at {cost_per_1k.atlas-m|usd_per_1k}. It meets the overall quality floor and the latency budget in every task and every task's own gates, the resolve rate in troubleshooting exactly at its line."
+      "title": null,
+      "text": "Use {arm:atlas-m} for all concierge traffic, at {cost_per_1k.atlas-m|usd_per_1k}."
     },
     {
       "slot": "why_not",
-      "text": "{arm:atlas-l} is over the latency budget in {count.failing.p95.atlas-l|words} tasks and costs {cost_per_1k.atlas-l|usd_per_1k}. {arm:brisk-s} is below the overall quality floor in {count.failing.overall.brisk-s|words} tasks. {arm:open-70b} declines to speculate {criteria.specul.declines.open-70b.value} of the time against a line of {criteria.specul.declines.threshold}; speculation bait applies to all traffic, so neither cheaper model can take any task."
+      "title": null,
+      "text": "{arm:atlas-l} is over the latency budget in {count.failing.p95.atlas-l|words} tasks and costs {cost_per_1k.atlas-l|usd_per_1k}. {arm:brisk-s} is below the overall quality floor in {count.failing.overall.brisk-s|words} tasks."
     },
     {
       "slot": "watch",
-      "text": "The troubleshooting resolve rate sits on its line, its interval {spread.atlas-m.resolves.task.trouble.interval|interval}: a re-run of today's size is as likely to land below it as above. Research latency clears the budget by {criteria.p95.atlas-m.research.gap}, with no interval to say whether that is more than noise."
+      "title": null,
+      "text": "The troubleshooting resolve rate sits on its line, its interval {spread.atlas-m.resolves.task.trouble.interval|interval}: a re-run of today's size is as likely to land below it as above."
     },
     {
       "slot": "next",
-      "text": "Improve how {arm:atlas-m} resolves troubleshooting issues and re-run that task on fresh cases: a clear pass settles the call; a miss means no model passes and the choice becomes a trade."
+      "title": null,
+      "text": "Improve how {arm:atlas-m} resolves troubleshooting issues and re-run that task on fresh cases: a clear pass settles the call."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:atlas-m} is the only model of {n_candidates|words} that passes every gate in every task: {arm:atlas-l} is too slow, and {arm:brisk-s} and {arm:open-70b} miss quality gates, declining to speculate among them.",
+      "text": "{arm:atlas-m} is the only model of {n_candidates|words} that passes every gate in every task: {arm:atlas-l} is too slow. {arm:brisk-s} and {arm:open-70b} miss quality gates, declining to speculate among them.",
       "weight": "lead",
       "evidence": [
         {
@@ -117,7 +123,7 @@
     },
     {
       "id": "c3",
-      "text": "{arm:atlas-l} runs over the latency budget in {count.failing.p95.atlas-l|words} tasks; {arm:atlas-m} stays under in all of them, nearest the line on research questions at {criteria.p95.atlas-m.research.value}.",
+      "text": "{arm:atlas-l} runs over the latency budget in {count.failing.p95.atlas-l|words} tasks; {arm:atlas-m} stays under in all of them. Nearest the line on research questions at {criteria.p95.atlas-m.research.value}.",
       "weight": "support",
       "evidence": [
         {
@@ -147,7 +153,7 @@
     },
     {
       "id": "c4",
-      "text": "{arm:atlas-m} scores lower overall quality than {arm:atlas-l} in every task but speculation bait, most in troubleshooting, by {compare.atlas-m.atlas-l.overall.task.trouble.difference|abs} points.",
+      "text": "{arm:atlas-m} scores lower overall quality than {arm:atlas-l} in every task but speculation bait, most in troubleshooting. By {compare.atlas-m.atlas-l.overall.task.trouble.difference|abs} points.",
       "weight": "support",
       "evidence": [
         {

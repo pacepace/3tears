@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "decision",
-  "headline": "Use {arm:brisk-s.few} for the turn router: of {count.arms|words} configurations it is the only one inside every gate, at {cost_per_month.brisk-s.few|usd_whole} a month.",
-  "lede": "The nearest cheaper rival, {arm:nano-xs.few}, would save {cost.gap.brisk-s.few.nano-xs.few.monthly|abs|usd_whole} a month but falls clearly under the complex news floor ({criteria.cell_floor.nano-xs.few.complex.news.value|pct}). The pick clears overall accuracy by only {criteria.overall.brisk-s.few.gap|abs|pts} points, more than noise explains; if other traffic puts it under, no configuration is inside every gate.",
+  "headline": "Use {arm:brisk-s.few} for the turn router",
+  "lede": "The nearest cheaper rival, {arm:nano-xs.few}, would save {cost.gap.brisk-s.few.nano-xs.few.monthly|abs|usd_whole} a month but falls clearly under the complex news floor ({criteria.cell_floor.nano-xs.few.complex.news.value|pct}).",
   "flag": "No control and no rule beyond the gates were declared; the pick is the best of {n_candidates|words} and clears the overall accuracy gate by a thin margin.",
+  "compare": null,
+  "also_tested": null,
   "recommends": [
     "brisk-s.few"
   ],
@@ -13,19 +15,19 @@
       {
         "id": "best_of_n",
         "label": null,
-        "material_if": "only if fresh traffic reads the pick lower by more than its {criteria.overall.brisk-s.few.gap|abs|pts}-point clearance: it is the one of {n_candidates|words} configurations that came out inside every gate, but it was picked on three gates, not on overall accuracy alone, and any lift from the pick is bounded by the same small sampling noise, so selection alone is unlikely to take the clearance back",
+        "material_if": "fresh traffic reads the pick lower by more than its {criteria.overall.brisk-s.few.gap|abs|pts}-point clearance: it is the one of {n_candidates|words} configurations that came out inside every gate",
         "checked": null
       },
       {
         "id": "point_estimate:p95",
         "label": null,
-        "material_if": "only if the pick's true p95 is over the budget; it reads {criteria.p95.brisk-s.few.gap} under it with no interval, a wide clearance, so this is the least likely to bind",
+        "material_if": "the pick's true p95 is over the budget; it reads {criteria.p95.brisk-s.few.gap} under it with no interval, a wide clearance, so this is the least likely to bind",
         "checked": null
       },
       {
         "id": "no_control",
         "label": null,
-        "material_if": "only for the comparison with Nano-XS few-shot, which reads two arms' own intervals unpaired; the call itself rests on each configuration's figures against declared gates, not on one arm beating another",
+        "material_if": "only for the comparison with Nano-XS few-shot, which reads two arms' own intervals unpaired",
         "checked": null
       }
     ]
@@ -33,19 +35,23 @@
   "decision": [
     {
       "slot": "recommendation",
+      "title": null,
       "text": "Ship {arm:brisk-s.few}. It holds overall accuracy at {criteria.overall.brisk-s.few.value|pct}, every cell at or above {criteria.cell_floor.brisk-s.few.complex.news.value|pct}, and p95 latency at {criteria.p95.brisk-s.few.value}, for {measure.cost_per_1m.brisk-s.few.mean}."
     },
     {
       "slot": "why_not",
-      "text": "{arm:nano-xs.few} would cut cost sharply (the pick costs {cost.gap.brisk-s.few.nano-xs.few.multiple|int} as much) but misses the cell floor on complex news, and more cases won't move it: its interval sits wholly under the line. {arm:brisk-s.rubric} and every Atlas-M configuration run past the latency budget, the closest at {criteria.p95.atlas-m.zero.value}. Brisk-S and Nano-XS zero-shot, and Nano-XS with the rubric, miss overall accuracy."
+      "title": null,
+      "text": "{arm:nano-xs.few} would cut cost sharply (the pick costs {cost.gap.brisk-s.few.nano-xs.few.multiple|int} as much) but misses the cell floor on complex news, and more cases won't move it."
     },
     {
       "slot": "watch",
-      "text": "Overall accuracy is the pick's narrowest line, {criteria.overall.brisk-s.few.gap|abs|pts} points over. Neither sampling noise nor being picked as the best of {n_candidates|words} is likely to take that back; the open risk is fresh traffic that differs from this set. Complex news is the weakest cell for every configuration; the pick's clearance there is settled, since a two-sided read needs {settle.criteria.cell_floor.brisk-s.few.cells.complex.news.cases_needed_two_sided|int} cases and the cell holds {spread.brisk-s.few.accuracy.cells.complex.news.n|int}."
+      "title": null,
+      "text": "Overall accuracy is the pick's narrowest line, {criteria.overall.brisk-s.few.gap|abs|pts} points over."
     },
     {
       "slot": "next",
-      "text": "First, a fresh-turn run of the pick: it settles whether the overall clearance survives outside the set it was chosen on, or the call becomes a trade. Second, complex news examples for Nano-XS few-shot, re-run in full: if that cell clears the floor and overall accuracy holds, the cheaper and faster configuration takes the call."
+      "title": null,
+      "text": "First, a fresh-turn run of the pick: it settles whether the overall clearance survives outside the set it was chosen on, or the call becomes a trade."
     }
   ],
   "claims": [
@@ -76,7 +82,7 @@
     },
     {
       "id": "c2",
-      "text": "{arm:nano-xs.few} is level with the pick or ahead of it everywhere except the medium and complex news cells, and on complex news turns it trails by {compare.brisk-s.few.nano-xs.few.accuracy.cells.complex.news.difference|abs|pts} points, its whole interval under the floor.",
+      "text": "{arm:nano-xs.few} is level with the pick or ahead of it everywhere except the medium. Complex news cells, and on complex news turns it trails by {compare.brisk-s.few.nano-xs.few.accuracy.cells.complex.news.difference|abs|pts} points, its whole interval under the floor.",
       "weight": "support",
       "evidence": [
         {
@@ -184,7 +190,7 @@
     },
     {
       "id": "c5",
-      "text": "On Nano-XS, few-shot examples lift overall accuracy far more than the rubric with reasoning: {lever.prompt.nano-xs.zero.nano-xs.few.balanced_accuracy.effect|pts} points from zero-shot against {lever.prompt.nano-xs.zero.nano-xs.rubric.balanced_accuracy.effect|pts}. On Brisk-S the two prompts are close, and the rubric is out there on latency.",
+      "text": "On Nano-XS, few-shot examples lift overall accuracy far more than the rubric with reasoning. {lever.prompt.nano-xs.zero.nano-xs.few.balanced_accuracy.effect|pts} points from zero-shot against {lever.prompt.nano-xs.zero.nano-xs.rubric.balanced_accuracy.effect|pts}. On Brisk-S the two prompts are close, and the rubric is out there on latency.",
       "weight": "detail",
       "evidence": [
         {

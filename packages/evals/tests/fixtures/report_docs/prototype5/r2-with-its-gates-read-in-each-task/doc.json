@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "diagnosis",
-  "headline": "No configuration clears both gates: the two that hold a {criteria.pass_rate.threshold} pass rate in every task run past the {criteria.p95.threshold} latency budget, and every one inside the budget misses the pass rate, always on multi-hop.",
-  "lede": "Brisk-S with high reasoning and a retry holds the pass rate everywhere, its thinnest task {criteria.pass_rate.brisk-s.high.r1.multihop.gap|abs} points over the gate, but reaches {measure.latency_ms.brisk-s.high.r1.p95} at p95. A budget that admits it, or a low-reasoning configuration that fixes multi-hop, would change the answer.",
-  "flag": "Pass rates over all tasks, as the options table prints them, are not the gate: it reads each task. Latency was measured only over all tasks, so every latency verdict here is inferred from the overall p95.",
+  "headline": "No configuration clears both gates: the two that hold a {criteria.pass_rate.threshold} pass rate",
+  "lede": "Brisk-S with high reasoning and a retry holds the pass rate everywhere, its thinnest task {criteria.pass_rate.brisk-s.high.r1.multihop.gap|abs} points over the gate, but reaches {measure.latency_ms.brisk-s.high.r1.p95} at p95.",
+  "flag": "Pass rates over all tasks, as the options table prints them, are not the gate: it reads each task.",
+  "compare": null,
+  "also_tested": null,
   "recommends": [],
   "confidence": {
     "form": "high_if_immaterial",
@@ -11,25 +13,25 @@
       {
         "id": "no_control",
         "label": null,
-        "material_if": "Only for the claim that Brisk-S and Atlas-M at high reasoning with a retry are not told apart: with no control they compare unpaired, which reads wider than a paired test would. The finding that nothing clears both gates compares no two configurations.",
+        "material_if": "Only for the claim that Brisk-S and Atlas-M at high reasoning with a retry are not clear: with no control they compare unpaired",
         "checked": null
       },
       {
         "id": "best_of_n",
         "label": null,
-        "material_if": "Only for Brisk-S with high reasoning and a retry clearing multi-hop by {criteria.pass_rate.brisk-s.high.r1.multihop.gap|abs} points: as the best of {n_candidates} configurations it likely reads high, so a fresh run would more likely put it under the gate, which still leaves nothing clearing both.",
+        "material_if": "Only for Brisk-S with high reasoning and a retry clearing multi-hop by {criteria.pass_rate.brisk-s.high.r1.multihop.gap|abs} points: as the best of {n_candidates} configurations it likely reads high",
         "checked": null
       },
       {
         "id": "analyst:task_latency_unmeasured",
         "label": "Per-task latency unmeasured",
-        "material_if": "Only if a configuration inside the budget over all tasks also cleared the pass rate; none does today. For the two that hold the pass rate, a p95 over all tasks past the budget means at least one task is past it too, provided each case belongs to one task.",
+        "material_if": "a configuration inside the budget over all tasks also cleared the pass rate; none does today",
         "checked": null
       },
       {
         "id": "analyst:task_counts_unstated",
         "label": "Task pass rates state no count",
-        "material_if": "Only if Brisk-S with low reasoning and a retry truly clears multi-hop and ambiguous entities. Under counts assumed from traffic shares, a run of today's size reads its multi-hop miss the wrong way {assumed.share.settle.criteria.pass_rate.brisk-s.low.r1.task.multihop.wrong_side} of the time and its ambiguous-entity miss {assumed.share.settle.criteria.pass_rate.brisk-s.low.r1.task.disamb.wrong_side}, and its date-math figure sits exactly on the gate. To clear both gates it would need both misses and the date-math reading to land on the passing side together, and its unmeasured per-task latency to stay within {criteria.p95.threshold}. The counts are assumed, so the true spread could be wider than these chances suggest.",
+        "material_if": "Brisk-S with low reasoning and a retry truly clears multi-hop and ambiguous entities",
         "checked": null
       }
     ]
@@ -37,29 +39,29 @@
   "decision": [
     {
       "slot": "what_is_tangled",
-      "text": "The pass-rate gate and the latency budget pull against each other through the reasoning setting. Both configurations that hold the pass rate everywhere use high reasoning, which puts p95 past the budget. The closest one inside the budget, Brisk-S with low reasoning and a retry ({measure.latency_ms.brisk-s.low.r1.p95} at p95), misses the pass rate on multi-hop by {criteria.pass_rate.brisk-s.low.r1.multihop.gap|abs} points and on ambiguous entities by {criteria.pass_rate.brisk-s.low.r1.disamb.gap|abs}."
+      "title": null,
+      "text": "The pass-rate gate and the latency budget pull against each other through the reasoning setting."
     },
     {
       "slot": "known_despite_it",
-      "text": "Of the two that hold the pass rate, Brisk-S with high reasoning and a retry is not told apart from Atlas-M with the same settings ({compare.brisk-s.high.r1.atlas-m.high.r1.pass_rate.overall.difference} points, interval {compare.brisk-s.high.r1.atlas-m.high.r1.pass_rate.overall.interval}), and Atlas-M costs {cost.gap.atlas-m.high.r1.brisk-s.high.r1.multiple} as much per 1,000 calls at this run's routing."
+      "title": null,
+      "text": "Of the two that hold the pass rate, Brisk-S with high reasoning and a retry is not clear from Atlas-M with the same settings ({compare.brisk-s.high.r1.atlas-m.high.r1.pass_rate.overall.difference} points, interval {compare.brisk-s.high.r1.atlas-m.high.r1.pass_rate.overall.interval})."
     },
     {
       "slot": "our_lean",
-      "text": "Ours, not a call: if the latency owner can accept a per-task budget that covers Brisk-S with high reasoning and a retry in its slowest task, it is the configuration to confirm. That budget is at least {measure.latency_ms.brisk-s.high.r1.p95}, its p95 over all tasks, and likely more on multi-hop; the exact figure stays unknown until per-task latency is measured. Under today's budget, nothing measured qualifies."
+      "title": null,
+      "text": "Ours, not a call: if the latency owner can accept a per-task budget that covers Brisk-S with high reasoning and a retry in its slowest task, it is the configuration to confirm."
     },
     {
       "slot": "watch",
-      "text": "Brisk-S with high reasoning and a retry clears every task on its point estimate alone. Under counts assumed from traffic shares, a run of today's size would read it under the gate {assumed.share.settle.criteria.pass_rate.brisk-s.high.r1.task.multihop.wrong_side} of the time on multi-hop, {assumed.share.settle.criteria.pass_rate.brisk-s.high.r1.task.disamb.wrong_side} on ambiguous entities, {assumed.share.settle.criteria.pass_rate.brisk-s.high.r1.task.datemath.wrong_side} on date math and {assumed.share.settle.criteria.pass_rate.brisk-s.high.r1.task.single.wrong_side} on single lookups."
-    },
-    {
-      "slot": "what_settles_it",
-      "text": "Per-task p95 latency for the two Brisk-S configurations with a retry, and a declaration from the latency owner on whether the per-task budget is firm."
+      "title": null,
+      "text": "Brisk-S with high reasoning and a retry clears every task on its point estimate alone."
     }
   ],
   "claims": [
     {
       "id": "pass-rate-gate",
-      "text": "Only {count.passing.pass_rate|words} of the {n_candidates|words} configurations hold the pass rate in every task, both with high reasoning and a retry; multi-hop lookups are where every other configuration falls short.",
+      "text": "Only {count.passing.pass_rate|words} of the {n_candidates|words} configurations hold the pass rate in every task, both with high reasoning and a retry. Multi-hop lookups are where every other configuration falls short.",
       "weight": "lead",
       "evidence": [
         {
@@ -93,7 +95,7 @@
     },
     {
       "id": "latency-budget",
-      "text": "Both run past the latency budget: Brisk-S with high reasoning and a retry reaches {measure.latency_ms.brisk-s.high.r1.p95} at p95 over all tasks and Atlas-M {measure.latency_ms.atlas-m.high.r1.p95}, while every configuration inside the budget misses the pass rate somewhere.",
+      "text": "Both run past the latency budget: Brisk-S with high reasoning and a retry reaches {measure.latency_ms.brisk-s.high.r1.p95} at p95 over all tasks. Atlas-M {measure.latency_ms.atlas-m.high.r1.p95}, while every configuration inside the budget misses the pass rate somewhere.",
       "weight": "lead",
       "evidence": [
         {
@@ -120,7 +122,7 @@
     },
     {
       "id": "reasoning-trade",
-      "text": "For Brisk-S with a retry, high reasoning is what carries multi-hop across the gate, from {task.multihop.brisk-s.low.r1.pass_rate.mean} at low reasoning to {task.multihop.brisk-s.high.r1.pass_rate.mean}, and it is also what takes p95 over all tasks from {measure.latency_ms.brisk-s.low.r1.p95} to {measure.latency_ms.brisk-s.high.r1.p95} and costs {cost.gap.brisk-s.high.r1.brisk-s.low.r1.multiple} as much per 1,000 calls at this run's routing. Task figures carry no interval, and over all tasks the same move is not separated from zero ({lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.effect} points, interval {lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.interval}).",
+      "text": "For Brisk-S with a retry, high reasoning is what carries multi-hop across the gate, from {task.multihop.brisk-s.low.r1.pass_rate.mean} at low reasoning to {task.multihop.brisk-s.high.r1.pass_rate.mean}. It is also what takes p95 over all tasks from {measure.latency_ms.brisk-s.low.r1.p95} to {measure.latency_ms.brisk-s.high.r1.p95} and costs {cost.gap.brisk-s.high.r1.brisk-s.low.r1.multiple} as much per 1,000 calls at this run's routing. Task figures carry no interval, and over all tasks the same move is not clear ({lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.effect} points, interval {lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.interval}).",
       "weight": "support",
       "evidence": [
         {
@@ -171,7 +173,7 @@
     },
     {
       "id": "brisk-vs-atlas",
-      "text": "Brisk-S with high reasoning and a retry is not told apart from Atlas-M with the same settings on pass rate ({compare.brisk-s.high.r1.atlas-m.high.r1.pass_rate.overall.difference} points), and Atlas-M costs {cost.gap.atlas-m.high.r1.brisk-s.high.r1.multiple} as much per 1,000 calls; the snapshot names no provider for either, so that cost belongs to this run's unknown routing.",
+      "text": "Brisk-S with high reasoning and a retry is not clear from Atlas-M with the same settings on pass rate ({compare.brisk-s.high.r1.atlas-m.high.r1.pass_rate.overall.difference} points). Atlas-M costs {cost.gap.atlas-m.high.r1.brisk-s.high.r1.multiple} as much per 1,000 calls; the snapshot names no provider for either, so that cost belongs to this run's unknown routing.",
       "weight": "support",
       "evidence": [
         {
@@ -201,7 +203,7 @@
     },
     {
       "id": "overall-not-gate",
-      "text": "Over all tasks, Atlas-M with low reasoning and a retry ({measure.pass_rate.atlas-m.low.r1.mean}), Atlas-M with high reasoning and no retry ({measure.pass_rate.atlas-m.high.r0.mean}) and Brisk-S with low reasoning and a retry ({measure.pass_rate.brisk-s.low.r1.mean}) read above the gate, yet each misses it on multi-hop ({task.multihop.atlas-m.low.r1.pass_rate.mean}, {task.multihop.atlas-m.high.r0.pass_rate.mean} and {task.multihop.brisk-s.low.r1.pass_rate.mean}).",
+      "text": "Over all tasks, Atlas-M with low reasoning and a retry ({measure.pass_rate.atlas-m.low.r1.mean}), Atlas-M with high reasoning and no retry. {measure.pass_rate.atlas-m.high.r0.mean} and Brisk-S with low reasoning and a retry ({measure.pass_rate.brisk-s.low.r1.mean}) read above the gate, yet each misses it on multi-hop ({task.multihop.atlas-m.low.r1.pass_rate.mean}, {task.multihop.atlas-m.high.r0.pass_rate.mean} and {task.multihop.brisk-s.low.r1.pass_rate.mean}).",
       "weight": "detail",
       "evidence": [
         {

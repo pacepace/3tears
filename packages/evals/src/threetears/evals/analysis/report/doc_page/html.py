@@ -69,7 +69,6 @@ from threetears.evals.analysis.report.doc_page.words import (
     CHECKS_TITLE,
     COMPARE_CANDIDATE,
     COMPARE_PLACE,
-    COMPARE_SCORED,
     EVIDENCE_TITLE,
     FINDINGS_TITLE,
     METHOD_TITLE,
@@ -149,9 +148,9 @@ def _luck(said: str) -> str:
 
 
 def _compare_row(row: DocCompareRow, *, several: bool) -> str:
-    arm = f"<td>{_said(row.arm)}</td>" if several else ""
+    arm = f"<span>{_said(row.arm)}</span>" if several else ""
     return (
-        f'<tr data-luck="{row.strength}"><th scope="row">{_said(row.aspect)}</th>{arm}'
+        f'<tr data-luck="{row.strength}"><th scope="row">{_said(row.aspect)}{arm}</th>'
         f'<td class="r">{_said(row.control_value)}</td><td class="r">{_said(row.value)}</td>'
         f'<td class="luck">{_luck(row.luck)}</td><td class="so">{_said(row.so)}</td></tr>'
     )
@@ -163,9 +162,8 @@ def _compare(compare: DocCompare) -> str:
     first = compare.groups[0].measure if one else COMPARE_PLACE
     heads = [
         f'<th scope="col">{_said(first)}</th>',
-        *([f'<th scope="col">{escape(COMPARE_CANDIDATE)}</th>'] if compare.several else []),
         f'<th scope="col" class="r">{_said(compare.control)}</th>',
-        f'<th scope="col" class="r">{_said(COMPARE_SCORED if compare.several else compare.arm)}</th>',
+        f'<th scope="col" class="r">{_said(COMPARE_CANDIDATE if compare.several else compare.arm)}</th>',
         f'<th scope="col" class="luck">{escape(LUCK_HEADER)}</th>',
         f'<th scope="col" class="so">{escape(SO_HEADER)}</th>',
     ]
@@ -182,7 +180,7 @@ def _compare(compare: DocCompare) -> str:
     )
     reading = f'<p class="how">{escape(compare.reading)}</p>' if compare.reading else ""
     return (
-        f'<div class="versus" data-part="compare"><div class="frame"><table><thead><tr>{"".join(heads)}</tr></thead>'
+        f'<div class="versus" data-part="compare"><div class="tbl"><table><thead><tr>{"".join(heads)}</tr></thead>'
         f"{bodies}</table></div>{reading}</div>"
     )
 

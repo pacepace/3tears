@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from typing import Literal
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.report.doc_page.model import DocCompare, DocCompareGroup, DocCompareRow
@@ -116,7 +117,8 @@ def _row(
     }
     name = look.arm(arm).name
     contrast = _contrast(report_input, place, arm, measure)
-    luck, so, strength = "", NO_VERDICT, "none"
+    luck, so = "", NO_VERDICT
+    strength: Literal["clear", "likely", "chance", "none"] = "none"
     if None not in values.values():
         luck = LUCK_UNKNOWN
         if contrast is not None and contrast.luck is not None and contrast.delta is not None:

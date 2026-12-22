@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "decision",
-  "headline": "Use {arm:brisk-s.few} as the turn router: it is the only one of the {n_candidates|words} configurations that passes every gate, at {cost_per_month.brisk-s.few|usd_whole} a month.",
-  "lede": "Its thinnest margin, overall balanced accuracy, sits {weakest.margin} points above the line. {arm:nano-xs.few} would cost {cost_per_month.nano-xs.few|usd_whole} a month, but it misses the complex-news floor and clears the overall line by only {settle.criteria.overall.nano-xs.few.overall.distance|pts} points, inside noise, so only a fuller re-run could make it a contender.",
+  "headline": "Use {arm:brisk-s.few} as the turn router",
+  "lede": "Its thinnest margin, overall balanced accuracy, sits {weakest.margin} points above the line.",
   "flag": null,
+  "compare": null,
+  "also_tested": null,
   "recommends": [
     "brisk-s.few"
   ],
@@ -13,19 +15,19 @@
       {
         "id": "best_of_n",
         "label": null,
-        "material_if": "Only if a fresh run reads the pick below the overall line: it is the one of {n_candidates|words} configurations that passed, so its estimate reads high by chance.",
+        "material_if": "a fresh run reads the pick below the overall line: it is the one of {n_candidates|words} configurations that passed, so its estimate reads high by chance",
         "checked": null
       },
       {
         "id": "point_estimate:p95",
         "label": null,
-        "material_if": "Only if the pick's true p95 is over the budget: its clearance carries no spread, and past the budget no configuration passes every gate.",
+        "material_if": "the pick's true p95 is over the budget: its clearance carries no spread, and past the budget no configuration passes every gate",
         "checked": null
       },
       {
         "id": "no_control",
         "label": null,
-        "material_if": "Only for comparisons between configurations, which read as independent and uncorrected; the call rests on each configuration's own figures against gates declared before the run.",
+        "material_if": "Only for comparisons between configurations, which read as independent and uncorrected",
         "checked": null
       }
     ]
@@ -33,25 +35,29 @@
   "decision": [
     {
       "slot": "recommendation",
+      "title": null,
       "text": "Ship {arm:brisk-s.few}. It passes the overall line, every cell floor and the latency budget, at {measure.cost_per_1m.brisk-s.few.mean}."
     },
     {
       "slot": "why_not",
-      "text": "{arm:nano-xs.few} misses the complex-news floor by {criteria.cell_floor.nano-xs.few.complex.news.gap|abs|pts} points, clear of noise, and its overall pass is inside noise: a fresh run of today's size would read it under the line {settle.criteria.overall.nano-xs.few.overall.wrong_side} of the time. {arm:atlas-m.few} and both rubric-with-reasoning configurations on Atlas-M and Brisk-S run past the latency budget, the closest at {criteria.p95.atlas-m.few.value}. The zero-shot configurations and {arm:nano-xs.rubric} fall short on overall accuracy."
+      "title": null,
+      "text": "{arm:nano-xs.few} misses the complex-news floor by {criteria.cell_floor.nano-xs.few.complex.news.gap|abs|pts} points, clear of noise, and its overall pass is inside noise."
     },
     {
       "slot": "watch",
-      "text": "Overall balanced accuracy, {weakest.margin} points above the line, is the pick's weakest margin. Its p95 clears the budget by {criteria.p95.brisk-s.few.gap}, with no spread measured. Complex news is its weakest cell, {criteria.cell_floor.brisk-s.few.complex.news.gap|abs|pts} points above the floor and clear of it."
+      "title": null,
+      "text": "Overall balanced accuracy, {weakest.margin} points above the line, is the pick's weakest margin. Its p95 clears the budget by {criteria.p95.brisk-s.few.gap}, with no spread measured."
     },
     {
       "slot": "next",
+      "title": null,
       "text": "Before Nano-XS can replace the pick it needs a fix for complex news and a full re-run on fresh turns, sized for the overall line it now clears only inside noise."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:brisk-s.few} is the only configuration that passes the overall line, every cell floor and the latency budget; each of the others fails at least one gate.",
+      "text": "{arm:brisk-s.few} is the only configuration that passes the overall line. Every cell floor and the latency budget; each of the others fails at least one gate.",
       "weight": "lead",
       "evidence": [
         {
@@ -103,7 +109,7 @@
     },
     {
       "id": "c3",
-      "text": "{arm:nano-xs.few} matches or beats the pick in most cells but misses the floor in complex news by {criteria.cell_floor.nano-xs.few.complex.news.gap|abs|pts} points, its interval wholly below the line.",
+      "text": "{arm:nano-xs.few} matches or beats the pick in most cells. Misses the floor in complex news by {criteria.cell_floor.nano-xs.few.complex.news.gap|abs|pts} points, its interval wholly below the line.",
       "weight": "support",
       "evidence": [
         {
@@ -189,7 +195,7 @@
     },
     {
       "id": "c6",
-      "text": "Both few-shot configurations err mostly between neighbouring complexity levels and read the domain far more reliably; Nano-XS flags complex and news turns about as well as the pick.",
+      "text": "Both few-shot configurations err mostly between neighbouring complexity levels and read the domain far more reliably. Nano-XS flags complex and news turns about as well as the pick.",
       "weight": "detail",
       "evidence": [
         {

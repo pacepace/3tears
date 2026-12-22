@@ -5,7 +5,7 @@ under a row naming its measure."""
 from __future__ import annotations
 
 from threetears.evals.analysis.report.doc_page.model import DocCompare
-from threetears.evals.analysis.report.doc_page.words import COMPARE_CANDIDATE, COMPARE_PLACE, COMPARE_SCORED, SO_HEADER
+from threetears.evals.analysis.report.doc_page.words import COMPARE_CANDIDATE, COMPARE_PLACE, SO_HEADER
 from threetears.evals.analysis.report.luck_words import LUCK_HEADER
 
 __all__ = ["compare_rows"]
@@ -18,12 +18,10 @@ def compare_rows(compare: DocCompare) -> tuple[list[str], list[list[str]]]:
     :return: The headers, then each row's cells in their order; a dash where a cell holds nothing.
     """
     one = len(compare.groups) == 1
-    named = [COMPARE_CANDIDATE] if compare.several else []
     headers = [
         compare.groups[0].measure if one else COMPARE_PLACE,
-        *named,
         compare.control,
-        compare.arm if not compare.several else COMPARE_SCORED,
+        compare.arm if not compare.several else COMPARE_CANDIDATE,
         LUCK_HEADER,
         SO_HEADER,
     ]
@@ -33,8 +31,7 @@ def compare_rows(compare: DocCompare) -> tuple[list[str], list[list[str]]]:
             rows.append([group.measure, *[""] * (len(headers) - 1)])
         rows += [
             [
-                row.aspect,
-                *([row.arm] if compare.several else []),
+                f"{row.aspect}, {row.arm}" if compare.several else row.aspect,
                 row.control_value,
                 row.value,
                 row.luck or "—",

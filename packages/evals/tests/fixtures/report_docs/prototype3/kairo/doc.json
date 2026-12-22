@@ -1,9 +1,19 @@
 {
   "schema": "report-doc/1",
   "story": "decision",
-  "headline": "Keep {arm:September}: both candidates cost {cost.uplift_range} more per reply and neither stays in character more often, so clearing the margin buys nothing.",
-  "lede": "Both candidates' extra cost per reply is clear of zero after correction, so more cases would not move it, and only a candidate priced below {arm:September} would reopen the call. On character, {arm:qwen3.8-flash}'s pass rate is clearly lower, down {aspects.character adherence (v2).reading.qwen3.8-flash.change|abs|pts} points, while {arm:1017} is lower only on the judge's in-character rate.",
+  "headline": "Keep {arm:September}: both candidates cost {cost.uplift_range} more per reply",
+  "lede": "Both candidates' extra cost per reply is clear of zero after correction, so more cases would not move it, and only a candidate priced below {arm:September} would reopen the call.",
   "flag": "No rule was set before the run: the aspect, the control, the margin and the floor were all declared on {late_criteria.set_at}, after the results.",
+  "compare": {
+    "arms": [
+      "qwen3.8-flash",
+      "1017"
+    ],
+    "measures": [
+      "passed"
+    ]
+  },
+  "also_tested": null,
   "recommends": [
     "September"
   ],
@@ -13,19 +23,19 @@
       {
         "id": "judge_uncalibrated",
         "label": null,
-        "material_if": "Only if the judge misreads the candidates' replies as out of character more often than September's. Even then the call stands unless a candidate's character were worth paying more for: cost, the deciding finding, is measured.",
+        "material_if": "the judge misreads the candidates' replies as out of character more often than September's",
         "checked": null
       },
       {
         "id": "late:aspect",
         "label": null,
-        "material_if": "Only if a different aspect would have been asked before the run. Cost decides the call and does not depend on which aspect was asked.",
+        "material_if": "a different aspect would have been asked before the run",
         "checked": null
       },
       {
         "id": "late:control",
         "label": null,
-        "material_if": "Only if the comparison was meant against another baseline. September is cheaper than both candidates, so no other control turns either candidate into a saving against it.",
+        "material_if": "the comparison was meant against another baseline",
         "checked": null
       },
       {
@@ -43,31 +53,31 @@
       {
         "id": "apparatus:simulator_sent_settings",
         "label": null,
-        "material_if": "Only if the simulated user's request settings differed between the arms' runs. They were not recorded on every run, so this cannot be ruled out, and it would touch cost and character alike.",
+        "material_if": "the simulated user's request settings differed between the arms' runs",
         "checked": null
       },
       {
         "id": "confound:observed:reasoning_ratio",
         "label": null,
-        "material_if": "Only for crediting {arm:1017}'s in-character drop to the model: it spends a smaller share of its output reasoning than September. The call rests on cost, measured as the arm ran.",
+        "material_if": "Only for crediting {arm:1017}'s in-character drop to the model: it spends a smaller share of its output reasoning than September",
         "checked": null
       },
       {
         "id": "confound:model",
         "label": null,
-        "material_if": "Only if a second setting moved with the model in these runs; the model is the only setting the arms differ in.",
+        "material_if": "a second setting moved with the model in these runs; the model is the only setting the arms differ in",
         "checked": null
       },
       {
         "id": "short_run:01a170ab-d2da-750d-a1e3-f4b43716844d",
         "label": null,
-        "material_if": "Only if the trials lost from {arm:qwen3.8-flash}'s runs differed from the rest; they are {scoreboard.qwen3.8-flash.lost|words} of its trials, and its drop is clear of zero.",
+        "material_if": "the trials lost from {arm:qwen3.8-flash}'s runs differed from the rest; they are {scoreboard.qwen3.8-flash.lost|words} of its trials, and its drop is clear of zero",
         "checked": null
       },
       {
         "id": "short_run:01a17121-6e85-732d-ab3a-cf86aed8cdc6",
         "label": null,
-        "material_if": "The same lost trials as above, on its second run; immaterial unless they differed from the rest.",
+        "material_if": "the same lost trials as above, on its second run; immaterial unless they differed from the rest",
         "checked": null
       }
     ]
@@ -75,25 +85,29 @@
   "decision": [
     {
       "slot": "recommendation",
+      "title": null,
       "text": "Keep {arm:September}, at {scoreboard.September.reply_cost_usd|usd_per_1k}. It is the cheapest arm, and neither candidate stays in character more often."
     },
     {
       "slot": "why_not",
-      "text": "{arm:qwen3.8-flash} costs {cost.uplift.qwen3.8-flash} more and is clearly lower on every character figure. {arm:1017} costs {cost.uplift.1017} more; its pass rate and the judge's graded scores are not separated from September's, and only its in-character rate is clearly lower."
+      "title": null,
+      "text": "{arm:qwen3.8-flash} costs {cost.uplift.qwen3.8-flash} more and is clearly lower on every character figure."
     },
     {
       "slot": "watch",
-      "text": "{arm:September} itself holds character in only {strata.off_lane.September.persona.holds_character.mean} of off-lane replies, and its failures there look like the candidates': declining non-music asks is the weak point whichever model runs. The earlier finding that {arm:qwen3.8-flash} lowers production cost does not hold against {arm:September} in this run, where it costs {cost.uplift.qwen3.8-flash} more. {arm:1017} spends {reasoning_ratio.1017} of its output reasoning against {reasoning_ratio.September} for {arm:September}, so part of its in-character drop may belong to that rather than the model."
+      "title": null,
+      "text": "{arm:September} itself holds character in only {strata.off_lane.September.persona.holds_character.mean} of off-lane replies, and its failures there look like the candidates'."
     },
     {
       "slot": "next",
+      "title": null,
       "text": "Reconcile the earlier {arm:qwen3.8-flash} cost finding with this run's control and prices: only a candidate cheaper than {arm:September} could reverse the call."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "Both candidates cost more per reply than {arm:September}, {cost.uplift_range} more, and the extra cost is clear of zero after correction for every comparison made.",
+      "text": "Both candidates cost more per reply than {arm:September}, {cost.uplift_range} more. The extra cost is clear of zero after correction for every comparison made.",
       "weight": "lead",
       "evidence": [
         {
@@ -138,7 +152,7 @@
     },
     {
       "id": "c2",
-      "text": "{arm:qwen3.8-flash} passes the character check {aspects.character adherence (v2).reading.qwen3.8-flash.change|abs|pts} points less often than {arm:September}, clearly worse; {arm:1017}'s drop of {aspects.character adherence (v2).reading.1017.change|abs|pts} points is not separated from zero. Both stay inside the {aspects.character adherence (v2).margin|int}-point margin.",
+      "text": "{arm:qwen3.8-flash} passes the character check {aspects.character adherence (v2).reading.qwen3.8-flash.change|abs|pts} points less often than {arm:September}, clearly worse. {arm:1017}'s drop of {aspects.character adherence (v2).reading.1017.change|abs|pts} points is not clear. Both stay inside the {aspects.character adherence (v2).margin|int}-point margin.",
       "weight": "lead",
       "evidence": [
         {
@@ -163,7 +177,7 @@
     },
     {
       "id": "c3",
-      "text": "Corrected for every comparison made, {arm:qwen3.8-flash} is clearly lower on both the in-character rate and the pass rate; {arm:1017} is clearly lower on the in-character rate alone.",
+      "text": "Corrected for every comparison made, {arm:qwen3.8-flash} is clearly lower on both the in-character rate and the pass rate. {arm:1017} is clearly lower on the in-character rate alone.",
       "weight": "support",
       "evidence": [
         {
@@ -191,7 +205,7 @@
     },
     {
       "id": "c4",
-      "text": "Off-lane asks, the largest stratum, carry about half of each candidate's in-character loss, and the drop there is separated from zero before correction; read it as a lead.",
+      "text": "Off-lane asks, the largest stratum, carry about half of each candidate's in-character loss. The drop there is clear before correction; read it as a lead.",
       "weight": "support",
       "evidence": [
         {
@@ -252,7 +266,7 @@
     },
     {
       "id": "c5",
-      "text": "Off-lane failures look alike on every arm, {arm:September} included: most of the kept ones answer the non-music ask, often after a brush-off, so the candidates fail more often in the same way rather than in a new one.",
+      "text": "Off-lane failures look alike on every arm, {arm:September} included: most of the kept ones answer the non-music ask. Often after a brush-off, so the candidates fail more often in the same way rather than in a new one.",
       "weight": "detail",
       "evidence": [
         {

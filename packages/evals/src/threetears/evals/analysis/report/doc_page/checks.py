@@ -168,6 +168,10 @@ _FORM_REMEDY = {
 }
 _ID_REMEDY = "a reader is shown names, never ids: write the name the page prints, or a figure key"
 _EXAMPLE_REMEDY = "a {kind} has no name a reader is shown: describe it in words; its example card shows the id"
+_CODE_PRINTED_REMEDY = (
+    "no prose of the document types it, so code printed it: draw that part's evidence from another block or measure, and "
+    "report the id as a defect of the page"
+)
 _CLAIM_REMEDY = "the page places claims and shows no id above the appendix: say what the claim found, in words"
 _METHOD_REMEDY = "Method holds at least one term: say how the evidence was gathered and read"
 
@@ -205,6 +209,8 @@ _COST_UNIT = re.compile(r"(?:(?<!\w)per\s+|/\s?)(?:1,000,000|1,000|1000|1k)(?!\w
 
 #: The path a verdict on the rendered page's text sits at.
 _PAGE = "page"
+#: How much of a part's first line a fault quotes to say which part it is.
+_OPENING = 80
 #: The fields below the page's appendix, where ids may appear.
 _APPENDIX = ("omitted[", "method[")
 
@@ -458,8 +464,18 @@ def _id_verdicts(
     hidden = shown - set(ids)
     above = [(path, text) for path, text in prose if not path.startswith(_APPENDIX)]
     yield from _typed(above, ids, hidden, set(exact), "above the appendix")
-    if above_appendix_text:
-        yield from _typed([(_PAGE, above_appendix_text)], ids, hidden, set(exact), "on the page above the appendix")
+    # The page's own words, part by part, so a fault says which part printed the id; what the document's prose typed is
+    # its verdict already, at its field. The rest code printed, which no rewording mends.
+    typed = {identifier for _path, text in above for identifier in typed_ids(text, ids, hidden, exact=set(exact))}
+    printed: set[str] = set()
+    for part in above_appendix_text.split("\n\n"):
+        found = [one for one in typed_ids(part, ids, hidden, exact=set(exact)) if one not in printed]
+        printed.update(found)
+        opening = next((line for line in part.splitlines() if line.strip()), "")
+        for identifier in found:
+            fault = f"types {ids[identifier][0]} on the page above the appendix, in the part that opens {opening[:_OPENING]!r}"
+            remedy = ids[identifier][1] if identifier in typed else _CODE_PRINTED_REMEDY
+            yield DocVerdict(invariant=5, path=_PAGE, fault=fault, remedy=remedy)
 
 
 def _typed(

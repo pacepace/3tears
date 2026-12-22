@@ -48,11 +48,13 @@ _Fault = tuple[str, str]
 
 # --- sentences -----------------------------------------------------------------------------------------------------
 
-#: Where a sentence ends: its stop, any closing quote or bracket, then space, but never after an abbreviation prose
-#: writes mid-sentence. What follows is any character, since a sentence may open on an arm named by a number or in
-#: lower case (``qwen3.8-flash``).
+#: Where a sentence ends: its stop, then space, but never after an abbreviation prose writes mid-sentence. What follows
+#: is any character, since a sentence may open on an arm named by a number or in lower case (``qwen3.8-flash``); past a
+#: closing quote or bracket only a capital or a number opens one, since a stop inside brackets often abbreviates
+#: (``Few-shot (12 ex.) for the turn router``).
 _SENTENCE_END = re.compile(
-    r"(?<=[.!?…])(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)(?<!\bcf\.)(?<!\bNo\.)(?<!\bapprox\.)[\"'”’)\]]*\s+(?=\S)"
+    r"(?<=[.!?…])(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)(?<!\bcf\.)(?<!\bNo\.)(?<!\bapprox\.)"
+    r"(?:\s+(?=\S)|[\"'”’)\]]+\s+(?=[A-Z0-9“\"]))"
     r"|\n+(?=\S)"
 )
 

@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "tradeoff",
-  "headline": "Past {arm:brisk-s.low.r1}, a point of pass rate costs {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point} a month, not {price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point}; the owner picks where to stop.",
-  "lede": "A single retry raises pass rate at every model and reasoning level for little cost and a longer p95 tail, and every Atlas-M setting but the most expensive is matched or beaten by a cheaper Brisk-S one. A pass-rate floor above {measure.pass_rate.brisk-s.low.r1.mean} or a p95 budget under {measure.latency_ms.brisk-s.low.r1.p95} would move the lean.",
-  "flag": "No pass-rate floor, latency budget or value per point was declared before the run, and no configuration served as a control. The lean below is the analyst's, not a rule.",
+  "headline": "Past {arm:brisk-s.low.r1}, a point of pass rate costs {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point} a month",
+  "lede": "A single retry raises pass rate at every model and reasoning level for little cost and a longer p95 tail.",
+  "flag": "No pass-rate floor, latency budget or value per point was declared before the run, and no configuration served as a control.",
+  "compare": null,
+  "also_tested": null,
   "recommends": [],
   "confidence": {
     "form": "high_if_immaterial",
@@ -11,25 +13,25 @@
       {
         "id": "cost_basis",
         "label": null,
-        "material_if": "if the declared volume counts tasks rather than planner calls: each option's monthly cost then scales by its own calls per task ({measure.calls_per_task.brisk-s.low.r1.mean} for the lean, {measure.calls_per_task.brisk-s.high.r1.mean} for {arm:brisk-s.high.r1}). Every dollar band on this page moves with the basis, so a declared value per point can land in a different band. Only the order of the options holds either way.",
+        "material_if": "the declared volume counts tasks rather than planner calls: each option's monthly cost then scales by its own calls per task",
         "checked": null
       },
       {
         "id": "no_pass_rate_interval",
         "label": null,
-        "material_if": "only if the owner would pay for the steps above the lean: each adds under a point of pass rate and nothing shows it is more than noise. The steps up to the lean are larger.",
+        "material_if": "the owner would pay for the steps above the lean: each adds under a point of pass rate and nothing shows it is more than noise",
         "checked": null
       },
       {
         "id": "best_of_many",
         "label": null,
-        "material_if": "only if the lean's edge over its neighbours is the reason to choose it: picked as the knee of {n_candidates|int} configurations, its estimate is the optimistic one.",
+        "material_if": "the lean's edge over its neighbours is the reason to choose it: picked as the knee of {n_candidates|int} configurations, its estimate is the optimistic one",
         "checked": null
       },
       {
         "id": "pass_undefined",
         "label": null,
-        "material_if": "only if the check fails plans the product would accept, as on ambiguous names, where a clarifying question is the only pass.",
+        "material_if": "the check fails plans the product would accept, as on ambiguous names, where a clarifying question is the only pass",
         "checked": null
       }
     ]
@@ -37,29 +39,29 @@
   "decision": [
     {
       "slot": "the_trade",
-      "text": "Moving from the lean to {arm:brisk-s.high.r1} adds {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap} a month to the lean's {cost_per_month.brisk-s.low.r1} for {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.gain|abs|pts} points of pass rate, and lengthens the p95 tail. Each step up to the lean cost at most {price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point} a point. Every dollar figure is priced per planner call."
+      "title": null,
+      "text": "Moving from the lean to {arm:brisk-s.high.r1} adds {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap} a month to the lean's {cost_per_month.brisk-s.low.r1} for {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.gain|abs|pts} points of pass rate, and lengthens the p95 tail."
     },
     {
       "slot": "where_it_flips",
-      "text": "The lean is the cheapest option for any pass-rate floor above {measure.pass_rate.brisk-s.low.r0.mean} and up to {measure.pass_rate.brisk-s.low.r1.mean}. Above that the cheapest is {arm:brisk-s.high.r1}, and above {measure.pass_rate.brisk-s.high.r1.mean} only {arm:atlas-m.high.r1} qualifies. A p95 budget under {measure.latency_ms.brisk-s.low.r1.p95} rules the lean out."
+      "title": null,
+      "text": "The lean is the cheapest option for any pass-rate floor above {measure.pass_rate.brisk-s.low.r0.mean} and up to {measure.pass_rate.brisk-s.low.r1.mean}."
     },
     {
       "slot": "our_lean",
+      "title": null,
       "text": "Ours, not a declared rule: {arm:brisk-s.low.r1}. Priced per call, it is the best option for any value of a point between {price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point} and {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point} a month."
     },
     {
       "slot": "what_settles_it",
-      "text": "Declarations from the planner's owner: first whether the monthly volume counts tasks or calls, which fixes the dollar bands; then a pass-rate floor and a p95 budget, or a monthly value for a point of pass rate, which picks the band."
-    },
-    {
-      "slot": "watch",
-      "text": "Multi-hop is the lean's weakest task, at {task.multihop.brisk-s.low.r1.pass_rate.mean}. The step to {arm:brisk-s.high.r1} lifts it to {task.multihop.brisk-s.high.r1.pass_rate.mean}, more than the {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.gain|abs|pts} points the step adds overall, so an owner who weights multi-hop gets more for the step than its overall price says."
+      "title": null,
+      "text": "Declarations from the planner's owner: first whether the monthly volume counts tasks or calls, which fixes the dollar bands; then a pass-rate floor and a p95 budget."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "Pass rate climbs steeply with cost up to {arm:brisk-s.low.r1} and flattens after it: the next point costs {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point} a month, against {price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point} for the last one before it.",
+      "text": "Pass rate climbs steeply with cost up to {arm:brisk-s.low.r1} and flattens after it. The next point costs {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point} a month, against {price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point} for the last one before it.",
       "weight": "lead",
       "evidence": [
         {
@@ -114,7 +116,7 @@
     },
     {
       "id": "c2",
-      "text": "A single retry raises pass rate at every model and reasoning level, most where the base is weakest: on Nano-XS with reasoning off it adds {price.nano-xs.off.r0.nano-xs.off.r1.pass_rate.gain|abs|pts} points for {price.nano-xs.off.r0.nano-xs.off.r1.pass_rate.monthly_cost_gap} a month.",
+      "text": "A single retry raises pass rate at every model and reasoning level, most where the base is weakest. On Nano-XS with reasoning off it adds {price.nano-xs.off.r0.nano-xs.off.r1.pass_rate.gain|abs|pts} points for {price.nano-xs.off.r0.nano-xs.off.r1.pass_rate.monthly_cost_gap} a month.",
       "weight": "support",
       "evidence": [
         {
@@ -141,7 +143,7 @@
     },
     {
       "id": "c3",
-      "text": "Atlas-M reaches the frontier only at its top setting: each of its other settings is matched or beaten by a cheaper Brisk-S one, and the top one adds {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.gain|abs|pts} points over {arm:brisk-s.high.r1} for {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_cost_gap} more a month.",
+      "text": "Atlas-M reaches the frontier only at its top setting. Each of its other settings is matched or beaten by a cheaper Brisk-S one, and the top one adds {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.gain|abs|pts} points over {arm:brisk-s.high.r1} for {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_cost_gap} more a month.",
       "weight": "support",
       "evidence": [
         {
@@ -179,7 +181,7 @@
     },
     {
       "id": "c4",
-      "text": "The dearer options are slower in the tail: {arm:atlas-m.high.r1} has a p95 of {measure.latency_ms.atlas-m.high.r1.p95}, against {measure.latency_ms.brisk-s.low.r1.p95} for {arm:brisk-s.low.r1}.",
+      "text": "The dearer options are slower in the tail: {arm:atlas-m.high.r1} has a p95 of {measure.latency_ms.atlas-m.high.r1.p95}. Against {measure.latency_ms.brisk-s.low.r1.p95} for {arm:brisk-s.low.r1}.",
       "weight": "support",
       "evidence": [
         {
@@ -243,7 +245,7 @@
     },
     {
       "id": "c6",
-      "text": "Each failure card the snapshot froze for the lean shows a planning slip a fix could target: a second hop folded into the first, a date window off by a day, an ambiguous name answered without asking. The cards are a sample, not a census; the date-window card names its slip the commonest wrong-argument pattern.",
+      "text": "Each failure card the snapshot froze for the lean shows a planning slip a fix could target. A second hop folded into the first, a date window off by a day, an ambiguous name answered without asking. The cards are a sample, not a census; the date-window card names its slip the commonest wrong-argument pattern.",
       "weight": "detail",
       "evidence": [
         {

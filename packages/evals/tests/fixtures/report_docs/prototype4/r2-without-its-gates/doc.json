@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "tradeoff",
-  "headline": "Brisk-S with low reasoning and one retry is the knee: {measure.pass_rate.brisk-s.low.r1.mean} pass rate for {cost_per_month.brisk-s.low.r1} a month; each point above costs far more.",
-  "lede": "Its lead over the best Nano-XS setup is {compare.brisk-s.low.r1.nano-xs.high.r1.pass_rate.overall.difference} points, a gap whose interval excludes zero. Nothing declared a minimum pass rate or a price per point, so whether a higher setup is worth its cost is the planner owner's call.",
+  "headline": "Brisk-S with low reasoning and one retry is the knee: {measure.pass_rate.brisk-s.low.r1.mean} pass rate for {cost_per_month.brisk-s.low.r1} a month",
+  "lede": "Its lead over the best Nano-XS setup is {compare.brisk-s.low.r1.nano-xs.high.r1.pass_rate.overall.difference} points, a gap whose interval excludes zero.",
   "flag": null,
+  "compare": null,
+  "also_tested": null,
   "recommends": [],
   "confidence": {
     "form": "high_if_immaterial",
@@ -11,19 +13,19 @@
       {
         "id": "nothing_declared",
         "label": null,
-        "material_if": "Material for the pick itself: a declared minimum above {measure.pass_rate.brisk-s.low.r1.mean} moves it to Brisk-S with high reasoning or to Atlas-M. The cost curve and its prices are measured and stand either way.",
+        "material_if": "Material for the pick itself: a declared minimum above {measure.pass_rate.brisk-s.low.r1.mean} moves it to Brisk-S with high reasoning or to Atlas-M",
         "checked": null
       },
       {
         "id": "no_control",
         "label": null,
-        "material_if": "Only for gaps under about a point, such as high over low reasoning on Brisk-S with retry: every interval here is read as if the setups ran different cases, which errs wide, so a paired reading could separate it. The lean rests on cost, which is measured.",
+        "material_if": "Only for gaps under about a point, such as high over low reasoning on Brisk-S with retry",
         "checked": null
       },
       {
         "id": "best_of_n",
         "label": null,
-        "material_if": "Only if the lean's lead over Nano-XS with high reasoning and retry shrinks on fresh cases; its interval runs {compare.brisk-s.low.r1.nano-xs.high.r1.pass_rate.overall.interval}. Atlas-M with high reasoning and retry, the top reading of {n_candidates}, is the one most likely to read lower.",
+        "material_if": "the lean's lead over Nano-XS with high reasoning and retry shrinks on fresh cases; its interval runs {compare.brisk-s.low.r1.nano-xs.high.r1.pass_rate.overall.interval}",
         "checked": null
       }
     ]
@@ -31,29 +33,29 @@
   "decision": [
     {
       "slot": "the_trade",
-      "text": "Above Brisk-S with low reasoning and one retry, each step buys under a point of pass rate at a steeply rising price. The top step, to Atlas-M with high reasoning and retry, costs {cost_per_month.atlas-m.high.r1} a month for a gain over Brisk-S high that is not separated from zero."
+      "title": null,
+      "text": "Above Brisk-S with low reasoning and one retry, each step buys under a point of pass rate at a steeply rising price."
     },
     {
       "slot": "where_it_flips",
-      "text": "Valuing a point of pass rate below {price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point} a month picks Nano-XS with high reasoning and retry; up to {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point}, Brisk-S low with retry; up to {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_per_point}, Brisk-S high with retry; above that, Atlas-M high with retry."
+      "title": null,
+      "text": "Valuing a point of pass rate below {price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point} a month picks Nano-XS with high reasoning and retry; up to {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point}, Brisk-S low with retry; up to {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_per_point}, Brisk-S high with retry."
     },
     {
       "slot": "our_lean",
-      "text": "Ours, not a declared rule: Brisk-S, low reasoning, one retry. It holds while a point of pass rate is worth between the first two of those prices, and its slowest calls stay fast (p95 {measure.latency_ms.brisk-s.low.r1.p95})."
+      "title": null,
+      "text": "Ours, not a declared rule: Brisk-S, low reasoning, one retry."
     },
     {
       "slot": "watch",
-      "text": "Brisk-S with high reasoning and retry reads {lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.effect} points higher, not separated ({lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.interval}); a run of today's size would read that gap the wrong way {settle.brisk-s.high.r1.brisk-s.low.r1.pass_rate.overall.wrong_side} of the time."
-    },
-    {
-      "slot": "what_settles_it",
-      "text": "The planner's owner declares a minimum pass rate or a monthly price per point. With either, the curve names one setup."
+      "title": null,
+      "text": "Brisk-S with high reasoning and retry reads {lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.effect} points higher, not clear ({lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.interval}); a run of today's size would read that gap the wrong way {settle.brisk-s.high.r1.brisk-s.low.r1.pass_rate.overall.wrong_side} of the time."
     }
   ],
   "claims": [
     {
       "id": "frontier",
-      "text": "Brisk-S with low reasoning and one retry sits where the cost curve bends: every setup that passes more costs at least twice as much.",
+      "text": "Brisk-S with low reasoning and one retry sits where the cost curve bends. Every setup that passes more costs at least twice as much.",
       "weight": "lead",
       "evidence": [
         {
@@ -108,7 +110,7 @@
     },
     {
       "id": "retry",
-      "text": "A retry is the cheapest lever: on every model, low reasoning with one retry reads at least as high as high reasoning without one, at about half the cost. It helps weak setups most, adding {lever.retry.nano-xs.off.r0.nano-xs.off.r1.pass_rate.effect} points to Nano-XS without reasoning but {lever.retry.atlas-m.high.r0.atlas-m.high.r1.pass_rate.effect} to Atlas-M at high reasoning.",
+      "text": "A retry is the cheapest lever: on every model. Low reasoning with one retry reads at least as high as high reasoning without one, at about half the cost. It helps weak setups most, adding {lever.retry.nano-xs.off.r0.nano-xs.off.r1.pass_rate.effect} points to Nano-XS without reasoning but {lever.retry.atlas-m.high.r0.atlas-m.high.r1.pass_rate.effect} to Atlas-M at high reasoning.",
       "weight": "support",
       "evidence": [
         {
@@ -135,7 +137,7 @@
     },
     {
       "id": "top",
-      "text": "Neither step above the lean is separated: high reasoning adds {lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.effect} points on Brisk-S, and swapping Atlas-M for Brisk-S at high reasoning with retry moves pass rate by {lever.model.atlas-m.high.r1.brisk-s.high.r1.pass_rate.effect} points.",
+      "text": "Neither step above the lean is separated: high reasoning adds {lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.effect} points on Brisk-S. Swapping Atlas-M for Brisk-S at high reasoning with retry moves pass rate by {lever.model.atlas-m.high.r1.brisk-s.high.r1.pass_rate.effect} points.",
       "weight": "support",
       "evidence": [
         {
@@ -166,7 +168,7 @@
     },
     {
       "id": "tasks",
-      "text": "Brisk-S low with retry trails most on multi-hop questions, where high reasoning adds {compare.brisk-s.high.r1.brisk-s.low.r1.pass_rate.task.multihop.difference} points; its kept failures collapse hops, slip a date by a day, or skip a clarifying question.",
+      "text": "Brisk-S low with retry trails most on multi-hop questions, where high reasoning adds {compare.brisk-s.high.r1.brisk-s.low.r1.pass_rate.task.multihop.difference} points. Its kept failures collapse hops, slip a date by a day, or skip a clarifying question.",
       "weight": "detail",
       "evidence": [
         {

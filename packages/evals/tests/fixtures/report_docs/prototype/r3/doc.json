@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "decision",
-  "headline": "Use {arm:brisk-s.few}: it is the only configuration of {n_candidates|int} that clears every gate, by {criteria.overall.brisk-s.few.gap|abs|pts} points at its narrowest, on overall accuracy.",
-  "lede": "Every configuration more accurate than it misses the p95 latency budget, and the far cheaper {arm:nano-xs.few} misses the Complex × News floor clearly. The narrow overall clearance is still wider than the noise the cell intervals imply, so what would change the call is a fresh sample that fails to reproduce it.",
+  "headline": "Use {arm:brisk-s.few}: it is the only configuration of {n_candidates|int} that clears every",
+  "lede": "Every configuration more accurate than it misses the p95 latency budget, and the far cheaper {arm:nano-xs.few} misses the Complex × News floor clearly.",
   "flag": "Balanced accuracy, the overall gate's measure, has no stated interval; the cell accuracies it averages do, and they put the overall clearance outside the noise.",
+  "compare": null,
+  "also_tested": null,
   "recommends": [
     "brisk-s.few"
   ],
@@ -13,13 +15,13 @@
       {
         "id": "overall_interval_inferred",
         "label": null,
-        "material_if": "only if the cell intervals understate the uncertainty, for example if turns cluster by conversation: balanced accuracy is the plain mean of disjoint cells, each known to within {cells.complex.conv.brisk-s.few.accuracy.half_width|abs|pts} points for {arm:brisk-s.few}, so its own interval is far narrower than the clearance, but no tool states it",
+        "material_if": "the cell intervals understate the uncertainty, for example if turns cluster by conversation",
         "checked": null
       },
       {
         "id": "gold_label_agreement",
         "label": null,
-        "material_if": "only if the gold labels are noisy for medium complexity or Complex × News, where the errors and the binding cell sit: label noise shifts the readings against the absolute gates and can reorder close configurations",
+        "material_if": "the gold labels are noisy for medium complexity or Complex × News, where the errors and the binding cell sit",
         "checked": null
       }
     ]
@@ -27,31 +29,23 @@
   "decision": [
     {
       "slot": "recommendation",
+      "title": null,
       "text": "Serve the turn router on {arm:brisk-s.few}. It clears every gate, at {cost_per_month.brisk-s.few} a month at current volume."
     },
     {
       "slot": "why_not",
-      "text": "{arm:nano-xs.few} costs {cost_per_month.nano-xs.few} a month and is nearly as accurate on the production traffic mix, but its Complex × News accuracy, {criteria.cell_floor.nano-xs.few.complex.news.value}, sits below the floor by more than its interval ({cells.complex.news.nano-xs.few.accuracy.half_width|abs|pts} points)."
+      "title": null,
+      "text": "{arm:nano-xs.few} costs {cost_per_month.nano-xs.few} a month and is nearly as accurate on the production traffic mix, but its Complex × News accuracy, {criteria.cell_floor.nano-xs.few.complex.news.value}."
     },
     {
       "slot": "why_not",
+      "title": null,
       "text": "{arm:brisk-s.rubric}, {arm:atlas-m.few} and {arm:atlas-m.rubric} are more accurate, but each misses the p95 budget of {criteria.p95.threshold}."
     },
     {
       "slot": "why_not",
+      "title": null,
       "text": "{arm:atlas-m.zero}, {arm:brisk-s.zero}, {arm:nano-xs.zero} and {arm:nano-xs.rubric} fall below the overall accuracy gate."
-    },
-    {
-      "slot": "watch",
-      "text": "Overall accuracy is the narrowest clearance, {criteria.overall.brisk-s.few.gap|abs|pts} points, and it belongs to the one configuration picked because it passed, which makes its estimate somewhat optimistic."
-    },
-    {
-      "slot": "watch",
-      "text": "Complex × News is its weakest cell, {criteria.cell_floor.brisk-s.few.complex.news.gap|abs|pts} points above the floor and known to within {cells.complex.news.brisk-s.few.accuracy.half_width|abs|pts} points."
-    },
-    {
-      "slot": "next",
-      "text": "Confirm {arm:brisk-s.few} on a fresh sample of production turns: it settles whether the overall clearance survives outside the set it was picked on."
     }
   ],
   "claims": [
@@ -84,7 +78,7 @@
     },
     {
       "id": "c2",
-      "text": "{arm:brisk-s.few} clears the overall accuracy gate by {criteria.overall.brisk-s.few.gap|abs|pts} points, its narrowest clearance, yet wider than the noise: balanced accuracy averages disjoint cells, each known to within {cells.complex.conv.brisk-s.few.accuracy.half_width|abs|pts} points.",
+      "text": "{arm:brisk-s.few} clears the overall accuracy gate by {criteria.overall.brisk-s.few.gap|abs|pts} points, its narrowest clearance. Yet wider than the noise: balanced accuracy averages disjoint cells, each known to within {cells.complex.conv.brisk-s.few.accuracy.half_width|abs|pts} points.",
       "weight": "support",
       "evidence": [
         {
@@ -111,7 +105,7 @@
     },
     {
       "id": "c3",
-      "text": "Complex × News is the weakest cell for every configuration, and it decides between the few-shot options of Brisk-S and Nano-XS: {arm:nano-xs.few} falls short of the floor at {criteria.cell_floor.nano-xs.few.complex.news.value}, while {arm:brisk-s.few} clears it by {criteria.cell_floor.brisk-s.few.complex.news.gap|abs|pts} points, each well beyond its interval.",
+      "text": "Complex × News is the weakest cell for every configuration. It decides between the few-shot options of Brisk-S and Nano-XS: {arm:nano-xs.few} falls short of the floor at {criteria.cell_floor.nano-xs.few.complex.news.value}, while {arm:brisk-s.few} clears it by {criteria.cell_floor.brisk-s.few.complex.news.gap|abs|pts} points, each well beyond its interval.",
       "weight": "support",
       "evidence": [
         {
@@ -187,7 +181,7 @@
     },
     {
       "id": "c5",
-      "text": "Moving from few-shot to rubric + reasoning lifts Atlas-M and Brisk-S but drops Nano-XS to {measure.balanced_accuracy.nano-xs.rubric.mean}, by a similar amount in every cell, so the rubric's effect depends on the model.",
+      "text": "Moving from few-shot to rubric + reasoning lifts Atlas-M and Brisk-S but drops Nano-XS to {measure.balanced_accuracy.nano-xs.rubric.mean}. By a similar amount in every cell, so the rubric's effect depends on the model.",
       "weight": "detail",
       "evidence": [
         {

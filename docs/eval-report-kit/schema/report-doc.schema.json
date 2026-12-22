@@ -597,7 +597,7 @@
         }
       ],
       "default": null,
-      "description": "One sentence under the table, at most 180 characters as printed, on the arms it leaves out and why; null where it leaves none out.",
+      "description": "One or two sentences under the table, at most 180 characters as printed, on the arms it leaves out and why; null where it leaves none out.",
       "title": "Also Tested"
     },
     "recommends": {

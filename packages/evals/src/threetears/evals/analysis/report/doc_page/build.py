@@ -242,13 +242,14 @@ def _keyed_noun(key: str, noun: str, report_input: ReportInput) -> str:
 
 
 def _masthead_counts(report_input: ReportInput, kind: str) -> str:
-    """The masthead's counts, as figure keys where they resolve: the arms, then the tasks or aspects, then the cases;
+    """The masthead's counts, as figure keys where they resolve: the arms, the control by the name the page prints for
+    it (never its label, which the page's own check refuses where the two differ, #1632), then the tasks or aspects, then the cases;
     each noun singular where its count is one (``vs 1 candidate``, ``× 1 repeat``)."""
     counts: list[str] = []
     if kind == "change":
-        name = _first_resolving(("control.name", "control.id"), report_input)
+        name = next((arm.name for arm in fact_arms(report_input) if arm.role == "control"), None)
         candidates = _keyed_noun("n_candidates", "candidate", report_input)
-        counts.append(f"{{{name}}} vs {{n_candidates}} {candidates}" if name else f"{{n_candidates}} {candidates}")
+        counts.append(f"{name} vs {{n_candidates}} {candidates}" if name else f"{{n_candidates}} {candidates}")
     elif kind == "choice":
         counts.append(f"{len(report_input.arms)} arms")
     if report_input.tasks:

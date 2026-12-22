@@ -24,7 +24,6 @@ __all__ = [
     "CLAIM_WORD",
     "COMPARE_CANDIDATE",
     "COMPARE_PLACE",
-    "COMPARE_SCORED",
     "CONDITIONS_JOIN",
     "CONDITION_TEMPLATE",
     "CONFIDENCE_SAID",
@@ -81,9 +80,8 @@ SLOT_TITLES: Final[dict[str, str]] = {
 #: The pass rate's name on page one, which no input labels: it is what the trials came to, not a measure a host declares.
 PASS_RATE_NAME: Final = "pass rate"
 
-#: The comparison table's heads where it compares more than one arm: the column naming each row's arm, and its value.
+#: The comparison table's head over its candidates' values where it compares more than one: each row names its own.
 COMPARE_CANDIDATE: Final = "Candidate"
-COMPARE_SCORED: Final = "Its figure"
 
 #: The comparison table's head over its aspects, for a reader who hears the table (the measure's name heads the rows).
 COMPARE_PLACE: Final = "Aspect"
@@ -118,7 +116,7 @@ SMALLER_CAVEATS: Final[dict[str, str]] = {
 CONFIDENCE_SAID: Final[dict[str, str]] = {
     "high": "No caveat is open.",
     "high_if_immaterial": "The answer stands if none of these turns out to matter.",
-    "low": "Low confidence: the evidence is thin, whatever the caveats.",
+    "low": "Low confidence: the evidence is thin.",
 }
 
 #: The sentence of each caveat code assigns, by its kind: the fact alone, with no full stop
@@ -135,7 +133,7 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
     "unsettled": "Left unsettled past its margin on {name}",
     "latency": "Latency is not compared",
     "unreported": "Recorded but not reported: {name}",
-    "judge_unstated": "Nothing says which judge scored some of this, or how well it scores",
+    "judge_unstated": "Nothing says which judge scored some of these figures",
     "judge_partly_uncalibrated": "No person has checked some of the judges' scoring yet",
     "no_control": "No arm is the control",
     "nothing_declared": "Nothing declares what is good enough",

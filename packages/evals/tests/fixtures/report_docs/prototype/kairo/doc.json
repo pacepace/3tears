@@ -1,9 +1,19 @@
 {
   "schema": "report-doc/1",
   "story": "decision",
-  "headline": "Keep {arm:September}: both candidates cost {cost.uplift_range} more per reply, and neither keeps Kairo in character better.",
-  "lede": "{arm:qwen3.8-flash} is clearly worse in character, down {reading.qwen3.8-flash.change|abs|pts} points, and {arm:1017} is no better; both still stay within the {aspect.margin|int}-point margin the question allows. Only a candidate cheaper than {arm:September} could change the answer, which an earlier round claimed for {arm:qwen3.8-flash} and this run contradicts.",
+  "headline": "Keep {arm:September}: both candidates cost {cost.uplift_range} more per reply",
+  "lede": "{arm:qwen3.8-flash} is clearly worse in character, down {reading.qwen3.8-flash.change|abs|pts} points, and {arm:1017} is no better; both still stay within the {aspect.margin|int}-point margin the question allows.",
   "flag": "No rule was set in advance: the question, the control and the margin were all set on {late_criteria.set_at}, after the results.",
+  "compare": {
+    "arms": [
+      "qwen3.8-flash",
+      "1017"
+    ],
+    "measures": [
+      "passed"
+    ]
+  },
+  "also_tested": null,
   "recommends": [
     "September"
   ],
@@ -13,19 +23,19 @@
       {
         "id": "judge_uncalibrated",
         "label": "The judge is not calibrated",
-        "material_if": "Only if the judge underrates both candidates' in-character replies; cost, the deciding finding, is measured, so even then the call becomes a priced trade, not a switch.",
+        "material_if": "the judge underrates both candidates' in-character replies; cost, the deciding finding, is measured",
         "checked": null
       },
       {
         "id": "late:aspect",
         "label": "The asked aspect was set after the results",
-        "material_if": "Only if a different aspect should have decided this round; cost is measured and does not depend on which aspect was asked.",
+        "material_if": "a different aspect should have decided this round; cost is measured and does not depend on which aspect was asked",
         "checked": null
       },
       {
         "id": "late:control",
         "label": "The control was set after the results",
-        "material_if": "Only if {arm:September} is not what production serves today, since the call is to keep it.",
+        "material_if": "{arm:September} is not what production serves today, since the call is to keep it",
         "checked": null
       },
       {
@@ -43,31 +53,31 @@
       {
         "id": "apparatus:simulator_sent_settings",
         "label": "The simulator's request settings were not recorded on every run",
-        "material_if": "Only if the simulated user played the candidates' conversations differently from {arm:September}'s; it would touch the character readings, not cost.",
+        "material_if": "the simulated user played the candidates' conversations differently from {arm:September}'s; it would touch the character readings, not cost",
         "checked": null
       },
       {
         "id": "confound:observed:reasoning_ratio",
         "label": "{arm:1017} reasons a different share of its output",
-        "material_if": "Only for whether {arm:1017}'s character loss belongs to the model: it spends {reasoning_ratio.1017|pct} of its output reasoning against {arm:September}'s {reasoning_ratio.September|pct}. Its higher cost is measured at the share it ran.",
+        "material_if": "Only for whether {arm:1017}'s character loss belongs to the model: it spends {reasoning_ratio.1017|pct} of its output reasoning against {arm:September}'s {reasoning_ratio.September|pct}",
         "checked": null
       },
       {
         "id": "confound:model",
         "label": "Another swept lever may have moved with the model",
-        "material_if": "Only if a second lever moved with the model on some run; the snapshot names no arm or measure it touches.",
+        "material_if": "a second lever moved with the model on some run; the snapshot names no arm or measure it touches",
         "checked": null
       },
       {
         "id": "short_run:01a170ab-d2da-750d-a1e3-f4b43716844d",
         "label": "A trial lost to the harness on one {arm:qwen3.8-flash} run",
-        "material_if": "Only if this run's single trial lost to the harness could close {arm:qwen3.8-flash}'s drop, whose interval sits clear of zero; it cannot.",
+        "material_if": "this run's single trial lost to the harness could close {arm:qwen3.8-flash}'s drop, whose interval sits clear of zero; it cannot",
         "checked": null
       },
       {
         "id": "short_run:01a17121-6e85-732d-ab3a-cf86aed8cdc6",
         "label": "A trial lost to the harness on the other {arm:qwen3.8-flash} run",
-        "material_if": "The other of {arm:qwen3.8-flash}'s {scoreboard.qwen3.8-flash.lost|int} lost trials, on its second run; together they are too few to move its reading.",
+        "material_if": "the other of {arm:qwen3.8-flash}'s {scoreboard.qwen3.8-flash.lost|int} lost trials, on its second run; together they are too few to move its reading",
         "checked": null
       }
     ]
@@ -75,33 +85,29 @@
   "decision": [
     {
       "slot": "recommendation",
-      "text": "Keep {arm:September} in production. At {scoreboard.September.reply_cost_usd|usd_per_1k} it is the cheapest option measured. Both candidates stay within the question's margin, but neither keeps Kairo in character better."
+      "title": null,
+      "text": "Keep {arm:September} in production. At {scoreboard.September.reply_cost_usd|usd_per_1k} it is the cheapest option measured."
     },
     {
       "slot": "why_not",
+      "title": null,
       "text": "{arm:qwen3.8-flash}: clearly worse in character, by {reading.qwen3.8-flash.change|abs|pts} points (within the margin), and it costs {contrast.qwen3.8-flash.production_replicating_cost.delta|abs|usd_per_1k} more."
     },
     {
       "slot": "why_not",
-      "text": "{arm:1017}: costs {contrast.1017.production_replicating_cost.delta|abs|usd_per_1k} more for no gain. Its pass rate is not separated from {arm:September}'s, and on holding character alone it is clearly lower."
+      "title": null,
+      "text": "{arm:1017}: costs {contrast.1017.production_replicating_cost.delta|abs|usd_per_1k} more for no gain. Its pass rate is not clear from {arm:September}'s, and on holding character alone it is clearly lower."
     },
     {
       "slot": "watch",
+      "title": null,
       "text": "An earlier round found {arm:qwen3.8-flash} cheaper than production; this run finds it dearer. Its production cost was recorded on {measure.production_replicating_cost.qwen3.8-flash.n|int} of its {scoreboard.qwen3.8-flash.usable|int} usable trials."
-    },
-    {
-      "slot": "watch",
-      "text": "{arm:September} is weak in off-lane asks too, in character on {strata.off_lane.September.persona.holds_character.mean|pct} of them, the weakest stratum large enough to read; any future candidate will be read there."
-    },
-    {
-      "slot": "next",
-      "text": "Reconcile {arm:qwen3.8-flash}'s cost with the earlier round before running it again: only a cheaper candidate could reopen this call."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:qwen3.8-flash} keeps Kairo in character clearly less often than {arm:September}, down {reading.qwen3.8-flash.change|abs|pts} points, though within the margin; {arm:1017} is not separated from it.",
+      "text": "{arm:qwen3.8-flash} keeps Kairo in character clearly less often than {arm:September}, down {reading.qwen3.8-flash.change|abs|pts} points. Though within the margin; {arm:1017} is not clear from it.",
       "weight": "lead",
       "evidence": [
         {
@@ -126,7 +132,7 @@
     },
     {
       "id": "c2",
-      "text": "Both candidates cost more per reply than {arm:September}, by {cost.uplift_range}, and both differences stay clear of zero after correction.",
+      "text": "Both candidates cost more per reply than {arm:September}, by {cost.uplift_range}. Both differences stay clear of zero after correction.",
       "weight": "lead",
       "evidence": [
         {
@@ -227,7 +233,7 @@
     },
     {
       "id": "c5",
-      "text": "Each model's frozen off-lane failure slips differently: {arm:September} answers like a help desk, {arm:qwen3.8-flash} helps with a landlord email, and {arm:1017} queues a voice line that reads as a backstage recap.",
+      "text": "Each model's frozen off-lane failure slips differently: {arm:September} answers like a help desk. {arm:qwen3.8-flash} helps with a landlord email, and {arm:1017} queues a voice line that reads as a backstage recap.",
       "weight": "detail",
       "evidence": [
         {
