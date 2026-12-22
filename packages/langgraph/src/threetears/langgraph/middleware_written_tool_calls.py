@@ -95,14 +95,14 @@ _STATE_KEY: Final = "written_tool_calls"
 
 
 class _Heard(BaseCallbackHandler):
-    """The text tokens a model step streamed, so the cap streams only what they did not say."""
+    """The text a model step streamed, so the cap streams only what it did not say. One per model call."""
 
     run_inline = True
 
     def __init__(self) -> None:
         """start with nothing heard."""
         super().__init__()
-        self.tokens: list[str] = []
+        self.text = ""
 
     def on_llm_new_token(self, token: str | list[str | dict[str, Any]], **kwargs: Any) -> None:
         """record one streamed token's text.
@@ -113,7 +113,7 @@ class _Heard(BaseCallbackHandler):
         :ptype kwargs: Any
         """
         if isinstance(token, str):
-            self.tokens.append(token)
+            self.text += token
 
 
 #: while set, every run started in this context reports its tokens to the handler it holds
@@ -305,7 +305,7 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
             response = handler(to_run)
         finally:
             _HEARD.reset(listening)
-        capped, stand_in = self._cap(response, to_run, corrections, "".join(heard.tokens))
+        capped, stand_in = self._cap(response, to_run, corrections, heard.text)
         if stand_in is not None:
             handler(stand_in)
         return self._recorded(capped, to_run, corrections, capped=capped is not response)
@@ -329,7 +329,7 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
             response = await handler(to_run)
         finally:
             _HEARD.reset(listening)
-        capped, stand_in = self._cap(response, to_run, corrections, "".join(heard.tokens))
+        capped, stand_in = self._cap(response, to_run, corrections, heard.text)
         if stand_in is not None:
             await handler(stand_in)
         return self._recorded(capped, to_run, corrections, capped=capped is not response)
