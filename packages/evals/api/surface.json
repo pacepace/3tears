@@ -5366,7 +5366,27 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.analysis.DocCompare": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.analysis.DocCompareGroup": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.analysis.DocCompareRow": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.analysis.DocConfidence": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.analysis.DocEntry": {
       "kind": "model",
       "signature": "",
       "tier": "provisional"

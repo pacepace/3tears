@@ -111,6 +111,7 @@ from threetears.evals.analysis.report.parts.words import (
     OVERALL,
 )
 from threetears.evals.analysis.report.gates import GateCheck, gate_check
+from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.report_input import (
     Aspect,
     Contrast,
