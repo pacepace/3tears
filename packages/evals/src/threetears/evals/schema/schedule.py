@@ -231,8 +231,9 @@ class ScheduleBars(EvalDocumentModel, CoreShapeModel):
     sink. An empty ``fail_on`` reads no bar.
 
     Its figures are held where a schedule is written (``schedule_create``, ``schedule_update``), never where a stored
-    one is read: a token this build does not know, a window under 2, a ``fail_on`` with no ``behavior``, or one whose
-    behaviour has no registered bar is refused there, since one unreadable schedule leaves its whole scope unticked.
+    one is read: a token this build does not know, a window under 2, a blank ``behavior``, a ``fail_on`` with no
+    ``behavior``, or one whose behaviour has no registered bar is refused there, since one unreadable schedule leaves its
+    whole scope unticked.
     """
 
     fail_on: list[str] = Field(
@@ -242,13 +243,11 @@ class ScheduleBars(EvalDocumentModel, CoreShapeModel):
     )
     behavior: str | None = Field(
         default=None,
-        min_length=1,
         description="The behaviour whose registered bars the runs are held to; required when `fail_on` names a "
         "verdict.",
     )
     window: int | None = Field(
         default=None,
-        ge=2,
         description="How many of the schedule's completed runs are pooled, at least 2; None pools "
         f"ceil({_DEFAULT_BAR_WINDOW} / launch.k_runs).",
     )
@@ -257,11 +256,10 @@ class ScheduleBars(EvalDocumentModel, CoreShapeModel):
         """How many completed runs the window pools for a launch repeating each case ``k_runs`` times.
 
         :param k_runs: The launch's repeats of each case.
-        :return: ``window`` where stated, else ``ceil(14 / k_runs)``, never under 2.
+        :return: ``window`` where stated, else ``ceil(14 / k_runs)``, never under 2, a stored ``window`` included.
         """
-        if self.window is not None:
-            return self.window
-        return max(2, math.ceil(_DEFAULT_BAR_WINDOW / k_runs))
+        stated = self.window if self.window is not None else math.ceil(_DEFAULT_BAR_WINDOW / k_runs)
+        return max(2, stated)
 
 
 class ScheduleSuspension(EvalDocumentModel, CoreShapeModel):
