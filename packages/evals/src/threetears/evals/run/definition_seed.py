@@ -103,7 +103,8 @@ no digest: a stored nameless template case is given its corpus case's name, and 
 corpus's **presentation names** it lacks (``goal_check_names`` and ``stratum_names``, the
 :data:`~threetears.evals.schema.models.TEMPLATE_PRESENTATION_FIELDS` no digest reads). The second fills, on the
 template's current revision, each entry the stored template holds none for: a goal check the stored template has
-and names nothing, a stratum it names nothing, with a name it gives no other check or stratum. An entry the store
+and names nothing, a stratum it names nothing, with a name it gives no other check or stratum. A declared name it
+cannot give is reported with why (``SeedOutcome.presentation_skipped``). An entry the store
 holds when the seed reads the template is never overwritten, and ``updated_at`` is left as it is, as
 ``update_template`` leaves it for a presentation-only edit; a second pass writes nothing. The write is not
 conditional, so an ``update_template`` landing between the read and the write can be lost, the race two
@@ -568,6 +569,12 @@ class SeedOutcome:
     #: Names of stored templates whose presentation-name fill the store refused (``StorageError``), each with the
     #: store's reason, per doc type (``eval_template``). Logged at WARNING; the next boot tries again.
     presentation_fill_failed: dict[str, dict[str, str]] = field(default_factory=dict)
+    #: Names of stored templates a presentation name of the corpus could not be given, per doc type
+    #: (``eval_template``), each with one line per name skipped and why (``goal check <check>: not held by the stored
+    #: template``, ``stratum <id>: name '<name>' already on stratum <other>``). Each is logged at WARNING, and reported
+    #: on every boot until the corpus or the stored template moves. A check or stratum that holds a name keeps it, and
+    #: is not reported.
+    presentation_skipped: dict[str, dict[str, list[str]]] = field(default_factory=dict)
 
     @property
     def total_created(self) -> int:
@@ -630,6 +637,11 @@ class SeedOutcome:
         return sum(len(names) for names in self.presentation_fill_failed.values())
 
     @property
+    def total_presentation_skipped(self) -> int:
+        """Stored templates a presentation name of the corpus could not be given."""
+        return sum(len(names) for names in self.presentation_skipped.values())
+
+    @property
     def nothing_to_do(self) -> bool:
         """True when the pass neither wrote, skipped, failed nor withheld anything.
 
@@ -651,6 +663,7 @@ class SeedOutcome:
             or self.total_name_fill_contended
             or self.total_presentation_named
             or self.total_presentation_fill_failed
+            or self.total_presentation_skipped
         )
 
     def summary(self) -> str:
@@ -678,6 +691,7 @@ class SeedOutcome:
             | set(self.name_fill_contended)
             | set(self.presentation_named)
             | set(self.presentation_fill_failed)
+            | set(self.presentation_skipped)
         ):
             part = f"{doc_type}: {self.created.get(doc_type, 0)} created"
             if keys := self.created_keys.get(doc_type):
@@ -713,6 +727,9 @@ class SeedOutcome:
             if presentation_failed := self.presentation_fill_failed.get(doc_type):
                 reasons = ", ".join(f"{name}: {reason}" for name, reason in presentation_failed.items())
                 part += f", {len(presentation_failed)} PRESENTATION NAMES REFUSED BY STORAGE ({reasons})"
+            if presentation_skipped := self.presentation_skipped.get(doc_type):
+                skips = ", ".join(f"{name}: {', '.join(entries)}" for name, entries in presentation_skipped.items())
+                part += f", {len(presentation_skipped)} PRESENTATION NAMES SKIPPED ({skips})"
             parts.append(part)
         return "; ".join(parts)
 
@@ -800,8 +817,9 @@ def seed_eval_definitions(host: EvalHost, corpus: SeedCorpus) -> SeedOutcome:
     A stored template is given each presentation name (``goal_check_names``, ``stratum_names``) the corpus's
     template of its name declares for an entry the stored current revision names nothing, reported under
     ``presentation_named``, or under ``presentation_fill_failed`` when the store refuses the write. An entry the store
-    holds is never overwritten, a name the stored template already gives another entry is not given twice, a goal
-    check the stored template does not hold is not named, and ``updated_at`` is left as it is.
+    holds is never overwritten, and ``updated_at`` is left as it is. A name the stored template already gives another
+    entry is not given twice and a goal check the stored template does not hold is not named: each is reported under
+    ``presentation_skipped`` with its reason.
 
     A write the storage layer refuses (``StorageError``) is counted as ``failed``, never as
     created, and does not abort the seed: one refused definition is no reason to leave the
@@ -907,9 +925,12 @@ def seed_eval_definitions(host: EvalHost, corpus: SeedCorpus) -> SeedOutcome:
         lambda t: (t.name,),
         lambda t: storage.save_template(t.model_copy(update={"seed_digest": template_digest(t)})),
     )
-    outcome.presentation_named, outcome.presentation_fill_failed = fill_presentation_names(
+    fill = fill_presentation_names(
         storage, corpus.scope_id, templates, current_revisions(stored_templates), event="eval.seed"
     )
+    outcome.presentation_named = fill.named
+    outcome.presentation_fill_failed = fill.failed
+    outcome.presentation_skipped = fill.skipped
     _seed_doc_type(
         outcome,
         "rubric_dim",
@@ -949,14 +970,38 @@ def seed_eval_definitions(host: EvalHost, corpus: SeedCorpus) -> SeedOutcome:
 
 
 class PresentationFill(NamedTuple):
-    """What one presentation-name fill wrote and what the store refused, in the shape :class:`SeedOutcome` and
-    :class:`~threetears.evals.run.definition_drift.DefinitionReset` report them."""
+    """What one presentation-name fill wrote, what the store refused and what it skipped, in the shape
+    :class:`SeedOutcome` and :class:`~threetears.evals.run.definition_drift.DefinitionReset` report them."""
 
     #: Per doc type (``eval_template``), each template name given names -> the entries written (``goal check <check>``,
     #: ``stratum <id>``).
     named: dict[str, dict[str, list[str]]]
     #: Per doc type (``eval_template``), each template name whose fill the store refused -> the store's reason.
     failed: dict[str, dict[str, str]]
+    #: Per doc type (``eval_template``), each template name a declared name could not be given -> one line per name
+    #: skipped, with why.
+    skipped: dict[str, dict[str, list[str]]]
+
+
+def _skipped_names(corpus: EvalTemplate, stored: EvalTemplate) -> list[str]:
+    """One line for each presentation name of ``corpus`` that ``stored`` cannot be given, with why: its goal check is
+    not one ``stored`` holds, or ``stored`` gives the name to another. An entry ``stored`` names is no skip."""
+    on_check = {name: check for check, name in stored.goal_check_names.items()}
+    on_stratum = {name: stratum for stratum, name in stored.stratum_names.items()}
+    skips = []
+    for check, name in corpus.goal_check_names.items():
+        if check in stored.goal_check_names:
+            continue
+        if check not in stored.goal_state_checks:
+            skips.append(f"goal check {check}: not held by the stored template")
+        elif name in on_check:
+            skips.append(f"goal check {check}: name {name!r} already on goal check {on_check[name]}")
+    skips += [
+        f"stratum {stratum}: name {name!r} already on stratum {on_stratum[name]}"
+        for stratum, name in corpus.stratum_names.items()
+        if stratum not in stored.stratum_names and name in on_stratum
+    ]
+    return skips
 
 
 def fill_presentation_names(
@@ -984,15 +1029,22 @@ def fill_presentation_names(
     :param templates: The corpus's templates, whose names are given.
     :param stored: Each template name's current revision, as the caller read it.
     :param event: The log event the fill's lines open with (``eval.seed``, ``eval.reset_definitions``).
-    :return: The templates filled, with the entries written, and those whose write the store refused, with its reason.
+    :return: The templates filled, with the entries written; those whose write the store refused, with its reason; and
+        those a declared name could not be given, with each name skipped and why (also logged at WARNING).
     """
-    fill = PresentationFill(named={}, failed={})
+    fill = PresentationFill(named={}, failed={}, skipped={})
     for template in templates:
         if not (template.goal_check_names or template.stratum_names) or (held := stored.get(template.name)) is None:
             continue
         current = storage.load_template(held.id, scope_id)
         if current is None or current.archived:
             continue  # retired, as the seed reads an archived definition: nothing is written into it
+        if skips := _skipped_names(template, current):
+            fill.skipped.setdefault("eval_template", {})[template.name] = skips
+            for skip in skips:
+                log.warning(
+                    "%s eval_template=%s scope=%s presentation name skipped, %s", event, template.name, scope_id, skip
+                )
         checks = {
             check: name
             for check, name in template.goal_check_names.items()

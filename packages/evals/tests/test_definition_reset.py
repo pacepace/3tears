@@ -2116,6 +2116,19 @@ def test_a_template_the_reset_leaves_current_is_given_the_names_it_lacks_and_a_s
     assert "presentation" not in again.render()
 
 
+def test_a_name_the_reset_cannot_give_is_reported_with_its_reason_and_logged(caplog: pytest.LogCaptureFixture) -> None:
+    storage, _, stored = _seeded_bare_then_named_by_an_operator()
+    clashing = _template().model_copy(update={"stratum_names": {"plain": "Operator's lookalikes"}})
+    skip = 'stratum plain: name "Operator\'s lookalikes" already on stratum lookalike'
+
+    with caplog.at_level(logging.WARNING, logger="threetears.evals.run.definition_seed"):
+        reset = _reset(storage, _corpus(clashing), [TEMPLATE_KEY])
+
+    assert reset.presentation_skipped == {"eval_template": {stored.name: [skip]}} and reset.presentation_named == {}
+    assert f"{TEMPLATE_KEY}: PRESENTATION NAMES SKIPPED ({skip})" in reset.render().splitlines(), reset.render()
+    assert any("eval.reset_definitions" in r.getMessage() and skip in r.getMessage() for r in caplog.records)
+
+
 def test_a_template_the_reset_was_not_named_is_filled_when_it_reads_current_after() -> None:
     storage, _, _ = _seeded_bare_then_named_by_an_operator()
 
