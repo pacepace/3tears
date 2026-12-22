@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import Final
 
 from threetears.evals.analysis.report.keys.figure import Figure
+from threetears.evals.analysis.report.keys.reads import _the_page_s_cost
 from threetears.evals.analysis.report.keys.settle import _ON_ASPECT, _family_of
 from threetears.evals.analysis.report.keys.vocabulary import (
     _Family,
@@ -103,6 +104,8 @@ COST_SOURCE_FAMILY: Final[_Family] = _family_of(
     "`unpriced`, the replies with a call nobody priced (its dollars are then at least what is stated, and no share is)",
     resolve=_cost_source,
     derived_statistics=tuple(f"{source}.gap_share" for source in COST_SOURCE_NAMES),
+    # A source's dollars are a part of the page's cost, held under its measure as the results table holds them.
+    ledger_as=_the_page_s_cost(*COST_SOURCE_NAMES),
     example="aspects.answers.cost_source.fast.v2.tools.gap_share",
 )
 

@@ -310,12 +310,20 @@ def pass_rate_cell(report_input: ReportInput, arm: str, aspect: str | None = Non
         # Where no scoreboard counts this arm's passes, the figure is the input's own pass rate measure's, which the
         # column rules record the cell under.
         return cell if figure is None else forms.of_measure(cell, measure=_FALLBACK_PASS_RATE, kind="measure")
-    cell = TableCell(
-        value=forms.level(TRIAL_PASS_NAME, row.passed / row.usable, kind="trial").text,
-        flag=PASSES_TEMPLATE.format(passed=row.passed, usable=row.usable),
-    )
+    rate, counted = row.passed / row.usable, PASSES_TEMPLATE.format(passed=row.passed, usable=row.usable)
+    printed = forms.level(TRIAL_PASS_NAME, rate, kind="trial").text
+    if _rounded_away(printed, rate):
+        # A few passes in many trials: the count is exact where the page's whole percent is not (3 of 120 as 2%).
+        return TableCell(value=counted)
+    cell = TableCell(value=printed, flag=counted)
     # A figure of the pass rate, which the column rules record the cell under.
     return forms.of_measure(cell, measure=TRIAL_PASS_NAME, kind="trial")
+
+
+def _rounded_away(printed: str, rate: float) -> bool:
+    """Whether a small rate's percent, as its page prints it, is off by more than a tenth of itself."""
+    held = float(printed.removesuffix("%")) / 100.0 if printed.endswith("%") else rate
+    return 0 < rate and abs(held - rate) > rate / 10
 
 
 def _trials(report_input: ReportInput, arm: str, aspect: str | None = None) -> TableCell:
@@ -379,7 +387,7 @@ def _setting_name(report_input: ReportInput, setting: str) -> str:
 
 #: What a stored value cut short ends on, and what its words then say.
 _CUT = "…"
-_CUT_SAID = "and more, cut short where it was stored"
+_CUT_SAID = "the rest was not stored"
 
 #: How an unset value is stored, and how it is said.
 _UNSET = frozenset({"", "(none)"})
@@ -448,7 +456,7 @@ def setting_said(value: object) -> str:
     if held is None:
         return text
     said, cut = held
-    return f"{_object_said(said)}, {_CUT_SAID}" if cut else _object_said(said)
+    return f"{_object_said(said)}; {_CUT_SAID}" if cut else _object_said(said)
 
 
 def _setting_columns(report_input: ReportInput) -> tuple[list[TableColumn], dict[str, dict[str, TableCell]]]:

@@ -15,18 +15,17 @@ A report is not a tour of the data. An arm nobody would pick gets one line (`als
 
 ## Both sides, then the call
 
-Before drafting, for each arm the decision compares with the control, read every aspect's differences in both directions: `contrasts_list` with `arm_filter`, every page, the corrected contrasts and then the exploratory ones, which come least likely by luck first. List each clear and each likely one under "favours it" or "against it". Keep the ones the decider would care about: something a user would notice, something that costs money, something a gate reads. Those go on page one (`in_its_favour`, `against_it`) or in a claim. The rest go in `omitted` with a reason, and "it is exploratory" is not a reason.
+Before drafting, for each arm the decision compares with the control, read every aspect's differences in both directions: `contrasts_list` with `arm_filter`, every page, the corrected contrasts and then the exploratory ones, which come least likely by luck first. List each clear and each likely one under "favours it" or "against it", and sort findings from leads (`statistics.md`). Keep the findings the decider would care about: something a user would notice, something that costs money, something a gate reads. Those go on page one (`in_its_favour`, `against_it`) or in a claim. The rest go in `omitted` with a reason; "it is exploratory" is never one, least of all for a clear loss.
 
-- **Honest emphasis runs both ways.** The pick's weak sides are shown, and so is what favours the arm you turn down. "No gain" over a clear lean toward the loser hides something the decider would weigh.
-- One lean on the same measure across aspects is one finding ("on all three"), not three.
-- **Show the pick's weakest margin** in Watch, cited by its `weakest.*` keys, which are code's measure and the editor's. If another margin matters more to the call, Watch names both and says why.
+- **Honest emphasis runs both ways.** The pick's weak sides are shown, and so is what favours the arm you turn down. Page one's table holds what the question is decided on, never only the measure one side won.
+- **Show the pick's weakest margin** in Watch, by its `weakest.*` keys, which are code's measure and the editor's. If another margin matters more to the call, Watch names both.
 - Status follows the direction of the change, not the margin (`statistics.md`): approval colors on a regression read as approval.
 
 ## Explain a gap before you qualify it
 
 A reader's first question about a gap is "why?". Answer from what the arm did before you reach for a confound.
 
-- **Cost.** Read what the gap is made of. `aspects.<aspect>.cost_source.<arm>.<source>` splits an arm's cost into its own calls (`candidate`), models its tools call (`inner_agent`) and paid tools (`external`); `tools` is the last two together, and `.gap_share` is a source's share of the gap against the control. Then find what the arm did differently: the measures that count what it does (how often it searched, checked or retried, how long it reasoned), which `campaign_overview` lists and `measure_read` reads per arm. `what_explains_it` says that with both rates: "it fact-checks far more often, in 55% of trials against 10%". Where the run recorded neither, say the cause is unknown; don't guess one.
+- **Cost.** Read what the gap is made of. `aspects.<aspect>.cost_source.<arm>.<source>` splits an arm's cost into its own calls (`candidate`), models its tools call (`inner_agent`) and paid tools (`external`); `tools` is the last two together, and `.gap_share` is a source's share of the gap against the control. Then find what the arm did differently: the measures that count what it does (how often it searched, checked or retried, how long it reasoned), which `campaign_overview` lists and `measure_read` reads per arm. `what_explains_it` gives the deciding fact, the source that carries the gap with both figures, not a symptom of it: "paid searches and fact-checks: $10 per 1,000 replies against $0.79. Its own calls cost about the same." If the page can't say whether the extra spend bought anything, one clause says so: it is the decider's next question. Where the run recorded no cause, say it is unknown; don't guess one.
 - **A cost belongs to the provider routing, not the model.** The same model from another host can cost several times as much. A page that compares costs names the provider each was served by (`campaign_overview`'s `served_by`) once, in the cost claim or Method, or says the routing is unknown, and never ranks models on cost alone as if the cost were the model's. Routing is the explanation only where the gap sits in the model's own calls and the hosts differ. A gap that sits in its tools is what the arm did, whoever served it. A tool the model called (`tool_spend`) is spend, never a provider.
 - **Quality.** Read the checks and judged dimensions under a pass rate for the one that moved, and the failures (`examples_list`) for what it looks like.
 - A latency or cost win needs the delivery rate beside it: an arm can buy a shorter tail by declining work.
@@ -34,7 +33,7 @@ A reader's first question about a gap is "why?". Answer from what the arm did be
 
 ## Elision
 
-Leaving things out is most of the craft, and it has to be accountable. Everything substantial you saw and left out goes in `omitted` with a one-line reason the editor can check. The test: would a reader who saw it decide differently? If yes, it stays.
+Leaving things out is most of the craft, and it has to be accountable. Everything substantial you left out goes in `omitted` with a one-line reason the editor can check. The test: would a reader who saw it decide differently? If yes, it stays.
 
 - Method statistics (repeats, depth, pass^k, intervals, correction) belong in Method or the appendix: they say how the evidence was gathered, not what it says.
 - If the data a comparison needs is missing, say so in one caption line. Never fill it in.
@@ -52,7 +51,6 @@ Disagree with `options_dominance` only for a reason the page states, such as an 
 - A gate with no figure for an option is not passed.
 - An aspect that occurs inside every task (safety, speculation) gates every option that would receive any traffic, not one task. Reading it per task invents savings.
 - Gate the asked aspect on its own readings. If a floor speaks for a different measure than the reading does, show it separately and name the mismatch in Method.
-- "Pass" means whatever the campaign defined. If the campaign doesn't say, say so plainly.
 - Rank on the scope that matches what was changed: a subsystem change read on whole-turn figures can pick the wrong arm.
 
 ## Caveats and confidence
@@ -60,8 +58,8 @@ Disagree with `options_dominance` only for a reason the page states, such as an 
 Code ranks the open caveats. Page one prints the first two under "Before relying on this" and folds the rest beneath them. You don't order them. You do three things:
 
 - **Land each once, where it applies.** One that touches the whole comparison goes in the confidence; one that touches one arm or finding goes on that claim (its `caveats`); a method-reach one may sit on a Method term; one no claim covers goes in the confidence, where it folds. A late criterion touches only the aspects `campaign_overview` names on it.
-- **Give each one plain condition** (`material_if`): one clause that finishes the page's sentence "<the caveat>, which matters if …", such as "the judge favours one model's way of talking". No "only if", no second sentence, no statistics, and no defence of the call: if the call needs defending, that is a claim. Caveats of one cause that share a condition use the same words, and the page says it once.
-- **Name your own sparingly.** An `analyst:` caveat is for something code doesn't assign that could change the call. Its `label` is the fact in one short sentence a layperson understands ("The two models ran on different hosts"). Name it on the claim it threatens, which is how code knows it could reverse the call.
+- **Give each one plain condition** (`material_if`): one clause that finishes the page's sentence "<the caveat>, which matters if …" with a consequence for the decision, such as "people would rate the newer model's replies clearly better", never the caveat said again. No "only if", no second sentence, no defence of the call. One that touches only an arm the table leaves out is that arm's: it matters if that arm comes back into the choice. Caveats of one cause that share a condition use the same words, and the page says it once.
+- **Name your own sparingly.** An `analyst:` caveat is for something code doesn't assign that could change the call. Its `label` is the fact in one short plain sentence ("The two models ran on different hosts"). Name it on the claim it threatens, which is how code knows it could reverse the call.
 
 Code removes the caveats it can prove immaterial and shows each as a checked line. Nobody else attests a caveat away.
 
@@ -75,7 +73,7 @@ The form reads the method and the variance of the evidence, never the result alo
 
 ## Prior insights
 
-When this run contradicts an earlier finding, say so in one sentence in Watch, and reconcile it in a next step if it matters. Insights it confirms need no sentence.
+When this run contradicts an earlier finding, say so in one sentence in Watch, and reconcile it in a next step if it matters.
 
 ## Next steps
 

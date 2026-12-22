@@ -112,19 +112,16 @@ def test_the_send_message_check_keeps_its_decimal() -> None:
     ±0.6 points, so it reads to a tenth."""
     lines = _lines()
     assert _row(_up("Send message or queue voice check"), "99.7%", "98.7%", "100.0%") in lines
-    assert any(
-        "| Send message or queue voice check | -1.0 pts |" in line and "| -3.6 to +1.6 pts |" in line for line in lines
-    )
+    assert any("| Send message or queue voice check | -1.0 pts |" in line for line in lines)
+    assert any("| Send message or queue voice check | -3.6 to +1.6 pts |" in line for line in lines)
 
 
 def test_failed_reply_notices_read_at_two_figures_of_their_interval_s_width() -> None:
     """Failed-reply notices: ``0.0022`` under a label naming its unit, and ``-0.0022 (-0.0069 to +0.0025)``; an exact zero ``0``."""
     lines = _lines()
     assert _row("Failed-reply notices\N{NO-BREAK SPACE}↓", "0.0022", "0", "0") in lines
-    assert any(
-        "| Failed-reply notices | -0.0022 notices |" in line and "| -0.0069 to +0.0025 notices |" in line
-        for line in lines
-    )
+    assert any("| Failed-reply notices | -0.0022 notices |" in line for line in lines)
+    assert any("| Failed-reply notices | -0.0069 to +0.0025 notices |" in line for line in lines)
 
 
 def test_every_heading_states_the_joint_guarantee_and_method_keeps_the_per_interval_level() -> None:
@@ -144,8 +141,8 @@ def test_every_heading_states_the_joint_guarantee_and_method_keeps_the_per_inter
 def test_adjusted_p_values_read_as_apa_writes_them() -> None:
     """Adjusted p: ``< 0.001 · < 0.001 · 0.50 · 1.00`` for ``< 0.000001 · 0.00008342 · 0.4996 · 1``."""
     lines = _lines()
-    cost = _row("B · 1017", "Production cost, per 1,000 replies", "+$0.49")
-    assert any(line.startswith(cost) and line.endswith("| +$0.17 to +$0.81 | < 0.001 |") for line in lines)
+    cost = _row("B · 1017", "Production cost, per 1,000 replies", "+$0.17 to +$0.81", "< 0.001")
+    assert any(line.startswith(cost) for line in lines)
     assert any(
         line.startswith("| B · 1017 | Send message or queue voice check |") and "| 0.50 |" in line for line in lines
     )
@@ -155,10 +152,7 @@ def test_adjusted_p_values_read_as_apa_writes_them() -> None:
 
 def test_a_corrected_comparison_s_interval_writes_its_unit_once() -> None:
     """Corrected comparison interval: ``-12.9 to -1.8 pts``, never ``-12.9 pts to -1.8 pts``."""
-    assert any(
-        line.startswith("| A · qwen3.8-flash | Pass rate | -7.6 pts |") and "| -12.9 to -1.8 pts |" in line
-        for line in _lines()
-    )
+    assert any(line.startswith("| A · qwen3.8-flash | Pass rate | -12.9 to -1.8 pts |") for line in _lines())
 
 
 def test_only_the_family_level_key_prints_the_per_interval_level() -> None:

@@ -13,38 +13,65 @@ from collections.abc import Sequence
 from typing import Final
 
 __all__ = [
+    "ABOUT_THE_TEST",
+    "ABOUT",
+    "AGAINST",
     "ALIKE_NOTE",
     "ARMS_SAID",
     "ARM_NOT_HERE",
     "ARROWS",
     "ARROWS_NOTE",
+    "AT_LEAST_THIS",
     "CHECKS_SAID",
     "COMPARED_SAID",
     "CONFOUNDS_NOTE",
+    "COULD_BE_CHANCE",
+    "DECIDED_TITLE",
+    "EXPECTED_BY_LUCK",
     "EXPLORATORY_LEAD",
     "EXPLORATORY_TITLE",
+    "FEWER_THAN_ONE",
     "FIGURES_LAID_ORDER",
     "FINDINGS_SAID",
-    "LEVEL_NOTE",
+    "IN_FAVOUR",
     "METHOD_SAID",
     "MODEL_HEADER",
+    "NOTHING_THERE",
     "NOT_STATED",
-    "NO_CHANGE_INTERVAL",
     "NO_CHANGE_NOTE",
+    "NO_DIRECTION",
+    "OF_WHICH",
     "OMITTED_SAID",
+    "ON",
     "ORDER_NOTE",
+    "PASS_APART",
+    "PASS_CHECKED",
+    "PASS_FINISHED",
+    "PASS_JUDGED",
+    "PASS_MUST",
+    "PASS_NOT",
+    "PASS_NOTHING",
+    "PASS_RULE_HEADER",
+    "PASS_RULE_TITLE",
+    "PASS_SCORED",
+    "RANGE_HEADER",
     "RESULTS_SAID",
     "ROWS_SAID",
     "SAME_ARMS_NOTE",
     "SERVED_BY_HEADER",
     "SETTING_HEADER",
     "STORED_HEADER",
-    "STRICT_AGREES",
+    "STRICTER_LEAD",
+    "STRICTER_LEVEL",
+    "STRICTER_ON_EACH",
+    "STRICTER_SAID",
+    "STRICTER_TITLE",
+    "STRICT_CALLS",
+    "STRICT_CALL_HEADER",
     "STRICT_INTERVAL",
-    "STRICT_WITHIN",
+    "STRICT_LEVEL_HEADER",
     "TOOLS_HEADER",
     "UNTESTED_NOTE",
-    "VERDICT_HEADER",
     "ZERO_NOTE",
     "counted",
     "listed",
@@ -69,42 +96,87 @@ ZERO_NOTE: Final = "Zero in every arm: {names}."
 ALIKE_NOTE: Final = "The same in every arm: {names}."
 
 #: The rows of the arms table that are the same for every arm.
-SAME_ARMS_NOTE: Final = "The same for every arm: {names}."
+SAME_ARMS_NOTE: Final = "The same for every arm. {names}."
 
 #: An arm that holds no figure on an aspect takes no column there.
 ARM_NOT_HERE: Final = "No figures here for {arms}."
 
-#: The exploratory comparisons' table: its title, and how to read it.
-EXPLORATORY_TITLE: Final = "Every other comparison"
-EXPLORATORY_LEAD: Final = (
-    "Exploratory: leads to follow up, never what the question was decided on. Among this many, a few look unlikely by "
-    "luck alone."
+#: The tables of comparisons: what the campaign's question was decided on, and everything else.
+DECIDED_TITLE: Final = "The comparisons the question was decided on"
+EXPLORATORY_TITLE: Final = "Everything else compared with the control"
+EXPLORATORY_LEAD: Final = "Leads to follow up: the question was not decided on any of these."
+
+#: What luck alone would make of this many comparisons, beside what was found: the warning a list this long needs.
+EXPECTED_BY_LUCK: Final = (
+    "If the arms were identical, luck alone would make {likely} of these {compared} read likely or better, {clear} of "
+    "them clear. In fact {found_likely} did, {found_clear} of them clear."
 )
+ABOUT: Final = "about {count}"
+FEWER_THAN_ONE: Final = "fewer than one"
 
-#: The head of the column saying what a comparison comes to, and of the interval its strict test reads.
-VERDICT_HEADER: Final = "So"
-STRICT_INTERVAL: Final = "Strict interval"
+#: An arm's comparisons in groups: what a reader asking which measures got better looks for.
+IN_FAVOUR: Final = "In its favour"
+AGAINST: Final = "Against it"
+NO_DIRECTION: Final = "Different, with no better direction"
+COULD_BE_CHANCE: Final = "Could be chance"
+NOTHING_THERE: Final = "Nothing."
 
-#: What the strict, corrected test adds to a verdict luck gives: that it separates the arms too, or that it places the
-#: change within the declared margin.
-STRICT_AGREES: Final = "strict test agrees"
-STRICT_WITHIN: Final = "within the margin"
+#: The head of the column that gives the range of real gaps the evidence leaves likely.
+RANGE_HEADER: Final = "Likely range"
 
-#: A comparisons table's columns that say one thing on every row, said once under its heading.
-LEVEL_NOTE: Final = "Strict intervals are at {level}."
-CONFOUNDS_NOTE: Final = "Also differed from the control on {arms}: {confounds}."
+#: The stricter test's own fold: its title, by how many comparisons it allows for, what it is for, and its heads.
+STRICTER_TITLE: Final = "Stricter test, allowing for {comparisons}"
+STRICTER_ON_EACH: Final = "{least} to {most} comparisons on each aspect"
+STRICTER_LEAD: Final = (
+    "Automatic gates and early stopping use this test. It has to be right about all the comparisons at once, so it "
+    "asks for far more evidence before it calls a difference, and calls fewer. What it leaves uncalled may still be "
+    "real: the luck figure above says how likely."
+)
+STRICTER_SAID: Final = "it calls {called} of {tested}"
+STRICTER_LEVEL: Final = "Its intervals are {level} intervals."
+STRICT_INTERVAL: Final = "Stricter interval"
+STRICT_LEVEL_HEADER: Final = "Its confidence"
+STRICT_CALL_HEADER: Final = "It calls"
+STRICT_CALLS: Final[dict[str, str]] = {
+    "improved": "Better",
+    "regressed": "Worse",
+    "equivalent": "Within the margin",
+    "not_separated": "No call",
+    "untested": "Not tested",
+}
+#: What else differed from the control, and the arms or aspects a line holds on.
+CONFOUNDS_NOTE: Final = "Also differed from the control{on}: {confounds}."
+ON: Final = " on {places}"
 
 #: The comparisons a table gathers: no change at all, and none tested.
-NO_CHANGE_NOTE: Final = "No change at all on {arm}: {names}."
-NO_CHANGE_INTERVAL: Final = " (strict interval {interval})"
-UNTESTED_NOTE: Final = "Not tested on {arm}: {names}."
+NO_CHANGE_NOTE: Final = "No change at all{on}: {names}."
+UNTESTED_NOTE: Final = "Not tested{on}: {names}."
+
+#: What is measured of the test rather than of the arm: its own spend and the calls it lost.
+ABOUT_THE_TEST: Final = "About the test itself, not the arm"
+
+#: What an arm's cost is made of, a row each under the cost.
+AT_LEAST_THIS: Final = "at least: some of it was not priced"
+OF_WHICH: Final = "of which: {source}"
+
+#: What a pass is, in words, at the head of Method: its title, and the sentences each aspect's rule is said in.
+PASS_RULE_TITLE: Final = "What a pass is"
+PASS_RULE_HEADER: Final = "A trial passes when"
+PASS_FINISHED: Final = "the arm answered, and all of these hold."
+PASS_CHECKED: Final = "Code checks: {names}."
+PASS_NOT: Final = "Must not be true: {names}."
+PASS_MUST: Final = "Must be true: {names}."
+PASS_JUDGED: Final = "The judge says yes to each of: {names}."
+PASS_SCORED: Final = "The judge scores at least {threshold} out of 5 on each of: {names}."
+PASS_APART: Final = "Judged too, but never fails a trial: {names}."
+PASS_NOTHING: Final = "the arm answered. Nothing else was set that could fail it."
 
 #: The arms table's heads.
 SETTING_HEADER: Final = "What"
 MODEL_HEADER: Final = "Model"
 STORED_HEADER: Final = "Settings as stored"
 SERVED_BY_HEADER: Final = "Model served by"
-TOOLS_HEADER: Final = "Tool spend at"
+TOOLS_HEADER: Final = "Paid tools used"
 
 #: A setting only another arm states: the campaign recorded nothing for it here, never that it was off.
 NOT_STATED: Final = "not stated"
@@ -116,7 +188,7 @@ COMPARED_SAID: Final = "{comparisons}{bands}"
 ROWS_SAID: Final = "{rows}"
 OMITTED_SAID: Final = "{count} the analyst saw and set aside"
 METHOD_SAID: Final = "{count} on how it was run and read"
-CHECKS_SAID: Final = "{count}, each with the rule code runs"
+CHECKS_SAID: Final = "{count} run by code, each with its rule"
 FINDINGS_SAID: Final = "{count} the editor left open"
 
 

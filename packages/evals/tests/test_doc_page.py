@@ -410,7 +410,8 @@ def test_the_findings_left_open_and_the_made_line_close_the_appendix_in_every_fo
 def _fold(written: str, part: str) -> str:
     """One closed fold of the appendix, whole."""
     start = written.index(f'<details class="record" data-part="{part}">')
-    return written[start : written.index("</div></details>", start)]
+    after = written.find('<details class="record" data-part="', start + 1)
+    return written[start : after if after > 0 else len(written)]
 
 
 def test_the_appendix_opens_as_a_list_of_closed_folds_and_a_link_s_target_sits_inside_its_own() -> None:
@@ -424,14 +425,14 @@ def test_the_appendix_opens_as_a_list_of_closed_folds_and_a_link_s_target_sits_i
     )
     assert parts == [
         "arms",
-        *(table.name for table in page.full_results),
-        "omitted",
+        *(table.name for table in page.full_results if table.name != "pass_rules"),
+        *(["omitted"] if page.omitted else []),
         "method",
         *(["checks"] if page.checks else []),
         "findings",
     ]
     assert "<details open" not in appendix and "<section" not in appendix
-    assert not re.search(r'<details class="record"[^>]* id=', appendix)
+    assert not re.search(r'<details class="record[^>]* id=', appendix)
     for check in page.checks:
         assert f'id="{check_anchor(check.name)}"' in _fold(written, "checks")
 
@@ -642,10 +643,16 @@ def test_two_aspects_late_floors_are_one_checked_line_naming_each_aspect_once() 
     name = "prototype3/kairo"
     doc, held = _two_late_floors(name)
     page = build(doc, held, strict=True)
-    lates = {line.label: line.checked for line in page.confidence.rest if "set after the results" in line.label}
+    lates = {line.label: line.checked for line in page.confidence.rest if "after the results were in" in line.label}
     lead = "character adherence (v2)"
-    said = LATE_SENTENCE["many"].format(names=f"The margin ({lead}), the floor on {lead} and the floor on arrival")
-    opened = LATE_SENTENCE["many"].format(names="The aspect and the control") + LATE_ON.format(aspects=lead)
+    said = (
+        f"Three choices were made after the results were in: how much worse is still acceptable ({lead}), how low a "
+        f"result may go ({lead}) and how low a result may go (arrival)"
+    )
+    opened = (
+        f"Two choices were made after the results were in: which aspects to test ({lead}) and what to compare against "
+        f"({lead})"
+    )
     assert lates == {opened: False, said: True}
     assert doc_page_markdown(page).count(f"**{said}.**") == 1
 
@@ -653,9 +660,8 @@ def test_two_aspects_late_floors_are_one_checked_line_naming_each_aspect_once() 
 def test_a_single_aspects_one_late_floor_keeps_its_bare_label() -> None:
     """One aspect and one late floor: nothing to tell apart, so the line names the floor alone."""
     page = _page("prototype3/kairo")
-    assert LATE_SENTENCE["many"].format(names="The margin and the floor") in [
-        line.label for line in page.confidence.rest
-    ]
+    said = "Two choices were made after the results were in: how much worse is still acceptable and how low a result may go"
+    assert said in [line.label for line in page.confidence.rest]
 
 
 #: A goal check whose text holds a slash, as a floor's reading names it: its key is ``arrival/rate_drop/<check>``.

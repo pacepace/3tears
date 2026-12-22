@@ -19,7 +19,7 @@
 - *Where it flips:* the price per point at which A becomes the better buy, as a band.
 - *Our lean:* before switching, test a hybrid that hands conversations back to Production after turn five. Labelled ours; nobody has run it.
 - *What settles it:* the persona owner declares a price per point. Nothing was set in advance.
-- The caveat that could reverse it: A's speculation rate is 96.4% against the 95% guardrail and its interval reaches below it, "which matters if its true rate is under the guardrail", for every option that uses A.
+- The caveat that could reverse it: A declines to speculate 96.4% of the time against the 95% guardrail, and its interval reaches below it, "which matters if its true rate is under the guardrail, ruling out every option that uses A".
 
 **Claims under it.**
 - Change against Production on every aspect, as diverging bars with intervals: why B and Corvid are out, and that A loses only personality.

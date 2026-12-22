@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import itertools
 import json
 import re
 from collections.abc import Iterator
@@ -698,30 +699,28 @@ def test_every_arm_by_measure_is_laid_out_the_way_that_gives_it_fewer_columns(na
     (table,) = [one for one in page.full_results if one.name == "arms_by_measure"]
     laid, headers = laid_out(table), []
     figures = [column for column in table.columns if column.key not in ("arm", "aspect")]
-    for part in laid.parts:
-        rows = [row for row in table.rows if "aspect" not in row or label_case(row["aspect"].text) == part.heading]
-        gathered = " ".join(part.notes)
-        shown = (
-            []
-            if part.table is None
-            else [
-                *(column.header for column in part.table.columns),
-                *(row["measure"].text for row in part.table.rows if "measure" in row),
-            ]
-        )
+    for group, held in itertools.groupby(laid.parts, key=lambda part: part.group):
+        parts = list(held)
+        rows = [row for row in table.rows if "aspect" not in row or label_case(row["aspect"].text) == group]
+        gathered = " ".join(note for part in parts for note in part.notes)
+        tables = [part.table for part in parts if part.table is not None]
+        shown = [column.header for one in tables for column in one.columns]
+        shown += [row["measure"].text for one in tables for row in one.rows if "measure" in row]
+        printed = {cell.figure for one in tables for row in one.rows for cell in row.values()}
         for column in figures:
             texts = [row[column.key].figure for row in rows if row[column.key].value is not None]
             if not texts:
                 continue
             assert any(label.startswith(column.header) for label in shown) != (column.header in gathered), column.header
-            if part.table is not None and column.header not in gathered:
-                printed = {cell.figure for row in part.table.rows for cell in row.values()}
+            if column.header not in gathered:
                 assert all(any(text.startswith(one) for one in printed) for text in texts), (column.header, texts)
-        if part.table is not None:
+        if tables:
             arms = len([row for row in rows if any(row[column.key].value is not None for column in figures)])
-            turned = part.table.columns[0].key == "measure"
-            assert turned == (arms < (len(part.table.rows) if turned else len(part.table.columns) - 1)), (name, arms)
-            headers.append(part.table.columns[0].header)
+            main = tables[0]
+            turned = main.columns[0].key == "measure"
+            assert turned == (arms < (len(main.rows) if turned else len(main.columns) - 1)), (name, arms)
+            assert all((one.columns[0].key == "measure") == turned for one in tables), "one aspect's tables lie one way"
+            headers += [one.columns[0].header for one in tables]
     blocks = doc_page_html(page).split('data-table="arms_by_measure"')[1:]
     assert [re.findall(r"<th[^>]*>([^<]+)", block)[0] for block in blocks] == headers and headers
     markdown = doc_page_markdown(page).split("### Every arm by measure", 1)[1]
@@ -735,7 +734,7 @@ def test_both_layouts_occur_a_few_arms_turned_and_a_sweep_as_built() -> None:
 
     def shown(name: str) -> TableBlock:
         (table,) = [one for one in _doc_page(name).full_results if one.name == "arms_by_measure"]
-        (part,) = laid_out(table).parts
+        part = laid_out(table).parts[0]
         assert part.table is not None
         return part.table
 
@@ -1544,11 +1543,12 @@ def test_the_scorecard_and_every_written_report_table_fit_a_1104_px_frame(tmp_pa
 
 @pytest.mark.browser
 def test_a_frame_that_still_overflows_fades_its_edge_until_it_is_scrolled_to_its_end(tmp_path: Path) -> None:
-    """At 688 px a written report's arms key and its every corrected comparison still overflow: each fades its right
-    edge, over its header and every row, until it is scrolled to its end; a frame that fits shows none."""
+    """At 688 px a table too wide for its frame fades its right edge, over its header and every row, until it is
+    scrolled to its end; a frame that fits, as every one of the written report beside it does, shows none."""
     _browser()
     path = tmp_path / "doc.html"
-    path.write_text(_served()["doc"], encoding="utf-8")
+    page = _served()["doc"].replace("</article>", f"{table_html(_long_headed())}</article>", 1)
+    path.write_text(page, encoding="utf-8")
     frames, errors = rendered(path, f"() => ({_FRAMES_PROBE})([])", width=FRAME_PX)
     assert not errors, errors
     over = [frame for frame in frames if frame["scroll"] > frame["client"] + 1]

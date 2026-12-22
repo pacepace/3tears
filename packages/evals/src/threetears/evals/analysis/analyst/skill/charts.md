@@ -27,7 +27,7 @@ Each claim carries one block. Choose the one that answers the claim's question m
 
 ## Sources the analyses feed
 
-Some blocks draw what an analysis computed, not a stored figure. `block_catalog` lists each source's kinds and parameters; these are the ones to reach for:
+Some blocks draw what an analysis computed (`block_catalog` lists each source's kinds and parameters):
 
 | Source | Draws | Use it for |
 |---|---|---|
@@ -47,9 +47,7 @@ An interval marked **computed** was computed here from a rate's count, not state
 - **Log axes when a measure spans more than about ten times,** and the caption says so.
 - **A reference line sits only at a declared threshold,** read where the chart reads. A line at a convenient value looks like a rule nobody set.
 - **Small multiples only where the kind draws panels,** sharing axes so the eye compares like with like.
-- **One identity per arm for the whole page:** the same color and tag everywhere, the control marked. Color is never the only cue.
-- **Exploratory rows are leads.** Bold only the rows that are clear.
-- **Every chart's figures are in the appendix.** Hover is never the only way to read a value.
+- **Bold only the rows that are findings** (`statistics.md`).
 
 ## Fitting the block to the claim
 
