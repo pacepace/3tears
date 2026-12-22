@@ -5931,6 +5931,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.analysis.LeverFacts": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.analysis.LinesChart": {
       "kind": "model",
       "signature": "",
@@ -6077,6 +6082,11 @@
       "tier": "provisional"
     },
     "threetears.evals.analysis.PageMasthead": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.analysis.PageSettingText": {
       "kind": "model",
       "signature": "",
       "tier": "provisional"
