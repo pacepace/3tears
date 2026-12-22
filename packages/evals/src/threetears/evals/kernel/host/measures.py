@@ -320,6 +320,12 @@ class MeasureRegistry(HostAttributed):
                 )
             if descriptor.derived_from is not None:
                 defects.extend(self._derived_defects(descriptor, graded_by))
+            if descriptor.family is None:
+                defects.append(
+                    f"{descriptor.name} declares no family — a report describes such a measure as a phase timing, in "
+                    "milliseconds and lower is better, whatever it declares; declare family='mechanical' for a number "
+                    "code computes, another of the engine's families, or a MeasureFamily of your own"
+                )
             if descriptor.name in seen:
                 defects.append(
                     f"{descriptor.name} is declared twice — lookups key by name, so one would shadow the other"
