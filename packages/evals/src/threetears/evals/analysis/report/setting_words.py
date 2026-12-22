@@ -36,7 +36,6 @@ __all__ = [
     "against_said",
     "arm_is_said",
     "arm_setting_said",
-    "arm_setup_said",
     "is_stored_object",
     "setting_changes",
     "setting_name",
@@ -330,17 +329,19 @@ def against_said(change: SettingChange, names: Mapping[str, str]) -> str:
     )
 
 
-def arm_is_said(report_input: ReportInput, arm: Arm) -> str:
+def arm_is_said(report_input: ReportInput, arm: Arm, *, values: bool = True) -> str:
     """What an arm is, as a sentence: that it is the one the others are read against, where it is, then what it was set
-    to (:func:`arm_setup_said`): ``the reference: nothing changed for this run (its own directives and goals)`` where it
-    left alone every setting the arms differ on.
+    to: its description where the campaign gives one, else each setting the arms differ on, the ones it did not change
+    said together. ``The reference: nothing changed for this run (its own directives and goals)`` where it left alone
+    every one of them.
 
     :param report_input: The report input.
     :param arm: The arm.
-    :return: The words, with no full stop; empty where neither is known.
+    :param values: Whether to say the values and the sizes too; False where each is listed beside this by its key.
+    :return: The words, with no full stop; empty where nothing is known past the arm's name.
     """
     base = report_input.base_arm
-    setup = arm_setup_said(report_input, arm)
+    setup = _setup_said(report_input, arm, values=values)
     if base is None or base.id != arm.id:
         return setup
     part = BASE_IS["control" if arm.role == "control" else "reference"]
@@ -352,15 +353,7 @@ def arm_is_said(report_input: ReportInput, arm: Arm) -> str:
     return f"{part}: {setup}" if setup else ""
 
 
-def arm_setup_said(report_input: ReportInput, arm: Arm) -> str:
-    """What an arm is, in a few words: its description where the campaign gives one, else what it was set to, each
-    setting it did not change said together (``directives and goals not changed (its own)``). Empty where the arms differ
-    in their model alone, which the arm's name or its row says.
-
-    :param report_input: The report input.
-    :param arm: The arm.
-    :return: The words, with no full stop.
-    """
+def _setup_said(report_input: ReportInput, arm: Arm, *, values: bool) -> str:
     if arm.description:
         return arm.description.strip().rstrip(".")
     names = page_arm_names(report_input)
@@ -369,6 +362,9 @@ def arm_setup_said(report_input: ReportInput, arm: Arm) -> str:
     for change in setting_changes(report_input)[arm.id]:
         if is_unset(arm.settings[change.setting]):
             unset.setdefault(change.said, []).append(change.name)
-        else:
+        elif values:
             said.append(f"{change.name}: {against_said(change, names)}")
+        elif change.text:
+            text = "a text given to it" if change.base is None else f"{names[change.base]}'s text, changed"
+            said.append(f"{change.name}: {text}")
     return "; ".join([*(f"{_listed(names)} {words}" for words, names in unset.items()), *said])

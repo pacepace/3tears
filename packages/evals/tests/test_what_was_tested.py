@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from typing import Annotated, Any
 
 import pytest
@@ -25,7 +26,8 @@ from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 from packages.evals.tests.run_facts_support import ASPECT, RAN_AT, result_of
 from threetears.evals.analysis import assemble_context_bundle
 from threetears.evals.analysis.analyst.facts import campaign_overview
-from threetears.evals.analysis.analyst.snapshot import analyst_input
+from threetears.evals.analysis.analyst.snapshot import analyst_input, frozen_input, report_snapshot
+from threetears.evals.analysis.arms import ELISION, elide_level
 from threetears.evals.analysis.campaign_bundle import CampaignBundle, build_campaign_bundle
 from threetears.evals.analysis.campaign_readings import campaign_readings
 from threetears.evals.analysis.report.block_spec import block_look
@@ -38,6 +40,7 @@ from threetears.evals.analysis.report.figure_keys import arm_settings, lever_of,
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.full_results import arms_laid
 from threetears.evals.analysis.report.parts.tables import arms_key
+from threetears.evals.analysis.report.readable_arms import readable_arms
 from threetears.evals.analysis.report.setting_words import setting_changes
 from threetears.evals.analysis.report_input import NotCompared, ReportInput
 from threetears.evals.kernel.declaration import CampaignArm
@@ -173,7 +176,7 @@ def test_each_text_is_read_against_the_one_closest_to_them_all_and_what_is_not_k
     assert changes["plain"]["rules"].text.startswith("2. Mark a doubt.")
     rows = {row.arm.reads: row.texts for row in campaign_overview(held, "s").arms}
     (longer,) = rows["longer"]
-    assert longer.read_against.startswith("Plain's text, 1 sentence added.")
+    assert longer.read_against.startswith("plain's text, with the changes listed here")
     assert "own left this setting as it was" in longer.read_against
     assert rows["plain"][0].text is not None
 
@@ -216,6 +219,26 @@ def _aimed(held: ReportInput) -> ReportInput:
     return held.model_copy(update={"caveats": held.caveats.model_copy(update={"not_compared": [dropped]})})
 
 
+#: One claim, which a document cannot do without.
+_CLAIM = {
+    "id": "one",
+    "weight": "lead",
+    "text": "The arms ran the same cases.",
+    "evidence": [
+        {
+            "block": "dot_interval",
+            "query": {"source": "measures", "aspect": ASPECT, "measures": ["cost_usd"], "arms": [], "strata": [],
+                      "limit": 0, "transform": "none", "small_multiples_by": "none"},
+            "reference": None,
+            "emphasis": "",
+            "caption": "What each reply cost.",
+        }
+    ],
+    "caveats": [],
+    "durable": True,
+}  # fmt: skip
+
+
 def _doc(**fields: Any) -> ReportDoc:
     return ReportDoc.model_validate(
         {
@@ -226,11 +249,11 @@ def _doc(**fields: Any) -> ReportDoc:
             "recommends": [],
             "decision": [{"slot": "next", "text": "Run it again."}],
             "confidence": {"form": "low", "caveats": []},
-            "claims": [],
+            "claims": [_CLAIM],
             "explore": [],
             "omitted": [],
             "next": [],
-            "method": [],
+            "method": [{"term": "Cases", "text": "Each arm ran the same cases.", "caveats": []}],
             **fields,
         }
     )
@@ -283,11 +306,11 @@ def test_the_small_print_is_three_lines_and_says_once_what_the_reference_is(held
 def test_what_would_settle_it_rests_on_no_aspect_too_small_to_read(held: ReportInput) -> None:
     document = held.model_dump(mode="json", by_alias=True)
     document["aspects"].append(dict(document["aspects"][0], id="small", name="small"))
-    document["exploratory"].extend(
+    document["exploratory"] += [
         {**one, "aspect": "small", "n_cases": 5, "baseline_n_cases": 5}
         for one in document["exploratory"]
         if one["arm"] == "plain"
-    )
+    ]
     read = ReportInput.model_validate(document)
 
     def faults(aspect: str) -> list[str]:
@@ -296,3 +319,46 @@ def test_what_would_settle_it_rests_on_no_aspect_too_small_to_read(held: ReportI
 
     assert faults("small") == ["decision[0].text"]
     assert faults(ASPECT) == []
+
+
+# --- an arm nobody labelled -----------------------------------------------------------------------------------------
+
+
+def _unlabelled(held: ReportInput, names: dict[str, str]) -> ReportInput:
+    """The input with arms named as code spells one from a level it cuts."""
+    text = held.model_dump_json(by_alias=True)
+    for label, spelled in names.items():
+        text = text.replace(json.dumps(label), json.dumps(spelled))
+    return ReportInput.model_validate_json(text)
+
+
+def test_an_arm_nobody_labelled_is_named_by_what_it_changed_and_that_name_is_its_key(held: ReportInput) -> None:
+    cut = elide_level(str(held.arms[1].settings["speaker.rules"]))
+    spelled = _unlabelled(held, {"plain": f"rules {cut}", "longer": f"rules {cut} (2)", "shorter": f"rules {cut}, dry"})
+    snapshot = report_snapshot(spelled, scope_id="s", campaign_id=None, source="report_input", created_by="t")
+    read = frozen_input(snapshot)
+
+    named = ["own", "changed rules 1", "changed rules 2", "changed rules, tone dry"]
+    assert [arm.id for arm in read.arms] == named and [arm.name for arm in fact_arms(read)] == named
+    assert (
+        resolve("settings.changed rules 1.speaker.rules", read).value
+        != resolve("settings.changed rules 2.speaker.rules", read).value
+    )
+    assert {contrast.arm for contrast in read.exploratory} <= set(named)
+    assert ELISION not in campaign_overview(read, "s").arms[1].model_dump_json()
+    # The view alone is renamed: what is stored, and its digest, are as they were frozen.
+    assert ReportInput.model_validate(snapshot.report_input) == spelled
+    assert frozen_input(snapshot.model_copy()) == read
+
+
+def test_a_labelled_campaign_is_read_as_it_was_frozen(held: ReportInput) -> None:
+    assert readable_arms(held) is held
+
+
+def test_a_setting_and_what_it_resolved_into_are_one_change(held: ReportInput) -> None:
+    plain = held.arms[1]
+    text = plain.settings["speaker.rules"]
+    twice = plain.model_copy(update={"settings": {**plain.settings, "rules_as_sent": text}})
+    both = held.model_copy(update={"arms": [held.arms[0], twice, *held.arms[2:]]})
+    read = readable_arms(_unlabelled(both, {"plain": f"rules {elide_level(str(text))}"}))
+    assert read.arms[1].id == "changed rules" and "rules_as_sent" not in read.arms[1].settings

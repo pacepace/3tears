@@ -18,6 +18,7 @@ holding one text. The view keeps the setting a launch turned.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -58,7 +59,9 @@ def readable_arms(report_input: ReportInput) -> ReportInput:
     # The id first: a name is spelled as the id is, but for its levers' names, and neither may be left in a sentence.
     written = {old: named[arm.id] for arm in spelled for old in (arm.id, arm.name) if old}
     document = once.model_dump(mode="json", by_alias=True)
-    return ReportInput.model_validate(_renamed(document, written))
+    # One arm's spelling may open another's, so the longest that fits is the one meant.
+    old = re.compile("|".join(re.escape(one) for one in sorted(written, key=len, reverse=True)))
+    return ReportInput.model_validate(_renamed(document, old, written))
 
 
 def _spelled_from_text(arm: Arm) -> bool:
@@ -127,13 +130,10 @@ def _numbered(names: Mapping[str, str], taken: set[str]) -> dict[str, str]:
     return apart
 
 
-def _renamed(held: Any, written: Mapping[str, str]) -> Any:
+def _renamed(held: Any, old: re.Pattern[str], written: Mapping[str, str]) -> Any:
     """A document with each old spelling written as its new name, in every key and every text that holds it."""
     if isinstance(held, dict):
-        return {_renamed(key, written): _renamed(value, written) for key, value in held.items()}
+        return {_renamed(key, old, written): _renamed(value, old, written) for key, value in held.items()}
     if isinstance(held, list):
-        return [_renamed(value, written) for value in held]
-    if isinstance(held, str):
-        for old, new in written.items():
-            held = held.replace(old, new)
-    return held
+        return [_renamed(value, old, written) for value in held]
+    return old.sub(lambda found: written[found.group()], held) if isinstance(held, str) else held

@@ -57,8 +57,7 @@ from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES, cost_source_keys, set_rate_said
 from threetears.evals.analysis.report.keys.names import NamedKind, page_arm_names, reader_names
 from threetears.evals.analysis.report.level_words import is_unset
-from threetears.evals.analysis.report.setting_words import against_said, arm_is_said, setting_changes
-from threetears.evals.analysis.report.words import label_case
+from threetears.evals.analysis.report.setting_words import arm_is_said, setting_changes
 from threetears.evals.analysis.report.call import (
     Caveat,
     CaveatReach,
@@ -126,8 +125,9 @@ UNREAD_BASE = (
     "{base} left this setting as it was, and what that says was not recorded, so how this text differs from {base}'s "
     "own is not known."
 )
-TEXT_CUT = "{shown:,} of {whole:,} characters are shown; the page's arms fold holds the text whole."
-SENTENCES_CUT = "{count} more changed sentences are too long to show; the page's arms fold holds them."
+CHANGED_TEXT = "{base}'s text, with the changes listed here and no other."
+TEXT_CUT = "The text goes on past what is shown; the page's arms fold holds it whole."
+SENTENCES_CUT = "Not every changed sentence is shown; the page's arms fold holds them all."
 
 _OVERVIEW_REMEDY = "campaign_overview lists every arm, aspect, measure key, stratum, task and cell this snapshot holds"
 
@@ -712,35 +712,32 @@ def _setting_texts(report_input: ReportInput, arm_id: str) -> list[SettingTextRo
                 for other in held
             )
             said = OTHERS_READ_AGAINST if read_by else READ_WHOLE
-            whole = len(change.text)
             rows.append(
                 SettingTextRow(
                     setting=change.name,
                     read_against=" ".join(part for part in (said, unknown) if part),
                     text=change.text[:_TEXT_CHARS],
-                    cut=TEXT_CUT.format(shown=_TEXT_CHARS, whole=whole) if whole > _TEXT_CHARS else None,
+                    cut=TEXT_CUT if len(change.text) > _TEXT_CHARS else None,
                 )
             )
             continue
         left = _TEXT_CHARS
         kept: dict[str, list[str]] = {"adds": [], "leaves_out": []}
-        dropped = 0
+        dropped = False
         for field, sentences in (("adds", change.adds), ("leaves_out", change.leaves_out)):
             for sentence in sentences:
                 if len(sentence) > left:
-                    dropped += 1
+                    dropped = True
                     continue
                 left -= len(sentence)
                 kept[field].append(sentence)
         rows.append(
             SettingTextRow(
                 setting=change.name,
-                read_against=" ".join(
-                    part for part in (f"{label_case(against_said(change, names))}.", unknown) if part
-                ),
+                read_against=" ".join(part for part in (CHANGED_TEXT.format(base=names[change.base]), unknown) if part),
                 adds=kept["adds"],
                 leaves_out=kept["leaves_out"],
-                cut=SENTENCES_CUT.format(count=dropped) if dropped else None,
+                cut=SENTENCES_CUT if dropped else None,
             )
         )
     return rows
@@ -897,7 +894,7 @@ def campaign_overview(
             role=arm.role,
             short_name=arm.short_name,
             served_model=arm.served_model,
-            what_it_is=arm_is_said(report_input, arm),
+            what_it_is=arm_is_said(report_input, arm, values=False),
             texts=_setting_texts(report_input, arm.id),
             settings=_figures((f"settings.{arm.id}.{name}" for name in arm.settings), report_input),
             scoreboard=(

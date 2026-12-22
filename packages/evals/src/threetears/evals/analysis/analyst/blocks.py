@@ -264,7 +264,7 @@ _SOURCE_ROWS: dict[str, tuple[str, str, bool, tuple[str, ...]]] = {
     "prices": ("a step along the price frontier on the gain axis query.measures names: its price per point, a month's "
                "at the declared volume or per thousand",
                "from→to", True, ("measures", "arms")),
-    "bar_reads": ("an arm against an absolute bar, its value and interval", "measure/arm", True,
+    "bar_reads": ("an arm's value against an absolute bar", "measure/arm", True,
                   ("arms", "measures", "aspect")),
     "compare": ("query.arms' first less its second on one measure, at one place", "its place", True, ("arms", "measures", "strata")),
     "settle": ("settle_cases' row: one arm against one line, at one place; measures keeps its criteria, margin and floor "
@@ -272,7 +272,7 @@ _SOURCE_ROWS: dict[str, tuple[str, str, bool, tuple[str, ...]]] = {
                ("arms", "measures", "strata")),
     "levers": ("a levers_effects effect or interaction on one measure, at one place; arms keeps rows whose arms "
                "are all named", "the move", True, ("arms", "measures", "strata")),
-    "cost_sources": ("an arm's cost split by what spent it, a panel per aspect", "arm/aspect", False,
+    "cost_sources": ("an arm's cost by what spent it, a panel per aspect", "arm/aspect", False,
                      ("arms", "aspect")),
 }  # fmt: skip
 
