@@ -132,6 +132,7 @@ from threetears.evals.analysis.report.parts.words import (
     LEVERS_READ_NOTE,
     LEVEL_COUNT_TEMPLATE,
     LUCK_LEADS_NOTE,
+    LUCK_TAGGED,
     LUCK_TIP,
     MARGIN_BAND_TEMPLATE,
     NO_LUCK_FOR_ANY,
@@ -152,7 +153,7 @@ from threetears.evals.analysis.report.parts.words import (
     change_words,
 )
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
-from threetears.evals.analysis.report.luck_words import LUCK_UNKNOWN, luck_band, luck_beside, luck_said
+from threetears.evals.analysis.report.luck_words import LUCK_TAGS, LUCK_UNKNOWN, luck_band, luck_beside, luck_said
 from threetears.evals.analysis.report.keys.levers import arm_settings
 from threetears.evals.analysis.report.keys.luck import (
     ChangeLuck,
@@ -163,7 +164,7 @@ from threetears.evals.analysis.report.keys.luck import (
 )
 from threetears.evals.analysis.report.keys.resolve import figure_unit
 from threetears.evals.analysis.report.keys.separation import correction_words, pairing_contrast
-from threetears.evals.analysis.report.keys.vocabulary import looks_of
+from threetears.evals.analysis.report.keys.vocabulary import lead_aspect, looks_of
 from threetears.evals.analysis.report_input import (
     Contrast,
     ContrastFamily,
@@ -247,6 +248,15 @@ def _row_note(change: _Change) -> str:
     (``-10 pts, likely worse (luck 6%)``)."""
     so = luck_beside(change.so, change.luck.luck) if change.luck is not None else change.so
     return ", ".join(part for part in (change.note, so) if part)
+
+
+def _short_note(change: _Change) -> str | None:
+    """A change's note on a phone, where the whole one would leave its plot no width: its value and its band's tag
+    (``-10 pts (likely)``), the direction its sign's and the axis's to say; None for a change with no luck, whose note
+    is short already."""
+    if change.luck is None:
+        return None
+    return LUCK_TAGGED.format(change=change.note, tag=LUCK_TAGS[luck_band(change.luck.luck)])
 
 
 def _table_read(change: _Change, lucky: bool) -> LuckRead | None:
@@ -1333,6 +1343,7 @@ def _forest_row(change: _Change, context: ChartContext, lucky: bool) -> ForestRo
         strong=change.strong or None,
         muted=True if change.luck is not None and change.strong is False else None,
         note=_row_note(change),
+        short_note=_short_note(change),
         tip=change.tip,
         group=change.group,
         read=_table_read(change, lucky),
@@ -1357,7 +1368,9 @@ def _drawn_families(context: ChartContext) -> list[ContrastFamily]:
     aspects = {row.item.aspect for row in context.rows() if isinstance(row.item, Contrast)}
     if context.query.source == "readings":
         read = query_aspect(context.query.aspect, context.report_input)
-        aspects = {read.id} if read is not None else set()
+        # A family naming no aspect corrects the lead one's contrasts.
+        lead = lead_aspect(context.report_input)
+        aspects = set() if read is None else {read.id, None} if read.id == lead else {read.id}
     if context.query.source == "compare":
         first, second = context.query.arms
         key = context.rows()[0].key if context.rows() else ""
@@ -1493,6 +1506,7 @@ def _bar_row(change: _Change, level: str, lucky: bool, *, dots: bool = False) ->
         strong=True if change.strong else None,
         muted=True if change.strong is False and (change.luck is not None or not dots or interval is None) else None,
         note=_row_note(change),
+        short_note=_short_note(change),
         tip=change.tip,
         group=change.group,
         read=_table_read(change, lucky),

@@ -392,7 +392,7 @@ def test_a_caveat_on_a_contrast_a_claim_reads_that_nothing_carries_is_a_fact() -
         ),
     ]
     assert facts[0].fact == (
-        "The evidence of claim cost reads 1017 (B)'s contrast on Production cost, +$0.49 per 1,000 replies (+$0.17 to "
+        "The evidence of claim cost reads 1017's contrast on Production cost, +$0.49 per 1,000 replies (+$0.17 to "
         f"+$0.81 per 1,000 replies), and code attaches caveat `{_REASONING}` to that contrast; neither the claim nor the confidence "
         "carries it."
     )
@@ -470,7 +470,7 @@ def test_a_contrast_the_input_leaves_untested_is_named_without_its_figures_and_n
     facts = _of(_facts(_STORED_KAIRO, input_change=untested), "caveat_not_carried")
 
     assert [(fact.path, fact.figures) for fact in facts][0] == ("claims[0].caveats", ["arm:1017"])
-    assert facts[0].fact.startswith("The evidence of claim cost reads 1017 (B)'s contrast on Production cost, and code")
+    assert facts[0].fact.startswith("The evidence of claim cost reads 1017's contrast on Production cost, and code")
 
 
 # --- who served the model calls of the arms whose costs the document compares ----------------------------------
@@ -501,8 +501,8 @@ def test_a_document_comparing_costs_is_told_who_served_each_arms_model_calls() -
     assert (fact.path, fact.figures) == ("", ["arm:September", "arm:qwen3.8-flash", "arm:1017"])
     assert fact.fact == (
         "The document compares costs (headline, decision[1].text, decision[2].text, decision[3].text, "
-        "claims[0].evidence[0].caption) of September (P), its model calls served by DeepInfra; and of qwen3.8-flash "
-        "(A), its model calls served by Together, with tool spend at searxng; and of 1017 (B), the provider of its "
+        "claims[0].evidence[0].caption) of September, its model calls served by DeepInfra; and of qwen3.8-flash, "
+        "its model calls served by Together, with tool spend at searxng; and of 1017, the provider of its "
         "model calls not recorded."
     )
 
@@ -517,7 +517,7 @@ def test_an_arm_whose_provider_was_recorded_for_part_of_its_calls_is_said_to_be_
 
     (fact,) = _of(_facts(_STORED_KAIRO, input_change=in_part), _SERVED)
 
-    assert "of September (P), its model calls served by DeepInfra in part, the rest not recorded; and of" in fact.fact
+    assert "of September, its model calls served by DeepInfra in part, the rest not recorded; and of" in fact.fact
 
 
 def test_a_document_citing_one_arms_cost_alone_is_no_cost_fact() -> None:

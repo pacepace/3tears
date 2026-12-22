@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
-from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
+from threetears.evals.analysis.report.keys.vocabulary import _control, lead_aspect, on_lead_aspect
 from threetears.evals.analysis.report.luck_words import UNDECIDED_NO_LUCK, WITHIN_MARGIN, luck_verdict
 from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput
 
@@ -26,6 +26,7 @@ __all__ = [
     "change_luck",
     "contrast_luck",
     "contrast_said",
+    "gap_contrast",
     "higher_is_better",
     "reading_luck",
     "reading_said",
@@ -97,6 +98,53 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
     )
 
 
+def gap_contrast(
+    report_input: ReportInput,
+    first: str,
+    second: str,
+    measure: str,
+    change: float,
+    *,
+    aspect: str | None = None,
+    kind: str | None = None,
+) -> Contrast | None:
+    """The contrast of the gap a surface prints as the first arm's change from the second on a measure: one of the two
+    is the control and the input holds their contrast there, corrected or exploratory.
+
+    A surface may print the difference of two means where the contrast's delta is a mean over its paired cases, so the
+    two can differ in a digit: it is still that gap. It is not where the two run opposite ways, or where one of them is
+    no change at all.
+
+    :param report_input: The report input.
+    :param first: The arm the change is of.
+    :param second: The arm it is a change from.
+    :param measure: The measure or judged dimension, by key.
+    :param change: The first less the second, as the surface prints it, in any unit.
+    :param aspect: The aspect it is read on; None or empty for the lead one, whose figures an arm's overall ones are.
+    :param kind: The contrast's kind (``trial``, ``judged``, ``measure``) where the surface knows it.
+    :return: The contrast; None where the input holds none of the gap.
+    """
+    control = _control(report_input)
+    if control is None or first == second or control.id not in (first, second):
+        return None
+    candidate, turned = (first, 1.0) if second == control.id else (second, -1.0)
+    # A contrast naming no aspect is read on the lead one, as an arm's overall figures are.
+    read_on = aspect or lead_aspect(report_input)
+    lead = read_on == lead_aspect(report_input)
+    held = [
+        contrast
+        for contrast in (*report_input.contrasts, *report_input.exploratory)
+        if (contrast.arm, contrast.measure) == (candidate, measure)
+        and kind in (None, contrast.kind)
+        and contrast.control in (None, control.id)
+        and (contrast.aspect == read_on or (lead and on_lead_aspect(report_input, contrast)))
+    ]
+    if len(held) != 1 or held[0].delta is None:
+        return None
+    delta = float(held[0].delta) * turned
+    return held[0] if delta * change > 0 or delta == change == 0 else None
+
+
 def change_luck(
     report_input: ReportInput,
     first: str,
@@ -107,40 +155,13 @@ def change_luck(
     aspect: str | None = None,
     kind: str | None = None,
 ) -> ChangeLuck | None:
-    """The luck of the first arm's change from the second on a measure, where one of the two is the control and the
-    input holds their contrast there, corrected or exploratory.
+    """The luck of the first arm's change from the second on a measure, off the contrast of that gap
+    (:func:`gap_contrast`, whose parameters these are).
 
-    A surface may print the difference of two means where the contrast's delta is a mean over its paired cases, so the
-    two can differ in a digit: the figure is still that gap's. It is not where the two run opposite ways, or where one
-    of them is no change at all, so there none is read.
-
-    :param report_input: The report input.
-    :param first: The arm the change is of.
-    :param second: The arm it is a change from.
-    :param measure: The measure or judged dimension, by key.
-    :param change: The first less the second, as the surface prints it, in any unit.
-    :param aspect: The aspect it is read on; None or empty for the lead one, whose figures an arm's overall ones are.
-    :param kind: The contrast's kind (``trial``, ``judged``, ``measure``) where the surface knows it.
     :return: The luck, read from the first arm's side; None where the input holds none.
     """
-    control = _control(report_input)
-    if control is None or first == second or control.id not in (first, second):
-        return None
-    candidate, turned = (first, 1.0) if second == control.id else (second, -1.0)
-    held = [
-        contrast
-        for contrast in (*report_input.contrasts, *report_input.exploratory)
-        if (contrast.arm, contrast.measure) == (candidate, measure)
-        and kind in (None, contrast.kind)
-        and contrast.control in (None, control.id)
-        and (contrast.aspect == aspect if aspect else on_lead_aspect(report_input, contrast))
-    ]
-    if len(held) != 1 or held[0].delta is None:
-        return None
-    delta = float(held[0].delta) * turned
-    if delta * change <= 0 and (delta or change):
-        return None
-    return _read(report_input, held[0], change)
+    contrast = gap_contrast(report_input, first, second, measure, change, aspect=aspect, kind=kind)
+    return _read(report_input, contrast, change) if contrast is not None else None
 
 
 def contrast_said(report_input: ReportInput, contrast: Contrast) -> str:

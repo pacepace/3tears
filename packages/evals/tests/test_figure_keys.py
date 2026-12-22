@@ -152,7 +152,7 @@ class TestTheKairoPlanResolves:
         lede = _rendered(_plan()["lede"])
         # A tenth: the pass rate's compared intervals set its digits (owner ruling, set digits), two significant figures
         # of the narrowest one's 7-point width under the precision rule (owner ruling, 2026-11-14); it read "3 to 11".
-        assert lede.startswith("qwen3.8-flash (A) has a lower pass rate, by 3.4 to 10.8 points")
+        assert lede.startswith("qwen3.8-flash has a lower pass rate, by 3.4 to 10.8 points")
         assert "neither candidate beats September on anything this campaign measured" in lede
         assert lede.endswith("would change the answer.")
         assert lede.count(". ") == 1
@@ -166,7 +166,7 @@ class TestTheKairoPlanResolves:
         # Then to 12.8 and 2.2: the precision rule (owner ruling, 2026-11-14) reads the pass rate to a tenth, and
         # 12.85 rounds half-even to 12.8.
         assert watch.startswith(
-            "The weakest margin: qwen3.8-flash (A)'s worst drop, 12.8 points, sits 2.2 points inside the margin on "
+            "The weakest margin: qwen3.8-flash's worst drop, 12.8 points, sits 2.2 points inside the margin on "
             "character adherence (v2)"
         )
 
@@ -542,10 +542,10 @@ class TestDerivedValues:
 
 
 class TestRender:
-    def test_an_arm_is_named_by_its_short_name_and_tag(self) -> None:
+    def test_an_arm_is_named_by_its_short_name_alone(self) -> None:
         report_input = _input("r4")
         text = render("{arm:prod} against {arm:f64}", {"f64": "flash · 64k out"}, forms=PageForms.of(report_input))
-        assert text == "Production (P) against flash · 64k out (A)"
+        assert text == "Production against flash · 64k out"
 
     def test_double_braces_are_the_memos_grammar_and_refused(self) -> None:
         with pytest.raises(UnresolvableReference, match="double brace"):
@@ -674,4 +674,4 @@ class TestTheGrammar:
         assert '"$1.89 per 1,000 replies"' in grammar
 
     def test_its_worked_example_is_rendered(self) -> None:
-        assert '"fast.v2 (A) is down 4.3 points (-7.1 to -1.4)."' in figure_key_grammar(forms_of=PageForms.of)
+        assert '"fast.v2 is down 4.3 points (-7.1 to -1.4)."' in figure_key_grammar(forms_of=PageForms.of)

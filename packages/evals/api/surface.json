@@ -5906,6 +5906,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.analysis.LuckRead": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.analysis.MeasureLine": {
       "kind": "model",
       "signature": "",

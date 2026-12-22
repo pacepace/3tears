@@ -41,7 +41,8 @@ from threetears.evals.analysis.report.words import (
     table_label,
 )
 from threetears.evals.analysis.report.model import DisclosureBlock, ReportBlock, TableBlock
-from threetears.evals.analysis.report.parts.words import reading_words
+from threetears.evals.analysis.report.luck_words import RETIRED_UNDECIDED
+from threetears.evals.analysis.report.parts.words import change_words, reading_words
 from threetears.evals.analysis.style import (
     CANNOT_TELL_APART,
     EVIDENCE_TERM,
@@ -555,13 +556,12 @@ def test_the_code_page_and_the_document_page_tag_every_arm_alike(capture: str) -
 # --- the host's re-shoot (0.93): the pill's undecided reading, one per-1,000 spelling ------------------------------------
 
 
-def test_a_status_pill_says_an_undecided_reading_in_the_glossary_s_phrase() -> None:
-    """A gate matrix's or options table's pill for a reading whose interval crosses zero: the glossary's phrase,
-    never "Not separated", as a written page's chart notes and corrected-comparisons verdict say it too
-    (test_presentation_figure_forms)."""
-    assert reading_words("", None) == CANNOT_TELL_APART.capitalize()
-    assert reading_words("", True) == f"{CANNOT_TELL_APART.capitalize()}, within margin"
-    assert not _RETIRED.search(reading_words("", False))
+def test_a_status_pill_opens_on_what_the_reading_comes_to_and_adds_its_margin() -> None:
+    """A gate matrix's pill for a reading: what its change comes to, by its luck or, with none held, in the strict
+    test's direction, and never that two arms cannot be told apart."""
+    assert reading_words("likely worse", None) == "Likely worse"
+    assert reading_words(change_words(""), True) == "Undecided, within margin"
+    assert not RETIRED_UNDECIDED.search(reading_words(change_words(""), False))
 
 
 def test_a_per_reply_cost_reads_one_spelling_wherever_a_code_page_names_it(rungs: dict[str, _Surfaces]) -> None:

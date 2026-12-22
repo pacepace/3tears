@@ -750,6 +750,7 @@ class BarRow(_KitModel):
     strong: bool | None = Field(default=None, description="Bold label and note.")
     muted: bool | None = Field(default=None, description="Faded bar.")
     note: str | None = Field(default=None, description="Printed at the bar's end; the formatted value when none.")
+    short_note: str | None = Field(default=None, description="Printed in place of `note` below 480 px.")
     tip: list[str] | None = Field(default=None, description="Tooltip lines, the first bold.")
     group: str | None = Field(default=None, description="Rows sharing a group sit under its heading.")
     read: LuckRead | None = Field(default=None, description="How likely luck is for the change, for the values table.")
@@ -910,6 +911,7 @@ class ForestRow(_KitModel):
     strong: bool | None = Field(default=None, description="Bold label and note.")
     muted: bool | None = Field(default=None, description="Faded mark.")
     note: str | None = Field(default=None, description="Printed at the row's right edge.")
+    short_note: str | None = Field(default=None, description="Printed in place of `note` below 480 px.")
     tip: list[str] | None = Field(default=None, description="Tooltip lines, the first bold.")
     group: str | None = Field(default=None, description="Rows sharing a group sit under its heading.")
     read: LuckRead | None = Field(default=None, description="How likely luck is for the change, for the values table.")
@@ -1242,6 +1244,7 @@ class DotIntervalRow(_KitModel):
     strong: bool | None = Field(default=None, description="A bold label.")
     muted: bool | None = Field(default=None, description="Faded mark.")
     note: str | None = Field(default=None, description="Printed at the row's right edge; nothing when none.")
+    short_note: str | None = Field(default=None, description="Printed in place of `note` below 480 px.")
     tip: list[str] | None = Field(default=None, description="Tooltip lines, the first bold.")
     read: LuckRead | None = Field(default=None, description="How likely luck is for the change, for the values table.")
     value_text: str | None = Field(

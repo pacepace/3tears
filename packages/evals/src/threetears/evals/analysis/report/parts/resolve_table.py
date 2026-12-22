@@ -289,8 +289,9 @@ def _readings(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
                 float(interval[0]), float(interval[1]), drawn, measure=TRIAL_PASS_NAME, kind="trial"
             )
             row[f"change{_INTERVAL_COLUMN}"] = TableCell(value=ends.text)
-        said = reading_said(context.report_input, aspect.id, reading)
-        yield row | _luck_cells(reading_luck(context.report_input, aspect.id, reading), said)
+        luck = reading_luck(context.report_input, aspect.id, reading)
+        row.update(_luck_cells(luck, reading_said(context.report_input, aspect.id, reading)))
+        yield row
 
 
 def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:

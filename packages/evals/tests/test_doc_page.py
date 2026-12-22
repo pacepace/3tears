@@ -495,7 +495,7 @@ def test_a_label_two_caveats_share_is_printed_once_naming_what_tells_them_apart_
     doc = _doc(name)
     runs = doc.claims[1].caveats
     label = CAVEAT_LABELS["short_run"]
-    said = CAVEAT_REPEATED_ON.format(label=label, count="two", arms="qwen3.8-flash (A)")
+    said = CAVEAT_REPEATED_ON.format(label=label, count="two", arms="qwen3.8-flash")
     page = build(doc, _input(name), strict=True)
 
     assert len(runs) == 2 and all(run.startswith("short_run:") for run in runs)

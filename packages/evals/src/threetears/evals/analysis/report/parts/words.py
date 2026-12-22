@@ -129,6 +129,7 @@ __all__ = [
     "INTERVAL_MARKS",
     "LUCK_LEADS_NOTE",
     "LUCK_REASON",
+    "LUCK_TAGGED",
     "LUCK_TIP",
     "NO_LUCK_FOR_ANY",
     "NO_LUCK_NOTE",
@@ -609,6 +610,9 @@ STRICT_INTERVAL_NOTE = (
 EVERY_COMPARISON = "allow for every comparison made"
 STRICTER_TEST = "come from a stricter test"
 INTERVAL_MARKS: dict[str, str] = {"chart": "lines", "table": "intervals"}
+
+#: A change with its luck's short tag, as a narrow chart's row ends.
+LUCK_TAGGED = "{change} ({tag})"
 
 #: A change's tooltip line where the input holds its luck, ``{said}`` the figure in words and ``{so}`` what it comes to.
 LUCK_TIP = "Luck alone would do this {said}: {so}"

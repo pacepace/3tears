@@ -161,6 +161,8 @@ class _Dot:
     hollow: bool = False
     short_label: str | None = None
     note: str | None = None
+    short_note: str | None = None
+    texts: tuple[str | None, str | None, str | None] = (None, None, None)
     read: LuckRead | None = None
     muted: bool | None = None
 
@@ -258,6 +260,9 @@ def _change_strips(context: ChartContext) -> tuple[list[_Strip], str, tuple[str,
                 short_label=row.short_label,
                 # A change's luck is said at its row's end wherever it is held; its value alone only where it is a dot's.
                 note=row.note if data.dots or row.read is not None else None,
+                short_note=row.short_note,
+                # The page's own texts of its value and ends, so the strip's table reads as its notes do.
+                texts=(row.value_text, row.lo_text, row.hi_text),
                 read=row.read,
                 muted=row.muted if row.read is not None else None,
             )
@@ -531,6 +536,10 @@ def _dot_row(context: ChartContext, dot: _Dot, line: ChartReference | None) -> D
         strong=dot.strong,
         short_label=dot.short_label,
         note=dot.note,
+        short_note=dot.short_note,
+        value_text=dot.texts[0],
+        lo_text=dot.texts[1],
+        hi_text=dot.texts[2],
         read=dot.read,
         muted=dot.muted,
         tip=dot.tip,

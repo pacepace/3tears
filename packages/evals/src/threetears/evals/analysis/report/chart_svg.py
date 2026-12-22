@@ -40,6 +40,7 @@ from pydantic import BaseModel
 from threetears.evals.analysis.report.blocks import ChartBlock
 from threetears.evals.analysis.report.charts import (
     KIT_CHARTS,
+    BarRow,
     BarsChart,
     BarsPanel,
     ChartReference,
@@ -49,7 +50,9 @@ from threetears.evals.analysis.report.charts import (
     DiffHeatmapChart,
     DotIntervalChart,
     DotIntervalPanel,
+    DotIntervalRow,
     ForestChart,
+    ForestRow,
     GateScatterChart,
     GateScatterPanel,
     HeatmapChart,
@@ -691,6 +694,15 @@ def _region_label(
     return markup, (lx, ly - 10, lx + widest, ly + 3 + (len(lines) - 1) * 14, 10.0)
 
 
+def _noted[R: (BarRow, ForestRow, DotIntervalRow)](rows: Sequence[R], w: float) -> list[R]:
+    """A chart's rows with the note each prints at width ``w`` (``kNoted``): its short one below 480 px, where a whole
+    one would leave the plot no width, else its own."""
+    return [
+        row.model_copy(update={"note": row.short_note}) if w < 480 and row.short_note is not None else row
+        for row in rows
+    ]
+
+
 def _need[T](value: T | None, name: str) -> T:
     """A field the kit refuses to draw without, which the chart's model has already required.
 
@@ -723,7 +735,7 @@ _BarsLike = BarsChart | BarsPanel
 def _bars(d: _BarsLike, w: float) -> _Drawn:
     """Horizontal bars (``barsH``): plain or stacked, diverging from a no-preference point, grouped, with whiskers and
     a reference line; changes, and every row on a log axis, as dots."""
-    rows, (d0, d1) = _need(d.rows, "rows"), _need(d.domain, "domain")
+    rows, (d0, d1) = _noted(_need(d.rows, "rows"), w), _need(d.domain, "domain")
     f = _kit_format(_need(d.fmt, "fmt"))
     tf = _kit_format(d.tick_fmt) if d.tick_fmt else f
     ref = d.reference
@@ -1203,7 +1215,7 @@ def _log_ticks(a: float, b: float, f: Callable[[float], str], x: _Scale) -> list
 
 def _forest(d: ForestChart, w: float) -> _Drawn:
     """A forest plot (``forest``): each change against the control with its interval, and an optional margin band."""
-    rows, (d0, d1), f = d.rows, d.domain, _kit_format(d.fmt)
+    rows, (d0, d1), f = _noted(d.rows, w), d.domain, _kit_format(d.fmt)
     narrow = w < 480
     need = max(len(r.label) for r in rows) * 6.6 + 18
     lw = (d.label_width_narrow if narrow else d.label_width) or min(need, w * 0.42 if narrow else min(230, w * 0.32))
@@ -1662,7 +1674,7 @@ def _dot_interval(d: _DotLike, w: float) -> _Drawn:
     shape, its interval, the floor dashed; a change chart's zero line named at the top, an open mark where a row has no
     interval, each label on two lines before it takes its short label, and each note at the right edge. Its column,
     margin, label form and rows are the dots :func:`_bars` draws."""
-    rows, (d0, d1), f = _need(d.rows, "rows"), _need(d.domain, "domain"), _kit_format(_need(d.fmt, "fmt"))
+    rows, (d0, d1), f = _noted(_need(d.rows, "rows"), w), _need(d.domain, "domain"), _kit_format(_need(d.fmt, "fmt"))
     ml = (d.label_width_narrow if w < 480 else d.label_width) or _dot_label_w(rows, w)
     lines_of = _row_lines(rows, math.floor((ml - 12) / 6.6))
     row_h = _row_h(rows, lines_of, d.row_height or 28)
