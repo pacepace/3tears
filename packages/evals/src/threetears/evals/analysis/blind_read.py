@@ -766,6 +766,17 @@ def _ratings_of(read: BlindRead) -> list[tuple[CalibrationRating | UnitRating, B
     return list(ratings.values())
 
 
+def blind_ratings(read: BlindRead) -> list[CalibrationRating | UnitRating]:
+    """The ratings ``read``'s answers are closed as, read off the read alone: what a close writes, so what a closed
+    read's store should hold.
+
+    :param read: The read, with its answers.
+    :return: One rating per verdict given, each rater's last on an output and criterion.
+    :raises ValueError: An answer the read does not ask.
+    """
+    return [rating for rating, _ in _ratings_of(read)]
+
+
 def shares_family(reviewer: str, judge_model: str | None) -> bool:
     """Whether two model ids name one provider: the part before the first ``/``, where both have one.
 
@@ -1458,6 +1469,7 @@ __all__ = [
     "BlindAgreementReading",
     "BlindClose",
     "agreed_pairs",
+    "blind_ratings",
     "blind_sheet",
     "blind_sitting",
     "check_answer",

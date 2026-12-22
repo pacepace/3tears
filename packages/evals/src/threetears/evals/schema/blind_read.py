@@ -592,6 +592,16 @@ class BlindRead(DurableDocumentModel):
             "the read only from inside that job. None: no review was started."
         ),
     )
+    earlier_reads: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "How many reads were stored over the same population and arms when this one was drawn: the count its seed "
+            "was derived from. None: drawn before a read kept it, or by a door that stores no read, and it is counted "
+            "from the stored reads where it is asked for."
+        ),
+    )
     closed_at: str | None = None
     closed_by: str | None = None
     closed_early: bool = Field(

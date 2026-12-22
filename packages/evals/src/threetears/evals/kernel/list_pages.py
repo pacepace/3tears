@@ -1,6 +1,7 @@
 """The listing actions' pages: how big a page is, and the cursor a caller passes back for the next one.
 
-A listing (``runs_list``, ``campaigns_list``) reads its scope newest first, by ``(created_at, id)``, a page at a time
+A listing (``runs_list``, ``campaigns_list``, ``blind_reads_list``) reads its scope in one order by ``(created_at,
+id)``, newest first unless it says otherwise, a page at a time
 (:func:`~threetears.evals.schema.store_port.page_by_doc_type`), and answers each page with ``next``: the cursor for the
 page after it, or ``None`` when no document remains. A caller reads every page by passing ``next`` back as ``cursor``
 until ``next`` is ``None``.

@@ -276,6 +276,97 @@ async def test_a_stored_read_s_seed_is_reproduced_from_what_it_states() -> None:
         assert read.draw.seed == int(hashlib.sha256(said.encode()).hexdigest()[:15], 16)
 
 
+def _counted_scope_reads(host: OpsHost, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each read of every blind read in the scope, as it is made."""
+    storage = host.eval_host.storage
+    query = storage.query_blind_reads
+    made: list[str] = []
+
+    def counted(scope_id: str, **asked: Any) -> list[BlindRead]:
+        made.append(scope_id)
+        return query(scope_id, **asked)
+
+    monkeypatch.setattr(storage, "query_blind_reads", counted)
+    return made
+
+
+async def test_answering_reading_reviewing_and_closing_a_read_load_no_other_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, fixture, _ = _world(reviewer_reply=_reply())
+    await _call(host, "blind_read_create", run_ids=[fixture.campaign.run_ids[0]])
+    created = await _call(host, "blind_read_create", run_ids=[fixture.campaign.run_ids[0]], reviewer=REVIEWER)
+    read, _ = _stored(host, created.structured["read_id"])
+    scope_reads = _counted_scope_reads(host, monkeypatch)
+
+    answered = await _call(
+        host, "blind_read_answer", read_id=read.id, item=read.items[0].item, person=PERSON, skip=True
+    )
+    got = await _call(host, "blind_read_get", read_id=read.id)
+    started = await _call(host, "blind_read_review", read_id=read.id)
+    reviewed = await settled(host, started.structured["jobs"][0]["job_id"])
+    closed = await _call(host, "blind_read_close", read_id=read.id)
+
+    assert reviewed.result is not None
+    lines = [answered.structured, got.structured, reviewed.result, closed.structured]
+    assert [line["earlier_reads"] for line in lines] == [1, 1, 1, 1], "each still says how many came before"
+    assert scope_reads == []
+
+
+async def test_a_read_stored_with_no_count_of_earlier_reads_still_says_how_many_came_before() -> None:
+    host, fixture, _ = _world()
+    first = await _pair_read(host, fixture)
+    second = await _pair_read(host, fixture)
+    for line in (first, second):
+        read, etag = _stored(host, line["read_id"])
+        document = read.to_dict()
+        assert document.pop("earlier_reads") == line["earlier_reads"], "the control: a new read stores its count"
+        older = BlindRead.from_dict(document)
+        assert "earlier_reads" not in older.to_dict(), "one stored without it is written back without it"
+        off_loop(host.eval_host.storage.save_blind_read, older, if_match=etag)
+
+    got = [(await _call(host, "blind_read_get", read_id=line["read_id"])).structured for line in (first, second)]
+    listed = (await _call(host, "blind_reads_list")).structured["reads"]
+
+    assert [line["earlier_reads"] for line in got] == [0, 1]
+    said = {line["read_id"]: line["earlier_reads"] for line in listed}
+    assert (said[first["read_id"]], said[second["read_id"]]) == (0, 1)
+
+
+async def test_the_listing_is_read_a_page_at_a_time_and_loads_only_the_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    host, fixture, _ = _world()
+    of_campaign = [(await _pair_read(host, fixture))["read_id"] for _ in range(3)]
+    of_runs = await _call(host, "blind_read_create", run_ids=[fixture.campaign.run_ids[0]])
+    every = [read.id for read in off_loop(host.eval_host.storage.query_blind_reads, TOYHOST_SCOPE)]
+    scope_reads = _counted_scope_reads(host, monkeypatch)
+
+    walked: list[list[str]] = []
+    cursor: str | None = None
+    while True:
+        page = await _call(host, "blind_reads_list", limit=2, **({} if cursor is None else {"cursor": cursor}))
+        assert not page.is_error, page.text
+        walked.append([line["read_id"] for line in page.structured["reads"]])
+        cursor = page.structured["next"]
+        if cursor is None:
+            break
+    whole = await _call(host, "blind_reads_list", limit=len(every))
+    narrowed = await _call(host, "blind_reads_list", campaign_id=fixture.campaign.id, limit=5)
+    rest = await _call(
+        host, "blind_reads_list", campaign_id=fixture.campaign.id, limit=5, cursor=narrowed.structured["next"]
+    )
+    widened = await _call(host, "blind_reads_list", limit=2, cursor=narrowed.structured["next"])
+
+    assert set(of_campaign) | {of_runs.structured["read_id"]} <= set(every)
+    assert [len(page) for page in walked[:-1]] == [2] * (len(walked) - 1) and len(walked) > 1
+    assert [read_id for page in walked for read_id in page] == every, "oldest first, each read once"
+    assert (len(whole.structured["reads"]), whole.structured["next"]) == (len(every), None), "a full last page ends it"
+    drawn = [line["read_id"] for page in (narrowed, rest) for line in page.structured["reads"]]
+    assert set(of_campaign) <= set(drawn) and of_runs.structured["read_id"] not in drawn
+    assert rest.structured["next"] is None and len(drawn) == len(set(drawn))
+    assert widened.is_error and "other filters (campaign_id)" in widened.text
+    assert scope_reads == []
+
+
 async def test_an_exploratory_campaign_s_reference_is_what_a_pair_read_draws_a_candidate_against() -> None:
     host, fixture, _ = _world()
     run_of: dict[str, str] = {}
@@ -1257,6 +1348,50 @@ async def test_a_closed_read_whose_missing_ratings_are_all_refused_says_why_and_
     assert "draw another read" not in refused.text, "the read is not the problem: each rating is"
     assert "nothing is left to close" in refused.text
     assert all(result_id in refused.text for result_id in gone), "each refused rating, with why"
+
+
+async def test_a_closed_read_says_how_many_of_its_ratings_are_stored_and_names_the_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, fixture, _ = _world()
+    line = await _pair_read(host, fixture)
+    read, _ = _stored(host, line["read_id"])
+    first = read.items[0]
+    await _call(
+        host,
+        "blind_read_answer",
+        read_id=read.id,
+        item=first.item,
+        person=PERSON,
+        verdicts={f"A/{DIM.name}": "4", f"B/{DIM.name}": "2"},
+    )
+    storage = host.eval_host.storage
+    save_rating = storage.save_calibration_rating
+    lost: list[str] = []
+
+    def the_second_write_fails(rating: CalibrationRating) -> None:
+        if len(lost) == 1:
+            raise StorageError("the ratings table is read-only for maintenance")
+        lost.append(rating.result_id)
+        save_rating(rating)
+
+    still_open = (await _call(host, "blind_read_get", read_id=read.id)).structured
+    monkeypatch.setattr(storage, "save_calibration_rating", the_second_write_fails)
+    assert (await _call(host, "blind_read_close", read_id=read.id)).is_error, "the control: the close lost a rating"
+    monkeypatch.setattr(storage, "save_calibration_rating", save_rating)
+
+    partly = (await _call(host, "blind_read_get", read_id=read.id)).structured
+    listed = (await _call(host, "blind_reads_list")).structured["reads"]
+    await _call(host, "blind_read_close", read_id=read.id)
+    whole = (await _call(host, "blind_read_get", read_id=read.id)).structured
+
+    (missing,) = {output.result_id for output in first.outputs} - set(lost)
+    assert (still_open["ratings_stored"], still_open["ratings_missing"]) == (None, []), "an open read has none"
+    assert partly["ratings_stored"] == 1
+    assert partly["ratings_missing"] == [f"{PERSON} on {DIM.name} of result {missing}"]
+    own = next(each for each in listed if each["read_id"] == read.id)
+    assert (own["ratings_stored"], own["ratings_missing"]) == (None, []), "a listing reads no rating, and claims none"
+    assert (whole["ratings_stored"], whole["ratings_missing"]) == (2, [])
 
 
 async def test_an_early_close_reads_the_preference_by_the_anytime_test() -> None:

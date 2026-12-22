@@ -43,6 +43,7 @@ from threetears.evals.analysis.blind_read import (
     BLIND_READ_SEED,
     UNITS_OF_ONE_ARM,
     agreed_pairs,
+    blind_ratings,
     blind_sheet,
     blind_sitting,
     check_answer,
@@ -67,6 +68,13 @@ from threetears.evals.kernel.errors import (
 from threetears.evals.kernel.host.eval_host import EvalHost, PersonOperation
 from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.job_context import running_job
+from threetears.evals.kernel.list_pages import (
+    LIST_PAGE_SIZE,
+    NEXT_DESCRIPTION,
+    check_page_limit,
+    decode_list_cursor,
+    encode_list_cursor,
+)
 from threetears.evals.kernel.offload import run_blocking, wait_through_cancellation
 from threetears.evals.kernel.out_of_run import OutOfRunBudget
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
@@ -259,7 +267,8 @@ class BlindReadPreference(EvalBaseModel):
 class BlindReadLine(EvalBaseModel):
     """A blind read as its door reads it: what was drawn, who has answered how far, and once closed what it found.
 
-    It never names a result, and while the read is open it carries no check, preference or rating.
+    While the read is open it names no result and carries no check, preference or rating. A closed read takes no answer,
+    so its line may name one: the result of each rating not stored, where a person finds it.
     """
 
     read_id: str
@@ -293,12 +302,24 @@ class BlindReadLine(EvalBaseModel):
     ratings_not_written: list[str] = Field(
         default_factory=list, description="On the close's own line: each rating it did not write, with why."
     )
+    ratings_stored: int | None = Field(
+        default=None,
+        ge=0,
+        description="On a closed read's own line (blind_read_get): how many of its answers' ratings the store holds, "
+        "counted as it is read. None on an open read, and in a listing or a close's answer, which count none.",
+    )
+    ratings_missing: list[str] = Field(
+        default_factory=list,
+        description="Beside ratings_stored: each rating the store does not hold, by its rater, criterion and result. "
+        "Closing the read again (blind_read_close) writes those that can be written.",
+    )
 
 
 class BlindReadListing(EvalBaseModel):
-    """The blind reads in a scope, oldest first."""
+    """One page of a scope's blind reads, oldest first."""
 
     reads: list[BlindReadLine]
+    next: str | None = Field(description=NEXT_DESCRIPTION)
 
 
 # --- reading the store -----------------------------------------------------------------------------------------
@@ -448,7 +469,11 @@ def _reviewer_check(check: BlindReviewerCheck) -> BlindReadReviewerCheck:
 
 
 def _line_of(host: EvalHost, read: BlindRead, **close: object) -> BlindReadLine:
-    return _line(read, _DOOR.earlier(host.storage.query_blind_reads(read.scope_id), read), **close)
+    """The read's line. Only a read stored before reads kept how many came before it loads the scope's others."""
+    earlier = read.earlier_reads
+    if earlier is None:
+        earlier = _DOOR.earlier(host.storage.query_blind_reads(read.scope_id), read)
+    return _line(read, earlier, **close)
 
 
 # --- the draw --------------------------------------------------------------------------------------------------
@@ -711,7 +736,7 @@ def blind_read_create(
     asked = _asked(host, scope_id, [drawn], criteria, reviewer)
     on = f", aspect {drawn.aspect}" if drawn.aspect is not None else ""
     label = name or (f"blind read of campaign {campaign_id}{on}" if campaign_id else "blind read")
-    read, earlier = _draw_over(
+    read = _draw_over(
         host,
         scope_id,
         _mine(drawn),
@@ -725,7 +750,7 @@ def blind_read_create(
     )
     host.storage.save_blind_read(read, create_only=True)
     log.info("eval.blind_read_create read=%s scope=%s by=%s cases=%d", read.id, scope_id, created_by, len(read.items))
-    return _line(read, earlier)
+    return _line_of(host, read)
 
 
 def _mine(drawn: _Drawn) -> list[EvalResult]:
@@ -804,10 +829,10 @@ def _draw_over(
     campaign_id: str | None,
     planned_items: int | None,
     reviewer: str | None,
-) -> tuple[BlindRead, int]:
+) -> BlindRead:
     """Draw a read over ``results`` under the seed its population, arms and earlier draws give; not stored.
 
-    :return: The read, and how many reads were drawn over the same population before.
+    :return: The read, which keeps how many reads were drawn over the same population before.
     :raises ValidationFailedError: No case has a judged answer with stored evidence from every arm.
     """
 
@@ -836,9 +861,7 @@ def _draw_over(
     stored = host.storage.query_blind_reads(scope_id)
     earlier = _DOOR.drawn_over(stored, probe)
     read = draw(_seed(probe.draw.population_digest, arms, earlier))
-    if reviewer is not None:
-        read = read.model_copy(update={"reviewer": reviewer})
-    return read, earlier
+    return read.model_copy(update={"earlier_reads": earlier, "reviewer": reviewer})
 
 
 # --- the sheet and a person's answer ---------------------------------------------------------------------------
@@ -1120,7 +1143,7 @@ def blind_read_sitting_create(
     reads = []
     for drawn, share in zip(draws, shares, strict=True):
         cases = set(share)
-        read, earlier = _draw_over(
+        read = _draw_over(
             host,
             scope_id,
             [result for result in _mine(drawn) if result.test_case_id in cases],
@@ -1132,19 +1155,17 @@ def blind_read_sitting_create(
             planned_items=planned_items,
             reviewer=reviewer,
         )
-        reads.append((read, earlier))
-    for read, _ in reads:
+        reads.append(read)
+    for read in reads:
         host.storage.save_blind_read(read, create_only=True)
     log.info(
         "eval.blind_read_sitting_create reads=%s scope=%s by=%s cases=%d",
-        ",".join(read.id for read, _ in reads),
+        ",".join(read.id for read in reads),
         scope_id,
         created_by,
-        sum(len(read.items) for read, _ in reads),
+        sum(len(read.items) for read in reads),
     )
-    return BlindSittingDrawn(
-        read_ids=sorted(read.id for read, _ in reads), reads=[_line(read, earlier) for read, earlier in reads]
-    )
+    return BlindSittingDrawn(read_ids=sorted(read.id for read in reads), reads=[_line_of(host, read) for read in reads])
 
 
 def blind_read_sitting(
@@ -1489,6 +1510,12 @@ def _unwritten(host: EvalHost, ratings: Sequence[_Rating], scope_id: str) -> lis
     return pending
 
 
+def _named(rating: _Rating) -> str:
+    """A rating as a line names one that is not stored: whose, on what criterion, of what."""
+    unit = "" if isinstance(rating, CalibrationRating) else f"unit {rating.unit} of "
+    return f"{rating.rater} on {rating.rubric_dim} of {unit}result {rating.result_id}"
+
+
 def _write(host: EvalHost, rating: _Rating, scope_id: str) -> None:
     """Write one of a closed read's ratings through the write its kind has, which reads the result and binds it.
 
@@ -1564,32 +1591,32 @@ def blind_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
     """
     read, etag = _DOOR.loaded(host, read_id, scope_id)
     ratings: list[_Rating]
-    result_ids = list(dict.fromkeys(output.result_id for item in read.items for output in item.outputs))
-    results = [
-        result for result_id in result_ids if (result := host.storage.load_eval_result(result_id, scope_id)) is not None
-    ]
-    run_ids = sorted({run_id for arm in read.arms for run_id in arm.run_ids})
-    judges = {
-        run.judge_model for run_id in run_ids if (run := host.storage.load_eval_run(run_id, scope_id)) is not None
-    }
-    judge_models = {judge for judge in judges if judge is not None}
     if read.closed_at is None:
+        result_ids = list(dict.fromkeys(output.result_id for item in read.items for output in item.outputs))
+        results = [
+            result
+            for result_id in result_ids
+            if (result := host.storage.load_eval_result(result_id, scope_id)) is not None
+        ]
+        run_ids = sorted({run_id for arm in read.arms for run_id in arm.run_ids})
+        judges = {
+            run.judge_model for run_id in run_ids if (run := host.storage.load_eval_run(run_id, scope_id)) is not None
+        }
+        judge_models = {judge for judge in judges if judge is not None}
         closed = close_blind_read(read, results, judge_models=judge_models, closed_by=closed_by)
         host.storage.save_blind_read(closed.read, if_match=etag)
         stored, ratings = closed.read, [*closed.ratings, *closed.unit_ratings]
     else:
         # A close whose rating writes failed after the read was closed: what it left unwritten, from the read as stored.
         stored = read
-        again = close_blind_read(read, results, judge_models=judge_models)
-        ratings = _unwritten(host, [*again.ratings, *again.unit_ratings], scope_id)
+        ratings = _unwritten(host, blind_ratings(read), scope_id)
     written = 0
     not_written: list[str] = []
     for rating in ratings:
         try:
             _write(host, rating, scope_id)
         except (NotFoundError, ConflictError, ValidationFailedError) as refused:
-            unit = "" if isinstance(rating, CalibrationRating) else f"unit {rating.unit} of "
-            not_written.append(f"{rating.rater} on {rating.rubric_dim} of {unit}result {rating.result_id}: {refused}")
+            not_written.append(f"{_named(rating)}: {refused}")
             continue
         except StorageError as failed:
             log.warning(
@@ -1630,7 +1657,8 @@ def blind_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
 
 
 def blind_read_get(host: EvalHost, read_id: str, scope_id: str) -> BlindReadLine:
-    """One read's line: what was drawn, who has answered how far, and once closed what it found.
+    """One read's line: what was drawn, who has answered how far, and once closed what it found, and which of its
+    ratings the store holds: a close whose rating writes failed left some out, and closing again writes them.
 
     :param host: The host whose store holds the read.
     :param read_id: The read.
@@ -1639,20 +1667,55 @@ def blind_read_get(host: EvalHost, read_id: str, scope_id: str) -> BlindReadLine
     :raises NotFoundError: No such read.
     """
     read, _ = _DOOR.loaded(host, read_id, scope_id)
-    return _line_of(host, read)
+    if read.closed_at is None:
+        return _line_of(host, read)
+    ratings = blind_ratings(read)
+    missing = _unwritten(host, ratings, scope_id)
+    return _line_of(
+        host,
+        read,
+        ratings_stored=len(ratings) - len(missing),
+        ratings_missing=[_named(rating) for rating in missing],
+    )
 
 
-def blind_reads_list(host: EvalHost, scope_id: str, *, campaign_id: str | None = None) -> BlindReadListing:
-    """The scope's blind reads, oldest first, optionally those drawn over one campaign.
+def blind_reads_list(
+    host: EvalHost,
+    scope_id: str,
+    *,
+    campaign_id: str | None = None,
+    cursor: str | None = None,
+    limit: int = LIST_PAGE_SIZE,
+) -> BlindReadListing:
+    """One page of the scope's blind reads, oldest first, optionally of those drawn over one campaign, and the next
+    page's cursor.
 
     :param host: The host whose store holds them.
     :param scope_id: The caller's scope.
-    :param campaign_id: Only the reads over this campaign; None for every read.
-    :return: Each read's line.
+    :param campaign_id: Only the reads over this campaign; None for every read. The cursor is bound to it.
+    :param cursor: The ``next`` of the page before; None reads the first page.
+    :param limit: The reads a page holds, 1 to :data:`~threetears.evals.kernel.list_pages.LIST_PAGE_MAX`.
+    :return: The page: each read's line.
+    :raises ValidationFailedError: ``cursor`` is not one ``blind_reads_list`` returned under this filter, or ``limit``
+        is out of range.
     """
-    every = host.storage.query_blind_reads(scope_id)
-    shown = [read for read in every if campaign_id is None or read.campaign_id == campaign_id]
-    return BlindReadListing(reads=[_line(read, _DOOR.earlier(every, read)) for read in shown])
+    filters = {"campaign_id": campaign_id}
+    page = host.storage.query_blind_reads_page(
+        scope_id,
+        limit=check_page_limit(limit),
+        after=None if cursor is None else decode_list_cursor("blind_reads_list", filters, cursor),
+        campaign_id=campaign_id,
+    )
+    # Reads stored before a read kept its own count are counted over the scope, read once for the page that holds any.
+    uncounted = any(read.earlier_reads is None for read in page.reads)
+    every = host.storage.query_blind_reads(scope_id) if uncounted else []
+    return BlindReadListing(
+        reads=[
+            _line(read, _DOOR.earlier(every, read) if read.earlier_reads is None else read.earlier_reads)
+            for read in page.reads
+        ],
+        next=None if page.after is None else encode_list_cursor("blind_reads_list", filters, *page.after),
+    )
 
 
 __all__ = [

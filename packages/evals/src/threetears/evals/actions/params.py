@@ -49,6 +49,10 @@ Limit = Annotated[int, Field(ge=1, le=_PAGE_MAX, description=f"The most rows to 
 
 #: A page's size as :data:`Limit` declares it, which a caller may leave out to have the page sized to one result
 #: (:func:`~threetears.evals.actions.render.page_sizing`).
+#: Where a listing's page starts, on every listing that pages by a cursor.
+PageCursor = Annotated[
+    str | None, Field(description="The next of the page before, to read the page after it; unset reads the first page.")
+]
 SizedLimit = Annotated[
     int | None, Field(ge=1, le=_PAGE_MAX, description=f"The most rows to return, up to {_PAGE_MAX}.")
 ]

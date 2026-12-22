@@ -29,7 +29,7 @@ from threetears.evals.actions.blind_reads import blind_read_actions
 from threetears.evals.actions.label_queue import label_queue_actions
 from threetears.evals.actions.claim_reads import claim_read_actions
 from threetears.evals.actions.catalogue import Action, ActionCatalogue, Caller, ConformanceStage
-from threetears.evals.actions.params import AnalysisId, CampaignId, Limit, Offset
+from threetears.evals.actions.params import AnalysisId, CampaignId, Limit, Offset, PageCursor
 from threetears.evals.actions.report_writing import campaign_report_writer
 from threetears.evals.kernel.analyst_gap import GapDigest
 from threetears.evals.kernel.list_pages import LIST_PAGE_SIZE
@@ -238,9 +238,6 @@ JobId = Annotated[
 ]
 RunStatus = Annotated[EvalRunStatus | None, Field(description="List only runs with this stored status.")]
 IncludeArchived = Annotated[bool, Field(description="List archived records too; they are left out by default.")]
-PageCursor = Annotated[
-    str | None, Field(description="The next of the page before, to read the page after it; unset reads the first page.")
-]
 Archived = Annotated[bool, Field(description="The state to set: true retires the record, false restores it.")]
 Reason = Annotated[str | None, Field(description="Why, recorded on a cancelled run.")]
 Confirm = Annotated[str, Field(description="Must echo the id of what is destroyed, exactly.")]
