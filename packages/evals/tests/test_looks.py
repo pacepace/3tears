@@ -1003,7 +1003,9 @@ def test_a_page_prints_a_plan_s_level_only_where_keeping_it_is_shown_and_otherwi
 
     (family,) = once.multiple_comparisons.families
     head, lines, _ = _page_lines(once)
-    assert head == f"Stricter 95% interval (adjusted for {family.family_size} comparisons)", "kept: the level is printed"
+    assert head == f"Stricter 95% interval (adjusted for {family.family_size} comparisons)", (
+        "kept: the level is printed"
+    )
     assert not _conditions(lines)
 
     (family,) = twice.multiple_comparisons.families
