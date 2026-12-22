@@ -249,29 +249,29 @@ _SOURCE_ROWS: dict[str, tuple[str, str, bool, tuple[str, ...]]] = {
                   ("arms", "measures", "aspect")),
     "measures": ("an arm's figure on a measure", "measure/arm", True, ("arms", "measures", "aspect")),
     "judged": ("an arm's figure on a judged dimension", "dimension/arm", True, ("arms", "measures", "aspect")),
-    "configs": ("a figure on a measure or judged dimension, per arm that ran a config", "key/arm", True,
+    "configs": ("a measure or judged dimension's figure, per arm in a config", "key/arm", True,
                 ("arms", "measures", "aspect")),
     "scoreboard": ("an arm's trials ran, usable, passed and lost, and its cost", "the arm", False,
                    ("arms", "aspect")),
     "floors": ("a floor read on an arm", "floor/arm", True, ("arms", "measures", "aspect")),
     "strata": ("a stratum, with each arm's figures", "its id", True, ("arms", "strata", "limit")),
     "tasks": ("a task, with each arm's figures", "its id", True, ("arms", "strata")),
-    "examples": ("a failed trial the snapshot shows", "its trial, else its case", False,
+    "examples": ("a failed trial", "its trial, else its case", False,
                  ("arms", "strata", "aspect", "limit")),
     "cells": ("a target-matrix cell, with each arm's figures", "its id", True, ("strata",)),
     "confusion": ("a confusion table, one per axis", "the axis's key", False, ("measures",)),
     "human_pref": ("a slice of preference, an arm rated against the control", "its id", True, ("arms",)),
-    "prices": ("a step along the price frontier on the one gain axis query.measures names: its price per point, a month's "
-               "at the declared volume, else per thousand",
+    "prices": ("a step along the price frontier on the gain axis query.measures names: its price per point, a month's "
+               "at the declared volume or per thousand",
                "from→to", True, ("measures", "arms")),
     "bar_reads": ("an arm against an absolute bar, its value and interval", "measure/arm", True,
                   ("arms", "measures", "aspect")),
-    "compare": ("arms_compare's row: query.arms' first less its second on one measure, at one place", "its place", True, ("arms", "measures", "strata")),
+    "compare": ("query.arms' first less its second on one measure, at one place", "its place", True, ("arms", "measures", "strata")),
     "settle": ("settle_cases' row: one arm against one line, at one place; measures keeps its criteria, margin and floor "
                "rows only where none is named", "arm/line/place", False,
                ("arms", "measures", "strata")),
-    "levers": ("a levers_effects effect or interaction on one measure, at one place; arms keeps rows all of whose arms "
-               "it keeps", "the move", True, ("arms", "measures", "strata")),
+    "levers": ("a levers_effects effect or interaction on one measure, at one place; arms keeps rows whose arms "
+               "are all named", "the move", True, ("arms", "measures", "strata")),
     "cost_sources": ("an arm's cost split by what spent it, a panel per aspect", "arm/aspect", False,
                      ("arms", "aspect")),
 }  # fmt: skip
