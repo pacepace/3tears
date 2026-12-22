@@ -832,7 +832,7 @@ def _comparing(
 ) -> list[EditorFact]:
     """The facts on Kairo's document with page one's table comparing ``arms`` on ``measures``."""
     doc = ReportDoc.model_validate(converted_doc(_STORED_KAIRO))
-    object.__setattr__(doc, "compare", SimpleNamespace(arms=arms, measures=measures))
+    object.__setattr__(doc, "compare", SimpleNamespace(arms=arms, measures=measures, against=None))
     return editor_facts(doc, _input(_STORED_KAIRO, input_change))
 
 
@@ -927,6 +927,8 @@ def test_a_confidence_that_does_not_read_high_over_open_caveats_is_no_fact(form:
 #: - cost_unexplained on the three whose snapshot has a control and whose prose compares a candidate's cost with its:
 #:   s1's split says the gap is all the arm's own calls, and Kairo's and r4's snapshots hold no split. True of each: none
 #:   says what its gap is made of.
+#: - clear_difference_unsaid on s2, which has no control and reads its arms against the one it recommends: gamma differs
+#:   from it clearly on a measure the page says nothing of. True.
 #: - untagged_difference on those whose snapshot has an arm to read the others against: the luck, or that none is held,
 #:   of what each field cites. True of each; the editor weighs the words.
 #: - r4: the weakest margin is f16's on music facts, which the document does not recommend, and its decision block has no
@@ -940,7 +942,7 @@ _EXPECTED: dict[str, list[str]] = {
     "prototype2/r2-with-one-gate": [_SERVED, "high_over_open"],
     "prototype2/r3-without-its-configs": [_SERVED, "high_over_open"],
     "prototype2/s1": ["call_vs_dominance", "weakest_not_in_watch", _SERVED, _UNEXPLAINED, _UNTAGGED, "high_over_open"],
-    "prototype2/s2": ["call_vs_dominance", _SERVED],
+    "prototype2/s2": ["call_vs_dominance", _SERVED, "clear_difference_unsaid", _UNTAGGED],
     "prototype2/s3": ["high_over_open"],
     "prototype3/kairo": ["weakest_not_in_watch", _SERVED, _UNEXPLAINED, _UNTAGGED, "high_over_open"],
     "prototype3/r1": [_SERVED, "high_over_open"],

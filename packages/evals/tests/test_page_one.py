@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import html
+import json
 import re
 from collections.abc import Callable
 from functools import cache
@@ -669,3 +670,20 @@ def test_an_arm_s_label_the_page_prints_by_its_short_name_is_printed_nowhere_abo
     text = above_appendix_text(_page(input_change=labelled))
 
     assert "September vs 2 candidates" in text and "(Kairo 2 today)" not in text
+
+
+def test_a_stored_reason_names_its_arms_as_the_page_does() -> None:
+    """The pipeline's sentences name an arm by its label, and a key or a tooltip printing one is code's to mend: a label
+    the page's own check refuses is said by the arm's name, and one a reader may see is left as it is."""
+    data = ReportInput.model_validate_json(_raw_input()).model_dump(mode="json", by_alias=True)
+    long, reason = "1017 (Kairo today)", "its interval holds {} beside {}, and x-1017 is another run"
+    text = json.dumps(data).replace(f'"{_OTHER}"', f'"{long}"')
+    data = json.loads(text)
+    next(arm for arm in data["arms"] if arm["id"] == long).update(name=long, short_name=_OTHER)
+    contrast = next(one for one in data["contrasts"] if one["arm"] == long and one["measure"] == "passed")
+    contrast["reason"] = reason.format(long, _CONTROL)
+    held = ReportInput.model_validate(data)
+
+    said = render(f"{{contrast.{long}.passed.reason}}", {}, forms=PageForms.of(held))
+
+    assert said == reason.format(_OTHER, _CONTROL)

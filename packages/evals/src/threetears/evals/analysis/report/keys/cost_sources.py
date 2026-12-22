@@ -139,7 +139,8 @@ def _cost_source(report_input: ReportInput, values: tuple[str, ...], path: str) 
         return _number(path, part.unpriced, "the replies with a call nobody priced", "count")
     base = report_input.base_arm
     if base is not None and arm == base.id:
-        raise _unstated(path, "reads an arm's cost gap against the arm every other is read against, and names that arm")
+        named = "the control" if base.role == "control" else "the reference arm"
+        raise _unstated(path, f"reads an arm's cost gap against {named}, and names {named}")
     if field == "change":
         return _number(path, part.change, "the source's dollars less the control's", "usd", change=True)
     if field == "luck":

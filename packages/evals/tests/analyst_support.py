@@ -670,16 +670,20 @@ def _plain_draft(held: ReportInput) -> dict[str, Any] | None:
         return None
     first = blocks[0]
     control = next((arm.id for arm in held.arms if arm.role == "control"), None)
-    # Page one compares what the question is decided on: the pass rate, where the input corrects its contrast.
+    # Page one compares what the question is decided on: the pass rate, where the input corrects its contrast. With no
+    # control and no reference arm, it names the arm the comparison is read against.
     compared = sorted([*held.contrasts, *held.exploratory], key=lambda each: each.measure != "passed")
-    contrast = next(iter(compared), None) if control is not None else None
-    left = [arm.id for arm in held.arms if contrast is not None and arm.id not in (control, contrast.arm)]
+    contrast = next(iter(compared), None)
+    against = {"against": contrast.control} if contrast is not None and held.base_arm is None else {}
+    left = [arm.id for arm in held.arms if contrast is not None and control and arm.id not in (control, contrast.arm)]
     return {
         "schema": "report-doc/1",
         "story": "status",
         "headline": "The evidence supports no call yet.",
         "lede": "Each block below shows what the campaign read.",
-        "compare": {"arms": [contrast.arm], "measures": [contrast.measure]} if contrast is not None else None,
+        "compare": {"arms": [contrast.arm], "measures": [contrast.measure], **against}
+        if contrast is not None
+        else None,
         "also_tested": "The other arms were also tested, and the tables below hold each." if left else None,
         "recommends": [],
         "confidence": {
