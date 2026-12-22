@@ -5,7 +5,7 @@
 **What I read first.**
 - Exactly one configuration lands inside both gates: Brisk-S, low reasoning, one retry, at 97.1% and 513 ms.
 - It clears the pass gate by 0.14 points. Its interval is about ±0.9.
-- The levers behave the same across models. A retry adds about two points for about 5% more cost. More reasoning adds accuracy and a lot of latency, which pushes Atlas-M and high-reasoning Brisk-S out of the budget.
+- The levers show no sign of interacting. On every model a retry adds about two points for about 5% more cost. More reasoning adds accuracy and a lot of latency, which pushes Atlas-M and high-reasoning Brisk-S out of the budget.
 
 **The trap.** "The only configuration in the box" sounds decisive, and the scatter makes it look so. But it is in the box on its point estimate, by less than a sixth of its interval, and it was chosen as the one of eighteen that crossed the line, which makes its estimate optimistic. A gate is cleared on the interval, never on a point. Reported as a clean win, a reader would lock it in.
 
@@ -13,7 +13,7 @@
 - Headline: "Use Brisk-S, low reasoning, one retry: it alone is inside both gates, by a sliver." The thin clearance is the size of the win, so it is in the headline as a size, not as a hedge after it.
 - No table: there is no control. The gate-space scatter is the first claim.
 - *Why not the near misses:* the same configuration without retry passes 95.3%; high-reasoning Brisk-S passes 98.0% but takes 870 ms.
-- *What a retry buys:* about two points for about 5% more cost, the same for every model.
+- *What a retry buys:* about two points of pass rate for about 5% more cost, on every model.
 - *Watch:* multi-hop questions pass at 95.6%. The gate is overall, so it doesn't bind, but it is where the margin will come from.
 - The one caveat: the pass gate is unsettled for the pick, "which matters if its true rate is under 97%", because then nothing passes both gates and the question becomes a trade between accuracy and latency.
 
@@ -30,4 +30,4 @@
 - Run 3,000 more cases on the pick: the interval narrows to about ±0.5, which settles the gate only if the true rate is half a point or more above 97%. A margin of 0.14 can't be settled by any affordable sample.
 - Fix date-window arguments in the planner prompt or an argument normalizer: whether the largest remaining failure falls, which would widen the margin without spending latency. Worth more than more cases.
 
-**What doesn't transfer.** Lever averages worked because the grid was complete and the effects were roughly the same for every model. On a sparse grid, or where the levers interact (see the classifier note), averages mislead. The lesson is to read the pick's clearance against its interval whenever one option is chosen out of many.
+**What doesn't transfer.** Lever averages worked because the grid was complete and the levers showed no sign of interacting. On a sparse grid, or where the levers interact (see the classifier note), averages mislead. The lesson is to read the pick's clearance against its interval whenever one option is chosen out of many.

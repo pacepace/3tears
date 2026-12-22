@@ -16,14 +16,14 @@ Code also refuses an internal id, hash or measure key above the appendix; exampl
 
 ## Page one
 
-Page one is a decision, not a summary. Code lays it out. You fill these parts, each capped as printed, its keys written out; a verdict states the length of one that runs over.
+Page one is a decision, not a summary. Code lays it out. You fill these parts, each capped as printed, its keys written out.
 
 | Part | What it says | Cap |
 |---|---|---|
-| `headline` | The call and its one reason: "Keep v1: v2 costs twice as much for no clear gain". One idea, as strong as its evidence. No hedging clause, no caveat, no list of aspects, no host. A figure in it is one key; where no one key says it, words do ("several times more"). | 90 |
-| `compare` | The one or two candidates the call turns on, never the control, and the one or two measures it rests on, the most important first (`passed` is the pass rate; add cost when the headline rests on it). Code draws the table: a row per aspect, each with its luck and what it comes to. Null only where nothing is compared with a control. | |
+| `headline` | The call and its one reason: "Keep v1: v2 costs twice as much for no clear gain". One idea, as strong as its evidence. No hedging clause, no caveat, no list of aspects, no host. A figure in it is one key: `{multiples.<arm>.<measure>}` prints a cost as a multiple of the control's over every aspect ("2.6 to 3.9 times"), so type "as much" after it, never "times" or "×". | 90 |
+| `compare` | The one or two candidates the call turns on, never the control, and the one or two measures it rests on: what the question is decided on first (`passed` is the pass rate), then cost when the headline rests on it. Code draws the table, a row per aspect with its luck and what it comes to (a cost as a multiple), and says beside it how to read the luck, what a pass is, and how far two runs of the control differed. Null only where nothing is compared with a control. | |
 | `also_tested` | One sentence on each arm the table leaves out: what it is and why it is out. Null when the table holds every arm. | 180 |
-| `decision` | At most four entries, each one or two short sentences answering what a decider asks next: what explains the result (`what_explains_it`, under your own lead-in in `title`, such as "Why it costs more"), what favours each side (`in_its_favour`, `against_it`), then whichever of the trade, where it flips, what to watch or what settles it this decision needs. No entry restates the headline or a row of the table. | 180; `title` 40 |
+| `decision` | At most four entries, each one or two short sentences answering what a decider asks next: what explains the result (`what_explains_it`, under your own lead-in in `title`, such as "Why it costs more"), what favours each side (`in_its_favour`, `against_it`), then whichever of the trade, where it flips, what to watch or what settles it this decision needs. Each entry can be looked up: it names its measure by the page's own name for it and carries both numbers or the one gap ("transcript score 3.5 against 3.2 of 5"). No entry restates the headline or a row of the table. | 180; `title` 40 |
 | `lede`, `flag` | Null, usually. One sentence for what the table can't show. | 180 |
 
 The caveats under them are code's to rank and print (`principles.md`). Nothing else belongs on page one.
@@ -34,9 +34,9 @@ Under page one, each claim adds evidence page one doesn't hold. Its first senten
 
 ## Plain words
 
-- **Uncertainty is a tag, not a clause.** After page one, how sure a finding is rides in its tag (`statistics.md`): "10 points lower (likely)". No sentence above the appendix explains luck, an interval, a correction or a test. That is Method's.
-- **Say it as the decider would.** "No person has checked the judge's scoring yet", not "the judge is uncalibrated"; "set after the results were in", not "a late criterion"; "the two ran on different hosts", not "a routing confound". Interval, corrected, confound, exploratory, paired and apparatus are Method's words.
-- **Never write** "cannot tell apart", "not separated" or "separated from zero", in any form: readers take them for "the same", and code refuses them above the appendix. Say the direction and its tag.
+- **Uncertainty is a tag, not a clause.** After page one, how sure a finding is rides in its tag (`statistics.md`), printed through `|tag`: "10 points lower (likely)". A typed "(clear)" is refused. No sentence above the appendix explains luck, an interval, a correction or a test. That is Method's.
+- **Say it as the decider would.** "No person has checked the judge's scoring yet", not "the judge is uncalibrated"; "the two ran on different hosts", not "a routing confound". Interval, corrected, confound, exploratory, paired and apparatus are Method's words.
+- **Never write** "cannot tell apart", "not separated" or "separated from zero", in any form: readers take them for "the same", and code refuses them above the appendix. Say the direction and its tag, or "no sign of a difference".
 - **Numbers live in tables;** a sentence carries the figure its claim turns on.
 - **Measured facts are stated flatly:** "costs 28% more". "Seems" reads as doubt about the measuring.
 - **No meta-commentary** ("this report shows"), and nothing about the tools, blocks or review rounds.
@@ -47,7 +47,6 @@ Under page one, each claim adds evidence page one doesn't hold. Its first senten
 - Reader names, not identifiers: "off-lane asks", not the stratum's id.
 - **One measure, one name:** the reader name its key gives (`.label`, `.name`), the same everywhere, since a synonym reads as a second measure. A judged rate and a pass rate on one aspect need visibly different names.
 - **A gate is named as a gate on its measure** ("the 90% gate on balanced accuracy"), never by the measure's name, or a reader takes the line for the result.
-- A column the same in every row usually moves into the heading.
 
 ## Sentences
 
@@ -55,7 +54,7 @@ Short sentences, active voice, one idea each. The subject is the thing measured 
 
 ## Example cards
 
-Cards show what failures look like. They never count them. Pick them from where the loss concentrates and say how many there are in all (`kept_from`, `count.failures.*`).
+Cards show what failures look like; they never count them. Pick them from where the loss concentrates and say how many there are in all (`kept_from`, `count.failures.*`).
 
 - **When the control shows the same failure, show one of its cards too.** Cards of candidate failures alone imply the failure is the candidates'.
 - **A pattern on the cards is your reading, not a count.** Name the cards that show it and any that doesn't. No tool counts a pattern's share of all failures: log a `capability_gap` and leave the share out. When `examples_list`'s `pool` says the cards are noughts on one judged dimension, say which failures the cards cannot show.

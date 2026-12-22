@@ -15,9 +15,11 @@ Contracts held here (``threetears.evals.analysis.analyst.skill``):
 - **refusals**: a skill missing a module, a note the index does not name or names without a file, a withheld note
   that does not exist, and a single name passed where a collection is expected are each refused by name;
 - **how sure, said once** (owner, 2026-12-22): both roles read a comparison's luck in the page's three bands, as a
-  figure that is per comparison, uncorrected and never the engine's verdict; the analyst reads both sides and explains
-  a cost before naming a host; page one's parts are capped and a caveat is one plain clause; the editor raises an
-  overclaim and an underclaim alike and never asks for a hedge; every exemplar shows a page one whose headline fits.
+  figure that is per comparison, uncorrected and never the engine's verdict, and sort a finding from a lead by one
+  rule; the analyst reads both sides, never omits a clear loss as "exploratory", and explains a cost by what carries
+  it before naming a host; page one's parts are capped at the document's own caps, its entries can be looked up, and a
+  caveat's clause names a consequence; the editor raises an overclaim, an underclaim and a one-sided page one alike
+  and never asks for a hedge; every exemplar shows a page one whose headline fits.
 """
 
 from __future__ import annotations
@@ -35,6 +37,14 @@ import pytest
 
 from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
 from threetears.evals.analysis.report.luck_words import LUCK_TAGS, RETIRED_UNDECIDED, luck_band
+from threetears.evals.kernel.report_doc import (
+    ALSO_TESTED_CHARS,
+    CLAIM_HEADING_CHARS,
+    ENTRY_CHARS,
+    HEADLINE_CHARS,
+    LEDE_CHARS,
+    DecisionEntry,
+)
 
 #: The package's root, and the workspace's: the release builds from the workspace root, whose ignore rules hatchling
 #: reads, so the wheel test builds there too.
@@ -60,9 +70,16 @@ NOTES = (
     "r4-tradeoff.md",
 )
 
-#: The most characters each part of page one prints, as ``writing.md`` tells the analyst. The document's own caps
-#: (``kernel/report_doc.py``) are what a draft is refused on; these are the instruction's copy of them.
-PAGE_ONE_CAPS = {"headline": 90, "also_tested": 180, "entry": 180, "title": 40, "lede": 180, "heading": 120}
+#: The most characters each part of page one prints: the document's own caps, which ``writing.md`` tells the analyst
+#: and a draft is refused on.
+PAGE_ONE_CAPS = {
+    "headline": HEADLINE_CHARS,
+    "also_tested": ALSO_TESTED_CHARS,
+    "entry": ENTRY_CHARS,
+    "title": next(m.max_length for m in DecisionEntry.model_fields["title"].metadata if hasattr(m, "max_length")),
+    "lede": LEDE_CHARS,
+    "heading": CLAIM_HEADING_CHARS,
+}
 
 #: The skill's role file and the modules it names, in the order the analyst reads them.
 MODULES = ("SKILL.md", "principles.md", "stories.md", "charts.md", "statistics.md", "writing.md")
@@ -267,12 +284,19 @@ def test_both_roles_read_a_luck_in_the_pages_three_bands_and_never_as_the_engine
             assert tag in text, f"{name} does not name the tag {tag!r}"
         assert "per comparison and uncorrected" in text, name
         assert "not the engine's verdict" in text, name
-        assert "the direction is evidence and the size is not settled" in text, name
+        # One rule sorts a finding from a lead, in the same words for both roles.
+        assert "stays under 10%" in text and 'as a luck that prints "under 0.1%" does with up to a hundred' in text, (
+            name
+        )
+        assert "on every aspect it was read on, three or more" in text, name
+        assert "as strong as the weakest of them" in text, name
         assert "no luck figure" in text.lower(), f"{name} says nothing of arms that were not paired"
     statistics = skill.files["statistics.md"]
     for row, luck in (("| under 1% |", 0.005), ("| 1% to 10% |", 0.05), ("| over 10% |", 0.2)):
         assert f"{row} {LUCK_TAGS[luck_band(luck)]} |" in statistics
     assert '**High luck is never "the same".**' in statistics
+    assert 'without one, write "no sign of a difference"' in statistics
+    assert "Otherwise it is a **lead**: kept off page one" in statistics
     assert "never dropped and never written as a fact" in statistics
 
 
@@ -284,7 +308,9 @@ def test_the_analyst_reads_both_sides_and_explains_a_cost_before_naming_a_host()
     assert "read every aspect's differences in both directions" in principles
     assert "`contrasts_list` with `arm_filter`, every page" in principles
     assert "`in_its_favour`, `against_it`" in principles
-    assert '"it is exploratory" is not a reason' in principles
+    assert '"it is exploratory" is never one, least of all for a clear loss' in principles
+    assert "Page one's table holds what the question is decided on, never only the measure one side won" in principles
+    assert "the deciding fact, the source that carries the gap with both figures, not a symptom of it" in principles
     assert "`aspects.<aspect>.cost_source.<arm>.<source>`" in principles
     for source in ("`candidate`", "`inner_agent`", "`external`", "`tools`", "`.gap_share`"):
         assert source in principles, source
@@ -312,7 +338,14 @@ def test_page_one_is_a_capped_decision_and_a_caveat_is_one_plain_clause() -> Non
     assert "Then at most two sentences" in writing
 
     principles = skill.files["principles.md"]
-    assert '"<the caveat>, which matters if …"' in principles
+    assert '"<the caveat>, which matters if …" with a consequence for the decision' in principles
+    assert "never the caveat said again" in principles
+    assert "`{multiples.<arm>.<measure>}`" in rows["`headline`"]
+    assert (
+        "it names its measure by the page's own name for it and carries both numbers or the one gap"
+        in rows["`decision`"]
+    )
+    assert 'A typed "(clear)" is refused' in writing
     assert 'No "only if", no second sentence' in principles
     assert "You don't order them." in principles
 
@@ -325,7 +358,9 @@ def test_the_editor_raises_an_overclaim_and_an_underclaim_alike_and_never_asks_f
     must_fix = editor[editor.index("These are always must_fix:") : editor.index("- **`should_fix`**")]
     for rule in (
         "an overclaim: a likely difference stated as a fact",
-        "an underclaim: a clear or likely difference that bears on the call hidden",
+        "a lead stated as a finding",
+        'an underclaim: a finding that bears on the call hidden, flattened into "no difference", or left in `omitted` as',
+        "a page one that shows one side",
         "a tag or strength word that disagrees with its luck figure",
         "a caveat that could reverse the call missing from page one",
         "a cost gap the call rests on with no word on what it is made of",
@@ -339,7 +374,9 @@ def test_the_editor_raises_an_overclaim_and_an_underclaim_alike_and_never_asks_f
         "a statistician's word above the appendix",
     ):
         assert rule in should_fix, rule
-    assert "`clear_difference_unsaid`" in editor and "`cost_unexplained`" in editor
+    for fact in ("`clear_difference_unsaid`", "`cost_unexplained`", "`strength_words`"):
+        assert fact in editor, fact
+    assert "an entry a reader can't look up" in should_fix
     assert "**Honesty and plainness pull the same way.**" in editor
     assert "Never ask for an added qualifier" in editor
     assert "a fix that makes page one longer is suspect" in editor
@@ -367,14 +404,17 @@ def test_every_headline_the_story_forms_show_fits_page_one() -> None:
         assert not RETIRED_UNDECIDED.search(headline)
 
 
-def test_the_round_b_note_reasons_to_the_page_one_the_owner_approved() -> None:
-    """The note for a control, one real candidate and an arm nobody would pick carries the approved page one: the
-    headline, the cost's mechanism, a point on each side, and the trap of reading only the corrected pass rates."""
+def test_the_round_b_note_reasons_to_the_shape_of_page_one_the_owner_approved() -> None:
+    """The note for a control, one real candidate and an arm nobody would pick carries the approved page one's shape:
+    the headline with its multiple as the key prints it, the cost's cause and not its symptom, a point on each side
+    that can be looked up, and the traps of reading only the intervals and of a table of the one score it won."""
     note = load_skill().files["exemplars/kairo-round-b.md"]
-    assert '- Headline: "Keep 1017: 1214 costs 3–4× more for no clear gain."' in note
+    assert '- Headline: "Keep 1017: 1214 costs 2.6 to 3.9 times as much for no clear gain."' in note
+    assert "*Why it costs more:* paid searches and fact-checks:" in note and "is its symptom" in note
     for entry in ("*Why it costs more:*", "*In its favour:*", "*Against it:*", "- Also tested:"):
         assert entry in note, entry
-    assert "Reading only the corrected pass rates" in note
+    assert "Reading only the pass rates' intervals" in note
+    assert 'left in `omitted` as "exploratory"' in note
     assert "(clear)" in note and "likely worse" in note
 
 
