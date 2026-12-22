@@ -5,9 +5,10 @@ Markdown checks every number the page draws: the masthead line, code's line sayi
 was written over, code's line where the campaign's evidence has moved since the document was written, a draft's line
 (code's, saying its editor's review
 left findings open) or a finished page's line counting the findings left open, code's note where part of a stored
-document no longer reads, the headline as the page's heading, the lede, the flag, the confidence (each caveat's
-label, then its clause or code's checked line), the decision's entries, the options table, each claim (its text as a
-heading, the labels of the caveats it lands, each block's values, notes, caption and code's lines), explore and the next steps, then the
+document no longer reads, the headline as the page's heading, how weak the call is where it is weak, the lede, the flag,
+the comparison table with its how-to-read line and the arms it leaves out, the entries, the caveats (the ones page one
+says, then the rest in one ``<details>``, as every fold this package writes in Markdown is), each claim (its first
+sentence as a heading, the rest under it, the labels of the caveats it lands, each block's values, notes, caption and code's lines), explore and the next steps, then the
 appendix under its heading: the arms key, every table the input holds, what was left out and why, Method under its
 own heading (each term with the labels of the caveats it lands), the review findings left open, and the made line.
 
@@ -24,16 +25,22 @@ from collections.abc import Iterator, Sequence
 
 from threetears.evals.analysis.analyst.blocks import values_table
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
+from threetears.evals.analysis.report.doc_page.compare_text import compare_rows
 from threetears.evals.analysis.report.doc_page.model import (
+    DocCaveatLine,
     DocClaim,
+    DocConfidence,
     DocPage,
+    caveat_parts,
     caveats_line,
     draft_line,
     masthead_parts,
     open_findings_line,
+    smaller_caveats,
 )
 from threetears.evals.analysis.report.doc_page.words import (
     APPENDIX_TITLE,
+    BEFORE_RELYING,
     CHECKED_MARK,
     EVIDENCE_TITLE,
     FINDINGS_TITLE,
@@ -54,7 +61,6 @@ from threetears.evals.analysis.report.md_parts import (
 )
 from threetears.evals.analysis.report.parts.full_results import laid_out
 from threetears.evals.analysis.report.parts.model import PageMasthead
-from threetears.evals.analysis.report.parts.words import CONFIDENCE_LABEL
 from threetears.evals.analysis.style import check_definition
 
 #: The module's entry point, which the campaign page's serializer calls for a report document's page (the report
@@ -80,8 +86,28 @@ def _caveats(labels: list[str]) -> str:
     return caveats_line(labels)
 
 
+def _caveat(line: DocCaveatLine) -> str:
+    """One caveat as a list item: its fact in bold, then when it matters, or code's checked line, marked."""
+    fact, then = caveat_parts(line)
+    return f"- {CHECKED_MARK + ' ' if line.checked else ''}**{escaped(fact)}**{escaped(then)}"
+
+
+def _confidence(confidence: DocConfidence) -> list[str]:
+    """The caveats: the ones page one says, how sure the call is, then the rest folded under their count."""
+    lines = [f"**{BEFORE_RELYING}:**", ""]
+    lines += [_caveat(line) for line in confidence.leads]
+    said = [] if confidence.form == "low" else [inert(confidence.words)]
+    if not confidence.rest:
+        return [*lines, *(["", *said] if confidence.leads and said else said)]
+    lines += [""] if confidence.leads else []
+    lines += [f"<details><summary>{smaller_caveats(confidence)}</summary>", "", *said, *([""] if said else [])]
+    return [*lines, *(_caveat(line) for line in confidence.rest), "", "</details>"]
+
+
 def _claim(claim: DocClaim) -> list[str]:
     lines = [f"{_WEIGHT_HEADINGS[claim.weight]}{escaped(one_line(claim.text))}"]
+    if claim.body:
+        lines += ["", *paragraphs(claim.body)]
     if claim.caveats:
         lines += ["", inert(f"_{_caveats(claim.caveats)}_")]
     for evidence in claim.evidence:
@@ -108,18 +134,21 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
     if page.degraded:
         yield [inert(f"**{one_line(page.degraded)}**")]
     yield [f"# {escaped(one_line(page.headline))}"]
-    yield paragraphs(page.lede)
+    if page.confidence.form == "low":
+        yield [inert(f"**{page.confidence.words}**")]
+    if page.lede:
+        yield paragraphs(page.lede)
     if page.flag:
         yield [inert(f"**{one_line(page.flag)}**")]
-    confidence = page.confidence
-    items = [
-        f"- {CHECKED_MARK + ' ' if line.checked else ''}**{escaped(one_line(line.label))}.** {inert(one_line(line.text))}"
-        for line in confidence.caveats
-    ]
-    yield [inert(f"**{CONFIDENCE_LABEL}: {one_line(confidence.words)}.**"), *([""] + items if items else [])]
-    for slot in page.decision:
-        yield [inert(f"**{one_line(slot.title)}.** {one_line(slot.text)}")]
-    yield table_lines(page.options)
+    if page.compare is not None:
+        yield markdown_table(*compare_rows(page.compare))
+        if page.compare.reading:
+            yield [inert(f"_{page.compare.reading}_")]
+    if page.also_tested:
+        yield [inert(one_line(page.also_tested))]
+    for entry in page.decision:
+        yield [inert(f"**{one_line(entry.title)}:** {one_line(entry.text)}")]
+    yield _confidence(page.confidence)
     for claim in page.claims:
         yield _claim(claim)
     if page.explore is not None:

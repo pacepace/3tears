@@ -10,6 +10,8 @@ Each check reads prose as ``(field path, text)`` pairs, so it holds for whatever
   a caller allows.
 - :func:`unit_faults`: prose writing a unit right after a key that prints it, and money per reply under one cent keyed
   per reply on a page that states its costs per 1,000.
+- :func:`split_sentences`: prose as its sentences, by which a claim's heading is told from its body and a page-one part's
+  sentences are counted.
 - :func:`internal_ids` and :func:`typed_ids`: the ids that read as ids and differ from their reader names (an arm's
   id where it differs from the name the page prints for the arm, a hyphen or a digit marking it too), and where a text
   types one outside its keys and outside every name a reader is shown (:func:`reads_as_id` is the rule).
@@ -35,12 +37,40 @@ __all__ = [
     "internal_ids",
     "literal_faults",
     "reads_as_id",
+    "split_sentences",
     "typed_ids",
     "unit_faults",
 ]
 
 #: One fault: the field path it sits at and why it is refused.
 _Fault = tuple[str, str]
+
+
+# --- sentences -----------------------------------------------------------------------------------------------------
+
+#: Where a sentence ends: its stop, any closing quote or bracket, then space, but never after an abbreviation prose
+#: writes mid-sentence. What follows is any character, since a sentence may open on an arm named by a number or in
+#: lower case (``qwen3.8-flash``).
+_SENTENCE_END = re.compile(
+    r"(?<=[.!?…])(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)(?<!\bcf\.)(?<!\bNo\.)(?<!\bapprox\.)[\"'”’)\]]*\s+(?=\S)"
+    r"|\n+(?=\S)"
+)
+
+
+def split_sentences(text: str) -> tuple[str, str, int]:
+    """Prose as its first sentence and the rest.
+
+    :param text: The prose, its figure keys written out.
+    :return: The first sentence, everything after it (empty for none), and how many sentences there are.
+    """
+    said = text.strip()
+    ends = list(_SENTENCE_END.finditer(said))
+    if not ends:
+        return said, "", 1 if said else 0
+    first = ends[0]
+    gap = first.group(0)
+    closing = len(gap) - len(gap.lstrip("\"'”’)]"))
+    return said[: first.start() + closing], said[first.end() :], len(ends) + 1
 
 
 # --- typed digits --------------------------------------------------------------------------------------------------

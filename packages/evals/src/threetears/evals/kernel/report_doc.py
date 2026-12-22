@@ -435,7 +435,7 @@ class ReportDoc(_Doc):
         default=None,
         min_length=1,
         max_length=420,
-        description=f"One sentence under the table, at most {ALSO_TESTED_CHARS} characters as printed, on the arms it "
+        description=f"One or two sentences under the table, at most {ALSO_TESTED_CHARS} characters as printed, on the arms it "
         "leaves out and why; null where it leaves none out.",
     )
     recommends: list[_DocId] = Field(
@@ -802,6 +802,7 @@ __all__ = [
     "CONDITION_CHARS",
     "Claim",
     "ConfidenceForm",
+    "DecisionEntry",
     "DecisionSlotWord",
     "DocCaveat",
     "ENTRY_CHARS",

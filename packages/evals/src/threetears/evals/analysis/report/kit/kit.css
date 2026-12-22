@@ -72,8 +72,6 @@ body{background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:v
 .prose{max-width:var(--col)}
 h1,h2,h3{font-family:var(--f-display);text-wrap:balance;margin:0;letter-spacing:-.005em}
 h1{font-size:var(--t-hero);line-height:1.15;font-weight:600}
-/* a headline over 90 characters is a paragraph's worth: it sets in at the 20 px step, not six lines at the hero size */
-h1.long{font-size:var(--t-lg);line-height:1.25}
 h2{font-size:var(--t-lg);font-weight:600;line-height:1.25}
 h3{font-size:var(--t-base);font-weight:600}
 p{margin:0}
@@ -82,8 +80,7 @@ code,.mono{font-family:var(--f-mono)}
 .num{font-variant-numeric:tabular-nums}
 
 /* masthead: the campaign's name its own first line, then the kind, the system and the counts. The first screen's
-   text (masthead, the callouts under it, headline, lede, confidence) keeps one measure, the prose column; its cards
-   and tables take the page's width. */
+   text keeps one measure, the prose column. */
 .mast{display:flex;flex-wrap:wrap;gap:.25rem 1rem;align-items:baseline;padding-block:1.5rem .75rem;border-bottom:1px solid var(--line);
   font-size:var(--t-xs);color:var(--muted);letter-spacing:.06em;text-transform:uppercase;max-width:var(--col)}
 .mast b{color:var(--ink-2);font-weight:600}
@@ -92,7 +89,8 @@ code,.mono{font-family:var(--f-mono)}
 .bluf{display:grid;gap:1.25rem;padding-block:1.75rem 2rem}
 .bluf>h1{max-width:var(--col)}
 .bluf .lede{font-size:var(--t-base);color:var(--ink-2);max-width:var(--col)}
-/* cards wrap and the last row's stretch to fill it, so a short card never leaves an empty cell beside it */
+/* cards, for a page laid out by hand from the kit: they wrap, and the last row's stretch to fill it, so a short card
+   never leaves an empty cell beside it */
 .decision{display:flex;flex-wrap:wrap;gap:1px;background:var(--line);border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
 .decision>div{flex:1 1 15rem;background:var(--surface);padding:1rem 1.1rem;display:grid;gap:.35rem;align-content:start;min-width:0}
 .decision .k{font-size:var(--t-xs);text-transform:uppercase;letter-spacing:.07em;color:var(--muted);font-weight:600}
@@ -100,6 +98,60 @@ code,.mono{font-family:var(--f-mono)}
 .decision .v strong{font-weight:600}
 .decision .rec{background:var(--accent-wash)}
 .decision .rec .k{color:var(--accent)}
+
+/* page one: what decides, on one screen. One column throughout, a little wider than prose so its table and its short
+   lines sit easily; size and weight carry the order, and no colour carries meaning. The comparison table is its centre:
+   figures at body size, a rule under its head and hairlines between its rows, and a verdict's words set stronger the
+   less likely luck is, so a clear gap is found at a glance and one luck could give stays quiet. */
+[data-page="doc"]{--one:48rem}
+[data-page="doc"]>.mast{max-width:none;padding-block:1rem .5rem;letter-spacing:0;text-transform:none;gap:.1rem .9rem}
+[data-page="doc"]>.mast .name{flex-basis:auto}
+[data-page="doc"]>.mast .kind{color:inherit;font-weight:400}
+[data-page="doc"]>.mast b{color:inherit;font-weight:400}
+[data-page="doc"]>.mast+.callout{margin-top:.75rem}
+[data-page="doc"]>.bluf{gap:1rem;padding-block:1.5rem 1.5rem}
+[data-page="doc"]>.bluf>h1{max-width:none}
+[data-page="doc"]>.bluf :is(p,li){text-wrap:pretty}
+.sure{font-weight:600;color:var(--warn);max-width:var(--one)}
+.versus{display:grid;gap:.5rem;max-width:var(--one);min-width:0}
+.versus .frame{overflow-x:auto}
+.versus table{font-size:var(--t-base);line-height:1.4}
+.versus :is(th,td){padding:.32rem .75rem;min-width:0;vertical-align:baseline}
+.versus :is(th,td):first-child{padding-left:0}
+.versus :is(th,td):last-child{padding-right:0}
+.versus thead th{font-size:var(--t-sm);font-weight:600;color:var(--ink-2);vertical-align:bottom}
+.versus tbody th{font-weight:400;color:var(--ink)}
+.versus tr.of th{font-size:var(--t-sm);font-weight:600;color:var(--ink-2);padding-top:.7rem;border-bottom:0}
+.versus tbody:first-of-type tr.of th{padding-top:.45rem}
+.versus tbody:not(:last-child) tr:last-child :is(th,td){border-bottom:0}
+.versus :is(.luck,.so){color:var(--ink-2)}
+.versus [data-luck="likely"] .so{color:var(--ink)}
+.versus [data-luck="clear"] .so{color:var(--ink);font-weight:600}
+.versus .how,.also{font-size:var(--t-sm);line-height:1.45;color:var(--muted);max-width:var(--one)}
+.versus+.also{margin-top:-.6rem}
+.points{display:grid;gap:.4rem;max-width:var(--one)}
+.points b{font-weight:600}
+.before{max-width:var(--one);display:grid;gap:.3rem;border-top:1px solid var(--line);padding-top:.8rem}
+.before h2{font-size:var(--t-base);line-height:inherit}
+.before ul{margin:0;padding:0;list-style:none;display:grid;gap:.3rem}
+.before span{color:var(--muted)}
+.before summary{cursor:pointer;color:var(--ink-2);font-size:var(--t-sm);width:max-content;max-width:100%}
+.before summary:hover{color:var(--ink)}
+.before details>:not(summary){font-size:var(--t-sm)}
+.before details p{color:var(--ink-2);margin-block:.5rem}
+.before details li{padding-left:.9rem;border-left:2px solid var(--line)}
+.before li.checked{color:var(--muted)}
+.before li.checked::before{content:"✓  "}
+section>header .body{color:var(--ink-2)}
+/* a phone keeps the table's five columns: its figures a step smaller, and a luck figure without the words its head says */
+@media (max-width:560px){
+  .versus table{font-size:var(--t-sm)}
+  .versus :is(th,td){padding-inline:.4rem}
+  .versus :is(thead th,tr.of th){font-size:var(--t-xs)}
+  .versus .so{min-width:6.4rem}
+  .versus .luck span{display:none}
+  .versus+.also{margin-top:-.4rem}
+}
 
 /* sections */
 section{padding-block:2.25rem 0;display:grid;gap:1rem}

@@ -1,11 +1,10 @@
 """The words code writes on a report document's page: every line the document has no prose for, one template each.
 
-The analyst writes the page's sentences; code writes its frame: each decision entry's title by its slot word alone,
-the label of each caveat code assigns, the titles of the parts no analyst heads (the options table's, next steps',
+The analyst writes the page's sentences; code writes its frame: each page-one entry's title by its slot word,
+the sentence of each caveat code assigns, page one's comparison and caveat words, the titles of the parts no analyst heads (next steps',
 explore's, the appendix's), the explore table's heads, the review findings' severity words, the draft line a page its
 editor's review did not clear carries first, and the lines a page read from a stored document adds where part of it no
-longer reads. The confidence's form words, the options table's role
-words and the Full results tables' words are the shared parts'
+longer reads. The options table's role words and the Full results tables' words are the shared parts'
 (:mod:`~threetears.evals.analysis.report.parts.words`), so the page and the analyst's blocks say them alike.
 Held here so a translation replaces them in one place.
 """
@@ -16,37 +15,58 @@ from typing import Final
 
 __all__ = [
     "APPENDIX_TITLE",
+    "BEFORE_RELYING",
     "CAVEAT_LABELS",
     "CAVEATS_TEMPLATE",
     "CAVEAT_REPEATED",
     "CAVEAT_REPEATED_ON",
     "CHECKED_MARK",
     "CLAIM_WORD",
+    "COMPARE_CANDIDATE",
+    "COMPARE_PLACE",
+    "COMPARE_SCORED",
+    "CONDITIONS_JOIN",
+    "CONDITION_TEMPLATE",
+    "CONFIDENCE_SAID",
     "DEGRADED_BLOCK",
     "DEGRADED_TABLE",
     "DEGRADED_PAGE",
+    "DIFFERED_ON",
     "DRAFT_OPEN",
     "DRAFT_UNCLEARED",
     "EXPLORE_HEADERS",
     "EXPLORE_TITLE",
     "FINDINGS_TITLE",
     "LATE_NAMED",
+    "LATE_ON",
+    "LATE_SENTENCE",
     "LEVEL_WORDS",
     "CHECKS_TITLE",
     "METHOD_TITLE",
     "NEXT_TITLE",
+    "NOT_READ",
+    "NOT_RUN",
+    "NO_VERDICT",
     "OMITTED_TITLE",
     "PAGE_WORD",
-    "SET_APART",
+    "PASS_RATE_NAME",
     "SEVERITY_WORDS",
     "SLOT_TITLES",
+    "SMALLER_CAVEATS",
+    "SO_HEADER",
+    "TANGLED",
+    "TANGLED_ALONE",
+    "TANGLED_NOWHERE",
     "UNRESOLVED",
 ]
 
-#: Each decision entry's title, by its slot word alone (ANALYST §5's shared vocabulary): the title never depends on
-#: the story, the campaign or the other entries.
+#: Each page-one entry's title, by its slot word (ANALYST §5's shared vocabulary), where the analyst wrote no lead-in of
+#: its own: the title never depends on the story, the campaign or the other entries.
 SLOT_TITLES: Final[dict[str, str]] = {
     "recommendation": "Recommendation",
+    "what_explains_it": "What explains it",
+    "in_its_favour": "In its favour",
+    "against_it": "Against it",
     "why_not": "Why not the others",
     "watch": "Watch",
     "next": "Next",
@@ -58,26 +78,65 @@ SLOT_TITLES: Final[dict[str, str]] = {
     "known_despite_it": "What we know despite it",
 }
 
-#: The slot words whose entries the decision block sets apart (the recommendation and the lean): a look for the word,
-#: as a claim's weight is a type size.
-SET_APART: Final = frozenset({"recommendation", "our_lean"})
+#: The pass rate's name on page one, which no input labels: it is what the trials came to, not a measure a host declares.
+PASS_RATE_NAME: Final = "pass rate"
 
-#: The label of each caveat code assigns, by its kind
+#: The comparison table's heads where it compares more than one arm: the column naming each row's arm, and its value.
+COMPARE_CANDIDATE: Final = "Candidate"
+COMPARE_SCORED: Final = "Its figure"
+
+#: The comparison table's head over its aspects, for a reader who hears the table (the measure's name heads the rows).
+COMPARE_PLACE: Final = "Aspect"
+
+#: The head of the comparison table's last column: what the gap comes to.
+SO_HEADER: Final = "So"
+
+#: What a comparison cell says for an arm that did not run on the aspect, or ran and holds no figure on the measure.
+NOT_RUN: Final = "not run"
+NOT_READ: Final = "not read"
+
+#: What the last column says where there is no luck figure to rest a verdict on.
+NO_VERDICT: Final = "no verdict"
+
+#: What page one's caveats open on.
+BEFORE_RELYING: Final = "Before relying on this"
+
+#: An open caveat's condition, after its sentence.
+CONDITION_TEMPLATE: Final = ", which matters if {condition}"
+
+#: What joins the conditions of caveats of one cause that differ.
+CONDITIONS_JOIN: Final = ", or if "
+
+#: The fold's summary, over the caveats page one does not say in full: how many, one of them, and where it says none.
+SMALLER_CAVEATS: Final[dict[str, str]] = {
+    "one": "1 smaller caveat",
+    "many": "{count} smaller caveats",
+}
+
+#: How sure the call is, by the document's form, in the words of a person who will act on it. ``low`` is said on its own
+#: under the headline; the other two are said with the caveats.
+CONFIDENCE_SAID: Final[dict[str, str]] = {
+    "high": "No caveat is open.",
+    "high_if_immaterial": "The answer stands if none of these turns out to matter.",
+    "low": "Low confidence: the evidence is thin, whatever the caveats.",
+}
+
+#: The sentence of each caveat code assigns, by its kind: the fact alone, with no full stop
 #: (:func:`~threetears.evals.analysis.report.call.every_caveat`). ``{name}`` is what the id names, as a reader is
 #: shown it (an aspect's or criterion's reader name, a setting in words), never the id. A kind not listed here is
 #: labelled by its kind in words.
 CAVEAT_LABELS: Final[dict[str, str]] = {
     "aa_check": "The A/A check does not show the test setup level",
     "late": "The {name} was set after the results",
-    "judge_uncalibrated": "The judge is not calibrated",
-    "confound": "A confound: {name}",
-    "apparatus": "The apparatus may have differed: {name}",
+    "judge_uncalibrated": "No person has checked the judge's scoring yet",
+    "confound": "{name} also differed between the arms",
+    "apparatus": "{name} may have differed between the arms",
     "short_run": "A run fell short of its usable measurements",
     "unsettled": "Left unsettled past its margin on {name}",
     "latency": "Latency is not compared",
     "unreported": "Recorded but not reported: {name}",
-    "judge_unstated": "A judge is not described",
-    "judge_partly_uncalibrated": "Some judges are not calibrated",
+    "judge_unstated": "Nothing says which judge scored some of this, or how well it scores",
+    "judge_partly_uncalibrated": "No person has checked some of the judges' scoring yet",
     "no_control": "No arm is the control",
     "nothing_declared": "Nothing declares what is good enough",
     "point_estimate": "{name} is cleared on a point estimate",
@@ -101,6 +160,18 @@ LATE_NAMED: Final[dict[str, str]] = {
     "measure": "{criterion} on {measure}",
     "both": "{criterion} on {measure} in {aspect}",
 }
+
+#: The criteria set after the results, as one sentence: each named (``the control (character and arrival)``), then the
+#: aspects they were set late on where they share them.
+LATE_SENTENCE: Final = "{names} were set after the results"
+LATE_ON: Final = " on {aspects}"
+
+#: What else differed on some arms only, which is no setting an arm declares; settings that changed together on the same arms, so no difference there belongs to one of them alone; one the report
+#: names whose fellows it does not; and one that moved on its own wherever it moved, which tangles with nothing.
+DIFFERED_ON: Final = "{name} also differed on {arms}"
+TANGLED: Final = "{settings} changed together on {arms}"
+TANGLED_ALONE: Final = "{settings} changed along with something else on {arms}"
+TANGLED_NOWHERE: Final = "{settings} differed between the arms, and nothing else did"
 
 #: The caveats a claim or a Method item names, by their labels, as the line beside it says them: each distinct label
 #: once.

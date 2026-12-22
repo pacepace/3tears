@@ -12,12 +12,15 @@ with no class, style or script of its own:
   editor's review left findings open, as a ``.callout.warn`` (``data-part="draft"``); on a finished page with
   findings open, how many, as a ``.callout`` (``data-part="open"``) linked to where they are listed; where part of a
   stored document no longer reads, code's note, as a ``.callout.warn`` (``data-part="degraded"``);
-- ``.bluf``: the ``h1`` headline, the ``.lede``, the amber ``.flag`` where the document has one, the confidence
-  (``data-part="confidence"``: amber where caveats stay open or the evidence is weak, a muted ``.callout`` for plain
-  high; each caveat its label in bold, then its clause, a checked one as ``li.checked``), the ``.decision`` grid (an
-  entry set apart by its word as ``.rec``) and the options table (each recommended row ``tr.hl``);
-- each claim a ``section`` (``data-part="claim"``, ``id="claim-<place>"``) headed by its text at its weight's size
-  (an ``h2`` for a lead claim, an ``h3`` for support, a ``.takeaway`` paragraph for detail), then each evidence
+- ``.bluf``, page one: the ``h1`` headline; how weak the call is, only where it is weak (``.sure``); the ``.lede`` and
+  the amber ``.flag`` where the document has one; the comparison table (``.versus``, a row group per measure, its verdict
+  words set stronger the less likely luck is) with the one line saying how to read luck, and the arms it leaves out
+  (``.also``); the entries (``.points``), each a line opened by its bold lead-in; and the caveats (``.before``,
+  ``data-part="confidence"``): the ones page one says, a clause saying when each matters set quieter after it, then the
+  rest in one closed ``<details>`` under their count, a checked one as ``li.checked``;
+- each claim a ``section`` (``data-part="claim"``, ``id="claim-<place>"``) headed by its first sentence at its weight's
+  size (an ``h2`` for a lead claim, an ``h3`` for support, a ``.takeaway`` paragraph for detail), what else it says as a
+  paragraph under it, then each evidence
   block's ``.fig`` (or the table of its values), its caption and code's lines as ``.cap``;
 - the explore table and the next steps, each its own ``section``;
 - the appendix under its ``.part`` divider (``data-part="appendix"``): the arms key, every table the input holds,
@@ -40,28 +43,39 @@ from collections.abc import Sequence
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.report.chart_levels import levels_said
 from threetears.evals.analysis.report.doc_page.model import (
+    DocCaveatLine,
     DocCheck,
     DocClaim,
+    DocCompare,
+    DocCompareRow,
     DocConfidence,
+    DocEntry,
     DocEvidence,
     DocFinding,
     DocNext,
     DocOmitted,
     DocPage,
     DocTerm,
+    caveat_parts,
     caveats_line,
     draft_line,
     masthead_parts,
     open_findings_line,
+    smaller_caveats,
 )
 from threetears.evals.analysis.report.doc_page.words import (
     APPENDIX_TITLE,
+    BEFORE_RELYING,
     CHECKS_TITLE,
+    COMPARE_CANDIDATE,
+    COMPARE_PLACE,
+    COMPARE_SCORED,
     EVIDENCE_TITLE,
     FINDINGS_TITLE,
     METHOD_TITLE,
     NEXT_TITLE,
     OMITTED_TITLE,
+    SO_HEADER,
 )
 from threetears.evals.analysis.report.html_parts import (
     KIT_JS,
@@ -76,26 +90,23 @@ from threetears.evals.analysis.report.html_parts import (
     page_head,
     table_html,
 )
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER
 from threetears.evals.analysis.report.parts.full_results import laid_out
 from threetears.evals.analysis.style import check_definition
-from threetears.evals.analysis.report.parts.model import PageArmsKey, PageMasthead, PageSlot
-from threetears.evals.analysis.report.parts.words import CONFIDENCE_LABEL
+from threetears.evals.analysis.report.parts.model import PageArmsKey, PageMasthead
 
 #: The module's entry point, which the campaign page's serializer calls for a report document's page (the report
 #: read).
 __all__ = ["doc_page_html"]
-
-#: The confidence forms set in the amber box: caveats stay open, or the evidence is weak.
-_AMBER_FORMS = frozenset({"high_if_immaterial", "low"})
-
-#: A wrapper the first screen's grid may narrow below its content's width, so a wide table scrolls in its own frame.
-_SHRINKS = ' style="min-width:0"'
 
 #: The flag's mark, hidden from a screen reader, which reads the words.
 _FLAG_MARK = '<b aria-hidden="true">!</b>'
 
 #: A checked caveat's list item: code's line, the kit's ``li.checked``.
 _CHECKED = ' class="checked"'
+
+#: How a luck figure's words end (:func:`~threetears.evals.analysis.report.luck_words.luck_said`).
+_OF_THE_TIME = " of the time"
 
 #: Each claim weight's heading: its type size, and nothing else.
 _WEIGHT_TAGS = {"lead": ("<h2>", "</h2>"), "support": ("<h3>", "</h3>"), "detail": ('<p class="takeaway">', "</p>")}
@@ -128,24 +139,80 @@ def _masthead(masthead: PageMasthead, campaign: str) -> str:
     return '<div class="mast">' + "".join(spans) + "</div>"
 
 
-def _confidence(confidence: DocConfidence) -> str:
-    lines = [
-        f"<li{_CHECKED if line.checked else ''}><b>{escape(line.label)}.</b> {_prose(line.text)}</li>"
-        for line in confidence.caveats
-    ]
-    listed = f"<ul>{''.join(lines)}</ul>" if lines else ""
-    said = f"<b>{escape(CONFIDENCE_LABEL)}: {escape(confidence.words)}.</b>{listed}"
-    form = escape(confidence.form)
-    if confidence.form in _AMBER_FORMS:
-        return f'<div class="flag" data-part="confidence" data-form="{form}">{_FLAG_MARK}<div>{said}</div></div>'
-    return f'<div class="callout" data-part="confidence" data-form="{form}">{said}</div>'
+def _luck(said: str) -> str:
+    """How often luck would give the gap, the words its column's head already says set apart, so a phone, whose column
+    is narrow, may leave them to the head."""
+    share, of_the_time, after = said.partition(_OF_THE_TIME)
+    if not of_the_time or after:
+        return escape(said or "—")
+    return f"{escape(share)}<span>{escape(of_the_time)}</span>"
 
 
-def _slot(slot: PageSlot) -> str:
-    css = ' class="rec"' if slot.highlighted else ""
+def _compare_row(row: DocCompareRow, *, several: bool) -> str:
+    arm = f"<td>{_said(row.arm)}</td>" if several else ""
     return (
-        f'<div{css} data-slot="{escape(slot.key)}"><span class="k">{escape(slot.title)}</span>'
-        f'<span class="v">{_prose(slot.text)}</span></div>'
+        f'<tr data-luck="{row.strength}"><th scope="row">{_said(row.aspect)}</th>{arm}'
+        f'<td class="r">{_said(row.control_value)}</td><td class="r">{_said(row.value)}</td>'
+        f'<td class="luck">{_luck(row.luck)}</td><td class="so">{_said(row.so)}</td></tr>'
+    )
+
+
+def _compare(compare: DocCompare) -> str:
+    """Page one's comparison table: one measure heads its own first column; two are each a row group under its name."""
+    one = len(compare.groups) == 1
+    first = compare.groups[0].measure if one else COMPARE_PLACE
+    heads = [
+        f'<th scope="col">{_said(first)}</th>',
+        *([f'<th scope="col">{escape(COMPARE_CANDIDATE)}</th>'] if compare.several else []),
+        f'<th scope="col" class="r">{_said(compare.control)}</th>',
+        f'<th scope="col" class="r">{_said(COMPARE_SCORED if compare.several else compare.arm)}</th>',
+        f'<th scope="col" class="luck">{escape(LUCK_HEADER)}</th>',
+        f'<th scope="col" class="so">{escape(SO_HEADER)}</th>',
+    ]
+    bodies = "".join(
+        "<tbody>"
+        + (
+            ""
+            if one
+            else f'<tr class="of"><th scope="rowgroup" colspan="{len(heads)}">{_said(group.measure)}</th></tr>'
+        )
+        + "".join(_compare_row(row, several=compare.several) for row in group.rows)
+        + "</tbody>"
+        for group in compare.groups
+    )
+    reading = f'<p class="how">{escape(compare.reading)}</p>' if compare.reading else ""
+    return (
+        f'<div class="versus" data-part="compare"><div class="frame"><table><thead><tr>{"".join(heads)}</tr></thead>'
+        f"{bodies}</table></div>{reading}</div>"
+    )
+
+
+def _entry(entry: DocEntry) -> str:
+    return f'<p data-slot="{escape(entry.key)}"><b>{_prose(entry.title)}:</b> {_prose(entry.text)}</p>'
+
+
+def _caveat_said(line: DocCaveatLine) -> str:
+    fact, then = caveat_parts(line)
+    return f"{_prose(fact)}<span>{_prose_after(then)}</span>" if then else _prose(fact)
+
+
+def _prose_after(text: str) -> str:
+    """Prose that continues a sentence: :func:`_prose`, the space it opens on kept."""
+    return (" " if text.startswith(" ") else "") + _prose(text)
+
+
+def _confidence(confidence: DocConfidence) -> str:
+    """Page one's caveats: the ones it says, then every other in one closed fold under their count."""
+    words = "" if confidence.form == "low" else f"<p>{escape(confidence.words)}</p>"
+    leads = [f"<li>{_caveat_said(line)}</li>" for line in confidence.leads]
+    said = f"<ul>{''.join(leads)}</ul>" if leads else ""
+    fold = ""
+    if confidence.rest:
+        items = "".join(f"<li{_CHECKED if line.checked else ''}>{_caveat_said(line)}</li>" for line in confidence.rest)
+        fold = f"<details><summary>{escape(smaller_caveats(confidence))}</summary>{words}<ul>{items}</ul></details>"
+    return (
+        f'<div class="before" data-part="confidence" data-form="{escape(confidence.form)}">'
+        f"<h2>{escape(BEFORE_RELYING)}</h2>{said}{fold or words}</div>"
     )
 
 
@@ -198,9 +265,10 @@ def _claim(claim: DocClaim, *, static: bool) -> str:
     blocks = "".join(
         _block(evidence, f"claim-{claim.place}-{index}", static=static) for index, evidence in enumerate(claim.evidence)
     )
+    body = f'<p class="body">{_prose(claim.body)}</p>' if claim.body else ""
     return (
         f'<section data-part="claim" data-weight="{escape(claim.weight)}" id="claim-{claim.place}">'
-        f"<header>{opening}{_prose(claim.text)}{closing}{_caveats(claim.caveats)}</header>{blocks}</section>"
+        f"<header>{opening}{_prose(claim.text)}{closing}{body}{_caveats(claim.caveats)}</header>{blocks}</section>"
     )
 
 
@@ -294,11 +362,6 @@ def _evidence_record(record: Sequence[str]) -> list[str]:
     ]
 
 
-#: The most characters a headline sets in at the hero size: a longer one is a paragraph's worth, which sets in at the
-#: scale's 20 px step (``h1.long``) rather than run six lines at a 1104 px frame.
-_LONG_HEADLINE = 90
-
-
 def doc_page_html(page: DocPage, *, static: bool = False, record: Sequence[str] = ()) -> str:
     """Write a report document's page as one standalone HTML page (this module's account).
 
@@ -309,20 +372,19 @@ def doc_page_html(page: DocPage, *, static: bool = False, record: Sequence[str] 
         out closed after the document, which it leaves as it is; none by default.
     :return: The page.
     """
-    highlighted = page.recommended_rows
-    headline = one_line(page.headline)
-    opened = '<h1 class="long">' if len(headline) > _LONG_HEADLINE else "<h1>"
     bluf = [
-        f"{opened}{_prose(headline)}</h1>",
-        f'<p class="lede">{_prose(page.lede)}</p>',
+        f"<h1>{_prose(one_line(page.headline))}</h1>",
+        *([f'<p class="sure">{escape(page.confidence.words)}</p>'] if page.confidence.form == "low" else []),
+        *([f'<p class="lede">{_prose(page.lede)}</p>'] if page.lede else []),
         *(
             [f'<div class="flag" data-part="flag">{_FLAG_MARK}<div>{_prose(page.flag)}</div></div>']
             if page.flag
             else []
         ),
+        *([_compare(page.compare)] if page.compare is not None else []),
+        *([f'<p class="also" data-part="also">{_prose(page.also_tested)}</p>'] if page.also_tested else []),
+        '<div class="points" data-part="decision">' + "".join(_entry(entry) for entry in page.decision) + "</div>",
         _confidence(page.confidence),
-        '<div class="decision" data-part="decision">' + "".join(_slot(slot) for slot in page.decision) + "</div>",
-        f'<div data-table="options"{_SHRINKS}>{grid_html(page.options, highlighted=highlighted)}</div>',
     ]
     parts = [
         *page_head(page.title, static=static),
