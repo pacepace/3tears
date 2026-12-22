@@ -113,6 +113,22 @@ class TestAStreamedReply:
         assert "".join(heard) == "Working it out."
 
     @pytest.mark.asyncio
+    async def test_deepseeks_native_block_split_mid_token_is_held_and_handed_back(self) -> None:
+        """Flips if a DeepSeek-native call reaches a streaming reader as its tokens, or is not made a call: scriob's
+        production incident (DeepSeek through OpenRouter, 2026-07-22) was exactly this block shown as text."""
+        parts = (
+            "Working it out.\n\n<｜tool▁ca",
+            "lls▁begin｜><｜tool▁call▁begin｜>threetears_calculator<｜tool▁sep｜>",
+            '{"expression": "2+2"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>',
+        )
+        model = openrouter_model(ChatCompletionsWire(deltas=text_deltas(*parts)), recover_written_tool_calls=True)
+        chunks = [chunk async for chunk in model.bind_tools([DottedTool()]).astream("hi")]
+
+        _assert_promoted(_summed(chunks))
+        assert "".join(_streamed_text(chunks)) == "Working it out."
+        assert all("｜" not in text for text in _streamed_text(chunks))
+
+    @pytest.mark.asyncio
     async def test_a_call_to_a_tool_that_was_not_bound_is_released_as_written(self) -> None:
         parts = ("Sure.\n\n", '<invoke name="delete_everything">', "</invoke>")
         model = openai_model(ChatCompletionsWire(deltas=text_deltas(*parts)), recover_written_tool_calls=True)
