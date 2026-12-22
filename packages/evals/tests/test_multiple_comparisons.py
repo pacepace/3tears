@@ -511,7 +511,11 @@ def test_a_uniform_shift_on_a_measure_with_no_range_is_not_separated_and_says_wh
     report = build_code_only_report(bundle, assembled_at="2026-10-06T00:00:00Z")
     table = _table(report, "comparisons")
     (row,) = [row for row in table.values() if row["reading"] == "Field accuracy"]
-    assert _text(row["verdict"]).startswith("clearly better (") and "declaring value_range" in _text(row["verdict"])
+    assert _text(row["verdict"]) == "clearly better"
+    (strict,) = [
+        row["strict"] for row in _table(report, "comparison_statistics").values() if row["reading"] == "Field accuracy"
+    ]
+    assert _text(strict).startswith("No call: ") and "declaring value_range" in _text(strict)
 
 
 @pytest.mark.parametrize(("threshold", "expected"), [(0.05, "immaterial"), (0.01, "material"), (None, "material")])

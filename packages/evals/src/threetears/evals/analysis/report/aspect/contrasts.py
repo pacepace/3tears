@@ -956,6 +956,13 @@ def _verdict_cell(
     return UNDECIDED_NO_LUCK + added if verdict.outcome == "not_separated" else verdict.words
 
 
+def _strict_cell(verdict: Verdict, comparison: FamilyComparison) -> str:
+    """What the stricter test calls a contrast, and why where it could call none."""
+    called = STRICT_CALLS.get(verdict.outcome, verdict.outcome)
+    why = written_reason(comparison.not_separated_reason)
+    return f"{called}: {why}" if why else called
+
+
 def _decided_when(comparison: FamilyComparison, forms: PageForms) -> str:
     """When a contrast the bet decided was decided, said after its decision (:func:`decided_words`); empty for any other
     contrast."""
@@ -1011,11 +1018,11 @@ def _added_words(
     """What a contrast's words add to its decision: when its bet decided it, why it was not tested or not decided, its
     margin, its materiality.
 
-    :param by_luck: Whether the decision is said by its luck, beside which a stored reason says what the stricter test
-        could not do, never that the change is undecided.
+    :param by_luck: Whether the decision is said by its luck: why the stricter test did not call it is then that test's
+        own (:func:`_strict_cell`), never the change's.
     """
     on_runs = ", declared on the runs" if comparison.margin_source == "run" else ""
-    undecided_why = (written_reason if by_luck else reason_words)(comparison.not_separated_reason)
+    undecided_why = None if by_luck else reason_words(comparison.not_separated_reason)
     return (
         _decided_when(comparison, forms)
         + (f" ({reason_words(comparison.untested_reason)})" if comparison.untested_reason else "")
@@ -1203,7 +1210,7 @@ def _contrast_table_rows(
                     ),
                     "p_adjusted": _fixed_cell(forms.p(comparison.p_adjusted)),
                     "interval": shown[-1]["interval"],
-                    "strict": TableCell(value=STRICT_CALLS.get(verdict.outcome, verdict.outcome)),
+                    "strict": TableCell(value=_strict_cell(verdict, comparison)),
                 }
             )
             lucky |= luck is not None
@@ -1211,7 +1218,7 @@ def _contrast_table_rows(
         # A pair with no luck figure says so, and keeps what the engine's own test came to, with its range beside it,
         # since no column of this table holds that interval.
         for row in shown:
-            if row["luck"].value == LUCK_UNKNOWN and row["interval"].value is not None:
+            if row["luck"].value == LUCK_UNKNOWN and row["interval"].value not in (None, row["range"].value):
                 said = str(row["verdict"].value).replace(UNDECIDED_NO_LUCK, UNDECIDED, 1)
                 row["verdict"] = TableCell(value=f"{said} ({row['interval'].value})")
     return _ContrastRows(shown, statistics, under, bracketed, levels, lucky)
