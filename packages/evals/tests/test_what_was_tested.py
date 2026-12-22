@@ -44,6 +44,7 @@ from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.readable_arms import readable_arms
 from threetears.evals.analysis.report.setting_words import setting_changes
 from threetears.evals.analysis.report_input import NotCompared, ReportInput
+from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.declaration import CampaignArm
 from threetears.evals.kernel.host import KindContract, KindContractError, UnsetMeans
 from threetears.evals.kernel.identity import resolve_variant_identity
@@ -92,7 +93,11 @@ def _bundle(arms: dict[str, dict[str, Any]] | None = None) -> CampaignBundle:
         )
         key = resolve_variant_identity(run=run, profile=_PROFILE).variant_key
         runs.append(run)
-        listed.append(CampaignArm(label=label, role="candidate", variant_key=key, reference=place == 0))
+        listed.append(
+            CampaignArm(
+                identity_version=IDENTITY_VERSION, label=label, role="candidate", variant_key=key, reference=place == 0
+            )
+        )
         results[run.id] = [result_of(run, index, candidate_kind=_KIND, variant_key=key) for index in range(9)]
     campaign = make_aspect_campaign(
         id="campaign-settings",

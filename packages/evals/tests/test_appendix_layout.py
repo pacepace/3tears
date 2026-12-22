@@ -18,6 +18,8 @@ Contracts held here:
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from packages.evals.tests.analyst_support import fixture_inputs
@@ -74,11 +76,13 @@ _ARMS = ("September", "qwen3.8-flash", "1017")
         (False, "False"),
     ],
 )
-def test_a_setting_is_said_in_words_and_any_other_value_as_written(stored: object, said: str) -> None:
+def test_a_setting_is_said_in_words_and_any_other_value_as_written(stored: str | int | float | None, said: str) -> None:
     assert setting_said(stored) == said
 
 
-def _measure(label: str, figures: tuple[float, float, float], *, higher: bool | None = True, unit: str = "share"):
+def _measure(
+    label: str, figures: tuple[float, float, float], *, higher: bool | None = True, unit: str = "share"
+) -> Measure:
     return Measure(
         label=label,
         unit=unit,
@@ -87,7 +91,9 @@ def _measure(label: str, figures: tuple[float, float, float], *, higher: bool | 
     )
 
 
-def _contrast(arm: str, measure: str, delta: float | None, luck: float | None, verdict: str = "not_separated", **more):
+def _contrast(
+    arm: str, measure: str, delta: float | None, luck: float | None, verdict: str = "not_separated", **more: Any
+) -> Contrast:
     return Contrast(
         arm=arm,
         control="September",

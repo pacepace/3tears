@@ -697,7 +697,9 @@ def interval_words(
     if sign * better_end <= 0:
         near, far = sorted((abs(low), abs(high)))
         return f"{named} puts {arm} between {amount(near)} and {amount(far)}{unit} worse."
-    return f"{named} allows {arm} to be as much as {amount(worse_end)}{unit} worse or {amount(better_end)} better."
+    worse = amount(worse_end)
+    counted = unit.removesuffix("s") if worse == "1" else unit
+    return f"{named} allows {arm} to be as much as {worse}{counted} worse or {amount(better_end)} better."
 
 
 def _is_cost(measure: str, bundle: AnalysisContextBundle) -> bool:

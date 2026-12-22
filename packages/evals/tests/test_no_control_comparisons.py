@@ -46,6 +46,7 @@ from threetears.evals.analysis.report.keys.luck import read_from
 from threetears.evals.analysis.report.luck_words import luck_verdict, too_few_cases
 from threetears.evals.analysis.report_input import Contrast, ReportInput, StoppedRuns
 from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.declaration import CampaignArm
 from threetears.evals.kernel.report_doc import PageCompare, ReportDoc
 from threetears.evals.schema.models import GoalStateOutcome, RoleUsage
@@ -80,7 +81,11 @@ def _bundle(arms: tuple[str, ...] = (FIRST, DEAR, LIKE), *, reference: bool = Tr
 
     listed = [
         CampaignArm(
-            label=arm, role="candidate", variant_key=fixture_variant_key(arm), reference=reference and place == 0
+            identity_version=IDENTITY_VERSION,
+            label=arm,
+            role="candidate",
+            variant_key=fixture_variant_key(arm),
+            reference=reference and place == 0,
         )
         for place, arm in enumerate(arms)
     ]
@@ -187,15 +192,14 @@ def test_a_key_reads_an_arm_against_the_reference_and_a_pair_names_both() -> Non
     key = contrast_key(held, _held(DEAR, TRIAL_PASS_NAME, held))
     assert key == f"aspects.{ASPECT}.contrast.{DEAR}.{TRIAL_PASS_NAME}"
     assert (
-        render(f"{{{key}.delta|abs}} points ({{{key}.luck|tag}})", held, forms=PageForms.of(held))
-        == "50 points (likely)"
+        render(f"{{{key}.delta|abs}} points ({{{key}.luck|tag}})", {}, forms=PageForms.of(held)) == "50 points (likely)"
     )
     assert resolve(f"multiples.{DEAR}.{FLOOR_COST_MEASURE}", held).value == pytest.approx(2.0, abs=0.05)
     pairs = analyst_input(_bundle(reference=False))
     (one,) = [c for c in pairs.exploratory if (c.arm, c.control, c.measure) == (LIKE, DEAR, TRIAL_PASS_NAME)]
     named = contrast_key(pairs, one)
     assert named == f"aspects.{ASPECT}.contrast.{LIKE}.from.{DEAR}.{TRIAL_PASS_NAME}"
-    assert render(f"{{{named}.verdict}}", pairs, forms=PageForms.of(pairs)) == "likely better"
+    assert render(f"{{{named}.verdict}}", {}, forms=PageForms.of(pairs)) == "likely better"
 
 
 def test_the_listing_names_the_arm_each_is_read_against() -> None:
@@ -235,7 +239,8 @@ def test_a_comparison_turned_twice_is_itself() -> None:
     held = analyst_input(_bundle())
     one = _held(DEAR, FLOOR_COST_MEASURE, held)
     (turned,) = read_from(held, [one], DEAR)
-    assert (turned.arm, turned.control, turned.delta) == (FIRST, DEAR, pytest.approx(-float(one.delta or 0)))
+    assert (turned.arm, turned.control) == (FIRST, DEAR)
+    assert turned.delta == pytest.approx(-float(one.delta or 0))
     assert turned.luck == one.luck and turned.luck_range is not None and turned.luck_range[1] < 0
     assert turned.turned().model_dump(exclude={"baseline"}) == one.model_dump(exclude={"baseline"})
 

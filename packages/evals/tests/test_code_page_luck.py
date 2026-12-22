@@ -33,6 +33,7 @@ from threetears.evals.analysis.report.luck_words import (
     luck_clause,
 )
 from threetears.evals.analysis.report.model import Report
+from threetears.evals.analysis.report.verdict import interval_words
 from threetears.evals.analysis.report.serialize_html import campaign_report_html
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
 
@@ -191,3 +192,13 @@ async def test_a_row_under_a_margin_keeps_the_interval_the_margin_is_read_on() -
 )
 def test_a_sentence_names_both_arms_and_the_figure(luck: float, spend: bool, multiple: float | None, said: str) -> None:
     assert luck_clause(luck, "v2", "v1", better=False, up=True, spend=spend, multiple=multiple) == said
+
+
+def test_a_range_reaching_one_point_worse_says_one_point() -> None:
+    said = [
+        interval_words("v2", low, 6.0, amount=lambda size: f"{abs(size):.0f}", unit=" points") for low in (-1.0, -3.0)
+    ]
+    assert said == [
+        "The interval allows v2 to be as much as 1 point worse or 6 better.",
+        "The interval allows v2 to be as much as 3 points worse or 6 better.",
+    ]
