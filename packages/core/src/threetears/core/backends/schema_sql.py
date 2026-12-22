@@ -21,10 +21,11 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Annotated, Any, Final, TYPE_CHECKING
+from typing import Annotated, Any, Final, Literal, TYPE_CHECKING
 from uuid import UUID
 
 from threetears.interfaces.keyed.filters import quote_identifier
@@ -80,6 +81,7 @@ __all__ = [
     "bulk_insert_row_sql",
     "bulk_update_columns",
     "cas_mutable_columns_for_data",
+    "cas_upsert_columns",
     "coerce_datetime_for_read_tz",
     "coerce_datetime_for_write_tz",
     "coerce_row",
@@ -98,14 +100,19 @@ __all__ = [
     "with_moves_returning",
     "normalize_read_value",
     "normalize_write_value",
+    "ordered_upsert_columns",
     "pull_value",
     "render_param",
     "sql_cast",
     "transport_param",
     "upsert_set_columns",
+    "upsert_shape",
     "transport_params_bytes",
     "versioned_write_set",
 ]
+
+#: the three statements a schema-registered upsert is written as (:func:`upsert_shape`)
+type UpsertShape = Literal["fenced_update", "cas_upsert", "insert"]
 
 # column type tags (string-duplicated here so this module stays import-cycle-free;
 # the canonical definitions live in ``schema_backed`` and these mirror them verbatim).
@@ -121,6 +128,9 @@ _BOOL_TYPE = "bool"
 _NUMERIC_TYPE = "numeric"
 _VECTOR_TYPE = "vector"
 _TSVECTOR_TYPE = "tsvector"
+_DATE_TYPE = "date"
+_FLOAT_TYPE = "float"
+_STRING_LIST_TYPE = "string_list"
 
 #: the SQL type a column's value is cast to where a statement binds it in an array, or twice in one statement, by its
 #: type tag; ``text`` for every tag not here. Here, not in ``schema_backed`` (which re-exports it), so the statement
@@ -132,6 +142,11 @@ _SQL_CASTS: Final[Mapping[str, str]] = {
     _BOOL_TYPE: "boolean",
     _NUMERIC_TYPE: "numeric",
     _DATETIMETZ_TYPE: "timestamptz",
+    _DATE_TYPE: "date",
+    # one word, not ``double precision``: the SQLite store strips a cast as one word
+    _FLOAT_TYPE: "float8",
+    # the column's own type: a string list is bound whole, never as one member of an array
+    _STRING_LIST_TYPE: "text[]",
 }
 
 
@@ -140,7 +155,8 @@ def sql_cast(column_type: str) -> str:
 
     :param column_type: the column's type tag
     :ptype column_type: str
-    :return: the SQL type (``uuid``, ``bigint``, ``timestamptz``; ``text`` for a string and every other tag)
+    :return: the SQL type (``uuid``, ``bigint``, ``timestamptz``, ``date``, ``float8``, ``text[]`` for a string
+        list; ``text`` for a string and every other tag)
     :rtype: str
     """
     return _SQL_CASTS.get(column_type, "text")
@@ -184,20 +200,57 @@ def coerce_datetime_for_write_tz(value: Any) -> datetime | None:
     ambiguity: naive inputs are interpreted as UTC; aware inputs are
     normalized via ``astimezone(UTC)``. ``None`` pass-through.
 
-    :param value: datetime input (aware / naive) or ``None``
+    An instant's ISO 8601 text is parsed and held to the same rule, so
+    every store takes the same values: one engine binds text to a
+    timestamp column and another refuses it. Text that names a calendar
+    date and no time is refused, as is any value of another type: a date
+    is not an instant, and which instant was meant depends on a zone.
+
+    :param value: a datetime (aware / naive), its ISO 8601 text, or ``None``
     :ptype value: Any
     :return: aware-UTC datetime or ``None``
     :rtype: datetime | None
+    :raises ValueError: when text is not the ISO 8601 text of an instant
+    :raises TypeError: when the value is of no type an instant is read from
     """
     if value is None:
         result: datetime | None = None
+    elif isinstance(value, str):
+        result = coerce_datetime_for_write_tz(_instant_from_text(value))
     elif not isinstance(value, datetime):
-        result = value
+        raise TypeError(
+            f"an instant is written from a datetime or its ISO 8601 text; got {type(value).__name__}",
+        )
     elif value.tzinfo is None:
         result = value.replace(tzinfo=UTC)
     else:
         result = value.astimezone(UTC)
     return result
+
+
+def _instant_from_text(text: str) -> datetime:
+    """parse the ISO 8601 text of an instant.
+
+    :param text: the text
+    :ptype text: str
+    :return: the instant, naive when the text holds no offset
+    :rtype: datetime
+    :raises ValueError: when the text is not ISO 8601, or names a date and no time
+    """
+    try:
+        date.fromisoformat(text)
+    except ValueError:
+        named_a_date = False
+    else:
+        named_a_date = True
+    if named_a_date:
+        raise ValueError(
+            f"{text!r} names a calendar date and not an instant: pass the time and the offset that are meant",
+        )
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError as err:
+        raise ValueError(f"{text!r} is not the ISO 8601 text of an instant") from err
 
 
 def coerce_datetime_for_read_tz(value: Any) -> datetime | None:
@@ -223,6 +276,105 @@ def coerce_datetime_for_read_tz(value: Any) -> datetime | None:
     else:
         result = value.astimezone(UTC)
     return result
+
+
+def _date_for_write(column_name: str, value: Any) -> date | None:
+    """coerce a value to the calendar date a ``date`` column stores.
+
+    A ``date`` is kept and its ISO text (``YYYY-MM-DD``) is parsed. A ``datetime`` is refused: the
+    day an instant falls on depends on a zone, and the column holds none.
+
+    :param column_name: the column, named in a refusal
+    :ptype column_name: str
+    :param value: a ``date``, ISO text, or ``None``
+    :ptype value: Any
+    :return: the date, or ``None``
+    :rtype: date | None
+    :raises TypeError: when the value is a ``datetime`` or of no type a date is read from
+    :raises ValueError: when text is not an ISO date
+    """
+    if value is None:
+        result: date | None = None
+    elif isinstance(value, datetime):
+        raise TypeError(
+            f"column {column_name!r} holds a calendar date and was given an instant ({value!r}): pass the date it "
+            f"falls on in the zone that is meant",
+        )
+    elif isinstance(value, date):
+        result = value
+    elif isinstance(value, str):
+        result = date.fromisoformat(value)
+    else:
+        raise TypeError(f"column {column_name!r} holds a calendar date; got {type(value).__name__}")
+    return result
+
+
+def _date_for_read(value: Any) -> Any:
+    """coerce what a tier answered for a ``date`` column to a ``date``.
+
+    A store answers a ``date`` (Postgres, BigQuery) or its ISO text (SQLite, L2, the rail). A
+    transport that decides by a column's name rather than its type (the rail reads any text in a
+    ``date_`` column as an instant) hands over a ``datetime`` made of that text; it is narrowed to
+    its date here, the one place that knows the column's type.
+
+    :param value: a ``date``, ISO text, a ``datetime``, or ``None``
+    :ptype value: Any
+    :return: the date; any other value unchanged
+    :rtype: Any
+    """
+    if isinstance(value, datetime):
+        result: Any = value.date()
+    elif isinstance(value, str) and value:
+        result = date.fromisoformat(value)
+    else:
+        result = value
+    return result
+
+
+def _float_for_write(column_name: str, value: Any) -> float | None:
+    """coerce a value to the float a ``float`` column stores.
+
+    :param column_name: the column, named in a refusal
+    :ptype column_name: str
+    :param value: a ``float``, ``int`` or ``Decimal``, or ``None``
+    :ptype value: Any
+    :return: the float, or ``None``
+    :rtype: float | None
+    :raises TypeError: when the value is a ``bool`` or of no numeric type
+    :raises ValueError: when the value is not a finite number (``nan``, ``inf``, ``-inf``)
+    """
+    if value is None:
+        result: float | None = None
+    elif isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise TypeError(f"column {column_name!r} holds a float; got {type(value).__name__}")
+    else:
+        result = float(value)
+        if not math.isfinite(result):
+            # the stores disagree on these: the SQLite store reads a NaN it was sent back as NULL
+            raise ValueError(f"column {column_name!r} holds a finite float; got {result!r}")
+    return result
+
+
+def _string_list_for_write(column_name: str, value: Any) -> list[str] | None:
+    """coerce a value to the list a ``string_list`` column stores.
+
+    :param column_name: the column, named in a refusal
+    :ptype column_name: str
+    :param value: a list or tuple of strings, or ``None``
+    :ptype value: Any
+    :return: the list, in the order given, or ``None``
+    :rtype: list[str] | None
+    :raises TypeError: when the value is no list or tuple (a bare string would be stored as its characters), or
+        holds a member that is no string
+    """
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)):
+        raise TypeError(f"column {column_name!r} holds a list of strings; got {type(value).__name__}")
+    for member in value:
+        if not isinstance(member, str):
+            raise TypeError(f"column {column_name!r} holds a list of strings; one member is a {type(member).__name__}")
+    return list(value)
 
 
 def encode_vector(value: Any) -> str | None:
@@ -442,8 +594,11 @@ def decode_l2_value(column: Column, value: Any) -> Any:
     :return: value coerced to the column's native Python type
     :rtype: Any
     """
-    if value is None:
-        result: Any = None
+    if column.column_type == _STRING_LIST_TYPE:
+        # no list reads as the empty one, as every store answers it (normalize_read_value)
+        result: Any = [] if value is None else list(value)
+    elif value is None:
+        result = None
     elif column.column_type == _UUID_TYPE and isinstance(value, str):
         result = UUID(value)
     elif column.column_type == _DATETIMETZ_TYPE and isinstance(value, str):
@@ -462,6 +617,12 @@ def decode_l2_value(column: Column, value: Any) -> Any:
         # NUMERIC round-trips as the exact decimal string json_default emits;
         # tolerate int/float too (legacy L2 payloads, hand-built rows).
         result = Decimal(str(value))
+    elif column.column_type == _DATE_TYPE and isinstance(value, str):
+        # json_default writes a calendar date as its ISO text
+        result = date.fromisoformat(value)
+    elif column.column_type == _FLOAT_TYPE and isinstance(value, (int, float)) and not isinstance(value, bool):
+        # JSON writes a whole float as it writes an int
+        result = float(value)
     elif column.column_type == _VECTOR_TYPE:
         result = decode_vector(value)
     elif column.column_type == _JSONB_TYPE:
@@ -485,6 +646,9 @@ def normalize_write_value(column: Column, value: Any) -> Any:
     :ptype value: Any
     :return: coerced value ready to pass to asyncpg
     :rtype: Any
+    :raises TypeError: when a ``date`` column is given an instant, a ``date`` or ``float`` column a value of no
+        type it is read from, or a ``string_list`` column a value that is no list of strings
+    :raises ValueError: when a ``date`` column is given text that is not an ISO date
     """
     if value is None:
         result: Any = None
@@ -496,6 +660,12 @@ def normalize_write_value(column: Column, value: Any) -> Any:
         result = encode_jsonb(value)
     elif column.column_type == _VECTOR_TYPE:
         result = encode_vector(value)
+    elif column.column_type == _DATE_TYPE:
+        result = _date_for_write(column.name, value)
+    elif column.column_type == _FLOAT_TYPE:
+        result = _float_for_write(column.name, value)
+    elif column.column_type == _STRING_LIST_TYPE:
+        result = _string_list_for_write(column.name, value)
     else:
         result = value
     return result
@@ -511,8 +681,12 @@ def normalize_read_value(column: Column, value: Any) -> Any:
     :return: coerced value ready to hand back to callers
     :rtype: Any
     """
-    if value is None:
-        result: Any = None
+    if column.column_type == _STRING_LIST_TYPE:
+        # no list reads as the empty one: BigQuery stores no null array, so the empty list is the one answer
+        # every store can give for a row that holds none
+        result: Any = [] if value is None else list(value)
+    elif value is None:
+        result = None
     elif column.column_type == _UUID_TYPE:
         # always coerce to stdlib UUID -- pgproto UUID is a subclass
         # that SQLite's binder rejects
@@ -523,6 +697,10 @@ def normalize_read_value(column: Column, value: Any) -> Any:
         result = decode_jsonb(value)
     elif column.column_type == _VECTOR_TYPE:
         result = decode_vector(value)
+    elif column.column_type == _DATE_TYPE:
+        result = _date_for_read(value)
+    elif column.column_type == _FLOAT_TYPE and isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        result = float(value)
     else:
         result = value
     return result
@@ -1174,7 +1352,8 @@ def _bulk_insert_sql(schema: TableSchema, cols: list[Column], values: str) -> st
 
 
 #: column type tag -> the Postgres type of an array of its values, for a key-led ``= ANY($1::t[])``.
-#: A tag missing here (jsonb, vector, tsvector) has no array form a key would be named by.
+#: A tag missing here (jsonb, vector, tsvector, float) has no array form a key would be named by: a float compares
+#: inexactly and prints differently on each engine, so it is a value column only.
 _ARRAY_TYPES: dict[str, str] = {
     _STRING_TYPE: "text[]",
     _UUID_TYPE: "uuid[]",
@@ -1184,6 +1363,7 @@ _ARRAY_TYPES: dict[str, str] = {
     _NUMERIC_TYPE: "numeric[]",
     _DATETIMETZ_TYPE: "timestamptz[]",
     _BYTES_TYPE: "bytea[]",
+    _DATE_TYPE: "date[]",
 }
 
 
@@ -1195,7 +1375,7 @@ def key_array_type(schema: TableSchema, column: str) -> str | None:
     :param column: one of its columns
     :ptype column: str
     :return: the array type, ``text[]`` for a string column, ``<enum_name>[]`` for an enum; None
-        for a type with no array form a key is named by (jsonb, vector, tsvector)
+        for a type with no array form a key is named by (jsonb, vector, tsvector, float)
     :rtype: str | None
     """
     col = schema.column(column)
@@ -1660,6 +1840,41 @@ def build_cas_upsert_sql(schema: TableSchema, data: dict[str, Any] | None = None
         referencing a column the statement never writes), or when ``data``
         does not name the ``cas_column`` (an update would not advance it)
     """
+    cols = cas_upsert_columns(schema, data)
+    emitted = {c.name for c in cols}
+    col_names = ", ".join(c.name for c in cols)
+    placeholders = ", ".join(render_param(c, i + 1) for i, c in enumerate(cols))
+    pk_cols = ", ".join(schema.pk_columns)
+    # the cas_column is mutable + non-pk + emitted (schema validation plus
+    # cas_upsert_columns' guards), so this list is never empty and the statement can
+    # never degrade to the ``DO NOTHING`` fallback build_insert_sql uses --
+    # which would be an unfenced no-op reporting the same 0 rows a lost
+    # race reports.
+    mutable_emitted = [c for c in schema.mutable_columns() if c.name in emitted]
+    set_clause = _update_set_clause(schema, mutable_emitted, data)
+    cas_idx = len(cols) + 1
+    target = _conflict_target_ref(schema)
+    return (
+        f"INSERT INTO {schema.name} ({col_names}) VALUES ({placeholders}) "
+        f"ON CONFLICT ({pk_cols}) DO UPDATE SET {set_clause} "
+        f"WHERE {target}.{schema.cas_column} IS NOT DISTINCT FROM ${cas_idx}"
+    )
+
+
+def cas_upsert_columns(schema: TableSchema, data: dict[str, Any] | None = None) -> list[Column]:
+    """the columns a NULL-safe CAS upsert of ``data`` inserts, refusing a write that would not be fenced.
+
+    The refusals of :func:`build_cas_upsert_sql`, for a store that writes the same upsert in another dialect.
+
+    :param schema: table schema, which must declare ``cas_null_safe=True``
+    :ptype schema: TableSchema
+    :param data: row dict to drive column selection. ``None`` is treated as an empty dict.
+    :ptype data: dict[str, Any] | None
+    :return: the columns the insert emits (:func:`insert_columns_for_data`)
+    :rtype: list[Column]
+    :raises RuntimeError: when the schema has no ``cas_column``, when ``on_conflict`` is not ``"update"``, when the
+        ``cas_column`` is not among the emitted INSERT columns, or when ``data`` does not name the ``cas_column``
+    """
     if schema.cas_column is None:
         raise RuntimeError(
             f"TableSchema(name={schema.name!r}): NULL-safe CAS upsert requires cas_column to be set",
@@ -1685,23 +1900,7 @@ def build_cas_upsert_sql(schema: TableSchema, data: dict[str, Any] | None = None
             f"TableSchema(name={schema.name!r}): NULL-safe CAS upsert requires the row to name the "
             f"cas_column {schema.cas_column!r}; an update leaving it out would not advance the fence",
         )
-    col_names = ", ".join(c.name for c in cols)
-    placeholders = ", ".join(render_param(c, i + 1) for i, c in enumerate(cols))
-    pk_cols = ", ".join(schema.pk_columns)
-    # the cas_column is mutable + non-pk + emitted (schema validation plus
-    # the guard above), so this list is never empty and the statement can
-    # never degrade to the ``DO NOTHING`` fallback build_insert_sql uses --
-    # which would be an unfenced no-op reporting the same 0 rows a lost
-    # race reports.
-    mutable_emitted = [c for c in schema.mutable_columns() if c.name in emitted]
-    set_clause = _update_set_clause(schema, mutable_emitted, data)
-    cas_idx = len(cols) + 1
-    target = _conflict_target_ref(schema)
-    return (
-        f"INSERT INTO {schema.name} ({col_names}) VALUES ({placeholders}) "
-        f"ON CONFLICT ({pk_cols}) DO UPDATE SET {set_clause} "
-        f"WHERE {target}.{schema.cas_column} IS NOT DISTINCT FROM ${cas_idx}"
-    )
+    return cols
 
 
 #: the compare-and-swap order columns, mirrored from ``threetears.core.collections.l2_order`` for
@@ -1738,18 +1937,7 @@ def build_ordered_upsert_sql(schema: TableSchema, data: dict[str, Any] | None = 
         the row carries no order -- either would make the fence compare against nothing
     """
     row = data or {}
-    cols = insert_columns_for_data(schema, row)
-    mutable = {c.name for c in schema.mutable_columns()}
-    for name in (_L2_EPOCH_COLUMN, _L2_REVISION_COLUMN):
-        if name not in mutable:
-            raise RuntimeError(
-                f"TableSchema(name={schema.name!r}): an ordered upsert needs {name!r} declared as a mutable column",
-            )
-        if row.get(name) is None:
-            raise RuntimeError(
-                f"TableSchema(name={schema.name!r}): an ordered upsert needs the row to carry {name!r}; "
-                f"without it the fence compares against nothing",
-            )
+    cols = ordered_upsert_columns(schema, row)
     emitted = {c.name for c in cols}
     col_names = ", ".join(c.name for c in cols)
     placeholders = ", ".join(render_param(c, i + 1) for i, c in enumerate(cols))
@@ -1763,6 +1951,34 @@ def build_ordered_upsert_sql(schema: TableSchema, data: dict[str, Any] | None = 
         f"COALESCE({target}.{_L2_REVISION_COLUMN}, -1)) "
         f"< (EXCLUDED.{_L2_EPOCH_COLUMN}, EXCLUDED.{_L2_REVISION_COLUMN})"
     )
+
+
+def ordered_upsert_columns(schema: TableSchema, row: dict[str, Any]) -> list[Column]:
+    """the columns an ordered upsert of ``row`` inserts, refusing a write whose fence would compare against nothing.
+
+    The refusals of :func:`build_ordered_upsert_sql`, for a store that writes the same upsert in another dialect.
+
+    :param schema: table schema declaring the ``l2_epoch`` / ``l2_revision`` columns
+    :ptype schema: TableSchema
+    :param row: the row, order columns included
+    :ptype row: dict[str, Any]
+    :return: the columns the insert emits (:func:`insert_columns_for_data`)
+    :rtype: list[Column]
+    :raises RuntimeError: when the schema does not declare both order columns as mutable, or the row carries no order
+    """
+    cols = insert_columns_for_data(schema, row)
+    mutable = {c.name for c in schema.mutable_columns()}
+    for name in (_L2_EPOCH_COLUMN, _L2_REVISION_COLUMN):
+        if name not in mutable:
+            raise RuntimeError(
+                f"TableSchema(name={schema.name!r}): an ordered upsert needs {name!r} declared as a mutable column",
+            )
+        if row.get(name) is None:
+            raise RuntimeError(
+                f"TableSchema(name={schema.name!r}): an ordered upsert needs the row to carry {name!r}; "
+                f"without it the fence compares against nothing",
+            )
+    return cols
 
 
 def build_cas_upsert_params(
@@ -1937,9 +2153,29 @@ def build_upsert_statement(
     :return: the statement and its parameters
     :rtype: tuple[str, list[Any]]
     """
-    cas_declared = schema.cas_column is not None and schema.on_conflict == "update"
-    if cas_declared and cas is not None:
+    shape = upsert_shape(schema, cas)
+    if shape == "fenced_update" and cas is not None:
         return build_cas_update_sql(schema, data), build_cas_params(schema, data, cas)
-    if cas_declared and getattr(schema, "cas_null_safe", False):
+    if shape == "cas_upsert":
         return build_cas_upsert_sql(schema, data), build_cas_upsert_params(schema, data, cas)
     return build_insert_sql(schema, data), build_insert_params(schema, data)
+
+
+def upsert_shape(schema: TableSchema, cas: datetime | None) -> UpsertShape:
+    """which of :func:`build_upsert_statement`'s three shapes a schema-registered upsert takes.
+
+    The one choice every SQL store makes the same way, whatever dialect it then writes the statement in.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :param cas: the fence value the caller read, or ``None``
+    :ptype cas: datetime | None
+    :return: ``"fenced_update"``, ``"cas_upsert"`` or ``"insert"``
+    :rtype: UpsertShape
+    """
+    cas_declared = schema.cas_column is not None and schema.on_conflict == "update"
+    if cas_declared and cas is not None:
+        return "fenced_update"
+    if cas_declared and getattr(schema, "cas_null_safe", False):
+        return "cas_upsert"
+    return "insert"
