@@ -1719,21 +1719,21 @@ def blind_reads_list(
         is out of range.
     """
     filters = {"campaign_id": campaign_id}
-    page = host.storage.query_blind_reads_page(
+    page, after = host.storage.query_blind_reads_page(
         scope_id,
         limit=check_page_limit(limit),
         after=None if cursor is None else decode_list_cursor("blind_reads_list", filters, cursor),
         campaign_id=campaign_id,
     )
     # Reads stored before a read kept its own count are counted over the scope, read once for the page that holds any.
-    uncounted = any(read.earlier_reads is None for read in page.reads)
+    uncounted = any(read.earlier_reads is None for read in page)
     every = host.storage.query_blind_reads(scope_id) if uncounted else []
     return BlindReadListing(
         reads=[
             _line(read, _DOOR.earlier(every, read) if read.earlier_reads is None else read.earlier_reads)
-            for read in page.reads
+            for read in page
         ],
-        next=None if page.after is None else encode_list_cursor("blind_reads_list", filters, *page.after),
+        next=None if after is None else encode_list_cursor("blind_reads_list", filters, *after),
     )
 
 

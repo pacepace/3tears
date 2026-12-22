@@ -351,14 +351,14 @@ async def test_the_listing_is_read_a_page_at_a_time_and_loads_only_the_page(monk
     scope_reads = _counted_scope_reads(host, monkeypatch)
 
     walked: list[list[str]] = []
-    cursor: str | None = None
+    asked: dict[str, Any] = {"limit": 2}
     while True:
-        page = await _call(host, "blind_reads_list", limit=2, **({} if cursor is None else {"cursor": cursor}))
+        page = await _call(host, "blind_reads_list", **asked)
         assert not page.is_error, page.text
         walked.append([line["read_id"] for line in page.structured["reads"]])
-        cursor = page.structured["next"]
-        if cursor is None:
+        if page.structured["next"] is None:
             break
+        asked["cursor"] = page.structured["next"]
     whole = await _call(host, "blind_reads_list", limit=len(every))
     narrowed = await _call(host, "blind_reads_list", campaign_id=fixture.campaign.id, limit=5)
     rest = await _call(
@@ -1007,7 +1007,8 @@ async def test_a_cancelled_review_keeps_every_answer_it_paid_for_and_the_next_re
     assert len(cut.items) > 2, "the control: the cancel cut a review with items left to ask"
     assert [(answer.item, answer.rater) for answer in cut.answers] == [(i.item, REVIEWER) for i in cut.items[:2]]
     (stopped,) = cut.reviews
-    assert (stopped.reviewer, stopped.calls, stopped.cost_usd) == (REVIEWER, 2, pytest.approx(0.04))
+    assert (stopped.reviewer, stopped.calls) == (REVIEWER, 2)
+    assert stopped.cost_usd == pytest.approx(0.04), "what the kept answers cost"
     assert stopped.stopped is not None, "a reading cut short never reads as one that asked every item"
     assert len(patient.calls) == len(cut.items) - 2, "no answer already paid for is asked for again"
     assert [answer.item for answer in done.answers] == [item.item for item in done.items]
