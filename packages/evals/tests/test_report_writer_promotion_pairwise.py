@@ -347,7 +347,7 @@ async def test_a_primary_reading_not_separated_is_undecided_however_the_gated_re
     assert read.primary is not None and (read.primary.outcome, read.primary.reason) == ("not_separated", "no_margin")
     assert read.decision == "undecided", read.why
     # The undecided reading in the glossary's sentence (owner ruling).
-    assert "the evidence cannot tell " in read.why and " apart" in read.why
+    assert "the evidence leaves " in read.why and " undecided" in read.why
     assert read.cases_to_settle is None, "an estimate of zero is settled by no count of cases"
 
 
@@ -535,7 +535,7 @@ async def test_with_two_editors_a_keep_only_an_editors_own_reading_decides_names
     assert read.decision == "keep" and not read.one_editor
     assert read.why == (
         f"Keep the control: {CANDIDATE} was not shown better than {read.control}; on the primary reading the evidence "
-        "cannot tell them apart."
+        "leaves them undecided."
     )
     uncompared = uncompared_readings(one_editor=False)
     assert MUST_FIX_OPEN_MEASURE in uncompared

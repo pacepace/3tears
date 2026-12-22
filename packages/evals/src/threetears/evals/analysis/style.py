@@ -708,8 +708,7 @@ GLOSSARY: dict[str, str] = {
         "means the two are the same."
     ),
     LUCK_TERM: (
-        "How often two identical versions would differ this much: under 1% is clear, 1–10% is likely, and over 10% "
-        "could easily be chance."
+        "How often two identical versions would differ this much: the smaller it is, the less a change could be chance."
     ),
     "likely range": (
         "How big the change could be by the same reading luck takes; it holds zero exactly where luck is over 10%."

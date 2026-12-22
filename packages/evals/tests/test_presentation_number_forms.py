@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import html
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 import pytest
 
@@ -101,15 +101,19 @@ def scaled() -> CampaignReport:
     return campaign_report(corpus.host, corpus.campaign.id, HOT_PATH_SCOPE)
 
 
-def _comparisons(page: CampaignReport) -> TableBlock:
-    found = [
-        block
-        for aspect in page.aspects
-        for block in aspect.report.blocks
-        if isinstance(block, TableBlock) and block.name == "comparisons"
+def _with_intervals(blocks: Iterable[object]) -> TableBlock:
+    """The first contrasts table of some blocks, each row with the stricter test's interval its statistics fold holds."""
+    held = {block.name: block for block in reversed(list(blocks)) if isinstance(block, TableBlock)}
+    table, statistics = held["comparisons"], held["comparison_statistics"]
+    rows = [
+        {**row, "interval": stats.get("interval", row.get("interval"))}
+        for row, stats in zip(table.rows, statistics.rows, strict=True)
     ]
-    found += [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "comparisons"]
-    return found[0]
+    return table.model_copy(update={"rows": rows})
+
+
+def _comparisons(page: CampaignReport) -> TableBlock:
+    return _with_intervals(page.aspects[0].report.blocks)
 
 
 def _rows(table: TableBlock, reading: str) -> list[dict[str, str]]:
@@ -433,17 +437,13 @@ def _kairo_contrasts(
         catalog[_NOTICES] = catalog[_NOTICES].model_copy(update=declared)
         aspect = aspect.model_copy(update={"measure_catalog": catalog})
     report = build_code_only_report(aspect, assembled_at="2026-10-31T00:00:00+00:00")
-    table = _comparisons_of(report.blocks)
+    table = _with_intervals(report.blocks)
     rows = {
         row["contrast"].text: {key: cell.text for key, cell in row.items()}
         for row in table.rows
         if row["reading"].text == "Failed-reply notices"
     }
     return aspect, rows
-
-
-def _comparisons_of(blocks: object) -> TableBlock:
-    return next(block for block in blocks if isinstance(block, TableBlock) and block.name == "comparisons")  # type: ignore[attr-defined]
 
 
 def _notices_sentence(aspect: AnalysisContextBundle) -> str:

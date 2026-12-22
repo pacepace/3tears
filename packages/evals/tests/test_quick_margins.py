@@ -209,7 +209,7 @@ class TestNoMargin:
         comparison = await _compare()
         assert _row(comparison, "correct")["verdict"].startswith("cheaper behind current, undecided")
         (line,) = _no_margin_lines(comparison)
-        assert "cannot tell apart never means the arms are alike" in line
+        assert "a change luck could easily give never means the arms are alike" in line
         # One sentence, then each reading once in a table, with how it takes a margin.
         advice = _no_margin_advice(comparison)
         # Said in words, never as a call (no cell prints `grader(`).

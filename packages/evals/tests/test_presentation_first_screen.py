@@ -142,7 +142,7 @@ async def test_both_g2_fixtures_have_an_answer_block() -> None:
 
 @pytest.mark.parametrize("name", sorted(_RUNGS))
 def test_no_first_screen_line_of_a_rung_states_an_absence(rungs: dict[str, _Rung], name: str) -> None:
-    # Rung 3's undecided reading says what it means ("the evidence cannot tell v2 and v1 apart"), never "not separated".
+    # Rung 3's undecided reading says what it means ("the evidence leaves v2 and v1 undecided"), never "not separated".
     page = rungs[name].page
     names = reading_names(fold.report.bundle for fold in page.aspects)
     assert absence_violations(_first_screen(page.blocks), names=names) == []

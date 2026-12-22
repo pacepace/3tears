@@ -194,7 +194,7 @@ def test_the_line_under_the_matrix_names_the_tick_as_the_control_and_says_which_
     # headings), the unit once: never a corrected interval's own level ("read at 95% to 98.33%"), which is Method's.
     assert re.search(
         r"with its (?:95% interval(?: \(adjusted for \d+ comparisons\)|, adjusted across that candidate(?:'|&#x27;)s aspects)?"
-        r"|interval); right is better\.",
+        r"|interval|likely range \(90%\)); right is better\.",
         line,
     ), line
     assert "read at" not in line, line
@@ -209,7 +209,7 @@ def test_the_line_under_the_matrix_names_the_tick_as_the_control_and_says_which_
 def test_each_change_reads_its_level_then_its_change_signed_in_points_and_the_arithmetic_closes(
     pages: dict[str, CampaignReport], name: str
 ) -> None:
-    """Trips on a bare delta (``-7.4 (shown worse)``, ``2.5 (cannot tell apart)``), on a level beside a delta on
+    """Trips on a bare delta (``-7.4 (shown worse)``, ``2.5 (undecided)``), on a level beside a delta on
     another basis than the delta's (scaled's control read 20 of 828 trials, its changes from the mean of 380 cases,
     20.5%), and on a change missing its candidate's level."""
     page = pages[name]
@@ -467,8 +467,8 @@ def test_a_verdict_links_the_undecided_reading_at_its_first_match_outside_a_code
     and so links the term after the line instead."""
     page = s1_change().page()
     text = (
-        "Pass rate: the evidence cannot tell `v2 apart` and production apart. "
-        "Tone: the evidence cannot tell v3 and production apart."
+        "Pass rate: the evidence leaves `v2 undecided` and production undecided. "
+        "Tone: the evidence leaves v3 and production undecided."
     )
     line = DisclosureBlock(section="answer", source="verdict", text=text, tone="open", term=UNDECIDED_TERM, emphasis=[])
     blocks = [
@@ -477,8 +477,8 @@ def test_a_verdict_links_the_undecided_reading_at_its_first_match_outside_a_code
     drawn = campaign_report_html(page.model_copy(update={"blocks": blocks}))
     start = drawn.index("Pass rate: the evidence")
     said = drawn[drawn.rindex("<p", 0, start) : drawn.index("</p>", start)]
-    links = [found for found in re.findall(r"<a [^>]*>(.*?)</a>", said) if "cannot tell" in found]
-    assert links == ["cannot tell v3 and production apart"], said
+    links = [found for found in re.findall(r"<a [^>]*>(.*?)</a>", said) if "leaves" in found]
+    assert links == ["leaves v3 and production undecided"], said
 
 
 def test_code_emphasis_keeps_every_decision_unless_one_cuts_a_code_span() -> None:

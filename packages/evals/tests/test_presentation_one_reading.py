@@ -44,6 +44,7 @@ from threetears.evals.analysis.report.model import DisclosureBlock, ReportBlock,
 from threetears.evals.analysis.report.luck_words import RETIRED_UNDECIDED
 from threetears.evals.analysis.report.parts.words import change_words, reading_words
 from threetears.evals.analysis.style import (
+    LUCK_TERM,
     UNDECIDED_TERM,
     EVIDENCE_TERM,
     all_left_undecided,
@@ -176,7 +177,7 @@ def test_rung_3_s_lead_sets_its_decision_in_bold_its_figures_regular_and_links_o
     rungs: dict[str, _Surfaces],
 ) -> None:
     """Production, 0.94: the code page's three-line lead was bold throughout, then repeated its linked phrase as a
-    bracketed "(cannot tell apart)". On the campaign page and the aspect page the decision alone is bold, the figures
+    bracketed "(undecided)". On the campaign page and the aspect page the decision alone is bold, the figures
     it rests on (``Of 90 trials each``) and the guardrail are regular, and the line holds one glossary link: the graded
     evidence the bet holds, where its sentence says it."""
     rung = rungs["rung3"]
@@ -209,7 +210,14 @@ def test_page_b_s_lead_says_what_the_interval_allows_each_arm_the_subject(rungs:
         block for block in rung.result.report.blocks if isinstance(block, TableBlock) and block.name == "comparisons"
     ]
     (row,) = [row for row in contrasts.rows if row["reading"].text == "Accuracy"]
-    assert (row["interval"].text, row["cases"].text) == ("-14 to +12 pts", "30 paired")
+    (stats,) = [
+        row
+        for block in rung.result.report.blocks
+        if isinstance(block, TableBlock) and block.name == "comparison_statistics"
+        for row in block.rows
+        if row["reading"].text == "Accuracy"
+    ]
+    assert (stats["interval"].text, row["cases"].text) == ("-14 to +12 pts", "30 paired")
     assert lint_prose(lead) == []
     # The lead links the graded evidence's one definition at its first use, in the header, before any table says it.
     html = campaign_report_html(rung.result.page)
@@ -229,9 +237,11 @@ def test_a_margin_lead_opens_on_its_cell_s_reading_then_says_an_arm_lies_below_t
     # the one owner of a pass count, with the two cases the bundle holds and whose failure the bundle records (the
     # judge's call); everything before those sentences is unchanged.
     assert lead.text == (
-        "Pass rate: qwen3.8-flash against September no worse than the margin, though below September. Of 897 trials, "
+        "Pass rate: qwen3.8-flash against September no worse than the margin, though below September. The stricter "
+        "test calls it; luck alone would do this under 0.1% of the time. Of 897 trials, "
         "September passed 765. Of 895, qwen3.8-flash passed 695. The interval puts qwen3.8-flash between 3.4 and 10.8 "
-        "points worse. Pass rate: 1017 against September no worse than the margin. Of 897 trials each, September "
+        "points worse. Pass rate: 1017 against September no worse than the margin. The stricter test calls it; "
+        "luck alone would do this 5% of the time. Of 897 trials each, September "
         "passed 765 and 1017 738. The interval allows 1017 to be as much as 5.8 points worse or 1.1 better. "
         "qwen3.8-flash's figures are over its graded trials: 2 of 897 were not graded. Not graded on qwen3.8-flash: "
         "sup-most-overrated-dj, sup-festival-closer (the judge's call failed)."
@@ -351,19 +361,20 @@ def test_the_undecided_phrase_is_one_glossary_entry_and_the_verdict_column_links
     assert cells and all(cell.startswith("v2 ") for cell in cells.values()), cells
     assert cells.pop("Accuracy").endswith("proof pending"), cells
     assert cells and all("undecided" in cell and "proof pending" not in cell for cell in cells.values()), cells
-    assert UNDECIDED_TERM in report.terms
+    # The page says its changes by their luck, so that is the word it defines.
+    assert LUCK_TERM in report.terms
     html = report_html(report)
-    assert html.count('<dt id="g-cannot-tell-apart">') == 1
+    assert html.count('<dt id="g-luck">') == 1 and "g-cannot-tell-apart" not in html
 
 
 def test_the_sentence_form_names_every_arm_and_the_control_last() -> None:
-    assert left_undecided(["v2"], "v1") == "the evidence cannot tell v2 and v1 apart"
-    assert left_undecided(["v2", "v3"], "v1") == "the evidence cannot tell v2 or v3 apart from v1"
-    assert left_undecided(["b", "c", "d"], "a") == "the evidence cannot tell b, c or d apart from a"
+    assert left_undecided(["v2"], "v1") == "the evidence leaves v2 and v1 undecided"
+    assert left_undecided(["v2", "v3"], "v1") == "the evidence leaves v2 or v3 against v1 undecided"
+    assert left_undecided(["b", "c", "d"], "a") == "the evidence leaves b, c or d against a undecided"
 
 
 def test_the_form_with_no_control_names_every_arm_and_needs_two() -> None:
-    assert all_left_undecided(["C", "R-ground", "Bad"]) == "the evidence cannot tell C, R-ground and Bad apart"
+    assert all_left_undecided(["C", "R-ground", "Bad"]) == "the evidence leaves C, R-ground and Bad undecided"
     with pytest.raises(ValueError, match="two or more"):
         all_left_undecided(["C"])
 

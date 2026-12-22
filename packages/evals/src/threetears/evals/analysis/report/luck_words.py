@@ -26,6 +26,7 @@ __all__ = [
     "LUCK_TAGS",
     "LUCK_UNKNOWN",
     "LUCK_WITHHELD",
+    "NO_LUCK",
     "RETIRED_UNDECIDED",
     "SO_HEADER",
     "STRICT_AND_LUCK",
@@ -82,7 +83,8 @@ SO_HEADER: Final = "So"
 #: What a change the strict test left undecided comes to where no luck figure is held: never "the same", and never
 #: that nothing was found. The longer form stands where no luck column or caption says the figure is missing.
 UNDECIDED: Final = "undecided"
-UNDECIDED_NO_LUCK: Final = "undecided, no luck figure"
+NO_LUCK: Final = "no luck figure"
+UNDECIDED_NO_LUCK: Final = f"{UNDECIDED}, {NO_LUCK}"
 
 #: What a change shown to lie within its measure's declared margin adds to its verdict, whatever its luck.
 WITHIN_MARGIN: Final = "within the margin"

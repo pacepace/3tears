@@ -12,6 +12,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
+from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK
 from threetears.evals.analysis.report.model import ReportBlock
 from threetears.evals.analysis.report.verdict import guardrail_name
 from threetears.evals.analysis.style import StyleViolation, lint_prose
@@ -46,7 +47,8 @@ def lint_page(markdown: str, *, question: str | None = None, names: Collection[s
 
     Headings and table headers are held to the header rule; prose lines to every rule. Table body cells, fenced
     blocks, folded trial details, the methods' disclosures fold and a line quoting something whole (the declared
-    question under the title) are data and quoted text, not prose.
+    question under the title) are data and quoted text, not prose. The one line that explains luck states every edge of
+    its bands at once, in the owner's words, so it is held to none.
 
     :param markdown: The page.
     :ptype markdown: str
@@ -64,6 +66,8 @@ def lint_page(markdown: str, *, question: str | None = None, names: Collection[s
     header_row = False
     titled = False
     for line in markdown.splitlines():
+        if line == HOW_TO_READ_LUCK:
+            continue
         if line.startswith("```"):
             fenced = not fenced
             continue

@@ -235,7 +235,7 @@ async def test_eight_cases_lead_on_where_v2_stands_its_estimate_its_interval_and
     k: int, v1: list[int], v2: list[int], advice: str, line: str
 ) -> None:
     """At eight cases the first line is the advice, and the proof under it leads on where v2 stands, the estimate, the
-    interval and the graded evidence, and never says the evidence cannot tell the arms apart; all wins decide. Behind
+    interval and the graded evidence, and never says the evidence leaves the arms undecided; all wins decide. Behind
     it, one family decided on the question's first grader alone, at α, its interval at 90%, and no second reading of
     the same check."""
     result = await _tallied_result(k, v1, v2)

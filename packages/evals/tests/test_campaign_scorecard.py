@@ -270,7 +270,7 @@ async def test_a_choice_shows_an_arm_ahead_on_one_aspect_and_no_separation_on_an
     # The scorecard after the first screen; no control-based table.
     markdown = campaign_report_markdown(page)
     assert "<summary>By aspect, pair by pair</summary>" in said and "▸" not in said
-    assert "alpha ahead of beta." in markdown and "the evidence cannot tell alpha and beta apart." in markdown
+    assert "alpha ahead of beta." in markdown and "the evidence leaves alpha and beta undecided." in markdown
 
 
 async def test_a_choice_with_nothing_separated_says_so_on_every_pair() -> None:
@@ -480,7 +480,7 @@ def test_a_change_s_cell_is_its_change_its_interval_against_the_margin_and_its_r
     billing = _by_arm(matrix, matrix.rows[0])
     (v2,) = [row for row in shape.readings.on_aspect("billing") if row.arm_label == "v2"]
     # Its level, then its change from the control's signed in points (visual pass V2).
-    assert billing["v2"].text == "30% · -60 pts (shown worse)"
+    assert billing["v2"].text == "30% · -60 pts (shown worse (luck under 0.1%))"
     assert (billing["v2"].low, billing["v2"].high) == v2.drop_interval
     assert billing["v2"].margin == 10 and billing["v2"].zero_line
     # The control's rate carries the count it is computed over.
@@ -496,15 +496,16 @@ def test_a_cell_is_marked_with_its_floor_s_status_only_where_the_floor_reads_oth
     assert flags["tone"] == {
         # The control's cell carries its count, never a floor's status.
         "production": "10 of 20 cases",
-        "v2": "shown better; floor unclear",
-        "v3": "unclear",
-        "v4": "unclear; floor broken",
+        "v2": "shown better (luck 0.8%); floor unclear",
+        # v3 ran each case twice where production ran it once, so its luck is withheld.
+        "v3": "unclear, no luck figure",
+        "v4": "no sign of a difference (luck 50%); unclear against the margin; floor broken",
     }
     assert flags["billing"] == {
         "production": "18 of 20 cases",
-        "v2": "shown worse",
-        "v3": "unclear",
-        "v4": "unclear",
+        "v2": "shown worse (luck under 0.1%)",
+        "v3": "no sign of a difference (luck 100%); unclear against the margin",
+        "v4": "no sign of a difference (luck 100%); unclear against the margin",
     }
 
 
@@ -624,7 +625,7 @@ async def test_an_asked_aspect_with_no_margin_reads_its_drop_against_zero_and_ne
         == {
             "better": "v2 shown better",
             "worse": "v2 shown worse",
-            "unclear": "the evidence cannot tell v2 and production apart",
+            "unclear": "the evidence leaves v2 and production undecided",
         }[billing.reading]
     )
     # A superiority row that read no interval, or too few cases, separated nothing either way: it stays unclear.
@@ -636,7 +637,7 @@ async def test_an_asked_aspect_with_no_margin_reads_its_drop_against_zero_and_ne
 
 
 async def test_several_undecided_arms_read_as_one_clause_and_a_decided_arm_after_it() -> None:
-    """Finding C-6: three candidates the evidence cannot tell from the control read as one clause, never one clause per
+    """Finding C-6: three candidates with no luck figure, undecided against the control, read as one clause, never one clause per
     arm joined by commas; a decided arm's clause follows it, after a semicolon."""
     page = await page_of("billing", "tone", margins={"billing": None})
     (billing,) = page.readings.on_aspect("billing")
@@ -645,8 +646,8 @@ async def test_several_undecided_arms_read_as_one_clause_and_a_decided_arm_after
     better = billing.model_copy(update={"reading": "better", "arm_label": "v5"})
     rows = [*arms, better, *(other for other in page.readings.readings if other.aspect != "billing")]
     said = aspect_shows(page.readings.model_copy(update={"readings": rows}), "billing")
-    assert said == "the evidence cannot tell v2, v3 or v4 apart from production; v5 shown better"
-    assert said.count("the evidence cannot tell") == 1
+    assert said == "the evidence leaves v2, v3 or v4 against production undecided; v5 shown better"
+    assert said.count("the evidence leaves") == 1
 
 
 def test_cases_and_trials_are_stated_apart_where_an_arm_ran_a_case_more_than_once() -> None:
@@ -753,7 +754,7 @@ def _on(lines: list[str], prefix: str) -> list[str]:
 
 #: How tone's v2 row and its pass-rate contrast read the same per-case values: the row shown better on its bounded
 #: interval corrected across v2's aspects, the contrast on the same method at its family's stricter level.
-_TONE_PASS_RATE = "On tone, v2's row reads shown better and its contrast on the pass rate reads cannot tell apart"
+_TONE_PASS_RATE = "On tone, v2's row reads shown better and its contrast on the pass rate reads undecided"
 
 
 def test_a_contrast_reading_a_row_s_own_values_to_another_verdict_is_reconciled_in_one_line() -> None:

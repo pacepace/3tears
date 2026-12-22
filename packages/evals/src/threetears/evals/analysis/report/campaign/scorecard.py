@@ -122,7 +122,7 @@ from threetears.evals.analysis.report.luck_words import (
     LUCK_UNKNOWN,
     SO_HEADER,
     STRICT_AND_LUCK,
-    UNDECIDED_NO_LUCK,
+    NO_LUCK,
     luck_beside,
     luck_said,
 )
@@ -145,6 +145,7 @@ from threetears.evals.analysis.style import measure_name_of
 __all__ = [
     "BAR_WORDS",
     "CHOICE_NOTE",
+    "MARGIN_UNCLEAR",
     "READING_WORDS",
     "aspect_shows",
     "bar_blocks",
@@ -298,7 +299,7 @@ def _row_words(row: AspectReading) -> str:
 
 
 #: What a row the strict test left unclear against its margin adds to what its luck says: the margin is that test's.
-_MARGIN_UNCLEAR = "unclear against the margin"
+MARGIN_UNCLEAR = "unclear against the margin"
 
 
 def _cell_words(row: AspectReading, luck: ChangeLuck | None) -> str:
@@ -306,12 +307,13 @@ def _cell_words(row: AspectReading, luck: ChangeLuck | None) -> str:
     holds one (``likely worse (luck 5%)``), then what the strict test decided of its margin; else what the strict test
     shows of it, an undecided row saying it holds no luck figure."""
     if luck is None:
-        return UNDECIDED_NO_LUCK if _undecided(row) else _row_words(row)
+        enough = min(row.control_cases, row.arm_cases) >= SMALL_N_BAND_FLOOR
+        return f"{_row_words(row)}, {NO_LUCK}" if row.reading == "unclear" and enough else _row_words(row)
     said = luck_beside(replace(luck, within=False).said, luck.luck)
     if row.reading != "unclear":
         # The strict test decided it, so its own word leads.
         return luck_beside(READING_WORDS[row.reading], luck.luck)
-    return f"{said}; {_MARGIN_UNCLEAR}" if row.margin is not None else said
+    return f"{said}; {MARGIN_UNCLEAR}" if row.margin is not None else said
 
 
 def row_figures(
@@ -321,6 +323,7 @@ def row_figures(
     forms: PageForms,
     words: RateWords = PASS_WORDS,
     luck: ChangeLuck | None = None,
+    brief: bool = False,
 ) -> str:
     """The figures a row's reading rests on, as sentences the lead says after its decision, each arm the subject and
     each figure as the matrix's fold prints it: what each arm passed of its trials, then what the interval the row was
@@ -334,6 +337,8 @@ def row_figures(
     :param words: How the row's rate is worded: what each arm did with the trials it counts.
     :param luck: The row's luck, whose likely range is what the change could be where no margin reads the stricter
         interval; None where it holds none.
+    :param brief: Whether the counts and the interval are left to the matrix under the lead, as on a page of several
+        aspects, whose lead already says a sentence a row.
     :return: The sentences.
     """
     unit = "trials" if row.control_trials != row.control_cases or row.arm_trials != row.arm_cases else "cases"
@@ -365,6 +370,8 @@ def row_figures(
                 named="The likely range" if likely is not None else "The interval",
             )
         )
+    if brief:
+        said = []
     if luck is not None and row.reading != "unclear":
         said.insert(0, STRICT_AND_LUCK.format(luck=luck_said(luck.luck)))
     need = row.projection.if_observed if row.projection is not None else None
@@ -407,7 +414,7 @@ def row_sentence(
     :param against: Whether the control is named.
     :param luck: The row's luck, which says a row the strict test left unclear; None where it holds none.
     :param size: The change's size in the page's form (``10 points``), said before what it comes to by luck where the
-        page's lead states it, the figure left to the lead's next words; None where the reader has the figure beside the words.
+        page's lead states it, the figure and the margin left to the lead's next words; None where the reader has the figure beside the words.
     :return: The clause, with no closing stop.
     """
     if luck is not None and row.reading == "unclear":
@@ -416,7 +423,7 @@ def row_sentence(
         else:
             way = f"{size} {'higher' if row.change > 0 else 'lower'} than"
             said = f"{row.arm_label} is {way if row.change else 'level with'} {control}, {luck.said}"
-        return said if row.margin is None else f"{said}; {_MARGIN_UNCLEAR}"
+        return said if row.margin is None or size is not None else f"{said}; {MARGIN_UNCLEAR}"
     if _undecided(row):
         return left_undecided([row.arm_label], control)
     interval, _ = _shown_interval(row)

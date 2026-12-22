@@ -148,14 +148,14 @@ LUCK_ANCHOR = "how-to-read-luck"
 
 def luck_blocks(bundles: Sequence[AnalysisContextBundle], *, section: Literal["header", "answer"]) -> list[ReportBlock]:
     """The one line that explains the luck figure and its bands, near the top of the page; nothing where no comparison
-    of the page's evidence holds one.
+    the page lays out holds one (one under the case floor states no change).
 
     :param bundles: The evidence the page reads.
     :param section: Where the page's lead is, which the line follows.
     :return: The line, or nothing.
     """
     held = any(
-        comparison_change(bundle, comparison) is not None
+        PageForms.small_n(comparison) is None and comparison_change(bundle, comparison) is not None
         for bundle in bundles
         for family in bundle.multiple_comparisons.stated_families()
         for comparison in family.comparisons

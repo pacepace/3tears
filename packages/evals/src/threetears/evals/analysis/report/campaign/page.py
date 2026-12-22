@@ -55,6 +55,7 @@ from threetears.evals.analysis.report.campaign.provenance import (
     question_blocks,
 )
 from threetears.evals.analysis.report.campaign.scorecard import (
+    MARGIN_UNCLEAR,
     aspect_shows,
     bar_blocks,
     change_size,
@@ -481,18 +482,21 @@ def _lead_blocks(
                 decision = f"{words.heading}{on}: {said}{'' if row.confirmatory or not asked else ', a lead'}"
                 # The decision is what the page sets in bold; the figure it is read from follows it, regular.
                 by_figure = luck is not None and row.reading == "unclear"
+                against = f"; {MARGIN_UNCLEAR}" if by_figure and row.margin is not None else ""
                 closed = (
-                    f"{decision}: luck alone would do this {luck_said(luck.luck)}."
+                    f"{decision}: luck alone would do this {luck_said(luck.luck)}{against}."
                     if by_figure and luck
                     else f"{decision}."
                 )
-                # With several aspects a sentence each is already long, and the matrix under it holds each row's counts
-                # and range: a row said with its size and its luck says no more here.
-                sentences.append(
-                    closed
-                    if several and by_figure
-                    else f"{closed} {row_figures(row, readings.control_label, forms=forms, words=words, luck=luck)}"
+                figures_said = row_figures(
+                    row,
+                    readings.control_label,
+                    forms=forms,
+                    words=words,
+                    luck=luck,
+                    brief=several and luck is not None,
                 )
+                sentences.append(f"{closed} {figures_said}".rstrip())
                 decisions.append(decision)
         elif paired := pairs_words(readings, aspect.label, marked=asked):
             undecided = undecided or reads_undecided(readings, aspect.label)

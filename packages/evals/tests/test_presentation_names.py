@@ -292,7 +292,7 @@ def test_every_glossary_term_on_a_page_is_linked_at_its_first_use(rungs: dict[st
     assert [term for term, use in uses.items() if use == "bare"] == []
     # The terms the page itself uses in prose, the undecided reading among them, are linked where first read.
     if name == "rung3":
-        for term in ("interval", "margin", "cannot tell apart", "guardrail"):
+        for term in ("interval", "margin", "luck", "guardrail"):
             assert uses.get(term) == "linked", (term, uses.get(term))
 
 
@@ -314,7 +314,7 @@ def test_the_lead_links_the_graded_evidence_and_the_verdict_header_links_verdict
     graded = html.escape(GLOSSARY["evidence"])
     assert re.search(rf'<a href="#[^"]*" title="{re.escape(graded)}">evidence</a>', lead), lead
     headers = re.findall(r"<th[^>]*>(.*?)</th>", page, flags=re.DOTALL)
-    verdicts = [cell for cell in headers if re.sub(r"<[^>]+>", "", cell).strip() == "Verdict"]
+    verdicts = [cell for cell in headers if re.sub(r"<[^>]+>", "", cell).strip() in ("Verdict", "So")]
     assert verdicts and all(f'title="{html.escape(GLOSSARY["verdict"])}"' in cell for cell in verdicts)
 
 
