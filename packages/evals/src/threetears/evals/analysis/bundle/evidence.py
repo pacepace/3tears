@@ -693,6 +693,7 @@ _RUN_NOT: Final[Mapping[str, str]] = {
     "package_version": "the build that launched it: a build is not evidence",
     "package_rev": "the build that launched it: a build is not evidence",
     "progress": "a counter written while the run is in flight; what it delivered is completeness",
+    "results_priced": "a launch pricer's index of the results' own costs, which are evidence where they are stored",
     "archived": "stated by membership: an archived member is listed by id and none of its fields is read",
     "labels": "curation: a label moves no key and no fingerprint (#648)",
     "spend_mode": "what the launch spent for: a budget's bookkeeping, which moves no measurement",

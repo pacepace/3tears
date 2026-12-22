@@ -81,6 +81,7 @@ from threetears.evals.run.witnessed import WitnessedJudging, record_witnessed_ce
 from threetears.evals.schema.completion import BoundCompletionClient, CompletionClient, CompletionProtocolDefect
 from threetears.evals.schema.job_lease import JobLease
 from threetears.evals.schema import (
+    QUERY_UNIT,
     TEXT_MAP_PIECES,
     ClaimUnitWeb,
     Segment,
@@ -512,6 +513,14 @@ async def test_searches_are_billed_to_the_judge_role_in_a_row_of_their_own_per_q
     assert not [row for row in result.usage if row.role == "external"], "a search is judging, never production spend"
     (calls,) = [row for row in result.usage if row.role == "judge" and row.provider is None]
     assert calls.call_count == 4
+
+
+async def test_a_host_counts_a_ports_searches_by_the_unit_the_schema_names() -> None:
+    result, _ = await _cell(_FakeWebJudge(), _FakeWebSearch())
+
+    searched = [row for row in result.usage if row.role == "judge" and row.provider_unit == QUERY_UNIT]
+    assert [(row.provider, row.provider_units) for row in searched] == [(_PORT, 1)]
+    assert QUERY_UNIT == "query", "stored rows name it, so a rename leaves every search already counted behind"
 
 
 async def test_a_cache_hit_beside_a_live_search_at_a_rate_of_nothing_is_a_call_of_no_query_unit() -> None:
