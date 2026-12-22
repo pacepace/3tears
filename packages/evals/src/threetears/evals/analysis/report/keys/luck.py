@@ -17,9 +17,10 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
-from threetears.evals.analysis.report.keys.vocabulary import _control, lead_aspect, on_lead_aspect
+from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
 from threetears.evals.analysis.report.luck_words import UNDECIDED_NO_LUCK, WITHIN_MARGIN, luck_verdict
 from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput
+from threetears.evals.analysis.report_margins import lead_aspect
 
 __all__ = [
     "ChangeLuck",

@@ -23,7 +23,7 @@ import pytest
 
 from packages.evals.tests.fixtures.report_inputs.dataset import report_input_of
 from threetears.evals.analysis.errors import UnresolvableReference
-from threetears.evals.analysis.report.block_spec import PlannedChart, block_look, complete_chart
+from threetears.evals.analysis.report.block_spec import block_look, complete_chart
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.report.chart_svg import chart_drawing
 from threetears.evals.analysis.report.charts import BarsChart, DotIntervalChart, ForestChart, GateMatrixChart
@@ -36,7 +36,7 @@ from threetears.evals.analysis.report.parts.model import PageChart
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.analysis.report.words import written_reason
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.kernel.chart_query import ChartQuery
+from threetears.evals.kernel.chart_query import PlannedChart
 
 _QWEN, _OTHER, _CONTROL = "qwen3.8-flash", "1017", "September"
 _CHARACTER, _COST = "persona.holds_character", "production_replicating_cost"
@@ -56,12 +56,14 @@ def _held(lucks: Mapping[tuple[str, str], float | None], **changed: Any) -> Repo
 
 def _drawn(held: ReportInput, kind: str, **query: Any) -> PageChart:
     asked = {"aspect": "", "measures": [], "arms": [], "strata": [], "limit": 0, "transform": "none"}
-    chart = PlannedChart(
-        kind=kind,
-        title="",
-        query=ChartQuery.model_validate({**asked, "small_multiples_by": "none", **query}),
-        reference=[],
-        emphasis="",
+    chart = PlannedChart.model_validate(
+        {
+            "kind": kind,
+            "title": "",
+            "query": {**asked, "small_multiples_by": "none", **query},
+            "reference": [],
+            "emphasis": "",
+        }
     )
     forms = PageForms.of(held)
     spec, faults = complete_chart(chart, held, "block", forms=forms)
@@ -76,7 +78,7 @@ def _rows(drawn: PageChart) -> dict[str, Any]:
     assert isinstance(data, ForestChart | BarsChart | DotIntervalChart)
     rows = data.rows if data.rows is not None else [row for panel in data.panels or [] for row in panel.rows or []]
     assert rows
-    return {row.id: row for row in rows}
+    return {row.id or "": row for row in rows}
 
 
 def _said(text: str, held: ReportInput) -> str:
@@ -181,7 +183,7 @@ def test_a_change_charts_rows_say_their_luck_and_weigh_by_its_band(kind: str) ->
 def test_a_change_charts_values_table_prints_luck_and_verdict_in_columns_of_their_own(kind: str) -> None:
     drawn = _drawn(_held(_LUCKS), kind, source="contrasts", measures=[_CHARACTER])
     assert isinstance(drawn.chart, ChartBlock) and drawn.chart.data is not None
-    heads, body = drawn.chart.data.table([], "pts")
+    heads, body = drawn.chart.values_table()
 
     assert heads[-2:] == [LUCK_HEADER, SO_HEADER], heads
     assert [row[-2:] for row in body] == [

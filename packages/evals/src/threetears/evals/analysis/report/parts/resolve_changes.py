@@ -164,7 +164,7 @@ from threetears.evals.analysis.report.keys.luck import (
 )
 from threetears.evals.analysis.report.keys.resolve import figure_unit
 from threetears.evals.analysis.report.keys.separation import correction_words, pairing_contrast
-from threetears.evals.analysis.report.keys.vocabulary import lead_aspect, looks_of
+from threetears.evals.analysis.report.keys.vocabulary import looks_of
 from threetears.evals.analysis.report_input import (
     Contrast,
     ContrastFamily,
@@ -174,7 +174,7 @@ from threetears.evals.analysis.report_input import (
     Stratum,
     Task,
 )
-from threetears.evals.analysis.report_margins import aspect_board
+from threetears.evals.analysis.report_margins import aspect_board, lead_aspect
 from threetears.evals.analysis.report.rows import OVERALL, lever_arms, lever_place, query_aspect, query_rows
 from threetears.evals.analysis.style import lever_reader_name
 
