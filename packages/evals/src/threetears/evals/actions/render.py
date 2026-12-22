@@ -920,6 +920,7 @@ def render_job_status(status: JobStatus) -> str:
         lines.append(f"detail: {status.detail}")
     if status.cancel_requested_at is not None and not status.done:
         lines.append(f"cancel asked: {status.cancel_requested_at}, still stopping")
+    lines += [f"refused: {why}" for why in status.refusals]
     lines += [f"fault: {fault}" for fault in status.faults]
     if status.refusal is not None:
         lines.append(f"refusal: {status.refusal.kind} ({status.refusal.status})")

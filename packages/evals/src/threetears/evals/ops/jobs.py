@@ -251,6 +251,15 @@ class JobStatus(EvalBaseModel):
             "job read lost still says why its holder stopped. Empty when there were none."
         ),
     )
+    refusals: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Why a generation's report was refused, each reason as the check that refused it worded it, in order: what "
+            "its writer left wrong in the report it submitted last. Not `faults`, which are the job's lease's. Left out "
+            "when there were none, and for every other kind of job."
+        ),
+    )
     cancel_requested_at: str | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -444,6 +453,8 @@ def _attempt_status(job_id: str, attempt: EvalAnalysisAttempt) -> JobStatus:
         analysis_id=attempt.analysis_id,
         detail=attempt.lost.cause if attempt.lost is not None else (attempt.error if state != "running" else None),
         faults=list(attempt.faults),
+        # A stored report's attempt may keep refusals its writer went on to mend; they are not why it ended.
+        refusals=list(attempt.refusals) if state != "completed" else [],
         cancel_requested_at=attempt.cancel_requested_at,
         refusal=attempt.refusal,
     )
