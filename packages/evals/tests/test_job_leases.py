@@ -65,7 +65,14 @@ from threetears.evals.ops import LaunchArguments, SweepArguments, sweep_launch
 from threetears.evals.ops.jobs import generation_key
 from threetears.evals.ops import sweeps
 from threetears.evals.run import EvalJobManager, LaunchGroup, start_run, sweep_abandoned_runs
-from threetears.evals.schema import EvalResult, EvalRun, JobLease, StoreConflict
+from threetears.evals.schema import (
+    DEFAULT_JOB_LEASE_S,
+    JOB_LEASE_RENEWAL_FRACTION,
+    EvalResult,
+    EvalRun,
+    JobLease,
+    StoreConflict,
+)
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import make_eval_run
 from packages.evals.tests.fixtures.toyhost.kind import TOY_SCRIPTS, ScriptedExtractionClient
@@ -80,13 +87,14 @@ from packages.evals.tests.ops_support import (
     settled,
 )
 from packages.evals.tests.lease_support import (
-    LIVE_HOLDER_LEASE_S,
     T0,
     ClockedStore,
     DrivenClock,
+    driven_leases,
     held_extraction,
     launched_run,
     other_process,
+    renewed_at,
     style_sweep,
     supplied_ids,
     until,
@@ -99,6 +107,9 @@ STYLES = ("terse", "standard", "verbose")
 
 #: The cause a record whose process shut down reads lost with.
 _SHUTDOWN = "process shut down"
+
+#: How often a host's jobs renew their leases, on the lease a host keeps unless told otherwise.
+_HOST_EVERY_S = DEFAULT_JOB_LEASE_S * JOB_LEASE_RENEWAL_FRACTION
 
 
 class ZonelessClockStore(InMemoryDocumentStore):
@@ -169,11 +180,15 @@ def _heard(host: OpsHost) -> tuple[OpsHost, _Heard]:
 # =============================================================================
 
 
-async def test_a_generation_another_process_runs_reads_running_and_is_cancelled_from_there() -> None:
+async def test_a_generation_another_process_runs_reads_running_and_is_cancelled_from_there(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     gate = asyncio.Event()
-    # The store's clock held still and a lease a stall cannot outlast: the holder stays live by every count while the
-    # other process acts, so a `lost` read here could only be the other process ending the job itself.
-    holder = off_loop(ops_fixture, gate=gate, store=ClockedStore(), job_lease_s=LIVE_HOLDER_LEASE_S)
+    # Time is the test's, so the holder stays live by every count while the other process acts: a `lost` read here could
+    # only be the other process ending the job itself.
+    store = ClockedStore()
+    clock = driven_leases(monkeypatch, store)
+    holder = off_loop(ops_fixture, gate=gate, store=store)
     elsewhere = other_process(holder.host)
     (job,) = (await generate(holder.host, holder.campaign.id, TOYHOST_SCOPE)).jobs
     await asyncio.sleep(0)
@@ -182,9 +197,9 @@ async def test_a_generation_another_process_runs_reads_running_and_is_cancelled_
     assert (polled.state, polled.done) == ("running", False), "the other process reads the holder's live job"
 
     asked = await job_cancel(elsewhere, job.job_id, TOYHOST_SCOPE, reason="stop it from over here")
-    # request-then-converge: the holder ends it at its next renewal, which may come before job_cancel's own read-back
-    # on a loaded machine; what the other process may never do is end it itself
-    assert asked.state in ("running", "cancelled"), f"the other process's cancel reads {asked.state!r}"
+    # request-then-converge: the holder ends it at its next renewal, and the other process never ends it itself
+    assert asked.state == "running", f"the other process's cancel reads {asked.state!r}"
+    clock.advance_to(_HOST_EVERY_S)
     ended = await settled(elsewhere, job.job_id)
 
     assert (ended.state, ended.status) == ("cancelled", "cancelled")
@@ -197,7 +212,9 @@ async def test_a_run_another_process_runs_is_cancelled_from_there_with_its_reaso
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     held_extraction(monkeypatch)
-    holder = off_loop(ops_fixture, job_lease_s=0.3)
+    store = ClockedStore()
+    clock = driven_leases(monkeypatch, store)
+    holder = off_loop(ops_fixture, store=store)
     elsewhere = other_process(holder.host)
     run_id = await _running_run(holder.host)
 
@@ -205,9 +222,11 @@ async def test_a_run_another_process_runs_is_cancelled_from_there_with_its_reaso
     # The first cancel, heard at the holder's next renewal, lets the cells in flight finish: held, they keep the run
     # running. The second, a later request on the record, is heard too and cuts them.
     await job_cancel(elsewhere, run_job_id(run_id), TOYHOST_SCOPE, reason="wrong template")
-    await asyncio.sleep(0.3)
+    await renewed_at(clock, _HOST_EVERY_S)
+    assert holder.host.launch.job_leases.delivered(run_id) is not None, "the holder heard it"
     assert (await job_poll(elsewhere, run_job_id(run_id), TOYHOST_SCOPE)).state == "running", "the first drains"
     await job_cancel(elsewhere, run_job_id(run_id), TOYHOST_SCOPE, reason="wrong template")
+    clock.advance_to(2 * _HOST_EVERY_S)
     ended = await settled(elsewhere, run_job_id(run_id))
 
     assert (ended.state, ended.status) == ("cancelled", "cancelled")
@@ -332,15 +351,20 @@ async def test_a_withdrawal_that_fails_is_not_reported_as_done(caplog: pytest.Lo
     assert f"analysis '{left.id}' may still be stored" in stopped[0]
 
 
-async def test_a_holder_whose_own_lease_lapsed_writes_itself_lost_at_renewal_and_stops() -> None:
+async def test_a_holder_whose_own_lease_lapsed_writes_itself_lost_at_renewal_and_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     gate = asyncio.Event()
     store = ClockedStore()
-    holder = off_loop(ops_fixture, gate=gate, store=store, job_lease_s=0.3)
+    clock = driven_leases(monkeypatch)  # the store's time is set by hand: it runs ahead of the holder's
+    holder = off_loop(ops_fixture, gate=gate, store=store)
     (job,) = (await generate(holder.host, holder.campaign.id, TOYHOST_SCOPE)).jobs
     attempt_id = job.job_id.rsplit(":", 1)[1]
     await asyncio.sleep(0)
 
-    store.at = T0 + timedelta(seconds=30)  # the process stalled past its lease
+    await clock.waits()
+    store.at = T0 + timedelta(seconds=DEFAULT_JOB_LEASE_S)  # its lease has run out by the store's time
+    clock.advance_to(_HOST_EVERY_S)
     await until(lambda: not holder.host.launch.job_manager.is_task_active(attempt_id))
 
     attempt = off_loop(_attempt, holder.host, job.job_id)
@@ -546,38 +570,50 @@ async def test_a_run_whose_renewals_fail_for_a_whole_lease_is_stopped_and_writes
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     gate = held_extraction(monkeypatch)
-    # Only the run's lease is refused: its launch keeps renewing. Refusing both raced the launch's count against the
-    # run's, and a launch reaching its whole lease a renewal before the run cancelled the run while the run still held
-    # its lease by its own count — so the run rightly wrote its own `cancelled`, and its own expiry went untested.
+    # Only the run's lease is refused: its launch keeps renewing. Refusing both would race the launch's count against the
+    # run's, and a launch expired before its run cancels the run while the run still holds its lease by its own count —
+    # so the run rightly writes its own `cancelled`, and its own expiry goes untested.
     store = RenewalRefusingStore(doc_type="eval_run")
-    holder, heard = _heard(off_loop(ops_fixture, store=store, job_lease_s=0.3).host)
+    clock = driven_leases(monkeypatch)
+    holder, heard = _heard(off_loop(ops_fixture, store=store).host)
     elsewhere = other_process(holder)
     run_id = await _running_run(holder)
     store.refuse_from(T0 + timedelta(seconds=0.1))  # inside the lease by the store's clock, for the whole test
     heard.broadcasts.clear()
 
-    await until(lambda: not holder.launch.job_manager.is_active(run_id), timeout=5)
+    for interval in (1, 2):
+        await renewed_at(clock, interval * _HOST_EVERY_S)
+        assert holder.launch.job_manager.is_active(run_id), "two failed renewals cost it nothing"
+    clock.advance_to(DEFAULT_JOB_LEASE_S)
+    await until(lambda: not holder.launch.job_manager.is_active(run_id))
 
     assert not gate.is_set(), "the holder stopped spending, rather than running on past its lease"
     run = off_loop(_run, holder, run_id)
     assert (run.status, run.lost) == ("running", None), "it wrote no ending of its own: it no longer held the run"
     assert heard.ends == [] and heard.broadcasts == []
     store.refusing = False
-    store.at = T0 + timedelta(seconds=1)
+    store.at = T0 + timedelta(seconds=DEFAULT_JOB_LEASE_S + 1)
     lost = await job_poll(elsewhere, run_job_id(run_id), TOYHOST_SCOPE)
     assert (lost.state, lost.status) == ("lost", "cancelled"), "the next reader writes the loss, as for any lapse"
 
 
-async def test_a_generation_whose_renewals_fail_for_a_whole_lease_is_stopped_before_its_paid_call() -> None:
+async def test_a_generation_whose_renewals_fail_for_a_whole_lease_is_stopped_before_its_paid_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     gate = asyncio.Event()
     store = RenewalRefusingStore()
-    fixture = off_loop(ops_fixture, gate=gate, store=store, job_lease_s=0.3)
+    clock = driven_leases(monkeypatch)
+    fixture = off_loop(ops_fixture, gate=gate, store=store)
     (job,) = (await generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)).jobs
     attempt_id = job.job_id.rsplit(":", 1)[1]
     await asyncio.sleep(0)
     store.refuse_from(T0 + timedelta(seconds=0.1))
 
-    await until(lambda: not fixture.host.launch.job_manager.is_task_active(attempt_id), timeout=5)
+    for interval in (1, 2):
+        await renewed_at(clock, interval * _HOST_EVERY_S)
+        assert fixture.host.launch.job_manager.is_task_active(attempt_id), "two failed renewals cost it nothing"
+    clock.advance_to(DEFAULT_JOB_LEASE_S)
+    await until(lambda: not fixture.host.launch.job_manager.is_task_active(attempt_id))
 
     assert not gate.is_set() and all(not writer.calls for writer in fixture.writers), "no call was paid for"
     attempt = off_loop(_attempt, fixture.host, job.job_id)
@@ -587,24 +623,33 @@ async def test_a_generation_whose_renewals_fail_for_a_whole_lease_is_stopped_bef
     )
     assert off_loop(analyses_list, fixture.host.eval_host, fixture.campaign.id, TOYHOST_SCOPE).analyses == []
     store.refusing = False
-    store.at = T0 + timedelta(seconds=1)
+    store.at = T0 + timedelta(seconds=DEFAULT_JOB_LEASE_S + 1)
     lost = await job_poll(other_process(fixture.host), job.job_id, TOYHOST_SCOPE)
     assert (lost.state, lost.status) == ("lost", "cancelled"), "the next reader writes the loss, as for any lapse"
 
 
-class SlowFaultRenewalRefusingStore(RenewalRefusingStore):
-    """A renewal-refusing store that, while refusing, takes a write adding to a record's faults only after a wait."""
+class HeldFaultRenewalRefusingStore(RenewalRefusingStore):
+    """A renewal-refusing store that, while refusing, holds a write adding to a record's faults until released."""
+
+    def __init__(self) -> None:
+        """Hold fault writes until :attr:`release` is set, noting in :attr:`fault_held` that one is."""
+        super().__init__()
+        self.fault_held = threading.Event()
+        self.release = threading.Event()
 
     def upsert(self, document: dict[str, Any], *, if_match: str | None = None, create_only: bool = False) -> None:
-        """Wait before a write adding a fault while refusing; then write it as the renewal-refusing store does."""
+        """Hold a write adding a fault while refusing; then write it as the renewal-refusing store does."""
         if self.refusing:
             stored = self.get(str(document["id"]), str(document["scope_id"]))
             if stored is not None and stored.get("faults") != document.get("faults"):
-                time.sleep(0.25)  # past the renewer's next wake, one 0.1s interval on; inside the write's 0.3s bound
+                self.fault_held.set()
+                assert self.release.wait(10), "the test never released the fault write"
         super().upsert(document, if_match=if_match, create_only=create_only)
 
 
-async def test_a_job_whose_lease_lapsed_is_stopped_though_the_writes_before_its_stop_outlast_its_renewer() -> None:
+async def test_a_job_whose_lease_lapsed_is_stopped_though_the_writes_before_its_stop_outlast_its_renewer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An expiry lets go of the job's record before it writes why the job stopped, so with nothing else held the
     renewer's next wake finds nothing held — while that write is still running.
 
@@ -613,14 +658,25 @@ async def test_a_job_whose_lease_lapsed_is_stopped_though_the_writes_before_its_
     the job spending past the lease it gave up.
     """
     gate = asyncio.Event()
-    store = SlowFaultRenewalRefusingStore()
-    fixture = off_loop(ops_fixture, gate=gate, store=store, job_lease_s=0.3)
+    store = HeldFaultRenewalRefusingStore()
+    clock = driven_leases(monkeypatch)
+    fixture = off_loop(ops_fixture, gate=gate, store=store)
     (job,) = (await generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)).jobs
     attempt_id = job.job_id.rsplit(":", 1)[1]
     await asyncio.sleep(0)
     store.refuse_from(T0 + timedelta(seconds=0.1))
 
-    await until(lambda: not fixture.host.launch.job_manager.is_task_active(attempt_id), timeout=5)
+    try:
+        for interval in (1, 2):
+            await renewed_at(clock, interval * _HOST_EVERY_S)
+        clock.advance_to(DEFAULT_JOB_LEASE_S)
+        await until(store.fault_held.is_set)
+        clock.advance_to(DEFAULT_JOB_LEASE_S + _HOST_EVERY_S)  # the renewer's next wake: nothing is held any more
+        await asyncio.sleep(0.05)
+        assert fixture.host.launch.job_manager.is_task_active(attempt_id), "the write before its stop is still held"
+    finally:
+        store.release.set()
+    await until(lambda: not fixture.host.launch.job_manager.is_task_active(attempt_id))
 
     assert not gate.is_set() and all(not writer.calls for writer in fixture.writers), "no call was paid for"
 
