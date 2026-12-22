@@ -13,7 +13,9 @@ packages (bumped in lock-step).
 **Added.** `CommitResult.swept`: `True` on a commit the git store's own sweep made (saved edits left idle past
 `safety_idle`), `False` on every commit a caller asked for. A host that meters its users' commits from
 `on_committed` counts an intent once and can now leave the sweep's commit of the same edits out, or count it apart.
-A forwarded commit is always a caller's, so the wire format is unchanged. Nothing for a consumer to do.
+A forwarded commit is always a caller's, so the wire format is unchanged. `GitRepo.sweep()` runs the sweep's pass
+once, now, on the writer, and returns the commits it made: for a host that opened a repository its last writer left
+with saved edits. Nothing for a consumer to do.
 
 ### core: a BigQuery dataset as an L3
 

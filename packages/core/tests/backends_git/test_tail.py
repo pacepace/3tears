@@ -345,14 +345,36 @@ async def test_a_listener_can_tell_the_sweeps_commits_from_an_intents(make_repo:
     repo.on_committed(listen)
     await repo.commit_files({"stories/two/new.md": b"x\n"}, "create")
     await one.save(repo, payload=op("stories/one/scene.md", add="saved"), op_id="a")
-    for _ in range(100):
-        if not repo.pending_paths():
+    for _ in range(100):  # listeners hear of a commit after its tail is cleared, so wait for the hearing
+        if len(heard) == 2:
             break
         await asyncio.sleep(0.05)
     assert [(result.paths, result.swept) for result in heard] == [
         (("stories/two/new.md",), False),
         (("stories/one/scene.md",), True),
     ]
+
+
+async def test_sweep_commits_idle_saved_edits_now_and_says_what_it_made(make_repo: Any, git_cli: Any) -> None:
+    """Flips if a host that opened a repository with saved edits must wait for the sweep loop, or must commit them
+    itself (as no sweep commit: unmetered apart, and no stale-hand-edit warning)."""
+    repo = await seeded(make_repo, git_cli, safety_idle=timedelta(0), sweep_interval=timedelta(hours=1))
+    one = tail(MemoryLog())
+    await repo.add_tail(one)
+    heard: list[CommitResult] = []
+
+    async def listen(result: CommitResult) -> None:
+        heard.append(result)
+
+    repo.on_committed(listen)
+    await one.save(repo, payload=op("stories/one/scene.md", add="saved"), op_id="a")
+
+    made = await repo.sweep()
+
+    assert [(result.paths, result.swept) for result in made] == [(("stories/one/scene.md",), True)]
+    assert heard == made
+    assert repo.pending_paths() == set()
+    assert await repo.sweep() == []  # nothing left to commit
 
 
 async def test_a_save_needs_the_folders_tail(make_repo: Any, git_cli: Any) -> None:

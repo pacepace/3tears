@@ -2595,22 +2595,39 @@ class GitRepo:
             await self.sync()
 
     async def _sweep(self) -> None:
-        """commit saved edits whose folder had no commit for ``safety_idle``, and warn about hand edits left
-        uncommitted that long, on the writer.
+        """the sweep loop's pass (:meth:`sweep`, its commits unused).
 
         :return: None
         :rtype: None
         """
+        await self.sweep()
+
+    async def sweep(self) -> list[CommitResult]:
+        """commit saved edits whose folder had no commit for ``safety_idle``, and warn about hand edits left
+        uncommitted that long, on the writer; elsewhere nothing. What the sweep loop runs every
+        ``sweep_interval``, run once now: for a host that opened a repository its last writer left with saved
+        edits, so they are committed as the sweep commits them (``swept``, told to every commit listener)
+        without waiting for the loop. A folder whose commit fails is logged and left for the next pass.
+
+        :return: the commits it made, each ``swept``
+        :rtype: list[CommitResult]
+        """
+        made: list[CommitResult] = []
         if not self.is_writer:
-            return
+            return made
         for scope in list(self._tails):
             try:
-                await self._commit_intent_local(scope, _SAFETY_MESSAGE, None, self.config.safety_idle, swept=True)
+                result = await self._commit_intent_local(
+                    scope, _SAFETY_MESSAGE, None, self.config.safety_idle, swept=True
+                )
             except (GitStoreError, GitError) as exc:
                 log.warning(
                     "git_store.safety_commit.failed: saved edits could not be committed; the next sweep tries again",
                     extra={"extra_data": {**self._log, "scope": scope, "error": f"{type(exc).__name__}: {exc}"}},
                 )
+            else:
+                if result.sha is not None:
+                    made.append(result)
         dirty = await asyncio.to_thread(self._dirty_files)
         cutoff = datetime.now(UTC) - self.config.safety_idle
         stale = [item.path for item in dirty if item.since is None or item.since < cutoff]
@@ -2619,6 +2636,7 @@ class GitRepo:
                 "git_store.dirty: hand edits have sat uncommitted past the idle window; commit them",
                 extra={"extra_data": {**self._log, "files": len(stale), "paths": stale[:_DIRTY_LOG_LIMIT]}},
             )
+        return made
 
     def _dirty_files(self) -> list[DirtyFile]:
         """every hand edit in the working tree, with when it was made. BLOCKING.
