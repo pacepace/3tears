@@ -274,6 +274,100 @@ def test_the_identity_names_the_model_and_moves_with_how_the_list_is_made() -> N
     assert len(others) == 4
 
 
+@pytest.mark.parametrize(
+    ("fields", "digest"), [(("country",), "23943db12fcd"), ((), "9c1bf2b925e2")], ids=["a field", "no field"]
+)
+def test_an_extractor_marking_nothing_declined_keeps_the_identity_it_had_before_marking(
+    fields: tuple[str, ...], digest: str
+) -> None:
+    """The digest covers both prompts and the reply schema, so one pinned value holds the prompt, the schema and the
+    identity of every set already listed: a moved one would stop new sets pooling with the old."""
+    extractor = _extractor(_FakeScriptedClient([]), fields=fields)
+
+    assert extractor.identity == f"{_MODEL}|extract:{digest}"
+
+
+def _marking(client: _FakeScriptedClient) -> EntityExtractor:
+    return EntityExtractor(
+        client=cast("CompletionClient", client), entity_kind="cities", fields=("country",), mark_declined=True
+    )
+
+
+def _marked(name: str, declined: bool) -> dict[str, Any]:
+    return {"name": name, "fields": {"country": None}, "declined": declined}
+
+
+async def test_an_extractor_marking_declined_entities_asks_for_the_mark_and_lists_each_with_it() -> None:
+    client = _FakeScriptedClient([_listing(_marked("Lisbon", False), _marked("Porto", True))])
+    extractor = _marking(client)
+
+    named = await extractor.extract("Go to Lisbon; skip Porto.", ledger=RoleUsageLedger(role="judge"))
+
+    assert named == (NamedEntity(name="Lisbon"), NamedEntity(name="Porto", declined=True))
+    (call,) = client.calls
+    entity = call["response_format"]["json_schema"]["schema"]["properties"]["entities"]["items"]
+    assert entity["required"] == ["name", "fields", "declined"]
+    assert entity["properties"]["declined"] == {"type": "boolean"}
+    assert "declined" in call["system"]
+    assert extractor.identity != _extractor(client).identity, "sets listed with the mark never pool with sets without"
+
+
+@pytest.mark.parametrize(
+    "unmarked",
+    [
+        {"name": "Lisbon", "fields": {"country": None}},
+        {"name": "Lisbon", "fields": {"country": None}, "declined": "no"},
+    ],
+    ids=["no mark", "a mark that is no boolean"],
+)
+async def test_a_reply_with_no_usable_mark_is_asked_again(unmarked: dict[str, Any]) -> None:
+    client = _FakeScriptedClient([_listing(unmarked), _listing(_marked("Lisbon", False))])
+
+    named = await _marking(client).extract(_TEXT, ledger=RoleUsageLedger(role="judge"))
+
+    assert named == (NamedEntity(name="Lisbon"),) and len(client.calls) == 2
+
+
+async def test_a_declined_entity_is_named_on_the_grade_and_credited_nowhere() -> None:
+    """Lisbon is offered once and declined under an alias, which credits it once; Seville is declined, so it is
+    neither found nor among the picks; the marked and unmarked graders state two formulas."""
+    key = ReferenceKey.model_validate(
+        {"core": [{"name": "Seville"}], "acceptable": [{"name": "Lisbon", "aliases": ["Lisboa"]}]}
+    )
+    client = _FakeScriptedClient(
+        [
+            _listing(
+                _marked("Lisbon", False),
+                _marked("Seville", True),
+                _marked("Porto", True),
+                _marked("porto", True),
+                _marked("Granada", False),
+                _marked("granada", True),
+            )
+        ]
+    )
+    grader = SetGrader("picks", reader_label="Picks", extractor=_marking(client))
+
+    grade = await grader.grade_text(_TEXT, key, ledger=RoleUsageLedger(role="judge"))
+
+    assert (grade.found, grade.core_missed, grade.unverified_names) == (("Lisbon",), ("Seville",), ("Granada",))
+    assert (grade.named, grade.verified) == (2, 1)
+    assert grade.declined_names == ("Seville", "Porto"), "each once, and never one the text also offers"
+    assert {descriptor.formula for descriptor in grader.descriptors()} == {grade.formula}
+    unmarked = SetGrader("picks", reader_label="Picks", extractor=_extractor(client))
+    assert grade.formula != unmarked.formula
+
+
+async def test_a_grade_with_nothing_declined_stores_no_declined_names() -> None:
+    client = _FakeScriptedClient([_listing({"name": "Lisbon"})])
+    grader = SetGrader("picks", reader_label="Picks", extractor=_extractor(client, fields=()))
+    key = ReferenceKey.model_validate({"core": [{"name": "Lisbon"}]})
+
+    grade = await grader.grade_text(_TEXT, key, ledger=RoleUsageLedger(role="judge"))
+
+    assert "declined_names" not in grade.model_dump(mode="json")
+
+
 def test_a_failed_extraction_is_a_fault_of_the_rig() -> None:
     assert issubclass(EntityExtractionFailed, ApparatusError)
 

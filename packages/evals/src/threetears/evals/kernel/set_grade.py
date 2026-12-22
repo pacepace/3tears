@@ -17,6 +17,11 @@ records which written name earned which key entity and why, and :attr:`SetGrade.
 matcher refused and why, apart from the names the key does not hold (:attr:`SetGrade.unlisted_names`). A refusal is
 still an unverified pick, so no count, reading or measure definition depends on whether a matcher gives reasons.
 
+**A declined name is no pick.** An entity the output named only to decline it (:attr:`NamedEntity.declined`, which an
+:class:`~threetears.evals.kernel.entity_extraction.EntityExtractor` built with ``mark_declined`` sets) is listed in
+:attr:`SetGrade.declined_names`, never matched, and in no count: it earns no recall and is neither verified nor
+unverified. A name the output offers too is a pick, as any other.
+
 **Matching is the host's to replace.** :class:`FoldingMatcher` is the default: a name or alias equal after
 :func:`~threetears.evals.schema.reference.fold_name` (Unicode NFKC, case folded, whitespace runs as one space). It
 uses no word list and strips no accent, since both are language-specific. A host with its own normaliser plugs it in
@@ -110,6 +115,13 @@ class NamedEntity(EvalBaseModel):
         default_factory=dict,
         description="Other values the output gave for the entity, by field name. A matcher may read them; the default "
         "reads none.",
+    )
+    declined: bool = Field(
+        default=False,
+        # Written only when true, so an entity not marked reads as it did before the mark.
+        exclude_if=lambda declined: not declined,
+        description="Whether the output named the entity only to decline it: a grade lists it apart and credits nothing "
+        "for it.",
     )
 
 
@@ -272,6 +284,13 @@ class SetGrade(EvalBaseModel):
         default=(),
         description="The unverified picks the matcher refused, and why, in the output's order: each one of "
         "`unverified_names`, and still counted as unverified.",
+    )
+    declined_names: tuple[str, ...] = Field(
+        default=(),
+        # Written only when some name was declined, so a grade with none is the document it was before the field.
+        exclude_if=lambda names: not names,
+        description="The entities the output named only to decline, once each as first written: no picks, so in no "
+        "count, and never matched. A name the output also offers is not among them.",
     )
 
     @model_validator(mode="after")
@@ -483,7 +502,8 @@ class SetGrader:
     def grade(self, named: Sequence[NamedEntity], key: ReferenceKey) -> SetGrade:
         """Grade a structured set, the entities a host built from the output, against a case's key, in both directions.
 
-        Every named entity is matched, so a host matcher sees each spelling and its fields. One the matcher finds is
+        Every named entity not marked declined is matched, so a host matcher sees each spelling and its fields; a
+        declined one is listed on the grade and counts nowhere. One the matcher finds is
         verified and the key entity it names is found, and every spelling found as the same key entity is one pick: a
         name repeated or written two ways does not count twice. One it does not find is unverified, and unmatched
         names whose folded names are equal are one pick, the first spelling kept.
@@ -529,7 +549,13 @@ class SetGrader:
         unmatched: set[str] = set()
         unverified: list[str] = []
         refusals: list[SetRefusal] = []
+        offered = [entity for entity in named if not entity.declined]
+        offered_names = {fold_name(entity.name) for entity in offered}
+        declined: dict[str, str] = {}
         for entity in named:
+            if entity.declined and (said := fold_name(entity.name)) not in offered_names:
+                declined.setdefault(said, entity.name)
+        for entity in offered:
             outcome = self._matcher.match(entity, key)
             if outcome is None or isinstance(outcome, MatchRefusal):
                 said = fold_name(entity.name)
@@ -560,6 +586,7 @@ class SetGrader:
             unverified_names=tuple(unverified),
             credits=tuple(SetCredit(written=written, entity=hit, reason=reason) for written, hit, reason in credits),
             refusals=tuple(refusals),
+            declined_names=tuple(declined.values()),
         )
 
 
