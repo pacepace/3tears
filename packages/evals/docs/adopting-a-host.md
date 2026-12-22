@@ -2507,7 +2507,7 @@ anything you author. `create_template`, `seed_eval_definitions` and an `update_t
 refuse a dimension that declares neither, naming every one at once; a `"configured"` one needs its config active
 (the seed counts a config the same corpus seeds), and a `"builtin"` one must have none. Every launch checks the same
 before any spend, so a template stored before the declaration existed is refused until `update_template` declares
-its dimensions, and a configured dimension whose config was archived since is refused rather than scored by the
+its dimensions (in place, whatever runs it has), and a configured dimension whose config was archived since is refused rather than scored by the
 engine's prompt. A quick-path `Judge` declares its own dimensions, so an `Eval` that grades with one states
 nothing.
 
@@ -2633,7 +2633,9 @@ between the seed's read and its write can be lost, the same race two `update_tem
 boot that fills these names through `update_template` can be dropped; `update_template` stays the seam for an
 operator's own names, which the seed then leaves alone, and for archiving a template outright: the courier host's
 operator steps ([`tests/fixtures/courierhost/`](../tests/fixtures/courierhost/__init__.py), section 8) rename a
-stratum that already has a name and retire a scenario through it. Archiving a template this way, like renaming
+stratum that already has a name and retire a scenario through it. It is not the way to change what a template
+measures (its intent, rubric, goal checks, world seed, kind spec and the like): once a run has used the template it
+refuses that edit, so change your corpus and reset the template, or create a new one. Archiving a template this way, like renaming
 a stratum, leaves its `updated_at` where it was, so every run launched before it can still be re-judged, its run summary
 keeps the template's intent and its judges' criteria still read.
 `reset_definitions` runs the same pass after its writes, on
