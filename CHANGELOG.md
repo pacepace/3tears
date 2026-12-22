@@ -30,21 +30,28 @@ Sonnet 5.5 and 5.6 tool turn fail.
   daily. The Models API's `max_tokens` is now read as the model's `max_output_tokens`.
 - models: a Claude model built with no `max_tokens` takes the model's published or learned output cap instead of
   `ChatAnthropic`'s 4,096 fallback, at build time and at each request once the cap is known.
-- models: the static Anthropic rows no longer state `accepts_temperature`, `reasoning_*` or `structured_output`;
-  prices and context windows stay.
-- models: an OpenAI model built with no HTTP client gets an `httpx` client with the negotiation's auth flow and the
-  SDK's timeout and limits, shared per endpoint, in place of LangChain's (LangChain's TCP keepalive socket options
-  are not applied). A caller's
-  own `httpx` client gains the flow unless it carries an auth of its own; an `httpx2` client is sent as built.
+- models: no static row states `accepts_temperature`, `reasoning_*` or `structured_output` any more (the Anthropic,
+  OpenAI and OpenRouter rows all carried some); prices, context windows and the other facts stay.
+- models: an OpenAI model built with no HTTP client gets an `httpx` client with the negotiation's auth flow in place
+  of LangChain's, shared per endpoint: the SDK's timeout and limits, and LangChain's TCP keepalive socket options
+  by its own rule (the `LANGCHAIN_OPENAI_TCP_*` variables, `http_socket_options` verbatim, none where a proxy is
+  configured in the environment).
 - evals: the per-model facts table (`_DECLARED_FACTS`) is gone. The client reads the process's request facts, so a
   tool turn refuses a setting before sending it only when the provider published or answered that the model takes
   none. `threetears.evals.negotiation` keeps its names; `SettingFacts`, `SettingRefusal` and `RefusedSetting` grew.
 - The Claude CLI subscription route builds its own requests and is not negotiated.
 
-**Consumer note.** A host calls `threetears.models.load_published_request_facts("anthropic", api_key=key)` (and
-`"openrouter"`) at startup and daily, so the first request to a model is already sent right. A host that matched
-exhaustively on `RefusedSetting` handles `tool_choice`, `parameter` and `thinking_binding`. A host that relied on a
-Claude row's static `accepts_temperature=False` reads `request_facts` instead.
+**Consumer note.** What a host must do:
+
+- Call `threetears.models.load_published_request_facts("anthropic", api_key=key)` and
+  `load_published_request_facts("openrouter")` at startup and again daily. Without it the first request to each
+  model is sent as asked and corrected only by the provider's refusal.
+- Read `threetears.models.request_facts(provider, model)` before forcing a tool call: when `forced_tool_choice` is
+  `False` the model takes none, and a forced call is sent as `auto`.
+- Know what is sent unnegotiated: an OpenAI model's own `http_client` / `http_async_client` that is an `httpx2`
+  client or carries an auth of its own, and every Claude CLI subscription model.
+- A match over `RefusedSetting` handles `tool_choice`, `parameter` and `thinking_binding`. Code that read a static
+  row's `accepts_temperature`, `reasoning_*` or `structured_output` reads `request_facts` instead.
 
 ## v0.100.1 -- 2026-12-20
 

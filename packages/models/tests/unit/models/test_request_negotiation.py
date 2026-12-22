@@ -8,6 +8,8 @@ name, so the only way a test passes is the negotiation reading the provider's ow
 from __future__ import annotations
 
 import json
+import socket
+import sys
 from collections.abc import Callable, Iterator
 from typing import Any, Final
 from uuid import uuid4
@@ -307,3 +309,57 @@ async def test_an_openai_model_built_with_no_client_is_negotiated_too(model_id: 
 
     refused, served = provider.bodies
     assert refused["seed"] == 7 and "seed" not in served
+
+
+#: LangChain's keepalive profile for its default OpenAI clients on Linux (langchain-openai 1.6): SO_KEEPALIVE, then
+#: TCP_KEEPIDLE 60 s, TCP_KEEPINTVL 10 s, TCP_KEEPCNT 3 and TCP_USER_TIMEOUT 120,000 ms.
+LINUX_KEEPALIVE: Final = [
+    (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+    (socket.IPPROTO_TCP, 4, 60),
+    (socket.IPPROTO_TCP, 5, 10),
+    (socket.IPPROTO_TCP, 6, 3),
+    (socket.IPPROTO_TCP, 18, 120_000),
+]
+
+
+def built_transports(monkeypatch: pytest.MonkeyPatch, **settings: Any) -> list[dict[str, Any]]:
+    """The keyword arguments each transport of an OpenAI model built with no client was made with."""
+    made: list[dict[str, Any]] = []
+    for name in ("HTTPTransport", "AsyncHTTPTransport"):
+        real = getattr(httpx, name)
+
+        def recording(*args: Any, _real: Any = real, **kwargs: Any) -> Any:
+            made.append(kwargs)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, name, recording)
+    create_openai_chat("gpt-test", "sk-test", base_url=f"https://{uuid4().hex}.example/v1", **settings)
+    return made
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="pins the Linux option numbers")
+def test_the_clients_built_in_langchain_s_place_carry_its_keepalive_socket_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("urllib.request.getproxies", dict)
+    monkeypatch.delenv("LANGCHAIN_OPENAI_TCP_KEEPALIVE", raising=False)
+
+    made = built_transports(monkeypatch)
+
+    assert [kwargs["socket_options"] for kwargs in made] == [LINUX_KEEPALIVE, LINUX_KEEPALIVE], "sync and async"
+    monkeypatch.setenv("LANGCHAIN_OPENAI_TCP_KEEPIDLE", "30")
+    assert built_transports(monkeypatch)[0]["socket_options"][1] == (socket.IPPROTO_TCP, 4, 30)
+    monkeypatch.setenv("LANGCHAIN_OPENAI_TCP_KEEPALIVE", "0")
+    assert built_transports(monkeypatch) == [], "turned off, the clients take httpx's own transport"
+    explicit = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    assert built_transports(monkeypatch, http_socket_options=explicit)[0]["socket_options"] == explicit
+
+
+def test_a_proxy_in_the_environment_keeps_httpx_s_own_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A custom transport turns httpx's proxy reading off, so with a proxy configured none is built, as LangChain."""
+    monkeypatch.delenv("LANGCHAIN_OPENAI_TCP_KEEPALIVE", raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+
+    assert built_transports(monkeypatch) == []

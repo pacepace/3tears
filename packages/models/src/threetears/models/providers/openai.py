@@ -32,6 +32,10 @@ json matching this schema". Dispatch across providers lives in
 
 from __future__ import annotations
 
+import os
+import socket
+import sys
+import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -50,7 +54,7 @@ from threetears.models.providers._key_errors_unretried import BODY_READ_STATUS, 
 from threetears.models.providers._name_translation_mixin import NameTranslatingChatMixin
 from threetears.models.providers._request_negotiation import NegotiatingAuth
 from threetears.models.providers._structured_output_schema import ensure_valid_json_schema
-from threetears.observe import BuildOnce
+from threetears.observe import BuildOnce, get_logger
 from threetears.models.providers._tool_call_provider_extra import (
     capture_result_extras,
     reinsert_payload_extras,
@@ -314,10 +318,137 @@ def negotiation_provider(base_url: str | None) -> str:
     return OPENAI_PROVIDER_NAME if host in (None, _OPENAI_HOST) else f"{OPENAI_PROVIDER_NAME}@{host}"
 
 
-#: The OpenAI SDK's own defaults for its HTTP clients (``openai._constants``), for the ``httpx`` clients the
-#: negotiation builds in their place.
+log = get_logger(__name__)
+
+#: The OpenAI SDK's own defaults for its HTTP clients (``openai._constants``), and LangChain's keepalive expiry
+#: (``langchain_openai.chat_models._client_utils``), for the ``httpx`` clients the negotiation builds in place of
+#: LangChain's own.
 _DEFAULT_TIMEOUT = httpx.Timeout(timeout=600, connect=5.0)
-_DEFAULT_LIMITS = httpx.Limits(max_connections=1000, max_keepalive_connections=100)
+_DEFAULT_LIMITS = httpx.Limits(max_connections=1000, max_keepalive_connections=100, keepalive_expiry=5.0)
+
+#: One TCP socket option: ``(level, option, value)``, as ``httpx``'s transports take them.
+type SocketOption = tuple[int, int, int]
+
+#: LangChain's TCP keepalive profile for its default OpenAI clients (langchain-openai 1.6), read from the same
+#: environment variables so a host's tuning reaches these clients too: ``LANGCHAIN_OPENAI_TCP_KEEPALIVE=0`` turns it
+#: off, and ``_KEEPIDLE`` (60 s), ``_KEEPINTVL`` (10 s), ``_KEEPCNT`` (3) and ``_USER_TIMEOUT_MS`` (120,000) tune it.
+#: A silent peer is then found in about two minutes instead of never.
+_KEEPALIVE_SWITCH = "LANGCHAIN_OPENAI_TCP_KEEPALIVE"
+_KEEPALIVE_SETTINGS = {
+    "LANGCHAIN_OPENAI_TCP_KEEPIDLE": 60,
+    "LANGCHAIN_OPENAI_TCP_KEEPINTVL": 10,
+    "LANGCHAIN_OPENAI_TCP_KEEPCNT": 3,
+    "LANGCHAIN_OPENAI_TCP_USER_TIMEOUT_MS": 120_000,
+}
+
+#: The kernel's option numbers, which ``socket`` does not name on every platform: Linux's, then macOS's.
+_LINUX_TCP_OPTIONS = (4, 5, 6, 18)  # TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT, TCP_USER_TIMEOUT
+_DARWIN_TCP_OPTIONS = (0x10, 0x101, 0x102)  # TCP_KEEPALIVE (idle seconds), TCP_KEEPINTVL, TCP_KEEPCNT
+
+#: The environment variables ``httpx`` reads a proxy from. A custom transport turns that reading off, so where one is
+#: set and the caller asked for no socket options, the clients are built without them, as LangChain's are.
+_PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+
+
+def _setting(name: str, default: int) -> int:
+    """the keepalive setting ``name`` from the environment, or ``default`` when unset, unreadable or negative.
+
+    :param name: the environment variable
+    :ptype name: str
+    :param default: LangChain's default for it
+    :ptype default: int
+    :return: the setting
+    :rtype: int
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("%s=%r is no whole number; the keepalive default %d is used", name, raw, default)
+        return default
+    if value < 0:
+        log.warning("%s=%r is negative; the keepalive default %d is used", name, raw, default)
+        return default
+    return value
+
+
+def _supported(options: list[SocketOption]) -> tuple[SocketOption, ...]:
+    """the options the running kernel takes, probed on a throwaway socket; all of them when no socket can be made.
+
+    :param options: the options wanted
+    :ptype options: list[SocketOption]
+    :return: those the kernel accepted
+    :rtype: tuple[SocketOption, ...]
+    """
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        # NOSILENT: no probe socket (a sandbox): the options go unfiltered and an unsupported one fails the first
+        # connect loudly, as LangChain's do.
+        return tuple(options)
+    kept: list[SocketOption] = []
+    with probe:
+        for option in options:
+            try:
+                probe.setsockopt(*option)
+            except OSError:
+                # NOSILENT: the kernel does not take this option (TCP_USER_TIMEOUT off Linux); the rest still apply.
+                log.debug("socket option %r is not supported on %s; left out", option, sys.platform)
+                continue
+            kept.append(option)
+    return tuple(kept)
+
+
+def _keepalive_options() -> tuple[SocketOption, ...]:
+    """LangChain's default TCP keepalive options, as the environment tunes them; ``()`` when turned off.
+
+    :return: the options
+    :rtype: tuple[SocketOption, ...]
+    """
+    if os.environ.get(_KEEPALIVE_SWITCH, "1") == "0":
+        return ()
+    idle, interval, count, user_timeout = (_setting(name, default) for name, default in _KEEPALIVE_SETTINGS.items())
+    options: list[SocketOption] = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    if sys.platform == "linux":
+        options += [
+            (socket.IPPROTO_TCP, number, value)
+            for number, value in zip(_LINUX_TCP_OPTIONS, (idle, interval, count, user_timeout), strict=True)
+        ]
+    elif sys.platform == "darwin":
+        options += [
+            (socket.IPPROTO_TCP, number, value)
+            for number, value in zip(_DARWIN_TCP_OPTIONS, (idle, interval, count), strict=True)
+        ]
+    return _supported(options)
+
+
+def _proxy_configured() -> bool:
+    """whether ``httpx`` would read a proxy from the environment or the system.
+
+    :return: whether one is configured
+    :rtype: bool
+    """
+    return any(os.environ.get(name) for name in _PROXY_VARIABLES) or bool(urllib.request.getproxies())
+
+
+def _socket_options(asked: Sequence[SocketOption] | None) -> tuple[SocketOption, ...]:
+    """the socket options the negotiation's clients are built with, by LangChain's rule.
+
+    ``asked`` is the caller's ``http_socket_options``: a sequence goes verbatim (``()`` for none). With none asked,
+    LangChain's keepalive defaults, except where a proxy is configured, which a custom transport would hide.
+
+    :param asked: the caller's ``http_socket_options``, or ``None``
+    :ptype asked: Sequence[SocketOption] | None
+    :return: the options
+    :rtype: tuple[SocketOption, ...]
+    """
+    if asked is not None:
+        return tuple(asked)
+    if os.environ.get(_KEEPALIVE_SWITCH, "1") != "0" and _proxy_configured():
+        return ()
+    return _keepalive_options()
 
 
 def _negotiating(client: Any, provider: str) -> Any:  # noqa: ANN401 -- an httpx or httpx2 client, per the SDK
@@ -336,34 +467,52 @@ def _negotiating(client: Any, provider: str) -> Any:  # noqa: ANN401 -- an httpx
     return client
 
 
-def _sync_client() -> httpx.Client:
-    """A sync client with the SDK's own timeout and limits."""
-    return httpx.Client(timeout=_DEFAULT_TIMEOUT, limits=_DEFAULT_LIMITS, follow_redirects=True)
+def _sync_client(options: tuple[SocketOption, ...]) -> httpx.Client:
+    """A sync client with the SDK's timeout and limits, and ``options`` on its sockets.
+
+    :param options: the socket options; ``()`` for the transport's defaults
+    :ptype options: tuple[SocketOption, ...]
+    :return: the client
+    :rtype: httpx.Client
+    """
+    transport = httpx.HTTPTransport(socket_options=list(options), limits=_DEFAULT_LIMITS) if options else None
+    return httpx.Client(timeout=_DEFAULT_TIMEOUT, limits=_DEFAULT_LIMITS, transport=transport, follow_redirects=True)
 
 
-def _async_client() -> httpx.AsyncClient:
-    """An async client with the SDK's own timeout and limits."""
-    return httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT, limits=_DEFAULT_LIMITS, follow_redirects=True)
+def _async_client(options: tuple[SocketOption, ...]) -> httpx.AsyncClient:
+    """An async client with the SDK's timeout and limits, and ``options`` on its sockets.
+
+    :param options: the socket options; ``()`` for the transport's defaults
+    :ptype options: tuple[SocketOption, ...]
+    :return: the client
+    :rtype: httpx.AsyncClient
+    """
+    transport = httpx.AsyncHTTPTransport(socket_options=list(options), limits=_DEFAULT_LIMITS) if options else None
+    return httpx.AsyncClient(
+        timeout=_DEFAULT_TIMEOUT, limits=_DEFAULT_LIMITS, transport=transport, follow_redirects=True
+    )
 
 
-#: The SDK's default HTTP clients with the negotiation's auth flow, one pair per provider key, shared by every
-#: model built for it as LangChain shares its own default clients: the flow reads the model off each request.
-_DEFAULT_CLIENTS: BuildOnce[str, tuple[Any, Any]] = BuildOnce()
+#: The negotiation's default HTTP clients, one pair per provider key and socket options, shared by every model built
+#: for them as LangChain shares its own default clients: the flow reads the model off each request.
+_DEFAULT_CLIENTS: BuildOnce[tuple[str, tuple[SocketOption, ...]], tuple[Any, Any]] = BuildOnce()
 
 
-def _default_clients(provider: str) -> tuple[Any, Any]:
-    """The shared sync and async default clients for ``provider``, built once.
+def _default_clients(provider: str, options: tuple[SocketOption, ...]) -> tuple[Any, Any]:
+    """The shared sync and async default clients for ``provider`` with ``options``, built once.
 
     :param provider: the provider the request facts are kept under
     :ptype provider: str
+    :param options: the socket options
+    :ptype options: tuple[SocketOption, ...]
     :return: the sync and the async client
     :rtype: tuple[Any, Any]
     """
     return _DEFAULT_CLIENTS.get(
-        provider,
+        (provider, options),
         lambda: (
-            _negotiating(_sync_client(), provider),
-            _negotiating(_async_client(), provider),
+            _negotiating(_sync_client(options), provider),
+            _negotiating(_async_client(options), provider),
         ),
     )
 
@@ -421,8 +570,10 @@ def create_openai_chat(
     answered with one resend per setting. A caller's own ``httpx`` client gains the flow unless it
     carries an auth of its own; an ``httpx2`` client (the OpenAI SDK's own kind) is sent as built,
     unnegotiated. Where the caller passes none, the model gets an ``httpx`` client with the flow
-    and the SDK's own timeout and connection limits, shared by every model for the same endpoint,
-    in place of LangChain's, which drops LangChain's TCP keepalive socket options for that model.
+    in place of LangChain's, shared by every model for the same endpoint and socket options: the
+    SDK's timeout and connection limits, and LangChain's TCP keepalive socket options by
+    LangChain's own rule (its ``LANGCHAIN_OPENAI_TCP_*`` environment variables, the caller's
+    ``http_socket_options`` verbatim, none where a proxy is configured in the environment).
     """
     kwargs: dict[str, Any] = {
         "model": model_name,
@@ -435,16 +586,17 @@ def create_openai_chat(
         kwargs["base_url"] = base_url
     kwargs.update(extra_kwargs)
     provider = negotiation_provider(base_url)
+    options = _socket_options(kwargs.get("http_socket_options"))
     sync_client = kwargs.get("http_client")
     async_client = kwargs.get("http_async_client")
     if unretried_key_errors is not None:
         # The rule's hook goes on the client, so a model in this mode gets clients of its own.
-        sync_client = _negotiating(_sync_client() if sync_client is None else sync_client, provider)
-        async_client = _negotiating(_async_client() if async_client is None else async_client, provider)
+        sync_client = _negotiating(_sync_client(options) if sync_client is None else sync_client, provider)
+        async_client = _negotiating(_async_client(options) if async_client is None else async_client, provider)
         sync_client = _hooked(sync_client, _MarkUnretried(unretried_key_errors))
         async_client = _hooked(async_client, _AMarkUnretried(unretried_key_errors))
     else:
-        shared_sync, shared_async = _default_clients(provider)
+        shared_sync, shared_async = _default_clients(provider, options)
         sync_client = shared_sync if sync_client is None else _negotiating(sync_client, provider)
         async_client = shared_async if async_client is None else _negotiating(async_client, provider)
     kwargs["http_client"] = sync_client
@@ -495,6 +647,10 @@ def create_openai_embedding(
 
 # canonical OpenAI models. extend by calling register_capabilities() at
 # host-app boot time for additional ids.
+#
+# no row states what a request may carry (temperature, reasoning, structured
+# outputs): those come from the provider's refusals, learned per model
+# (threetears.models.request_facts), never from a table kept here.
 #: a price per 1M tokens over this is the price per token
 _PER_MILLION = Decimal(1_000_000)
 _OPENAI_CAPABILITIES: dict[str, ModelCapabilities] = {
@@ -514,14 +670,6 @@ _OPENAI_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_openai_auto_cache=True,
         min_cacheable_tokens=0,
         cache_ttl_seconds=0,
-        # not a reasoning model: no effort parameter, no budget, no adaptive
-        # thinking; strict json_schema response_format supported (OpenAI's
-        # structured-outputs docs list the gpt-4o family). temperature is left
-        # None: no catalogue publishes it, so a caller learns it from a refusal.
-        reasoning_efforts=[],
-        reasoning_budget=False,
-        adaptive_reasoning=False,
-        structured_output=True,
     ),
     "gpt-4o-mini": ModelCapabilities(
         model_name="gpt-4o-mini",
@@ -539,14 +687,6 @@ _OPENAI_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_openai_auto_cache=True,
         min_cacheable_tokens=0,
         cache_ttl_seconds=0,
-        # not a reasoning model: no effort parameter, no budget, no adaptive
-        # thinking; strict json_schema response_format supported (OpenAI's
-        # structured-outputs docs list the gpt-4o family). temperature is left
-        # None: no catalogue publishes it, so a caller learns it from a refusal.
-        reasoning_efforts=[],
-        reasoning_budget=False,
-        adaptive_reasoning=False,
-        structured_output=True,
     ),
     "text-embedding-3-small": ModelCapabilities(
         model_name="text-embedding-3-small",
@@ -569,8 +709,7 @@ _OPENAI_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_batch_embedding=True,
     ),
     # the gpt-6 family. prices: OpenRouter's catalogue, 2026-11-20 (https://openrouter.ai/api/v1/models),
-    # USD per 1M tokens (input/output), stored per token. temperature: refused (a 400) by the live API for
-    # every one of these, verified 2026-11-20, so False.
+    # USD per 1M tokens (input/output), stored per token.
     "gpt-6.2-sol": ModelCapabilities(
         model_name="gpt-6.2-sol",
         provider_name=OPENAI_PROVIDER_NAME,
@@ -584,11 +723,7 @@ _OPENAI_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_openai_auto_cache=True,
         min_cacheable_tokens=0,
         cache_ttl_seconds=0,
-        # OpenAI's request surface; context window, output cap, vision and reasoning not verified
-        # for this id, so None.
-        # it refuses max_tokens (max_completion_tokens only), verified 2026-11-20; no capability
-        # field carries that yet
-        accepts_temperature=False,
+        # context window, output cap and vision not verified for this id, so None
         cost_per_input_token=Decimal("2") / _PER_MILLION,
         cost_per_output_token=Decimal("10") / _PER_MILLION,
     ),
@@ -605,9 +740,7 @@ _OPENAI_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_openai_auto_cache=True,
         min_cacheable_tokens=0,
         cache_ttl_seconds=0,
-        # OpenAI's request surface; context window, output cap, vision and reasoning not verified
-        # for this id, so None
-        accepts_temperature=False,
+        # context window, output cap and vision not verified for this id, so None
         cost_per_input_token=Decimal("8") / _PER_MILLION,
         cost_per_output_token=Decimal("40") / _PER_MILLION,
     ),
@@ -624,9 +757,7 @@ _OPENAI_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_openai_auto_cache=True,
         min_cacheable_tokens=0,
         cache_ttl_seconds=0,
-        # OpenAI's request surface; context window, output cap, vision and reasoning not verified
-        # for this id, so None
-        accepts_temperature=False,
+        # context window, output cap and vision not verified for this id, so None
         cost_per_input_token=Decimal("1") / _PER_MILLION,
         cost_per_output_token=Decimal("5") / _PER_MILLION,
     ),
@@ -643,9 +774,7 @@ _OPENAI_CAPABILITIES: dict[str, ModelCapabilities] = {
         supports_openai_auto_cache=True,
         min_cacheable_tokens=0,
         cache_ttl_seconds=0,
-        # OpenAI's request surface; context window, output cap, vision and reasoning not verified
-        # for this id, so None
-        accepts_temperature=False,
+        # context window, output cap and vision not verified for this id, so None
         cost_per_input_token=Decimal("0.10") / _PER_MILLION,
         cost_per_output_token=Decimal("0.50") / _PER_MILLION,
     ),

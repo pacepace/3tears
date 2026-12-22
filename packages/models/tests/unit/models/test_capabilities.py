@@ -703,48 +703,29 @@ class TestRequestSettingsFields:
 class TestRegisteredRequestSettings:
     """the static entries carry the facts the providers' docs state, and nothing more."""
 
-    def test_no_anthropic_entry_states_what_a_request_may_carry(self) -> None:
-        """what an Anthropic request may carry comes from Anthropic (the Models API, or a refusal), never a row here.
+    def test_no_provider_s_entry_states_what_a_request_may_carry(self) -> None:
+        """what a request may carry comes from the provider (its catalogue, or a refusal), never a row here.
+
+        Read in a fresh interpreter, so the registry holds what the package's import path registers and nothing a
+        test registered.
 
         :return: nothing
         :rtype: None
         """
-        anthropic_ids = [
-            model_id
-            for model_id, caps in list_capabilities().items()
-            if caps.provider_name == "anthropic" and caps.model_type == ModelType.CHAT
-        ]
-        assert {DEFAULT_LARGE_MODEL, DEFAULT_CHAT_MODEL, DEFAULT_FAST_MODEL} <= set(anthropic_ids)
-        for model_id in anthropic_ids:
-            caps = get_registered_capabilities(model_id)
-            assert caps is not None
-            stated = {
-                name: getattr(caps, name)
-                for name in (
-                    "accepts_temperature",
-                    "reasoning_efforts",
-                    "reasoning_budget",
-                    "adaptive_reasoning",
-                    "reasoning_disable",
-                    "structured_output",
-                )
-                if getattr(caps, name) is not None
-            }
-            assert stated == {}, f"{model_id} states request facts of its own: {stated}"
-
-    def test_openai_chat_models_are_not_reasoning_models(self) -> None:
-        """gpt-4o takes no effort parameter and does take a strict schema.
-
-        :return: nothing
-        :rtype: None
-        """
-        for model_id in ("gpt-4o", "gpt-4o-mini"):
-            caps = get_capabilities(model_id)
-            assert caps is not None
-            assert caps.reasoning_efforts == []
-            assert caps.reasoning_budget is False
-            assert caps.structured_output is True
-            assert caps.accepts_temperature is None
+        probe = (
+            "import json, threetears.models\n"
+            "from threetears.models.capabilities import list_capabilities\n"
+            "fields = ('accepts_temperature', 'reasoning_efforts', 'reasoning_budget', 'adaptive_reasoning',\n"
+            "          'reasoning_disable', 'structured_output')\n"
+            "rows = list_capabilities()\n"
+            "stated = {i: {f: getattr(c, f) for f in fields if getattr(c, f) is not None} for i, c in rows.items()}\n"
+            "print(json.dumps({'ids': sorted(rows), 'stated': {i: s for i, s in stated.items() if s}}))\n"
+        )
+        result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False, timeout=120)
+        assert result.returncode == 0, result.stderr
+        read = json.loads(result.stdout)
+        assert {DEFAULT_LARGE_MODEL, DEFAULT_CHAT_MODEL, DEFAULT_FAST_MODEL, "gpt-4o"} <= set(read["ids"])
+        assert read["stated"] == {}, f"static rows state request facts of their own: {read['stated']}"
 
 
 class TestPublishedLayer:
