@@ -466,7 +466,9 @@ class ReportWriterKind:
         cannot be restored are the harness's (``infra_errors``, the cell excluded), each before any turn. A loop that
         ends with no document (refused, its review unreadable, its budget spent before a review) is the
         candidate's (``candidate_errors``); one whose client failed is the account's or the provider's when the host's
-        describer says so, and the candidate's otherwise. Every turn's spend is on the
+        describer says so, and the candidate's otherwise. One the package's own code broke
+        (``WritingOutcome.defect``) is the harness's too, the cell excluded with the defect on it: the candidate wrote
+        nothing wrong. Every turn's spend is on the
         output's usage and on the sink's reading, so a cell cut off at its deadline keeps what it paid for.
 
         :param instance: What :meth:`prepare` bound.
@@ -571,6 +573,14 @@ class ReportWriterKind:
                     artifact=page,
                     inputs=_page_inputs(stored, snapshot_id, outcome.findings),
                 ),
+                telemetry=telemetry,
+                host_measures=measures,
+                kind_payload=payload,
+            )
+        if outcome.ending == "failed" and outcome.defect is not None:
+            log.error("Report writer cell excluded, the package's code broke the writing: %s", outcome.defect.line())
+            return CandidateOutput(
+                infra_errors=[f"apparatus: report_writer: the writing ended on {outcome.defect.line()}"],
                 telemetry=telemetry,
                 host_measures=measures,
                 kind_payload=payload,
