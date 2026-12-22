@@ -135,7 +135,9 @@ async def test_a_floor_broken_beside_a_row_not_shown_worse_is_marked_on_its_cell
     matrix = _table(page, "scorecard")
     billing = next(cells for cells in matrix.rows if cells["aspect"].text == "billing")
     # Its level, then its change signed in points, at the pass rate's places (C-15, N-4; visual pass V2).
-    assert _by_arm(matrix, billing)[CANDIDATE_LABEL].text == "30% · -60 pts (unclear; floor broken)"
+    assert _by_arm(matrix, billing)[CANDIDATE_LABEL].text == (
+        "30% · -60 pts (clearly worse (luck under 0.1%); unclear against the margin; floor broken)"
+    )
     assert "The floor broken on" not in campaign_report_markdown(page)
 
 
@@ -220,7 +222,9 @@ async def test_a_floor_held_beside_a_row_left_unclear_is_marked_on_its_cell_and_
     assert row.reading == "unclear" and status.status == "held"
     matrix = _table(page, "scorecard")
     (steady,) = matrix.rows
-    assert _by_arm(matrix, steady)[CANDIDATE_LABEL].flag == "unclear; floor held"
+    assert _by_arm(matrix, steady)[CANDIDATE_LABEL].flag == (
+        "no sign of a difference (luck 100%); unclear against the margin; floor held"
+    )
     assert "The floor held on" not in campaign_report_markdown(page)
     # The held floor has nothing left to show: only the row is to settle.
     settle = _table(page, "to_settle")

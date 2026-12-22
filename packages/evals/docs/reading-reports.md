@@ -114,7 +114,9 @@ A change of two aspects, one regressing past its floor and one improving, with n
 
 production vs v2 · billing, tone
 
-**Pass rate on billing: v2 against production shown worse. Of 20 cases each, production passed 18 and v2 6. The interval puts v2 between 19 and 86 points worse. Pass rate on tone: v2 against production shown better. Of 20 cases each, production passed 10 and v2 18. The interval puts v2 between 4 and 66 points better.**
+**Pass rate on billing: v2 against production shown worse. v2 is 60 points lower. The stricter test calls it; luck alone would do this under 0.1% of the time. Pass rate on tone: v2 against production shown better. v2 is 40 points higher. The stricter test calls it; luck alone would do this 0.8% of the time.**
+
+How to read this: “luck” is how often two identical versions would differ this much. Under 1% is clear, 1–10% is likely, and over 10% could easily be chance.
 
 **Adopting v2 overrides the 10-point floor it breaks on billing.**
 ```
@@ -142,9 +144,9 @@ three candidates on three aspects, one aspect where the control passes nothing:
 
 | Aspect | Cases | ▸ production · pass rate | v2 · pass rate vs production | v3 · pass rate vs production | v4 · pass rate vs production |
 |---|---|---|---|---|---|
-| billing | 20 | 90% (18 of 20 cases) | 30% · -60 pts (shown worse) | 85% · -5 pts (unclear) | 95% · +5 pts (unclear) |
-| tone | 20 | 50% (10 of 20 cases) | 90% · +40 pts (shown better; floor unclear) | 50% · 0 pts (unclear) | 40% · -10 pts (unclear; floor broken) |
-| refunds | 20 | 0% (0 of 20 cases; cannot show a drop) | 25% · +25 pts (no worse than the margin) | 0% · 0 pts (unclear) | 10% · +10 pts (unclear) |
+| billing | 20 | 90% (18 of 20 cases) | 30% · -60 pts (shown worse (luck under 0.1%)) | 85% · -5 pts (no sign of a difference (luck 100%); unclear against the margin) | 95% · +5 pts (no sign of a difference (luck 100%); unclear against the margin) |
+| tone | 20 | 50% (10 of 20 cases) | 90% · +40 pts (shown better (luck 0.8%); floor unclear) | 50% · 0 pts (unclear, no luck figure) | 40% · -10 pts (no sign of a difference (luck 50%); unclear against the margin; floor broken) |
+| refunds | 20 | 0% (0 of 20 cases; cannot show a drop) | 25% · +25 pts (no worse than the margin (luck 6%)) | 0% · 0 pts (no sign of a difference (luck 100%); unclear against the margin) | 10% · +10 pts (no sign of a difference (luck 50%); unclear against the margin) |
 | All aspects (equal weight) | — | 47% (mean of the aspects above, each weighted equally) | 48% · +2 pts | 45% · -2 pts | 48% · +2 pts |
 ```
 
@@ -235,6 +237,8 @@ the render's):
 v1 (control) vs v2 · 7 Nov 2026 · 30 cases × 3 repeats
 
 **Advice: keep v1. v2 is behind it. Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
+
+How to read this: “luck” is how often two identical versions would differ this much. Under 1% is clear, 1–10% is likely, and over 10% could easily be chance.
 
 **Scoreboard**
 

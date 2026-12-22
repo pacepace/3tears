@@ -371,9 +371,13 @@ def row_figures(
             )
         )
     if brief:
-        said = []
+        # A row said by its luck states its size in its decision; a decided one's states none.
+        way = "higher" if row.change > 0 else "lower"
+        said = (
+            [f"{row.arm_label} is {change_size(row, forms)} {way}."] if row.reading != "unclear" and row.change else []
+        )
     if luck is not None and row.reading != "unclear":
-        said.insert(0, STRICT_AND_LUCK.format(luck=luck_said(luck.luck)))
+        said.insert(len(said) if brief else 0, STRICT_AND_LUCK.format(luck=luck_said(luck.luck)))
     need = row.projection.if_observed if row.projection is not None else None
     if row.reading == "unclear" and row.margin is not None and need is not None and need.kind == "more":
         settles = forms.count(need.cases).text

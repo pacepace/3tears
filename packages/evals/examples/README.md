@@ -211,7 +211,7 @@ secondary reading, shown against its margin and decided on nothing. A margin rea
 reading:
 
 ```text
-| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | -13 to +13 pts | v2 level with v1, undecided (a secondary reading, which the question leaves open); immaterial: the observed delta is inside the margin of ±20 pts on Total score, which does not show the true difference is that small | 30 paired |
+| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | almost always | v2 level with v1, undecided (a secondary reading, which the question leaves open); immaterial: the observed delta is inside the margin of ±20 pts on Total score, which does not show the true difference is that small | -3 to +3 pts | 30 paired |
 ```
 
 ### Rung 3c: a guardrail, `3-invoices/guardrail.py`
@@ -234,7 +234,7 @@ v1 vs v2
 ...
 | Aspect | Cases | ▸ v1 · pass rate | v2 · pass rate vs v1 |
 |---|---|---|---|
-| invoices | 30 | 81% (73 of 90 trials, 30 cases) | 98% · +17 pts (cannot tell apart) |
+| invoices | 30 | 81% (73 of 90 trials, 30 cases) | 98% · +17 pts (likely better (luck 2%)) |
 ```
 
 with the guardrail's row saying why, on the row's ruler beside its interval of `-13 to +13 pts`: `undecided: v2

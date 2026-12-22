@@ -291,7 +291,7 @@ def _named(blocks: list[ReportBlock], name: str) -> TableBlock:
 def test_the_scaled_campaign_s_pass_rate_reads_as_its_scorecard_prints_it() -> None:
     """Each candidate's change in points and the level it lands at in percent, at the one precision the pass rate's
     narrowest interval sets across the campaign (whole points here), and its interval in the one form, bare under its
-    ``(pts)`` head: ``23% · +2 pts`` and ``-3 to +8``."""
+    ``(pts)`` head: ``23% · +2 pts`` and ``-1 to +6``, the likely range it draws; the stricter interval in the same form."""
     scaled = _scaled()
     forms = PageForms.of_campaign(scaled.readings, scaled.reports)
     matrix = _named(scaled.page.blocks, "scorecard")
@@ -308,8 +308,9 @@ def test_the_scaled_campaign_s_pass_rate_reads_as_its_scorecard_prints_it() -> N
         assert (change.digits, change.unit) == (change.text.removesuffix(" pts"), "pts")
         assert interval.digits == f"{interval.low_digits} to {interval.high_digits}"
         assert interval.text == f"{interval.digits} pts"
-        assert (line["change"].text, line["interval"].text) == (change.text, interval.digits)
-    assert (changes[0].figure, aspects.rows[0]["interval"].text) == ("23% · +2 pts", "-3 to +8")
+        assert (line["change"].text, line["range"].text) == (change.text, interval.digits)
+    drawn = (changes[0].figure, aspects.rows[0]["range"].text, aspects.rows[0]["interval"].text)
+    assert drawn == ("23% · +2 pts", "-1 to +6", "-3 to +8")
 
 
 def test_a_measurement_s_scorecard_reads_as_its_forms() -> None:
@@ -349,26 +350,26 @@ def test_the_p95_time_reads_at_the_places_its_interval_sets_with_each_interval_i
     """A 2.4 s p95 with a ±0.07 s interval reads to the hundredth, its level, its change and both intervals alike, each
     interval ``low to high``, the unit on the figure it follows (``2.42 s (2.35 to 2.49)``): never
     ``2.4 [2.4, 2.5] s`` beside ``+0.028 s [-0.131, 0.187] s``."""
-    assert (
-        "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s (2.35 to 2.49) | +0.03 s | -0.13 to +0.19 s |"
-        in _scaled_markdown()
-    )
+    said = _scaled_markdown()
+    assert "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s (2.35 to 2.49) | +0.03 s |" in said
+    assert "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s | -0.13 to +0.19 s | No call |" in said
 
 
 def test_fields_stripped_reads_at_the_places_its_interval_sets() -> None:
     """A count per trial reads at the hundredth its interval sets, never ``1.5 [1.5, 1.6]`` beside ``+0.095``. The
     change is +0.0947 (0.095 as printed before was itself rounded), so at the hundredth it reads ``+0.09``, not section
     2.5's ``+0.10``."""
-    assert (
-        "| Fields stripped | candidate-b | 1.43 | 1.53 (1.45 to 1.61) | +0.09 | -0.09 to +0.28 |" in _scaled_markdown()
-    )
+    said = _scaled_markdown()
+    assert "| Fields stripped | candidate-b | 1.43 | 1.53 (1.45 to 1.61) | +0.09 | 11% of the time |" in said
+    assert "| Fields stripped | candidate-b | 1.43 | 1.53 | -0.09 to +0.28 | No call |" in said
 
 
 def test_a_pass_rate_change_reads_whole_with_an_end_off_zero_taking_the_digits_that_keep_it_off() -> None:
     """The pass rate's intervals set whole points across the campaign, so a change reads ``-7 pts``; the interval's high
     end, -0.03, would read as zero, so it alone takes the digits that keep it off (owner ruling, 2026-11-09), and the
     unit is written once: never ``-7.4 pts [-15.09, -0.03] pts``."""
-    assert "| Pass rate | candidate-b | 21% | 13% | -7 pts | -15 to -0.03 pts |" in _scaled_markdown()
+    assert "| Pass rate | candidate-b | 21% | 13% | -7 pts | under 0.1% of the time |" in _scaled_markdown()
+    assert "| Pass rate | candidate-b | 21% | 13% | -15 to -0.03 pts | Worse |" in _scaled_markdown()
 
 
 def test_the_statistics_print_each_effect_and_p_in_its_fixed_form() -> None:
