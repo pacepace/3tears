@@ -337,7 +337,7 @@ def compare_table(
             groups.append(DocCompareGroup(measure=f"{name}, {unit}" if unit else name, rows=rows))
             absent = [place for place, row in zip(_each(places, arms), read, strict=True) if row is None]
             if missing := list(dict.fromkeys(absent)):
-                unread.append(NOT_READ_ON.format(measure=name, places=listed(missing)))
+                unread.append(NOT_READ_ON.format(measure=name, places=listed([label_case(place) for place in missing])))
     if not groups:
         return None
     withheld = [

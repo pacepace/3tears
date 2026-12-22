@@ -85,6 +85,19 @@ def _contrast(arm: str, measure: str, luck: float | None, delta: float, aspect: 
     }
 
 
+def _another_aspect(held: dict[str, Any], aspect: str) -> None:
+    """The lead aspect's figures again, on another: its board, which an input keeps at its top for the lead alone."""
+    held["aspects"].append(
+        copy.deepcopy(held["aspects"][0])
+        | {"id": aspect, "name": None, "asked": True, "scoreboard": held["scoreboard"]}
+    )
+
+
+def _body(page: DocPage) -> str:
+    """The HTML page without its styles, whose comments are no reader's."""
+    return doc_page_html(page).split("</style>")[-1]
+
+
 def _luck(arm: str, luck: float | None, delta: float) -> _Change:
     """Kairo's pass-rate contrast for one arm, its luck and change replaced."""
 
@@ -160,8 +173,7 @@ def test_under_the_table_the_scale_and_what_a_pass_is_are_one_line_after_how_to_
     unit once. Where it was not run twice the line says what a pass is, and how many trials each rate is over."""
 
     def twice(held: dict[str, Any]) -> None:
-        second = copy.deepcopy(held["aspects"][0]) | {"id": "arrival", "asked": True}
-        held["aspects"].append(second)
+        _another_aspect(held, "arrival")
         found = [c for c in held["contrasts"] if (c["arm"], c["measure"]) == (_OTHER, "passed")]
         found.append({**found[0], "aspect": "arrival"})
         held["contrasts"].append(found[1])
@@ -191,7 +203,10 @@ def test_every_figure_on_page_one_s_table_is_the_appendix_s_for_that_arm_aspect_
     page = _page(_comparing([_QWEN, _OTHER], measures), trials_lost)
     assert page.compare is not None and [len(group.rows) for group in page.compare.groups] == [2, 2]
     record = doc_page_text(page).split(APPENDIX_TITLE)[1]
-    arms = {line.split("|")[1].split(" · ")[-1].strip(): line for line in record.splitlines() if " · " in line[:20]}
+    arms: dict[str, str] = {}
+    for line in (line for line in record.splitlines() if line.startswith("|") and " · " in line[:20]):
+        name = line.split("|")[1].split(" · ")[-1].strip()
+        arms[name] = f"{arms.get(name, '')}\n{line}"
     for group in page.compare.groups:
         for row in group.rows:
             assert row.over == ""
@@ -224,7 +239,7 @@ def test_a_long_table_names_the_rows_with_no_sign_of_a_difference_in_one_line() 
         def change(held: dict[str, Any]) -> None:
             passed = [c for c in held["contrasts"] if c["measure"] == "passed"]
             for at in range(1, count):
-                held["aspects"].append(copy.deepcopy(held["aspects"][0]) | {"id": f"place {at}", "asked": True})
+                _another_aspect(held, f"place {at}")
                 held["contrasts"] += [{**c, "aspect": f"place {at}", "luck": 0.7} for c in passed]
 
         return change
@@ -414,7 +429,7 @@ def test_at_most_two_caveats_lead_and_the_rest_are_counted_in_every_form() -> No
 
     page = _page(change)
     assert [line.label for line in page.confidence.leads] == ["One", "Two"]
-    written, markdown, text = doc_page_html(page), doc_page_markdown(page), above_appendix_text(page)
+    written, markdown, text = _body(page), doc_page_markdown(page), above_appendix_text(page)
     for form in (written, markdown, text):
         # Each could reverse the call, so the fold does not call the ones it holds smaller.
         assert "2 more caveats" in form and "smaller" not in form
@@ -540,7 +555,7 @@ def test_a_page_with_no_caveat_and_no_table_prints_no_empty_part() -> None:
             claim["caveats"] = []
 
     page = _page(bare)
-    drawn = doc_page_html(page)
+    drawn = _body(page)
 
     for form in (drawn, doc_page_markdown(page), above_appendix_text(page)):
         assert "Before relying on this" not in form and "caveats" not in form.split(page.claims[0].text)[0].lower()
@@ -607,17 +622,19 @@ def test_a_sentence_says_what_its_costs_are_per_once_and_the_next_sentence_says_
 def test_a_block_is_titled_by_its_caption_above_it_and_what_its_lines_are_for_is_said_once_on_the_page() -> None:
     def twice(doc: dict[str, Any]) -> None:
         forest = next(e for claim in doc["claims"] for e in claim["evidence"] if e["block"] == "forest")
-        lead = {**forest, "caption": "First look."}
-        doc["claims"][0]["evidence"] = [lead, {**forest, "caption": "Second look."}]
+        # A drawn margin is read on the stricter test's interval, whose lines are then said to be that.
+        query = {**forest["query"], "source": "readings", "measures": [], "arms": [], "strata": []}
+        strict = {**forest, "query": query, "reference": "margin"}
+        doc["claims"][0]["evidence"] = [{**strict, "caption": "First look."}, {**strict, "caption": "Second look."}]
 
     page = _page(twice, _luck(_OTHER, 0.02, -0.03))
     written, markdown, text = doc_page_html(page), doc_page_markdown(page), above_appendix_text(page)
     for form in (written, markdown, text):
         first, second = form.index("First look."), form.index("Second look.")
-        told = form.index("read luck for whether there is a difference")
-        assert first < told < second and form.count("read luck for whether there is a difference") == 1
+        told = form.index("It assumes nothing about how results vary")
+        assert first < told < second and form.count("It assumes nothing about how results vary") == 1
     drawn = written[written.index("First look.") - 40 :]
-    assert drawn.index("First look.") < drawn.index("<figure") < drawn.index("read luck for whether")
+    assert drawn.index("First look.") < drawn.index("<figure") < drawn.index("It assumes nothing about")
 
 
 @pytest.mark.parametrize(
