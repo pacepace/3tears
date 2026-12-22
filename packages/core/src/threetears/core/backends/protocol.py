@@ -32,6 +32,7 @@ from uuid import UUID
 from threetears.interfaces.errors import PicklesWhole
 
 if TYPE_CHECKING:
+    from threetears.core.backends.row_filter import RowFilter
     from threetears.core.collections.schema_backed import TableSchema
 
 __all__ = [
@@ -51,6 +52,10 @@ __all__ = [
     "CopyingStore",
     "DurableStore",
     "FileLoad",
+    "Distance",
+    "FilterDeletingStore",
+    "FilteredReadingStore",
+    "NearestReadingStore",
     "ArrowGoneMarkingStore",
     "GoneMarkingStore",
     "KeyLedReadingStore",
@@ -1226,6 +1231,153 @@ class KeyLedReadingStore(Protocol):
         :ptype conn: Any
         :return: the rows
         :rtype: list[dict[str, Any]]
+        """
+        ...
+
+
+#: the distance a nearest-vector read orders by: one less the cosine similarity, or the straight-line length
+Distance = Literal["cosine", "euclidean"]
+
+
+@runtime_checkable
+class FilteredReadingStore(Protocol):
+    """A durable store that reads the rows of one table a :class:`~threetears.core.backends.row_filter.RowFilter`
+    names: values a column holds or does not, patterns, an age, a membership in another table.
+
+    For a read :meth:`DurableStore.scan`'s equality filters cannot name. The Postgres, SQLite and BigQuery stores
+    conform, with the same answers. No method takes SQL.
+    """
+
+    async def fetch_where(
+        self,
+        table: str,
+        where: RowFilter,
+        *,
+        columns: Sequence[str] | None = None,
+        newest_by: str | None = None,
+        limit: int | None = None,
+        conn: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Read the rows of ``table`` that ``where`` names, each as ``fetch_one`` reads it.
+
+        In key order the read is paged as :meth:`DurableStore.scan` is, by the declared index the filter's equality
+        conditions lead, so no statement reads more than the store's page; a filter with no condition reads every
+        row. With ``newest_by`` it is one statement: the rows ordered by that column, newest first, a row holding
+        no value last, rows of one value in key order.
+
+        :param table: the table; its schema registered with the store
+        :ptype table: str
+        :param where: the rows to read
+        :ptype where: RowFilter
+        :param columns: the columns each row answers, in any order; every declared column when None
+        :ptype columns: Sequence[str] | None
+        :param newest_by: the column to order by, newest first; key order when None
+        :ptype newest_by: str | None
+        :param limit: the most rows to answer; required with ``newest_by``, every row named when None
+        :ptype limit: int | None
+        :param conn: the caller's transaction handle the read runs on; ``None`` uses the backend's own
+        :ptype conn: Any
+        :return: the rows, in the order read
+        :rtype: list[dict[str, Any]]
+        :raises ValueError: when the table is not registered, the filter or ``columns`` names a column or table
+            the store does not hold or asks what a column's type cannot answer, ``limit`` is under one, or
+            ``newest_by`` is given without a limit or with one past what a statement answers
+        """
+        ...
+
+
+@runtime_checkable
+class FilterDeletingStore(Protocol):
+    """A durable store that deletes the rows of one table that
+    :class:`~threetears.core.backends.row_filter.RowFilter` values name.
+
+    For a delete no key list names: every row of a kind older than an instant, every row a parent no longer holds.
+    The Postgres, SQLite and BigQuery stores conform, with the same answers. No method takes SQL. A store whose
+    tables hold a key index deletes as it reads by a filter: a page of the named rows' keys read, those rows deleted
+    by key, until none is left, so no statement of it reads or writes a whole table.
+    """
+
+    async def delete_where(
+        self,
+        table: str,
+        where: RowFilter | Sequence[RowFilter],
+        *,
+        conn: Any = None,
+    ) -> int:
+        """Delete every row of ``table`` that ``where`` names; return how many went.
+
+        Given several filters, a row any of them names goes, and is counted once. The delete is whole: on the
+        caller's transaction when ``conn`` is given, else in one of the store's own, so every filter's rows go or
+        none does. A filter holding no condition is refused, never read as the whole table: that is
+        :meth:`TruncatingStore.truncate`.
+
+        :param table: the table; its schema registered with the store
+        :ptype table: str
+        :param where: the rows to delete: one filter, or several
+        :ptype where: RowFilter | Sequence[RowFilter]
+        :param conn: the caller's transaction handle the delete binds to; ``None`` uses the backend's own
+        :ptype conn: Any
+        :return: the rows deleted
+        :rtype: int
+        :raises ValueError: when the table is not registered, a filter names a column or table the store does not
+            hold or asks what a column's type cannot answer, or a filter holds no condition
+        """
+        ...
+
+
+@runtime_checkable
+class NearestReadingStore(Protocol):
+    """A durable store that reads the rows of one table nearest a vector, within a
+    :class:`~threetears.core.backends.row_filter.RowFilter`.
+
+    The Postgres store (pgvector) and the BigQuery store (``VECTOR_SEARCH``) conform, with the same answers; a
+    store with no vector search does not claim it. No method takes SQL.
+    """
+
+    async def fetch_nearest(
+        self,
+        table: str,
+        column: str,
+        vector: Sequence[float],
+        where: RowFilter,
+        *,
+        limit: int,
+        distance: Distance = "cosine",
+        columns: Sequence[str] | None = None,
+        conn: Any = None,
+    ) -> list[tuple[dict[str, Any], float]]:
+        """The ``limit`` rows ``where`` names whose ``column`` is nearest ``vector``, each with its distance,
+        nearest first.
+
+        The read is pinned: ``where`` names at least one column by a value in ``equals``, the scope the rows are
+        ranked within. The table's schema declares a vector index of ``column`` (``hnsw``, ``ivfflat``), which a
+        store that keeps indexes answers through; a read of a column with none is refused by every store. A row holding no vector is never answered, nor, under cosine, one holding only zeros, which
+        has no direction. Rows at one distance come in no promised order. A store answers through an
+        approximate-nearest-neighbour index of the column when the table has one, so the rows are the nearest that
+        index finds.
+
+        :param table: the table; its schema registered with the store
+        :ptype table: str
+        :param column: the vector column the rows are ranked by
+        :ptype column: str
+        :param vector: the vector the rows are nearest to, as wide as the column
+        :ptype vector: Sequence[float]
+        :param where: the rows to rank
+        :ptype where: RowFilter
+        :param limit: the most rows to answer, at least one and at most a page of the store
+        :ptype limit: int
+        :param distance: ``cosine`` (one less the cosine similarity) or ``euclidean`` (the straight-line length)
+        :ptype distance: Distance
+        :param columns: the columns each row answers; every declared column when None
+        :ptype columns: Sequence[str] | None
+        :param conn: the caller's transaction handle the read binds to; ``None`` uses the backend's own
+        :ptype conn: Any
+        :return: each row, read-coerced, and its distance from ``vector``
+        :rtype: list[tuple[dict[str, Any], float]]
+        :raises ValueError: when the table is not registered, the filter or ``columns`` names what the store does
+            not hold, the filter pins no column, ``column`` is not a vector column or has no declared vector
+            index, ``vector`` is not its width or
+            is all zeros under cosine, the distance is unknown, or ``limit`` is under one or past a page
         """
         ...
 

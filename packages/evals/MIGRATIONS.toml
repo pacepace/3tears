@@ -57,12 +57,14 @@
 # callers.
 
 [[release]]
-version = "unreleased"
+version = "0.101.0"
 since = "v0.100.1"
 summary = """
-A large stored analysis or report snapshot is kept in parts, runs may be scheduled, their watched
-measures checked at figures of their own and their runs held to registered bars, a host is asked to vouch for a person
-per operation, and names no host, example or page uses leave the public roots. The durable versions are in `notes`.
+Core gains a BigQuery dataset as an L3, the read, delete and nearest-vector contracts that take a row filter, and a
+calendar date, a float and a list of strings as column types. In 3tears-evals, a large stored analysis or report
+snapshot is kept in parts, runs may be scheduled, their watched measures checked at figures of their own and their
+runs held to registered bars, a host is asked to vouch for a person per operation, and names no host, example or page
+uses leave the public roots. The durable versions are in `notes`.
 """
 notes = [
     "An estimate runs under the launch's spend mode (#1618). `quote_launch` takes `spend_mode` (`apparatus` by default) and the `launch_estimate` action passes on the one it is given, so a kind's `plan_arm` and `price_largest_call` read the launch's real mode from `launch_group.spend_mode` during an estimate, where they read `apparatus` before. An estimate stating `monitoring` is refused, as a hand launch is; it was priced as `apparatus` before. `LaunchQuote` and `LaunchEstimate` carry `spend_mode` and `notices` (new, defaulted). Port: an estimate that stated `monitoring` states `apparatus` or `decision`. No stored document moves.",
