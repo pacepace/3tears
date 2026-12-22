@@ -14,10 +14,13 @@ claim, when this module is loaded.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from threetears.evals.analysis.errors import UnresolvableReference
+from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
+from threetears.evals.analysis.report.charts import level_head
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LIKELY_RANGE_LEVEL
 from threetears.evals.analysis.report.parts import (
     resolve_cells,
     resolve_changes,
@@ -31,6 +34,7 @@ from threetears.evals.analysis.report.parts.charting import ChartContext, KindRe
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.parts.model import PageChart
 from threetears.evals.analysis.report.rows import config_grid
+from threetears.evals.analysis.report.words import label_case
 from threetears.evals.kernel.chart_query import ChartSpec
 
 __all__ = ["resolve_chart"]
@@ -101,3 +105,23 @@ def resolve_chart(
     context = ChartContext(spec=spec, look=look, title=title or fallback_title or spec.kind, forms=forms)
     drawn = resolver(context)
     return PageChart(title=title, chart=drawn.block, notes=list(drawn.notes))
+
+
+def as_drawn(block: ChartBlock | TableBlock, spec: ChartSpec) -> tuple[str, Sequence[float]]:
+    """The interval level and the axis a drawn block prints, for whoever tells of the block beside it: its spec's, but
+    where it draws its changes' likely ranges, whose name and level its head states and whose axis is fitted to them
+    (none is stated); and no level where it draws no interval at all.
+
+    :param block: The block as it was drawn (:func:`resolve_chart`).
+    :param spec: The chart it was drawn from.
+    :return: ``(the level, empty for none; the axis's two ends, empty where it is fitted)``.
+    """
+    likely = level_head(LIKELY_RANGE_LEVEL, LIKELY_RANGE)
+    if isinstance(block, TableBlock):
+        return (likely if any(column.header == label_case(likely) for column in block.columns) else spec.level), ()
+    data = block.data
+    if getattr(data, "range_name", None) is not None:
+        return likely, ()
+    if data is not None and spec.level and hasattr(data, "level") and data.level is None:
+        return "", spec.domain
+    return spec.level, spec.domain

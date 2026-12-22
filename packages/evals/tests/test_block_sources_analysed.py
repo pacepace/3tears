@@ -30,6 +30,7 @@ from typing import Any
 import pytest
 
 from packages.evals.tests.analyst_support import fixture_inputs, shape_snapshots
+from packages.evals.tests.report_doc_support import strict_only
 from packages.evals.tests.figure_support import figure_number
 from threetears.evals.analysis.analyst.blocks import block_render
 from threetears.evals.analysis.analyst.compare import arms_compare
@@ -385,7 +386,8 @@ def _paired_pairs() -> list[tuple[ReportInput, str, str, str]]:
 
 @pytest.mark.parametrize("kind", ["dot_interval", "table"])
 def test_a_compare_block_names_its_arms_and_measure_by_reader_names_never_by_id_or_key(kind: str) -> None:
-    for held, control, candidate, key in _paired_pairs():
+    for ranged, control, candidate, key in _paired_pairs():
+        held = strict_only(ranged)
         query = _query("compare", arms=[control, candidate], measures=[key], strata=["overall"])
         block = block_render(held, block_kind=kind, query=query)
         printed = " ".join([*block.notes, *(cell for row in block.rows for cell in row.cells)])

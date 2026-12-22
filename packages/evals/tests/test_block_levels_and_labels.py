@@ -32,6 +32,7 @@ from typing import Any
 import pytest
 
 from packages.evals.tests.analyst_support import fixture_inputs, shape_snapshots
+from packages.evals.tests.report_doc_support import strict_only
 from threetears.evals.analysis.analyst.blocks import block_render
 from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
@@ -71,7 +72,8 @@ def _inputs() -> dict[str, ReportInput]:
     """r1 to r5, the misfits, and the shape campaigns as their snapshots froze them."""
     held = dict(fixture_inputs())
     held |= {name: frozen_input(snapshot) for name, snapshot in shape_snapshots("s").items()}
-    return held
+    # The strict intervals are this module's subject, which a chart draws where no likely range is held.
+    return {name: strict_only(report_input) for name, report_input in held.items()}
 
 
 def _stated(level: float) -> str:
@@ -443,13 +445,12 @@ def test_a_money_charts_labels_and_ticks_share_one_spelling_grouped() -> None:
 # =============================================================================
 
 
-def test_a_price_step_carries_its_options_tags_as_its_short_label() -> None:
+def test_a_price_step_is_named_by_its_options_and_never_by_letters() -> None:
     for held, data in _price_charts():
         look = block_look(held, fact_arms(held))
         assert data.rows is not None
         for row in data.rows:
             assert row.id is not None
             first, _arrow, second = row.id.partition("→")
-            assert row.short_label is not None
-            assert look.arm(first).tag in row.short_label and look.arm(second).tag in row.short_label
-            assert len(row.short_label) < len(row.label)
+            assert look.arm(first).name in row.label and look.arm(second).name in row.label
+            assert row.short_label is None, "a letter stands for nothing on a chart whose key is folded away"

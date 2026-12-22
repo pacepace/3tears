@@ -62,7 +62,7 @@ from threetears.evals.analysis.report.keys.grammar import figure_key_grammar
 from threetears.evals.analysis.report.keys.prices import price_frontier
 from threetears.evals.analysis.report.keys.resolve import render
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.parts.resolve import resolve_chart
+from threetears.evals.analysis.report.parts.resolve import as_drawn, resolve_chart
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.rows import query_rows
@@ -368,6 +368,7 @@ def block_render(
             valid_values_from="block_catalog",
         )
     columns, rows = values_table(drawn.chart)
+    level, domain = as_drawn(drawn.chart, spec)
 
     def rendered(page: list[list[str]]) -> RenderedBlock:
         after = offset + len(page)
@@ -378,9 +379,9 @@ def block_render(
             reference_line=spec.reference[0].kind if spec.reference else None,
             emphasis=spec.emphasis,
             title=written,
-            level=spec.level,
+            level=level,
             unit=spec.unit,
-            domain=" to ".join(forms.declared(end).text for end in spec.domain),
+            domain=" to ".join(forms.declared(end).text for end in domain),
             reference=cite(spec.reference[0].key, report_input, forms=forms) if spec.reference else None,
             columns=columns,
             rows=[BlockRow(cells=cells) for cells in page],

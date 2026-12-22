@@ -25,7 +25,7 @@ from threetears.evals.analysis.report.keys.figure import (
     _count,
     _listed,
 )
-from threetears.evals.analysis.report.keys.luck import contrast_said, reading_said
+from threetears.evals.analysis.report.keys.luck import contrast_said, printed_change, reading_said
 from threetears.evals.analysis.report.keys.multiples import cost_multiple
 from threetears.evals.analysis.report.keys.names import _measure_reader_name, reader_name
 from threetears.evals.analysis.report.keys.vocabulary import (
@@ -335,7 +335,8 @@ def _contrasted(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
 def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: str, path: str) -> Figure:
     scale, unit = _contrast_scale(report_input, contrast.measure, contrast.kind)
     if statistic == "delta":
-        return _number(path, contrast.delta, "the delta", scale, unit=unit, change=True)
+        # The difference of the two figures the page prints for the arms, so no sentence states another.
+        return _number(path, printed_change(report_input, contrast), "the delta", scale, unit=unit, change=True)
     if statistic == "interval":
         return _interval(path, contrast.interval, "the interval", scale, unit=unit, change=True)
     if statistic in ("low", "high"):
