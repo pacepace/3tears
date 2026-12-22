@@ -285,7 +285,10 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
     a group is addressable two ways, and both are exact: by ``group_id``,
     and by ``name`` within its scope. the platform DDL makes ``name``
     unique per customer, and unique across platform-scoped rows, so
-    :meth:`get_by_name` returns at most one row.
+    :meth:`get_by_name` returns at most one row. a deployment whose group
+    names are labels migrates with ``register(runner,
+    group_names_unique=False)``: no such index, ``group_id`` the one handle,
+    and :meth:`get_by_name` refuses a name two live groups share.
 
     this class previously carried a nullable ``managed_key`` column and a
     ``get_by_managed_key``, on the stated grounds that ``name`` was "a
@@ -364,7 +367,8 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
             Column("customer_id", UUID_TYPE, nullable=True, immutable=True),
             # unique per scope: the platform DDL owns a partial unique index
             # per customer and another across platform-scoped rows, which is
-            # what makes get_by_name an exact lookup rather than a search.
+            # what makes get_by_name an exact lookup rather than a search
+            # (a label, not unique, under group_names_unique=False).
             Column("name", STRING_TYPE),
             Column("description", STRING_TYPE, nullable=True),
             Column(
@@ -621,7 +625,11 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
         ``name`` is unique per scope -- the platform DDL owns a partial
         unique index per customer and another across platform-scoped
         rows -- so this returns at most one row. the resolved row is
-        promoted into L1/L2 caches.
+        promoted into L1/L2 caches. a deployment whose group names are
+        labels (``register(runner, group_names_unique=False)``) has
+        neither index, and a scope may hold two live groups of one name:
+        such a name is refused rather than answered with whichever row
+        the database read first. resolve such a group by ``group_id``.
 
         the ``customer_id`` predicate uses ``IS NOT DISTINCT FROM`` so a
         ``None`` scope matches the platform partition's NULL exactly
@@ -634,18 +642,26 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
         :ptype customer_id: UUID | None
         :return: group entity or ``None`` when no group matches
         :rtype: GroupEntity | None
+        :raises LookupError: when more than one live group of the scope is named ``name`` (names are labels)
         """
         read_ticket = self.scan_ticket()  # before the first await
         result: GroupEntity | None = None
         if self.l3_pool is not None:
-            # each scope's own unique index: a platform name, or a customer's name
-            row = (
-                await read_row(self.l3_pool, "groups", by={"name": name, "customer_id": None}, records=True)
+            # each scope's own unique index: a platform name, or a customer's name. Every row the name names, not the
+            # first: where names are labels the index is absent and the scope may hold two
+            rows = (
+                await read_by(self.l3_pool, "groups", by={"name": name, "customer_id": None}, records=True)
                 if customer_id is None
-                else await read_row(self.l3_pool, "groups", by={"customer_id": customer_id, "name": name}, records=True)
+                else await read_by(self.l3_pool, "groups", by={"customer_id": customer_id, "name": name}, records=True)
             )
-            if row is not None:
-                data = self._coerce_row(dict(row))
+            if len(rows) > 1:
+                scope = "the platform" if customer_id is None else f"customer {customer_id}"
+                raise LookupError(
+                    f"{len(rows)} live groups of {scope} are named {name!r}: a group's name is a label here, so "
+                    "resolve the group by its group_id"
+                )
+            if rows:
+                data = self._coerce_row(dict(rows[0]))
                 self.write_to_cache_sync(data, read_since=read_ticket)
                 result = self.entity_class(data, is_new=False, collection=self)
         return result
@@ -657,7 +673,9 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
         limit: int = LISTING_PAGE,
         cursor: str | None = None,
     ) -> EntityPage[GroupEntity]:
-        """one page of the groups ``customer_id`` owns, by name, through ``uq_groups_customer_name``.
+        """one page of the groups ``customer_id`` owns, by name, through ``uq_groups_customer_name``; two of one name
+        (names as labels, ``register(runner, group_names_unique=False)``) by ``group_id``, so a page's end never falls
+        between them and skips the second.
 
         rows are promoted into L1/L2 caches for subsequent ``get(id)`` lookups.
 
@@ -678,7 +696,7 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
                 "groups",
                 columns=tuple(column.name for column in self.schema.columns),
                 by={"row_scope": "customer", "customer_id": customer_id},
-                order=[k.Sort("name")],
+                order=[k.Sort("name"), k.Sort("group_id", cast="uuid")],
                 limit=limit,
                 cursor=cursor,
             )

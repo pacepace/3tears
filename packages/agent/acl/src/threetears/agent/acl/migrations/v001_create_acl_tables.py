@@ -15,7 +15,11 @@ evaluator and the idempotent writers rely on:
   only workspace namespaces share a ``schema_name``; a platform namespace is
   one of the platform types;
 - a group's ``name`` is unique across platform rows and per customer, so
-  :meth:`GroupCollection.get_by_name` returns at most one row;
+  :meth:`GroupCollection.get_by_name` returns at most one row -- unless the
+  deployment's group names are labels (``register(runner,
+  group_names_unique=False)``): then the two group-name indexes
+  (:data:`GROUP_NAME_INDEXES`) are left out, and a group is told apart by
+  ``group_id`` alone;
 - a role's ``name`` is unique the same way, by ownership;
 - a grant's natural key is unique -- ``(group_id, role_id,
   scope_namespace_id, managed_by)`` for a namespace grant, ``(group_id,
@@ -36,10 +40,12 @@ Idempotent: every table, constraint and index checks first.
 
 from __future__ import annotations
 
+from typing import Final
+
 from threetears.core.data.store import DataStore
 from threetears.observe import get_logger
 
-__all__ = ["ACL_TABLES_DDL", "create_acl_tables"]
+__all__ = ["ACL_TABLES_DDL", "GROUP_NAME_INDEXES", "create_acl_tables"]
 
 log = get_logger(__name__)
 
@@ -165,14 +171,33 @@ ACL_TABLES_DDL: tuple[str, ...] = (
 )
 
 
-async def create_acl_tables(store: DataStore) -> None:
+#: the indexes making a group's name unique in its scope, which a deployment whose group names are labels leaves out
+GROUP_NAME_INDEXES: Final[tuple[str, ...]] = ("uq_groups_platform_name", "uq_groups_customer_name")
+
+
+def _creates_a_group_name_index(statement: str) -> bool:
+    """whether ``statement`` is one of :data:`ACL_TABLES_DDL`'s that creates a :data:`GROUP_NAME_INDEXES` index.
+
+    :param statement: the statement
+    :ptype statement: str
+    :return: whether it creates one
+    :rtype: bool
+    """
+    return any(f"CREATE UNIQUE INDEX IF NOT EXISTS {index} " in statement for index in GROUP_NAME_INDEXES)
+
+
+async def create_acl_tables(store: DataStore, *, group_names_unique: bool = True) -> None:
     """Create the five rbac tables, their keys and their uniqueness.
 
     :param store: the migration's data store
     :ptype store: DataStore
+    :param group_names_unique: whether a group's name is unique in its scope; False leaves out
+        :data:`GROUP_NAME_INDEXES` (the deployment's group names are labels) and runs every other statement
+    :ptype group_names_unique: bool
     :return: nothing
     :rtype: None
     """
     for statement in ACL_TABLES_DDL:
-        await store.execute(statement)
-    log.info("agent-acl v001: rbac tables created")
+        if group_names_unique or not _creates_a_group_name_index(statement):
+            await store.execute(statement)
+    log.info("agent-acl v001: rbac tables created", extra={"extra_data": {"group_names_unique": group_names_unique}})

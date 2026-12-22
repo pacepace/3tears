@@ -8,6 +8,28 @@ packages (bumped in lock-step).
 
 ## v0.101.0 -- 2026-12-21
 
+### agent-acl: a deployment whose group names are labels runs agent-acl's own migrations
+
+**Added:** `threetears.agent.acl.migrations.register(runner, *, group_names_unique=True)`. A deployment that tells a
+group apart by `group_id` alone, and lets two groups of one scope share a `name` (a label a person reads: "Editors"
+twice in one tenant), registers with `group_names_unique=False`. v001 then creates neither `uq_groups_platform_name`
+nor `uq_groups_customer_name`, and v008 leaves them out of its live-only swap (it swaps the role name indexes alone).
+Every other statement runs as before. v001 and v008 are registered under their own names either way, so the ledger is
+the same: a schema migrated with either setting applies nothing under the other, and keeps the group-name uniqueness
+it was built with. `threetears.agent.acl.l3_tables.register_acl_tables(metadata, *, group_names_unique=True)` takes
+the same setting, so a consumer's SQLAlchemy `groups` declares no uniqueness its database lacks; the parity test
+holds the tables to the migrations under both settings.
+
+**Changed:** `GroupCollection.page_by_customer` pages by `(name, group_id)`, not by `name` alone, so a page's end never
+falls between two groups of one name and skips the second. With names unique the order is the one it was.
+`GroupCollection.get_by_name` reads every live row the name names and raises `LookupError` when there are two, rather
+than answer whichever row the database read first; with names unique there is never more than one.
+
+**Consumers:** nothing to change: the default keeps the uniqueness. A label deployment resolves a group by
+`group_id`, never `get_by_name`. The `groups` keys agent-acl registers for keyset reads
+(`register_table_keys`: `(customer_id, name)` and `(name,)`) still name the uniqueness the default migrations give; a
+label deployment's own keyset read of `groups` by name must break its ties by `group_id` too.
+
 ### conversations: a request recorded or answered inside the caller's transaction, and one pending request per key
 
 **Added:** `RequestBroker.record(new, *, within=None)` and `RequestBroker.answer(..., within=None)` take a

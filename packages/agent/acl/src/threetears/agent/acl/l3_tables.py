@@ -52,6 +52,7 @@ from threetears.agent.acl.collections import (
     RoleAssignmentCollection,
     RoleCollection,
 )
+from threetears.agent.acl.migrations.v001_create_acl_tables import GROUP_NAME_INDEXES
 from threetears.agent.acl.migrations.v006_access_tables_carry_their_epoch import STAMPED_TABLES
 from threetears.agent.acl.migrations.v007_namespaces_keyed_by_id import NAMESPACES
 
@@ -171,17 +172,19 @@ def _namespaces_table(metadata: MetaData) -> Table:
     )
 
 
-def _groups_table(metadata: MetaData) -> Table:
+def _groups_table(metadata: MetaData, group_names_unique: bool) -> Table:
     """``groups`` as the migrations leave it.
 
     :param metadata: the metadata to register it on
     :ptype metadata: MetaData
+    :param group_names_unique: whether a group's name is unique in its scope, as the migrations were registered
+    :ptype group_names_unique: bool
     :return: the table
     :rtype: Table
     """
     if "groups" in metadata.tables:
         return metadata.tables["groups"]
-    return Table(
+    table = Table(
         "groups",
         metadata,
         Column("row_scope", String(20), nullable=False),
@@ -210,6 +213,11 @@ def _groups_table(metadata: MetaData) -> Table:
         # the same table a process caches: a consumer's one metadata serves its L1 too
         info={L1_EVICTION_INFO: GroupCollection.schema.l1_eviction},
     )
+    if not group_names_unique:
+        # names as labels: v001 creates neither name index (declared above, beside the table, as the walk reads them)
+        for index in [index for index in table.indexes if index.name in GROUP_NAME_INDEXES]:
+            table.indexes.discard(index)
+    return table
 
 
 def _group_members_table(metadata: MetaData) -> Table:
@@ -358,7 +366,7 @@ def _role_assignments_table(metadata: MetaData) -> Table:
     )
 
 
-def register_acl_tables(metadata: MetaData) -> dict[str, Table]:
+def register_acl_tables(metadata: MetaData, *, group_names_unique: bool = True) -> dict[str, Table]:
     """register the five access tables on ``metadata`` as the migrations leave them, and return them by name.
 
     Idempotent: a table already on ``metadata`` comes back as it is. A metadata holds one table a name, so a consumer
@@ -367,8 +375,18 @@ def register_acl_tables(metadata: MetaData) -> dict[str, Table]:
 
     :param metadata: the metadata to register them on
     :ptype metadata: MetaData
+    :param group_names_unique: as the consumer registers the migrations
+        (:func:`threetears.agent.acl.migrations.register`): False declares ``groups`` without
+        ``uq_groups_platform_name`` and ``uq_groups_customer_name``, which those migrations then never create
+    :ptype group_names_unique: bool
     :return: table name to table, in the order they are created, each before any table whose foreign key names it
     :rtype: dict[str, Table]
     """
-    factories = (_namespaces_table, _groups_table, _group_members_table, _roles_table, _role_assignments_table)
-    return {table.name: table for table in (factory(metadata) for factory in factories)}
+    tables = (
+        _namespaces_table(metadata),
+        _groups_table(metadata, group_names_unique),
+        _group_members_table(metadata),
+        _roles_table(metadata),
+        _role_assignments_table(metadata),
+    )
+    return {table.name: table for table in tables}

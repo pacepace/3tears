@@ -37,11 +37,18 @@ version history:
 - v012 widens ``role_assignments.scope_type`` to admit ``subtree`` and ``group_members.member_type`` to admit ``group``,
   the two shapes the evaluator resolves and v001's checks refused, and refuses a malformed subtree root (3tears v0.97.0).
 
+A deployment whose group names are labels, not identifiers (it tells a group apart by ``group_id``, and two groups of
+one scope may share a name), registers with ``group_names_unique=False``: v001 leaves out the two group-name unique
+indexes and v008 leaves them out of its swap. Every step keeps its ledger name, so the option is read only where those
+two steps have not yet run: a schema keeps the group-name uniqueness it was built with.
+
 ``agent_tools_platform`` ALTERs ``namespaces``; a deployment that runs
 both registers it with ``depends_on=("agent_acl",)``.
 """
 
 from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
 
 from threetears.agent.acl.collections import (
     GroupCollection,
@@ -64,29 +71,66 @@ from threetears.agent.acl.migrations.v011_owner_namespace_by_id import owner_nam
 from threetears.agent.acl.migrations.v012_tables_admit_subtree_grants_and_nested_groups import (
     tables_admit_subtree_grants_and_nested_groups,
 )
-from threetears.core.data.migrations import MigrationRunner, MigrationScope, PackageMigrations
+from threetears.core.data.migrations import MigrationFunc, MigrationRunner, MigrationScope, PackageMigrations
+from threetears.core.data.store import DataStore
 
 PACKAGE_NAME = "agent_acl"
 
 
-def register(runner: MigrationRunner) -> PackageMigrations:
+def _group_names(migration: Callable[..., Awaitable[None]], group_names_unique: bool) -> MigrationFunc:
+    """``migration`` with the deployment's ``group_names_unique`` bound, as the runner calls a step (the store alone).
+
+    :param migration: v001 or v008, each taking ``group_names_unique`` by keyword
+    :ptype migration: Callable[..., Awaitable[None]]
+    :param group_names_unique: whether a group's name is unique in its scope
+    :ptype group_names_unique: bool
+    :return: the body taking only the store, named as ``migration``
+    :rtype: MigrationFunc
+    """
+
+    async def migrate(store: DataStore) -> None:
+        """run the bound migration.
+
+        :param store: DataStore bound to the platform schema
+        :ptype store: DataStore
+        :return: nothing
+        :rtype: None
+        """
+        await migration(store, group_names_unique=group_names_unique)
+
+    # named as the migration it runs, for a reader of the registered steps as well as the ledger's description
+    migrate.__name__ = migration.__name__
+    migrate.__qualname__ = migration.__qualname__
+    return migrate
+
+
+def register(runner: MigrationRunner, *, group_names_unique: bool = True) -> PackageMigrations:
     """
     register agent-acl migrations with the given runner.
 
+    ``group_names_unique`` False is for a deployment whose group names are labels: v001 creates no
+    ``uq_groups_platform_name`` / ``uq_groups_customer_name`` and v008 swaps the role name indexes alone; every other
+    statement runs as before. v001 and v008 are registered under their functions' own names either way, so a schema
+    migrated with either setting keeps the ledger it has, and the setting takes effect only where they have not run.
+    Hold a consumer's SQLAlchemy tables to the same setting (:func:`~threetears.agent.acl.l3_tables.
+    register_acl_tables`).
+
     :param runner: canonical migration runner to register with
     :ptype runner: MigrationRunner
+    :param group_names_unique: whether a group's name is unique among its scope's live groups; default True
+    :ptype group_names_unique: bool
     :return: populated package registration
     :rtype: PackageMigrations
     """
     pkg = PackageMigrations(name=PACKAGE_NAME, scope=MigrationScope.PLATFORM)
-    pkg.version(1)(create_acl_tables)
+    pkg.step(1, name=create_acl_tables.__name__)(_group_names(create_acl_tables, group_names_unique))
     pkg.version(2)(create_acl_reader_indexes)
     pkg.version(3)(create_acl_namespace_reader_indexes)
     pkg.version(4)(create_acl_keyed_method_indexes)
     pkg.version(5)(add_assignment_customer)
     pkg.version(6)(access_tables_carry_their_epoch)
     pkg.version(7)(namespaces_keyed_by_id)
-    pkg.version(8)(names_hold_live_rows_only)
+    pkg.step(8, name=names_hold_live_rows_only.__name__)(_group_names(names_hold_live_rows_only, group_names_unique))
     pkg.version(9)(grant_indexes_take_the_hub_s_shape)
     pkg.version(10)(live_pages_read_live_indexes)
     pkg.version(11)(owner_namespace_by_id)
