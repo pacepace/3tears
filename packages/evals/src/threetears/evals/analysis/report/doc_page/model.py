@@ -93,6 +93,14 @@ class DocConfidence(EvalDocumentModel):
     words: str = Field(description="The form, in code's words, as a sentence.")
     leads: list[DocCaveatLine] = Field(description="The at most two caveats page one says, the weightiest first.")
     rest: list[DocCaveatLine] = Field(description="Every other caveat, folded under its count, in rank order.")
+    weighty: bool = Field(
+        default=False, description="Whether one of the rest could reverse the call, so the fold calls none smaller."
+    )
+    sure: str = Field(
+        default="",
+        description="How sure the call is as a line of its own, where the page has no luck figure to say it; empty "
+        "otherwise.",
+    )
 
 
 class DocCompareRow(EvalDocumentModel):
@@ -109,6 +117,7 @@ class DocCompareRow(EvalDocumentModel):
     strength: Literal["clear", "likely", "chance", "none"] = Field(
         description="The luck's band, which sets how strongly the words are set and nothing else; none with no luck."
     )
+    quiet: bool = Field(default=False, description="Whether luck gives the gap at least as often as not.")
 
 
 class DocCompareGroup(EvalDocumentModel):
@@ -116,6 +125,10 @@ class DocCompareGroup(EvalDocumentModel):
 
     measure: str = Field(description="The measure's reader name, with the unit its values share.")
     rows: list[DocCompareRow] = Field(description="A row per aspect and arm, in the input's order of aspects.")
+    quiet: str = Field(
+        default="",
+        description="The rows of a long table that show no sign of a difference, in one line; empty for none.",
+    )
 
 
 class DocCompare(EvalDocumentModel):
@@ -125,7 +138,11 @@ class DocCompare(EvalDocumentModel):
     arm: str = Field(description="The compared arm's name, over its values; empty where it compares several.")
     several: bool = Field(description="Whether it compares more than one arm, so each row names its own.")
     groups: list[DocCompareGroup] = Field(description="The rows by measure, in the document's order of measures.")
-    reading: str = Field(description="The one line saying how to read luck; empty where no row states one.")
+    luck: bool = Field(description="Whether any row states a luck figure, which then says how sure each gap is.")
+    notes: list[str] = Field(
+        description="The sentences of the small paragraph under it: how to read luck, what passes, how far one version "
+        "run twice read apart, what was not read."
+    )
 
 
 class DocEntry(EvalDocumentModel):
@@ -310,7 +327,7 @@ def smaller_caveats(confidence: DocConfidence) -> str:
     count = len(confidence.rest)
     if not count:
         return ""
-    return SMALLER_CAVEATS["one" if count == 1 else "many"].format(count=count)
+    return SMALLER_CAVEATS[confidence.weighty]["one" if count == 1 else "many"].format(count=count)
 
 
 def caveats_line(labels: Sequence[str]) -> str:

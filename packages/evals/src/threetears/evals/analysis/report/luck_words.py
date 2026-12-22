@@ -68,7 +68,7 @@ WITHIN_MARGIN: Final = "within the margin"
 #: The one line that explains the figure and its bands, near the top of a page, once.
 HOW_TO_READ_LUCK: Final = (
     "How to read this: “luck” is how often two identical versions would differ this much. Under 1% is clear, 1–10% is "
-    "likely, and over 10% could easily be chance. With many comparisons, a few will look unlikely by luck alone."
+    "likely, and over 10% could easily be chance."
 )
 
 #: The undecided wordings a written report no longer uses: each says less than the luck figure does, and a reader takes

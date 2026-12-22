@@ -16,8 +16,9 @@ with no class, style or script of its own:
   the amber ``.flag`` where the document has one; the comparison table (``.versus``, a row group per measure, its verdict
   words set stronger the less likely luck is) with the one line saying how to read luck, and the arms it leaves out
   (``.also``); the entries (``.points``), each a line opened by its bold lead-in; and the caveats (``.before``,
-  ``data-part="confidence"``): the ones page one says, a clause saying when each matters set quieter after it, then the
-  rest in one closed ``<details>`` under their count, a checked one as ``li.checked``;
+  ``data-part="confidence"``): how sure the call is where no luck figure says it, the ones page one says run in after
+  their bold lead-in, then the rest in one closed ``<details>`` on the same line under their count, a checked one as
+  ``li.checked``;
 - each claim a ``section`` (``data-part="claim"``, ``id="claim-<place>"``) headed by its first sentence at its weight's
   size (an ``h2`` for a lead claim, an ``h3`` for support, a ``.takeaway`` paragraph for detail), what else it says as a
   paragraph under it, then each evidence
@@ -118,7 +119,11 @@ _CHECKED = ' class="checked"'
 _OF_THE_TIME = " of the time"
 
 #: Each claim weight's heading: its type size, and nothing else.
-_WEIGHT_TAGS = {"lead": ("<h2>", "</h2>"), "support": ("<h3>", "</h3>"), "detail": ('<p class="takeaway">', "</p>")}
+_WEIGHT_TAGS = {
+    "lead": ('<h2 dir="auto">', "</h2>"),
+    "support": ('<h3 dir="auto">', "</h3>"),
+    "detail": ('<p class="takeaway" dir="auto">', "</p>"),
+}
 
 
 def _prose(text: str) -> str:
@@ -165,13 +170,25 @@ def _verdict(row: DocCompareRow) -> str:
     return f'<span class="said">{_said(row.arm)} </span>{escape(row.so.removeprefix(f"{row.arm} "))}'
 
 
-def _compare_row(row: DocCompareRow, *, several: bool) -> str:
-    arm = f"<span>{_said(row.arm)}</span>" if several else ""
+def _compare_row(row: DocCompareRow, compare: DocCompare) -> str:
+    """A row, each figure naming whose it is for a phone, which stacks a wide row and has no head over its figures."""
+    arm = f"<span>{_said(row.arm)}</span>" if compare.several else ""
     return (
         f'<tr data-luck="{row.strength}"><th scope="row">{_said(row.aspect)}{arm}</th>'
-        f'<td class="r">{_said(row.control_value)}</td><td class="r">{_said(row.value)}</td>'
+        f'<td class="r" data-of="{escape(compare.control)}">{_said(row.control_value)}</td>'
+        f'<td class="r" data-of="{escape(row.arm)}">{_said(row.value)}</td>'
         f'<td class="luck">{_luck(row.luck)}</td><td class="so">{_verdict(row)}</td></tr>'
     )
+
+
+#: The longest name whose column a phone still has room for beside the verdict.
+_NARROW_NAME = 8
+
+
+def _stacks(compare: DocCompare) -> bool:
+    """Whether a phone sets each row as two lines, its aspect and verdict then its figures: where a name over a column, or
+    an arm named in each row, would push the verdict past the edge."""
+    return compare.several or max(len(compare.control), len(compare.arm)) > _NARROW_NAME
 
 
 def _compare(compare: DocCompare) -> str:
@@ -192,44 +209,45 @@ def _compare(compare: DocCompare) -> str:
             if one
             else f'<tr class="of"><th scope="rowgroup" colspan="{len(heads)}">{_said(group.measure)}</th></tr>'
         )
-        + "".join(_compare_row(row, several=compare.several) for row in group.rows)
+        + "".join(_compare_row(row, compare) for row in group.rows)
+        + (f'<tr class="quiet"><td colspan="{len(heads)}">{_said(group.quiet)}</td></tr>' if group.quiet else "")
         + "</tbody>"
         for group in compare.groups
     )
-    reading = f'<p class="how">{escape(compare.reading)}</p>' if compare.reading else ""
+    reading = f'<p class="how">{_said(" ".join(compare.notes))}</p>' if compare.notes else ""
     return (
-        f'<div class="versus{" several" if compare.several else ""}" data-part="compare"><div class="tbl"><table><thead><tr>{"".join(heads)}</tr></thead>'
+        f'<div class="versus{" stacks" if _stacks(compare) else ""}" data-part="compare"><div class="tbl"><table><thead><tr>{"".join(heads)}</tr></thead>'
         f"{bodies}</table></div>{reading}</div>"
     )
 
 
 def _entry(entry: DocEntry) -> str:
-    return f'<p data-slot="{escape(entry.key)}"><b>{_prose(entry.title)}:</b> {_prose(entry.text)}</p>'
+    return f'<p dir="auto" data-slot="{escape(entry.key)}"><b>{_prose(entry.title)}:</b> {_prose(entry.text)}</p>'
 
 
 def _caveat_said(line: DocCaveatLine) -> str:
-    fact, then = caveat_parts(line)
-    return f"{_prose(fact)}<span>{_prose_after(then)}</span>" if then else _prose(fact)
-
-
-def _prose_after(text: str) -> str:
-    """Prose that continues a sentence: :func:`_prose`, the space it opens on kept."""
-    return (" " if text.startswith(" ") else "") + _prose(text)
+    return _prose("".join(caveat_parts(line)))
 
 
 def _confidence(confidence: DocConfidence) -> str:
-    """Page one's caveats: the ones it says, then every other in one closed fold under their count."""
-    words = "" if confidence.form == "low" else f"<p>{escape(confidence.words)}</p>"
-    leads = [f"<li>{_caveat_said(line)}</li>" for line in confidence.leads]
-    said = f"<ul>{''.join(leads)}</ul>" if leads else ""
+    """How sure the call is where the page's table cannot say, then page one's caveats after their bold lead-in, set as
+    the entries above them are, and every other in one closed fold on the same line under their count; nothing where
+    there is none of it."""
+    parts = [f'<p class="how-sure">{escape(confidence.sure)}</p>'] if confidence.sure else []
+    said = " ".join(_caveat_said(line) for line in confidence.leads)
+    lead = f'<p dir="auto"><b>{escape(BEFORE_RELYING)}:</b> {said}</p>' if said else ""
     fold = ""
     if confidence.rest:
-        items = "".join(f"<li{_CHECKED if line.checked else ''}>{_caveat_said(line)}</li>" for line in confidence.rest)
+        words = "" if confidence.sure or confidence.form == "low" else f"<p>{escape(confidence.words)}</p>"
+        items = "".join(
+            f'<li dir="auto"{_CHECKED if line.checked else ""}>{_caveat_said(line)}</li>' for line in confidence.rest
+        )
         fold = f"<details><summary>{escape(smaller_caveats(confidence))}</summary>{words}<ul>{items}</ul></details>"
-    return (
-        f'<div class="before" data-part="confidence" data-form="{escape(confidence.form)}">'
-        f"<h2>{escape(BEFORE_RELYING)}</h2>{said}{fold or words}</div>"
-    )
+    if lead or fold:
+        parts.append(f'<div class="caveats">{lead}{fold}</div>')
+    if not parts:
+        return ""
+    return f'<div class="before" data-part="confidence" data-form="{escape(confidence.form)}">{"".join(parts)}</div>'
 
 
 def _block(evidence: DocEvidence, chart_id: str, *, static: bool) -> str:
@@ -243,7 +261,7 @@ def _block(evidence: DocEvidence, chart_id: str, *, static: bool) -> str:
             drawn = f'<div class="table-block" data-table="{escape(block.name)}">{grid_html(block)}</div>'
         drawn += "".join(f'<p class="cap">{_said(note)}</p>' for note in evidence.chart.notes)
     degraded = f'<p class="cap">{_said(evidence.degraded)}</p>' if evidence.degraded else ""
-    return f'<div class="evidence"><p class="title">{_prose(evidence.caption)}</p>{drawn}{degraded}</div>'
+    return f'<div class="evidence"><p class="title" dir="auto">{_prose(evidence.caption)}</p>{drawn}{degraded}</div>'
 
 
 def _levels_said(claims: Sequence[DocClaim]) -> list[DocClaim]:
@@ -281,7 +299,7 @@ def _claim(claim: DocClaim, *, static: bool) -> str:
     blocks = "".join(
         _block(evidence, f"claim-{claim.place}-{index}", static=static) for index, evidence in enumerate(claim.evidence)
     )
-    body = f'<p class="body">{_prose(claim.body)}</p>' if claim.body else ""
+    body = f'<p class="body" dir="auto">{_prose(claim.body)}</p>' if claim.body else ""
     return (
         f'<section data-part="claim" data-weight="{escape(claim.weight)}" id="claim-{claim.place}">'
         f"<header>{opening}{_prose(claim.text)}{closing}{body}{_caveats(claim.caveats)}</header>{blocks}</section>"
@@ -408,16 +426,16 @@ def doc_page_html(page: DocPage, *, static: bool = False, record: Sequence[str] 
     :return: The page.
     """
     bluf = [
-        f"<h1>{_prose(one_line(page.headline))}</h1>",
+        f'<h1 dir="auto">{_prose(one_line(page.headline))}</h1>',
         *([f'<p class="sure">{escape(page.confidence.words)}</p>'] if page.confidence.form == "low" else []),
-        *([f'<p class="lede">{_prose(page.lede)}</p>'] if page.lede else []),
+        *([f'<p class="lede" dir="auto">{_prose(page.lede)}</p>'] if page.lede else []),
         *(
             [f'<div class="flag" data-part="flag">{_FLAG_MARK}<div>{_prose(page.flag)}</div></div>']
             if page.flag
             else []
         ),
         *([_compare(page.compare)] if page.compare is not None else []),
-        *([f'<p class="also" data-part="also">{_prose(page.also_tested)}</p>'] if page.also_tested else []),
+        *([f'<p class="also" data-part="also" dir="auto">{_prose(page.also_tested)}</p>'] if page.also_tested else []),
         '<div class="points" data-part="decision">' + "".join(_entry(entry) for entry in page.decision) + "</div>",
         _confidence(page.confidence),
     ]

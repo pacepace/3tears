@@ -194,16 +194,24 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
     if page.flag:
         yield [one_line(page.flag)]
     if page.compare is not None:
-        yield [*pipe_table(*compare_rows(page.compare)), *([page.compare.reading] if page.compare.reading else [])]
+        yield [
+            *pipe_table(*compare_rows(page.compare)),
+            *([" ".join(page.compare.notes)] if page.compare.notes else []),
+        ]
     if page.also_tested:
         yield [one_line(page.also_tested)]
     yield [f"{one_line(entry.title)}: {one_line(entry.text)}" for entry in page.decision]
     confidence = page.confidence
-    yield [f"{BEFORE_RELYING}:", *(_caveat(line) for line in confidence.leads)]
-    if confidence.form != "low":
-        yield [confidence.words]
+    if confidence.sure:
+        yield [confidence.sure]
+    if confidence.leads:
+        yield [f"{BEFORE_RELYING}:", *(_caveat(line) for line in confidence.leads)]
     if confidence.rest:
-        yield [f"{smaller_caveats(confidence)}:", *(_caveat(line) for line in confidence.rest)]
+        yield [
+            f"{smaller_caveats(confidence)}:",
+            *([] if confidence.sure or confidence.form == "low" else [confidence.words]),
+            *(_caveat(line) for line in confidence.rest),
+        ]
     for claim in page.claims:
         yield _claim(claim, editor=editor)
     if page.explore is not None:

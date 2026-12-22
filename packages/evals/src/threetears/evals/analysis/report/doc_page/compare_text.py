@@ -39,4 +39,6 @@ def compare_rows(compare: DocCompare) -> tuple[list[str], list[list[str]]]:
             ]
             for row in group.rows
         ]
+        if group.quiet:
+            rows.append([group.quiet, *[""] * (len(headers) - 1)])
     return headers, rows

@@ -57,7 +57,13 @@ from dataclasses import dataclass, field
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
 from threetears.evals.analysis.report.blocks import TableBlock, TableCell, TableColumn
-from threetears.evals.analysis.report.doc_page.caveats import RankedCaveat, caveat_label, caveat_line, page_order
+from threetears.evals.analysis.report.doc_page.caveats import (
+    RankedCaveat,
+    caveat_label,
+    caveat_line,
+    code_condition,
+    page_order,
+)
 from threetears.evals.analysis.report.doc_page.compare import compare_table
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
@@ -85,6 +91,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     PAGE_WORD,
     SEVERITY_WORDS,
     SLOT_TITLES,
+    SURE_SAID,
     UNRESOLVED,
 )
 from threetears.evals.analysis.report.keys.figure import Figure
@@ -366,34 +373,58 @@ def _checked_line(caveat: DocCaveat, path: str, reader: _Reader, materiality: Ma
 def _caveat(
     ranked: RankedCaveat, doc: ReportDoc, reader: _Reader, labels: _Labels, materiality: Mapping[str, Materiality]
 ) -> DocCaveatLine:
-    """One line of the caveats: one caveat, or the several of one cause it says together."""
-    held = [(f"confidence.caveats[{index}]", doc.confidence.caveats[index]) for index in ranked.at]
-    said = [labels.label(caveat.id, f"{path}.id") for path, caveat in held]
-    assigned = [labels.code[caveat.id] for _, caveat in held if caveat.id in labels.code]
-    # Only code's caveats share a cause, so a line of several is one code words whole.
-    label = caveat_label(assigned, reader.report_input, labels.look) if len(assigned) > 1 else said[0]
-    if held[0][1].checked is not None:
+    """One line of the caveats: one caveat, or the several it says together. Its condition is the document's, or code's
+    for its kind where the document lands it beside a claim alone, with none."""
+    stated = {caveat.id: (f"confidence.caveats[{at}]", caveat) for at, caveat in enumerate(doc.confidence.caveats)}
+    said = [labels.label(one, f"{stated[one][0]}.id" if one in stated else "claims") for one in ranked.ids]
+    assigned = [labels.code[one] for one in ranked.ids if one in labels.code]
+    # Only code's caveats are said together, so a line of several is one code words whole.
+    whole = len(assigned) > 1 or bool(ranked.only)
+    label = caveat_label(assigned, reader.report_input, labels.look, only=ranked.only) if whole else said[0]
+    held = [stated[one] for one in ranked.ids if one in stated]
+    if held and held[0][1].checked is not None:
         lines = dict.fromkeys(_checked_line(caveat, path, reader, materiality) for path, caveat in held)
         return DocCaveatLine(label=label, text=" ".join(lines), checked=True)
-    return caveat_line(
-        label,
-        [
-            reader.written(caveat.material_if, f"{path}.material_if")
-            for path, caveat in held
-            if caveat.material_if is not None
-        ],
-    )
+    conditions = [
+        reader.written(caveat.material_if, f"{path}.material_if")
+        for path, caveat in held
+        if caveat.material_if is not None
+    ]
+    return caveat_line(label, conditions or [code_condition(caveat) for caveat in assigned])
 
 
-def _confidence(doc: ReportDoc, reader: _Reader, labels: _Labels) -> DocConfidence:
+def _confidence(
+    doc: ReportDoc,
+    reader: _Reader,
+    labels: _Labels,
+    order: tuple[Sequence[RankedCaveat], Sequence[RankedCaveat]],
+    *,
+    luck: bool,
+) -> DocConfidence:
+    """How sure the call is and its caveats in code's order. Where the page's table states a luck figure it says how sure
+    each gap is, so the form is said lightly, with the fold; where none does, the form is a line of its own."""
     materiality = caveat_materiality(reader.report_input)
-    leads, rest = page_order(doc, reader.report_input)
+    leads, rest = order
+    form = doc.confidence.form
     return DocConfidence(
-        form=doc.confidence.form,
-        words=CONFIDENCE_SAID[doc.confidence.form],
+        form=form,
+        words=CONFIDENCE_SAID[form],
+        sure="" if luck or form == "low" else SURE_SAID[form],
         leads=[_caveat(caveat, doc, reader, labels, materiality) for caveat in leads],
         rest=[_caveat(caveat, doc, reader, labels, materiality) for caveat in rest],
+        weighty=any(caveat.could_reverse for caveat in rest),
     )
+
+
+def _still_unsaid(caveats: Sequence[Sequence[str]], leads: Sequence[RankedCaveat]) -> list[list[str]]:
+    """The caveats each claim lands, less those page one says in full and those an earlier claim carries: a caveat read
+    once is read, and the same line under three claims is three lines nobody reads."""
+    said = {one for lead in leads for one in lead.ids}
+    left: list[list[str]] = []
+    for landed in caveats:
+        left.append([one for one in landed if one not in said])
+        said |= set(landed)
+    return left
 
 
 def _lead_in(entry: DecisionEntry, index: int, reader: _Reader) -> str:
@@ -666,6 +697,9 @@ def build(
         if arm not in held:
             reader.refuse(f"recommends[{index}]", f"names arm {arm!r}, which the input does not hold")
     labels = _labels(doc, reader, look)
+    order = page_order(doc, report_input)
+    unsaid = _still_unsaid([claim.caveats for claim in doc.claims], order[0])
+    compared = compare_table(report_input, doc.compare, look, forms=forms) if doc.compare is not None else None
     said = [split_sentences(reader.written(claim.text, f"claims[{i}].text")) for i, claim in enumerate(doc.claims)]
     claims = [
         DocClaim(
@@ -678,7 +712,7 @@ def build(
                 _evidence(evidence, f"claims[{place - 1}].evidence[{index}]", reader, look)
                 for index, evidence in enumerate(claim.evidence)
             ],
-            caveats=labels.landed(claim.caveats, f"claims[{place - 1}].caveats"),
+            caveats=labels.landed(unsaid[place - 1], f"claims[{place - 1}].caveats"),
         )
         for place, claim in enumerate(doc.claims, start=1)
     ]
@@ -689,9 +723,9 @@ def build(
         headline=reader.written(doc.headline, "headline"),
         lede=reader.written(doc.lede, "lede") if doc.lede is not None else "",
         flag=reader.written(doc.flag, "flag") if doc.flag is not None else "",
-        compare=compare_table(report_input, doc.compare, look, forms=forms) if doc.compare is not None else None,
+        compare=compared,
         also_tested=reader.written(doc.also_tested, "also_tested") if doc.also_tested is not None else "",
-        confidence=_confidence(doc, reader, labels),
+        confidence=_confidence(doc, reader, labels, order, luck=compared is not None and compared.luck),
         decision=[
             DocEntry(
                 key=entry.slot,
