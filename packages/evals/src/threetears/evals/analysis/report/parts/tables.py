@@ -502,7 +502,7 @@ _STORED = "stored"
 
 def _by_aspect_said(held: Iterable[tuple[str, str]]) -> str | None:
     """What was read on each aspect, said once where the aspects agree (``Anthropic``), else each with the aspects it
-    holds on (``Google on arrival; Anthropic on queue``); None where nothing was read."""
+    holds on (``Google on billing; Anthropic on refunds``); None where nothing was read."""
     places: dict[str, list[str]] = {}
     for aspect, said in held:
         if said:

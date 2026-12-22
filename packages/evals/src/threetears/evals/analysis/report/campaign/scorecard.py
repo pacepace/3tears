@@ -117,12 +117,12 @@ from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, pl
 from threetears.evals.analysis.report.keys.luck import ChangeLuck, pass_rate_change
 from threetears.evals.analysis.report.luck_words import (
     LIKELY_RANGE,
-    LIKELY_RANGE_LEVEL,
     LUCK_HEADER,
     LUCK_UNKNOWN,
     SO_HEADER,
     STRICT_AND_LUCK,
     NO_LUCK,
+    likely_range_level,
     luck_beside,
     luck_said,
 )
@@ -912,7 +912,7 @@ def _glyph_key(
     if likely:
         return (
             f"Each mark is {whose} change from {readings.control_label} (the tick) with its {LIKELY_RANGE} "
-            f"({LIKELY_RANGE_LEVEL}); right is better."
+            f"({likely_range_level()}); right is better."
         )
     levels = {
         _told_apart(forms, level)

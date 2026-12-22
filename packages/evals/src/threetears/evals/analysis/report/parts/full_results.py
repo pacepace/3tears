@@ -111,6 +111,7 @@ from threetears.evals.analysis.report.parts.words import (
     OVERALL,
 )
 from threetears.evals.analysis.report.gates import GateCheck, gate_check
+from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.report_input import (
     Aspect,
     Contrast,
@@ -742,7 +743,10 @@ def _comparisons(
             "p_adjusted": TableCell(
                 value=forms.p(float(contrast.p_adjusted)).text if contrast.p_adjusted is not None else None
             ),
-            "verdict": _verdict(report_input, contrast) if lucky else _strict_verdict(contrast),
+            "verdict": forms.of_measure(
+                _verdict(report_input, contrast), measure=contrast.measure, kind=contrast.kind
+            )
+            if lucky else _strict_verdict(contrast),
             "confounds": TableCell(
                 value=", ".join(_confound(report_input, confound) for confound in contrast.confounds) or None
             ),
@@ -1053,6 +1057,13 @@ _PASS_COLUMNS = frozenset({"pass_rate", "measure:pass_rate"})
 #: An exact zero as a cell prints it, whole, whatever its unit: a figure that only rounds to zero keeps its decimals.
 _ZERO = re.compile(r"[$]?0(?:%| .*)?")
 
+
+def _is_zero(cell: TableCell) -> bool:
+    """Whether a cell prints an exact zero (:data:`_ZERO`)."""
+    # prose-canary: allow — a results cell's text is the figure the page's forms printed, not anything a model wrote
+    return _ZERO.fullmatch(cell.text) is not None
+
+
 #: A figure with a unit of words after it: ``3.0 items``, ``0.82 share of declared items``.
 _WORDED = re.compile(r"([-+<>]? ?[\d.,]+) ([A-Za-z].*)")
 
@@ -1134,7 +1145,7 @@ def _results_laid(table: TableBlock) -> LaidTable:
             if any(row[column.key].value is not None for row in here)
         ]
         alike = [figure for figure in figures if figure.alike and figure.key not in _PASS_COLUMNS]
-        zero = [figure for figure in alike if _ZERO.fullmatch(figure.cells[0].text)]
+        zero = [figure for figure in alike if _is_zero(figure.cells[0])]
         same = [figure for figure in alike if figure not in zero]
         kept = [figure for figure in figures if figure not in alike and not figure.key.startswith(_SOURCE)]
         spent = [figure for figure in figures if figure.key.startswith(_SOURCE)]
@@ -1231,7 +1242,11 @@ def _stricter(table: TableBlock) -> list[LaidPart]:
         for rows in _by_place(table.model_copy(update={"rows": tested, "total_rows": len(tested)})).values()
     ]
     least, most = max(min(allowed), 1), max(*allowed, 1)
-    comparisons = counted(most, "comparison") if least == most else words.STRICTER_ON_EACH.format(least=least, most=most)
+    comparisons = (
+        counted(most, "comparison")
+        if least == most
+        else words.STRICTER_ON_EACH.format(counts=interval_beside(str(least), str(most)))
+    )
     levels = {row[_LEVEL].text for row in tested if row[_LEVEL].value is not None}
     keys = {"arm", "measure", "aspect", "interval", "p_adjusted", "strict", *([_LEVEL] if len(levels) > 1 else [])}
     lead = [words.STRICTER_LEAD, *(words.STRICTER_LEVEL.format(level=level) for level in levels if len(levels) == 1)]
@@ -1285,7 +1300,7 @@ def _apart(
     """The rows to print, and the lines that gather the rest: those that show no change at all, and those never
     tested; each line names its arm where the rows are of several."""
     untested = [row for row in rows if row["verdict"].value == CONTRAST_VERDICT_WORDS[_UNTESTED]]
-    still = [row for row in rows if row not in untested and _ZERO.fullmatch(row["change"].text)]
+    still = [row for row in rows if row not in untested and _is_zero(row["change"])]
     shown = [row for row in rows if row not in untested and row not in still]
     notes = (
         *_gathered(still, words.NO_CHANGE_NOTE, lambda row: "", arms=arms),
@@ -1360,7 +1375,7 @@ def _gathered(
 def _gathered_name(row: Mapping[str, TableCell]) -> str:
     """A gathered comparison's measure, with its change where it has one that is not zero."""
     change = row["change"]
-    said = change.value is not None and not _ZERO.fullmatch(change.text)
+    said = change.value is not None and not _is_zero(change)
     return f"{row['measure'].text} ({change.text})" if said else row["measure"].text
 
 

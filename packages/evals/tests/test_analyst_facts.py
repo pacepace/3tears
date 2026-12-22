@@ -56,7 +56,7 @@ from threetears.evals.analysis.report.call import (
     unsettled_arms,
 )
 from threetears.evals.analysis.report.figure_keys import reader_names, resolve
-from threetears.evals.analysis.report.keys.luck import contrast_said, reading_said
+from threetears.evals.analysis.report.keys.luck import contrast_said, printed_change, reading_said
 from threetears.evals.analysis.report_input import Aspect, BarRead, Criterion, FloorRead, ReportInput, Stat
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.report_margins import CriterionFigure, criterion_figures
@@ -486,7 +486,10 @@ def test_contrasts_list_every_contrast_its_confounds_by_caveat_id_and_the_famili
     ]
     for row, contrast in zip(listing.contrasts, held.contrasts, strict=True):
         figures = _by_stat(row.figures)
-        assert (figures.get("delta"), figures["verdict"]) == (contrast.delta, contrast_said(held, contrast))
+        assert (figures.get("delta"), figures["verdict"]) == (
+            printed_change(held, contrast),
+            contrast_said(held, contrast),
+        )
         assert figures.get("interval") == _pair(contrast.interval)
         assert (figures.get("n_cases"), figures.get("control_n_cases"), figures.get("pairing_r")) == (
             contrast.n_cases,

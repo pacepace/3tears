@@ -1003,6 +1003,7 @@ def _unsaid_facts(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str]
             yield _fact("clear_difference_unsaid", "", parts, report_input)
         for at, contrasts in sorted(left_out.items()):
             head = " differs clearly from the control on what the document only lists as left out: "
+            # prose-canary: allow — takes the typed figure keys out of a quoted reason; it judges none of its words
             reason = _KEY.sub("{…}", doc.omitted[at].why)
             parts = [_arm(arm), head, *_named(contrasts, report_input), f'. The reason given: "{reason}"']
             yield _fact("clear_difference_unsaid", f"omitted[{at}]", parts, report_input)

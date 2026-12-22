@@ -1,6 +1,6 @@
 """The luck figure: how often two identical arms would differ by at least what was observed.
 
-Contracts held here (``threetears.evals.analysis.stats.luck_p``, and the report input and figure keys that carry it):
+Contracts held here (``threetears.evals.analysis.luck.luck_p``, and the report input and figure keys that carry it):
 
 - it is the exact paired sign-flip share where the values share a step (a share of a case's trials) at any number of
   cases, and where they share none (a cost) over few cases; past that it stays within a hair of it;
@@ -26,7 +26,7 @@ from threetears.evals.analysis.analyst.snapshot import analyst_input
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report_input_build import report_input
-from threetears.evals.analysis.stats import luck_p
+from threetears.evals.analysis.luck import luck_p
 
 
 def _by_hand(differences: list[float]) -> float:

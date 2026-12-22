@@ -52,6 +52,7 @@ from threetears.evals.analysis.report.doc_page.words import (
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.luck import contrast_levels, contrast_luck
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure
+from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.report.luck_words import (
     HOW_TO_READ_LUCK,
     LUCK_UNKNOWN,
@@ -142,10 +143,10 @@ def _ran(report_input: ReportInput, aspect: str | None, arm: str) -> bool:
     return not board or arm in board
 
 
-def _shared_said(contrast: Contrast) -> str:
+def _shared_said(contrast: Contrast, forms: PageForms) -> str:
     """That a row's two values are over the cases both arms ran, with how many where the input counts them."""
     count = contrast.baseline_n_cases
-    return " ".join(SHARED_CASES.format(cases=f"{count:,}" if count is not None else "").split())
+    return " ".join(SHARED_CASES.format(cases=forms.count(count).text if count is not None else "").split())
 
 
 def _row(
@@ -190,7 +191,7 @@ def _row(
     return DocCompareRow(
         aspect=label_case(place_name),
         arm=name,
-        over=_shared_said(contrast) if shared is not None and contrast is not None else "",
+        over=_shared_said(contrast, forms) if shared is not None and contrast is not None else "",
         control_value=said[control],
         value=said[arm],
         luck=luck,
@@ -239,7 +240,7 @@ def _gathered(group: DocCompareGroup, *, several: bool) -> DocCompareGroup:
     return group.model_copy(update={"rows": rows, "quiet": NO_SIGN_ON.format(places=named)})
 
 
-def _pass_said(report_input: ReportInput, arms: Sequence[str]) -> str:
+def _pass_said(report_input: ReportInput, arms: Sequence[str], forms: PageForms) -> str:
     """What a trial has to do to pass, and how many each version ran: the pass rule in a sentence, and the counts the
     rates are over, a range where they differ."""
     rules = [aspect.pass_rule for aspect in report_input.aspects if aspect.pass_rule is not None]
@@ -249,7 +250,8 @@ def _pass_said(report_input: ReportInput, arms: Sequence[str]) -> str:
     if not counts:
         return PASS_SAID if ruled else ""
     low, high = min(counts), max(counts)
-    count = f"{low:,}" if low == high else f"{low:,} to {high:,}"
+    least, most = forms.count(low).text, forms.count(high).text
+    count = least if low == high else interval_beside(least, most)
     return TRIALS_SAID["ruled" if ruled else "counted"].format(count=count)
 
 
@@ -260,7 +262,7 @@ def _spread(sizes: Sequence[str]) -> str:
     units = {part["unit"] if part is not None else "" for part in parts}
     unit = units.pop() if len(units) == 1 else ""
     numbers = sorted({size.removesuffix(unit) for size in sizes}, key=lambda size: (_printed(size), size))
-    amounts = numbers[0] if len(numbers) == 1 else f"{numbers[0]} to {numbers[-1]}"
+    amounts = numbers[0] if len(numbers) == 1 else interval_beside(numbers[0], numbers[-1])
     return amounts + ((" point" if amounts == "1" else " points") if unit == " pts" else unit)
 
 
@@ -354,7 +356,7 @@ def compare_table(
     first, aspects = compare.measures[0], [place for place, _ in places]
     # A reader takes the points of a line that also says what a pass is for the pass rate's; any other measure is named.
     scale = _scale_said(report_input, aspects, arms, first, look, forms, named=first != TRIAL_PASS_NAME)
-    passed = _pass_said(report_input, [control.id, *arms]) if TRIAL_PASS_NAME in compare.measures else ""
+    passed = _pass_said(report_input, [control.id, *arms], forms) if TRIAL_PASS_NAME in compare.measures else ""
     notes = [HOW_TO_READ_LUCK if figured else "", " ".join(said for said in (scale, passed) if said)]
     if sum(len(group.rows) for group in groups) > _MANY_ROWS:
         groups = [_gathered(group, several=len(arms) > 1) for group in groups]

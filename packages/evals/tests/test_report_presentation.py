@@ -815,7 +815,7 @@ async def test_every_colour_is_a_variable_both_schemes_define() -> None:
     used = {
         variable
         for variable in re.findall(r"var\((--[\w-]+)", rules)
-        if not re.match(r"--(f|t)-|--(col|wide|r|key|id1|id2|lines1|head)$", variable)
+        if not re.match(r"--(f|t)-|--(col|wide|one|r|key|id1|id2|lines1|head)$", variable)
     }
     # A colour the light block sets as another token (``--a: var(--b)``) follows that token, which each dark block sets
     # in its place.

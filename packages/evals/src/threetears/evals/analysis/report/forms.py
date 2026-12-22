@@ -1311,6 +1311,26 @@ class PageForms:
         text = spell_share(value)
         return self._issue("", "", "share", value, text, text.removesuffix(PERCENT), PERCENT, held=round(100 * value))
 
+    def banded_share(self, share: float, *, under: Collection[float], over: Collection[float]) -> Printed:
+        """A share in whole percent, in tenths below 1% (``0.4%``) and ``under 0.1%`` below those, held on its own side
+        of each edge a band beside it turns on: ``0.996%`` is ``0.9%`` where the band is "under 1%", since a reader sees
+        the rounded figure beside the word the unrounded one chose.
+
+        :param share: The share, 0 to 1.
+        :param under: The edges a share below prints below, as shares.
+        :param over: The edges a share above prints above.
+        :return: The share.
+        """
+        if share < 0.001:
+            return self._issue("", "", "share", share, "under 0.1%", "under 0.1", PERCENT)
+        places = 1 if share < 0.01 else 0
+        steps = 100 * 10**places
+        size = math.floor(share * steps + 0.5)
+        size = max([size, *(round(edge * steps) + 1 for edge in over if share > edge)])
+        size = min([size, *(round(edge * steps) - 1 for edge in under if share < edge)])
+        digits = spell_at(size / 10**places, places)
+        return self._issue("", "", "share", share, digits + PERCENT, digits, PERCENT)
+
     def pass_k(self, key: str, value: float | None, *, kind: _MeasureKind = "measure") -> Printed:
         """A pass^k of a measure (the chance a case passes every one of k runs, 0 to 1), in percent: on a code page that
         holds the measure's form, at its places, kept off its floor and ceiling, as a rate of the measure; elsewhere,

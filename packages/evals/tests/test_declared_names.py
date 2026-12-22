@@ -294,6 +294,18 @@ def _less_case_places(document: dict[str, Any]) -> dict[str, Any]:
     return {**document, "trials": trials}
 
 
+#: What a bundle holds so a report can say how often luck alone would give a gap, and what an arm's cost is made of:
+#: values the bundle's trials already decide, beside readings none of them move.
+_LUCK_EVIDENCE = frozenset({"paired_values", "case_observations", "descriptive", "cost_sources"})
+
+
+def _less_luck_evidence(node: Any) -> Any:
+    """A bundle's document without :data:`_LUCK_EVIDENCE`, at any depth: less it each bundle is written as before."""
+    if isinstance(node, dict):
+        return {key: _less_luck_evidence(value) for key, value in node.items() if key not in _LUCK_EVIDENCE}
+    return [_less_luck_evidence(value) for value in node] if isinstance(node, list) else node
+
+
 def documents() -> dict[str, str]:
     """The stored documents of the fixture as written, named nothing: the template and the campaign byte for byte,
     and each bundle in its identity form (:func:`~threetears.evals.schema.hashing.identity_json`)."""
@@ -309,7 +321,7 @@ def documents() -> dict[str, str]:
                 identity_json(
                     {
                         k: v
-                        for k, v in _less_case_places(bundle.to_dict()).items()
+                        for k, v in _less_luck_evidence(_less_case_places(bundle.to_dict())).items()
                         # `evidence`: the manifest a bundle carries since fingerprint version 3 (#1062), the one
                         # field added; less it each bundle is written as before.
                         if k not in ("package_version", "lever_names", "evidence")

@@ -35,7 +35,7 @@ from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.analysis.report_input_build import report_input
-from threetears.evals.analysis.stats import luck_p
+from threetears.evals.analysis.luck import luck_p
 from threetears.evals.kernel import CampaignArm
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.host import HostProfile, MeasureRegistry

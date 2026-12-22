@@ -240,6 +240,7 @@ _NUMBERS_MODULES = frozenset(
         "kinds",
         "label_queue",
         "latency_partition",
+        "luck",
         "measurement_windows",
         "out_of_run_spend",
         "per_input",

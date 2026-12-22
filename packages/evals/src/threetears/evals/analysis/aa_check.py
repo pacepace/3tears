@@ -44,7 +44,7 @@ from threetears.evals.analysis.bundle.observations import measure_definition_lev
 from threetears.evals.analysis.bundle.schema import FamilyComparison, JudgedMeasure
 from threetears.evals.analysis.checks import Check
 from threetears.evals.analysis.reporting import ScoreRecord
-from threetears.evals.analysis.stats import luck_misled, luck_p
+from threetears.evals.analysis.luck import luck_misled, luck_p
 from threetears.evals.analysis.aspects import AspectDeclaration
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.evidence_tiers import CriterionState

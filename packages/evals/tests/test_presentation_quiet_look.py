@@ -327,7 +327,7 @@ def test_a_written_page_s_headline_sets_at_the_hero_size_whatever_it_says() -> N
     headline past 90 characters is refused where it is written, so a page has one headline size and none for a
     paragraph."""
     rules = _top_rules(_style(_pages()["doc"]))
-    assert "<h1>" in _pages()["doc"] and "h1.long" not in rules
+    assert '<h1 dir="auto">' in _pages()["doc"] and "h1.long" not in rules
     assert rules["h1"]["font-size"] == "var(--t-hero)"
 
 

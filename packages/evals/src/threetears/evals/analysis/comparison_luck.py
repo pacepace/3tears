@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, FamilyComparison
-from threetears.evals.analysis.stats import luck_misled, luck_p, luck_range
+from threetears.evals.analysis.luck import luck_misled, luck_p, luck_range
 
 __all__ = ["comparison_luck", "luck_read"]
 

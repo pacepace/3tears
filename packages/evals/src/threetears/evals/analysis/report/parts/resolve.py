@@ -20,7 +20,7 @@ from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.report.charts import level_head
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LIKELY_RANGE_LEVEL
+from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, likely_range_level
 from threetears.evals.analysis.report.parts import (
     resolve_cells,
     resolve_changes,
@@ -116,7 +116,7 @@ def as_drawn(block: ChartBlock | TableBlock, spec: ChartSpec) -> tuple[str, Sequ
     :param spec: The chart it was drawn from.
     :return: ``(the level, empty for none; the axis's two ends, empty where it is fitted)``.
     """
-    likely = level_head(LIKELY_RANGE_LEVEL, LIKELY_RANGE)
+    likely = level_head(likely_range_level(), LIKELY_RANGE)
     if isinstance(block, TableBlock):
         return (likely if any(column.header == label_case(likely) for column in block.columns) else spec.level), ()
     data = block.data

@@ -1,4 +1,4 @@
-"""How big a difference could be, by the reading luck takes (``threetears.evals.analysis.stats.luck_range``), and when
+"""How big a difference could be, by the reading luck takes (``threetears.evals.analysis.luck.luck_range``), and when
 that reading is withheld (``luck_misled``).
 
 Contracts held here:
@@ -27,7 +27,7 @@ import pytest
 from packages.evals.tests.fixtures.report_inputs.dataset import kairo_bundle
 from threetears.evals.analysis.analyst.snapshot import analyst_input
 from threetears.evals.analysis.report_input_build import report_input
-from threetears.evals.analysis.stats import LUCK_EDGE, luck_misled, luck_p, luck_range
+from threetears.evals.analysis.luck import LUCK_EDGE, luck_misled, luck_p, luck_range
 
 
 def _range(differences: list[float]) -> tuple[float, float] | None:

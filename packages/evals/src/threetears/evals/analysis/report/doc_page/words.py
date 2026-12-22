@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import Final
 
+from threetears.evals.analysis.significance import NOT_TESTED_LABEL
+
 __all__ = [
     "APPENDIX_TITLE",
     "BEFORE_RELYING",
@@ -107,7 +109,7 @@ ENGINE_VERDICTS: Final[dict[str, str]] = {
     "regressed": "{arm} worse",
     "equivalent": "within the margin",
     "not_separated": "undecided",
-    "untested": "not tested",
+    "untested": NOT_TESTED_LABEL,
 }
 
 #: The rows of a long table that show no sign of a difference, in one line.
@@ -192,7 +194,7 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
 SHORT_RUNS: Final = "{count} runs{arms} lost part of their measurements"
 
 #: The choices made after the results were in, as one sentence: how many, then each in plain words with the aspects it was
-#: late on (``what to compare against (character, arrival)``).
+#: late on (``what to compare against (billing, refunds)``).
 LATE_SENTENCE: Final[dict[str, str]] = {
     "one": "one choice was made after the results were in: {choices}",
     "many": "{count} choices were made after the results were in: {choices}",

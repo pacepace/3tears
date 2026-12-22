@@ -1,6 +1,6 @@
 """How a report says how likely luck is: the bands, the short tag, the figure in words, and the one line that explains them.
 
-The figure is :func:`~threetears.evals.analysis.stats.luck_p`: how often two identical arms would differ by at least
+The figure is :func:`~threetears.evals.analysis.luck.luck_p`: how often two identical arms would differ by at least
 what was observed. It is said as that and nothing more: "luck alone would do this 6% of the time", never "a 6% chance
 this is a coincidence", which is a different claim the figure does not measure. Every page, table, chart note and
 figure-key filter reads its words here, so one luck never reads as two bands.
@@ -11,17 +11,17 @@ luck is never "the same": the evidence shows no sign of a difference, which is n
 
 from __future__ import annotations
 
-import math
 import re
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
-from threetears.evals.analysis.stats import LUCK_EDGE
-from threetears.evals.kernel.numbers import spell_multiple
+from threetears.evals.analysis.luck import LUCK_EDGE
+
+if TYPE_CHECKING:
+    from threetears.evals.analysis.report.forms import PageForms
 
 __all__ = [
     "HOW_TO_READ_LUCK",
     "LIKELY_RANGE",
-    "LIKELY_RANGE_LEVEL",
     "LUCK_HEADER",
     "LUCK_TAGS",
     "LUCK_UNKNOWN",
@@ -34,6 +34,7 @@ __all__ = [
     "UNDECIDED_NO_LUCK",
     "WITHIN_MARGIN",
     "LuckBand",
+    "likely_range_level",
     "luck_band",
     "luck_beside",
     "luck_clause",
@@ -51,9 +52,6 @@ _LIKELY: Final = LUCK_EDGE
 #: What a page calls how big a change could be, by the reading luck takes: it holds zero exactly where luck is past
 #: :data:`_LIKELY`, so the picture and the words beside it never disagree. A gate's interval is never called this.
 LIKELY_RANGE: Final = "likely range"
-
-#: The share of such ranges that hold the true change, where the change is one shift: said once beside the name.
-LIKELY_RANGE_LEVEL: Final = f"{round(100 * (1 - LUCK_EDGE))}%"
 
 #: From here up, chance does as much at least as often as not, so a direction is not worth naming.
 _NO_SIGN: Final = 0.50
@@ -107,6 +105,23 @@ RETIRED_UNDECIDED: Final = re.compile(
 )
 
 
+def _forms() -> PageForms:
+    """The forms every number here is spelled by, on a page or off one. They are read when a figure is said: what the
+    forms are built from (the charts, the figure keys) says luck in these words, so it loads this module first."""
+    from threetears.evals.analysis.report.forms import PageForms
+
+    return PageForms.off_page()
+
+
+def likely_range_level() -> str:
+    """The share of likely ranges (:data:`LIKELY_RANGE`) that hold the true change, where the change is one shift: said
+    once beside the name.
+
+    :return: ``90%``.
+    """
+    return _forms().confidence_share(1 - LUCK_EDGE).text
+
+
 def luck_band(luck: float) -> LuckBand:
     """The band a luck figure falls in.
 
@@ -126,18 +141,7 @@ def luck_share(luck: float) -> str:
     :param luck: The share, 0 to 1.
     :return: ``under 0.1%``, ``0.4%``, ``6%``, ``17%``.
     """
-    percent = luck * 100.0
-    if percent < 0.1:
-        return "under 0.1%"
-    if luck < _CLEAR:
-        return f"0.{min(math.floor(percent * 10 + 0.5), 9)}%"
-    whole = math.floor(percent + 0.5)
-    if luck > _LIKELY:
-        whole = max(whole, round(100 * _LIKELY) + 1)
-    for edge in (_NO_SIGN, _ALWAYS):
-        if luck < edge:
-            whole = min(whole, round(100 * edge) - 1)
-    return f"{whole}%"
+    return _forms().banded_share(luck, under=(_CLEAR, _NO_SIGN, _ALWAYS), over=(_LIKELY,)).text
 
 
 def luck_said(luck: float) -> str:
@@ -217,11 +221,11 @@ def _spend_verdict(luck: float, multiple: float) -> str:
     if band == "chance":
         return "no clear difference"
     if multiple >= _TIMES_FROM:
-        said = f"costs {spell_multiple(multiple)}× as much"
+        said = f"costs {_forms().multiple(multiple).text}× as much"
     else:
         # A gap that rounds to nothing is still the gap its luck was read for.
-        percent = max(1, round(abs(multiple - 1.0) * 100.0))
-        said = f"costs {percent}% {'more' if multiple > 1.0 else 'less'}"
+        size = _forms().share(max(0.01, abs(multiple - 1.0))).text
+        said = f"costs {size} {'more' if multiple > 1.0 else 'less'}"
     return f"{said} ({LUCK_TAGS[band]})"
 
 
