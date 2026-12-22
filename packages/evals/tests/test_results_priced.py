@@ -7,19 +7,26 @@ results stored for it, or not be said:
 - **A run that ended** says whether its results are priced.
 - **A run taken up again** stops saying it while it goes on, and says it anew as it ends: that its results are priced
   once one it ran is. Where none it ran is, it says nothing, since a row it was to write over may still stand priced.
+- **A run one of whose results is deleted** stops saying it, since that may have been its only priced one, and stops
+  before the result goes, so a delete that fails leaves nothing false.
 
 Mutations that turn this file red: the launch not handing the answer to ``record_completeness``; a take-up keeping the
-last holding's answer; a take-up saying its results are unpriced.
+last holding's answer; a take-up saying its results are unpriced; a result's delete leaving the run's answer, or
+clearing it only once the result is gone.
 """
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import pytest
 
+from threetears.evals.kernel.errors import StorageError
 from threetears.evals.ops import OpsHost, run_job_id
+from threetears.evals.run.curation import delete_result
 from threetears.evals.schema import EvalRun
 from packages.evals.tests.fixtures.toyhost.kind import ScriptedExtractionClient
 from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS
@@ -91,3 +98,23 @@ async def test_a_run_taken_up_again_says_nothing_while_it_goes_on_and_then_only_
     gate.set()
     assert (await settled(host, run_job_id(run_id))).state == "completed"
     assert _run(host, run_id).results_priced is said
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_run_says_nothing_of_its_prices_once_one_of_its_results_is_deleted_or_its_delete_failed(
+    monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    host = off_loop(ops_fixture, settings=_UNCAPPED).host
+    run_id = await launched_run(host)
+    await settled(host, run_job_id(run_id))
+    assert _run(host, run_id).results_priced is True
+    storage = host.eval_host.storage
+    result = off_loop(storage.query_eval_results_by_run, run_id, TOYHOST_SCOPE)[0]
+    if fails:
+        monkeypatch.setattr(storage, "delete_eval_result", lambda *_: False)
+
+    with pytest.raises(StorageError) if fails else nullcontext():
+        off_loop(partial(delete_result, confirm=result.id), storage, result, TOYHOST_SCOPE)
+
+    assert (off_loop(storage.load_eval_result, result.id, TOYHOST_SCOPE) is not None) is fails
+    assert _run(host, run_id).results_priced is None

@@ -744,6 +744,10 @@ class RunStore(JobStore, Protocol):
         """See :meth:`EvalStorage.set_eval_run_archived`."""
         ...
 
+    def clear_eval_run_results_priced(self, run_id: str, scope_id: str, /) -> bool:
+        """See :meth:`EvalStorage.clear_eval_run_results_priced`."""
+        ...
+
     def query_non_terminal_eval_runs(self, scope_id: str, /) -> NonTerminalRunScan:
         """See :meth:`EvalStorage.query_non_terminal_eval_runs`."""
         ...
@@ -2967,6 +2971,24 @@ class EvalStorage:
         # prawduct:ok-broad-except — DB write boundary; re-raised as a typed eval error
         except Exception as e:
             log.error("Failed to set archived on eval run %s (scope %s) — %s", run_id, scope_id, e)
+            raise StorageError(f"failed to write eval_run '{run_id}': {e}") from e
+
+    def clear_eval_run_results_priced(self, run_id: str, scope_id: str, /) -> bool:
+        """Leave unrecorded, in place, whether a run's results are priced (``EvalRun.results_priced``).
+
+        For a caller about to change which results the run holds: unrecorded, a launch pricer counts them instead of
+        trusting what the run said of others. The one field is written, as :meth:`set_eval_run_archived` writes its own.
+
+        :param run_id: The run whose results are about to change.
+        :param scope_id: The scope it lives in.
+        :return: ``True`` when the run was written; ``False`` when there is no such run.
+        :raises StorageError: The write failed.
+        """
+        try:
+            return self._store.merge_fields(run_id, scope_id, {"results_priced": None})
+        # prawduct:ok-broad-except — DB write boundary; re-raised as a typed eval error
+        except Exception as e:
+            log.error("Failed to clear results_priced on eval run %s (scope %s) — %s", run_id, scope_id, e)
             raise StorageError(f"failed to write eval_run '{run_id}': {e}") from e
 
     def _hydrate_runs(self, items: list[dict[str, Any]], elide_payload: frozenset[str], scope_id: str) -> list[EvalRun]:

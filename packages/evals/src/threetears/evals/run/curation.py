@@ -98,6 +98,11 @@ class CurationStore(Protocol):
         """Write one run's ``archived`` flag in place; ``False`` when the run does not resolve. Raises ``StorageError``."""
         ...
 
+    def clear_eval_run_results_priced(self, run_id: str, scope_id: str, /) -> bool:
+        """Set one run's ``results_priced`` to None in place; ``False`` when the run does not resolve. Raises
+        ``StorageError``."""
+        ...
+
     def delete_eval_run(self, run_id: str, scope_id: str, /) -> bool:
         """Destroy one run document, reporting whether it was there."""
         ...
@@ -690,6 +695,10 @@ def delete_result(
     regenerable, and every agreement read lists it as ``result_unresolved``
     rather than shrinking a dimension's n with nothing saying why.
 
+    The run stops saying whether its results are priced (``EvalRun.results_priced``): the one destroyed may have been
+    its only priced one. That is written first, so a delete that fails leaves the run saying nothing, never something
+    false.
+
     :param storage: Eval storage backend.
     :param result: The result to destroy, already loaded — the caller performs the
         not-found check.
@@ -698,12 +707,14 @@ def delete_result(
     :return: ``{"result_id": ..., "run_id": ...}`` — the run the result belonged to,
         so the caller can re-read what its aggregates now say.
     :raises ValidationFailedError: ``confirm`` does not echo the result id.
-    :raises StorageError: The result failed to delete, including when its trace could not be
+    :raises StorageError: The run could not be written, and nothing was deleted; or the result failed to delete,
+        including when its trace could not be
         deleted: the result is then kept rather than leaving the trace unreachable
         (:meth:`~threetears.evals.kernel.storage.EvalStorage.delete_eval_result`).
     """
     result_id = result.id
     require_delete_confirmation("result", result_id, confirm, alternative=_ARCHIVE_THE_RUN_INSTEAD)
+    storage.clear_eval_run_results_priced(result.eval_run_id, scope_id)
     if not storage.delete_eval_result(result_id, scope_id):
         raise StorageError(f"failed to delete result '{result_id}'")
     log.warning("eval.delete_result result=%s run=%s scope=%s", result_id, result.eval_run_id, scope_id)
