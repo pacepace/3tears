@@ -31,6 +31,7 @@ __all__ = [
     "contrast_luck",
     "contrast_said",
     "gap_contrast",
+    "printed_change",
     "reading_luck",
     "reading_said",
 ]
@@ -159,6 +160,29 @@ def contrast_levels(report_input: ReportInput, contrast: Contrast) -> tuple[floa
     if not unshared and (own[0] - base[0]) * float(contrast.delta) >= 0:
         return None
     return float(contrast.baseline), float(contrast.baseline) + float(contrast.delta)
+
+
+def printed_change(report_input: ReportInput, contrast: Contrast) -> float | None:
+    """The change a surface prints for a contrast: the difference of the two levels the page prints for its arms, so a
+    reader who subtracts one from the other gets it. That is the contrast's own delta, over the cases both arms ran,
+    wherever those levels are printed (:func:`contrast_levels`), and wherever the input holds no other; else the
+    difference of the arms' own figures, which can part from the delta by a few trials that returned nothing.
+
+    :param report_input: The report input.
+    :param contrast: The contrast.
+    :return: The change, in the measure's units; None where the contrast states no delta.
+    """
+    if contrast.delta is None:
+        return None
+    delta, held = float(contrast.delta), _control(report_input)
+    control = contrast.control or (held.id if held is not None else None)
+    if control is None or contrast.baseline is None or contrast_levels(report_input, contrast) is not None:
+        return delta
+    base, own = (_own_figure(report_input, contrast, arm) for arm in (control, contrast.arm))
+    if base is None or own is None or own[0] == base[0]:
+        return delta
+    apart = own[0] - base[0]
+    return delta if abs(apart - delta) <= 1e-9 * max(abs(own[0]), abs(base[0])) else apart
 
 
 def arms_contrast(

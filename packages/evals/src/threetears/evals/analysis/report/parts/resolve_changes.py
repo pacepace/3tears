@@ -140,6 +140,7 @@ from threetears.evals.analysis.report.parts.words import (
     OVERALL_WORD,
     PAIRED_BASIS_TEMPLATE,
     PAIRED_CASES,
+    SHARED_CASES,
     STRICT_INTERVAL_NOTE,
     STRICT_READ_ON,
     LUCK_WITHHELD_NOTE,
@@ -162,6 +163,7 @@ from threetears.evals.analysis.report.keys.luck import (
     change_luck,
     contrast_levels,
     contrast_luck,
+    printed_change,
     reading_luck,
 )
 from threetears.evals.analysis.report.keys.resolve import figure_unit
@@ -710,8 +712,9 @@ def _contrast_change(
 ) -> tuple[Quantity, _Change]:
     """One contrast as a change, and the quantity it is drawn as: the one row every source draws a contrast's gap by.
 
-    What it is a change from is the control's level the page prints elsewhere, but where the two arms' own
-    figures would mislead beside the change (:func:`contrast_levels`), the control's over the cases both ran.
+    It is drawn as the change the page's two figures make (:func:`printed_change`), from the control's own figure, or,
+    where the arms' own figures would mislead (:func:`contrast_levels`), from the control's level over the cases both
+    ran, which it then says.
 
     :param keys: The measures the chart draws, whose money shares one ruler.
     :param ranged: Whether the chart draws likely ranges (:func:`_draws_ranges`).
@@ -720,7 +723,7 @@ def _contrast_change(
     report_input, forms, key, kind = context.report_input, context.forms, contrast.measure, contrast.kind
     here = forms.chart_quantity(figure_unit(report_input, key, kind=kind), change=True, measure=key, kind=kind)
     look = context.look.arm(contrast.arm)
-    value = float(contrast.delta or 0.0) * here.factor
+    value = (printed_change(report_input, contrast) or 0.0) * here.factor
     strict = (
         (float(contrast.interval[0]) * here.factor, float(contrast.interval[1]) * here.factor)
         if contrast.interval is not None
@@ -734,7 +737,7 @@ def _contrast_change(
         level = forms.chart_quantity("share", measure=key, kind=kind) if share else _level_quantity(context, key, keys)
         base: str | None = forms.chart_level(levels[0] * level.factor, level, measure=key, kind=kind).text
         cases = contrast.baseline_n_cases
-        count = CASES_MEAN_TEMPLATE.format(cases=forms.count_alone(cases).text) if cases else ""
+        count = SHARED_CASES.format(cases=forms.count_alone(cases).text) if cases else ""
     elif kind == "trial":
         base, count = _passes(context, contrast.aspect)
     else:

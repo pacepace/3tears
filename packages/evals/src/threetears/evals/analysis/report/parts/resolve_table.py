@@ -93,6 +93,7 @@ from threetears.evals.analysis.report.keys.luck import (
     change_luck,
     contrast_luck,
     contrast_said,
+    printed_change,
     reading_luck,
     reading_said,
 )
@@ -313,17 +314,18 @@ def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
                 luck, contrast_said(report_input, contrast), withheld=contrast.luck_withheld is not None
             )
             drawn = drawn_as[units[arm]]
+            change_said = printed_change(report_input, contrast)
             interval = (luck.range if luck is not None else None) if ranged else contrast.interval
             decided = (
                 _decided(
                     context,
                     key,
                     contrast.kind,
-                    float(contrast.delta),
+                    change_said,
                     (float(interval[0]), float(interval[1])) if interval is not None else None,
                     change=True,
                 )
-                if drawn.unit != MONEY and contrast.delta is not None
+                if drawn.unit != MONEY and change_said is not None
                 else None
             )
             if decided is not None:
@@ -345,10 +347,10 @@ def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
                 ),
                 "change": _number(
                     context,
-                    float(contrast.delta) * drawn.factor if contrast.delta is not None else None,
+                    change_said * drawn.factor if change_said is not None else None,
                     drawn.unit,
                     (float(interval[0]) * drawn.factor, float(interval[1]) * drawn.factor)
-                    if interval is not None and contrast.delta is not None
+                    if interval is not None and change_said is not None
                     else None,
                 ),
                 **came_to,
