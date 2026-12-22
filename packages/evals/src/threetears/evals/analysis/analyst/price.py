@@ -104,7 +104,7 @@ from threetears.evals.analysis.report.keys.prices import (
 from threetears.evals.analysis.report.keys.reads import cost_basis
 from threetears.evals.analysis.report.call import control_arm, surviving_options
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.report_margins import undecided_arms
+from threetears.evals.analysis.report_margins import higher_is_better, undecided_arms
 from threetears.evals.kernel.errors import RefusedInput
 
 __all__ = ["PRICE_PAGE", "PriceTradeoff", "price_tradeoff"]
@@ -522,11 +522,7 @@ def _refuse_unknown(report_input: ReportInput, gain_key: str) -> None:
     try:
         gain_axis(report_input, gain_key)
     except UnresolvableReference as refused:
-        directed = [
-            key
-            for key in known
-            if key in report_input.judged or report_input.measures[key].higher_is_better is not None
-        ]
+        directed = [key for key in known if higher_is_better(report_input, key) is not None]
         raise RefusedInput(
             f"gain_key {gain_key!r} states no direction (higher or lower is better), so no gain is read on it",
             remedy=f"name a measure with a direction, or a judged dimension: {_listed(directed)}",

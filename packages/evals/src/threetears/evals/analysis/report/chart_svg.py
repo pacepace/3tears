@@ -758,7 +758,7 @@ def _bars(d: _BarsLike, w: float) -> _Drawn:
     # One label form for the chart, every label whole on one line or two, else every row its short label, never a tag
     # alone; rows apart by the lines a label takes, so it clears a group's heading.
     lines_of = _row_lines(rows, math.floor((ml - 14 - tag_w) / 6.6))
-    row_h = _row_h(rows, lines_of, d.row_height or 28)
+    row_h = _row_h(rows, lines_of, d.row_height or 28, mr - 10 if dots else w * 0.3 - 10)
     head = drawn_head(d)
     mt = 20 if (line_ref is not None or head or origin_label) else 6
     x = _Scale(d0, d1, ml, w - mr, log=bool(d.log))
@@ -936,12 +936,16 @@ def _bars(d: _BarsLike, w: float) -> _Drawn:
     return "".join(out), h
 
 
-def _level_x(w: float, mr: float, head: str) -> float:
+def _level_x(w: float, mr: float, head: str, zero: float | None = None) -> float:
     """Where a chart's head (its interval level) ends (``kLevelX``): over the plot's right end, else, where the head is
-    wider than everything left of that, as far right as it must go to start inside the chart, never past its edge."""
+    wider than everything left of that, as far right as it must go to start inside the chart, never past its edge; and
+    left of the zero line (``zero``) where it would otherwise lie across it and there is room, so the line is whole."""
     if not head:
         return w - mr
-    return min(w, max(w - mr, _text_width(head, 12) * _FALLBACK_MARGIN))
+    width = _text_width(head, 12) * _FALLBACK_MARGIN
+    end = min(w, max(w - mr, width))
+    crossed = zero is not None and end - width - 6 < zero < end + 6
+    return zero - 8 if crossed and zero is not None and zero - 8 >= width else end
 
 
 def _head_clear(level_x: float, mt: float, head: str, label: _RefLabel | None) -> list[_Clear]:
@@ -1109,11 +1113,20 @@ def _fit_label(label: str, short: str | None, room: int) -> list[str]:
     return _two_lines(label, room) or (_two_lines(short, room) if short else None) or _wrap_all(short or label, room)
 
 
-def _row_h(rows: Sequence[Any], lines_of: Callable[[Any], list[str]], base: float) -> float:
+def _row_h(
+    rows: Sequence[Any], lines_of: Callable[[Any], list[str]], base: float, note_room: float | None = None
+) -> float:
     """The row pitch (``kRowH``): ``base`` (the chart's own where it sets one) where every label takes one line, else
-    room for the most lines a label takes, 13 px each, so a wrapped label never runs into the next row."""
+    room for the most lines a label takes, 13 px each, so a wrapped label never runs into the next row; and, given the
+    room its notes wrap to, for a note's two lines with air between one row's and the next's."""
     most = max(len(lines_of(r)) for r in rows)
-    return max(base, 13 * most + 8) if most > 1 else base
+    pitch = max(base, 13 * most + 8) if most > 1 else base
+    wrapped = note_room is not None and any(len(_wrapped(r.note, note_room)) > 1 for r in rows if r.note is not None)
+    return max(pitch, _TWO_LINE_NOTE) if wrapped else pitch
+
+
+#: The row pitch that keeps two rows' two-line notes apart (``K_NOTE2``).
+_TWO_LINE_NOTE = 38.0
 
 
 def _row_lines(rows: Sequence[Any], room: int) -> Callable[[Any], list[str]]:
@@ -1239,14 +1252,14 @@ def _forest(d: ForestChart, w: float) -> _Drawn:
     mb += better_h
     ref = d.reference
     head = drawn_head(d)
-    head_x = _level_x(w, mr, head)
+    head_x = _level_x(w, mr, head, x(0) if has_zero else None)
     level_room = head_x - _text_width(head, 12) - 8 if head else w
     label = _ref_label(x(max(d0, ref.value)), ref.label, 0, level_room, w) if ref is not None and ref.label else None
     if label is not None:
         mt += (len(label.lines) - 1) * 13 + label.raised * _RAISED
     # One label form for the chart: every label whole on one line or two, else every row its short label.
     lines_of = _row_lines(rows, math.floor((ml - 14) / 6.6))
-    row_h = _row_h(rows, lines_of, d.row_height or 30)
+    row_h = _row_h(rows, lines_of, d.row_height or 30, mr - 10 if noted else None)
     grouped = any(r.group for r in rows)
     heads = _group_heads(rows, w, every=False)
     h = mt + mb + row_h * len(rows) + gaps * 14 + (14 if grouped else 0) + _heads_height(heads)
@@ -1299,7 +1312,11 @@ def _forest(d: ForestChart, w: float) -> _Drawn:
         lines = _wrapped(r.note, mr - 10) if noted and r.note is not None else [_as(r.value_text, f, r.value)]
         marks = [
             _label_text(lines_of(r), ml - 10, cy, strong),
-            _line(at(r.lo), cy, at(r.hi), cy, style=f"stroke:var({color});stroke-width:3;stroke-linecap:round"),
+            *(
+                [_line(at(r.lo), cy, at(r.hi), cy, style=f"stroke:var({color});stroke-width:3;stroke-linecap:round")]
+                if r.lo is not None and r.hi is not None
+                else []
+            ),
             _el(
                 "rect",
                 {
@@ -1308,15 +1325,14 @@ def _forest(d: ForestChart, w: float) -> _Drawn:
                     "width": 10,
                     "height": 10,
                     "rx": 2,
-                    # The mark alone fades where luck could easily give the change; its interval keeps the 3:1 it is
-                    # read at, as a dot's does (:func:`_dot_row`).
-                    "style": f"fill:var({color});stroke:var(--surface);stroke-width:2"
-                    + (";opacity:.45" if r.muted else ""),
+                    "style": f"fill:var({color});stroke:var(--surface);stroke-width:2",
                 },
             ),
             _lines_text(w - mr + 8, cy + 4 - 6 * (len(lines) - 1), lines, "lbl-strong" if strong else "tick"),
         ]
-        said = f"{_as(r.value_text, f, r.value)} ({interval_beside(_as(r.lo_text, f, r.lo), _as(r.hi_text, f, r.hi))})"
+        said = _as(r.value_text, f, r.value)
+        if r.lo is not None and r.hi is not None:
+            said += f" ({interval_beside(_as(r.lo_text, f, r.lo), _as(r.hi_text, f, r.hi))})"
         tip = _tip_or(r.tip, r.label, said)
         out.append(_titled(tip, "".join(marks), (0, cy - row_h / 2, w, row_h)))
     return "".join(out), h
@@ -1677,14 +1693,15 @@ def _dot_interval(d: _DotLike, w: float) -> _Drawn:
     rows, (d0, d1), f = _noted(_need(d.rows, "rows"), w), _need(d.domain, "domain"), _kit_format(_need(d.fmt, "fmt"))
     ml = (d.label_width_narrow if w < 480 else d.label_width) or _dot_label_w(rows, w)
     lines_of = _row_lines(rows, math.floor((ml - 12) / 6.6))
-    row_h = _row_h(rows, lines_of, d.row_height or 28)
     mr, mt, mb = 14.0, 22.0, 22.0
-    if any(r.note is not None for r in rows):
+    noted = any(r.note is not None for r in rows)
+    if noted:
         mr = _note_margin(rows, w)
+    row_h = _row_h(rows, lines_of, d.row_height or 28, mr - 10 if noted else None)
     x = _Scale(d0, d1, ml, w - mr)
     ref = d.reference
     head = drawn_head(d)
-    head_x = _level_x(w, mr, head)
+    head_x = _level_x(w, mr, head, x(0) if d.zero_label and d0 <= 0 <= d1 else None)
     level_room = head_x - _text_width(head, 12) - 8 if head else w
     label = _ref_label(x(ref.value), ref.label, 0, level_room, w) if ref is not None and ref.label else None
     if label is not None:
@@ -1713,8 +1730,7 @@ def _dot_interval(d: _DotLike, w: float) -> _Drawn:
         cy, color = mt + row_h * i + row_h / 2, _tok(r.color, "--s1")
         strong = bool(r.strong) or (d.emphasis is not None and r.id == d.emphasis)
         marks = [_label_text(lines_of(r), ml - 8, cy, strong)]
-        fade = ";opacity:.45" if r.muted else ""
-        marks += _dot_row(x, d0, d1, r, r.value, cy, color, r.shape, r.hollow, w - mr + 8, mr - 10, strong, fade)
+        marks += _dot_row(x, d0, d1, r, r.value, cy, color, r.shape, r.hollow, w - mr + 8, mr - 10, strong)
         spread = (
             f" ({interval_beside(_as(r.lo_text, f, r.lo), _as(r.hi_text, f, r.hi))})"
             if r.lo is not None and r.hi is not None
