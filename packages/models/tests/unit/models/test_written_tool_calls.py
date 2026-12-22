@@ -433,3 +433,23 @@ class TestARunawayReply:
     def test_at_the_cap_every_call_runs(self) -> None:
         text = "".join(self._invoke("look_up", q=str(i)) for i in range(_CAP))
         assert len(promote_written_tool_calls(AIMessage(content=text), ["look_up"])) == _CAP
+
+
+class TestDroppingUnpromotedMarkup:
+    def test_markup_echoed_beside_a_made_call_is_cut_and_the_call_kept(self) -> None:
+        """Flips if a reply that made its call keeps an echo of it as text when the host asked for markup to go."""
+        message = AIMessage(
+            content="Looking.\n\n" + _DSML,
+            tool_calls=[{"name": "conversation_recall", "args": {}, "id": "c1", "type": "tool_call"}],
+        )
+        assert promote_written_tool_calls(message, ["conversation_recall"], drop_unpromoted=True) == []
+        assert message.content == "Looking."
+        assert [call["id"] for call in message.tool_calls] == ["c1"]
+
+    def test_off_the_echo_stays(self) -> None:
+        message = AIMessage(
+            content="Looking.\n\n" + _DSML,
+            tool_calls=[{"name": "conversation_recall", "args": {}, "id": "c1", "type": "tool_call"}],
+        )
+        promote_written_tool_calls(message, ["conversation_recall"])
+        assert message.content == "Looking.\n\n" + _DSML

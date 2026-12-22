@@ -879,6 +879,9 @@ class _NameTranslatingChatOpenRouter(NameTranslatingChatMixin, _RoutingChatOpenR
     #: Make tool calls the model wrote out as text into real ones (see
     #: :mod:`threetears.models.written_tool_calls`). Off unless the caller turns it on.
     recover_written_tool_calls: bool = False
+    #: With ``recover_written_tool_calls``, cut written-call markup that is not promoted (a call to a tool that
+    #: was not bound, markup beside a made call) rather than release it as written. Off by default.
+    drop_unpromoted_written_calls: bool = False
 
     def call_deadline_s(self) -> float | None:
         """The configured timeout, as the whole call's deadline.

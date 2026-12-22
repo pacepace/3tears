@@ -8,6 +8,15 @@ packages (bumped in lock-step).
 
 ## v0.101.0 -- 2026-12-21
 
+### models: a model can cut written-call markup it cannot promote
+
+**Added.** `drop_unpromoted_written_calls` (a `create_chat_model` argument and a field on the OpenAI, Anthropic,
+OpenRouter and Claude subscription models, beside `recover_written_tool_calls`): with recovery on, written-call markup
+that is not promoted (a call to a tool that was not bound, or markup echoed beside a call the model made) is cut from
+the stream and from the finished reply, rather than released as written. `promote_written_tool_calls` takes it as
+`drop_unpromoted=`. For a host whose reader must never see call syntax; with it, the host needs no stream filter of
+its own (#1644). Off by default: nothing changes for a consumer that does not set it.
+
 ### models, interfaces, evals: every chat model sends what the model takes, learned from the provider
 
 **Added.** Every chat model `threetears.models` builds over HTTP (Anthropic with an API key, OpenAI and compatible

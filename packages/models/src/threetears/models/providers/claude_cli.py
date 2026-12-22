@@ -271,6 +271,8 @@ _FORWARDED_KWARGS = frozenset(
         "effort",
         # Promote tool calls the model wrote out as text (see _SubscriptionChatModel's field).
         "recover_written_tool_calls",
+        # Cut written-call markup that is not promoted, rather than release it (see the field).
+        "drop_unpromoted_written_calls",
         # The CLI's own API retries and output cap, set through its environment (see
         # _SubscriptionChatModel.max_retries / .max_output_tokens). The anthropic factory forwards
         # max_retries only when a caller set it, so the CLI's default stands otherwise.
@@ -725,6 +727,9 @@ def _built_subscription_model_cls() -> type:
         # the CLI's ``mcp__<server>__<name>`` -- instead of calling one. A promoted call is handed
         # back exactly as a made one is: under the name the caller bound, with a fresh id.
         recover_written_tool_calls: bool = False
+        #: With ``recover_written_tool_calls``, cut written-call markup that is not promoted rather than release
+        #: it as written. Off by default.
+        drop_unpromoted_written_calls: bool = False
 
         def _written_call_names(self) -> list[str]:
             """The names the caller bound its tools under, when written calls are to be promoted.
@@ -1060,7 +1065,7 @@ def _built_subscription_model_cls() -> type:
             )
             drop_junk_tool_calls(message)
             if names := self._written_call_names():
-                promote_written_tool_calls(message, names)
+                promote_written_tool_calls(message, names, drop_unpromoted=self.drop_unpromoted_written_calls)
             return message
 
         async def _astream(
@@ -1084,7 +1089,7 @@ def _built_subscription_model_cls() -> type:
                 async for chunk in self._cli_stream(messages, stop, run_manager, **kwargs):
                     yield chunk
                 return
-            written = WrittenToolCallStreamFilter(names)
+            written = WrittenToolCallStreamFilter(names, drop_unpromoted=self.drop_unpromoted_written_calls)
             stream = self._cli_stream(messages, stop, None, **kwargs)
             try:
                 async for chunk in stream:

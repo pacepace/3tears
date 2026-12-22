@@ -519,26 +519,34 @@ def _stripped_content(content: Any, prose: str) -> Any:
     return out
 
 
-def promote_written_tool_calls(message: AIMessage, bound_names: Sequence[str]) -> list[ToolCall]:
+def promote_written_tool_calls(
+    message: AIMessage, bound_names: Sequence[str], *, drop_unpromoted: bool = False
+) -> list[ToolCall]:
     """Make the calls ``message`` wrote out into its real tool calls, in place.
 
     Only a message with no tool call of its own is touched, and only when every call written in it
     names a bound tool (:func:`match_bound_tool_name`) with a valid tool name: then ``tool_calls``
     holds them under their bound names (on a chunk, ``tool_call_chunks`` too) and the content keeps
-    only the prose around the markup. Logged at INFO. Otherwise nothing changes.
+    only the prose around the markup. Logged at INFO. Otherwise nothing changes, unless
+    ``drop_unpromoted``: then markup that was not promoted (a call to a tool that was not bound, or
+    markup beside a call the model made) is cut from the content, so no reader sees it.
 
     :param message: a finished reply (``AIMessage`` or a summed ``AIMessageChunk``)
     :ptype message: AIMessage
     :param bound_names: the names of the tools the call was made with
     :ptype bound_names: Sequence[str]
+    :param drop_unpromoted: cut written-call markup that was not promoted, rather than keep it
+    :ptype drop_unpromoted: bool
     :return: the promoted calls; empty when nothing was promoted
     :rtype: list[ToolCall]
     """
-    if message.tool_calls or getattr(message, "tool_call_chunks", None):
-        return []
     text = _message_text(message.content)
-    calls = resolved_written_calls(text, bound_names)
+    made = bool(message.tool_calls or getattr(message, "tool_call_chunks", None))
+    calls = None if made else resolved_written_calls(text, bound_names)
     if calls is None:
+        if drop_unpromoted and has_written_tool_call(text):
+            message.content = _stripped_content(message.content, strip_written_tool_calls(text))
+            _logger.info("written tool-call markup that was not promoted was cut from the reply")
         return []
     message.content = _stripped_content(message.content, strip_written_tool_calls(text))
     message.tool_calls = list(calls)

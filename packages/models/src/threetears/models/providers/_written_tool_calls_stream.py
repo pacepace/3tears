@@ -13,7 +13,9 @@ starts, before anyone can tell whether it will parse into calls:
   the model made no tool call of its own and every written call names a bound tool, the calls go
   out as ``tool_call_chunks`` (after any fragment indices the stream used) on that chunk, and of
   the held text only the prose around the markup. Otherwise the held text goes out as it was, so
-  the summed reply is exactly what the model wrote and a caller can see the markup.
+  the summed reply is exactly what the model wrote and a caller can see the markup -- unless the
+  filter drops what it cannot promote (``drop_unpromoted``, a model's
+  ``drop_unpromoted_written_calls``): then only the prose around the markup goes out.
 
 The trade-off: a reply that shows a tag in passing (``<invoke`` in a sentence about XML) is held
 from there to its end and then released whole, so the person sees the rest of that reply at once
@@ -76,11 +78,14 @@ class WrittenToolCallStreamFilter:
 
     :param bound_names: the names of the tools the call was made with, as the stream names calls
     :ptype bound_names: Sequence[str]
+    :param drop_unpromoted: release only the prose of held markup that is not promoted, never the markup
+    :ptype drop_unpromoted: bool
     """
 
-    def __init__(self, bound_names: Sequence[str]) -> None:
+    def __init__(self, bound_names: Sequence[str], *, drop_unpromoted: bool = False) -> None:
         """start with nothing seen."""
         self._bound = list(bound_names)
+        self._drop_unpromoted = drop_unpromoted
         self._pending = ""
         self._held = ""
         self._holding = False
@@ -215,7 +220,7 @@ class WrittenToolCallStreamFilter:
             return self._pending, []
         calls = None if self._called else resolved_written_calls(self._held, self._bound)
         if calls is None:
-            return self._held, []
+            return (strip_written_tool_calls(self._held) if self._drop_unpromoted else self._held), []
         log_promoted(calls)
         fragments = [
             tool_call_chunk(name=call["name"], args=json.dumps(call["args"]), id=call["id"], index=self._next_index + i)

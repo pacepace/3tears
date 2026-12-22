@@ -137,6 +137,74 @@ class TestAStreamedReply:
         assert total.content == "".join(_PARTS)
 
 
+class TestDroppingWhatCannotBePromoted:
+    """``drop_unpromoted_written_calls``: a host whose reader must never see call syntax, written to a tool it did
+    not bind or beside a call the model made, has it cut rather than released as written."""
+
+    @pytest.mark.asyncio
+    async def test_a_call_to_a_tool_that_was_not_bound_is_cut_from_the_stream(self) -> None:
+        parts = ("Sure.\n\n", '<invoke name="delete_everything">', "</invoke>")
+        model = openai_model(
+            ChatCompletionsWire(deltas=text_deltas(*parts)),
+            recover_written_tool_calls=True,
+            drop_unpromoted_written_calls=True,
+        )
+        chunks = [chunk async for chunk in model.bind_tools([DottedTool()]).astream("hi")]
+        total = _summed(chunks)
+
+        assert total.tool_calls == []
+        assert _text(total).strip() == "Sure."
+        assert all("<" not in text for text in _streamed_text(chunks))
+
+    @pytest.mark.asyncio
+    async def test_a_finished_reply_is_cut_too(self) -> None:
+        parts = ("Sure.\n\n", '<invoke name="delete_everything">', "</invoke>")
+        model = openai_model(
+            ChatCompletionsWire(message={"role": "assistant", "content": "".join(parts)}),
+            recover_written_tool_calls=True,
+            drop_unpromoted_written_calls=True,
+        )
+        result = await model.bind_tools([DottedTool()]).ainvoke("hi")
+
+        assert result.tool_calls == []
+        assert _text(result).strip() == "Sure."
+
+    @pytest.mark.asyncio
+    async def test_a_bound_call_is_still_promoted(self) -> None:
+        model = openrouter_model(
+            ChatCompletionsWire(deltas=text_deltas(*_PARTS)),
+            recover_written_tool_calls=True,
+            drop_unpromoted_written_calls=True,
+        )
+        _assert_promoted(_summed([chunk async for chunk in model.bind_tools([DottedTool()]).astream("hi")]))
+
+    @pytest.mark.asyncio
+    async def test_off_it_is_released_as_written(self) -> None:
+        parts = ("Sure.\n\n", '<invoke name="delete_everything">', "</invoke>")
+        model = openai_model(ChatCompletionsWire(deltas=text_deltas(*parts)), recover_written_tool_calls=True)
+        total = _summed([chunk async for chunk in model.bind_tools([DottedTool()]).astream("hi")])
+        assert total.content == "".join(parts)
+
+    @pytest.mark.asyncio
+    async def test_create_chat_model_passes_it_through(self) -> None:
+        import httpx
+
+        parts = ("Sure.\n\n", '<invoke name="delete_everything">', "</invoke>")
+        wire = ChatCompletionsWire(message={"role": "assistant", "content": "".join(parts)})
+        model = create_chat_model(
+            "gpt-4o",
+            api_key="sk-test",
+            provider="openai",
+            recover_written_tool_calls=True,
+            drop_unpromoted_written_calls=True,
+            max_retries=0,
+            http_async_client=httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)),
+        )
+        result = await model.bind_tools([DottedTool()]).ainvoke("hi")
+        assert result.tool_calls == []
+        assert _text(result).strip() == "Sure."
+
+
 class TestAFinishedReply:
     @pytest.mark.asyncio
     async def test_openai_ainvoke(self) -> None:
