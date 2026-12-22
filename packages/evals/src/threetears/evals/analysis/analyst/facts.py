@@ -378,7 +378,8 @@ class AspectRow(_Fact):
         exclude_if=lambda value: not value,
         description="What each candidate's cost gap against the control is made of "
         "(`aspects.<aspect>.cost_source.<arm>.<source>.gap_share`: candidate its own calls, inner_agent models its tools "
-        "call, external paid tools, tools the last two together). Read it before naming a cause for a cost gap; "
+        "call, external paid tools, tools the last two together); an arm is absent where its gap has no such shares (luck "
+        "could easily give it, or its sources moved opposite ways). Read it before naming a cause for a cost gap; "
         f"measure_read on {FLOOR_COST_MEASURE} holds each source's dollars and luck.",
     )
     holds: list[str] = Field(
@@ -1080,8 +1081,10 @@ def readings_list(
 class ContrastRow(_Fact):
     """One contrast of an arm against the control: corrected, or exploratory."""
 
-    standing: Literal["corrected", "exploratory"] = Field(
-        description="corrected: one the question is decided on. exploratory: every other measure on the aspect, a lead."
+    standing: Literal["corrected", "exploratory", "descriptive"] = Field(
+        description="corrected: one the question is decided on. exploratory: every other measure on the aspect, a lead. "
+        "descriptive: a measure with no better direction (how often the arm called a tool), which can explain a result "
+        "and is never one."
     )
     arm: CitedFigure = Field(description="The arm contrasted.")
     measure: str = Field(description="The measure or judged dimension, by key.")
@@ -1110,7 +1113,7 @@ class ContrastListing(_Fact):
     """A page of the contrasts, and every contrast family."""
 
     contrasts: list[ContrastRow] = Field(
-        description="The page's contrasts: every corrected one, then the exploratory ones, aspect by aspect, the least "
+        description="The page's contrasts: every corrected one, then the exploratory ones, then the descriptive, aspect by aspect, the least "
         "likely by luck first."
     )
     families: list[FamilyRow] = Field(description="The contrast families, on the filtered aspect where one is.")
@@ -1144,7 +1147,7 @@ def contrasts_list(
     limit: int = CONTRASTS_LIMIT,
     offset: int = 0,
 ) -> ContrastListing:
-    """A page of the contrasts, corrected then exploratory, each by its figure keys, and the families correcting them.
+    """A page of the contrasts, corrected, exploratory then descriptive, each by its figure keys, and their families.
 
     :param report_input: The snapshot's frozen report input.
     :param arm_filter: Only this arm's contrasts.
@@ -1156,9 +1159,11 @@ def contrasts_list(
     :raises RefusedInput: A filter names an arm, measure or aspect the snapshot does not hold.
     """
     corrected = len(report_input.contrasts)
-    contrasts = [*report_input.contrasts, *report_input.exploratory]
-    standing: dict[int, Literal["corrected", "exploratory"]] = {
-        id(contrast): "corrected" if place < corrected else "exploratory" for place, contrast in enumerate(contrasts)
+    contrasts = report_input.every_contrast
+    described = corrected + len(report_input.exploratory)
+    standing: dict[int, Literal["corrected", "exploratory", "descriptive"]] = {
+        id(contrast): "corrected" if place < corrected else "exploratory" if place < described else "descriptive"
+        for place, contrast in enumerate(contrasts)
     }
     _known(arm_filter, _arm_ids(report_input), "arm_filter")
     measures = [*report_input.measures, *report_input.judged, *(c.measure for c in contrasts)]
@@ -1218,8 +1223,8 @@ class FigureRow(_Fact):
         default_factory=list,
         exclude_if=lambda value: not value,
         description="On the arm's production cost, what it is made of (`aspects.<aspect>.cost_source.<arm>.<source>`): "
-        "each source's dollars, its share of the gap against the control, how often luck alone would give "
-        "its gap, and any replies with a call nobody priced.",
+        "each source's dollars, its change from the control's with how often luck alone would give it, its share of the "
+        "gap, and any replies with a call nobody priced.",
     )
 
 

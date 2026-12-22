@@ -387,9 +387,9 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
 
 
 def _every_contrast(report_input: ReportInput) -> list[Contrast]:
-    """The corrected contrasts, then the exploratory ones: a key naming its aspect reads either, and a key naming none
+    """The corrected contrasts, then the exploratory and the descriptive ones: a key naming its aspect reads either, and a key naming none
     reads a corrected one, so what the question is decided on keeps the short form."""
-    return [*report_input.contrasts, *report_input.exploratory]
+    return report_input.every_contrast
 
 
 def _contrast(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
