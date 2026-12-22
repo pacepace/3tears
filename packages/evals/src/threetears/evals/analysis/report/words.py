@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 import typing
+from types import MappingProxyType
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -761,10 +762,26 @@ def _whole(display: str) -> str:
     return " ".join(display.split())
 
 
-def _too_long(display: str) -> bool:
-    """Whether a level cannot be printed whole in a name: past the cut, or cut already by its host."""
+def cut_level(display: str) -> bool:
+    """Whether a level cannot be printed whole in a name: past the cut, or cut already by its host.
+
+    :param display: The level, as it is displayed.
+    :return: Whether a name says it by its lever alone.
+    """
     shown = _whole(display)
     return len(shown) > LABEL_LEVEL_CHARS or shown.endswith(ELISION)
+
+
+def joined_change(cut: Sequence[str], whole: Sequence[str]) -> str:
+    """What an arm changed, as its name: ``changed directives and goals, temperature 0.7``.
+
+    :param cut: The levers whose levels are too long to print, by reader name; one named twice is one change.
+    :param whole: Each other level, its lever's name before it.
+    :return: The name, opening in lower case.
+    """
+    *first, last = list(dict.fromkeys(cut)) or [""]
+    changed = f"changed {', '.join(first)} and {last}" if first else f"changed {last}" if last else ""
+    return ", ".join(part for part in (changed, *dict.fromkeys(whole)) if part)
 
 
 def text_levers(levels: Iterable[Mapping[str, object]]) -> frozenset[str]:
@@ -802,7 +819,7 @@ def _read_part(
         return None
     ((axis, shown),) = matched
     reader = lever_reader_name(axis, declared)
-    if _too_long(shown):
+    if cut_level(shown):
         return reader, True
     said = _placeholder_part(reader, shown, text=axis in text)
     return (said, False) if said is not None else None
@@ -815,10 +832,11 @@ def _spelled_reader_name(
     *,
     text: Collection[str],
     declared: Mapping[str, str] | None = None,
+    knobs: Mapping[str, str] = MappingProxyType({}),
 ) -> str:
     """What a page prints for a derived arm code spelled from several levers, read from its spelling lever by lever,
     never from its printed name's text: :func:`reader_arm_name`'s rule, each part matched by position. A level too long
-    to print whole is printed as its lever alone, and then the suffix that told the arm from another spelled alike goes
+    to print whole is said as what changed, its lever's name alone (:func:`joined_change`), and then the suffix that told the arm from another spelled alike goes
     (:func:`told_apart` tells such arms apart by their tags); a placeholder reads in words (:func:`_placeholder_part`).
     Where no level reads otherwise, ``name`` is printed as it is.
 
@@ -828,17 +846,23 @@ def _spelled_reader_name(
     :param levels: The arm's levels, whole, by lever id.
     :param text: The campaign's text levers.
     :param declared: Each lever's stored reader name, by id (:func:`~threetears.evals.analysis.style.lever_reader_name`).
+    :param knobs: For each resolved setting, the one written into it; the two are one change.
     :return: The name a reader is shown.
     """
     parts: list[str] = []
-    cut = moved = False
+    cut: list[str] = []
+    moved = False
     for lever, level in zip(spelling.levers, spelling.levels, strict=True):
+        if knobs.get(lever) in spelling.levers:
+            # What a setting resolved into is that setting's change, which the name says.
+            moved = True
+            continue
         reader = lever_reader_name(lever, declared)
         display = levels.get(lever)
         shown = _whole(display) if isinstance(display, str) else None
-        if shown is not None and _too_long(shown):
-            parts.append(reader)
-            cut = moved = True
+        if cut_level(shown if shown is not None else level) or ELISION in level:
+            cut.append(reader)
+            moved = True
         elif shown is not None and (said := _placeholder_part(reader, shown, text=lever in text)) is not None:
             parts.append(said)
             moved = True
@@ -846,7 +870,7 @@ def _spelled_reader_name(
             parts.append(f"{reader} {level}")
     if not moved:
         return name
-    words = ", ".join(parts)
+    words = joined_change(cut, parts)
     # A computed name opens upper case, as every page prints it (``arm_display_name``).
     words = words[:1].upper() + words[1:]
     return words if cut else words + spelling.suffix()
@@ -858,7 +882,7 @@ def reader_arm_name(
     """What a page prints for an arm whose name code computed from its levels, at render time only.
 
     A level too long to print whole (past :data:`~threetears.evals.analysis.arms.LABEL_LEVEL_CHARS`, or cut by its
-    host) is printed as its lever alone, ``Extractor instructions``, never as a cut of itself; the digest or number a
+    host) is said as what changed, ``Changed extractor instructions``, never as a cut of itself; the digest or number a
     frozen name carried to tell it from another arm cut alike goes, and :func:`told_apart` tells such arms apart by
     their tags. A level the arm did not set reads ``<lever> not changed``, and one of a text lever (:func:`text_levers`)
     it set to nothing ``no <lever>``; neither placeholder is shown. Any other name, and a name a person gave, is printed
@@ -878,8 +902,11 @@ def reader_arm_name(
     read = [_read_part(part, levels, text, declared) for part in parts]
     if all(one is None for one in read):
         return name
-    cut = any(one is not None and one[1] for one in read)
-    words = ", ".join(one[0] if one is not None else part for part, one in zip(parts, read, strict=True))
+    cut = [one[0] for one in read if one is not None and one[1]]
+    words = joined_change(
+        cut,
+        [one[0] if one is not None else part for part, one in zip(parts, read, strict=True) if not (one and one[1])],
+    )
     # A name opening on a lever's reader name opens upper case, as every computed name does (``arm_display_name``).
     if name[:1].isupper() or (read[0] is not None and read[0][1]):
         words = words[:1].upper() + words[1:]
@@ -892,7 +919,7 @@ TOLD_APART = "{name} ({tag})"
 
 def told_apart(names: Mapping[str, str], tags: Mapping[str, str], read: Collection[str]) -> dict[str, str]:
     """Names with every one of ``read`` that another arm also prints told apart by its tag (:data:`TOLD_APART`,
-    ``Extractor instructions (B)``), the tag the page prints that arm by; keys of one arm share a tag, and are one arm.
+    ``Changed extractor instructions (B)``), the tag the page prints that arm by; keys of one arm share a tag, and are one arm.
 
     :param names: Each arm's name, by key (a variant key, or a report input's arm id).
     :param tags: Each arm's tag on the page, by the same key.
@@ -933,12 +960,13 @@ def reader_arm_labels(bundle: CampaignBundle, tags: Mapping[str, str]) -> dict[s
         if (spelling := bundle.arm_spellings.get(arm.variant_key)) is not None
         for key in bundle.arm_keys(arm)
     }
+    knobs = {lever: facts.knob for lever, facts in bundle.lever_facts.items() if facts.knob is not None}
     names = dict(printed)
     for key, name in printed.items():
         if key not in given and key in entries:
             levels = {level.axis_id: level.display for level in naming_levels(entries[key], distinguishing)}
             names[key] = (
-                _spelled_reader_name(name, spellings[key], levels, text=text, declared=bundle.lever_names)
+                _spelled_reader_name(name, spellings[key], levels, text=text, declared=bundle.lever_names, knobs=knobs)
                 if key in spellings
                 else reader_arm_name(name, levels, text=text, declared=bundle.lever_names)
             )

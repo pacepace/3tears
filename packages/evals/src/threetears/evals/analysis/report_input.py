@@ -1045,7 +1045,9 @@ class StoppedRuns(_Part):
 class NotCompared(_Part):
     """A measure the runs recorded and the report compares no arm on."""
 
-    measure: str = Field(description="The measure's key, as the results carry it. No figure key reads it.")
+    measure: str = Field(
+        description="The measure's key, as the results carry it. `not_compared.<measure>` reads its name; no key reads a figure of it."
+    )
     name: str = Field(description="What a reader calls it.")
     aspects: list[str] = Field(description="The aspects whose runs recorded it.")
     why: str = Field(description="Why no arm is compared on it.")

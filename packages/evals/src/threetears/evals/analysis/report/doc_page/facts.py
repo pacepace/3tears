@@ -1071,7 +1071,7 @@ def _unsaid_facts(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str]
 # --- what the campaign was run to learn --------------------------------------------------------------------------
 
 #: The most measures recorded and not compared a fact names; the rest are counted.
-_NOT_COMPARED_NAMED = 12
+_NOT_COMPARED_NAMED = 20
 
 
 def _aim_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[EditorFact]:
@@ -1091,10 +1091,11 @@ def _aim_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[EditorFact
         ". Its runs recorded measures no arm is compared on, and page one cites none of them: ",
     ]
     for index, one in enumerate(held[:_NOT_COMPARED_NAMED]):
-        parts += [", "] if index else []
+        # A measure's own name may hold a comma.
+        parts += ["; "] if index else []
         parts.append(_Key(f"not_compared.{one.measure}"))
     more = len(held) - _NOT_COMPARED_NAMED
-    parts.append(f", and {more} more." if more > 0 else ".")
+    parts.append(f"; and {more} more." if more > 0 else ".")
     yield _fact("aim_not_compared", "", parts, report_input)
 
 
