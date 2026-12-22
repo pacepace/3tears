@@ -32,6 +32,7 @@ catalogue: none is exported from :mod:`threetears.evals.ops`.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
@@ -67,11 +68,12 @@ from threetears.evals.kernel.errors import (
 from threetears.evals.kernel.host.eval_host import EvalHost, PersonOperation
 from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.job_context import running_job
-from threetears.evals.kernel.offload import run_blocking
+from threetears.evals.kernel.offload import run_blocking, wait_through_cancellation
 from threetears.evals.kernel.out_of_run import OutOfRunBudget
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.ops.host import OpsHost
-from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted, job_poll, start_job
+from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted, start_job
+from threetears.evals.ops.read_door import job_under_way
 from threetears.evals.ops.runs import aspect_labels, attested_person, campaign_read_runs
 from threetears.evals.run.blind_review import REVIEWER_PURPOSE, answer_score, answer_sheet, plan_review
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
@@ -1317,7 +1319,13 @@ def _rewrite(host: EvalHost, read_id: str, scope_id: str, apply: _Apply) -> Blin
 
 
 def keep_review(
-    host: EvalHost, read_id: str, scope_id: str, answers: Sequence[BlindAnswer], review: BlindReview
+    host: EvalHost,
+    read_id: str,
+    scope_id: str,
+    answers: Sequence[BlindAnswer],
+    review: BlindReview,
+    *,
+    at: int | None = None,
 ) -> BlindRead:
     """Keep a model's answers on the read: only inside the read's own review job, and only the declared reviewer's.
 
@@ -1325,11 +1333,17 @@ def keep_review(
     must be the one the read recorded when the review was started; anything else is refused and nothing is written,
     so no caller can put a model's answer on a read by any other door.
 
+    The job keeps each answer as its call returns, and its reading so far with it: the first keep adds the reading, and
+    each later one writes it again in its place (``at``). An answer replaces the model's earlier one to its item, so a
+    keep made twice leaves what one leaves.
+
     :param host: The host whose store holds the read.
     :param read_id: The read.
     :param scope_id: Its scope.
     :param answers: The model's answers, each named by the reviewer.
     :param review: The reading: its calls, cost and what went unanswered.
+    :param at: Where in the read's ``reviews`` this reading stands since its first keep; None for a first keep, which
+        adds it last.
     :return: The read as stored.
     :raises EvalServiceError: Status 403: not inside the read's review job, or an answer is not the declared
         reviewer's; nothing is written.
@@ -1371,7 +1385,8 @@ def keep_review(
             for each in read.answers
             if not (each.item in given and each.rater == read.reviewer and each.made_by == "model")
         ]
-        return read.model_copy(update={"answers": [*kept, *answers], "reviews": [*read.reviews, review]})
+        reviews = [*read.reviews, review] if at is None else [*read.reviews[:at], review, *read.reviews[at + 1 :]]
+        return read.model_copy(update={"answers": [*kept, *answers], "reviews": reviews})
 
     return _rewrite(host, read_id, scope_id, apply)
 
@@ -1382,7 +1397,8 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
     Each unanswered item is one call (:func:`~threetears.evals.run.blind_review.plan_review`), admitted together
     against the host's out-of-run cap under the purpose ``reviewer``; a cap that cannot pay refuses the call and
     nothing is spent. The read records the job before it starts, and the job's answers are kept only from inside it
-    (:func:`keep_review`); a job that fails to start gives the read back its earlier job, and the failure reaches the
+    (:func:`keep_review`), each as its call returns: a review cancelled, out of time or failed part way leaves what it
+    paid for on the read, and the next review asks the rest. A job that fails to start gives the read back its earlier job, and the failure reaches the
     caller, so a later review can start. ``job_poll`` on the job returns the read's line once it ends.
 
     :param host: The host whose clients and job manager serve the review.
@@ -1403,10 +1419,7 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
             f"blind read {read_id} declared no reviewer, and one is declared when a read is drawn, never after",
             remedy="draw a read with a reviewer (blind_read_create, reviewer)",
         )
-    if (
-        read.review_job_id is not None
-        and not (await job_poll(host, f"{ACTION_JOB_PREFIX}{read.review_job_id}", scope_id)).done
-    ):
+    if await job_under_way(host, read.review_job_id, scope_id):
         raise ConflictError(
             f"blind read {read_id}'s review is running as job {ACTION_JOB_PREFIX}{read.review_job_id}",
             remedy="poll it (job_poll) and ask again once it ends",
@@ -1441,21 +1454,44 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
     reviewer = read.reviewer
 
     async def made() -> BlindReadLine:
+        at: int | None = None
+
+        async def keep(answers: Sequence[BlindAnswer], review: BlindReview) -> BlindRead:
+            nonlocal at
+            # Named by the model the read declared: the client may name an alias of it, and its served model is kept.
+            writing = asyncio.ensure_future(
+                run_blocking(
+                    eval_host.blocking_executor,
+                    keep_review,
+                    eval_host,
+                    read_id,
+                    scope_id,
+                    [answer.model_copy(update={"rater": reviewer}) for answer in answers],
+                    review.model_copy(update={"reviewer": reviewer}),
+                    at=at,
+                )
+            )
+            try:
+                # A cancel waits for the write: one still queued for a worker would be dropped with the answer paid for.
+                cancelled = await wait_through_cancellation(writing)
+                kept = writing.result()
+            finally:
+                # It holds the write's error, which raises through this frame: let go, or the two are a cycle.
+                del writing
+            if cancelled:
+                raise asyncio.CancelledError
+            at = len(kept.reviews) - 1 if at is None else at
+            return kept
+
+        async def keep_one(answer: BlindAnswer, so_far: BlindReview) -> None:
+            await keep([answer], so_far)
+
         try:
-            answers, review = await answer_sheet(sheet, client, budget, calls, reused=len(answered))
+            _, review = await answer_sheet(sheet, client, budget, calls, reused=len(answered), keep=keep_one)
         finally:
             await client.aclose()
-        # Named by the model the read declared: the client may name an alias of it, and its served model is kept.
-        named = [answer.model_copy(update={"rater": reviewer}) for answer in answers]
-        kept = await run_blocking(
-            eval_host.blocking_executor,
-            keep_review,
-            eval_host,
-            read_id,
-            scope_id,
-            named,
-            review.model_copy(update={"reviewer": reviewer}),
-        )
+        # Every answer is kept; what is left to write is the reading as it ended.
+        kept = await keep([], review)
         return await run_blocking(eval_host.blocking_executor, _line_of, eval_host, kept)
 
     label = f"{reviewer} reads blind read {read.name}"
@@ -1494,7 +1530,7 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
         return await start_job(host, AdmittedJob(work=work, kind="action", target_id=REVIEW_ACTION, label=label))
     # prawduct:ok-broad-except — not handled: a job that did not start releases its claim, and what refused is re-raised
     except BaseException:
-        # A claim on a job with no record would refuse every later review of the read (job_poll finds no such job).
+        # A read names the last job that ran, which job_poll can answer for, never one that did not start.
         await run_blocking(eval_host.blocking_executor, _rewrite, eval_host, read_id, scope_id, release)
         raise
 

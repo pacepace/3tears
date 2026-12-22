@@ -34,8 +34,9 @@ from threetears.evals.ops import claim_reads
 from threetears.evals.ops.claim_reads import keep_repeats
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobStatus
-from threetears.evals.schema import ClaimItemRepeat, ClaimRead
+from threetears.evals.schema import ClaimItemRepeat, ClaimRead, DocumentStore
 from threetears.evals.schema.models import ClaimCriterion, EvalTrace, PageBudget, RepairBudget, eval_trace_doc_id
+from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.claim_read_support import graded_cell
 from packages.evals.tests.fixtures.toyhost.run import toyhost_template
 from packages.evals.tests.off_loop import off_loop
@@ -140,12 +141,12 @@ def _with(host: OpsHost, **changes: Any) -> OpsHost:
 
 
 def _world(
-    *, usd_per_call: float | None = 0.002, trip: _Trip | None = None
+    *, usd_per_call: float | None = 0.002, trip: _Trip | None = None, store: DocumentStore | None = None
 ) -> tuple[OpsHost, OpsFixture, list[_FakeClaimsJudge]]:
     """The toy corpus campaign graded under a claim criterion: its template declares it, each run records the judge,
     and every result holds one claim, its verdict set by its case, its trace the grade and the evidence; two cells are
     graded under another definition. A host attesting :data:`CALLER` for anyone, its judges scripted."""
-    fixture = off_loop(ops_fixture)
+    fixture = off_loop(ops_fixture, store=store)
     storage = fixture.host.eval_host.storage
     template = toyhost_template().model_copy(update={"claim_criteria": [CRITERION]})
     off_loop(storage.save_template, template)
@@ -641,6 +642,23 @@ async def test_an_item_whose_repeat_was_lost_is_asked_again_and_read_by_its_late
     assert (itself.repeats, dict(itself.lost)) == (len(read.items), {})
     done = await _call(host, "claim_read_repeat", claim_read_id=read.id)
     assert done.is_error and "already" in done.text
+
+
+async def test_a_read_whose_repeat_job_s_record_is_gone_takes_the_next_repeat() -> None:
+    """A core reset deletes job records and keeps claim reads, which are durable."""
+    store = InMemoryDocumentStore()
+    host, fixture, _ = _world(store=store)
+    read = _stored(host, (await _drawn(host, fixture))["read_id"])
+    first = await _call(host, "claim_read_repeat", claim_read_id=read.id)
+    await settled(host, first.structured["jobs"][0]["job_id"])
+    ended = _stored(host, read.id).repeat_job_id
+    assert ended is not None and off_loop(store.delete, ended, TOYHOST_SCOPE), "the control: the record was there"
+
+    again = await _call(host, "claim_read_repeat", claim_read_id=read.id, repeat_judge=SECOND)
+
+    assert not again.is_error, again.text
+    assert (await settled(host, again.structured["jobs"][0]["job_id"])).status == "completed"
+    assert {repeat.judge_model for repeat in _stored(host, read.id).repeats} == {JUDGE, SECOND}
 
 
 @pytest.mark.expect_contained(

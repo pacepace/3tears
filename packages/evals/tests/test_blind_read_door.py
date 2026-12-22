@@ -48,7 +48,7 @@ from threetears.evals.ops.blind_reads import (
     keep_review,
 )
 from threetears.evals.ops.host import OpsHost
-from threetears.evals.ops.jobs import JobsStarted
+from threetears.evals.ops.jobs import JobsStarted, job_cancel
 from threetears.evals.schema import CalibrationRating, JudgedArtifact, JudgeEvidence, RubricDim, label_key_of
 from threetears.evals.schema.blind_read import (
     BlindAgreement,
@@ -851,6 +851,81 @@ async def test_a_review_whose_job_fails_to_start_leaves_the_read_free_for_the_ne
     assert status.status == "completed", status
     stored, _ = _stored(host, read_id)
     assert len(stored.answers) == len(stored.items), "the next review read every item"
+
+
+class _StallingReviewer(FixturedClient):
+    """A reviewer that answers its first ``answers`` calls and never answers the next, as a provider that hangs."""
+
+    def __init__(self, answers: int) -> None:
+        super().__init__(_reply())
+        self.answers = answers
+        self.stalled = asyncio.Event()
+
+    async def generate(self, **asked: Any) -> Any:
+        if len(self.calls) >= self.answers:
+            self.stalled.set()
+            await asyncio.Event().wait()
+        return await super().generate(**asked)
+
+
+async def test_a_cancelled_review_keeps_every_answer_it_paid_for_and_the_next_review_asks_only_the_rest() -> None:
+    host, fixture, _ = _world(reviewer_reply=_reply())
+    created = await _call(host, "blind_read_create", run_ids=[fixture.campaign.run_ids[0]], reviewer=REVIEWER)
+    assert not created.is_error, created.text
+    read_id = created.structured["read_id"]
+    stalling, patient = _StallingReviewer(2), FixturedClient(_reply())
+    clients = iter((stalling, patient))
+    host = _with(host, clients=lambda role, model, *, temperature=None: next(clients))
+
+    started = await _call(host, "blind_read_review", read_id=read_id)
+    assert not started.is_error, started.text
+    (handle,) = started.structured["jobs"]
+    async with asyncio.timeout(10):
+        await stalling.stalled.wait()
+    await job_cancel(host, handle["job_id"], TOYHOST_SCOPE)
+    assert (await settled(host, handle["job_id"])).status == "cancelled"
+    cut, _ = _stored(host, read_id)
+    resumed = await _call(host, "blind_read_review", read_id=read_id)
+    assert not resumed.is_error, resumed.text
+    assert (await settled(host, resumed.structured["jobs"][0]["job_id"])).status == "completed"
+    done, _ = _stored(host, read_id)
+
+    assert len(cut.items) > 2, "the control: the cancel cut a review with items left to ask"
+    assert [(answer.item, answer.rater) for answer in cut.answers] == [(i.item, REVIEWER) for i in cut.items[:2]]
+    (stopped,) = cut.reviews
+    assert (stopped.reviewer, stopped.calls, stopped.cost_usd) == (REVIEWER, 2, pytest.approx(0.04))
+    assert stopped.stopped is not None, "a reading cut short never reads as one that asked every item"
+    assert len(patient.calls) == len(cut.items) - 2, "no answer already paid for is asked for again"
+    assert [answer.item for answer in done.answers] == [item.item for item in done.items]
+    first, second = done.reviews
+    assert first == stopped, "the next reading stands beside the cut one"
+    assert (second.calls, second.reused, second.stopped) == (len(done.items) - 2, 2, None)
+
+
+async def test_a_read_whose_review_job_s_record_is_gone_takes_the_next_review() -> None:
+    """A core reset deletes job records and keeps blind reads, which are durable."""
+    host, fixture, _ = _world(reviewer_reply=_reply())
+    created = await _call(host, "blind_read_create", run_ids=[fixture.campaign.run_ids[0]], reviewer=REVIEWER)
+    read_id = created.structured["read_id"]
+    stalling, patient = _StallingReviewer(1), FixturedClient(_reply())
+    clients = iter((stalling, patient))
+    host = _with(host, clients=lambda role, model, *, temperature=None: next(clients))
+    started = await _call(host, "blind_read_review", read_id=read_id)
+    (handle,) = started.structured["jobs"]
+    async with asyncio.timeout(10):
+        await stalling.stalled.wait()
+    running = await _call(host, "blind_read_review", read_id=read_id)
+    await job_cancel(host, handle["job_id"], TOYHOST_SCOPE)
+    await settled(host, handle["job_id"])
+    off_loop(host.eval_host.storage.reset_core, [TOYHOST_SCOPE])
+
+    again = await _call(host, "blind_read_review", read_id=read_id)
+
+    assert running.is_error and "is running as job" in running.text, "the control: a review under way is refused"
+    assert not again.is_error, again.text
+    assert (await settled(host, again.structured["jobs"][0]["job_id"])).status == "completed"
+    stored, _ = _stored(host, read_id)
+    assert len(stored.answers) == len(stored.items)
 
 
 async def test_a_read_with_no_declared_reviewer_starts_no_review() -> None:

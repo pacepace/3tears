@@ -507,7 +507,11 @@ class BlindReview(EvalDocumentModel, CoreShapeModel):
         description="Why each item the model was asked and gave no usable answer on has none, in order.",
     )
     stopped: str | None = Field(
-        default=None, description="Why the reading stopped before every item was asked; None where nothing stopped it."
+        default=None,
+        description=(
+            "Why the reading stopped before every item was asked; None where nothing stopped it. A reading is written "
+            "as each answer is kept, and says here that it was still under way until it writes how it ended."
+        ),
     )
 
 

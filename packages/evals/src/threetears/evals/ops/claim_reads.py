@@ -69,7 +69,8 @@ from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.out_of_run import AdmittedCall, OutOfRunBudget, PlannedCall
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.ops.host import OpsHost
-from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted, job_poll, start_job
+from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted, start_job
+from threetears.evals.ops.read_door import job_under_way
 from threetears.evals.ops.runs import attested_person, campaign_read_runs
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
 from threetears.evals.schema.base import EvalBaseModel
@@ -1084,10 +1085,7 @@ async def claim_read_repeat(
     """
     eval_host = host.eval_host
     read, _ = await run_blocking(eval_host.blocking_executor, _loaded, eval_host, read_id, scope_id)
-    if (
-        read.repeat_job_id is not None
-        and not (await job_poll(host, f"{ACTION_JOB_PREFIX}{read.repeat_job_id}", scope_id)).done
-    ):
+    if await job_under_way(host, read.repeat_job_id, scope_id):
         raise ConflictError(
             f"claim read {read_id}'s repeat is running as job {ACTION_JOB_PREFIX}{read.repeat_job_id}",
             remedy="poll it (job_poll) and ask again once it ends",
