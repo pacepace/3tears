@@ -82,9 +82,15 @@ command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loo
 default_selection = ["packages/", "tests/"]
 default_for_paths = true
 
-# No `[suites.default.retry]` here: a test that fails some of the time is telling
-# of a race or a timing fault, in the test or in the code, and a pass on a second try would record it green. It is
-# fixed at its cause (`testament report --suite default` ranks them).
+# A failed test is run once more, alone, on another runner. One that passes there is reported as flaky, never hidden:
+# the run names it (`report.flaky`, `verdict_reason` `passed_flaky`), CI warns with what its first attempt said, and
+# testament's history keeps both attempts and counts the flip. One that fails again is a red. Why: without the retry a
+# failure is stored but seldom counted as a flake, because the next run is of a changed tree, or ran off the pool. A
+# flake is still a defect, fixed at its cause: `testament report --suite default` ranks them. No one clears a red by
+# calling it a flake; only a passing retry says so. Only this suite: an exclusive suite (the timing suites) is never
+# retried, since a timing test red under load measured the load.
+[suites.default.retry]
+failed = 1
 
 # The pin (testament guide optimize nondeterminism): testament serves each test the wall clock and randomness, the same
 # values every run, so a test that reads either in its own thread can still be reused. Each test's clock starts within

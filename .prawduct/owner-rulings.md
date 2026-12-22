@@ -5,6 +5,26 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-22 (the unit suite's retry goes back).** Asked whether to restore the retry in #1558 and #1447: "Yes retry
+back in both, after confirming it does not in fact hide flaky tests. I think the opposite is true: without the retry,
+nothing logs the fact failed once and passed the second time, because models or scripts will just retry themselves or
+make some trivial adjustment and find it works, while with the retry flag it's stored in testament history". This
+withdraws the 2026-12-21 "no retry of failed tests" ruling, except its `packages/iam` fix. *Confirmed the same day from
+testament's history (this session's finding):* `test_real_size_reads_and_writes_name_the_same_rows` failed and passed on
+its retry on 2026-12-15, and both attempts are stored, the first with its text, and counted as a flip, which is what the
+flaky ranking reads. `test_an_answer_crosses_as_arrow_never_python_objects_a_row` failed on 2026-12-17 in a run with no
+retry after it: the failure is stored, no flip is counted, and its next run was of another tree. So a pool failure is
+always stored, but without a rerun of the same tree nothing calls it flaky; a rerun off the pool stores nothing.
+
+**2026-12-22 (a pass on a second try does not block; #1379 was correct).** Asked whether a test that only passes on a
+second try should block the work (`flaky_policy: block`), the owner: "No, I spoke to the maintainer and he agreed the
+previous flake PR was correct. We must never allow models to ship by declaring a red test to be a flake, but that isn't
+what the pr did. Blocking on flakes doesn't help, a flake that fails 1/10 of the time will just pass the first try the
+second time". So `flaky_policy` stays `warn`, and no agent may clear a red test by calling it a flake: only a recorded
+rerun that passes says so. *Reading (this session's, not the owner's words):* the PR meant is #1379 (`--retry-failed`),
+so the reason for the 2026-12-21 "no retry of failed tests" ruling below no longer holds. Whether the retry goes back
+into #1558 and `evals/main` was put to the owner the same day; until answered, nothing is restored.
+
 **2026-12-13 (#1475 guard; tidy; test-cache sweep).** The owner said "yes to all recs" on three asks. (1) #1475: two
 appliers of a claims re-grade on one result are kept apart by a per-result guard held in the store, on the job-lease
 machinery, taken by every applying path (the `result_regrade_claims` job, `regrade(apply=True)`, `rejudge_result`): a
