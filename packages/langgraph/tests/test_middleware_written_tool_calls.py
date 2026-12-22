@@ -24,6 +24,8 @@ from pydantic import Field
 from threetears.langgraph import ToolLoopBudgetMiddleware, recursion_limit_for
 from threetears.langgraph.middleware_written_tool_calls import WrittenToolCallMiddleware
 
+from packages.models.tests.unit.models.provider_wire import ChatCompletionsWire, openai_model, text_deltas
+
 #: the middleware's default texts, read through its front door
 _CORRECTIVE_TEXT = WrittenToolCallMiddleware().corrective_text
 _FALLBACK_TEXT = WrittenToolCallMiddleware().fallback_text
@@ -227,3 +229,30 @@ class TestTheRecursionLimit:
         config: Any = {**_CONFIG, "recursion_limit": recursion_limit_for(middleware=middleware, margin=0)}
         state = await agent.ainvoke({"messages": [HumanMessage(content="go")]}, config)
         assert state["messages"][-1].content == _FALLBACK_TEXT
+
+
+class TestAModelThatCutsWhatItCannotRun:
+    """A model built with ``drop_unpromoted_written_calls`` cuts an unbound call out of its reply; a reply that was
+    nothing else still reaches the corrective rounds and then ``fallback_text``, never an empty answer."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finished", "streamed"])
+    async def test_a_reply_that_was_only_an_unbound_call_gets_the_middlewares_reply(self, streaming: bool) -> None:
+        wire = ChatCompletionsWire(deltas=text_deltas(_UNKNOWN), message={"role": "assistant", "content": _UNKNOWN})
+        model = openai_model(
+            wire, recover_written_tool_calls=True, drop_unpromoted_written_calls=True, streaming=streaming
+        )
+        agent = create_agent(
+            model=model, tools=[read_note], middleware=[WrittenToolCallMiddleware()], checkpointer=InMemorySaver()
+        )
+
+        state = await agent.ainvoke({"messages": [HumanMessage(content="go")]}, _CONFIG)
+
+        kinds = [type(m).__name__ for m in state["messages"]]
+        assert kinds == ["HumanMessage", "AIMessage", "HumanMessage", "AIMessage", "HumanMessage", "AIMessage"]
+        assert [m.content for m in state["messages"][2::2]] == [_CORRECTIVE_TEXT, _CORRECTIVE_TEXT]
+        assert state["messages"][-1].content == _FALLBACK_TEXT
+        assert len(wire.bodies) == 3
+        # no reader was shown the markup: every model reply the turn kept was cut
+        assert all("<invoke" not in m.text for m in state["messages"] if isinstance(m, AIMessage))
+        assert ran == []

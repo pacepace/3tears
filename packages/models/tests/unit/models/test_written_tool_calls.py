@@ -16,6 +16,7 @@ from langchain_core.tools import tool
 
 from threetears.models.written_tool_calls import (
     WRITTEN_CALL_OPENERS,
+    WRITTEN_CALLS_DROPPED,
     bound_tool_names,
     has_written_tool_call,
     match_bound_tool_name,
@@ -247,6 +248,15 @@ class TestTheDetectorTheStripperAndTheParserAgree:
         assert strip_written_tool_calls(sample) == ""
         assert strip_written_tool_calls(f"Checking now.\n\n{sample}") == "Checking now."
 
+    @pytest.mark.parametrize("opener", sorted(_ONE_OF_EACH))
+    def test_a_reply_cut_off_inside_its_opening_tag_is_stripped_too(self, opener: str) -> None:
+        """Flips if a tag the reply ended inside, before its ``>``, is detected but left for the person to read."""
+        sample = _ONE_OF_EACH[opener]
+        cut_off = sample[: sample.index(">")]
+        assert has_written_tool_call(cut_off)
+        assert strip_written_tool_calls(cut_off) == ""
+        assert strip_written_tool_calls(f"Checking now.\n\n{cut_off}") == "Checking now."
+
     @pytest.mark.parametrize("opener", sorted(set(_ONE_OF_EACH) - _STRIP_ONLY))
     def test_every_syntax_that_carries_a_call_parses_into_one(self, opener: str) -> None:
         calls = parse_written_tool_calls(_ONE_OF_EACH[opener])
@@ -453,3 +463,44 @@ class TestDroppingUnpromotedMarkup:
         )
         promote_written_tool_calls(message, ["conversation_recall"])
         assert message.content == "Looking.\n\n" + _DSML
+
+
+class TestAReplyCutToNothing:
+    """``drop_unpromoted`` leaving no text names the cut calls in ``response_metadata``, so a reader still sees
+    that the model wrote a call that did not run."""
+
+    @pytest.mark.parametrize(
+        ("text", "names"),
+        [
+            ('<invoke name="delete_everything">\n<parameter name="all">yes</parameter>\n', ["delete_everything"]),
+            (_INVOKE, ["tool_search", "tool_search"]),
+            ('<invoke name="look_u', []),
+        ],
+        ids=["an unbound call", "two unbound calls", "a tag cut off before its name closed"],
+    )
+    def test_the_cut_calls_are_named(self, text: str, names: list[str]) -> None:
+        message = AIMessage(content=text)
+        assert promote_written_tool_calls(message, ["look_up"], drop_unpromoted=True) == []
+        assert message.content == ""
+        assert message.response_metadata[WRITTEN_CALLS_DROPPED] == names
+
+    def test_markup_echoed_beside_a_made_call_and_nothing_else_is_named_too(self) -> None:
+        message = AIMessage(
+            content=_DSML, tool_calls=[{"name": "conversation_recall", "args": {}, "id": "c1", "type": "tool_call"}]
+        )
+        promote_written_tool_calls(message, ["conversation_recall"], drop_unpromoted=True)
+        assert message.response_metadata[WRITTEN_CALLS_DROPPED] == ["conversation_recall"]
+        assert [call["id"] for call in message.tool_calls] == ["c1"]
+
+    @pytest.mark.parametrize("drop", [True, False], ids=["prose left", "drop off"])
+    def test_no_flag_when_text_is_left_or_nothing_was_cut(self, drop: bool) -> None:
+        text = _UNCLOSED_INVOKE if drop else '<invoke name="delete_everything">\n'
+        message = AIMessage(content=text)
+        promote_written_tool_calls(message, ["look_up"], drop_unpromoted=drop)
+        assert WRITTEN_CALLS_DROPPED not in message.response_metadata
+        assert message.content == ("Running the look test now." if drop else text)
+
+    def test_a_promoted_reply_carries_no_flag(self) -> None:
+        message = AIMessage(content=_INVOKE)
+        assert promote_written_tool_calls(message, ["tool_search"], drop_unpromoted=True)
+        assert WRITTEN_CALLS_DROPPED not in message.response_metadata

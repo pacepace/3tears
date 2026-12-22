@@ -20,6 +20,11 @@ so ``create_agent`` ends the turn on it, the person reads the markup, and nothin
 - **The cap.** A reply still written after the last correction keeps only its prose, so markup is
   never the answer; with no prose left it says ``fallback_text``. Logged at WARNING.
 
+A reply whose markup the model already cut (``drop_unpromoted_written_calls``) and that was left
+with no text says so in ``response_metadata``
+(:data:`~threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`, the names of the cut calls).
+It is handled as a written call that cannot run: a corrective round, then ``fallback_text``.
+
 ``wrap_model_call`` only records which tools the step offered (and sets the last try's tool
 choice); it calls the model once, as the step would. The record and the count of corrections in a
 row live in a private agent-state field (``written_tool_calls``), reset when an invocation
@@ -50,6 +55,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from threetears.models.written_tool_calls import (
+    WRITTEN_CALLS_DROPPED,
     bound_tool_names,
     has_written_tool_call,
     match_bound_tool_name,
@@ -229,14 +235,18 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
         offered: list[str] = list(record.get("offered") or [])
         corrections = int(record.get("corrections", 0))
         settled = {_STATE_KEY: {"offered": offered, "corrections": 0}}
-        if not isinstance(reply, AIMessage) or reply.tool_calls or not offered or not has_written_tool_call(reply.text):
+        if not isinstance(reply, AIMessage) or reply.tool_calls or not offered:
+            return settled if corrections else None
+        # a reply the model cut to nothing names the calls it cut; it was a call that did not run
+        dropped = reply.response_metadata.get(WRITTEN_CALLS_DROPPED)
+        if dropped is None and not has_written_tool_call(reply.text):
             return settled if corrections else None
 
         promoted = reply.model_copy()
         if promote_written_tool_calls(promoted, offered):
             return {"messages": [promoted], **settled}
 
-        written = [call["name"] for call in parse_written_tool_calls(reply.text)]
+        written = [call["name"] for call in parse_written_tool_calls(reply.text)] or [str(n) for n in dropped or []]
         not_offered = [name for name in written if match_bound_tool_name(name, offered) is None]
         if corrections < self.max_corrections:
             log.info(

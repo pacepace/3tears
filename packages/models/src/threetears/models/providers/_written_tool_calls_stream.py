@@ -6,7 +6,8 @@ starts, before anyone can tell whether it will parse into calls:
 
 - Text before the first opening tag of a written call (:data:`WRITTEN_CALL_OPENERS`) streams as it
   arrives. A trailing ``<`` that could still become one (``<inv`` at the end of a chunk) waits for
-  the next chunk, and goes out as soon as it cannot.
+  the next chunk, and goes out as soon as it cannot. So does trailing whitespace: it goes out with
+  the text after it, or, when markup comes next, is decided with the markup.
 - From the opening tag on, the reply's text is held. Everything else on a chunk -- usage, metadata,
   the model's own tool-call fragments, non-text content blocks -- goes out at once.
 - The reply is decided on its last chunk (``chunk_position="last"``) or when the source ends. When
@@ -15,7 +16,13 @@ starts, before anyone can tell whether it will parse into calls:
   the held text only the prose around the markup. Otherwise the held text goes out as it was, so
   the summed reply is exactly what the model wrote and a caller can see the markup -- unless the
   filter drops what it cannot promote (``drop_unpromoted``, a model's
-  ``drop_unpromoted_written_calls``): then only the prose around the markup goes out.
+  ``drop_unpromoted_written_calls``): then only the prose around the markup goes out, and a reply
+  left with no text at all carries :data:`WRITTEN_CALLS_DROPPED` in its ``response_metadata``.
+- Whenever markup is cut, the summed reply's text is what
+  :func:`~threetears.models.written_tool_calls.strip_written_tool_calls` makes of the whole reply,
+  paragraph breaks included: the cut runs over the held text as the tail of what already went out.
+  The one difference: whitespace at the very start of the reply, a run of three or more newlines,
+  or a stray closing tag in the prose before the markup has already gone out as written.
 
 The trade-off: a reply that shows a tag in passing (``<invoke`` in a sentence about XML) is held
 from there to its end and then released whole, so the person sees the rest of that reply at once
@@ -37,7 +44,9 @@ from langchain_core.outputs import ChatGenerationChunk
 from threetears.models.written_tool_calls import (
     WRITTEN_CALL_OPENERS,
     WRITTEN_CALL_START_RE,
+    WRITTEN_CALLS_DROPPED,
     log_promoted,
+    parse_written_tool_calls,
     resolved_written_calls,
     strip_written_tool_calls,
 )
@@ -54,6 +63,11 @@ _OPENER_STEMS = tuple(re.sub(r"\\s\*|\\b", "", opener).lower() for opener in WRI
 
 #: the longest trailing ``<...`` held back while it might still become an opening tag
 _LONGEST_PARTIAL_OPENER = 64
+
+#: stands in, before held markup, for the prose that already went out: the released prose never ends in
+#: whitespace (that is held back), and no rule of the stripper reads a letter before an opener, so the
+#: stripper's own ``.strip()`` stops at it and leaves the whitespace between the prose and what follows
+_PROSE_STAND_IN = "x"
 
 
 def _could_open(tail: str) -> bool:
@@ -93,6 +107,8 @@ class WrittenToolCallStreamFilter:
         self._next_index = 0
         self._text_block: dict[str, Any] | None = None
         self._settled = False
+        self._spoke = False
+        self._dropped: list[str] | None = None
         self._message_id: str | None = None
 
     def feed(self, chunk: ChatGenerationChunk) -> list[ChatGenerationChunk]:
@@ -121,9 +137,9 @@ class WrittenToolCallStreamFilter:
         if last:
             tail, calls = self._settle()
             released += tail
-        if released == text and not calls:
+        if released == text and not calls and self._dropped is None:
             return [chunk]
-        rebuilt = self._rebuilt(chunk, self._content(message.content, released, others), calls)
+        rebuilt = self._rebuilt(chunk, self._content(message.content, released, others), calls, self._flag())
         return [rebuilt] if rebuilt is not None else []
 
     def finish(self) -> list[ChatGenerationChunk]:
@@ -135,13 +151,23 @@ class WrittenToolCallStreamFilter:
         if self._settled:
             return []
         tail, calls = self._settle()
-        if not tail and not calls:
+        if not tail and not calls and self._dropped is None:
             return []
         content: Any = tail
         if self._text_block is not None:
             content = [{**self._text_block, "text": tail}] if tail else []
-        message = AIMessageChunk(content=content, tool_call_chunks=calls, id=self._message_id)
+        message = AIMessageChunk(
+            content=content, tool_call_chunks=calls, id=self._message_id, response_metadata=self._flag()
+        )
         return [ChatGenerationChunk(message=message)]
+
+    def _flag(self) -> dict[str, Any]:
+        """the ``response_metadata`` the deciding chunk adds: the cut calls, when the cut left no text.
+
+        :return: ``{WRITTEN_CALLS_DROPPED: names}``, or nothing
+        :rtype: dict[str, Any]
+        """
+        return {} if self._dropped is None else {WRITTEN_CALLS_DROPPED: self._dropped}
 
     def _split(self, content: Any) -> tuple[str, list[Any]]:
         """a chunk's text, and its content blocks that are not text.
@@ -193,21 +219,24 @@ class WrittenToolCallStreamFilter:
             self._held += text
             return ""
         seen = self._pending + text
-        self._pending = ""
         opened = _OPENER_RE.search(seen)
         if opened is not None:
             self._holding = True
-            self._held = seen[opened.start() :]
-            return seen[: opened.start()]
-        last_lt = seen.rfind("<")
-        if last_lt >= 0 and _could_open(seen[last_lt:]):
-            self._pending = seen[last_lt:]
-            return seen[:last_lt]
-        last_br = seen.rfind("[")
-        if last_br >= 0 and _BRACKET_STEM.startswith(re.sub(r"\s+", "", seen[last_br:]).lower()):
-            self._pending = seen[last_br:]
-            return seen[:last_br]
-        return seen
+            released = seen[: opened.start()].rstrip()
+            self._held = seen[len(released) :]
+            self._pending = ""
+        else:
+            cut = len(seen)
+            last_lt = seen.rfind("<")
+            last_br = seen.rfind("[")
+            if last_lt >= 0 and _could_open(seen[last_lt:]):
+                cut = last_lt
+            elif last_br >= 0 and _BRACKET_STEM.startswith(re.sub(r"\s+", "", seen[last_br:]).lower()):
+                cut = last_br
+            released = seen[:cut].rstrip()
+            self._pending = seen[len(released) :]
+        self._spoke = self._spoke or bool(released)
+        return released
 
     def _settle(self) -> tuple[str, list[ToolCallChunk]]:
         """decide the reply: the held text to release, and the calls it makes, if any.
@@ -220,17 +249,34 @@ class WrittenToolCallStreamFilter:
             return self._pending, []
         calls = None if self._called else resolved_written_calls(self._held, self._bound)
         if calls is None:
-            return (strip_written_tool_calls(self._held) if self._drop_unpromoted else self._held), []
+            if not self._drop_unpromoted:
+                return self._held, []
+            tail = self._cut()
+            if not tail and not self._spoke:
+                self._dropped = [call["name"] for call in parse_written_tool_calls(self._held)]
+            return tail, []
         log_promoted(calls)
         fragments = [
             tool_call_chunk(name=call["name"], args=json.dumps(call["args"]), id=call["id"], index=self._next_index + i)
             for i, call in enumerate(calls)
         ]
-        return strip_written_tool_calls(self._held), fragments
+        return self._cut(), fragments
+
+    def _cut(self) -> str:
+        """the held text with its markup cut, as the stripper cuts the whole reply, past the prose already out.
+
+        :return: the text to release
+        :rtype: str
+        """
+        if not self._spoke:
+            return strip_written_tool_calls(self._held)
+        return strip_written_tool_calls(_PROSE_STAND_IN + self._held)[len(_PROSE_STAND_IN) :]
 
     @staticmethod
-    def _rebuilt(source: ChatGenerationChunk, content: Any, calls: list[ToolCallChunk]) -> ChatGenerationChunk | None:
-        """``source`` with ``content`` and the promoted call fragments, or ``None`` if it carries nothing.
+    def _rebuilt(
+        source: ChatGenerationChunk, content: Any, calls: list[ToolCallChunk], metadata: dict[str, Any]
+    ) -> ChatGenerationChunk | None:
+        """``source`` with ``content``, the promoted call fragments and ``metadata``, or ``None`` if it carries nothing.
 
         Rebuilt rather than copied, so the message derives ``tool_calls`` afresh from its fragments.
 
@@ -240,6 +286,8 @@ class WrittenToolCallStreamFilter:
         :ptype content: Any
         :param calls: promoted call fragments to add
         :ptype calls: list[ToolCallChunk]
+        :param metadata: ``response_metadata`` entries to add
+        :ptype metadata: dict[str, Any]
         :return: the rebuilt chunk, or ``None``
         :rtype: ChatGenerationChunk | None
         """
@@ -251,6 +299,7 @@ class WrittenToolCallStreamFilter:
         }
         fields["content"] = content
         fields["tool_call_chunks"] = [*(getattr(message, "tool_call_chunks", None) or []), *calls]
+        fields["response_metadata"] = {**message.response_metadata, **metadata}
         rebuilt = type(message)(**fields)
         carries = (
             bool(content)

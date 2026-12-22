@@ -17,6 +17,32 @@ the stream and from the finished reply, rather than released as written. `promot
 `drop_unpromoted=`. For a host whose reader must never see call syntax; with it, the host needs no stream filter of
 its own (#1644). Off by default: nothing changes for a consumer that does not set it.
 
+### models, langgraph: a cut written call keeps its paragraph break and still reaches the middleware's reply
+
+**Fixed.** A stream that cut written-call markup lost the blank line around it: `"A.\n<call>\n<call>\nB."` streamed as
+`"A.\nB."` while the finished reply read `"A.\n\nB."`. The stream filter now cuts the held text as
+`strip_written_tool_calls` cuts the whole reply, and holds trailing whitespace back until the text after it comes, so
+the streamed and the finished reply agree, the promoted case included (`"Working it out.\n\n<invoke ...>"` now streams
+`"Working it out."`, not `"Working it out.\n\n"`). Whitespace that goes out with the text after it rides that chunk:
+`"2 <"` then `" 3"` streams `"2"`, `" < 3"`.
+
+**Fixed.** With `drop_unpromoted_written_calls`, a reply that was only a call that cannot run (to a tool that was not
+bound, or a tag cut off) came back empty, so `WrittenToolCallMiddleware` saw no markup and ended the turn on nothing,
+never reaching its corrective rounds or `fallback_text`. A reply the cut leaves with no text now carries
+`response_metadata["written_calls_dropped"]` (`threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`), the
+names the cut calls were written under (empty when none could be read), streamed or finished, and the middleware
+handles it as a written call that cannot run.
+
+**Fixed.** `strip_written_tool_calls` left an opening tag the reply ended inside (`<invoke name="look_u`, before its
+`>`) in place, though `has_written_tool_call` detects it; it now cuts it, so `drop_unpromoted_written_calls` never
+shows one.
+
+**Consumer note.** A host with `drop_unpromoted_written_calls` on and `WrittenToolCallMiddleware` in its agent needs
+no change: the corrective rounds and `fallback_text` now come instead of an empty reply. A host that reads the cut
+reply itself checks `WRITTEN_CALLS_DROPPED in message.response_metadata` to tell "the model wrote a call that did not
+run" from an empty answer. A test that pinned the streamed chunks of a reply with markup sees the blank line before
+the markup gone and trailing whitespace moved to the next chunk; the summed text is unchanged where no markup is cut.
+
 ### models, interfaces, evals: every chat model sends what the model takes, learned from the provider
 
 **Added.** Every chat model `threetears.models` builds over HTTP (Anthropic with an API key, OpenAI and compatible

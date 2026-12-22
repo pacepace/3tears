@@ -14,6 +14,7 @@ from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessageChunk
 
 from threetears.models import create_chat_model
+from threetears.models.written_tool_calls import WRITTEN_CALLS_DROPPED, strip_written_tool_calls
 
 from .provider_wire import (
     AnthropicMessagesWire,
@@ -68,8 +69,8 @@ class TestAStreamedReply:
         chunks = [chunk async for chunk in model.bind_tools([DottedTool()]).astream("hi")]
 
         _assert_promoted(_summed(chunks))
-        # the prose streamed as it came; no chunk ever carried any of the markup
-        assert "".join(_streamed_text(chunks)) == "Working it out.\n\n"
+        # the prose streamed as it came, as the finished reply has it; no chunk ever carried any of the markup
+        assert "".join(_streamed_text(chunks)) == "Working it out."
         assert all("<" not in text for text in _streamed_text(chunks))
 
     @pytest.mark.asyncio
@@ -108,7 +109,7 @@ class TestAStreamedReply:
         result = await model.bind_tools([DottedTool()]).ainvoke("hi", config={"callbacks": [_Tokens()]})
 
         _assert_promoted(result)
-        assert "".join(heard) == "Working it out.\n\n"
+        assert "".join(heard) == "Working it out."
 
     @pytest.mark.asyncio
     async def test_a_call_to_a_tool_that_was_not_bound_is_released_as_written(self) -> None:
@@ -126,7 +127,8 @@ class TestAStreamedReply:
         chunks = [chunk async for chunk in model.bind_tools([DottedTool()]).astream("hi")]
 
         assert _summed(chunks).content == "".join(parts)
-        assert _streamed_text(chunks) == ["2 ", "< 3 and 5 <b>bold</b>", " done"]
+        # trailing whitespace goes out with the text after it, so it is never released ahead of markup
+        assert _streamed_text(chunks) == ["2", " < 3 and 5 <b>bold</b>", " done"]
 
     @pytest.mark.asyncio
     async def test_off_by_default(self) -> None:
@@ -246,3 +248,88 @@ class TestAFinishedReply:
             http_async_client=httpx.AsyncClient(transport=transport),
         )
         _assert_promoted(await model.bind_tools([DottedTool()]).ainvoke("hi"))
+
+
+def _call(expression: str, name: str = "threetears_calculator") -> str:
+    return f'<invoke name="{name}">\n<parameter name="expression">{expression}</parameter>\n</invoke>'
+
+
+#: replies with markup in them, and the text a reader is given once the markup is cut
+_CUT_CASES = {
+    "between paragraphs": ("A.\n{c1}\n{c2}\nB.", "A.\n\nB."),
+    "between paragraphs, blank lines kept": ("A.\n\n{c1}\n\nB.", "A.\n\nB."),
+    "at the start": ("{c1}\n\nB.", "B."),
+    "at the end": ("A.\n\n{c1}\n", "A."),
+    "at the end, unclosed": ("A. {u1}", "A."),
+    "several blocks with prose between": ("A.\n\n{c1}\n\nmid.\n\n{c2}\n\nB.", "A.\n\nmid.\n\nB."),
+    "crlf": ("A.\r\n{c1}\r\n{c2}\r\nB.", "A.\r\n\r\n\r\nB."),
+}
+
+
+def _reply(template: str, name: str) -> str:
+    unclosed = f'<invoke name="{name}">\n<parameter name="expression">3+3'
+    return template.format(c1=_call("1+1", name), c2=_call("2+2", name), u1=unclosed)
+
+
+class TestTheStreamCutsAsTheWholeReplyIsCut:
+    """A stream that cuts markup gives the reader the text ``strip_written_tool_calls`` makes of the whole reply,
+    paragraph breaks included, whether the calls are promoted or (``drop_unpromoted_written_calls``) dropped,
+    however the text is split across chunks, and the same as the finished reply."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("split", ["whole", "per character"])
+    @pytest.mark.parametrize("name", ["threetears_calculator", "delete_everything"], ids=["promoted", "dropped"])
+    @pytest.mark.parametrize(("template", "expected"), list(_CUT_CASES.values()), ids=list(_CUT_CASES))
+    async def test_stream_and_whole_text_agree(self, template: str, expected: str, name: str, split: str) -> None:
+        reply = _reply(template, name)
+        parts = (reply,) if split == "whole" else tuple(reply)
+        settings: dict[str, Any] = {"recover_written_tool_calls": True, "drop_unpromoted_written_calls": True}
+        streamed = openai_model(ChatCompletionsWire(deltas=text_deltas(*parts)), **settings)
+        chunks = [chunk async for chunk in streamed.bind_tools([DottedTool()]).astream("hi")]
+        finished = openai_model(ChatCompletionsWire(message={"role": "assistant", "content": reply}), **settings)
+        result = await finished.bind_tools([DottedTool()]).ainvoke("hi")
+
+        assert strip_written_tool_calls(reply) == expected
+        assert "".join(_streamed_text(chunks)) == expected
+        assert _text(result) == expected
+        assert bool(_summed(chunks).tool_calls) is (name == "threetears_calculator")
+
+
+class TestAReplyCutToNothingSaysWhatWasCut:
+    """A reply that was only markup the model cannot run comes back with no text; it names the cut calls in
+    ``response_metadata``, so a reader still knows the model wrote a call that did not run."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finished", "streamed"])
+    @pytest.mark.parametrize(
+        ("reply", "names"),
+        [
+            ('<invoke name="delete_everything">\n<parameter name="all">yes</parameter>\n', ["delete_everything"]),
+            ('\n<invoke name="threetears_calculat', []),
+        ],
+        ids=["an unbound call", "a tag cut off before its name closed"],
+    )
+    async def test_the_cut_calls_are_named(self, reply: str, names: list[str], streaming: bool) -> None:
+        wire = ChatCompletionsWire(deltas=text_deltas(reply), message={"role": "assistant", "content": reply})
+        model = openai_model(
+            wire, recover_written_tool_calls=True, drop_unpromoted_written_calls=True, streaming=streaming
+        )
+        result = await model.bind_tools([DottedTool()]).ainvoke("hi")
+
+        assert result.tool_calls == []
+        assert _text(result) == ""
+        assert result.response_metadata[WRITTEN_CALLS_DROPPED] == names
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finished", "streamed"])
+    @pytest.mark.parametrize("drop", [True, False], ids=["prose left", "drop off"])
+    async def test_no_flag_when_text_is_left_or_nothing_was_cut(self, drop: bool, streaming: bool) -> None:
+        reply = "Sure.\n\n" + _call("1+1", "delete_everything") if drop else _call("1+1", "delete_everything")
+        wire = ChatCompletionsWire(deltas=text_deltas(reply), message={"role": "assistant", "content": reply})
+        model = openai_model(
+            wire, recover_written_tool_calls=True, drop_unpromoted_written_calls=drop, streaming=streaming
+        )
+        result = await model.bind_tools([DottedTool()]).ainvoke("hi")
+
+        assert _text(result) == ("Sure." if drop else reply)
+        assert WRITTEN_CALLS_DROPPED not in result.response_metadata

@@ -1,0 +1,30 @@
+---
+schema: 1
+type: fix
+scope: written-calls-break-and-signal
+date: 2026-12-22
+title: A cut written call keeps its paragraph break and still reaches the middleware's reply
+---
+Two fixes to written-tool-call handling, stacked on #1650 (`drop_unpromoted_written_calls`).
+
+The stream filter (`_written_tool_calls_stream.py`) let the prose before markup out, then cut the held rest with
+`strip_written_tool_calls`, whose `.strip()` took the newline that separated the prose from what followed:
+`"A.\n<call>\n<call>\nB."` streamed as `"A.\nB."` and finished as `"A.\n\nB."`. It now cuts the held text as the tail
+of the prose already out, and holds trailing whitespace back until the text after it arrives, so stream and finished
+reply agree. `TestTheStreamCutsAsTheWholeReplyIsCut` (28 cases: between paragraphs, at the start, at the end, unclosed
+at the end, several blocks, CRLF; promoted and dropped; whole and per character) asserts streamed == finished ==
+`strip_written_tool_calls(whole)`.
+
+With `drop_unpromoted_written_calls`, a reply that was only an unrunnable call came back empty, so
+`WrittenToolCallMiddleware` never reached its corrective rounds or `fallback_text`. Such a reply now carries
+`response_metadata["written_calls_dropped"]` (`WRITTEN_CALLS_DROPPED`, the names of the cut calls) and the middleware
+reads it. `TestAModelThatCutsWhatItCannotRun` drives a real `create_agent` over an OpenAI model on a scripted wire.
+
+`strip_written_tool_calls` also cuts an opening tag the reply ended inside, before its `>`, which it used to leave.
+
+## Consumer note
+
+A host with `drop_unpromoted_written_calls` and `WrittenToolCallMiddleware` gets the middleware's reply instead of an
+empty one, with no change. A host reading the cut reply itself checks `WRITTEN_CALLS_DROPPED in
+message.response_metadata`. Streamed chunks of a reply with markup lose the blank line before the markup, and trailing
+whitespace moves to the next chunk.

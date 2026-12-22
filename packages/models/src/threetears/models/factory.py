@@ -272,7 +272,10 @@ def create_chat_model(
     :param drop_unpromoted_written_calls: with ``recover_written_tool_calls``, cut written-call markup that is
         not promoted (a call to a tool that was not bound, markup beside a call the model made) from the stream
         and the finished reply, rather than release it as written. For a host whose reader must never see call
-        syntax. Off by default
+        syntax. A reply the cut leaves with no text names the cut calls in
+        ``response_metadata["written_calls_dropped"]``
+        (:data:`~threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`), which ``WrittenToolCallMiddleware``
+        reads. Off by default
     :ptype drop_unpromoted_written_calls: bool
     :param provider_kwargs: additional keyword arguments forwarded to the provider factory. On the
         anthropic provider with a Claude subscription token (``sk-ant-oat…``, the Claude CLI route)

@@ -52,6 +52,7 @@ from threetears.models.tool_name_validation import is_valid_tool_name
 from threetears.observe import get_logger
 
 __all__ = [
+    "WRITTEN_CALLS_DROPPED",
     "WRITTEN_CALL_OPENERS",
     "bound_tool_names",
     "has_written_tool_call",
@@ -70,6 +71,13 @@ _logger = get_logger(__name__)
 #: results then overflowed every later call's context); past this many, none is run and the caller
 #: asks the model again.
 _MAX_WRITTEN_CALLS: Final = 64
+
+#: The ``response_metadata`` key a reply carries when its text was nothing but written-call markup that was
+#: cut (``drop_unpromoted``): the names the cut calls were written under, a list, empty when no call in the
+#: markup could be read (a tag cut off before its name closed). With the markup gone the text no longer shows
+#: that the model wrote a call, so this is how a reader (``WrittenToolCallMiddleware``) still knows the reply
+#: was a call that did not run. Set by :func:`promote_written_tool_calls` and by the stream filter alike.
+WRITTEN_CALLS_DROPPED: Final = "written_calls_dropped"
 
 # ``<function=NAME>``: the name is any run of non-space, non-``>`` characters.
 _FUNCTION_OPEN_RE = re.compile(r"<\s*function\s*=\s*([^>\s]+)\s*>", re.IGNORECASE)
@@ -159,6 +167,9 @@ WRITTEN_CALL_START_RE = re.compile(
 )
 _WRITTEN_CALL_RE = WRITTEN_CALL_START_RE
 
+#: an opening tag the reply was cut off inside, before its ``>``: no block rule reads it, so it goes to the end
+_CUT_OFF_TAG_RE = re.compile(r"<\s*(?:" + "|".join(WRITTEN_CALL_OPENERS) + r")[^>]*\Z", re.IGNORECASE)
+
 #: closing tags left behind when a model ends a bracketed call with the tag form's closers
 _STRAY_CLOSERS_RE = re.compile(r"</\s*(?:parameter|invoke|tool_use|function)\s*>", re.IGNORECASE)
 
@@ -187,7 +198,8 @@ def strip_written_tool_calls(text: str) -> str:
 
     What is left is what the model said to the person, its paragraphs kept. Empty means the reply
     was a written call and nothing else, whichever syntax it was written in. A Hermes block runs to
-    the end of the reply (it has no reliable end), so everything after a ``<function=`` goes.
+    the end of the reply (it has no reliable end), so everything after a ``<function=`` goes, as does
+    an opening tag the reply ended inside, before its ``>``.
 
     :param text: the model's reply text
     :ptype text: str
@@ -210,6 +222,7 @@ def strip_written_tool_calls(text: str) -> str:
         out = out[: opens[0].start()]
     out = _PARAMETER_RE.sub("", out)
     out = _STRAY_CLOSERS_RE.sub("", out)
+    out = _CUT_OFF_TAG_RE.sub("", out)
     return re.sub(r"\n{3,}", "\n\n", out).strip()
 
 
@@ -529,7 +542,8 @@ def promote_written_tool_calls(
     holds them under their bound names (on a chunk, ``tool_call_chunks`` too) and the content keeps
     only the prose around the markup. Logged at INFO. Otherwise nothing changes, unless
     ``drop_unpromoted``: then markup that was not promoted (a call to a tool that was not bound, or
-    markup beside a call the model made) is cut from the content, so no reader sees it.
+    markup beside a call the model made) is cut from the content, so no reader sees it. When the cut
+    leaves no text, ``response_metadata[WRITTEN_CALLS_DROPPED]`` names the calls that were cut.
 
     :param message: a finished reply (``AIMessage`` or a summed ``AIMessageChunk``)
     :ptype message: AIMessage
@@ -545,7 +559,12 @@ def promote_written_tool_calls(
     calls = None if made else resolved_written_calls(text, bound_names)
     if calls is None:
         if drop_unpromoted and has_written_tool_call(text):
-            message.content = _stripped_content(message.content, strip_written_tool_calls(text))
+            prose = strip_written_tool_calls(text)
+            message.content = _stripped_content(message.content, prose)
+            if not prose:
+                message.response_metadata[WRITTEN_CALLS_DROPPED] = [
+                    call["name"] for call in parse_written_tool_calls(text)
+                ]
             _logger.info("written tool-call markup that was not promoted was cut from the reply")
         return []
     message.content = _stripped_content(message.content, strip_written_tool_calls(text))
