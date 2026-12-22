@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
+import os
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -270,19 +270,30 @@ async def test_origin_moved_elsewhere_stops_pushing_and_is_never_forced(
 async def test_status_lists_hand_edits_and_the_sweep_warns_about_old_ones(
     make_repo: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
-    repo = await make_repo(safety_idle=timedelta(0), sweep_interval=timedelta(milliseconds=50))
-    await GitDurableStore(repo).upsert("keepers", keeper("1"))
-    (repo.config.work_tree / "aria/keepers/V3/1.json").write_text("{}\n")
+    """Flips if a sweep pass does not warn about a hand edit left uncommitted past ``safety_idle``, or warns about
+    one made inside it. The pass is run directly (the loop sleeps an hour) and the old edit's time is set, so
+    neither a slow host nor a file clock apart from the process's moves the verdict."""
+    repo = await make_repo(safety_idle=timedelta(minutes=30), sweep_interval=timedelta(hours=1))
+    store = GitDurableStore(repo)
+    await store.upsert("keepers", keeper("1"))
+    await store.upsert("keepers", keeper("2"))
+    old = repo.config.work_tree / "aria/keepers/V3/1.json"
+    old.write_text("{}\n")
+    an_hour_ago = (datetime.now(UTC) - timedelta(hours=1)).timestamp()
+    os.utime(old, (an_hour_ago, an_hour_ago))
+    (repo.config.work_tree / "aria/keepers/V3/2.json").write_text("{}\n")  # just now: inside the window
     status = await repo.status()
-    assert [(item.path, item.status) for item in status.dirty] == [("aria/keepers/V3/1.json", " M")]
+    assert [(item.path, item.status) for item in status.dirty] == [
+        ("aria/keepers/V3/1.json", " M"),
+        ("aria/keepers/V3/2.json", " M"),
+    ]
     assert status.dirty[0].since is not None
     assert status.is_writer and status.writer is None
+
     with caplog.at_level(logging.WARNING, logger="threetears.core.backends.git.repo"):
-        for _ in range(40):
-            if any("git_store.dirty" in record.getMessage() for record in caplog.records):
-                break
-            await asyncio.sleep(0.05)
-    assert any("git_store.dirty" in record.getMessage() for record in caplog.records)
+        assert await repo.sweep() == []
+    warned = [record for record in caplog.records if "git_store.dirty" in record.getMessage()]
+    assert [record.extra_data["paths"] for record in warned] == [["aria/keepers/V3/1.json"]]  # type: ignore[attr-defined]
 
 
 async def test_trailers_must_be_single_lines(make_repo: Any) -> None:

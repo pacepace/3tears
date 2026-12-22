@@ -100,8 +100,12 @@ async with repo.change("aria: bank 3 keepers") as cs:   # ONE commit
   The ops after the folder's newest `Op-Seq` trailer are uncommitted; a new writer rebuilds them on
   HEAD, so a pod that dies before the commit loses nothing. `Op-Seq-Hash` is a digest of the id and
   bytes of the op `<n>` names: the trailer counts only while the log holds that op at that number, so
-  a log made again (its stream deleted, numbering from 1) never reads as already committed. Keep the
-  op the newest trailer names in the log, with every op after it.
+  a log made again (its stream deleted or wiped by a memory-only broker's restart, numbering from 1)
+  never reads as already committed, and is replayed whole. A trailer from before the digest
+  (`Op-Seq` alone) is stale when the stream stored the op at its number more than 60 seconds after
+  that commit's committer time (`OpRecord.stored_at`, JetStream's own timestamp), so keep the broker's
+  and the pods' clocks within that. Keep the op the newest trailer names in the log, with every op
+  after it: a purge that keeps the stream's numbering and removes it is refused.
 
 Two things to get right when wiring it:
 

@@ -25,9 +25,14 @@ uncommitted (committed-through 0) until a commit under the scope writes a traile
 decided from git and the log each time, so a process taking the repository over reaches the same verdict
 as the one that saved the edit.
 
-A trailer from before the digest (``Op-Seq`` alone) cannot be checked that way. It is stale only when it
-is ahead of the log, and stays so, in this process, until a newer trailer commit under the scope; it
-becomes the checked form at the first commit that takes a saved op.
+A trailer from before the digest (``Op-Seq`` alone) names no op, so its commit's own time is what is
+read. An op the stream stored after that commit was made cannot be in it: when the log stored the op at
+the trailer's number later than the commit's committer time plus a 60-second allowance, the trailer is
+stale, decided from the stream's stored time and git, so a takeover reaches it too. The two times come
+from two clocks (the broker's and the committing process's), and the allowance covers their skew and
+git's whole seconds. Within it, or from a log that does not stamp its ops, the number decides: the
+trailer is stale when it is ahead of the log, and stays so, in this process, until a newer trailer commit
+under the scope. Either way it becomes the checked form at the next commit under the scope.
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ import inspect
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar, runtime_checkable
 
 from threetears.observe import get_logger
@@ -61,6 +67,12 @@ _TRAILER_KEY: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
 _HASH_SUFFIX: Final[str] = "-Hash"
 #: hex digits of the op digest a commit records: 64 bits, against a handful of ops that could share a number.
 _HASH_DIGITS: Final[int] = 16
+#: how far the broker's clock (an op's stored time) may run ahead of a committing process's (a commit's committer
+#: time, in whole seconds) before an op stored after a commit is told from one stored before it. Hosts kept by NTP
+#: differ by milliseconds; past this, a trailer without a digest whose commit is older than the op at its number
+#: is stale. Too small, and a skewed broker would make a current trailer stale (its ops replayed onto a HEAD that
+#: holds them); too large, and edits made again within it after a commit fall back to the number.
+_CLOCK_ALLOWANCE: Final[timedelta] = timedelta(seconds=60)
 
 
 @runtime_checkable
@@ -255,8 +267,9 @@ class OpLogTail(Generic[OpT]):
     async def _read(self, repo: GitRepo) -> _Read:
         """how far git reaches into this log, and the ops after: the newest trailer under the scope, checked.
 
-        A trailer with a digest counts when the log holds the op it names, at its number; a trailer without one
-        counts unless it is ahead of the log. A stale trailer counts as 0, every logged op uncommitted.
+        A trailer with a digest counts when the log holds the op it names, at its number. A trailer without one
+        counts when the log holds an op at its number that it stored no later than the commit (plus
+        a 60-second allowance), or did not stamp. A stale trailer counts as 0, every logged op uncommitted.
 
         :param repo: the repository
         :ptype repo: GitRepo
@@ -268,7 +281,7 @@ class OpLogTail(Generic[OpT]):
         found = await asyncio.to_thread(repo.git.last_commit, self.scope, grep=grep)
         if found is None:
             return _Read(0, None, await self.records(0))
-        sha, _, message = found
+        sha, committed_at, message = found
         in_git = committed_seq_from(message, self.trailer)
         if self._stale_commit is not None and self._stale_commit != sha:
             self._stale_commit = None
@@ -279,23 +292,25 @@ class OpLogTail(Generic[OpT]):
         if in_git == 0:
             return _Read(0, None, await self.records(0))
         recorded = _recorded_digest(message, self._hash_key)
-        if recorded is None:
-            if self._stale_commit == sha:
-                return _Read(0, None, await self.records(0))
-            log_head = await self.oplog.last_seq()
-            if in_git <= log_head:
-                return _Read(in_git, None, await self.records(in_git))
-            why = f"the log's head is {log_head}"
-        else:
-            held = await self.records(in_git - 1)
-            if held and held[0].seq != in_git:
-                raise GitStoreError(
-                    f"{repo.config.key}: git's {self.trailer} trailer under {self.scope!r} names op {in_git}, which "
-                    f"the op-log no longer holds (it starts at {held[0].seq}); what is committed cannot be told"
-                )
-            if held and _op_digest(held[0]) == recorded:
+        if recorded is None and self._stale_commit == sha:
+            return _Read(0, None, await self.records(0))
+        held = await self.records(in_git - 1)
+        if held and held[0].seq != in_git:
+            raise GitStoreError(
+                f"{repo.config.key}: git's {self.trailer} trailer under {self.scope!r} names op {in_git}, which "
+                f"the op-log no longer holds (it starts at {held[0].seq}); what is committed cannot be told"
+            )
+        if not held:
+            why = "the log has not reached it"
+        elif recorded is not None:
+            if _op_digest(held[0]) == recorded:
                 return _Read(in_git, held[0], held[1:])
-            why = "another op holds that number" if held else "the log has not reached it"
+            why = "another op holds that number"
+        else:
+            stored = held[0].stored_at
+            if stored is None or stored <= committed_at + _CLOCK_ALLOWANCE:
+                return _Read(in_git, held[0], held[1:])
+            why = f"the log stored that op at {stored.isoformat()}, after the commit ({committed_at.isoformat()})"
         if self._stale_commit != sha:
             self._stale_commit = sha
             log.warning(

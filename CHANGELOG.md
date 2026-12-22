@@ -11,23 +11,42 @@ packages (bumped in lock-step).
 ### core: a takeover no longer drops an edit saved at a stale trailer's own number
 
 **Fixed.** `OpLogTail` decided "committed" from the `Op-Seq` number alone, with the stale-trailer verdict kept only
-in memory. When an op-log was made again (its stream deleted, numbering from 1) behind a history whose newest
-trailer was `Op-Seq: 1`, the first saved edit was op 1 too. A process taking the repository over read "trailer 1,
-log head 1" as committed, put the folder back as HEAD has it and replayed nothing: the edit was gone, with no
-error, and the sweep committed nothing. In the same process, any commit outside the folder (it moves HEAD) cleared
-the verdict, with the same loss at the next save. Each commit under a tail's folder now also carries
-`Op-Seq-Hash: <digest>`, a digest of the id and bytes of the op its `Op-Seq` names; the trailer counts only while
-the log holds that op at that number, so every process reads the same verdict from git and the log. A log that
-holds later ops but not the one the trailer names raises `GitStoreError` (what is committed cannot be told).
+in memory. When an op-log was made again (a memory-only broker restarted, a stream deleted: it numbers from 1)
+behind a history whose newest trailer was `Op-Seq: N`, its first N saved edits reused those numbers. A process
+taking the repository over read "trailer N, log head N" as committed, put the folder back as HEAD has it and
+replayed nothing: the edits were gone, with no error, and the sweep committed nothing. In the same process, any
+commit outside the folder (it moves HEAD) cleared the verdict, with the same loss at the next save.
+
+Each commit under a tail's folder now also carries `Op-Seq-Hash: <digest>`, a digest of the id and bytes of the op
+its `Op-Seq` names; the trailer counts only while the log holds that op at that number. A trailer from before the
+digest (`Op-Seq` alone) is judged by time: when the stream stored the op at its number more than 60 seconds after
+that commit's committer time, the commit cannot hold it and the trailer is stale. Both are read from git and the
+log on every read, so every process, a takeover's included, reaches the same verdict. A log made again (empty,
+short of the trailer, or holding other ops at its number) reads as stale and is replayed whole, never refused;
+only a log that kept its numbering past a purge of the op the trailer names raises (`GitStoreError`, or the
+`OpLogError` `OpLog.replay` raises for a start it purged).
+
+**Added (nats):** `OpRecord.stored_at`: when the stream stored the op, by the broker's clock (JetStream's message
+timestamp, the same on every replay), set by `OpLog.replay`; `None` by default, for a record built by hand.
 
 **Consumers:** nothing to change; `Op-Seq` and `committed_seq_from` are unchanged, and a commit gains one trailer
-line. A trailer written before this release (`Op-Seq` alone) still counts as before, stale only when it is ahead
-of the log; until the first commit after the upgrade under that folder takes a saved op, a process restart in that
-window can still lose an edit saved at the stale number, as before. The log must keep the op the newest trailer
-names: `OpLog.replay` refuses a start it purged, so a stream trimmed up to and including that op now raises
-where it used to replay. One commit touching the folders of two pending tails was already refused ("commit them
-apart") when their `Op-Seq` values differed; it is now refused also when the two numbers match, since their
-digests differ.
+line. An op-log that does not stamp its records (`stored_at` left `None`) keeps the number rule for a bare trailer:
+stale only while it is ahead of the log, so a restart in that window can still lose an edit saved at the stale
+number, until the first commit under the folder. The time rule assumes the broker's clock runs no more than 60
+seconds ahead of the committing process's; a skew past that reads a current bare trailer as stale and replays its
+ops onto the HEAD that holds them. Edits made again up to the trailer's number within 60 seconds of its commit fall
+back to the number rule. The log must keep the op the newest trailer names: a stream purged up to and including
+that op, its numbering kept, now raises where it used to replay. One commit touching the folders of two pending
+tails was already refused ("commit them apart") when their `Op-Seq` values differed; it is now refused also when
+the two numbers match, since their digests differ.
+
+### core: the sweep's hand-edit warning test runs the sweep itself
+
+**Fixed (tests).** `test_status_lists_hand_edits_and_the_sweep_warns_about_old_ones` polled for the sweep loop's
+`git_store.dirty` warning for two seconds against a file written that instant with `safety_idle=0`, so the verdict
+turned on the host's speed and on the file clock against the process clock; it failed on slow pool hosts. It now
+runs `GitRepo.sweep()` once, with the old edit's time set an hour back and a fresh edit inside the window, and
+asserts which path is warned about. Nothing for a consumer to do.
 
 ### core: a commit listener can tell the sweep's commits from a caller's
 

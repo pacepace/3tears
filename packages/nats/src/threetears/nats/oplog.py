@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
 from nats.errors import Error as NatsError
@@ -147,11 +148,15 @@ class OpRecord:
     :ptype payload: bytes
     :param op_id: the client-assigned dedup key the op was logged with
     :ptype op_id: str
+    :param stored_at: when the stream stored the op, by the broker's clock (the timestamp JetStream
+        keeps with the message, the same on every replay); ``None`` from a log that does not say
+    :ptype stored_at: datetime | None
     """
 
     seq: int
     payload: bytes
     op_id: str
+    stored_at: datetime | None = None
 
 
 class OpLog:
@@ -566,7 +571,7 @@ class OpLog:
                     seq = int(msg.metadata.sequence.stream)
                     headers = msg.headers or {}
                     op_id = headers.get(Header.MSG_ID, "")
-                    yield OpRecord(seq=seq, payload=bytes(msg.data), op_id=op_id)
+                    yield OpRecord(seq=seq, payload=bytes(msg.data), op_id=op_id, stored_at=msg.metadata.timestamp)
                     last_yielded = seq
                     if seq >= last_seq:
                         done = True

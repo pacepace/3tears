@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 from collections.abc import AsyncIterator, Sequence
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +36,8 @@ class SequenceConflict(Exception):
 
 
 class MemoryLog:
-    """an op-log in memory: append with an expected-sequence check and id dedup, replay from a sequence."""
+    """an op-log in memory: append with an expected-sequence check and id dedup, replay from a sequence. Each
+    appended op is stamped with the time it was stored, as a JetStream stream stamps it."""
 
     def __init__(self) -> None:
         self.records: list[OpRecord] = []
@@ -51,7 +52,7 @@ class MemoryLog:
         if expected_last_seq != await self.last_seq():
             raise SequenceConflict(f"expected {expected_last_seq}, log is at {await self.last_seq()}")
         seq = await self.last_seq() + 1
-        self.records.append(OpRecord(seq, payload, op_id))
+        self.records.append(OpRecord(seq, payload, op_id, stored_at=datetime.now(UTC)))
         return AppendResult(seq, False)
 
     async def replay(self, from_seq: int) -> AsyncIterator[OpRecord]:
@@ -714,6 +715,104 @@ async def test_a_commit_with_nothing_saved_keeps_the_digest_of_the_op_it_names(m
     fresh = MemoryLog()
     fresh.records.append(OpRecord(1, op("stories/one/scene.md", add="b"), "b"))
     assert await tail(fresh).committed_through(repo) == 0
+
+
+@pytest.mark.parametrize("new_ops", [0, 1, 2, 3], ids=["empty", "short-of-the-trailer", "at-it", "past-it"])
+async def test_a_log_made_again_reads_the_trailer_as_stale_and_never_refuses(
+    make_repo: Any, git_cli: Any, layout: Any, new_ops: int
+) -> None:
+    """Flips if a log made again (a memory-only broker restarted, a stream deleted) behind a checked trailer is
+    refused, or read as reaching git: every op it holds is pending, whatever its number, and a takeover replays
+    them all."""
+    repo = await seeded(make_repo, git_cli)
+    old = tail(MemoryLog())
+    await repo.add_tail(old)
+    for n in range(2):
+        await old.save(repo, payload=op("stories/one/scene.md", add=f"old {n}"), op_id=f"old{n}")
+    await repo.commit_intent("stories/one", "edit")  # Op-Seq: 2, with its digest
+    repo.remove_tail("stories/one")
+
+    fresh = MemoryLog()
+    again = tail(fresh)
+    await repo.add_tail(again)
+    for n in range(new_ops):
+        await again.save(repo, payload=op("stories/one/scene.md", add=f"new {n}"), op_id=f"new{n}")
+    assert await again.committed_through(repo) == 0
+    assert [record.op_id for record in await again.pending_ops(repo)] == [f"new{n}" for n in range(new_ops)]
+    await repo.aclose()
+
+    taking = GitRepo(repo.config, layout, nats=None)
+    await taking.add_tail(tail(fresh))
+    await taking.open()
+    try:
+        expected = "start\nold 0\nold 1\n" + "".join(f"new {n}\n" for n in range(new_ops))
+        assert (repo.config.work_tree / "stories/one/scene.md").read_text() == expected
+    finally:
+        await taking.aclose()
+
+
+async def old_form_history(make_repo: Any, git_cli: Any, monkeypatch: pytest.MonkeyPatch, when: str) -> GitRepo:
+    """a repository whose newest trailer under ``stories/one`` is ``Op-Seq: 2`` alone (no digest: a commit made
+    before it existed), committed at ``when`` by the committer's clock."""
+    repo = await seeded(make_repo, git_cli)
+    root = repo.config.work_tree
+    (root / "stories/one/scene.md").write_text("start\nold\n")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", when)
+    git_cli(root, "commit", "-qam", "edit\n\nOp-Seq: 2")
+    monkeypatch.delenv("GIT_COMMITTER_DATE")
+    await repo.sync()
+    return repo
+
+
+async def test_ops_logged_after_the_commit_its_bare_trailer_is_on_are_pending_after_a_takeover(
+    make_repo: Any, git_cli: Any, layout: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a takeover reads a bare trailer (``Op-Seq: 2``, no digest) as reaching a log made again whose ops
+    reached 2: those ops were stored after that commit was made, so it cannot hold them, and they are replayed."""
+    repo = await old_form_history(make_repo, git_cli, monkeypatch, "2026-01-01T00:00:00Z")
+    fresh = MemoryLog()
+    one = tail(fresh)
+    await repo.add_tail(one)
+    for n in range(2):  # stamped now: long after the commit
+        await one.save(repo, payload=op("stories/one/scene.md", add=f"new {n}"), op_id=f"new{n}")
+    await repo.aclose()
+
+    taking = GitRepo(repo.config, layout, nats=None)
+    again = tail(fresh)
+    await taking.add_tail(again)
+    await taking.open()
+    try:
+        scene = repo.config.work_tree / "stories/one/scene.md"
+        assert scene.read_text() == "start\nold\nnew 0\nnew 1\n"
+        assert await again.committed_through(taking) == 0
+        await taking.commit_intent("stories/one", "edit")
+        assert taking.git.show("HEAD", "stories/one/scene.md") == b"start\nold\nnew 0\nnew 1\n"
+        assert await again.committed_through(taking) == 2  # the new trailer is checked, and names this log's op
+    finally:
+        await taking.aclose()
+
+
+@pytest.mark.parametrize(
+    ("after_commit", "counted"),
+    [
+        (timedelta(seconds=-30), 2),  # stored before the commit: it may hold them
+        (timedelta(seconds=30), 2),  # within the clock allowance: the number decides, as before
+        (timedelta(seconds=61), 0),  # past it: the commit cannot hold them
+        (None, 2),  # a log that does not say when it stored an op: the number decides
+    ],
+    ids=["before", "within-the-allowance", "past-the-allowance", "no-stamp"],
+)
+async def test_a_bare_trailer_counts_only_for_ops_the_log_stored_before_its_commit(
+    make_repo: Any, git_cli: Any, monkeypatch: pytest.MonkeyPatch, after_commit: timedelta | None, counted: int
+) -> None:
+    """Flips if the stored-time rule moves either way: a stamp past the commit plus the clock allowance must make a
+    bare trailer stale, and anything else (before it, within the allowance, no stamp) must leave the number rule."""
+    when = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    repo = await old_form_history(make_repo, git_cli, monkeypatch, when.isoformat())
+    log = MemoryLog()
+    stamp = None if after_commit is None else when + after_commit
+    log.records += [OpRecord(n, op("stories/one/scene.md", add=f"op {n}"), f"op{n}", stored_at=stamp) for n in (1, 2)]
+    assert await tail(log).committed_through(repo) == counted
 
 
 async def test_a_log_missing_the_op_its_trailer_names_is_refused(make_repo: Any, git_cli: Any) -> None:
