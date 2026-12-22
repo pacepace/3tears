@@ -834,10 +834,15 @@ async def test_a_criterion_with_a_web_budget_and_no_port_is_refused_before_any_c
 
 
 async def _run(
-    port: Any, *, rates: ExternalRateTable | None, cap_usd: float | None, judge: _FakeWebJudge | None = None
+    port: Any,
+    *,
+    rates: ExternalRateTable | None,
+    cap_usd: float | None,
+    judge: _FakeWebJudge | None = None,
+    template: EvalTemplate | None = None,
 ) -> Any:
     judge = judge or _FakeWebJudge()
-    template = _template()
+    template = template or _template()
     host = toyhost_host()
     case = EvalTestCase(template_id=template.id, scope_id="u")
     run = make_eval_run(
@@ -2769,3 +2774,94 @@ async def test_a_regrade_of_an_opted_in_cell_over_its_cap_reads_the_doubted_clai
     claims = graded.grade.claims
     assert [(claim.nominated_by, claim.web) for claim in claims] == [("criterion", "skipped_cap"), ("judge", "checked")]
     assert [record.claim for record in graded.grade.web] == [1] and "claim_web_queries" not in judge.asked
+
+
+#: Three claims in no unit, the first doubted, so under ``uncited`` the judge nominates one and the criterion two.
+_ONE_DOUBTED = {
+    "claim_listing": [_listing(_listed(0, _FIRST), _listed(1, _SECOND), _listed(2, _FIRST))],
+    "claim_truth": [_doubts((0, True), (1, False), (2, False))],
+}
+
+
+@pytest.mark.parametrize("stop", ["cost_cap", "hold_exceeded"])
+async def test_a_criterions_nomination_the_cap_cut_is_counted_apart_from_one_past_the_cells_budget(stop: str) -> None:
+    """Room for two checks and the third past it: the judge's claim is checked, and the cap refuses the next search. The
+    criterion's claim it struck was within the budget, so a resume reaches it, and it is stored as cut and left for the
+    caveat to count; the one past the budget a rerun skips again."""
+
+    async def search(query: str) -> WebSearchResult:
+        if query == "second":
+            raise ClaimGradingFailed("the cap refused the search", loss=cast(Any, stop))
+        return WebSearchResult(pages=(_PAGE,), usd=0.0)
+
+    judge = _FakeWebJudge(
+        script={**_ONE_DOUBTED, "claim_web_queries": [_queries("first"), _queries("second")]},
+    )
+    graded = await grading_module.grade_criterion(
+        _criterion(web=_UNCITED),
+        _UNITLESS,
+        key=None,
+        client=cast(CompletionClient, judge),
+        graded={},
+        derivation=None,
+        cut=None,
+        search=search,
+    )
+
+    assert [(claim.nominated_by, claim.web, claim.web_cut) for claim in graded.grade.claims] == [
+        ("judge", "checked", False),
+        ("criterion", "skipped_cap", True),
+        ("criterion", "skipped_cap", False),
+    ]
+    (counts,) = graded.tally.by_judge
+    assert (counts.web_checked, counts.web_skipped, counts.web_skipped_criterion) == (1, 2, 1)
+    assert graded.grade.web_loss is None
+
+
+async def test_a_run_whose_cost_cap_cuts_an_uncited_claim_stores_it_as_cut() -> None:
+    """Through the run's own cap, as the default criterion's is: the call writing the searches is refused."""
+    judge = _FakeWebJudge(script={"claim_truth": [_truth(0, suspect=False)]})
+    judge, (result,) = await _run(
+        _FakeWebSearch(usd_per_query=0.0),
+        rates=None,
+        cap_usd=0.003,
+        judge=judge,
+        template=_template(_criterion(web=_UNCITED)),
+    )
+
+    assert judge.asked == ["claim_listing", "claim_truth"]
+    (counts,) = result.claim_tallies[_CRITERION].by_judge
+    assert (counts.web_skipped, counts.web_skipped_criterion) == (1, 0)
+
+
+async def test_a_deadline_before_the_web_step_cuts_the_claims_within_the_budget_and_no_other() -> None:
+    """What a cell keeps when its deadline strikes in the web step: the judge's claim and the first of the criterion's
+    were within the budget of two, so they are cut; the last was past it."""
+    kept: list[Any] = []
+
+    async def search(query: str) -> WebSearchResult:
+        raise AssertionError(f"the deadline struck before the search {query!r}")
+
+    judge = _FakeWebJudge(script={**_ONE_DOUBTED, "claim_web_queries": ["hang"]})
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.2):
+            await grading_module.grade_criterion(
+                _criterion(web=_UNCITED),
+                _UNITLESS,
+                key=None,
+                client=cast(CompletionClient, judge),
+                graded={},
+                derivation=None,
+                cut=None,
+                truth_kept=kept.append,
+                search=search,
+            )
+
+    claims = kept[-1].grade.claims
+    assert [(claim.web, claim.web_cut) for claim in claims] == [
+        ("skipped_cap", True),
+        ("skipped_cap", True),
+        ("skipped_cap", False),
+    ]
+    (counts,) = kept[-1].tally.by_judge
+    assert (counts.web_skipped, counts.web_skipped_criterion) == (3, 1)

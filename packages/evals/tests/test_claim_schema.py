@@ -696,6 +696,31 @@ def test_a_criterions_nomination_of_an_undoubted_uncited_claim_reads_and_a_judge
         _world_claim(**_WEB_DECIDED, nominated_by="judge")
 
 
+#: A claim the judge doubts whose web check was never made.
+_UNCHECKED: dict[str, Any] = {
+    "truth_citations": (),
+    "suspect": True,
+    "nominated_by": "judge",
+    "verdict": "unverifiable",
+    "graded_against": None,
+    "web": "skipped_cap",
+}
+
+
+def test_a_claim_says_whether_a_cut_left_it_unchecked_and_one_stored_before_it_could_reads_as_it_did() -> None:
+    cut = _world_claim(**_UNCHECKED, web_cut=True)
+    assert GradedClaim.model_validate(cut.model_dump(mode="json")).web_cut
+    past = _world_claim(**_UNCHECKED).model_dump(mode="json")
+    assert "web_cut" not in past, "left out where no cut left it"
+    assert GradedClaim.model_validate(past).web_cut is False
+    with pytest.raises(ValidationError, match="cut before its web check, and its web check reads 'checked'"):
+        _world_claim(**_WEB_DECIDED, nominated_by="criterion", web_cut=True)
+    with pytest.raises(ValidationError, match="cut before its web check, and has no stored web check to read"):
+        _world_claim(**_UNCHECKED, web_cut=True, web_unstored=True)
+    with pytest.raises(ValidationError, match="graded by no truth, ground or web step"):
+        _session_claim(web_cut=True)
+
+
 #: A claim the ground step left unresolved: what it stores beside reading not grounded.
 _UNRESOLVED: dict[str, Any] = {
     "ground_citations": (),

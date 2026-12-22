@@ -1149,8 +1149,12 @@ def _counted(call: ClaimCall, claims: list[GradedClaim], *, ground_read: bool) -
         web_checked=sum(claim.web == "checked" for claim in claims),
         web_skipped=sum(claim.web == "skipped_cap" for claim in claims),
         web_unstored=sum(claim.web_unstored for claim in claims),
+        # Past the budget alone: a claim a cut left is one a resume or a rerun reaches, whoever nominated it.
         web_skipped_criterion=sum(
-            claim.web == "skipped_cap" and not claim.web_unstored and claim.nominated_by == "criterion"
+            claim.web == "skipped_cap"
+            and not claim.web_unstored
+            and not claim.web_cut
+            and claim.nominated_by == "criterion"
             for claim in claims
         ),
     )

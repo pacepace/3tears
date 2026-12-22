@@ -21,7 +21,8 @@ grade and its tally (``ground_loss``), and truth stands, so a tally recomputed f
 
 **The web check** runs last, for a criterion with a web budget, over the claims the truth step nominated
 (:class:`~threetears.evals.kernel.claims.web.WebChecker`), on the caller's search. A claim it did not check (past the
-cell's budget, refused by the cost cap, or cut by the cell's deadline) reads ``skipped_cap`` and ``unverifiable``. A
+cell's budget, refused by the cost cap, or cut by the cell's deadline) reads ``skipped_cap`` and ``unverifiable``, and
+stores which of the two it was (``GradedClaim.web_cut``): past the budget, or cut before it was reached. A
 web step that fails is its own loss (``web_loss``), as a ground step's is: the claims within the cell's budget it left
 undecided read ``lost`` and ``unverifiable`` (those past the budget ``skipped_cap``), and truth stands; so is a web
 step whose stored windows would outgrow the trace (:func:`within_the_trace`). A criterion with no web budget checks nothing, and a nominated claim reads
@@ -550,7 +551,8 @@ async def grade_criterion(
         the grade and tally its truth step leaves, its ground step lost to the deadline (``ground_loss``
         ``deadline``), since the ground step's length grows with what the arm fetched; and before a web step starts,
         the grade and tally the verify step leaves, every nominated claim unchecked (``skipped_cap``). In both, every
-        claim the criterion would check on the web reads ``skipped_cap``. Not told when that grade would not fit the
+        claim the criterion would check on the web reads ``skipped_cap``, those within the cell's web budget cut
+        (:meth:`~threetears.evals.kernel.claims.web.WebChecker.unreached`). Not told when that grade would not fit the
         trace.
     :param search: The host's search, billed and bounded by the caller; required for a criterion with a web budget
         that nominates a claim. A grade that checked a claim on a result a recording served is marked
@@ -603,7 +605,8 @@ async def grade_criterion(
 
     def unchecked(verification: Verification) -> WebCheck:
         """The web step as a cell keeps it when it never ran: every nominated claim unchecked."""
-        return WebCheck(calls=(), records=(), outcomes=dict.fromkeys(nominated(verification), WebGraded("skipped_cap")))
+        outcomes = {} if checker is None else checker.unreached(claims, nominated(verification))
+        return WebCheck(calls=(), records=(), outcomes=outcomes)
 
     def kept(verification: Verification, web: WebCheck) -> GradedCriterion:
         def built(

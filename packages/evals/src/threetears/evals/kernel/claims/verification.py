@@ -615,9 +615,14 @@ _UNCHECKED: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
-def _web_state(outcome: WebOutcome) -> dict[str, Any]:
-    """A claim's stored web state for a web outcome: ``web``, and ``web_unstored`` where no stored check was read."""
-    return {"web": _UNCHECKED.get(outcome, "checked"), "web_unstored": outcome == "skipped_unstored"}
+def _web_state(checked: WebGraded) -> dict[str, Any]:
+    """A claim's stored web state for what the web check left: ``web``, ``web_unstored`` where no stored check was read,
+    and ``web_cut`` where a cut stopped the step before it reached a claim within the cell's budget."""
+    return {
+        "web": _UNCHECKED.get(checked.outcome, "checked"),
+        "web_unstored": checked.outcome == "skipped_unstored",
+        "web_cut": checked.cut,
+    }
 
 
 type Verdict = Literal["supported", "contradicted", "unverifiable", "true_ungrounded"]
@@ -885,10 +890,14 @@ class WebGraded:
         last three read ``unverifiable``.
     :ivar call: The call whose answer fixed its verdict, by its place in the grade's calls; None where no verdict
         call was asked (skipped, or no window read), and the truth call stands.
+    :ivar cut: Which ``skipped_cap`` it is: True for a claim within the cell's web budget that the run's cost cap, the
+        criterion's hold or the cell's deadline stopped the step before, False for one past that budget, which no step
+        of the cell would have checked.
     """
 
     outcome: WebOutcome
     call: int | None = None
+    cut: bool = False
 
 
 def graded_claims(
@@ -961,7 +970,7 @@ def graded_claims(
                     "unresolved_failure": finding.unresolved_failure,
                     "unresolved_reply": finding.unresolved_reply,
                     "evidence_conflict": verdict.evidence_conflict,
-                    **({"web": "none"} if checked is None else _web_state(checked.outcome)),
+                    **({"web": "none"} if checked is None else _web_state(checked)),
                     "decided_by": decided,
                 }
             )
@@ -1008,7 +1017,7 @@ def redecided_claims(
                     "verdict": verdict.verdict,
                     "graded_against": verdict.graded_against,
                     "evidence_conflict": verdict.evidence_conflict,
-                    **_web_state(checked.outcome),
+                    **_web_state(checked),
                     # A claim no verdict call decided keeps the call it was decided by before: its truth call.
                     "decided_by": claim.decided_by if checked.call is None else checked.call,
                 }
