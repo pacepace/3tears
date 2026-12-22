@@ -98,7 +98,10 @@ for line in sys.stdin:
 def _reply(writer: subprocess.Popen[str]) -> str:
     """the writer's answer to the last command; the deadline only turns a wedged writer into a failure, not a hang."""
     assert writer.stdout is not None
-    ready, _, _ = select.select([writer.stdout], [], [], _REPLY_SECONDS)
+    # poll, not select: select refuses a descriptor past 1023, which a test process with many files open hands out
+    poller = select.poll()
+    poller.register(writer.stdout, select.POLLIN)
+    ready = poller.poll(_REPLY_SECONDS * 1000)
     assert ready, f"the writer gave no reply in {_REPLY_SECONDS:.0f} s"
     return writer.stdout.readline().strip()
 

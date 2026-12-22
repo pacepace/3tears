@@ -4914,7 +4914,7 @@ _HELD_BOUND = copy_follower.PASS_STAGE_KEYS // _HELD_SCALE
 _HELD_KEPT = copy_follower.KEPT_STAGE_ROWS // _HELD_SCALE
 _HELD_INLINE = HEARD_INLINE_TEXT_KEYS // _HELD_SCALE
 _HELD_COMMIT = 100_000 // _HELD_SCALE
-_HELD_BACKLOG = len(_LOAD_STATES) * _HELD_COMMIT
+_HELD_CAP_BACKLOG = len(_LOAD_STATES) * _HELD_COMMIT
 
 
 @pytest.fixture
@@ -4926,16 +4926,16 @@ def _held_cap_scaled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(copy_follower, "KEPT_STAGE_ROWS", _HELD_KEPT)
     monkeypatch.setattr(copy_follower, "HEARD_INLINE_TEXT_KEYS", _HELD_INLINE)
     # the backlog: past the cap, more than one pass's bound, heard in the worker as one batch
-    assert _HELD_BACKLOG > _HELD_CAP and _HELD_BACKLOG > 2 * _HELD_BOUND and _HELD_BACKLOG > _HELD_INLINE
+    assert _HELD_CAP_BACKLOG > _HELD_CAP and _HELD_CAP_BACKLOG > 2 * _HELD_BOUND and _HELD_CAP_BACKLOG > _HELD_INLINE
     # a commit: under the cap alone and over it six times, heard on the loop, its keys taken in the worker
     assert _HELD_COMMIT < _HELD_CAP < 6 * _HELD_COMMIT and INLINE_KEYS < _HELD_COMMIT <= _HELD_INLINE
     # the backlog and the wait's keys: past the kept bound summed over the states; one state's (its commit and its share
     # of the wait's) far under it
-    assert _HELD_BACKLOG + _HELD_COMMIT > _HELD_KEPT > 2 * (_HELD_COMMIT + _HELD_COMMIT // len(_LOAD_STATES))
+    assert _HELD_CAP_BACKLOG + _HELD_COMMIT > _HELD_KEPT > 2 * (_HELD_COMMIT + _HELD_COMMIT // len(_LOAD_STATES))
 
 
 async def _backlog_then_a_load(world: _World) -> str:
-    """the copy started; :data:`_HELD_BACKLOG` keys pending over ten states (ten commits of :data:`_HELD_COMMIT`, heard
+    """the copy started; :data:`_HELD_CAP_BACKLOG` keys pending over ten states (ten commits of :data:`_HELD_COMMIT`, heard
     and not yet applied), past the cap and more than two passes' bound, then a load's intent naming every one of those
     states: one pass hears them all, begins the load's wait and puts the whole backlog back for the load's states. The
     load's file."""
@@ -4952,8 +4952,8 @@ async def _backlog_then_a_load(world: _World) -> str:
     world.lock.commit(*(f"state:{state}" for state in _LOAD_STATES))
     await world.follower.catch_up()
     assert "file_unconfirmed" in world.follower.status().waiting_for_file[_RESET]
-    assert world.follower.status().pending.get(_RESET, 0) >= _HELD_BACKLOG, "the backlog is pending behind the wait"
-    assert _HELD_BACKLOG > copy_follower.HELD_WHILE_WAITING_CAP, "the backlog is past the cap"
+    assert world.follower.status().pending.get(_RESET, 0) >= _HELD_CAP_BACKLOG, "the backlog is pending behind the wait"
+    assert _HELD_CAP_BACKLOG > copy_follower.HELD_WHILE_WAITING_CAP, "the backlog is past the cap"
     return file
 
 

@@ -18,8 +18,11 @@ were built on evals/main and are stable, with nothing from the evals package.
   with develop's parallel edits of 2026-12-17: develop's writer-shaped commit records and frozen garbage-collector
   walk, the evals line's scaled fixture and ratio checks.
 
+- Two test helpers wait with `poll` instead of `select`, which refuses a descriptor past 1023: a test process with many
+  files open failed three Redshift driver tests with "filedescriptor out of range in select()".
+
 ### Left out
-#1555's rebuild fix (`delta_fold.py`), until it passes its 2.0x bound.
+#1555's rebuild fix (`delta_fold.py`): develop's v0.100.0 sizes a rebuild's parts by rows instead.
 
 ## Consumer note
 A SearXNG search whose engine was unresponsive now says why in its notice and warning log
