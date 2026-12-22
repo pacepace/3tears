@@ -2927,12 +2927,16 @@ def _arm_requests(
     ]
 
 
-async def _planned(host: LaunchHost, launchable: LaunchableKind, request: LaunchRequest) -> ArmPlan | None:
+async def _planned(
+    host: LaunchHost, launchable: LaunchableKind, request: LaunchRequest, *, case_count: int | None = None
+) -> ArmPlan | None:
     """Ask the kind what one arm will run, and refuse a plan the arm contradicts.
 
     :param host: The host, whose blocking executor the plan is asked through — a plan may read the store.
     :param launchable: The kind's registry entry.
     :param request: The arm.
+    :param case_count: The case count to put in place of the plan's before its largest call is priced, so a quote of a
+        hypothetical grid asks the kind about the grid it prices; ``None``, as a launch passes, keeps the plan's own.
     :return: The plan, or ``None`` for a kind that plans nothing (:attr:`LaunchableKind.plan_arm`). It carries what
         the providers' model lists said of its models (:attr:`ArmPlan.served_checks`) and, for a kind that prices its
         calls (:attr:`LaunchableKind.price_largest_call`), its largest call's ceiling or the call it could not price.
@@ -2969,6 +2973,8 @@ async def _planned(host: LaunchHost, launchable: LaunchableKind, request: Launch
             f"kind {kind!r} planned an arm the launch pinned to simulator {request.simulator_model!r} on "
             f"{plan.simulator_model!r}; a pinned simulator is the simulator"
         )
+    if case_count is not None:
+        plan = replace(plan, case_count=case_count)
     plan = replace(plan, served_checks=await _served_checks(host, launchable, plan))
     price_largest_call = launchable.price_largest_call
     if price_largest_call is None:
@@ -3380,7 +3386,11 @@ def _judged(request: LaunchRequest, price: ArmPrice) -> ArmVerdict:
 
 
 async def _planned_arms(
-    host: LaunchHost, launchable: LaunchableKind, requests: Sequence[LaunchRequest]
+    host: LaunchHost,
+    launchable: LaunchableKind,
+    requests: Sequence[LaunchRequest],
+    *,
+    case_count: int | None = None,
 ) -> list[LaunchRequest]:
     """Every arm, carrying what its kind planned — all planned before any is priced.
 
@@ -3390,11 +3400,15 @@ async def _planned_arms(
     :param host: The host, whose executor each plan is asked through.
     :param launchable: The kind's registry entry.
     :param requests: The launch's arms, in order.
+    :param case_count: As :func:`_planned` takes it.
     :return: The requests with their plans.
     :raises ValidationFailedError: The kind cannot plan an arm.
     :raises ValueError: A plan contradicts what its arm named.
     """
-    return [replace(request, arm_plan=await _planned(host, launchable, request)) for request in requests]
+    return [
+        replace(request, arm_plan=await _planned(host, launchable, request, case_count=case_count))
+        for request in requests
+    ]
 
 
 async def price_arms(
@@ -3498,6 +3512,8 @@ async def quote_launch(
     cell_timeout_s: float | None = None,
     case_set: CaseSetRef | None = None,
     spend_mode: SpendMode = "apparatus",
+    measure_latency: bool = False,
+    arm_schedule: ArmSchedule | None = None,
 ) -> LaunchQuote:
     """What :func:`start_run` with the same arguments would make of its arms' prices — read-only.
 
@@ -3528,12 +3544,16 @@ async def quote_launch(
     :param max_metered_calls: As :func:`start_run` takes it.
     :param scope_id: As :func:`start_run` takes it.
     :param case_count: A case count to quote every planned arm at in place of its plan's, for a hypothetical
-        grid; ``None`` quotes each at its plan, as the launch prices it.
+        grid: the kind's ``price_largest_call`` and the host's pricer both read it. ``None`` quotes each at its plan,
+        as the launch prices it.
     :param cell_timeout_s: As :func:`start_run` takes it; refused as the launch refuses it, and prices nothing.
     :param case_set: As :func:`start_run` takes it; resolved and refused as the launch resolves and refuses it.
     :param spend_mode: As :func:`start_run` takes it, and refused as a launch no schedule makes refuses it
         (``monitoring``). The provisional group the arms are planned and priced in carries it
         (:attr:`LaunchGroup.spend_mode`), so a kind reads the mode of the launch being quoted.
+    :param measure_latency: As :func:`start_run` takes it; carried on each arm's request, and prices nothing.
+    :param arm_schedule: As :func:`start_run` takes it, and refused beside latency under test as the launch refuses
+        it; carried on the provisional group, and prices nothing.
     :return: The quote, carrying what the arms' kind disclosed on the group (:attr:`LaunchQuote.notices`).
     :raises NotFoundError: The template is not found.
     :raises ValidationFailedError: Any refusal :func:`start_run` makes before it prices an arm (a kind's refusal in
@@ -3545,6 +3565,7 @@ async def quote_launch(
             f"case_count prices a grid of at least one case; got {case_count}",
             remedy="pass one of at least 1, or omit it to price each arm at its plan",
         )
+    resolve_arm_schedule(arm_schedule, measure_latency=measure_latency)
     refuse_monitoring_without_a_schedule(spend_mode, None)
     settings = host.settings()
     mode = _refuse_launch_arguments(
@@ -3577,7 +3598,9 @@ async def quote_launch(
     )
     # A provisional group: nothing joins it, and its id stamps only a budget nothing is admitted to. It carries the
     # launch's mode, which a kind may plan or price by, and keeps what the kind discloses for the quote to say.
-    group = LaunchGroup(candidate_models=models, group_id=str(host.ids()), spend_mode=spend_mode)
+    group = LaunchGroup(
+        candidate_models=models, arm_schedule=arm_schedule, group_id=str(host.ids()), spend_mode=spend_mode
+    )
     planned = await _planned_arms(
         host,
         dispatched.launchable,
@@ -3599,17 +3622,13 @@ async def quote_launch(
             cassette_corpus_id=cassette_corpus_id,
             max_cost_usd=max_cost_usd,
             max_metered_calls=max_metered_calls,
+            cell_timeout_s=cell_timeout_s,
+            measure_latency=measure_latency,
         ),
+        case_count=case_count,
     )
     for notice in _served_notices(planned):
         group.disclose(notice)
-    if case_count is not None:
-        planned = [
-            replace(request, arm_plan=replace(request.arm_plan, case_count=case_count))
-            if request.arm_plan is not None
-            else request
-            for request in planned
-        ]
     return LaunchQuote(
         template_id=dispatched.template.id,
         subject_id=subject_id,

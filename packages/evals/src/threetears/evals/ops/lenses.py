@@ -742,7 +742,8 @@ async def launch_estimate(
     :param arguments: What the launch would name.
     :param scope_id: The scope the launch would run in.
     :param n_test_cases: A case count to price each planned arm at in place of its plan's, for a hypothetical grid;
-        ``None`` prices each at its plan, as the launch would.
+        what the template's kind discloses and refuses where it prices its largest call is asked at it too. ``None``
+        prices each at its plan, as the launch would.
     :return: The estimate.
     :raises NotFoundError: The template is not in the scope.
     :raises ValidationFailedError: Any refusal the launch makes before pricing an arm (``monitoring`` stated as its
@@ -761,6 +762,7 @@ async def launch_estimate(
         overlays=arguments.overlays,
         apparatus_settings=arguments.apparatus_settings,
         max_cost_usd=arguments.max_cost_usd,
+        max_metered_calls=arguments.max_metered_calls,
         judge_model=arguments.judge_model,
         simulator_model=arguments.simulator_model,
         scope_id=scope_id,
@@ -768,6 +770,8 @@ async def launch_estimate(
         cell_timeout_s=arguments.cell_timeout_s,
         case_set=arguments.case_set,
         spend_mode=arguments.spend_mode,
+        measure_latency=arguments.measure_latency,
+        arm_schedule=arguments.arm_schedule,
     )
     arms = [_arm_estimate(arm, quote.k_runs, quote.n_variations) for arm in quote.arms]
     predicted = [arm.predicted_usd for arm in arms]
