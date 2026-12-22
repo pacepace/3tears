@@ -7,8 +7,8 @@ together because they share one contract — :func:`require_delete_confirmation`
 echo-the-id discipline every destructive entry point here is gated on. **Detach** —
 removing campaign membership without touching the run — is the campaign family's
 (:func:`threetears.evals.analysis.campaigns.remove_runs_from_campaign`); the delete
-cascade here detaches a destroyed run from every campaign itself, under the same
-campaign write lock (:mod:`threetears.evals.kernel.campaign_writes`).
+cascade here detaches a destroyed run from every campaign itself, through the same
+conditional campaign write (:mod:`threetears.evals.kernel.campaign_writes`).
 
 **Functions over storage, not methods on a service.** Each entry point takes a
 :class:`CurationStore` and typed parameters, so a host's service delegates here and
@@ -31,8 +31,8 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
-from threetears.evals.kernel.campaign_writes import serialized_campaign_write
-from threetears.evals.kernel.errors import NotFoundError, StorageError, ValidationFailedError
+from threetears.evals.kernel.campaign_writes import rewrite_campaign
+from threetears.evals.kernel.errors import ConflictError, NotFoundError, StorageError, ValidationFailedError
 from threetears.evals.kernel.storage import LeaseClock
 from threetears.evals.schema.logs import get_logger
 from threetears.evals.kernel.remedies import FIND_ANALYSIS, FIND_CAMPAIGN, FIND_INSIGHT, FIND_RUN, UNREADABLE_LEASE
@@ -130,10 +130,14 @@ class CurationStore(Protocol):
         ...
 
     def load_campaign(self, campaign_id: str, scope_id: str, /) -> EvalCampaign | None:
-        """Load one campaign within a scope, or ``None`` — what an archive reads before it writes."""
+        """Load one campaign within a scope, or ``None`` — what an archive answers with once it has written."""
         ...
 
-    def save_campaign(self, campaign: EvalCampaign, /) -> None:
+    def load_campaign_with_etag(self, campaign_id: str, scope_id: str, /) -> tuple[EvalCampaign | None, str | None]:
+        """Load one campaign plus the token a conditional write of it must present, or ``(None, None)``."""
+        ...
+
+    def save_campaign(self, campaign: EvalCampaign, /, *, if_match: str | None = None) -> None:
         """Write a campaign; raises ``StorageError`` (``ConflictError`` on a lost ``if_match``) rather than returning a flag."""
         ...
 
@@ -211,7 +215,11 @@ class _RunCascadeStore(Protocol):
         """See :meth:`CurationStore.delete_eval_run`."""
         ...
 
-    def save_campaign(self, campaign: EvalCampaign, /) -> None:
+    def load_campaign_with_etag(self, campaign_id: str, scope_id: str, /) -> tuple[EvalCampaign | None, str | None]:
+        """See :meth:`CurationStore.load_campaign_with_etag`."""
+        ...
+
+    def save_campaign(self, campaign: EvalCampaign, /, *, if_match: str | None = None) -> None:
         """See :meth:`CurationStore.save_campaign`."""
         ...
 
@@ -421,7 +429,6 @@ def set_analysis_archived(
     return persisted
 
 
-@serialized_campaign_write
 def set_campaign_archived(storage: CurationStore, campaign_id: str, scope_id: str, *, archived: bool) -> EvalCampaign:
     """Archive or un-archive a campaign — retire it from listings without destroying anything.
 
@@ -430,9 +437,9 @@ def set_campaign_archived(storage: CurationStore, campaign_id: str, scope_id: st
     member runs are untouched: they may belong to other campaigns, and archiving a run is its own
     curation (:func:`set_run_archived`), with its own effect on every cohort.
 
-    **A read-modify-write under the campaign write lock**, like every other writer of an existing
-    campaign (:mod:`threetears.evals.kernel.campaign_writes`): campaigns carry no ETag, so the lock
-    is what keeps an archive from dropping a concurrent membership change in this process.
+    **A conditional read-modify-write**, like every other writer of an existing campaign
+    (:mod:`threetears.evals.kernel.campaign_writes`), so an archive never drops a membership change
+    another writer made meanwhile, in this process or another.
 
     Idempotent: setting the state a campaign already carries writes nothing.
 
@@ -443,14 +450,17 @@ def set_campaign_archived(storage: CurationStore, campaign_id: str, scope_id: st
     :return: The campaign as persisted.
     :raises NotFoundError: No campaign with that id in the scope, including one deleted between the
         write and the re-read.
+    :raises ConflictError: Other writers kept changing the campaign; nothing was written.
     :raises StorageError: The write failed.
     """
-    current = storage.load_campaign(campaign_id, scope_id)
-    if current is None:
-        raise NotFoundError("campaign", campaign_id, remedy=FIND_CAMPAIGN)
-    if current.archived == archived:
-        return current
-    storage.save_campaign(current.model_copy(update={"archived": archived}))
+    rewrite = rewrite_campaign(
+        storage,
+        campaign_id,
+        scope_id,
+        lambda current: None if current.archived == archived else current.model_copy(update={"archived": archived}),
+    )
+    if rewrite.after is rewrite.before:
+        return rewrite.before
     log.info("eval.set_campaign_archived campaign=%s scope=%s archived=%s", campaign_id, scope_id, archived)
     # Re-read for the reason set_run_archived does: the caller is told this is "the campaign as
     # persisted", and only storage can say what that is.
@@ -503,6 +513,8 @@ def delete_run(storage: CurationStore, run: EvalRun, scope_id: str, *, confirm: 
         is still ``pending`` / ``running``.
     :raises StorageError: A result, a campaign detach, or the run itself failed to
         persist; the message names how far the delete got.
+    :raises ConflictError: Other writers kept changing a campaign holding the run, so it was
+        not detached; the message names the campaign and how far the delete got.
     """
     run_id = run.id
     require_delete_confirmation("run", run_id, confirm)
@@ -615,6 +627,8 @@ def delete_unreadable_run(
         under a lease that has not lapsed, or under one this build cannot read.
     :raises StorageError: A result, a campaign detach, or the run itself failed to persist; the message names how far
         the delete got.
+    :raises ConflictError: Other writers kept changing a campaign holding the run, so it was not detached; the message
+        names the campaign and how far the delete got.
     """
     require_delete_confirmation("run", run_id, confirm)
     if row.status in NON_TERMINAL_RUN_STATUSES and row.lease_stated:
@@ -777,7 +791,6 @@ def delete_insight(
     return {"insight_id": insight_id, "source_campaign_id": insight.source_campaign_id}
 
 
-@serialized_campaign_write
 def _detach_run_from_all_campaigns(
     storage: _RunCascadeStore, run_id: str, scope_id: str, *, results_already_deleted: int
 ) -> list[str]:
@@ -791,7 +804,9 @@ def _detach_run_from_all_campaigns(
     Only the run's own scope is scanned, and that is complete rather than narrow: a
     campaign holds only runs in its own scope (:mod:`threetears.evals.analysis.campaigns`
     refuses any other), so no campaign elsewhere can hold this one. Campaigns are few,
-    so membership is scanned in Python rather than pushed into a store predicate.
+    so membership is scanned in Python rather than pushed into a store predicate. Each campaign the
+    scan finds holding the run is then read again to be written, so what another writer changed since
+    the scan is kept, and one it already took the run out of is left as it is.
 
     :param storage: Eval storage backend.
     :param run_id: The run being removed from campaign membership.
@@ -808,16 +823,18 @@ def _detach_run_from_all_campaigns(
         through ``get_run`` while its results are already destroyed.
     :raises StorageError: A campaign failed to persist. The message names what has
         already been destroyed and what has already been detached.
+    :raises ConflictError: Other writers kept changing a campaign, so it was not written. The
+        message names the same.
     """
-    touched: list[str] = []
-    left_at = utc_now_iso()
-    for campaign in storage.list_campaigns(scope_id):
+
+    def _without_the_run(campaign: EvalCampaign) -> EvalCampaign | None:
         if run_id not in campaign.run_ids:
-            continue
+            return None
         # Detached from the one aspect holding it: a run belongs to one aspect of a campaign. Its departure is
         # recorded, so the look it made is not erased with it; its results are gone, so it records no first result
         # and the aspect's looks read as a lower bound.
-        campaign = campaign.model_copy(
+        left_at = utc_now_iso()
+        return campaign.model_copy(
             update={
                 "aspects": [
                     aspect.model_copy(
@@ -836,9 +853,17 @@ def _detach_run_from_all_campaigns(
                 ]
             }
         )
+
+    touched: list[str] = []
+    for campaign in storage.list_campaigns(scope_id):
+        if run_id not in campaign.run_ids:
+            continue
         try:
-            storage.save_campaign(campaign)
-        except StorageError as e:
+            rewrite = rewrite_campaign(storage, campaign.id, scope_id, _without_the_run)
+        except NotFoundError:
+            # NOSILENT: deleted since the scan, and a campaign that is gone holds no run, so there is nothing to detach.
+            continue
+        except (ConflictError, StorageError) as e:
             # Log BEFORE raising: the cascade is already part-done and irreversible, and
             # the exception body is transient. Without this line the only record of what
             # was destroyed dies with the response — see delete_run's failure branches.
@@ -849,13 +874,20 @@ def _detach_run_from_all_campaigns(
                 touched or "(none)",
                 campaign.id,
             )
-            raise StorageError(
+            reached = (
                 f"run '{run_id}' is PARTIALLY DELETED: {results_already_deleted} result(s) already "
                 f"destroyed and {len(touched)} campaign(s) already detached, but detaching it from "
-                f"campaign '{campaign.id}' failed. The run document still exists and still reads as "
-                f"intact — retry the delete to finish it."
-            ) from e
-        touched.append(campaign.id)
+                f"campaign '{campaign.id}' failed"
+            )
+            intact = "The run document still exists and still reads as intact"
+            if isinstance(e, ConflictError):
+                raise ConflictError(
+                    f"{reached}, because other writers kept changing the campaign. {intact}",
+                    remedy="retry the delete to finish it",
+                ) from e
+            raise StorageError(f"{reached}. {intact} — retry the delete to finish it.") from e
+        if rewrite.after is not rewrite.before:
+            touched.append(campaign.id)
     return touched
 
 
