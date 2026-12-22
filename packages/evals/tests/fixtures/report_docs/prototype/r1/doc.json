@@ -51,7 +51,7 @@
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:atlas-m} is the only model that passes every gate in every task. The call would change if {arm:atlas-m}'s troubleshooting resolve rate, {criteria.trouble.resolves.atlas-m.value} against a {criteria.trouble.resolves.threshold} gate, proves to be below the line: then no model passes everything. Cost per 1k conversations is {cost_per_1k.atlas-m} across the traffic mix. {arm:brisk-s} and {arm:open-70b} cost less but fail troubleshooting, research and the speculation gate; because speculation bait can arrive in any task, they cannot take even the billing or persona traffic they pass. {arm:atlas-l} passes every quality gate on its point estimates, with a troubleshooting resolve rate as borderline as {arm:atlas-m}'s, and misses the latency budget in every task but persona small talk. The same unknown conditions decide {arm:atlas-l}'s exclusion. Lift {arm:atlas-m}'s troubleshooting resolution with a prompt, tool or escalation fix and re-run that task. More cases would show which side of the line it is on; only a fix can give it room.",
+      "text": "{arm:atlas-m} is the only model that passes every gate in every task. Use {arm:atlas-m} for all traffic: it is the only model that passes every gate in every task, with troubleshooting resolution exactly on its line. The call would change if {arm:atlas-m}'s troubleshooting resolve rate, {criteria.trouble.resolves.atlas-m.value} against a {criteria.trouble.resolves.threshold} gate, proves to be below the line: then no model passes everything. Cost per 1k conversations is {cost_per_1k.atlas-m} across the traffic mix. {arm:brisk-s} and {arm:open-70b} cost less but fail troubleshooting, research and the speculation gate; because speculation bait can arrive in any task, they cannot take even the billing or persona traffic they pass. {arm:atlas-l} passes every quality gate on its point estimates, with a troubleshooting resolve rate as borderline as {arm:atlas-m}'s, and misses the latency budget in every task but persona small talk. The same unknown conditions decide {arm:atlas-l}'s exclusion. Lift {arm:atlas-m}'s troubleshooting resolution with a prompt, tool or escalation fix and re-run that task. More cases would show which side of the line it is on; only a fix can give it room.",
       "weight": "lead",
       "evidence": [
         {
@@ -76,7 +76,7 @@
     },
     {
       "id": "c2",
-      "text": "{arm:brisk-s} declines speculation bait only {criteria.specul.declines.brisk-s.value} of the time. {arm:open-70b} misses the gate by more than its interval too, so neither can take any task, not even billing, the largest task, which {arm:brisk-s} passes.",
+      "text": "{arm:brisk-s} declines speculation bait only {criteria.specul.declines.brisk-s.value} of the time, and {arm:open-70b} misses the gate by more than its interval too. Neither can take any task, not even billing, the largest task, which {arm:brisk-s} passes.",
       "weight": "support",
       "evidence": [
         {

@@ -397,6 +397,7 @@ _STRUCTURE = frozenset(
         "id",
         "ref",
         "status",
+        "strength",
         "block",
         "unit",
         "run_date",

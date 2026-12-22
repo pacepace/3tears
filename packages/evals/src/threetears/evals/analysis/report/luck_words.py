@@ -88,7 +88,7 @@ WITHIN_MARGIN: Final = "within the margin"
 #: The one line that explains the figure and its bands, near the top of a page, once.
 HOW_TO_READ_LUCK: Final = (
     "How to read this: “luck” is how often two identical versions would differ this much. Under 1% is clear, 1–10% is "
-    "likely, and over 10% could easily be chance. With many comparisons, a few will look unlikely by luck alone."
+    "likely, and over 10% could easily be chance."
 )
 
 #: The undecided wordings a written report no longer uses: each says less than the luck figure does, and a reader takes
@@ -123,7 +123,7 @@ def luck_share(luck: float) -> str:
     if percent < 0.1:
         return "under 0.1%"
     if luck < _CLEAR:
-        return f"{min(math.floor(percent * 10 + 0.5), 9) / 10:.1f}%"
+        return f"0.{min(math.floor(percent * 10 + 0.5), 9)}%"
     whole = math.floor(percent + 0.5)
     if luck > _LIKELY:
         whole = max(whole, round(100 * _LIKELY) + 1)

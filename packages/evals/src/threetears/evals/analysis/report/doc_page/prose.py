@@ -48,14 +48,18 @@ _Fault = tuple[str, str]
 
 # --- sentences -----------------------------------------------------------------------------------------------------
 
-#: Where a sentence ends: its stop, then space, but never after an abbreviation prose writes mid-sentence. What follows
-#: is any character, since a sentence may open on an arm named by a number or in lower case (``qwen3.8-flash``); past a
-#: closing quote or bracket only a capital or a number opens one, since a stop inside brackets often abbreviates
-#: (``Few-shot (12 ex.) for the turn router``).
+#: What a stop ends without ending a sentence: an abbreviation prose writes mid-sentence, a title, a lone initial
+#: (``J. Smith``) or a dotted one (``U.S.``).
+_ABBREVIATED = re.compile(
+    r"(?:\b(?:vs|etc|cf|No|approx|Dr|Mr|Mrs|Ms|Prof|St)|\be\.g|\bi\.e|(?:^|[.!?]\s|\b[A-Z][\w.]*\s)[A-Z]|\b(?:[A-Za-z]\.)+[A-Za-z])\.$"
+)
+
+#: Where a sentence may end: a stop, then space, or a full-width or Indic stop, which takes none; and a line break. What
+#: follows is any character, since a sentence may open on an arm named by a number or in lower case
+#: (``qwen3.8-flash``); past a closing quote or bracket only a capital or a number opens one, since a stop inside
+#: brackets often abbreviates (``Few-shot (12 ex.) for the turn router``).
 _SENTENCE_END = re.compile(
-    r"(?<=[.!?…])(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)(?<!\bcf\.)(?<!\bNo\.)(?<!\bapprox\.)"
-    r"(?:\s+(?=\S)|[\"'”’)\]]+\s+(?=[A-Z0-9“\"]))"
-    r"|\n+(?=\S)"
+    r"(?<=[.!?…؟])(?:\s+(?=\S)|[\"'”’)\]]+\s+(?=[A-Z0-9“\"]))|(?<=[。！？।॥])[」』”’）]*\s*(?=\S)|\n+(?=\S)"
 )
 
 
@@ -66,12 +70,12 @@ def split_sentences(text: str) -> tuple[str, str, int]:
     :return: The first sentence, everything after it (empty for none), and how many sentences there are.
     """
     said = text.strip()
-    ends = list(_SENTENCE_END.finditer(said))
+    ends = [end for end in _SENTENCE_END.finditer(said) if not _ABBREVIATED.search(said[: end.start()])]
     if not ends:
         return said, "", 1 if said else 0
     first = ends[0]
     gap = first.group(0)
-    closing = len(gap) - len(gap.lstrip("\"'”’)]"))
+    closing = len(gap) - len(gap.lstrip("\"'”’)]」』）"))
     return said[: first.start() + closing], said[first.end() :], len(ends) + 1
 
 

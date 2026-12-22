@@ -7,10 +7,19 @@ often luck alone would give that gap, and what that comes to
 first, and a unit every value of a group shares is said once, beside the group's name.
 
 **What a row never invents.** An arm, or the control, that did not run on the aspect says so and has no verdict. A gap
-with no luck figure (the arms were not paired case by case) says the figure was not measured and gives no verdict. An
-aspect the measure was not read on for either arm has no row. What a gap comes to is said by the one owner of those
+with no luck figure (the arms were not paired case by case) says the figure was not measured and gives what the engine's
+own test came to, with its range, since a page that prints "no verdict" beside one the engine reached misleads. An aspect
+the measure was not read on has no row and is named under the table. What a gap comes to is said by the one owner of those
 words (:mod:`~threetears.evals.analysis.report.keys.luck`), so the table, a chart and the appendix never say one gap two
 ways.
+
+**A long table gathers its quiet rows.** Past :data:`_MANY_ROWS`, the gaps luck gives at least half the time are named in
+one line per measure rather than given a row each, so what differs, the entries and the caveats stay near the first
+screen; the appendix holds every one.
+
+**Under the table, in one small paragraph**: how to read luck; what a trial has to do to pass, and how many there were,
+where the pass rate is compared; how far one version run twice read apart on the first measure, the scale a reader
+needs to weigh the gaps above by; and what was not read. Each is said only where the input holds it.
 
 Each value is spelled by the page's forms, as every other table of the page spells it.
 """
@@ -19,14 +28,21 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from typing import Literal
+from typing import Literal, cast
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.report.doc_page.model import DocCompare, DocCompareGroup, DocCompareRow
 from threetears.evals.analysis.report.doc_page.words import (
-    NO_VERDICT,
+    ENGINE_VERDICTS,
+    NO_SIGN_ON,
+    NOT_COMPARED,
     NOT_READ,
+    NOT_READ_ON,
+    ONE_VERSION,
     PASS_RATE_NAME,
+    PASS_SAID,
+    SCALE_SAID,
+    TRIALS_SAID,
 )
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.luck import contrast_luck
@@ -37,6 +53,7 @@ from threetears.evals.analysis.report.luck_words import (
     luck_band,
     luck_said,
 )
+from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.parts.tables import pass_rate_cell
 from threetears.evals.analysis.report.parts.words import NOT_RUN
@@ -46,6 +63,13 @@ from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.kernel.report_doc import PageCompare
 
 __all__ = ["compare_table", "compared_measures"]
+
+#: The rows past which a table gathers the ones that show no sign of a difference.
+_MANY_ROWS = 8
+
+#: From here up luck gives a gap at least as often as not (:func:`~threetears.evals.analysis.report.luck_words.
+#: luck_verdict`'s "no sign of a difference").
+_NO_SIGN_FROM = 0.5
 
 #: A value's number, then the unit its spelling carries after it (``$16 per 1,000 replies``); a percent stays with its
 #: number.
@@ -86,6 +110,18 @@ def _value(report_input: ReportInput, aspect: str | None, arm: str, measure: str
     return format_figure(figure, forms=forms) if figure is not None else None
 
 
+def _by_the_engine(report_input: ReportInput, contrast: Contrast, arm: str, forms: PageForms) -> str:
+    """What the engine's own test came to on a gap no luck figure is held for, with its range: ``1017 worse (-13 to -2
+    pts)``, ``undecided (-7 to +3 pts)``."""
+    kind = cast(Literal["trial", "measure", "judged"], contrast.kind or "measure")
+    words = ENGINE_VERDICTS.get(contrast.verdict, ENGINE_VERDICTS["untested"])
+    said = words.format(arm=arm)
+    if contrast.interval is None:
+        return said
+    low, high = contrast.interval
+    return f"{said} ({forms.interval(contrast.measure, float(low), float(high), kind=kind, change=True).text})"
+
+
 def _ran(report_input: ReportInput, aspect: str | None, arm: str) -> bool:
     board = aspect_board(report_input, aspect)
     return not board or arm in board
@@ -110,13 +146,16 @@ def _row(
     }
     name = look.arm(arm).name
     contrast = _contrast(report_input, place, arm, measure)
-    luck, so = "", NO_VERDICT
+    luck, so = "", NOT_COMPARED
     strength: Literal["clear", "likely", "chance", "none"] = "none"
+    read = None
     if None not in values.values():
         luck = LUCK_UNKNOWN
         read = contrast_luck(report_input, contrast) if contrast is not None else None
         if read is not None:
             luck, so, strength = luck_said(read.luck), read.verdict(name), luck_band(read.luck)
+        elif contrast is not None:
+            so = _by_the_engine(report_input, contrast, name, forms)
     return DocCompareRow(
         aspect=label_case(place_name),
         arm=name,
@@ -125,6 +164,7 @@ def _row(
         luck=luck,
         so=so,
         strength=strength,
+        quiet=read is not None and read.luck >= _NO_SIGN_FROM,
     )
 
 
@@ -143,10 +183,77 @@ def _unit_once(rows: Sequence[DocCompareRow]) -> tuple[list[DocCompareRow], str]
     ], unit.strip()
 
 
+def _each(places: Sequence[tuple[str | None, str]], arms: Sequence[str]) -> list[str]:
+    """The aspect of each row a measure could have, in the order :func:`compare_table` reads them."""
+    return [name for _, name in places for _ in arms]
+
+
 def _measure_name(report_input: ReportInput, measure: str, look: PageLook) -> str:
     if measure == TRIAL_PASS_NAME:
         return label_case(PASS_RATE_NAME)
     return label_case(look.reader("judged" if measure in report_input.judged else "measure", measure))
+
+
+def _gathered(group: DocCompareGroup, *, several: bool) -> DocCompareGroup:
+    """A measure's rows with the ones showing no sign of a difference named in one line."""
+    quiet = [row for row in group.rows if row.quiet]
+    if len(quiet) < 2:
+        return group
+    named = listed([f"{row.aspect} ({row.arm})" if several else row.aspect for row in quiet])
+    rows = [row for row in group.rows if not row.quiet]
+    return group.model_copy(update={"rows": rows, "quiet": NO_SIGN_ON.format(places=named)})
+
+
+def _pass_said(report_input: ReportInput, arms: Sequence[str]) -> str:
+    """What a trial has to do to pass, and how many each version ran: the pass rule in a sentence, and the counts the
+    rates are over, a range where they differ."""
+    rules = [aspect.pass_rule for aspect in report_input.aspects if aspect.pass_rule is not None]
+    several = len(report_input.aspects) > 1
+    ruled = bool(rules) and all(rule.checks or rule.dimensions for rule in rules)
+    boards = [aspect_board(report_input, aspect.id) for aspect in report_input.aspects] or [report_input.scoreboard]
+    counts = [row.usable for board in boards for arm, row in board.items() if arm in arms and row.usable]
+    said = [PASS_SAID.format(where=" for its aspect" if several else "")] if ruled else []
+    if counts:
+        low, high = min(counts), max(counts)
+        count = f"{low:,}" if low == high else f"{low:,} to {high:,}"
+        said.append(TRIALS_SAID.format(count=count, where=" on each aspect" if several else ""))
+    return " ".join(said)
+
+
+def _scale_said(
+    report_input: ReportInput,
+    aspects: Sequence[str | None],
+    arms: Sequence[str],
+    measure: str,
+    look: PageLook,
+    forms: PageForms,
+) -> str:
+    """How far one version run twice read apart on a measure, in the rows' order: sizes alone, since two copies have no
+    better side. It names the control where the checks show it was the one run twice (they speak for several candidates'
+    contrasts at once, which only the control's copy does); empty where no such check is held."""
+    held = []
+    for aspect in aspects:
+        contrasts = [_contrast(report_input, aspect, arm, measure) for arm in arms]
+        checks = [
+            (one, one.aa) for one in contrasts if one is not None and one.aa is not None and one.aa.delta is not None
+        ]
+        held += checks[:1]
+    if not held:
+        return ""
+    sizes = []
+    for contrast, check in held:
+        kind = cast(Literal["trial", "measure", "judged"], contrast.kind or "measure")
+        change = forms.change(measure, float(check.delta or 0.0), kind=kind)
+        sizes.append(change.text.lstrip("+-\N{MINUS SIGN}"))
+    unit = " pts" if all(size.endswith(" pts") for size in sizes) else ""
+    amounts = listed([size.removesuffix(unit) for size in sizes])
+    if unit:
+        amounts += " point" if amounts == "1" else " points"
+    control = look.control
+    twice = (
+        control.name if control is not None and any(len(check.covers_arms) > 1 for _, check in held) else ONE_VERSION
+    )
+    return SCALE_SAID.format(version=twice, amounts=amounts)
 
 
 def compare_table(
@@ -167,20 +274,31 @@ def compare_table(
     places: list[tuple[str | None, str]] = [
         (aspect.id, look.reader("aspect", aspect.id)) for aspect in report_input.aspects
     ] or [(None, "Every case")]
-    groups = []
+    groups: list[DocCompareGroup] = []
+    unread: list[str] = []
     for measure in compare.measures:
         read = [_row(report_input, place, arm, measure, look, control.id, forms) for place in places for arm in arms]
         rows, unit = _unit_once([row for row in read if row is not None])
+        name = _measure_name(report_input, measure, look)
         if rows:
-            name = _measure_name(report_input, measure, look)
             groups.append(DocCompareGroup(measure=f"{name}, {unit}" if unit else name, rows=rows))
+            absent = [place for place, row in zip(_each(places, arms), read, strict=True) if row is None]
+            if missing := list(dict.fromkeys(absent)):
+                unread.append(NOT_READ_ON.format(measure=name, places=listed(missing)))
     if not groups:
         return None
     figured = any(row.luck not in ("", LUCK_UNKNOWN) for group in groups for row in group.rows)
+    notes = [HOW_TO_READ_LUCK if figured else ""]
+    if TRIAL_PASS_NAME in compare.measures:
+        notes.append(_pass_said(report_input, [control.id, *arms]))
+    notes.append(_scale_said(report_input, [place for place, _ in places], arms, compare.measures[0], look, forms))
+    if sum(len(group.rows) for group in groups) > _MANY_ROWS:
+        groups = [_gathered(group, several=len(arms) > 1) for group in groups]
     return DocCompare(
         control=control.name,
         arm=look.arm(arms[0]).name if len(arms) == 1 else "",
         several=len(arms) > 1,
         groups=groups,
-        reading=HOW_TO_READ_LUCK if figured else "",
+        luck=figured,
+        notes=[note for note in (*notes, *unread) if note],
     )

@@ -936,12 +936,16 @@ def _bars(d: _BarsLike, w: float) -> _Drawn:
     return "".join(out), h
 
 
-def _level_x(w: float, mr: float, head: str) -> float:
+def _level_x(w: float, mr: float, head: str, zero: float | None = None) -> float:
     """Where a chart's head (its interval level) ends (``kLevelX``): over the plot's right end, else, where the head is
-    wider than everything left of that, as far right as it must go to start inside the chart, never past its edge."""
+    wider than everything left of that, as far right as it must go to start inside the chart, never past its edge; and
+    left of the zero line (``zero``) where it would otherwise lie across it and there is room, so the line is whole."""
     if not head:
         return w - mr
-    return min(w, max(w - mr, _text_width(head, 12) * _FALLBACK_MARGIN))
+    width = _text_width(head, 12) * _FALLBACK_MARGIN
+    end = min(w, max(w - mr, width))
+    crossed = zero is not None and end - width - 6 < zero < end + 6
+    return zero - 8 if crossed and zero is not None and zero - 8 >= width else end
 
 
 def _head_clear(level_x: float, mt: float, head: str, label: _RefLabel | None) -> list[_Clear]:
@@ -1248,7 +1252,7 @@ def _forest(d: ForestChart, w: float) -> _Drawn:
     mb += better_h
     ref = d.reference
     head = drawn_head(d)
-    head_x = _level_x(w, mr, head)
+    head_x = _level_x(w, mr, head, x(0) if has_zero else None)
     level_room = head_x - _text_width(head, 12) - 8 if head else w
     label = _ref_label(x(max(d0, ref.value)), ref.label, 0, level_room, w) if ref is not None and ref.label else None
     if label is not None:
@@ -1697,7 +1701,7 @@ def _dot_interval(d: _DotLike, w: float) -> _Drawn:
     x = _Scale(d0, d1, ml, w - mr)
     ref = d.reference
     head = drawn_head(d)
-    head_x = _level_x(w, mr, head)
+    head_x = _level_x(w, mr, head, x(0) if d.zero_label and d0 <= 0 <= d1 else None)
     level_room = head_x - _text_width(head, 12) - 8 if head else w
     label = _ref_label(x(ref.value), ref.label, 0, level_room, w) if ref is not None and ref.label else None
     if label is not None:

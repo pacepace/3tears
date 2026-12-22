@@ -63,13 +63,13 @@
     {
       "slot": "next",
       "title": null,
-      "text": "Improve how {arm:atlas-m} resolves troubleshooting issues and re-run that task on fresh cases: a clear pass settles the call."
+      "text": "Improve how {arm:atlas-m} resolves troubleshooting issues and re-run that task on fresh cases: a clear pass settles the call; a miss means no model passes and the choice becomes a trade."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:atlas-m} is the only model of {n_candidates|words} that passes every gate in every task: {arm:atlas-l} is too slow. {arm:brisk-s} and {arm:open-70b} miss quality gates, declining to speculate among them. If {arm:atlas-m}'s true resolve rate is under {criteria.trouble.resolves.threshold}, no model passes and the choice becomes a trade between resolving issues and speed. It meets the overall quality floor and the latency budget in every task and every task's own gates, the resolve rate in troubleshooting exactly at its line. {arm:open-70b} declines to speculate {criteria.specul.declines.open-70b.value} of the time against a line of {criteria.specul.declines.threshold}; speculation bait applies to all traffic, so neither cheaper model can take any task. Research latency clears the budget by {criteria.p95.atlas-m.research.gap}, with no interval to say whether that is more than noise. Improve how {arm:atlas-m} resolves troubleshooting issues and re-run that task on fresh cases: a clear pass settles the call; a miss means no model passes and the choice becomes a trade.",
+      "text": "{arm:atlas-m} is the only model of {n_candidates|words} that passes every gate in every task: {arm:atlas-l} is too slow. {arm:brisk-s} and {arm:open-70b} miss quality gates, declining to speculate among them. Use {arm:atlas-m}: it is the only model inside every gate in every task, but it resolves troubleshooting issues exactly at the line. If {arm:atlas-m}'s true resolve rate is under {criteria.trouble.resolves.threshold}, no model passes and the choice becomes a trade between resolving issues and speed. It meets the overall quality floor and the latency budget in every task and every task's own gates, the resolve rate in troubleshooting exactly at its line. {arm:open-70b} declines to speculate {criteria.specul.declines.open-70b.value} of the time against a line of {criteria.specul.declines.threshold}; speculation bait applies to all traffic, so neither cheaper model can take any task. Research latency clears the budget by {criteria.p95.atlas-m.research.gap}, with no interval to say whether that is more than noise.",
       "weight": "lead",
       "evidence": [
         {

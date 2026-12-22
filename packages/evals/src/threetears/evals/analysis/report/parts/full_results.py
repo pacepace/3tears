@@ -60,8 +60,6 @@ import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 
-from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
-from threetears.evals.analysis.quantities import MONEY
 from threetears.evals.analysis.report.blocks import TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import ChartStatus
 from threetears.evals.analysis.report.cost_unit import money_ruler, priced_in_part
@@ -588,9 +586,7 @@ def _change(forms: PageForms, contrast: Contrast) -> tuple[TableCell, TableCell]
     )
 
 
-def _level(
-    report_input: ReportInput, forms: PageForms, contrast: Contrast, *, exploratory: bool = False
-) -> str | None:
+def _level(report_input: ReportInput, forms: PageForms, contrast: Contrast, *, exploratory: bool = False) -> str | None:
     """A comparison's interval level as every surface reads it (:meth:`PageForms.confidence`): its own, else its
     family's (the family on its aspect). An exploratory comparison is corrected in a family of its own, which the input
     does not hold, so its own level is stated as it is."""
@@ -940,7 +936,9 @@ def _unit_once(figure: _Figure) -> _Figure:
     alone; a label that already says the unit is left as it is. A percent sign and a dollar sign stay on their numbers."""
     read = [None if cell.value is None else _WORDED.fullmatch(cell.figure) for cell in figure.cells]
     units = {found[2] for found in read if found is not None}
-    if not units or any(found is None and cell.value is not None for found, cell in zip(read, figure.cells, strict=True)):
+    if not units or any(
+        found is None and cell.value is not None for found, cell in zip(read, figure.cells, strict=True)
+    ):
         return figure
     if len({unit.removesuffix("s") for unit in units}) > 1:
         return figure
@@ -1081,7 +1079,9 @@ def _comparisons_laid(table: TableBlock) -> LaidTable:
     return LaidTable(table.name, table.title, said, tuple(parts), lead_lines)
 
 
-def _gathered(rows: Sequence[Mapping[str, TableCell]], note: str, why: Callable[[Mapping[str, TableCell]], str]) -> list[str]:
+def _gathered(
+    rows: Sequence[Mapping[str, TableCell]], note: str, why: Callable[[Mapping[str, TableCell]], str]
+) -> list[str]:
     """Comparisons that read alike, a line per arm: their measures, those that share ``why`` (the strict interval of a
     change of zero, the reason one was never tested) together before it."""
     by_arm: dict[str, dict[str, list[str]]] = {}

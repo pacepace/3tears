@@ -56,9 +56,10 @@ refused, so a revision sees everything at once.
    heading, is held to its cap (:mod:`~threetears.evals.kernel.report_doc`'s) on the text as the page prints it, and to
    its count of sentences; the fault states the length a reader would meet. No prose above the appendix uses an
    undecided wording the luck figure replaces
-   (:data:`~threetears.evals.analysis.report.luck_words.RETIRED_UNDECIDED`). ``compare`` is set wherever the snapshot
-   compares an arm with a control, names candidates and measures it compares, and an arm it leaves out is spoken for in
-   ``also_tested``.
+   (:data:`~threetears.evals.analysis.report.luck_words.RETIRED_UNDECIDED`), and none types a strength tag
+   (``(clear)``), which only a contrast's ``.luck|tag`` key prints. A caveat's condition says more than the caveat does.
+   ``compare`` is set wherever the snapshot compares an arm with a control, names candidates and measures it compares,
+   the measure the question is decided on among them, and an arm it leaves out is spoken for in ``also_tested``.
 
 Invariant 7 (``check.py`` at 1200, 1104, 688 and 390 px, light and dark) needs a browser, so it is not checked at
 storage; the package's browser tests (the ``browser`` marker) run it.
@@ -68,23 +69,24 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.block_spec import block_look, chart_faults, complete_chart, small_multiple_faults
 from threetears.evals.analysis.report.keys.names import page_arm_names, printed_arm_name, reader_names
 from threetears.evals.analysis.report.keys.resolve import keys_in, render
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.luck_words import RETIRED_UNDECIDED
+from threetears.evals.analysis.report.luck_words import LUCK_TAGS, RETIRED_UNDECIDED
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.analysis.report.call import Caveat, ImpliedCaveat, caveat_materiality, every_caveat
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report.fact_arms import fact_arms
-from threetears.evals.analysis.report.doc_page.caveats import condition_clause
+from threetears.evals.analysis.report.doc_page.caveats import caveat_label, condition_clause, restates
 from threetears.evals.analysis.report.doc_page.compare import compared_measures
 from threetears.evals.analysis.report.doc_page.prose import (
     internal_ids,
@@ -102,7 +104,10 @@ from threetears.evals.kernel.report_doc import (
     ENTRY_CHARS,
     FLAG_CHARS,
     HEADLINE_CHARS,
+    LABEL_CHARS,
     LEDE_CHARS,
+    NAME_CHARS,
+    TITLE_CHARS,
     DecisionSlotWord,
     ReportDoc,
     is_analyst_caveat,
@@ -178,18 +183,32 @@ _METHOD_REMEDY = "Method holds at least one term: say how the evidence was gathe
 #: How each capped part is mended, by the part.
 _SHORTEN = {
     "headline": "say the call and its one reason, as `Keep v1: v2 costs twice as much for no clear gain`; the table under "
-    "it shows the figures, and an entry or a claim holds the rest",
+    "it shows the figures, and an entry or a claim holds the rest. Where names are long, name one arm and call the other "
+    "`the current model` or `the candidate`",
     "lede": "keep one sentence the table cannot show, or make it null",
     "flag": "keep one sentence, or make it null and list the caveat in confidence.caveats",
-    "also_tested": "say which arms were also tested and why the table leaves them out, in one or two sentences; a claim "
-    "holds the rest",
+    "also_tested": "say which arms were also tested and why the table leaves them out, in one or two sentences; many are "
+    "counted in words (`sixteen other configurations were also tested`), and a claim holds the rest",
     "entry": "keep the one fact and its figure, in one or two sentences; the rest belongs in a claim",
     "condition": "keep the one clause that finishes `which matters if ...`; why it probably does not matter belongs in a "
     "claim or Method",
-    "label": "state the fact alone, in one sentence",
+    "label": "state the fact alone, in one short sentence; when it would matter is its `material_if`",
+    "title": "a lead-in is a few words, as `Why it costs more`; what it leads into is the entry's text",
     "claim": "make the first sentence the finding alone and end it there; the sentences after it are set as text under "
-    "the heading",
+    "the heading, and a line break ends the heading too",
 }
+_TAG_REMEDY = (
+    "let the contrast say it: put its `.luck|tag` key inside the parentheses, which prints the tag the figure earned "
+    "(figure_keys_check reads it); a difference with no luck figure takes no tag"
+)
+_RESTATES_REMEDY = (
+    "say what would have to be true for it to change the call, as `the judge favours one model's way of talking`; a "
+    "condition that only says the caveat again tells a reader nothing"
+)
+_DECIDING_REMEDY = (
+    "put the measure the question is decided on first in compare.measures, and a second beside it if the headline rests "
+    "on one, as {example}"
+)
 _RETIRED_REMEDY = (
     "say the direction and its luck: the change by its key, then its tag in parentheses (`10 points lower (likely)`, the "
     "tag by the contrast's `.luck|tag` key); where luck alone would give the gap half the time or more, write `no sign of "
@@ -200,7 +219,8 @@ _COMPARE_REMEDY = (
     "{example}; contrasts_list reads what each arm is compared on"
 )
 _LEFT_OUT_REMEDY = (
-    "say in one or two sentences what became of the arms the table leaves out, naming each by `{arm:<id>}`"
+    "say in one or two sentences what became of the arms the table leaves out, naming each by `{arm:<id>}`, or many by "
+    "their count in words (`sixteen other configurations`)"
 )
 
 #: A cost's unit, which prose may type with its digits: the count (``1,000``, ``1k``, ``1,000,000``) after ``per`` or
@@ -516,6 +536,8 @@ def _capped(doc: ReportDoc) -> Iterator[_Capped]:
         if text is not None:
             yield path, path, text, cap, most
     for index, entry in enumerate(doc.decision):
+        if entry.title is not None:
+            yield f"decision[{index}].title", "title", entry.title, TITLE_CHARS, 0
         yield f"decision[{index}].text", "entry", entry.text, ENTRY_CHARS, 2
     for index, caveat in enumerate(doc.confidence.caveats):
         if caveat.material_if is not None:
@@ -527,11 +549,12 @@ def _capped(doc: ReportDoc) -> Iterator[_Capped]:
                 1,
             )
         if is_analyst_caveat(caveat.id) and caveat.label is not None:
-            yield f"confidence.caveats[{index}].label", "label", caveat.label, 0, 1
+            yield f"confidence.caveats[{index}].label", "label", caveat.label, LABEL_CHARS, 1
 
 
 def _page_one_verdicts(doc: ReportDoc, prose: list[tuple[str, str]], forms: PageForms) -> Iterator[DocVerdict]:
-    names = {arm.id: arm.name for arm in fact_arms(forms.report_input)}
+    arms = fact_arms(forms.report_input)
+    names = {arm.id: arm.name for arm in arms}
 
     def printed(text: str) -> str | None:
         try:
@@ -540,11 +563,16 @@ def _page_one_verdicts(doc: ReportDoc, prose: list[tuple[str, str]], forms: Page
             # NOSILENT: a key that reads nothing is invariant 1's verdict at this path; its length is read once it reads.
             return None
 
+    def counted(text: str, said: str) -> int:
+        """How long a part prints, each arm it names by its key counted at most NAME_CHARS."""
+        named = [render(key, names, forms=forms) for key in _ARM_KEY.findall(text)]
+        return len(said) - sum(max(0, len(name) - NAME_CHARS) for name in named)
+
     for path, part, text, cap, most in _capped(doc):
         if (said := printed(text)) is None:
             continue
-        if cap and len(said) > cap:
-            fault = f"is {len(said)} characters as the page prints it, and holds at most {cap}: {said!r}"
+        if cap and (length := counted(text, said)) > cap:
+            fault = f"is {length} characters as the page prints it, and holds at most {cap}: {said!r}"
             yield DocVerdict(invariant=8, path=path, fault=fault, remedy=_SHORTEN[part])
         elif most and (count := split_sentences(said)[2]) > most:
             limit = "one sentence" if most == 1 else f"at most {_COUNTS[most]} sentences"
@@ -555,19 +583,54 @@ def _page_one_verdicts(doc: ReportDoc, prose: list[tuple[str, str]], forms: Page
         if (said := printed(claim.text)) is None:
             continue
         heading = split_sentences(said)[0]
-        if len(heading) > CLAIM_HEADING_CHARS:
+        written = split_sentences(claim.text)[0]
+        if (length := counted(written, heading)) > CLAIM_HEADING_CHARS:
             fault = (
-                f"opens on a sentence of {len(heading)} characters as the page prints it, and the first sentence is the "
-                f"claim's heading, which holds at most {CLAIM_HEADING_CHARS}: {heading!r}"
+                f"opens on a sentence of {length} characters as the page prints it, and the first sentence is the claim's "
+                f"heading, which holds at most {CLAIM_HEADING_CHARS}: {heading!r}"
             )
             yield DocVerdict(invariant=8, path=f"claims[{index}].text", fault=fault, remedy=_SHORTEN["claim"])
     for path, text in prose:
         if path.startswith(_APPENDIX):
             continue
         # The words around the keys are the writer's; what a key prints is code's.
-        if (found := RETIRED_UNDECIDED.search(_KEY.sub("it", text))) is not None:
+        own = _KEY.sub("it", text)
+        if (found := RETIRED_UNDECIDED.search(own)) is not None:
             fault = f"says {found.group(0)!r}, which reads as `the same` and hides how likely luck is"
             yield DocVerdict(invariant=8, path=path, fault=fault, remedy=_RETIRED_REMEDY)
+        if (typed := _TYPED_TAG.search(own)) is not None:
+            fault = f"types the strength tag {typed.group(0)!r}, which nothing checks against the figure"
+            yield DocVerdict(invariant=8, path=path, fault=fault, remedy=_TAG_REMEDY)
+    yield from _restating(doc, forms.report_input, printed)
+
+
+#: An arm key as prose holds it, whose name a cap counts at most NAME_CHARS of.
+_ARM_KEY = re.compile(r"\{arm:[^{}]*\}")
+
+#: A strength tag a writer typed: only a contrast's ``.luck|tag`` key prints one.
+_TYPED_TAG = re.compile(rf"\((?:{'|'.join(re.escape(tag) for tag in LUCK_TAGS.values())})\)", re.IGNORECASE)
+
+
+def _restating(doc: ReportDoc, report_input: ReportInput, printed: Callable[[str], str | None]) -> Iterator[DocVerdict]:
+    """Each caveat whose condition only says the caveat again."""
+    assigned = {caveat.id: caveat for caveat in every_caveat(report_input)}
+    look = block_look(report_input, fact_arms(report_input))
+    for index, caveat in enumerate(doc.confidence.caveats):
+        said = printed(caveat.material_if) if caveat.material_if is not None else None
+        held = assigned.get(caveat.id)
+        label = caveat_label([held], report_input, look) if held is not None else printed(caveat.label or "")
+        if said is not None and label is not None and restates(condition_clause(said), label):
+            fault = f"only says the caveat again: {label!r}, which matters if {condition_clause(said)!r}"
+            path = f"confidence.caveats[{index}].material_if"
+            yield DocVerdict(invariant=8, path=path, fault=fault, remedy=_RESTATES_REMEDY)
+
+
+def _decided_on(report_input: ReportInput, arm: str) -> str | None:
+    """The measure the question is decided on for a candidate: the pass rate where its contrast on it is corrected, else
+    the primary judged dimension where that one is; None where neither is, and nothing names one."""
+    corrected = {contrast.measure for contrast in report_input.contrasts if contrast.arm == arm}
+    primary = report_input.primary_judged
+    return next((key for key in (TRIAL_PASS_NAME, primary) if key is not None and key in corrected), None)
 
 
 #: A small count, as a fault says it.
@@ -599,6 +662,14 @@ def _compare_verdicts(doc: ReportDoc, report_input: ReportInput) -> Iterator[Doc
         if measure not in known:
             fault = f"names {measure!r}, which the snapshot compares no arm on; it compares {known}"
             yield DocVerdict(invariant=8, path=f"compare.measures[{index}]", fault=fault, remedy=remedy)
+    decided = {arm: key for arm in doc.compare.arms if (key := _decided_on(report_input, arm)) is not None}
+    if missing := sorted(set(decided.values()) - set(doc.compare.measures)):
+        arm = next(arm for arm, key in decided.items() if key == missing[0])
+        named = json.dumps({"arms": [arm], "measures": [missing[0], *doc.compare.measures[:1]]}, ensure_ascii=False)
+        fault = f"leaves out {missing}, which the question is decided on: page one would show only what it was not"
+        yield DocVerdict(
+            invariant=8, path="compare.measures", fault=fault, remedy=_DECIDING_REMEDY.format(example=named)
+        )
     left = [arm for arm in compared if arm not in doc.compare.arms]
     if left and doc.also_tested is None:
         fault = f"is null, and page one's table leaves out {left}, which a reader would not know was tested"

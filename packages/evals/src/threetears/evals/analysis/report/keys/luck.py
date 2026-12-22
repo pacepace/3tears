@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
+from threetears.evals.analysis.report.keys.multiples import cost_multiple
 from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
 from threetears.evals.analysis.report.luck_words import UNDECIDED_NO_LUCK, WITHIN_MARGIN, luck_verdict
 from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput
@@ -100,15 +101,20 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
         return None
     higher = higher_is_better(report_input, contrast.measure, kind=contrast.kind)
     ends = contrast.luck_range
-    if ends is not None and change * float(contrast.delta or 0.0) < 0:
-        # The change is the contrast's read from the control's side.
+    # The change is the contrast's read from the control's side.
+    turned = change * float(contrast.delta or 0.0) < 0
+    if ends is not None and turned:
         ends = (-float(ends[1]), -float(ends[0]))
+    multiple = cost_multiple(report_input, contrast)
+    if multiple is not None and turned:
+        multiple = 1.0 / multiple
     return ChangeLuck(
         luck=float(contrast.luck),
         better=None if higher is None else (change > 0) == higher,
         up=change > 0,
         within=contrast.verdict == "equivalent",
         spend=_is_spend(report_input, contrast.measure, higher),
+        multiple=multiple,
         range=None if ends is None else (float(ends[0]), float(ends[1])),
     )
 

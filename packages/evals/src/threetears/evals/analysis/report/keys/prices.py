@@ -15,7 +15,7 @@ from threetears.evals.analysis.cell_mean import CellMeanInterval, NoCellMean, ce
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.cost_unit import per_noun
 from threetears.evals.analysis.report.keys.counts import _spelled_cell
-from threetears.evals.analysis.report.keys.figure import Figure, Scale, _count
+from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT, Figure, Scale, _count
 from threetears.evals.analysis.report.keys.names import _measure_reader_name
 from threetears.evals.analysis.report.keys.reads import (
     _cell_spelling,
@@ -979,9 +979,6 @@ def _aspect_unanswered(report_input: ReportInput, values: tuple[str, ...], path:
 #: What two arms' costs apart read: the first's cost per 1,000 of what the cost counts minus the second's, the same per
 #: month at the declared volume, and the first's cost as a multiple of the second's.
 _COST_GAP_FIELDS = ("per_1k", "monthly", "multiple")
-
-#: The unit a cost multiple is written in.
-MULTIPLE_UNIT = "times"
 
 #: The units a figure keeps under every filter, rounding included: a multiple's ``times`` is what makes it one, and
 #: ``21`` alone reads as a count. A multiple's own spelling rounds to the figures a ratio supports

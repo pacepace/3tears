@@ -62,6 +62,7 @@ from threetears.evals.analysis.report.forms import ColumnMoney, MeasureForm, Pag
 from threetears.evals.analysis.report.model import CampaignReport, Report, ReportBlock
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.report.parts.full_results import every_table
+from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.parts.tables import arms_key, pass_rate_cell
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.fact_arms import fact_arms
@@ -1187,13 +1188,21 @@ def test_every_rate_and_money_cell_a_code_page_prints_is_held_under_its_measure(
     assert not unmeasured, unmeasured
 
 
+def _priced_arms(held: ReportInput, look: PageLook, forms: PageForms) -> TableBlock:
+    """The arms key less the share of an arm's output spent reasoning, which is the arm's own figure and no measure's."""
+    table = arms_key(held, look, forms=forms).table
+    columns = [column for column in table.columns if column.key != "reasoning"]
+    rows = [{column.key: row[column.key] for column in columns} for row in table.rows]
+    return table.model_copy(update={"columns": columns, "rows": rows})
+
+
 @pytest.mark.parametrize("name", _WRITTEN)
 def test_every_rate_and_money_cell_a_written_page_s_tables_print_is_in_its_ledger(name: str) -> None:
     """The Full results and the arms key print each rate and money figure as the page's forms recorded it."""
     held = _written_inputs()[name]
     forms = PageForms.of(held)
     look = block_look(held, fact_arms(held))
-    tables = [*every_table(held, look, forms=forms), arms_key(held, look, forms=forms).table]
+    tables = [*every_table(held, look, forms=forms), _priced_arms(held, look, forms)]
     checked, missing = _unheld(tables, forms)
     assert checked, f"{name} prints a pass rate or a cost, so this must check some"
     assert not missing, missing
@@ -1215,7 +1224,7 @@ def test_every_rate_and_money_cell_a_written_page_s_tables_print_is_held_under_i
     look = block_look(held, fact_arms(held))
     tables = [
         table
-        for table in (*every_table(held, look, forms=forms), arms_key(held, look, forms=forms).table)
+        for table in (*every_table(held, look, forms=forms), _priced_arms(held, look, forms))
         if table.name not in _UNMEASURED_WRITTEN_TABLES
     ]
     _, unmeasured = _unheld(tables, forms, by_measure=True, measures=_written_cell_measures(held, tables))
@@ -1229,7 +1238,7 @@ def test_a_cell_recorded_under_another_measure_fails_the_written_and_code_pages_
     held = _written_inputs()[KAIRO]
     forms = PageForms.of(held)
     look = block_look(held, fact_arms(held))
-    tables = [*every_table(held, look, forms=forms), arms_key(held, look, forms=forms).table]
+    tables = [*every_table(held, look, forms=forms), _priced_arms(held, look, forms)]
     measures = _written_cell_measures(held, tables)
     for cell, printed in (
         (("contrasts", 0), "contrasts.change"),
@@ -1700,6 +1709,8 @@ def _held_as(
     value = figure.value
     if not isinstance(value, float) or value == 0 or figure.scale == "count":
         return ()
+    if ".cost_source." in figure.path:
+        return ()  # a part of the cost, which is no cell's figure even on an arm whose calls are the whole of it
     if value.is_integer() and figure.ledger_as is None and figure.statistic not in _WHOLE_LEVELS:
         return ()
     named = figure.measure or (figure.set_of[0] if figure.set_of is not None else "")

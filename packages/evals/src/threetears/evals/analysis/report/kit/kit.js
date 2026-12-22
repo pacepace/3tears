@@ -150,7 +150,8 @@ function kHLine(s,x1,x2,y,clear,attrs){const cuts=clear.filter(b=>b[1]-K_CLEAR/2
 const kTextBox=(x,y,t,anchor,strong)=>{const w=textW(t,12,strong?600:400),a=anchor==="end"?x-w:anchor==="middle"?x-w/2:x;return [a,y-10,a+w,y+3];};
 // where a chart's head (its level) ends: over the plot's right end, else, where it is wider than everything left of
 // that, as far right as it must go to start inside the chart, never past its edge
-const kLevelX=(w,r,head)=>head?Math.min(w,Math.max(w-r,textW(head,12))):w-r;
+// (left of the zero line z where it would lie across it and there is room, so the line is whole)
+const kLevelX=(w,r,head,z)=>{if(!head)return w-r;const tw=textW(head,12),e=Math.min(w,Math.max(w-r,tw));return z!=null&&e-tw-6<z&&z<e+6&&z-8>=tw?z-8:e;};
 // the labels in a chart's head row a vertical line keeps clear of: the interval level, ending at lx, and the
 // reference's label, on the row above the plot (mt)
 function kHeadClear(lx,mt,head,rl){const c=[];if(head)c.push(kTextBox(lx,mt-8,head,"end"));
@@ -419,7 +420,7 @@ function forest(el,w,rows,opt){const narrow=w<480,need=Math.max(...rows.map(r=>r
   let gaps=0;rows.forEach((r,i)=>{if(i&&r.group!==rows[i-1].group)gaps++;});const [d0,d1]=opt.domain;const x=lin(d0,d1,m.l,w-m.r);
   const zl=opt.zeroLabel&&d0<=0&&0<=d1?kZeroPlace(x(0),opt.zeroLabel,w):null;if(opt.zeroLabel&&!zl)m.t-=14;if(zl)m.t+=(zl.lines.length-1)*13;
   const bw=kBetterWords(opt.better),bh=kBetterH(bw,m.l,w-m.r);m.b+=bh;
-  const hx=kLevelX(w,m.r,opt.head);
+  const hx=kLevelX(w,m.r,opt.head,zl?x(0):null);
   const rl=opt.ref&&opt.ref.label?kRefLabel(x(Math.max(d0,opt.ref.value)),opt.ref.label,0,opt.head?hx-textW(opt.head,12)-8:w,w):null;if(rl)m.t+=(rl.lines.length-1)*13+(rl.raised||0)*K_RAISED;
   // one label form for the chart: every label whole on one line or two, else every row its short label, never cut
   // while a whole form fits
@@ -542,7 +543,7 @@ function kDotInterval(el,w,d){kNeed(d,["domain","fmt"]);const rows=kNoted(kList(
   const m={l:kLabelW(d,w)||kDotLabelW(rows,w),r:14,t:22,b:22},lines=kRowLines(rows,Math.floor((m.l-12)/6.6)),noted=rows.some(r=>r.note!=null);
   if(noted)m.r=kNoteMargin(rows,w);
   const rowH=kRowH(rows,lines,d.row_height||28,noted?m.r-10:null);
-  const x=lin(d0,d1,m.l,w-m.r);const head=kHead(d);const hx=kLevelX(w,m.r,head);const rl=d.reference&&d.reference.label?kRefLabel(x(d.reference.value),d.reference.label,0,head?hx-textW(head,12)-8:w,w):null;if(rl)m.t+=(rl.lines.length-1)*13+(rl.raised||0)*K_RAISED;
+  const x=lin(d0,d1,m.l,w-m.r);const head=kHead(d);const hx=kLevelX(w,m.r,head,d.zero_label&&d0<=0&&0<=d1?x(0):null);const rl=d.reference&&d.reference.label?kRefLabel(x(d.reference.value),d.reference.label,0,head?hx-textW(head,12)-8:w,w):null;if(rl)m.t+=(rl.lines.length-1)*13+(rl.raised||0)*K_RAISED;
   const zl=d.zero_label&&d0<=0&&0<=d1?kZeroPlace(x(0),d.zero_label,w):null;if(zl)m.t+=14+(zl.lines.length-1)*13;
   const bw=kBetterWords(d.better),bh=kBetterH(bw,m.l,w-m.r);m.b+=bh;
   const h=m.t+m.b+rowH*rows.length;const s=svgIn(el,w,h);

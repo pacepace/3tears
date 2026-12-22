@@ -18,6 +18,7 @@ report recommends: a tradeoff's lean stays in its prose, and an empty list (no c
 **Page one is short, and its caps are here.** A reader takes the answer, why, how sure and what could overturn it from
 page one in under a minute, so each of its parts has a cap (:data:`HEADLINE_CHARS` and the constants beside it) on the
 text **as the page prints it**, every figure key written out: a key's braces say nothing of the length a reader reads.
+An arm's name counts at most :data:`NAME_CHARS` of it, however long the campaign made it.
 The model bounds the text as written, loosely; the invariants hold the caps, and say the length and how to mend it.
 
 **Where the prose is.** :data:`_PROSE_FIELDS` names every field a reader reads as prose, by path. Three of
@@ -127,9 +128,13 @@ CONDITION_CHARS: Final = 140
 #: The most characters a claim's heading (its first sentence) may print: a heading a reader takes in at a glance.
 CLAIM_HEADING_CHARS: Final = 120
 
-#: The most characters an entry's own lead-in, or an analyst caveat's label, may hold.
-_TITLE_CHARS: Final = 40
-_LABEL_CHARS: Final = 110
+#: The most characters an entry's own lead-in, and an analyst caveat's label, may print.
+TITLE_CHARS: Final = 40
+LABEL_CHARS: Final = 110
+
+#: The most characters an arm's name counts for in any of these caps: a writer keeps a sentence short, and has no say in
+#: how long the campaign's names are.
+NAME_CHARS: Final = 14
 
 #: The most entries page one holds.
 _ENTRIES: Final = 4
@@ -226,8 +231,9 @@ class DocCaveat(_Doc):
     label: str | None = Field(
         default=None,
         min_length=1,
-        max_length=_LABEL_CHARS,
-        description="The caveat as one short sentence, the fact alone, with no full stop: `The two models ran on "
+        max_length=330,
+        description=f"The caveat as one short sentence, the fact alone, at most {LABEL_CHARS} characters as printed, with "
+        "no full stop: `The two models ran on "
         "different hosts`. Required for an `analyst:` caveat; leave it out for a code caveat, which code words.",
     )
     material_if: ModelProse | None = Field(
@@ -281,8 +287,9 @@ class DecisionEntry(_Doc):
     title: ModelProse | None = Field(
         default=None,
         min_length=1,
-        max_length=_TITLE_CHARS,
-        description="The analyst's own lead-in where it says more than the slot's title: `Why it costs more`. The page "
+        max_length=160,
+        description=f"The analyst's own lead-in where it says more than the slot's title, at most {TITLE_CHARS} characters "
+        "as printed: `Why it costs more`. The page "
         "writes the colon. Null for the slot's title.",
     )
     text: ModelProse = Field(
@@ -811,10 +818,13 @@ __all__ = [
     "Evidence",
     "FLAG_CHARS",
     "HEADLINE_CHARS",
+    "LABEL_CHARS",
     "LEDE_CHARS",
+    "NAME_CHARS",
     "PageCompare",
     "ReportDoc",
     "ReportFinding",
+    "TITLE_CHARS",
     "is_analyst_caveat",
     "new_report_doc_id",
     "report_doc_json_schema",
