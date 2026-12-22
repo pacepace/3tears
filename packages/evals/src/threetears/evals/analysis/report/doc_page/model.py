@@ -382,7 +382,7 @@ def draft_line(page: DocPage) -> str:
 
 
 def open_findings_line(page: DocPage) -> str:
-    """A finished page's line near its top, as every writer prints it: how many findings its editor left open.
+    """A finished page's line at the end of page one, as every writer prints it: how many findings its editor left open.
 
     A draft says as much in its :func:`draft_line`, so it gets none; nor does a page with no finding open. The count
     is the page's findings, the ones its appendix lists under

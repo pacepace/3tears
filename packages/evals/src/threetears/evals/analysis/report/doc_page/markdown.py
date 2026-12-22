@@ -4,10 +4,10 @@ Line for line what :func:`~threetears.evals.analysis.report.doc_page.html.doc_pa
 Markdown checks every number the page draws: the masthead line, code's line saying what stopped a run the document
 was written over, code's line where the campaign's evidence has moved since the document was written, a draft's line
 (code's, saying its editor's review
-left findings open) or a finished page's line counting the findings left open, code's note where part of a stored
+left findings open), code's note where part of a stored
 document no longer reads, the headline as the page's heading, how weak the call is where it is weak, the lede, the flag,
 the comparison table with its how-to-read line and the arms it leaves out, the entries, the caveats (the ones page one
-says, then the rest in one ``<details>``, as every fold this package writes in Markdown is), each claim (its first
+says, then the rest in one ``<details>``, as every fold this package writes in Markdown is), a finished page's line counting the findings left open, each claim (its first
 sentence as a heading, the rest under it, the labels of the caveats it lands, each block's caption, values, notes and code's lines), explore and the next steps, then the
 appendix under its heading, each part under its own heading and the line saying what is inside: the arms, every table
 the input holds (:func:`~threetears.evals.analysis.report.parts.full_results.laid_out`), what was left out and why,
@@ -184,8 +184,6 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
         yield [inert(f"**{one_line(page.moved)}**")]
     if page.draft:
         yield [inert(f"**{draft_line(page)}**")]
-    if opened := open_findings_line(page):
-        yield [inert(f"_{opened}_")]
     if page.degraded:
         yield [inert(f"**{one_line(page.degraded)}**")]
     yield [f"# {escaped(one_line(page.headline))}"]
@@ -205,6 +203,8 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
         yield [inert(f"**{one_line(entry.title)}:** {one_line(entry.text)}")]
     if caveats := _confidence(page.confidence):
         yield caveats
+    if opened := open_findings_line(page):
+        yield [inert(f"_{opened}_")]
     for claim in page.claims:
         yield _claim(claim)
     if page.explore is not None:

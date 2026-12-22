@@ -54,7 +54,7 @@ from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE
 from threetears.evals.analysis.caveats import late_on
 from threetears.evals.analysis.cell_mean import NoCellMean, cell_mean_interval
 from threetears.evals.analysis.errors import UnstatedFigure
-from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES, cost_source_keys
+from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES, cost_source_keys, set_rate_said
 from threetears.evals.analysis.report.keys.names import NamedKind, reader_names
 from threetears.evals.analysis.report.call import (
     Caveat,
@@ -380,7 +380,14 @@ class AspectRow(_Fact):
         "(`aspects.<aspect>.cost_source.<arm>.<source>.gap_share`: candidate its own calls, inner_agent models its tools "
         "call, external paid tools, tools the last two together); an arm is absent where its gap has no such shares (luck "
         "could easily give it, or its sources moved opposite ways). Read it before naming a cause for a cost gap; "
-        f"measure_read on {FLOOR_COST_MEASURE} holds each source's dollars and luck.",
+        f"measure_read on {FLOOR_COST_MEASURE} holds each source's dollars and luck. Where cost_at_set_rate says a price was set, "
+        "`external.times_without` is here too: the arm's cost over the control's with paid tools left out of both.",
+    )
+    cost_at_set_rate: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="By arm, which part of its production cost is priced at a rate the team set, not at what a "
+        "provider charged. A multiple of cost that rests on it says so, or cites `external.times_without` beside it.",
     )
     holds: list[str] = Field(
         description="The rows the input holds on it: readings, pairs, floors, bars, contrasts, strata, scoreboard."
@@ -731,6 +738,7 @@ def campaign_overview(
     """
     reaches = report_caveats(report_input)
     late = report_input.caveats.late_criteria
+    control = next((arm.id for arm in report_input.arms if arm.role == "control"), None)
     arms = [
         ArmRow(
             arm=cite(f"arm:{arm.id}", report_input),
@@ -766,12 +774,20 @@ def campaign_overview(
             depth=_depths(report_input, aspect),
             cost_gap=_figures(
                 (
-                    f"aspects.{aspect.id}.cost_source.{arm}.{source}.gap_share"
+                    f"aspects.{aspect.id}.cost_source.{arm}.{field}"
                     for arm in report_input.cost_sources.get(aspect.id, {})
-                    for source in COST_SOURCE_NAMES
+                    for field in (
+                        *(f"{source}.gap_share" for source in COST_SOURCE_NAMES),
+                        *(["external.times_without"] if set_rate_said(report_input, aspect.id, arm) else []),
+                    )
                 ),
                 report_input,
             ),
+            cost_at_set_rate={
+                arm: said
+                for arm in report_input.cost_sources.get(aspect.id, {})
+                if arm != control and (said := set_rate_said(report_input, aspect.id, arm)) is not None
+            },
             holds=_aspect_holds(report_input, aspect),
             same_cases=[
                 cite(f"overlap.{aspect.id}.{other.id}.same", report_input)
@@ -1226,6 +1242,11 @@ class FigureRow(_Fact):
         "each source's dollars, its change from the control's with how often luck alone would give it, its share of the "
         "gap, and any replies with a call nobody priced.",
     )
+    set_rate: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="On the arm's production cost, which part of it is priced at a rate the team set, not billed.",
+    )
 
 
 class SliceRow(_Fact):
@@ -1365,6 +1386,13 @@ def _made_of(report_input: ReportInput, measure_key: str, aspect: str | None, ar
     return _figures(cost_source_keys(report_input, on, arm), report_input)
 
 
+def _set_rate(report_input: ReportInput, measure_key: str, aspect: str | None, arm: str) -> str | None:
+    """What of an arm's production cost on one aspect (None: the lead) is priced at a rate the team set; None for any
+    other measure."""
+    on = aspect if aspect is not None else lead_aspect(report_input)
+    return set_rate_said(report_input, on, arm) if measure_key == FLOOR_COST_MEASURE and on is not None else None
+
+
 def _slices_held(report_input: ReportInput, by: MeasureBy) -> bool:
     """Whether the input holds any slice of the kind a read is by (every input holds arms)."""
     held: dict[MeasureBy, bool] = {
@@ -1472,6 +1500,7 @@ def measure_read(
             ),
             derived=_derived_overall(report_input, measure_key, arm) if interval_asked and aspect in overall else [],
             cost_sources=_made_of(report_input, measure_key, aspect, arm) if by == "arm" else [],
+            set_rate=_set_rate(report_input, measure_key, aspect, arm) if by == "arm" else None,
         )
         for arm, aspect, slice_id, prefix, _stem in page
     ]

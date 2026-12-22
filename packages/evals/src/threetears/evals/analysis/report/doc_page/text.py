@@ -182,8 +182,6 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
         yield [one_line(page.moved)]
     if page.draft:
         yield [draft_line(page)]
-    if opened := open_findings_line(page):
-        yield [opened]
     if page.degraded:
         yield [page.degraded]
     yield [f"# {one_line(page.headline)}"]
@@ -212,6 +210,8 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
             *([] if confidence.sure or confidence.form == "low" else [confidence.words]),
             *(_caveat(line) for line in confidence.rest),
         ]
+    if opened := open_findings_line(page):
+        yield [opened]
     for claim in page.claims:
         yield _claim(claim, editor=editor)
     if page.explore is not None:

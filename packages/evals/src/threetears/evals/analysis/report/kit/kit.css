@@ -142,8 +142,12 @@ code,.mono{font-family:var(--f-mono)}
 /* the caveats read as the entries above them do: a bold lead-in and one sentence, the count of the rest after it on the
    same line, its fold opening below */
 .caveats>p,.caveats>details{display:inline}
-.caveats summary{display:inline-block;margin-left:.35rem}
-.caveats>details:first-child summary{margin-left:0}
+.caveats summary{display:inline-block}
+.caveats>details:not([open])::details-content{display:none}
+.caveats>details:not(:last-child){margin-right:.5rem}
+.caveats>.open{font-size:var(--t-sm)}
+.caveats>.open a{color:var(--muted)}
+.caveats>.open a:hover{color:var(--ink)}
 .before ul{margin:.5rem 0 0;padding:0;list-style:none;display:grid;gap:.25rem}
 .before summary{cursor:pointer;color:var(--muted);font-size:var(--t-sm)}
 .before summary:hover{color:var(--ink)}

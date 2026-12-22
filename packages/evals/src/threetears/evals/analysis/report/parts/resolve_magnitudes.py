@@ -15,7 +15,9 @@ a caption says the axis is logarithmic, and that an open mark has no interval:
   1,000 of what the cost counts) from zero, its interval's ends where both are stated; named by its options, and on
   a narrow chart, where that does not fit, by their tags;
 - *settle*: a row per arm, criterion and place ``settle_cases`` reads: how often a fresh run of today's size reads the
-  figure on the other side of its line, if the truth is today's estimate, a caption naming the level it is sized at.
+  figure on the other side of its line, if the truth is today's estimate, a caption naming the level it is sized at;
+- *cost_sources*: a row per arm under each source of its cost
+  (:mod:`~threetears.evals.analysis.report.parts.cost_sources`).
 
 Bars share one axis, so the measures a chart reads are in one unit, each at its own scale; in panels by slice or by
 measure, where the plan asks for them, each panel is its measure's own, in its unit
@@ -95,6 +97,7 @@ from threetears.evals.analysis.report.parts.words import (
     STATISTIC_NOTE,
 )
 from threetears.evals.analysis.analyst.settle import SettleRow
+from threetears.evals.analysis.report.parts.cost_sources import cost_source_bars
 from threetears.evals.analysis.report.rows import PriceStep
 from threetears.evals.analysis.style import humanize
 from threetears.evals.analysis.report_input import (
@@ -555,6 +558,8 @@ def _bar_spans(
 
 def _bars(context: ChartContext) -> Drawn:
     source = context.query.source
+    if source == "cost_sources":
+        return cost_source_bars(context)
     refusal = unit_refusal(context.spec.kind, context.query, context.report_input)
     if refusal:
         raise context.refuse(refusal)
@@ -572,7 +577,8 @@ def _bars(context: ChartContext) -> Drawn:
         bars, drawn, statistics = _settle_bars(context)
     else:
         raise context.refuse(
-            "bars draw measures, judged, scoreboard, strata, tasks, configs, human preference, prices or settle rows"
+            "bars draw measures, judged, scoreboard, strata, tasks, configs, human preference, prices, settle or cost "
+            "source rows"
         )
     if not bars:
         raise context.refuse("it selects no figure to draw")

@@ -19,6 +19,7 @@ import pytest
 
 from packages.evals.tests.fixtures.report_inputs.misfits import MISFITS
 from packages.evals.tests.report_doc_support import LATER_DOCS, converted_doc, snapshot_of
+from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE
 from threetears.evals.analysis.report.figure_keys import cost_arms
 from threetears.evals.analysis.report.doc_page.facts import EditorFact, editor_facts
 from threetears.evals.analysis.report_input import ReportInput
@@ -166,7 +167,10 @@ def test_a_call_where_code_reads_a_tradeoff_is_a_fact() -> None:
     facts = _of(_facts(_R4, recommends=["f16"]), "call_vs_dominance")
 
     assert [fact.figures for fact in facts] == [["arm:f16"]]
-    assert "reads code's call as a tradeoff, with no option dominating" in facts[0].fact
+    assert (
+        "reads code's call as a tradeoff, with no one option at least as good as every other, cost weighed"
+        in facts[0].fact
+    )
 
 
 def test_a_tradeoff_recommending_nothing_matches_code_and_no_call_fact_fires() -> None:
@@ -620,6 +624,46 @@ def test_a_gap_with_no_shares_is_given_as_each_sources_change() -> None:
     (fact,) = _of(_facts(_STORED_KAIRO, input_change=opposed), _UNEXPLAINED)
     assert "no share of the gap can be stated" in fact.fact and "%" not in fact.fact.split("changed by")[0]
     assert f"aspects.{_LEAD}.cost_source.1017.tools.change" in fact.figures
+
+
+def _search_at(price_source: str) -> Callable[[dict[str, Any]], None]:
+    def change(data: dict[str, Any]) -> None:
+        _split(data)
+        for row in (
+            data["scoreboard"]["1017"],
+            *(a["scoreboard"]["1017"] for a in data["aspects"] if a.get("scoreboard")),
+        ):
+            row["pricing"] = {"sources": [price_source], "tool_providers": ["searxng"]}
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("headline", "price_source", "told"),
+    [
+        ("It costs {multiples.1017.%s}.", "searxng:configured_rate", True),
+        ("It costs {multiples.1017.%s}.", "searxng:reported", False),
+        ("It costs {multiples.1017.%s}, with search at a set rate.", "searxng:configured_rate", False),
+        ("It costs more.", "searxng:configured_rate", True),
+        ("It costs more.", "searxng:reported", False),
+    ],
+    ids=["a multiple with nothing said", "a billed tool", "page one says it", "its table alone", "its table, billed"],
+)
+def test_a_multiple_on_page_one_resting_on_a_set_rate_is_told_with_what_it_is_without(
+    headline: str, price_source: str, told: bool
+) -> None:
+    def write(doc: dict[str, Any]) -> None:
+        _wordless(doc)
+        doc["compare"].update(arms=["1017"], measures=[FLOOR_COST_MEASURE] if "{" not in headline else ["passed"])
+        doc["headline"] = headline.replace("%s", FLOOR_COST_MEASURE)
+
+    found = _of(_facts(_STORED_KAIRO, doc_change=write, input_change=_search_at(price_source)), "cost_at_set_rate")
+    assert bool(found) is told
+    for fact in found:
+        assert (
+            "Page one (headline)" if "{" in headline else "Page one (compare)"
+        ) in fact.fact and "(searxng) are priced at a rate the team set" in fact.fact
+        assert f"aspects.{_LEAD}.cost_source.1017.external.times_without" in fact.figures
 
 
 def _wordless(doc: dict[str, Any]) -> None:

@@ -119,7 +119,6 @@ __all__ = [
     "TASK_DETAIL_TEMPLATE",
     "TASK_SHARE_TEMPLATE",
     "EVERY_COMPARISON",
-    "LUCK_LEADS_NOTE",
     "LUCK_REASON",
     "MARGIN_READ_ON",
     "LUCK_TAGGED",
@@ -151,6 +150,9 @@ __all__ = [
     "PRICE_STEP_NOTES",
     "PRICE_STEP_TEMPLATE",
     "TABLE_HEADERS",
+    "GAP_SHARE_TEMPLATE",
+    "SET_RATE_NOTE",
+    "UNPRICED_SOURCES_NOTE",
     "COST_HEADER",
     "INTERVAL_HEADER",
     "CELL_TEMPLATE",
@@ -228,7 +230,7 @@ GATE_WORDS: dict[str, str] = {"pass": "Passes", "borderline": "Borderline", "fai
 ARMS_EYEBROW = "The arms"
 
 #: The arms key's one-line takeaway, in code's words.
-ARMS_TAKEAWAY = "Each arm's full configuration, once. Tables and charts name an arm by its letter tag and name."
+ARMS_TAKEAWAY = "Each arm's full configuration, once."
 
 #: Each Full results table's title, by the plan's name for it (GENERATOR §2.11); ``tasks`` is the strata table's
 #: second part, where the input holds tasks.
@@ -400,11 +402,6 @@ REFERENCE_TEMPLATE = "{kind} {value}"
 UNCORRECTED_NOTE = (
     "Changes computed from each arm's figures, uncorrected. Bold rows clear zero at 95% before any correction; read "
     "them as leads."
-)
-
-#: The same chart where the input holds its changes' luck, which its rows are then read by.
-LUCK_LEADS_NOTE = (
-    "Changes computed from each arm's figures, uncorrected: read them as leads. Bold rows are clear by luck."
 )
 
 #: A chart of lever effects (GENERATOR §1, shape B): code's averages, not the pipeline's tests.
@@ -747,7 +744,19 @@ TABLE_HEADERS = {
     "needed_one_sided": "The same, one-sided",
     "setting": "Setting",
     "move": "Move",
+    "cost_source": "What spent it",
+    "cost": "Cost",
+    "gap_share": "Share of the gap",
 }
+
+#: What a cost source's row says of its change: how much, then its share of the whole gap where one is stated.
+GAP_SHARE_TEMPLATE = "{change}, {share} of the gap"
+
+#: Under a cost split whose paid tools were priced at a rate somebody chose, ``{tools}`` naming them.
+SET_RATE_NOTE = "Paid tools ({tools}) are priced at a rate the team set, not at what a provider charged."
+
+#: Under a cost split some of whose calls nobody priced, ``{where}`` naming each arm's source.
+UNPRICED_SOURCES_NOTE = "Some calls were not priced, so the cost is at least this much, or not known: {where}."
 
 #: How a step along a price frontier is named: the option it moves from, then the one it moves to.
 PRICE_STEP_TEMPLATE = "{first} → {second}"

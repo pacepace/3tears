@@ -130,7 +130,6 @@ from threetears.evals.analysis.report.parts.words import (
     LEVERS_NOTE,
     LEVERS_READ_NOTE,
     LEVEL_COUNT_TEMPLATE,
-    LUCK_LEADS_NOTE,
     LUCK_TAGGED,
     LUCK_TIP,
     MARGIN_BAND_TEMPLATE,
@@ -156,7 +155,15 @@ from threetears.evals.analysis.report.parts.words import (
     change_words,
 )
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
-from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LIKELY_RANGE_LEVEL, LUCK_TAGS, LUCK_UNKNOWN, luck_band, luck_beside, luck_said
+from threetears.evals.analysis.report.luck_words import (
+    LIKELY_RANGE,
+    LIKELY_RANGE_LEVEL,
+    LUCK_TAGS,
+    LUCK_UNKNOWN,
+    luck_band,
+    luck_beside,
+    luck_said,
+)
 from threetears.evals.analysis.report.keys.levers import arm_settings
 from threetears.evals.analysis.report.keys.luck import (
     ChangeLuck,
@@ -943,9 +950,10 @@ def _figure_changes(context: ChartContext) -> tuple[list[_Change], Quantity, tup
                 changes.append(_with_group(change, measure_words(report_input, key) if grouped else None))
     notes = (UNCORRECTED_NOTE,) if any(c.strong is not None for c in changes) else ()
     if any(change.luck is not None for change in changes):
-        # One rule reads every row of a chart: luck's, where any holds it, never the descriptive one beside it.
+        # One rule reads every row of a chart: luck's, where any holds it, never the descriptive one beside it. Each row
+        # then says what it comes to, and no caption repeats it.
         changes = [dataclasses.replace(change, strong=None) for change in changes]
-        notes = (LUCK_LEADS_NOTE,)
+        notes = ()
     return (*_in_one_form(context, keys, changes, drawn), notes)
 
 

@@ -447,19 +447,24 @@ def test_the_findings_left_open_read_at_the_appendix_s_type_size_and_measure() -
     assert '<div class="record-body"><dl class="method">' in _fold(written, "method"), "the control"
 
 
-def test_a_finished_page_with_findings_open_counts_them_near_its_top_in_every_form() -> None:
-    """Under the masthead, before the headline: how many findings are open, from the page's findings, the HTML line
-    linked to where Method's list of them is; the list itself stays last in the appendix."""
+def test_a_finished_page_with_findings_open_counts_them_at_the_end_of_page_one_in_every_form() -> None:
+    """After page one's caveats, before the first claim, and never above the headline: how many findings are open, from
+    the page's findings, the HTML line linked to where their list is, which stays last in the appendix."""
     name = "prototype3/kairo"
     page = build(_doc(name), _input(name), strict=True, findings=_FINDINGS, made=_MADE)
     line = "2 review findings open, listed at the end."
     written, markdown, text = doc_page_html(page), doc_page_markdown(page), doc_page_text(page)
 
-    assert f'<p class="callout" data-part="open"><a href="#findings">{line}</a></p>' in written
+    link = f'<p class="open" data-part="open"><a href="#findings">{line}</a></p>'
+    assert link in written and "callout" not in written[written.index("<body>") : written.index("<h1")]
     assert '<div class="record-body" id="findings">' in _fold(written, "findings")
-    assert written.index('class="mast"') < written.index(line) < written.index("<h1")
-    assert markdown.splitlines()[2] == f"_{line}_" and markdown.index(line) < markdown.index("\n# ")
-    assert [said for said in text.splitlines() if said][1] == line
+    written = written[written.index("<body>") :]
+    assert written.index("<h1") < written.index('data-part="decision"') < written.index(link)
+    assert written.index(link) < written.index('data-part="claim"')
+    first = page.claims[0].text
+    for form in (markdown, text):
+        assert form.index(page.decision[-1].title) < form.index(line) < form.index(first)
+    assert f"\n_{line}_\n" in markdown
     for form in (written, markdown, text):
         assert form.count(line) == 1 and form.index(line) < form.index(FINDINGS_TITLE)
     one = build(_doc(name), _input(name), strict=True, findings=_FINDINGS[1:])

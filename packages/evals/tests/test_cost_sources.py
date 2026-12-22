@@ -18,6 +18,7 @@ import pytest
 from pydantic import ValidationError
 
 from packages.evals.tests.run_facts_support import ASPECT, CASES, aspect_bundle, campaign_over, result_of, run_of
+from threetears.evals.analysis.analyst.blocks import RenderedBlock, block_catalog, block_render
 from threetears.evals.analysis.analyst.facts import campaign_overview, measure_read
 from threetears.evals.analysis.analyst.snapshot import analyst_input
 from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, ArmScoreboard, evidence_digest
@@ -25,8 +26,10 @@ from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
 from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES
-from threetears.evals.analysis.report_input import CostSources, ReportInput
+from threetears.evals.analysis.report_input import CostSources, Pricing, ReportInput
 from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.kernel.chart_query import ChartQuery
+from threetears.evals.kernel.errors import RefusedInput
 from threetears.evals.kernel.judge_cases import JUDGE_KIND
 from threetears.evals.kernel.usage_capture import production_cost_by_source, production_replicating_cost
 from threetears.evals.schema.models import EvalResult, EvalRun, RoleUsage
@@ -249,6 +252,85 @@ def test_the_analyst_meets_the_split_where_they_already_look() -> None:
     ]
     rows = {row.arm.key: row for row in measure_read(held, FLOOR_COST_MEASURE).rows}
     assert {figure.key.rsplit(".", 1)[1] for figure in rows[f"arm:{BASE}"].cost_sources} == set(COST_SOURCE_NAMES)
-    assert len(rows[f"arm:{FAST}"].cost_sources) == 4 * len(COST_SOURCE_NAMES)
+    assert len(rows[f"arm:{FAST}"].cost_sources) == 4 * len(COST_SOURCE_NAMES) + 1, "and the multiple without tools"
     other = next(key for key in held.measures if key != FLOOR_COST_MEASURE)
     assert not any(row.cost_sources for row in measure_read(held, other).rows)
+
+
+# --- a part priced at a rate the team set ---------------------------------------------------------------------------
+
+
+def _priced_by(source: str) -> ReportInput:
+    """The priced campaign's input, its paid tools priced as ``source`` says."""
+    held = analyst_input(campaign_over(_PRICED))
+    (aspect,) = held.aspects
+    pricing = Pricing(sources=[source], tool_providers=["search_api"])
+    boards = [board for board in (held.scoreboard, aspect.scoreboard) if board is not None]
+    for board in boards:
+        for arm, row in board.items():
+            board[arm] = row.model_copy(update={"pricing": pricing})
+    return held
+
+
+def test_the_multiple_without_paid_tools_leaves_them_out_of_both_arms() -> None:
+    held = analyst_input(campaign_over(_PRICED))
+    key = f"aspects.{ASPECT}.cost_source.{FAST}.external.times_without"
+    fast, base = _sources(held, FAST), _sources(held, BASE)
+    own = [float(part.candidate.usd or 0) + float(part.inner_agent.usd or 0) for part in (fast, base)]
+    assert resolve(key, held).value == pytest.approx(own[0] / own[1])
+    with pytest.raises(UnstatedFigure):
+        resolve(key.replace(FAST, BASE), held)
+
+
+@pytest.mark.parametrize(("source", "told"), [("search_api:configured_rate", True), ("search_api:reported", False)])
+def test_an_analyst_is_told_up_front_which_part_of_a_cost_rests_on_a_rate_the_team_set(source: str, told: bool) -> None:
+    held = _priced_by(source)
+    (aspect,) = campaign_overview(held, "snapshot").aspects
+    rows = {row.arm.key: row for row in measure_read(held, FLOOR_COST_MEASURE).rows}
+    said = rows[f"arm:{FAST}"].set_rate
+    assert (set(aspect.cost_at_set_rate) == {FAST}) is told and (said is not None) is told
+    assert any(figure.key.endswith(".times_without") for figure in aspect.cost_gap) is told
+    if said is not None:
+        assert "search_api" in said and "a rate the team set" in said
+
+
+# --- the block ------------------------------------------------------------------------------------------------------
+
+
+def _block(held: ReportInput, kind: str = "bars", panels: str = "none") -> RenderedBlock:
+    query = ChartQuery.model_validate(
+        {
+            "source": "cost_sources",
+            "aspect": "",
+            "measures": [],
+            "arms": [],
+            "strata": [],
+            "limit": 0,
+            "transform": "none",
+            "small_multiples_by": panels,
+        }
+    )
+    return block_render(held, block_kind=kind, query=query)
+
+
+def test_the_block_sets_each_source_s_bars_side_by_side_with_the_change_and_its_share_of_the_gap() -> None:
+    held = _priced_by("search_api:configured_rate")
+    source = next(s for s in block_catalog(held, "s").sources if s.source == "cost_sources")
+    assert source.holds_rows
+    block = _block(held)
+    rows = [row.cells for row in block.rows]
+    assert [row[0] for row in rows] == ["Paid tools"] * 2 + ["Models its tools call"] * 2 + ["Its own calls"] * 2
+    assert rows[0][-1] == "" and rows[1][-1] == "+$5.00, 83% of the gap", "the control has no gap on itself"
+    assert rows[5][-1].endswith("$0"), "a source that moved nothing claims no share"
+    assert block.notes == ["Paid tools (search_api) are priced at a rate the team set, not at what a provider charged."]
+    assert _block(_priced_by("search_api:reported")).notes == []
+    table = _block(held, "table")
+    assert table.columns[-3:] == ["Change", "Share of the gap", "Luck alone would do this"]
+    with pytest.raises(RefusedInput, match="panel per aspect"):
+        _block(held, panels="arm")
+
+
+def test_the_block_never_prints_a_part_priced_in_part_as_whole() -> None:
+    block = _block(analyst_input(campaign_over(_PARTLY)))
+    assert any(cell.startswith("at least $") for row in block.rows for cell in row.cells)
+    assert any("not priced" in note for note in block.notes)
