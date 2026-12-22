@@ -105,6 +105,24 @@ spent on the caller's event loop each time. The class is now built once a proces
 `claude_agent_sdk.ClaudeSDKClient` as each call opens its session rather than when it was built, so a client patched
 or swapped after a model was made is the one that model runs.
 
+### models: the Claude CLI pool on claude-agent-sdk 0.2.201, whose CLI knows claude-sonnet-5-6
+
+- **Changed:** `packages/models` requires `claude-agent-sdk>=0.2.201,<0.3`. The CLI bundled with 0.2.163 (2.1.286)
+  did not know `claude-sonnet-5-6` and logged every call on it as `[claude-code:unrecognized_model]`; 0.2.201's
+  (2.1.354) is the first that knows it, and 0.2.200's (2.1.353) does not. The root `pyproject.toml`'s cooldown
+  exemption for the SDK moves to admit 0.2.201 and nothing newer.
+- **Checked:** every private SDK member the session pool reaches (`ClaudeSDKClient._query` and `._transport`,
+  `Query._send_control_request`, `.sdk_mcp_servers` and `._sdk_mcp_bridges`, `SubprocessCLITransport._process`, the
+  transport's module `anyio`) is unchanged in 0.2.201, and `SdkMcpBridge` is byte-identical. The SDK still has no
+  public call for the `apply_flag_settings`, `mcp_set_servers` or `rewind_conversation` requests.
+- **Changed, the SDK:** 0.2.201 no longer spawns `claude -v` before a CLI start; it reads the version from the CLI's
+  init message. The CLI is the transport's one spawn, still through the module's `anyio`, so the pool's fork-free
+  start covers it. `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK`, which the pool sets, now skips only that read.
+
+**Consumers:** a host on the `claude-cli` extra resolves claude-agent-sdk 0.2.201 or newer. A host with a 14-day
+`exclude-newer` cooldown (metallm's `api/pyproject.toml` has one) needs the same `claude-agent-sdk` exemption, or its
+lock cannot resolve 0.2.201 until 2027-01-04. The wheel grows from about 103 MB to 158 MB (linux x86_64).
+
 ### core: the loop-stall guard counts no time a turn spends in a module's first import
 
 `threetears.core.testing.loop_stall` takes the CPU a turn spends running an import that loads a module off that turn

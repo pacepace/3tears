@@ -997,7 +997,9 @@ class LentClient:
 
 
 #: Set in the process environment, it stops claude_agent_sdk spawning `claude -v` on the event loop before
-#: every CLI start (read as ``os.environ`` by its transport's ``connect``, claude_agent_sdk 0.2.163).
+#: every CLI start (read as ``os.environ`` by its transport's ``connect``, claude_agent_sdk 0.2.163). From
+#: 0.2.201 the SDK spawns no probe and reads the version from the CLI's init message; the flag skips that
+#: read, which only warns.
 _SKIP_VERSION_CHECK_ENV = "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK"
 
 

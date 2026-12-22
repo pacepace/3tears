@@ -120,15 +120,20 @@ def _options(cli: Path, **more: Any) -> Any:
 
 
 def test_the_sdk_starts_its_cli_through_its_module_global_anyio() -> None:
-    """The premise of the fix, true of claude_agent_sdk 0.2.163: the transport calls ``open_process`` on
-    its module's ``anyio``. An SDK that spawns some other way must fail here, not freeze workers again."""
+    """The premise of the fix, true of claude_agent_sdk 0.2.163 and 0.2.201: every process the transport
+    starts, it starts with ``open_process`` on its module's ``anyio``. An SDK that spawns some other way
+    must fail here, not freeze workers again. 0.2.201 dropped the ``claude -v`` probe 0.2.163 spawned: it
+    reads the version from the CLI's init message, so the CLI is the one spawn left."""
     # read as text: the transport module is the SDK's own private module
     spec = importlib.util.find_spec("claude_agent_sdk")
     assert spec is not None and spec.origin is not None
     source = (Path(spec.origin).parent / "_internal" / "transport" / "subprocess_cli.py").read_text(encoding="utf-8")
     assert "\nimport anyio\n" in source
     assert "self._process = await anyio.open_process(" in source  # the CLI
-    assert "version_process = await anyio.open_process(" in source  # its `claude -v` probe, when not skipped
+    # no spawn but through that global: not another anyio name, not asyncio's, not the stdlib's
+    assert source.count("open_process(") == source.count("anyio.open_process(")
+    for other_spawn in ("create_subprocess_exec(", "create_subprocess_shell(", "Popen(", "subprocess.run("):
+        assert other_spawn not in source, f"the transport spawns through {other_spawn}"
 
 
 async def test_a_pooled_start_keeps_the_loop_running_while_the_spawn_blocks(

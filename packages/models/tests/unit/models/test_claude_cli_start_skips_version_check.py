@@ -5,7 +5,8 @@
 ``asyncio.create_subprocess_exec`` on the loop, and in a large worker (metallm's are about 700 MB) it froze
 the loop long enough for uvicorn to kill the worker: every faulthandler dump of a frozen worker had the main
 thread in that spawn under ``PooledCliSession.start`` (metallm, production, 2026-10-19). The check only warns
-about an old CLI, so a pooled start skips it, the first included.
+about an old CLI, so a pooled start skips it, the first included. From claude_agent_sdk 0.2.201 the check
+spawns nothing (it reads the version from the CLI's init message), and the flag still skips it.
 """
 
 from __future__ import annotations
