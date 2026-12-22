@@ -121,6 +121,7 @@ from threetears.evals.analysis.bundle.trials import read_trial
 from threetears.evals.analysis.style import check_held
 from threetears.evals.kernel.scoring import FailedCheck, capability_scores, failed_checks
 from threetears.evals.kernel.surface import STRATUM_MIN_CASES
+from threetears.evals.kernel.template_content import template_edited_since
 from threetears.evals.kernel.text_block import one_line
 from threetears.evals.kernel.unit_rubric import UNIT_LOST_OUTCOME, projected_unit_dim_readings
 from threetears.evals.analysis.report.words import judged_heading, stratum_name, stratum_names
@@ -1719,8 +1720,8 @@ def _summary(
             else None
         ),
         goal_checks=tally.goal_checks(run),
-        # Templates are edited in place: one edited since the launch no longer holds what the judge read.
-        intent=template.intent if template is not None and template.updated_at <= run.created_at else None,
+        # A template edited since the launch no longer holds what the judge read.
+        intent=template.intent if template is not None and not template_edited_since(template, run) else None,
         errors=errors,
         stopped_because=run.cancellation_reason or (budget_stop_line(stops) if stops else run.budget_stop_reason),
         arm_schedule=run.arm_schedule,
