@@ -252,7 +252,15 @@ def _example_input() -> ReportInput:
                 }
             },
             "caveats": {
-                "late_criteria": [{"criterion": "floor", "name": "answers/rate_drop/*", "set_at": "25 Oct 2026"}]
+                "late_criteria": [{"criterion": "floor", "name": "answers/rate_drop/*", "set_at": "25 Oct 2026"}],
+                "not_compared": [
+                    {
+                        "measure": "tone_lapses",
+                        "name": "Tone lapses",
+                        "aspects": ["answers"],
+                        "why": "a judge-graded host measure: dropped, not pooled",
+                    }
+                ],
             },
             "examples": [{"trial": "T7", "case": "c-12", "aspect": "answers", "arm": "fast.v2", "outcome": "judged"}],
             "failed_trials": [{"aspect": "answers", "arm": "fast.v2", "failed": 61}],
