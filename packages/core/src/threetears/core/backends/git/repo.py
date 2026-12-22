@@ -1185,7 +1185,13 @@ class GitRepo:
         return sorted(extra - set(paths)), trailers, scopes
 
     async def _commit_intent_local(
-        self, scope: str | None, message: str, author: Author | None, idle: timedelta | None
+        self,
+        scope: str | None,
+        message: str,
+        author: Author | None,
+        idle: timedelta | None,
+        *,
+        swept: bool = False,
     ) -> CommitResult:
         """replay a tail and commit what it saved, on the writer.
 
@@ -1197,6 +1203,8 @@ class GitRepo:
         :ptype author: Author | None
         :param idle: commit only when the folder's last commit is older than this
         :ptype idle: timedelta | None
+        :param swept: the sweep makes this commit, which its result says
+        :ptype swept: bool
         :return: the commit
         :rtype: CommitResult
         :raises GitStoreError: when the folder has no tail
@@ -1241,7 +1249,7 @@ class GitRepo:
             "git_store.commit_intent: saved edits were committed",
             extra={"extra_data": {**self._log, "scope": scope, "sha": sha, "files": len(dirty), "pushed": pushed}},
         )
-        return await self._announce(CommitResult(sha=sha, paths=tuple(dirty), pushed=pushed))
+        return await self._announce(CommitResult(sha=sha, paths=tuple(dirty), pushed=pushed, swept=swept))
 
     # ------------------------------------------------------------------ committing
 
@@ -2597,7 +2605,7 @@ class GitRepo:
             return
         for scope in list(self._tails):
             try:
-                await self._commit_intent_local(scope, _SAFETY_MESSAGE, None, self.config.safety_idle)
+                await self._commit_intent_local(scope, _SAFETY_MESSAGE, None, self.config.safety_idle, swept=True)
             except (GitStoreError, GitError) as exc:
                 log.warning(
                     "git_store.safety_commit.failed: saved edits could not be committed; the next sweep tries again",

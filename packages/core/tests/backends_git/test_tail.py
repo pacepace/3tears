@@ -331,6 +331,30 @@ async def test_commit_listeners_hear_every_commit(make_repo: Any, git_cli: Any) 
     assert [result.paths for result in heard] == [("stories/one/scene.md",), ("stories/two/new.md",)]
 
 
+async def test_a_listener_can_tell_the_sweeps_commits_from_an_intents(make_repo: Any, git_cli: Any) -> None:
+    """Flips if a commit the sweep made reaches a listener looking like one a caller asked for: a host that meters
+    its users' commits counts an intent once and must not count the sweep's commit of the same edits as another."""
+    repo = await seeded(make_repo, git_cli, safety_idle=timedelta(0), sweep_interval=timedelta(milliseconds=50))
+    one = tail(MemoryLog())
+    await repo.add_tail(one)
+    heard: list[CommitResult] = []
+
+    async def listen(result: CommitResult) -> None:
+        heard.append(result)
+
+    repo.on_committed(listen)
+    await repo.commit_files({"stories/two/new.md": b"x\n"}, "create")
+    await one.save(repo, payload=op("stories/one/scene.md", add="saved"), op_id="a")
+    for _ in range(100):
+        if not repo.pending_paths():
+            break
+        await asyncio.sleep(0.05)
+    assert [(result.paths, result.swept) for result in heard] == [
+        (("stories/two/new.md",), False),
+        (("stories/one/scene.md",), True),
+    ]
+
+
 async def test_a_save_needs_the_folders_tail(make_repo: Any, git_cli: Any) -> None:
     repo = await seeded(make_repo, git_cli)
     with pytest.raises(GitStoreError, match="add_tail first"):
