@@ -392,10 +392,12 @@ def test_a_code_only_report_states_the_contrasts_code_tested_against_the_control
     )
     (scoreboard,) = [b for b in report.blocks if isinstance(b, TableBlock) and b.name == "scoreboard"]
     assert sum(str(row["arm"]).startswith("▸ ") for row in scoreboard.values()) == 1
-    # Each reading tested on enough cases carries the interval on its change in its own row, read against zero;
+    # Each reading tested on enough cases carries its change's likely range in its own row, read against zero;
     # no chart of the differences stands apart from the table.
     changes = {str(row["reading"].value): row["change"] for row in comparisons.rows}
-    assert {reading for reading, cell in changes.items() if cell.low is not None} >= {"Field accuracy", "Turn time"}
+    drawn = {reading for reading, cell in changes.items() if cell.low is not None}
+    # Field accuracy moved by one amount on every document, so it has no likely range, and draws no line among them.
+    assert "Turn time" in drawn and "Field accuracy" not in drawn
     assert all(cell.zero_line for cell in changes.values() if cell.low is not None)
     assert not [block for block in report.blocks if isinstance(block, ChartBlock) and block.section == "contrasts"]
 
