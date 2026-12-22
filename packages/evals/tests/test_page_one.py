@@ -13,6 +13,7 @@ planted in it, so every rule is read on an input a campaign could hold and none 
 
 from __future__ import annotations
 
+import copy
 import html
 import re
 from collections.abc import Callable
@@ -27,7 +28,8 @@ from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
 from threetears.evals.analysis.report.doc_page.model import DocCompareRow, DocPage
 from threetears.evals.analysis.report.doc_page.prose import split_sentences
-from threetears.evals.analysis.report.doc_page.text import above_appendix_text
+from threetears.evals.analysis.report.doc_page.text import above_appendix_text, doc_page_text
+from threetears.evals.analysis.report.doc_page.words import APPENDIX_TITLE, SURE_SAID
 from threetears.evals.analysis.report.figure_keys import render
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, LUCK_HEADER, LUCK_UNKNOWN
@@ -97,6 +99,17 @@ def _luck(arm: str, luck: float | None, delta: float) -> _Change:
     return change
 
 
+def _check(apart: float) -> dict[str, Any]:
+    """An A/A check of the control set up twice, which speaks for both candidates' comparisons with it."""
+    return {
+        "instrument": "rig",
+        "against": "identical_arms",
+        "result": "undecided",
+        "delta": apart,
+        "covers_arms": [_QWEN, _OTHER],
+    }
+
+
 # --- the comparison table ------------------------------------------------------------------------------------------
 
 
@@ -116,12 +129,141 @@ def test_a_row_says_its_luck_and_what_it_comes_to(luck: float, delta: float, sai
     assert (row.luck, row.so, row.strength) == (said, so, strength)
 
 
-def test_a_contrast_with_no_luck_says_so_and_gives_no_verdict_and_the_page_explains_no_luck() -> None:
+def test_a_contrast_with_no_luck_gives_the_engine_s_verdict_and_range_and_the_page_explains_no_luck() -> None:
+    """The arms were not paired case by case: the figure is not measured, and what the engine's own test came to is
+    said with its range rather than denied. Luck is then no guide to how sure the call is, so the page says that."""
     page = _page(_comparing([_OTHER], ["passed"]), _luck(_OTHER, None, -0.03))
     (row,) = _rows(page)
 
-    assert (row.luck, row.so, row.strength) == (LUCK_UNKNOWN, "no verdict", "none")
-    assert page.compare is not None and page.compare.reading == ""
+    assert (row.luck, row.so, row.strength) == (LUCK_UNKNOWN, "undecided (-7.4 to +2.6 pts)", "none")
+    assert page.compare is not None and HOW_TO_READ_LUCK not in page.compare.notes
+    assert page.confidence.sure == SURE_SAID["high_if_immaterial"]
+    assert _page(_comparing([_OTHER], ["passed"])).confidence.sure == "", "the table's luck says it, gap by gap"
+
+
+def test_luck_withheld_for_unequal_repeats_is_explained_once_under_the_table() -> None:
+    def withheld(held: dict[str, Any]) -> None:
+        for contrast in held["contrasts"]:
+            contrast.pop("luck", None)
+            contrast.update(luck_withheld="repeats", luck_range=None)
+
+    page = _page(_comparing([_QWEN, _OTHER], ["passed"]), withheld)
+
+    assert [row.luck for row in _rows(page)] == [LUCK_UNKNOWN] * 2
+    assert page.compare is not None
+    said = "Luck is not measured on Character adherence (v2): the two ran different numbers of repeats."
+    assert [note for note in page.compare.notes if "repeats" in note] == [said]
+
+
+def test_under_the_table_the_scale_and_what_a_pass_is_are_one_line_after_how_to_read_luck() -> None:
+    """How far the control run twice read apart is the scale a reader weighs a gap by: a range over the aspects, its
+    unit once. Where it was not run twice the line says what a pass is, and how many trials each rate is over."""
+
+    def twice(held: dict[str, Any]) -> None:
+        second = copy.deepcopy(held["aspects"][0]) | {"id": "arrival", "asked": True}
+        held["aspects"].append(second)
+        found = [c for c in held["contrasts"] if (c["arm"], c["measure"]) == (_OTHER, "passed")]
+        found.append({**found[0], "aspect": "arrival"})
+        held["contrasts"].append(found[1])
+        for contrast, apart in zip(found, (-0.03, 0.07), strict=True):
+            contrast["aa"] = _check(apart)
+
+    once, scaled = _page(_comparing([_OTHER], ["passed"])), _page(_comparing([_OTHER], ["passed"]), twice)
+    passes = "A trial passes when it meets every check (897 per rate)."
+
+    assert once.compare is not None and once.compare.notes == [HOW_TO_READ_LUCK, passes]
+    assert scaled.compare is not None
+    assert scaled.compare.notes[1] == f"For scale: {_CONTROL} run twice differed by 3.0 to 7.0 points. {passes}"
+    drawn = doc_page_html(scaled)
+    assert drawn.count('<p class="how">') == 2
+
+
+def test_every_figure_on_page_one_s_table_is_the_appendix_s_for_that_arm_aspect_and_measure() -> None:
+    """Round B's character cost read $1.76 on page one and $1.69 in the appendix: a comparison counts each shared case
+    once, and three trials had returned no cost. One arm has one figure on the page."""
+
+    def trials_lost(held: dict[str, Any]) -> None:
+        for contrast in held["contrasts"]:
+            # The comparison's own level, a little off the arms' figures, over every case each of them covers.
+            contrast.update(baseline=(contrast.get("baseline") or 0.5) * 1.04, baseline_n_cases=299)
+
+    measures = ["passed", "production_replicating_cost"]
+    page = _page(_comparing([_QWEN, _OTHER], measures), trials_lost)
+    assert page.compare is not None and [len(group.rows) for group in page.compare.groups] == [2, 2]
+    record = doc_page_text(page).split(APPENDIX_TITLE)[1]
+    arms = {line.split("|")[1].split(" · ")[-1].strip(): line for line in record.splitlines() if " · " in line[:20]}
+    for group in page.compare.groups:
+        for row in group.rows:
+            assert row.over == ""
+            for arm, value in ((_CONTROL, row.control_value), (row.arm, row.value)):
+                assert re.search(rf"(?<![\d.]){re.escape(value)}(?![\d.])", arms[arm]), (arm, group.measure, value)
+
+
+@pytest.mark.parametrize("why", ["cases one arm never returned", "the figures run the other way"])
+def test_a_row_whose_own_figures_would_mislead_is_over_the_shared_cases_and_says_so(why: str) -> None:
+    def misleading(held: dict[str, Any]) -> None:
+        contrast = next(c for c in held["contrasts"] if (c["arm"], c["measure"]) == (_OTHER, "passed"))
+        shared = 280 if why == "cases one arm never returned" else 299
+        contrast.update(baseline=0.8, baseline_n_cases=shared, delta=-0.03 if shared == 280 else 0.05, luck=0.004)
+
+    page = _page(_comparing([_OTHER], ["passed"]), misleading)
+    (row,) = _rows(page)
+
+    one_side = why == "cases one arm never returned"
+    assert (row.control_value, row.value) == ("80.0%", "77.0%" if one_side else "85.0%")
+    assert row.over == f"over the {280 if one_side else 299} cases both ran"
+    for form in (doc_page_html(page), doc_page_markdown(page), above_appendix_text(page)):
+        assert row.over in form
+
+
+def test_a_long_table_names_the_rows_with_no_sign_of_a_difference_in_one_line() -> None:
+    """Five aspects by two arms: past eight rows, the arms on which luck gives the gap half the time or more are named
+    by aspect. At eight or fewer every row is drawn."""
+
+    def aspects(count: int) -> _Change:
+        def change(held: dict[str, Any]) -> None:
+            passed = [c for c in held["contrasts"] if c["measure"] == "passed"]
+            for at in range(1, count):
+                held["aspects"].append(copy.deepcopy(held["aspects"][0]) | {"id": f"place {at}", "asked": True})
+                held["contrasts"] += [{**c, "aspect": f"place {at}", "luck": 0.7} for c in passed]
+
+        return change
+
+    comparing = _comparing([_QWEN, _OTHER], ["passed"])
+    short, long = _page(comparing, aspects(4)), _page(comparing, aspects(5))
+
+    assert short.compare is not None and long.compare is not None
+    assert len(_rows(short)) == 8 and short.compare.groups[0].quiet == ""
+    assert [(row.aspect, row.arm) for row in _rows(long)] == [
+        ("Character adherence (v2)", _QWEN),
+        ("Character adherence (v2)", _OTHER),
+    ]
+    both = f"({_QWEN} and {_OTHER})"
+    said = f"No sign of a difference on Place 1 {both}, Place 2 {both}, Place 3 {both} and Place 4 {both}."
+    assert long.compare.groups[0].quiet == said
+    for form in (html.unescape(doc_page_html(long)), doc_page_markdown(long), above_appendix_text(long)):
+        assert "No sign of a difference on" in form and "Place 4" in form
+
+
+@pytest.mark.parametrize(
+    ("arms", "names", "stacks"),
+    [
+        ([_OTHER], {}, True),
+        ([_OTHER], {_CONTROL: "Sept"}, False),
+        ([_QWEN, _OTHER], {_CONTROL: "Sept", _QWEN: "qwen"}, True),
+    ],
+    ids=["a long name", "short names", "a name in each row"],
+)
+def test_a_phone_stacks_the_rows_whose_verdict_would_pass_the_edge(
+    arms: list[str], names: dict[str, str], stacks: bool
+) -> None:
+    def named(held: dict[str, Any]) -> None:
+        for arm in held["arms"]:
+            arm["short_name"] = names.get(arm["id"], arm["short_name"])
+
+    drawn = doc_page_html(_page(_comparing(arms, ["passed"]), named))
+
+    assert ('class="versus stacks"' in drawn) is stacks and ('class="versus"' in drawn) is not stacks
 
 
 def test_an_arm_that_did_not_run_on_an_aspect_says_so_and_an_aspect_nobody_was_read_on_has_no_row() -> None:
@@ -134,10 +276,10 @@ def test_an_arm_that_did_not_run_on_an_aspect_says_so_and_an_aspect_nobody_was_r
 
     assert list(rows) == ["Character adherence (v2)", "Arrival"]
     assert (rows["Arrival"].control_value, rows["Arrival"].value) == ("85.3%", "not run")
-    assert (rows["Arrival"].luck, rows["Arrival"].so) == ("", "no verdict")
+    assert (rows["Arrival"].luck, rows["Arrival"].so) == ("", "not compared")
 
 
-def test_two_measures_are_two_groups_each_naming_its_unit_once_and_money_spent_says_it_costs_more() -> None:
+def test_two_measures_are_two_groups_each_naming_its_unit_once_and_money_spent_says_how_much_more() -> None:
     def costed(held: dict[str, Any]) -> None:
         held["exploratory"] = [_contrast(_OTHER, "production_replicating_cost", 0.0001, 0.0005)]
         held["contrasts"] = [row for row in held["contrasts"] if row["measure"] != "production_replicating_cost"]
@@ -149,7 +291,7 @@ def test_two_measures_are_two_groups_each_naming_its_unit_once_and_money_spent_s
     assert (passed.measure, cost.measure) == ("Pass rate", "Production cost, per 1,000 replies")
     (row,) = cost.rows
     assert re.fullmatch(r"\$[\d.]+", row.control_value) and re.fullmatch(r"\$[\d.]+", row.value)
-    assert row.so == "1017 clearly costs more", "a dearer arm, read from the exploratory comparisons"
+    assert re.fullmatch(r"costs [\d.]+(×|%) (as much|more) \(clear\)", row.so), row.so
     drawn = doc_page_html(page).split('data-part="compare"')[1].split("</table>")[0]
     assert drawn.count('scope="rowgroup"') == 2 and drawn.count("per 1,000 replies") == 1
 
@@ -209,11 +351,12 @@ def test_the_unchecked_judge_leads_where_a_compared_measure_is_judged_and_sinks_
         _comparing([_OTHER], ["production_replicating_cost"])(doc)
 
     leads, rest = (lambda page: (page.confidence.leads, page.confidence.rest))(_page(judged))
+    late = "One choice was made after the results were in: which aspects to test"
     assert [line.label for line in leads] == ["No person has checked the judge's scoring yet"]
-    assert [line.label for line in rest] == ["The aspect was set after the results"]
+    assert [line.label for line in rest] == [late]
 
     leads, rest = (lambda page: (page.confidence.leads, page.confidence.rest))(_page(read_by_code))
-    assert [line.label for line in leads] == ["The aspect was set after the results"], "nothing could reverse the call"
+    assert [line.label for line in leads] == [late], "nothing could reverse the call"
     assert [line.label for line in rest] == ["No person has checked the judge's scoring yet"]
 
 
@@ -234,10 +377,10 @@ def test_settings_that_changed_together_on_an_arm_page_one_leaves_out_are_one_li
     aside = _page(doc(_OTHER), settings).confidence
     assert aside.leads == []
     (line,) = aside.rest
-    assert (line.label, line.text) == ("Model and routing changed together on qwen3.8-flash", "it is weighed")
+    assert (line.label, line.text) == ("qwen3.8-flash only: model and routing changed together", "it is weighed")
 
     (lead,) = _page(doc(_QWEN), settings).confidence.leads
-    assert lead == line
+    assert (lead.label, lead.text) == ("Model and routing changed together on qwen3.8-flash", "it is weighed")
 
 
 def test_an_analyst_s_caveat_is_ranked_by_the_claim_it_is_named_beside() -> None:
@@ -254,7 +397,7 @@ def test_an_analyst_s_caveat_is_ranked_by_the_claim_it_is_named_beside() -> None
         confidence = _page(change).confidence
         return [line.label for line in confidence.leads], [line.label for line in confidence.rest]
 
-    late = "The aspect was set after the results"
+    late = "One choice was made after the results were in: which aspects to test"
     assert placed(["passed"], ("analyst:hosts",)) == (["Hosts"], [late])
     assert placed(["production_replicating_cost"], ("analyst:hosts",)) == ([late], ["Hosts"])
     assert placed(["production_replicating_cost"], ()) == ([late], ["Hosts"])
@@ -273,13 +416,69 @@ def test_at_most_two_caveats_lead_and_the_rest_are_counted_in_every_form() -> No
     assert [line.label for line in page.confidence.leads] == ["One", "Two"]
     written, markdown, text = doc_page_html(page), doc_page_markdown(page), above_appendix_text(page)
     for form in (written, markdown, text):
-        assert "2 smaller caveats" in form and "1 smaller caveat" not in form
-        assert form.index("One") < form.index("Two") < form.index("2 smaller caveats") < form.index("Three")
+        # Each could reverse the call, so the fold does not call the ones it holds smaller.
+        assert "2 more caveats" in form and "smaller" not in form
+        assert form.lower().index("one, which matters") < form.index("Two") < form.index("2 more caveats")
+        assert form.index("2 more caveats") < form.index("Three")
     static = doc_page_html(page, static=True)
     for drawn in (written, static, markdown):
-        fold = drawn.split("2 smaller caveats")[0].rsplit("<", 1)[1] + drawn.split("2 smaller caveats</summary>")[1]
+        fold = drawn.split("2 more caveats")[0].rsplit("<", 1)[1] + drawn.split("2 more caveats</summary>")[1]
         assert fold.startswith("summary>") and "Four" in fold.split("</details>")[0]
     assert "<details open" not in written
+
+
+def _clearing(*criteria: tuple[str, float]) -> _Change:
+    """Gates every arm clears: on the pass rate's own line, whose interval then crosses it, or on a cost with none."""
+
+    def change(held: dict[str, Any]) -> None:
+        for measure in held["measures"].values():
+            for stat in measure["per_arm"].values():
+                stat.update(ci=None, half_width=None)
+        held["criteria"] = [
+            {
+                "id": name,
+                "kind": "gate",
+                "measure": "production_replicating_cost",
+                "direction": "lower_is_better",
+                "threshold": threshold,
+                "scope": "overall",
+                "label": name.capitalize(),
+            }
+            for name, threshold in criteria
+        ]
+
+    return change
+
+
+def test_a_gate_cleared_on_its_line_leads_before_the_judge_and_is_said_as_a_person_would() -> None:
+    def doc(raw: dict[str, Any]) -> None:
+        _conditions(("judge_uncalibrated", "it favours one arm"), ("point_estimate:budget", "it is over"))(raw)
+        _comparing([_OTHER], ["passed"])(raw)
+
+    leads = _page(doc, _clearing(("budget", 0.01))).confidence.leads
+
+    assert [line.label for line in leads] == [
+        "September, qwen3.8-flash and 1017 clear the line for “Budget”, but nothing measured how firmly",
+        "No person has checked the judge's scoring yet",
+    ]
+
+
+def test_a_caveat_landed_only_on_a_claim_is_ranked_and_a_claim_repeats_none_page_one_says() -> None:
+    """The judge is named beside a claim alone, with no condition of its own: it still leads, with code's condition,
+    and the claim it was landed on does not say it again. One the page folds is said beside the first claim it
+    qualifies, and beside no later one."""
+
+    def doc(raw: dict[str, Any]) -> None:
+        _conditions(("late:aspect", "it was picked late"), claim=("judge_uncalibrated", "late:aspect"))(raw)
+        raw["claims"][1]["caveats"] = ["judge_uncalibrated", "late:aspect"]
+        _comparing([_OTHER], ["passed"])(raw)
+
+    page = _page(doc)
+    (lead,) = page.confidence.leads
+
+    assert (lead.label, lead.text) == ("No person has checked the judge's scoring yet", "the judge favours one arm")
+    late = "One choice was made after the results were in: which aspects to test"
+    assert [claim.caveats for claim in page.claims[:2]] == [[late], []]
 
 
 # --- the caveats' words --------------------------------------------------------------------------------------------
@@ -298,19 +497,22 @@ def test_criteria_set_late_are_one_sentence_naming_each_with_its_aspects() -> No
     )
     (line,) = [*page.confidence.leads, *page.confidence.rest]
 
-    assert line.label == "The aspect (character adherence (v2)) and the control were set after the results"
+    assert line.label == (
+        "Two choices were made after the results were in: which aspects to test (character adherence (v2)) and what to "
+        "compare against"
+    )
     assert line.text == "picked for it, or if another were named", "each condition finishes the page's own sentence"
 
 
 def test_a_condition_reads_as_one_sentence_with_its_fact_in_every_form() -> None:
     page = _page(_conditions(("judge_uncalibrated", "Only if it favours one arm.")))
-    said = "No person has checked the judge's scoring yet, which matters if it favours one arm."
+    said = "o person has checked the judge's scoring yet, which matters if it favours one arm."
 
     plain = html.unescape(re.sub(r"<[^>]+>", "", doc_page_html(page)))
-    assert said in plain and said in above_appendix_text(page)
-    assert "**No person has checked the judge's scoring yet**, which matters if it favours one arm." in (
-        doc_page_markdown(page)
-    )
+    # Run in after its bold lead-in, as an entry is, so its first word is no longer a sentence's.
+    assert f"Before relying on this: n{said}" in plain
+    assert f"**Before relying on this:** n{said}" in doc_page_markdown(page)
+    assert f"- N{said}" in above_appendix_text(page)
 
 
 def test_low_confidence_is_said_under_the_headline_and_the_other_forms_with_the_caveats() -> None:
@@ -322,6 +524,7 @@ def test_low_confidence_is_said_under_the_headline_and_the_other_forms_with_the_
 
     low, open_ = form("low"), form("high_if_immaterial")
     assert low.index("Low confidence") < low.index("Pass rate") and "Low confidence" not in open_
+    assert "The answer stands" not in low and "How sure" not in low + open_, "the table's luck says how sure"
     assert open_.index("Before relying on this") < open_.index("The answer stands if none of these turns out to matter")
     assert "aren't material" not in low + open_
 
@@ -329,9 +532,34 @@ def test_low_confidence_is_said_under_the_headline_and_the_other_forms_with_the_
 # --- the page's order and its claims -------------------------------------------------------------------------------
 
 
+def test_a_page_with_no_caveat_and_no_table_prints_no_empty_part() -> None:
+    def bare(doc: dict[str, Any]) -> None:
+        doc["confidence"] = {"form": "high", "caveats": []}
+        doc["compare"] = doc["also_tested"] = None
+        for claim in doc["claims"]:
+            claim["caveats"] = []
+
+    page = _page(bare)
+    drawn = doc_page_html(page)
+
+    for form in (drawn, doc_page_markdown(page), above_appendix_text(page)):
+        assert "Before relying on this" not in form and "caveats" not in form.split(page.claims[0].text)[0].lower()
+        assert SURE_SAID["high"] in form, "no table says how sure, so the page does"
+    assert "<ul></ul>" not in drawn and "<details><summary></summary>" not in drawn and 'data-part="also"' not in drawn
+
+
+def test_a_writer_s_line_takes_its_own_direction() -> None:
+    """A report may be written in a script read right to left; each line of prose sets its own direction."""
+    drawn = doc_page_html(_page())
+
+    assert re.search(r'<h1 dir="auto">', drawn) and re.search(r'<p dir="auto" data-slot=', drawn)
+    assert re.search(r'<p dir="auto"><b>Before relying on this:</b>', drawn) and re.search(r'<h2 dir="auto">', drawn)
+
+
 def test_page_one_reads_in_one_order_in_every_form() -> None:
     def said(doc: dict[str, Any]) -> None:
         doc["also_tested"] = "Another arm was also tested."
+        _conditions(("judge_uncalibrated", "it favours one arm"), ("late:aspect", "it was picked late"))(doc)
         doc["decision"] = [
             {"slot": "what_explains_it", "title": "Why it costs more:", "text": "it answers at length."},
             {"slot": "against_it", "text": "it wanders."},
@@ -339,7 +567,7 @@ def test_page_one_reads_in_one_order_in_every_form() -> None:
 
     page = _page(said)
     order = ["Keep September", LUCK_HEADER, HOW_TO_READ_LUCK, "Another arm was also tested", "Why it costs more:"]
-    order += ["Against it:", "Before relying on this", "smaller caveats", page.claims[0].text]
+    order += ["Against it:", "Before relying on this", "smaller caveat", page.claims[0].text]
     plain = html.unescape(re.sub(r"<[^>]+>", "", doc_page_html(page).split("<body>")[1]))
     for form in (plain, doc_page_markdown(page).replace("**", ""), above_appendix_text(page)):
         places = [form.index(part) for part in order]
@@ -358,7 +586,7 @@ def test_a_claim_s_first_sentence_heads_it_and_the_rest_is_text_under_it() -> No
         "It costs more vs. the control",
         "1017 checks facts more often. It gains nothing.",
     )
-    assert f'<h2>{lead.text}</h2><p class="body">{lead.body}</p>' in doc_page_html(page)
+    assert f'<h2 dir="auto">{lead.text}</h2><p class="body" dir="auto">{lead.body}</p>' in doc_page_html(page)
     assert f"## {lead.text}\n\n{lead.body}\n" in doc_page_markdown(page)
 
 
@@ -400,6 +628,10 @@ def test_a_block_is_titled_by_its_caption_above_it_and_what_its_lines_are_for_is
         ("Use Few-shot (12 ex.) for the router. It holds.", "Use Few-shot (12 ex.) for the router.", 2),
         ('It said "no." Then it left.', 'It said "no."', 2),
         ("One line\nand another", "One line", 2),
+        ("It failed in the U.S. twice. It holds.", "It failed in the U.S. twice.", 2),
+        ("Ask Dr. Lee first. It holds.", "Ask Dr. Lee first.", 2),
+        ("它更差。它也更贵！真的吗？", "它更差。", 3),
+        ("यह बेहतर है। यह सस्ता है।", "यह बेहतर है।", 2),
         ("", "", 0),
     ],
 )
