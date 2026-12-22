@@ -316,7 +316,9 @@ _RESETS = re.compile(r"\bresets?\s+(?:at\s+)?(?P<when>[^\n]+)", re.IGNORECASE)
 
 #: Thinking when a caller asks for none. The API route sends no ``thinking`` then, and the model does
 #: not think; the CLI left unset turns adaptive thinking on. On a model that rejects a disabled
-#: thinking parameter the CLI omits it, which is what the API route sends too.
+#: thinking parameter (claude-sonnet-5-6 at every effort) the CLI omits it, which is what the API route
+#: sends too: the bundled CLI 2.1.354 sends the refused request again without the field and sends no
+#: ``disabled`` to that model again in the session. The live batch's thinking-off case proves it.
 _NO_THINKING: dict[str, Any] = {"type": "disabled"}
 
 #: Effort when a caller asks for none: what the Messages API applies when a request omits it. The

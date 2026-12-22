@@ -118,6 +118,12 @@ or swapped after a model was made is the one that model runs.
 - **Changed, the SDK:** 0.2.201 no longer spawns `claude -v` before a CLI start; it reads the version from the CLI's
   init message. The CLI is the transport's one spawn, still through the module's `anyio`, so the pool's fork-free
   start covers it. `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK`, which the pool sets, now skips only that read.
+- **Release gate:** the live Claude CLI batch (`scripts/test-live-claude-cli.sh`) also runs each of its schema shapes,
+  invoked and streamed, on the pool with `thinking={"type": "disabled"}` on `claude-sonnet-5-6`
+  (`THREETEARS_LIVE_CLAUDE_CLI_THINKING_OFF_MODEL`), and fails unless every one answers in its schema. The subscription
+  model sends no thinking as `--thinking disabled`, which that model refuses at every effort; the bundled CLI 2.1.354
+  answers the refusal by sending the request again without the thinking field and sends no `disabled` to that model
+  again in the session, so the model then thinks, at the effort the call pins (`high` unless the caller set one).
 
 **Consumers:** a host on the `claude-cli` extra resolves claude-agent-sdk 0.2.201 or newer. A host with a 14-day
 `exclude-newer` cooldown (metallm's `api/pyproject.toml` has one) needs the same `claude-agent-sdk` exemption, or its

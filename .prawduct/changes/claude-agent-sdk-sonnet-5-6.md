@@ -18,6 +18,11 @@ the string `claude-sonnet-5-6` is in its binary, and 0.2.200's (2.1.353) has non
 - 0.2.201 dropped the `claude -v` probe. `test_the_sdk_starts_its_cli_through_its_module_global_anyio` asserted the
   probe's spawn line; it now asserts every spawn in the transport goes through the module's `anyio`, and none through
   asyncio or the stdlib.
+- The live Claude CLI batch gains a thinking-off case: each schema shape, invoked and streamed, on the pool with
+  `thinking={"type": "disabled"}` on `claude-sonnet-5-6`, must answer in its schema. The subscription model sends
+  that as `--thinking disabled` (the SDK's `ThinkingConfigDisabled`); the model refuses it at every effort, and CLI
+  2.1.354 retries without the thinking field ("the API refused thinking:{type:'disabled'} for model ... Sending the
+  request again without the thinking field", read from the bundled binary). The release gate proves the retry.
 - Not run here: `scripts/test-live-claude-cli.sh` needs `CLAUDE_CODE_OAUTH_TOKEN`; the release workflow runs it on
   the tag.
 

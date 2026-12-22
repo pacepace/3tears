@@ -24,6 +24,11 @@ an object of several fields, one string field -- 20 calls, six at a time, stream
 ``THREETEARS_LIVE_CLAUDE_CLI_MODEL`` picks the model (default
 :data:`threetears.models.DEFAULT_CHAT_MODEL`, the sonnet model the consumer measured).
 
+Beside it, each shape once invoked and once streamed with thinking off (``thinking={"type": "disabled"}``) on the
+pool, on a model that refuses a disabled thinking parameter: ``THREETEARS_LIVE_CLAUDE_CLI_THINKING_OFF_MODEL``
+(default ``claude-sonnet-5-6``). The subscription model sends that as ``--thinking disabled``, and only the real CLI
+shows whether the call still answers.
+
 Run it with ``./scripts/test-live-claude-cli.sh``, which turns it on, cannot skip it, and records
 the result for the release PR (``docs/releasing.md``, "Cutting a release").
 """
@@ -46,6 +51,8 @@ from packages.models.tests.live.quotes import the_quotes
 _ENABLED = os.environ.get("THREETEARS_LIVE_CLAUDE_CLI") == "1"
 _TOKEN = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
 _MODEL = os.environ.get("THREETEARS_LIVE_CLAUDE_CLI_MODEL", DEFAULT_CHAT_MODEL)
+#: The model the thinking-off case runs on: one that refuses a disabled thinking parameter, beside the batch's.
+_THINKING_OFF_MODEL = os.environ.get("THREETEARS_LIVE_CLAUDE_CLI_THINKING_OFF_MODEL", "claude-sonnet-5-6")
 
 pytestmark = [
     pytest.mark.live,
@@ -210,6 +217,59 @@ async def test_a_batch_of_structured_calls_on_the_real_cli_all_answer_in_their_s
     failures = [outcome for outcome in outcomes if outcome is not None]
     assert len(outcomes) == 20, "the batch ran every call"
     assert failures == [], f"{len(failures)} of {len(outcomes)} structured calls failed:\n" + "\n".join(failures)
+
+
+async def test_structured_calls_with_thinking_off_on_a_model_that_refuses_it_answer_in_their_schema_on_the_pool(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A caller's cheap stage asks for no thinking, ``thinking={"type": "disabled"}`` as a consumer passes it,
+    which the subscription model sends as ``--thinking disabled``. The model under
+    :data:`_THINKING_OFF_MODEL` (``claude-sonnet-5-6``) refuses a disabled thinking parameter at every effort; its
+    bundled CLI (2.1.354) answers that refusal by sending the request again without the thinking field. This proves
+    it on the real CLI: every shape of the batch, invoked and streamed, on the pool, must answer in its schema.
+    """
+    if not _TOKEN:
+        pytest.fail("THREETEARS_LIVE_CLAUDE_CLI=1 but CLAUDE_CODE_OAUTH_TOKEN is not set")
+    from threetears.models.factory import create_chat_model  # noqa: PLC0415
+    from threetears.models.providers.structured_output import structured_output_kwargs  # noqa: PLC0415
+
+    _require_the_pool()
+    caplog.set_level("INFO", logger="threetears")
+    failures: list[str] = []
+    calls = 0
+    for name, schema, system, request, _count in _TASKS:
+        for streamed in (False, True):
+            calls += 1
+            model = create_chat_model(
+                _THINKING_OFF_MODEL,
+                api_key=_TOKEN,
+                provider="anthropic",
+                tools=[],
+                thinking={"type": "disabled"},
+            )
+            bound = model.bind(**structured_output_kwargs("anthropic", schema))
+            messages = [SystemMessage(content=system), HumanMessage(content=request)]
+            how = "streamed" if streamed else "invoked"
+            try:
+                if streamed:
+                    merged: Any = None
+                    async for chunk in bound.astream(messages):
+                        merged = chunk if merged is None else merged + chunk
+                    content = merged.content
+                else:
+                    content = (await bound.ainvoke(messages)).content
+                assert isinstance(content, str), "a structured answer is its JSON text"
+                jsonschema.validate(json.loads(content), schema)
+            except Exception as exc:  # noqa: BLE001 -- every failure is collected and reported together
+                failures.append(f"{name} ({how}): {type(exc).__name__}: {exc}")
+    fallbacks, starts = _pool_events(caplog)
+    assert calls == 2 * len(_TASKS), "every shape ran invoked and streamed"
+    assert starts >= 1, "no pooled CLI started for these calls, so none of them ran on the pool"
+    assert fallbacks == 0, f"{fallbacks} of {calls} calls ran on a CLI of their own, not the pool"
+    assert failures == [], (
+        f"{len(failures)} of {calls} structured calls with thinking off on {_THINKING_OFF_MODEL} failed:\n"
+        + "\n".join(failures)
+    )
 
 
 #: Asks the model for everything ahead of the request in its input, so any leftover of an earlier call
