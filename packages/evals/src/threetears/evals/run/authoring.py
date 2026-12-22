@@ -40,8 +40,8 @@ the two gates that read the world alone take its profile.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Container, Mapping
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Collection, Container, Mapping
+from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import BaseModel, ValidationError
 
@@ -60,11 +60,13 @@ from threetears.evals.kernel.host.eval_host import EvalHost, IgnoresTemplateFiel
 from threetears.evals.kernel.host.kinds import freeze
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.host.world import resolve_preconditions
+from threetears.evals.kernel.template_content import UNMEASURED_TEMPLATE_FIELDS, measured_template_digest
 from threetears.evals.schema.models import (
     TEMPLATE_PRESENTATION_FIELDS,
     CatalogRubricDim,
     EvalTemplate,
     JudgeConfig,
+    RubricDim,
     RubricDimTombstone,
     JudgeConfigTombstone,
     utc_now_iso,
@@ -667,6 +669,98 @@ def list_templates(
     return storage.query_templates(scope_id, archived=archived, required_tool=required_tool, universal=universal)
 
 
+#: How many stored runs one read of :func:`_run_launched_from` holds at once.
+_RUNS_PAGE: Final[int] = 200
+
+
+def _run_launched_from(host: EvalHost, template: EvalTemplate) -> str | None:
+    """The id of a run of ``template``, or None when no stored run names it.
+
+    Read a page at a time, archived runs too, newest first, and stopped at the first found: a scope holds every run of
+    every template, and each run carries its host's payload. A run this build cannot read says nothing of which
+    template it ran, so it holds no edit back; how many were passed over is logged.
+    """
+    after: tuple[Any, str] | None = None
+    unreadable = 0
+    while True:
+        page = host.storage.query_eval_runs_page(
+            template.scope_id,
+            limit=_RUNS_PAGE,
+            after=after,
+            include_archived=True,
+            elide_payload=host.profile.listing_elisions,
+        )
+        if (found := next((run.id for run in page.runs if run.template_id == template.id), None)) is not None:
+            return found
+        unreadable += len(page.unreadable)
+        after = page.after
+        if after is None:
+            break
+    if unreadable:
+        log.warning(
+            "template %r in scope %r is edited in place: no run this build can read was launched from it, and %d run(s) "
+            "it cannot read (runs_unreadable names them) were not asked",
+            template.name,
+            template.scope_id,
+            unreadable,
+        )
+    return None
+
+
+def _judges_declared_apart(existing: EvalTemplate, edited: EvalTemplate) -> EvalTemplate:
+    """``edited`` with each dimension's newly declared judge put back as ``existing`` holds it.
+
+    Who scores a dimension is no part of its criterion (each run records the judge that scored it), and a dimension
+    stored before judges were declared is launched only once its template declares one, so declaring it is an edit in
+    place whatever runs the template has.
+    """
+    held = {dim.name: dim.judge for dim in (*existing.rubric, *existing.unit_rubric)}
+
+    def as_held(dims: list[RubricDim]) -> list[RubricDim]:
+        return [
+            dim.model_copy(update={"judge": held[dim.name]}) if dim.judge is not None and dim.name in held else dim
+            for dim in dims
+        ]
+
+    return edited.model_copy(update={"rubric": as_held(edited.rubric), "unit_rubric": as_held(edited.unit_rubric)})
+
+
+def _refuse_edit_of_what_runs_measured(
+    host: EvalHost, existing: EvalTemplate, edited: EvalTemplate, written: Collection[str]
+) -> None:
+    """Refuse an update that changes what a template measures once a run was launched from it.
+
+    A run names its template by id, and everything that reads the run later (a re-judge, its summary, a comparison)
+    reads the stored template for what the run was asked. So a template a run used keeps its measured content
+    (:func:`~threetears.evals.kernel.template_content.measured_template_digest`), and new content is a new record. A
+    template no run used may still be edited, and on any template so may its name, its description, its archive flag,
+    how a page prints it, and which judge scores a dimension.
+
+    :param host: The host, whose stored runs are asked for one of this template.
+    :param existing: The template as stored.
+    :param edited: The template as the update would store it.
+    :param written: The fields the update writes.
+    :raises ConflictError: The update changes measured content and a run was launched from the template.
+    """
+    if not (asked := sorted(set(written) - UNMEASURED_TEMPLATE_FIELDS)):
+        return
+    compared = _judges_declared_apart(existing, edited)
+    if measured_template_digest(compared) == measured_template_digest(existing):
+        return
+    if (run_id := _run_launched_from(host, existing)) is None:
+        return
+    moved = [name for name in asked if getattr(compared, name) != getattr(existing, name)]
+    raise ConflictError(
+        f"template {existing.name!r} ({existing.id}, revision {existing.revision}) has been run (run {run_id!r}, for "
+        f"one), and this update changes what its runs measured ({', '.join(moved)}): edited in place, they would name "
+        "content they never ran against",
+        remedy="write the change as a new template, which leaves this one as its runs measured it: for a template your "
+        "seed corpus carries, change the corpus and reset it (run.reset_definitions), which writes the next revision "
+        "and archives this one; for any other, run.create_template under a new name, then archive this one "
+        "(run.update_template, archived)",
+    )
+
+
 def update_template(
     host: EvalHost,
     template_id: str,
@@ -680,6 +774,14 @@ def update_template(
     saves. Server-owned identity/lifecycle
     fields in ``fields`` are ignored.
 
+    **A template a run was launched from keeps what it measures.** An update that changes a field a run of it reads (the
+    intent, the rubric, the goal checks, the world seed, the kind spec and every other field
+    :func:`~threetears.evals.kernel.template_content.measured_template_digest` covers) is refused once a run names the
+    template; new content is a new revision (:func:`~threetears.evals.run.reset_definitions`) or a new template
+    (:func:`create_template`). A template no run has used may be edited, and on any template so may its ``name``, its
+    ``description``, ``archived``, how a page prints it
+    (:data:`~threetears.evals.schema.models.TEMPLATE_PRESENTATION_FIELDS`) and the ``judge`` a dimension declares.
+
     :param host: The host: where templates are read and written, the world an authored
         expression is held to, and its template checks (``template_checks``): the tool
         catalog asked only when this update writes ``tools_allowed``, the seed walk only when
@@ -690,6 +792,7 @@ def update_template(
     :param fields: Partial field map to overlay onto the existing template.
     :return: The persisted, updated :class:`~threetears.evals.schema.models.EvalTemplate`.
     :raises NotFoundError: No template with that id.
+    :raises ConflictError: The update changes what the template measures, and a run was launched from it.
     :raises ValidationFailedError: ``fields`` is empty, the merged shape is
         invalid, an update writing ``kind_spec`` or ``candidate_kind`` leaves a spec the
         kind's spec model refuses, or an authored ``rubric`` / ``tools_allowed`` /
@@ -711,9 +814,9 @@ def update_template(
     reject_unknown_authoring_fields("update_template", fields, EvalTemplate, _TEMPLATE_SERVER_FIELDS)
 
     changes = {key: value for key, value in fields.items() if key not in _TEMPLATE_SERVER_FIELDS}
-    # `updated_at` decides which runs still read this template's criteria and intent, and which may be rejudged or
-    # taken up again (a run launched before it reads none of them), so an edit of how a page prints it alone, or an
-    # archive or unarchive (which changes no content), leaves the stamp, and every run, where it was.
+    # For a run that froze no digest of its template, `updated_at` decides whether it still reads this template's
+    # criteria and intent, and whether it may be rejudged or taken up again, so an edit of how a page prints it alone,
+    # or an archive or unarchive (which changes no content), leaves the stamp, and every run, where it was.
     if not changes or not set(changes) <= _UNSTAMPED_TEMPLATE_FIELDS:
         changes["updated_at"] = utc_now_iso()
     try:
@@ -729,6 +832,9 @@ def update_template(
         template = template.model_copy(
             update={"kind_spec": freeze(validated_kind_spec(template, profile=host.profile))}
         )
+    # Once the merged template is in the shape it would be stored in, and before the guards below: an edit no store
+    # would take is refused for that, never first for a defect whose repair would be refused in turn.
+    _refuse_edit_of_what_runs_measured(host, existing, template, changes.keys())
     # Same authoring-scoped rule, and for the same reason: check the names this
     # update WRITES, so a stored template whose allow-list names a tool type
     # since removed from the catalog stays editable in its other fields.
