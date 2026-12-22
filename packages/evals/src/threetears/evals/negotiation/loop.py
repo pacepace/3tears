@@ -42,7 +42,7 @@ class LearnedSettings(SharedLearnedSettings):
     ) -> None:
         """Know nothing yet; name the client and what declared its facts, for the log.
 
-        :param client: The event name a learned fact's WARNING begins with, naming the client that learned it (the
+        :param client: The event name a learned fact's log line begins with, naming the client that learned it (the
             shipped client's is ``eval.providers``).
         :ptype client: str
         :param declared_by: What the declared facts are called in the log (``registry=unknown``, ``declared=refuses``).
@@ -82,6 +82,7 @@ async def negotiate[R](
     read_refusal: Callable[[Exception], SettingRefusal | None],
     learned: LearnedSettings,
     declared: SettingFacts | None = None,
+    override: SettingFacts | None = None,
 ) -> Negotiated[R]:
     """Send the closest settings the model is known to take; on a recognised refusal, learn it and send again.
 
@@ -106,6 +107,8 @@ async def negotiate[R](
     :ptype learned: LearnedSettings
     :param declared: What the caller knows of the model before any request; ``None`` for nothing.
     :ptype declared: SettingFacts | None
+    :param override: A deployment's override of the model, above what was learned; ``None`` for none.
+    :ptype override: SettingFacts | None
     :return: The reply, with the settings the served request carried.
     :rtype: Negotiated[R]
     :raises Exception: What ``send`` raised, unchanged, for a failure the loop does not answer.
@@ -119,6 +122,7 @@ async def negotiate[R](
         read_refusal=read_refusal,
         learned=learned,
         declared=declared,
+        override=override,
     )
     # Settings asked as these come back as these (closest_settings keeps the asked class).
     assert isinstance(served.wire, WireSettings)

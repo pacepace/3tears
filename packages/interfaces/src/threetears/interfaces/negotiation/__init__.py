@@ -46,6 +46,7 @@ from threetears.interfaces.negotiation.settings import (
 from threetears.interfaces.negotiation.store import (
     DeclaredFacts,
     declared_facts,
+    endpoint_provider,
     request_facts,
     set_declared_facts_source,
     shared_learned_settings,
@@ -70,6 +71,7 @@ __all__ = [
     "closest_effort",
     "closest_settings",
     "declared_facts",
+    "endpoint_provider",
     "facts_from_router_catalogue",
     "negotiate",
     "read_anthropic_refusal",

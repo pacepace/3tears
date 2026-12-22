@@ -33,6 +33,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import anthropic
+from threetears.interfaces.negotiation import endpoint_provider
 from anthropic import transform_schema
 from pydantic import PrivateAttr
 
@@ -41,10 +42,10 @@ from threetears.models.enums import ModelStatus, ModelTier, ModelType
 from threetears.models.providers._key_errors_unretried import BODY_READ_STATUS, UnretriedRule, mark_unretried
 from threetears.models.providers._langchain_anthropic_internals import SdkMiddlewareChatAnthropic
 from threetears.models.providers._name_translation_mixin import NameTranslatingChatMixin
-from threetears.models.providers._request_negotiation import NegotiatingMiddleware, endpoint_provider
+from threetears.models.providers._request_negotiation import NegotiatingMiddleware
 from threetears.models.providers._structured_output_schema import StructuredOutputSchemaError
 from threetears.models.providers.claude_cli import create_subscription_chat, is_subscription_token
-from threetears.models.request_facts import request_facts
+from threetears.models.provider_facts import request_facts
 
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel, LanguageModelInput
@@ -299,7 +300,7 @@ def create_anthropic_chat(
     sent as adaptive, the output cap lowered to the model's, a thinking
     block binding added under its beta), and answers a refusal it
     recognises with one resend per setting
-    (:mod:`threetears.models.request_facts`).
+    (:mod:`threetears.models.provider_facts`).
 
     **Output cap.** With no ``max_tokens`` from the caller,
     ``ChatAnthropic`` falls back to 4,096 for a model it has no
@@ -391,6 +392,10 @@ def create_anthropic_chat(
 # Models API publishes them (threetears.models.load_published_request_facts)
 # or as a refusal it answers (threetears.models.request_facts), never from a
 # table kept here.
+#
+# each row's max_output_tokens is the model's own cap as langchain-anthropic 1.7.5's model profile states it
+# (ChatAnthropic(model=...).profile["max_output_tokens"]); test_request_negotiation.py's
+# test_every_anthropic_row_s_cap_is_the_one_langchain_s_profile_states holds every row with a profile to it.
 #: a price per 1M tokens over this is the price per token
 _PER_MILLION = Decimal(1_000_000)
 _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
@@ -401,7 +406,7 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         model_tier=ModelTier.LARGE,
         model_status=ModelStatus.ACTIVE,
         context_window=200_000,
-        max_output_tokens=64_000,
+        max_output_tokens=128_000,
         supports_streaming=True,
         supports_tools=True,
         supports_vision=True,
@@ -418,7 +423,7 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         model_tier=ModelTier.LARGE,
         model_status=ModelStatus.ACTIVE,
         context_window=200_000,
-        max_output_tokens=64_000,
+        max_output_tokens=128_000,
         supports_streaming=True,
         supports_tools=True,
         supports_vision=True,
@@ -435,7 +440,7 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         model_tier=ModelTier.LARGE,
         model_status=ModelStatus.ACTIVE,
         context_window=200_000,
-        max_output_tokens=64_000,
+        max_output_tokens=128_000,
         supports_streaming=True,
         supports_tools=True,
         supports_vision=True,
@@ -452,7 +457,7 @@ _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
         model_tier=ModelTier.SMALL,
         model_status=ModelStatus.ACTIVE,
         context_window=200_000,
-        max_output_tokens=8_192,
+        max_output_tokens=64_000,
         supports_streaming=True,
         supports_tools=True,
         supports_vision=True,

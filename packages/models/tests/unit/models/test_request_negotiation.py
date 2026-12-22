@@ -11,6 +11,7 @@ import contextlib
 import http.server
 import json
 import socket
+import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -31,6 +32,12 @@ from threetears.evals.providers import Model
 from threetears.interfaces.negotiation import SettingFacts, SettingRefusal, shared_learned_settings
 from threetears.interfaces.negotiation import request_facts as family_request_facts
 from threetears.models import (
+    DEFAULT_FAST_MODEL,
+    ModelCapabilities,
+    ModelTier,
+    ModelType,
+    list_capabilities,
+    register_capabilities,
     CapabilityOverride,
     load_published_request_facts,
     register_capability_override,
@@ -517,3 +524,277 @@ async def test_an_openai_model_behind_a_proxy_builds_and_is_negotiated(
     assert str(provider.requests[0].url) == "http://upstream.invalid/v1/chat/completions", "it went through the proxy"
     assert refused["seed"] == 7 and "seed" not in served
     shared_learned_settings().forget("openai@upstream.invalid", model_id)
+
+
+# --- a static row decides nothing a request carries --------------------------------------------------------------
+
+#: A real static row with an output cap: the family's fast default, and an OpenRouter row whose 8,192 is a guess.
+ANTHROPIC_ROW: Final = DEFAULT_FAST_MODEL
+ROUTER_ROW: Final = "deepseek/deepseek-chat-v3-0324"
+
+
+@pytest.mark.parametrize("how", ("invoke", "ainvoke"))
+async def test_a_static_row_s_cap_never_clamps_an_explicit_one(how: str) -> None:
+    anthropic_provider = Scripted(anthropic_answer())
+    with serve_http_handler(anthropic_provider) as base_url:
+        await call(
+            create_anthropic_chat(ANTHROPIC_ROW, "k", base_url=base_url, max_retries=0, max_tokens=100_000), how, "hi"
+        )
+    router_provider = Scripted(ChatCompletionsWire().handle)
+    transport = httpx.MockTransport(router_provider)
+    sdk = openrouter.OpenRouter(
+        api_key="k", client=httpx.Client(transport=transport), async_client=httpx.AsyncClient(transport=transport)
+    )
+    await call(create_openrouter_chat(ROUTER_ROW, "k", max_retries=0, client=sdk, max_tokens=20_000), how, "hi")
+
+    assert anthropic_provider.bodies[0]["max_tokens"] == 100_000, "the row says 64,000"
+    assert router_provider.bodies[0]["max_tokens"] == 20_000, "the row says 8,192"
+
+
+def test_a_model_built_with_no_cap_takes_no_static_row_s_cap(model_id: str) -> None:
+    """A row's cap describes the model for the registry; it is not what a request is sent with."""
+    assert request_facts("anthropic", ANTHROPIC_ROW).max_output_tokens is None
+    assert request_facts("openrouter", ROUTER_ROW).max_output_tokens is None
+    register_capabilities(
+        model_id,
+        ModelCapabilities(
+            model_name=model_id,
+            provider_name="anthropic",
+            model_type=ModelType.CHAT,
+            model_tier=ModelTier.SMALL,
+            max_output_tokens=777,
+        ),
+    )
+    assert chat_anthropic(model_id).max_tokens == 4096, "LangChain's own fallback, not the row's 777"
+
+
+def test_every_anthropic_row_s_cap_is_the_one_langchain_s_profile_states() -> None:
+    """The rows' caps are copied from the authoritative profile, and held to it, so the registry never disagrees."""
+    held = 0
+    for model_name, caps in list_capabilities().items():
+        if caps.provider_name != "anthropic" or caps.max_output_tokens is None:
+            continue
+        profile = chat_anthropic(model_name).profile or {}
+        if "max_output_tokens" in profile:
+            assert caps.max_output_tokens == profile["max_output_tokens"], model_name
+            held += 1
+    assert held >= 4, "the walk read the family's rows"
+
+
+# --- the Responses API ---------------------------------------------------------------------------------------------
+
+
+def responses_answer(request: httpx.Request) -> httpx.Response:
+    """A Responses API answer as the SDK reads it: one assistant message of text."""
+    model = json.loads(request.content)["model"]
+    message = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+    }
+    answer = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1790000000,
+        "model": model,
+        "output": [message],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "status": "completed",
+        "usage": {
+            "input_tokens": 3,
+            "output_tokens": 1,
+            "total_tokens": 4,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        },
+    }
+    return httpx.Response(200, json=answer)
+
+
+@pytest.mark.parametrize("how", ("invoke", "ainvoke"))
+async def test_a_gpt_6_tool_call_lang_chain_sends_to_the_responses_api_is_negotiated(how: str) -> None:
+    model_id = f"gpt-6-{uuid4().hex[:8]}"
+    provider = Scripted(
+        openai_refusal("temperature"), openai_refusal("tool_choice", "unsupported_value"), responses_answer
+    )
+    transport = httpx.MockTransport(provider)
+    model = create_openai_chat(
+        model_id,
+        "sk-test",
+        max_retries=0,
+        temperature=0.2,
+        http_client=httpx.Client(transport=transport),
+        http_async_client=httpx.AsyncClient(transport=transport),
+    )
+    try:
+        await call(model.bind_tools([lookup], tool_choice="required"), how, "hi")
+    finally:
+        shared_learned_settings().forget("openai", model_id)
+
+    assert all(request.url.path.endswith("/responses") for request in provider.requests), "LangChain chose it"
+    first, second, served = provider.bodies
+    assert first["temperature"] == 0.2 and first["tool_choice"] == "required"
+    assert "temperature" not in second
+    assert "temperature" not in served and served["tool_choice"] == "auto"
+
+
+# --- a call out of resends keeps what it proved, on every seam ------------------------------------------------------
+
+#: Five sampling parameters, one more than a call answers.
+FIVE: Final = ("top_p", "seed", "presence_penalty", "frequency_penalty", "top_logprobs")
+
+
+def five_refusals() -> list[Callable[[httpx.Request], httpx.Response]]:
+    return [openai_refusal(name) for name in FIVE]
+
+
+def anthropic_parameter_refusal(name: str) -> Callable[[httpx.Request], httpx.Response]:
+    return refusing(f"`{name}` is not supported for this model.")
+
+
+@pytest.mark.parametrize("how", ("invoke", "ainvoke"))
+async def test_the_anthropic_route_out_of_resends_keeps_what_it_proved(model_id: str, how: str) -> None:
+    names = ("top_p", "top_k", "stop_sequences", "inference_geo", "service_tier")
+    provider = Scripted(
+        *(anthropic_parameter_refusal(name) for name in names),
+        anthropic_parameter_refusal(names[-1]),
+        anthropic_answer(),
+    )
+    settings: dict[str, Any] = {
+        "top_p": 0.5,
+        "top_k": 3,
+        "stop_sequences": ["x"],
+        "inference_geo": "us",
+        "model_kwargs": {"service_tier": "auto"},
+    }
+    with serve_http_handler(provider) as base_url:
+        model = create_anthropic_chat(model_id, "k", base_url=base_url, max_retries=0, **settings)
+        with pytest.raises(Exception, match=names[-1]):
+            await call(model, how, "hi")
+        key = f"anthropic@{httpx.URL(base_url).host}"
+        assert request_facts(key, model_id).refused_parameters == frozenset(names[:4])
+        await call(model, how, "hi")
+    shared_learned_settings().forget(key, model_id)
+
+    assert len(provider.requests) == 7, "five on the first call, two on the next"
+    assert not set(names[:4]) & set(provider.bodies[5]), "the next call starts past what the first proved"
+
+
+@pytest.mark.parametrize("how", ("invoke", "ainvoke"))
+async def test_the_openai_route_out_of_resends_keeps_what_it_proved(model_id: str, how: str) -> None:
+    provider = Scripted(*five_refusals(), openai_refusal(FIVE[-1]), ChatCompletionsWire().handle)
+    transport = httpx.MockTransport(provider)
+    model = create_openai_chat(
+        model_id,
+        "k",
+        max_retries=0,
+        top_p=0.5,
+        seed=1,
+        presence_penalty=0.1,
+        frequency_penalty=0.1,
+        top_logprobs=1,
+        http_client=httpx.Client(transport=transport),
+        http_async_client=httpx.AsyncClient(transport=transport),
+    )
+    with pytest.raises(Exception, match=FIVE[-1]):
+        await call(model, how, "hi")
+    assert request_facts("openai", model_id).refused_parameters == frozenset(FIVE[:4])
+    await call(model, how, "hi")
+
+    assert len(provider.requests) == 7
+    assert not set(FIVE[:4]) & set(provider.bodies[5])
+
+
+@pytest.mark.parametrize("how", ("invoke", "ainvoke"))
+async def test_the_openrouter_route_out_of_resends_keeps_what_it_proved(model_id: str, how: str) -> None:
+    def relayed(name: str) -> Callable[[httpx.Request], httpx.Response]:
+        upstream = {
+            "error": {"message": f"Unsupported parameter: '{name}'.", "param": name, "code": "unsupported_parameter"}
+        }
+        body = {"error": {"code": 400, "message": "Provider returned error", "metadata": {"raw": json.dumps(upstream)}}}
+        return lambda _request: httpx.Response(400, json=body)
+
+    names = ("top_p", "seed", "presence_penalty", "frequency_penalty", "repetition_penalty")
+    provider = Scripted(*(relayed(name) for name in names), relayed(names[-1]), ChatCompletionsWire().handle)
+    transport = httpx.MockTransport(provider)
+    sdk = openrouter.OpenRouter(
+        api_key="k", client=httpx.Client(transport=transport), async_client=httpx.AsyncClient(transport=transport)
+    )
+    model = create_openrouter_chat(
+        model_id,
+        "k",
+        max_retries=0,
+        client=sdk,
+        top_p=0.5,
+        seed=1,
+        presence_penalty=0.1,
+        frequency_penalty=0.1,
+        model_kwargs={"repetition_penalty": 1.1},
+    )
+    with pytest.raises(Exception, match="Provider returned error"):
+        await call(model, how, "hi")
+    assert request_facts("openrouter", model_id).refused_parameters == frozenset(names[:4])
+    await call(model, how, "hi")
+
+    assert len(provider.requests) == 7
+    assert not set(names[:4]) & set(provider.bodies[5])
+
+
+# --- a caller's own clients ------------------------------------------------------------------------------------------
+
+
+async def test_a_caller_s_client_that_carries_an_auth_of_its_own_is_sent_unnegotiated(model_id: str) -> None:
+    provider = Scripted(openai_refusal("seed"))
+    transport = httpx.MockTransport(provider)
+    model = create_openai_chat(
+        model_id,
+        "k",
+        max_retries=0,
+        seed=1,
+        http_client=httpx.Client(transport=transport, auth=("user", "secret")),
+        http_async_client=httpx.AsyncClient(transport=transport, auth=("user", "secret")),
+    )
+    with pytest.raises(Exception, match="seed"):
+        await model.ainvoke("hi")
+
+    assert len(provider.requests) == 1, "sent once, as built: the caller's auth is theirs"
+
+
+async def test_a_caller_who_passes_one_client_gets_the_other_built_and_both_negotiated(
+    direct: None, model_id: str
+) -> None:
+    provider = Scripted(openai_refusal("seed"), ChatCompletionsWire().handle)
+    with serve_http_handler(provider) as base_url:
+        model = create_openai_chat(
+            model_id,
+            "k",
+            base_url=f"{base_url}/v1",
+            max_retries=0,
+            seed=1,
+            http_client=httpx.Client(transport=httpx.MockTransport(lambda _request: httpx.Response(500))),
+        )
+        await model.ainvoke("hi")
+
+    refused, served = provider.bodies
+    assert refused["seed"] == 1 and "seed" not in served
+
+
+#: A host registers its own source, then imports threetears.models, whose source answers over it.
+_HOST_SOURCE_PROBE = (
+    "from threetears.interfaces.negotiation import DeclaredFacts, SettingFacts, set_declared_facts_source\n"
+    "set_declared_facts_source(lambda provider, model: DeclaredFacts(published=SettingFacts(forced_tool_choice=False)))\n"
+    "import threetears.models\n"
+    "from threetears.models import request_facts\n"
+    "assert request_facts('anthropic', 'host-declared-m').forced_tool_choice is False, 'the host source still answers'\n"
+)
+
+
+def test_a_source_a_host_registered_before_importing_models_still_answers() -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", _HOST_SOURCE_PROBE], capture_output=True, text=True, check=False, timeout=120
+    )
+    assert result.returncode == 0, result.stderr

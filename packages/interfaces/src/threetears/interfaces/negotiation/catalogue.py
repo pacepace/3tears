@@ -47,8 +47,12 @@ def facts_from_router_catalogue(supported_parameters: Collection[str] | None) ->
     these as ``declared`` to
     :func:`~threetears.interfaces.negotiation.negotiate`, under its own registry's facts (:meth:`SettingFacts.over`).
 
-    Read the catalogue once, at a point the caller chooses (at boot, or at the first call), and keep it: facts that change mid-run because another client happened to fetch the catalogue
-    make two calls of one run sent differently for no reason the run records.
+    When the catalogue is read is the caller's choice, and the family's two readers choose differently: the evals
+    client reads it once per ``Catalogue`` and keeps those rows for the catalogue's life, while
+    ``threetears.models.load_published_request_facts("openrouter")`` reads it when the host calls it (at startup and
+    daily) into the process's published layer, which every call, the evals client's included, reads afresh through
+    :func:`~threetears.interfaces.negotiation.request_facts`. So a refresh applies from the next call, and each
+    completion records the settings it sent.
 
     :param supported_parameters: The model's ``supported_parameters`` as the catalogue lists them, or ``None`` when the
         catalogue was not read, does not list the model, or lists it without them.

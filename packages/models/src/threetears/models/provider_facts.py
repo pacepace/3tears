@@ -15,12 +15,15 @@ the same function through :mod:`threetears.interfaces.negotiation`). Highest fir
   types, effort words, structured outputs, and the output cap its ``max_tokens`` field states) into the capability
   registry's published layer, and OpenRouter's model list (``supported_parameters``,
   ``top_provider.max_completion_tokens``) as what no endpoint takes. A host calls it at startup and daily.
-* **The static registry row**, which states no request setting (only an output cap, where one is recorded).
+
+A static registry row decides nothing a request carries, its ``max_output_tokens`` included: it describes a model
+for whoever reads the registry (prices, windows), and a cap typed into it by hand would clamp real requests.
 
 This module registers itself as the interfaces store's declared source on import
-(:func:`threetears.interfaces.negotiation.set_declared_facts_source`). The registry layers answer only for the
-provider a row names, under its plain key: an endpoint of the same shape elsewhere (``anthropic@<host>``,
-``openai@<host>``) is told only what its own refusals taught.
+(:func:`threetears.interfaces.negotiation.set_declared_facts_source`), over the source registered before it, which
+still answers where this one declares nothing. The registry layers answer only for the provider a row names, under
+its plain key: an endpoint of the same shape elsewhere (``anthropic@<host>``, ``openai@<host>``) is told only what its
+own refusals taught.
 """
 
 from __future__ import annotations
@@ -48,7 +51,6 @@ from threetears.models.anthropic_capabilities import (
 )
 from threetears.models.capabilities import (
     CapabilityOverride,
-    ModelCapabilities,
     get_capability_override,
     get_published_capabilities,
     get_registered_capabilities,
@@ -76,12 +78,12 @@ _ROUTER_LOCK = threading.Lock()
 _ROUTER_PUBLISHED: Mapping[str, SettingFacts] = MappingProxyType({})
 
 
-def _facts_of(capabilities: ModelCapabilities | CapabilityOverride, *, set_only: bool) -> SettingFacts:
-    """The request-settings facts of a registry entry, or of the fields an override or a published layer set.
+def _facts_of(capabilities: CapabilityOverride) -> SettingFacts:
+    """The request-settings facts of the fields an override or a published layer set.
 
     The one conversion of capability fields into request facts.
     """
-    fields = capabilities.model_dump(exclude_unset=set_only)
+    fields = capabilities.model_dump(exclude_unset=True)
     efforts = fields.get("reasoning_efforts")
     return SettingFacts(
         accepts_temperature=fields.get("accepts_temperature"),
@@ -95,8 +97,9 @@ def _facts_of(capabilities: ModelCapabilities | CapabilityOverride, *, set_only:
 
 
 def _declared(provider: str, model: str) -> DeclaredFacts:
-    """What was declared of ``model`` on ``provider``: the registry's layers where they answer for it, and
-    OpenRouter's model list for ``openrouter``.
+    """What was declared of ``model`` on ``provider``: the registry's published layer and a deployment's override
+    where they answer for it, OpenRouter's model list for ``openrouter``, and below them what the source registered
+    before this one declares. Never the static row.
 
     :param provider: The provider key.
     :ptype provider: str
@@ -108,27 +111,28 @@ def _declared(provider: str, model: str) -> DeclaredFacts:
     published = SettingFacts()
     override = SettingFacts()
     static = get_registered_capabilities(model)
-    # A row answers only for the provider it names, under that provider's plain key; a model no row names is answered
-    # for any plain key (an id names its provider's model), never for another endpoint (`<provider>@<host>`).
+    # The registry answers only for the provider a row names, under that provider's plain key; a model no row names is
+    # answered for any plain key (an id names its provider's model), never for another endpoint (`<provider>@<host>`).
+    # The row itself only says whose model it is: its facts decide nothing a request carries.
     answers = "@" not in provider and (static is None or static.provider_name in (None, provider))
     if answers:
-        if static is not None:
-            published = _facts_of(static, set_only=False)
         registry_published = get_published_capabilities(model)
         if registry_published is not None:
-            published = _facts_of(registry_published, set_only=True).over(published)
+            published = _facts_of(registry_published).over(published)
         registered_override = get_capability_override(model)
         if registered_override is not None:
-            override = _facts_of(registered_override, set_only=True)
+            override = _facts_of(registered_override)
     if provider == "openrouter":
         with _ROUTER_LOCK:
             listed = _ROUTER_PUBLISHED.get(model)
         if listed is not None:
             published = listed.over(published)
-    return DeclaredFacts(override=override, published=published)
+    before = _BEFORE(provider, model)
+    return DeclaredFacts(override=override.over(before.override), published=published.over(before.published))
 
 
-set_declared_facts_source(_declared)
+#: The source registered before this module's, which still answers where this one declares nothing.
+_BEFORE: Final = set_declared_facts_source(_declared)
 
 
 def log_prepared_body(provider: str, model: str, prepared: PreparedBody, *, resent: bool) -> None:

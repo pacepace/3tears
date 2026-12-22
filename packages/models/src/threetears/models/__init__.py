@@ -40,7 +40,7 @@ from threetears.models.anthropic_capabilities import (
     load_all_anthropic_capabilities,
     load_anthropic_capabilities,
 )
-from threetears.models.request_facts import (
+from threetears.models.provider_facts import (
     load_published_request_facts,
     request_facts,
 )

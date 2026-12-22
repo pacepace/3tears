@@ -56,7 +56,7 @@ __all__ = ["BodyNegotiation", "PreparedBody"]
 #: The keys that hold a body's output cap, per family.
 _CAP_KEYS: Final[Mapping[ProviderFamily, tuple[str, ...]]] = {
     "anthropic": ("max_tokens",),
-    "openai": ("max_tokens", "max_completion_tokens"),
+    "openai": ("max_tokens", "max_completion_tokens", "max_output_tokens"),
     "router": ("max_tokens", "max_completion_tokens"),
 }
 
@@ -256,7 +256,8 @@ def _openai_shaped(
     facts: SettingFacts,
     notes: list[str],
 ) -> None:
-    """Apply the effort, format, enforcement and replay rules to an OpenAI-shaped (OpenAI or router) body, in place."""
+    """Apply the effort, format, enforcement and replay rules to an OpenAI-shaped body, in place: OpenAI's chat
+    completions, its Responses API (``reasoning.effort``, ``text.format``, ``max_output_tokens``), or a router's."""
     word = body.get("reasoning_effort")
     if isinstance(word, str):
         sent = closest_effort(word, facts, family)
@@ -270,7 +271,7 @@ def _openai_shaped(
             )
     reasoning = _mapping(body.get("reasoning"))
     if reasoning is not None:
-        _router_reasoning(body, reasoning, facts, notes)
+        _reasoning_object(family, body, reasoning, facts, notes)
     response_format = _mapping(body.get("response_format"))
     schema = _mapping(response_format.get("json_schema")) if response_format is not None else None
     if (
@@ -280,6 +281,17 @@ def _openai_shaped(
         and facts.structured_output is False
     ):
         body["response_format"] = {**response_format, "json_schema": {**schema, "strict": False}}
+        notes.append("the reply schema sent unenforced: the model takes no strict schema")
+    text = _mapping(body.get("text"))
+    text_format = _mapping(text.get("format")) if text is not None else None
+    if (
+        text is not None
+        and text_format is not None
+        and text_format.get("type") == "json_schema"
+        and text_format.get("strict") is True
+        and facts.structured_output is False
+    ):
+        body["text"] = {**text, "format": {**text_format, "strict": False}}
         notes.append("the reply schema sent unenforced: the model takes no strict schema")
     provider = _mapping(body.get("provider"))
     if (
@@ -298,17 +310,19 @@ def _openai_shaped(
         _drop_replayed_reasoning(body, notes)
 
 
-def _router_reasoning(
+def _reasoning_object(
+    family: ProviderFamily,
     body: dict[str, Any],  # Any: a JSON body
     reasoning: Mapping[str, Any],  # Any: JSON
     facts: SettingFacts,
     notes: list[str],
 ) -> None:
-    """Apply the effort and budget rules to a router body's ``reasoning`` object, in place."""
+    """Apply the effort and budget rules to a body's ``reasoning`` object (a router's, or OpenAI's Responses API's),
+    in place, the effort word from the family's own vocabulary."""
     rest = dict(reasoning)
     word = rest.get("effort")
     if isinstance(word, str):
-        sent = closest_effort(word, facts, "router")
+        sent = closest_effort(word, facts, family)
         if sent != word:
             if sent is None:
                 del rest["effort"]
@@ -491,6 +505,12 @@ class BodyNegotiation:
     def answer(self, status: int, error: object) -> PreparedBody | None:
         """The body to send after the provider answered ``status`` with ``error``, or ``None`` to raise its error.
 
+        When the answer is ``None`` for a refusal of a setting the call has not answered (the call hit
+        :data:`~threetears.interfaces.negotiation.MAX_RESENDS`, or the refused setting was not in the body), what the
+        call's earlier resends proved is kept before the error is raised: the provider refused something else once each
+        of them was gone, so the next call starts past them. A setting refused again after it was dropped proves
+        nothing, and nothing is kept.
+
         :param status: The HTTP status.
         :ptype status: int
         :param error: The error body, parsed or as text or bytes.
@@ -505,21 +525,26 @@ class BodyNegotiation:
             reasons=_reasons(self._family, sent.body),
             effort_word=_carries_effort_word(self._family, sent.body),
         )
-        step = self._answering.answer(self._read(status, error), carried)
-        if step is None:
+        read = self._read(status, error)
+        step = self._answering.answer(read, carried)
+        candidate = None if step is None else _prepare_body(self._family, self._original, self._facts(step[1].refusals))
+        if step is None or candidate is None or (candidate.body == sent.body and candidate.betas == sent.betas):
+            # Nothing closer to send. A refusal of another setting still proves the earlier resends' lessons.
+            self._keep(self._answering.proved_before(read))
             return None
-        candidate = _prepare_body(self._family, self._original, self._facts(step[1].refusals))
-        if candidate.body == sent.body and candidate.betas == sent.betas:
-            return None  # the body did not carry what was refused: nothing closer to send
         self._answering = step[1]
         self._sent = candidate
         return candidate
 
     def served(self) -> None:
         """Keep what the served body proved (:meth:`Answering.proved`), never enforcement."""
-        proved = self._answering.proved()
+        self._keep(self._answering.proved())
+
+    def _keep(self, proved: tuple[SettingRefusal, ...]) -> None:
         if not proved:
             return
         sent = self._sent
         said = "; ".join(sent.notes) if sent is not None and sent.notes else "the body as asked"
-        self._learned.learn(self._key, self._model, proved, declared=self._declared, sent=f"a body with {said}")
+        # What a refusal contradicts is the override as much as the published facts: both are declarations.
+        declared = self._override.over(self._declared)
+        self._learned.learn(self._key, self._model, proved, declared=declared, sent=f"a body with {said}")

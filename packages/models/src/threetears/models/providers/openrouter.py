@@ -78,7 +78,7 @@ from threetears.interfaces.negotiation import BodyNegotiation
 from threetears.models.providers._name_translation_mixin import NameTranslatingChatMixin
 from threetears.models.providers._request_negotiation import negotiation_for
 from threetears.models.providers._structured_output_schema import ensure_valid_json_schema
-from threetears.models.request_facts import log_prepared_body
+from threetears.models.provider_facts import log_prepared_body
 
 # The SDK classes the two declare_* functions below extend. Guarded rather than imported bare: a
 # release that moves one must fail the call that needs it, by name, not every import of the package.
@@ -495,7 +495,7 @@ class _ReplyObservingChat:
     The slot is read once, when LangChain calls ``send`` / ``send_async``, and bound to what that
     send returns; a send with no slot (a call path that does not go through the model's own
     generate or stream) is not observed. Every call goes through the request negotiation
-    (:mod:`threetears.models.request_facts`): the keyword arguments ARE the request body, so a
+    (:mod:`threetears.models.provider_facts`): the keyword arguments ARE the request body, so a
     refused parameter is dropped, a forced ``tool_choice`` sent as ``auto``, and so on, and an
     upstream refusal OpenRouter relays (or its own 404 under ``require_parameters``) is answered
     with one resend per setting. The SDK raises a refusal before it returns a stream, so a

@@ -18,16 +18,15 @@ OpenRouter's SDK takes the body as keyword arguments, so its hook is the model's
 of one is as safe as any. A refused request generated nothing, so a resend is not a hidden retry.
 
 Each endpoint keeps its own facts: a model is keyed under its provider's plain name on the provider's own API, and
-under ``<provider>@<host>`` anywhere else (:func:`endpoint_provider`), so a gateway's refusal never rewrites what is
-sent to the provider, nor the reverse.
+under ``<provider>@<host>`` anywhere else (:func:`threetears.interfaces.negotiation.endpoint_provider`), so a
+gateway's refusal never rewrites what is sent to the provider, nor the reverse.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator, Generator, Mapping
-from typing import Any
-from urllib.parse import urlsplit
+from typing import Any, Final
 
 import anthropic
 import httpx
@@ -37,36 +36,19 @@ from threetears.interfaces.negotiation import (
     PreparedBody,
     ProviderFamily,
     declared_facts,
+    endpoint_provider,
     shared_learned_settings,
 )
 from threetears.models.providers._langchain_openai_internals import SdkAuth
-from threetears.models.request_facts import log_prepared_body
+from threetears.models.provider_facts import log_prepared_body
 
-__all__ = ["LegacyNegotiatingAuth", "NegotiatingAuth", "NegotiatingMiddleware", "endpoint_provider", "negotiation_for"]
+__all__ = ["LegacyNegotiatingAuth", "NegotiatingAuth", "NegotiatingMiddleware", "negotiation_for"]
 
 #: The statuses a refusal of a setting comes back with: a 400, and a router's "no endpoint" 404.
 _REFUSED = frozenset({400, 404})
 
 #: The header Anthropic reads its betas from.
 _BETA_HEADER = "anthropic-beta"
-
-#: Each provider's own API host, whose models are keyed under the provider's plain name.
-_HOMES = {"anthropic": "api.anthropic.com", "openai": "api.openai.com"}
-
-
-def endpoint_provider(provider: str, url: str | None) -> str:
-    """The key an endpoint's facts are kept under: ``provider`` on the provider's own API (or with no URL, which is
-    the SDK's default), else ``<provider>@<host>``.
-
-    :param provider: ``anthropic`` or ``openai``
-    :ptype provider: str
-    :param url: the endpoint's base URL or a request's URL, or ``None``
-    :ptype url: str | None
-    :return: the key
-    :rtype: str
-    """
-    host = urlsplit(url).hostname if url else None
-    return provider if host in (None, _HOMES.get(provider)) else f"{provider}@{host}"
 
 
 def negotiation_for(family: ProviderFamily, provider: str, body: object) -> BodyNegotiation | None:
@@ -118,7 +100,8 @@ class NegotiatingMiddleware(anthropic.Middleware):
     One instance reaches a model's sync and async clients, so it implements both hooks. A request that is not a
     Messages API call (a token count, a model read) passes through untouched.
 
-    :ivar provider: The key the endpoint's facts are kept under (:func:`endpoint_provider`).
+    :ivar provider: The key the endpoint's facts are kept under
+        (:func:`threetears.interfaces.negotiation.endpoint_provider`).
     """
 
     def __init__(self, provider: str) -> None:
@@ -201,9 +184,14 @@ class NegotiatingMiddleware(anthropic.Middleware):
             prepared = resend
 
 
+#: The OpenAI request paths the negotiation reads: chat completions, and the Responses API, which LangChain sends
+#: a model to by itself (a ``gpt-6`` model with tools, ``reasoning=``, built-in tools and the rest).
+_NEGOTIATED_PATHS: Final = ("/chat/completions", "/responses")
+
+
 def _chat_body(request: Any) -> dict[str, Any] | None:  # noqa: ANN401 -- an httpx or httpx2 request; Any: JSON
-    """A chat completions request's JSON body, or ``None`` for any other request."""
-    if request.method.upper() != "POST" or not request.url.path.endswith("/chat/completions"):
+    """A chat completions or Responses API request's JSON body, or ``None`` for any other request."""
+    if request.method.upper() != "POST" or not request.url.path.endswith(_NEGOTIATED_PATHS):
         return None
     try:
         body = json.loads(request.content)
@@ -282,8 +270,8 @@ async def _async_flow(request: Any) -> AsyncGenerator[Any, Any]:  # noqa: ANN401
 
 
 class NegotiatingAuth(SdkAuth):  # type: ignore[misc]  # the base is the SDK's httpx library's, chosen at import
-    """The auth flow, on the ``httpx`` library the OpenAI SDK speaks, that sends each chat completions request as
-    the model takes it.
+    """The auth flow, on the ``httpx`` library the OpenAI SDK speaks, that sends each chat completions and Responses
+    API request as the model takes it.
 
     It authenticates nothing: the SDK sends its key as a header. It reads a refused response's body (a 400, or a
     router's 404) and nothing else, so a streamed answer is never read here. The endpoint is read off each request,

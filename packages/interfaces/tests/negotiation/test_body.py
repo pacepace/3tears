@@ -8,7 +8,8 @@ the refusal alone.
 from __future__ import annotations
 
 import json
-from typing import Any, Final
+import logging
+from typing import Any, Final, get_args
 
 import pytest
 
@@ -18,9 +19,12 @@ from threetears.interfaces.negotiation import (
     LearnedSettings,
     PreparedBody,
     ProviderFamily,
+    RefusedSetting,
+    SettingRefusal,
     SettingFacts,
     WireSettings,
     negotiate,
+    read_openai_refusal,
     read_router_refusal,
 )
 
@@ -413,3 +417,232 @@ async def test_one_refusal_sequence_teaches_the_settings_loop_and_the_body_seam_
 
     assert settings_store.facts("router", "m") == body_store.facts("router", "m")
     assert body_store.facts("router", "m") != SettingFacts(), "the sequence taught something"
+
+
+# --- the Responses API's body ----------------------------------------------------------------------------------
+
+
+def test_a_responses_body_is_negotiated_as_a_chat_completions_one() -> None:
+    """OpenAI's Responses API names its settings its own way; the same facts reach each."""
+    body = {
+        "model": "m",
+        "input": [],
+        "max_output_tokens": 64000,
+        "temperature": 0.3,
+        "top_p": 0.9,
+        "reasoning": {"effort": "max"},
+        "text": {"format": {"type": "json_schema", "name": "r", "schema": {}, "strict": True}},
+        "tool_choice": "required",
+        "tools": [{"type": "function", "name": "t", "parameters": {}}],
+    }
+    facts = SettingFacts(
+        max_output_tokens=32000,
+        accepts_temperature=False,
+        refused_parameters=frozenset({"top_p"}),
+        structured_output=False,
+        forced_tool_choice=False,
+    )
+
+    sent = prepare_body("openai", body, facts).body
+
+    assert sent["max_output_tokens"] == 32000
+    assert "temperature" not in sent and "top_p" not in sent
+    assert sent["reasoning"] == {"effort": "xhigh"}, "OpenAI's own words: no max"
+    assert sent["text"]["format"]["strict"] is False
+    assert sent["tool_choice"] == "auto"
+    assert sent["input"] == [] and sent["tools"] == body["tools"]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            {"param": "reasoning.effort", "code": "unsupported_value", "message": "Unsupported value: 'max'."},
+            "effort_word",
+        ),
+        (
+            {
+                "param": "text.format",
+                "code": "unsupported_parameter",
+                "message": "Unsupported parameter: 'text.format'.",
+            },
+            "format",
+        ),
+        (
+            {
+                "param": "temperature",
+                "code": "unsupported_parameter",
+                "message": "Unsupported parameter: 'temperature'.",
+            },
+            "temperature",
+        ),
+        (
+            {
+                "param": "max_output_tokens",
+                "code": "invalid_value",
+                "message": "max_output_tokens is too large. This model supports at most 32000 output tokens.",
+            },
+            "max_tokens",
+        ),
+    ],
+)
+def test_the_responses_api_s_refusals_are_read_off_its_own_parameter_names(
+    error: dict[str, str], expected: str
+) -> None:
+    """The SDK reads one ``{"error": {...}}`` envelope for every path; the Responses API names its own params."""
+    refusal = read_openai_refusal(400, {"error": {"type": "invalid_request_error", **error}})
+
+    assert refusal is not None and refusal.setting == expected
+
+
+# --- what a refused call keeps, and how a lesson is logged -----------------------------------------------------
+
+
+def test_a_call_that_reaches_max_resends_keeps_what_its_resends_proved() -> None:
+    names = ("top_p", "top_k", "seed", "min_p", "presence_penalty", "frequency_penalty")
+    body: dict[str, Any] = {"model": "m", "messages": [], **dict.fromkeys(names, 1)}
+    learned = LearnedSettings()
+
+    def refused(name: str) -> dict[str, Any]:
+        return {
+            "error": {"message": f"Unsupported parameter: '{name}'.", "param": name, "code": "unsupported_parameter"}
+        }
+
+    first = BodyNegotiation("openai", "m", body, learned=learned)
+    first.first()
+    for name in names[:MAX_RESENDS]:
+        assert first.answer(400, refused(name)) is not None
+    assert first.answer(400, refused(names[MAX_RESENDS])) is None, "the call is out of resends"
+
+    assert learned.facts("openai", "m").refused_parameters == frozenset(names[:MAX_RESENDS])
+    following = BodyNegotiation("openai", "m", body, learned=learned).first()
+    assert set(following.body) == {"model", "messages", *names[MAX_RESENDS:]}, "the next call starts past them"
+
+
+def test_an_unread_failure_after_resends_teaches_nothing() -> None:
+    """Only a refusal the reader recognised proves the earlier resends; any other failure leaves the store as it was."""
+    body: dict[str, Any] = {"model": "m", "messages": [], "top_p": 1}
+    learned = LearnedSettings()
+    negotiation = BodyNegotiation("openai", "m", body, learned=learned)
+    negotiation.first()
+    refusal = {"error": {"message": "no", "param": "top_p", "code": "unsupported_parameter"}}
+    assert negotiation.answer(400, refusal) is not None
+
+    assert negotiation.answer(400, {"error": {"message": "something else"}}) is None
+    assert learned.facts("openai", "m") == SettingFacts()
+
+
+@pytest.mark.parametrize(
+    ("declared", "override", "level"),
+    [
+        (SettingFacts(), SettingFacts(), logging.INFO),
+        (SettingFacts(reasoning_disable=True), SettingFacts(), logging.WARNING),
+        (SettingFacts(), SettingFacts(reasoning_disable=True), logging.WARNING),
+    ],
+    ids=["nothing-declared", "published-contradicted", "override-contradicted"],
+)
+def test_a_lesson_logs_at_info_unless_it_contradicts_a_declaration(
+    caplog: pytest.LogCaptureFixture, declared: SettingFacts, override: SettingFacts, level: int
+) -> None:
+    learned = LearnedSettings()
+    negotiation = BodyNegotiation("anthropic", "m", TOOL_TURN, learned=learned, declared=declared, override=override)
+    negotiation.first()
+    with caplog.at_level(logging.INFO, logger="threetears.interfaces.negotiation.loop"):
+        assert negotiation.answer(400, refused(DISABLED)) is not None
+        negotiation.served()
+
+    records = [r for r in caplog.records if r.name == "threetears.interfaces.negotiation.loop"]
+    assert [r.levelno for r in records] == [level]
+
+
+@pytest.mark.parametrize("setting", get_args(RefusedSetting))
+def test_every_refused_setting_teaches_and_is_named_its_own_way(setting: Any) -> None:
+    """Each setting has its own answer in every dispatch: a setting added and missed in one fails here."""
+    refusal = SettingRefusal(setting, "m", word="high", parameter="top_k", behavior="drop_block", limit=10)
+
+    taught = refusal.teach(SettingFacts(max_output_tokens=100))
+    learned = LearnedSettings()
+    learned.learn("p", "m", [refusal], declared=SettingFacts(), sent="the body")
+
+    assert isinstance(refusal.label, str) and refusal.label
+    if setting == "enforcement":
+        assert taught == SettingFacts(max_output_tokens=100, enforcement=False)
+        assert learned.facts("p", "m") == SettingFacts(), "never learned"
+    else:
+        assert taught != SettingFacts(max_output_tokens=100), "it teaches something"
+        assert learned.facts("p", "m") == refusal.teach(SettingFacts())
+    others = [other for other in get_args(RefusedSetting) if other != setting]
+    assert all(SettingRefusal(other, "m").label != SettingRefusal(setting, "m").label for other in others)
+
+
+async def test_the_settings_loop_keeps_what_a_call_proved_before_a_refusal_it_cannot_answer() -> None:
+    """A temperature answered, then a refusal the request did not carry: the call raises, the temperature is kept."""
+    learned = LearnedSettings()
+    temperature = {"error": {"message": "no", "param": "temperature", "code": "unsupported_parameter"}}
+    forced = {"error": {"message": "no", "param": "tool_choice", "code": "unsupported_value"}}
+    scripted: list[object] = [temperature, forced]
+
+    async def send(wire: WireSettings, facts: SettingFacts) -> str:
+        raise Refused(400, scripted.pop(0))
+
+    with pytest.raises(Refused):
+        await negotiate(
+            WireSettings(max_tokens=100, temperature=0.4),
+            provider_family="openai",
+            model="m",
+            send=send,
+            read_refusal=lambda exc: read_openai_refusal(exc.status, exc.body) if isinstance(exc, Refused) else None,
+            learned=learned,
+        )
+
+    assert learned.facts("openai", "m").accepts_temperature is False
+
+
+def test_a_setting_refused_again_after_it_was_dropped_proves_nothing() -> None:
+    """The provider refused the dropped parameter again: its first refusal was misread, so nothing is kept."""
+    body: dict[str, Any] = {"model": "m", "messages": [], "top_p": 1}
+    learned = LearnedSettings()
+    refusal = {"error": {"message": "no", "param": "top_p", "code": "unsupported_parameter"}}
+    negotiation = BodyNegotiation("openai", "m", body, learned=learned)
+    negotiation.first()
+    assert negotiation.answer(400, refusal) is not None
+
+    assert negotiation.answer(400, refusal) is None
+    assert learned.facts("openai", "m") == SettingFacts()
+
+
+async def test_an_override_wins_over_a_lesson_in_the_settings_loop_and_its_contradiction_logs_at_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A deployment says the model takes a temperature; the provider refuses one. The refusal is learned at WARNING,
+    as the override's error, and the next call still sends the temperature: the override has the last word."""
+    learned = LearnedSettings()
+    sent: list[float | None] = []
+    refusal = {"error": {"message": "no", "param": "temperature", "code": "unsupported_parameter"}}
+
+    async def send(wire: WireSettings, facts: SettingFacts) -> str:
+        sent.append(wire.temperature)
+        if len(sent) == 1:
+            raise Refused(400, refusal)
+        return "served"
+
+    async def call() -> None:
+        await negotiate(
+            WireSettings(max_tokens=100, temperature=0.4),
+            provider_family="openai",
+            model="m",
+            send=send,
+            read_refusal=lambda exc: read_openai_refusal(exc.status, exc.body) if isinstance(exc, Refused) else None,
+            learned=learned,
+            override=SettingFacts(accepts_temperature=True),
+        )
+
+    with caplog.at_level(logging.INFO, logger="threetears.interfaces.negotiation.loop"):
+        await call()
+    assert learned.facts("openai", "m").accepts_temperature is False, "the lesson is kept"
+    assert [r.levelno for r in caplog.records if r.name == "threetears.interfaces.negotiation.loop"] == [
+        logging.WARNING
+    ]
+
+    await call()
+    assert sent == [0.4, None, 0.4], "the next call sends the temperature the override says the model takes"
