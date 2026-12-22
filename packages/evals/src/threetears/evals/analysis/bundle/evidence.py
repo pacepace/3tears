@@ -737,7 +737,8 @@ _RATING_NOT: Final[Mapping[str, str]] = {
         "a copy of what was rated, for a judge case to be frozen from: which output and criterion it was is the "
         "label key's two fingerprints, which are evidence, and no reading of a bundle reads the copy"
     ),
-    "source": "where the person gave it: provenance of the relay, not what they gave",
+    "source": "where it was given: provenance, not what was given; a model's blind read is in the rating's id",
+    "served_model": "which model served a blind read's answer: in the rating's id, and no reading of a bundle reads it",
     "collected_by": "who relayed it: provenance of the relay, not what they gave",
     "rated_at": "when it was given; a rating given again replaces the one it restates",
     "confirmed_draft": (

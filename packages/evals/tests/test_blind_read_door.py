@@ -28,6 +28,7 @@ Pinned here, each as the refusal it is and not only as a happy path:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from dataclasses import replace
 from typing import Any, Literal
@@ -48,8 +49,15 @@ from threetears.evals.ops.blind_reads import (
     keep_review,
 )
 from threetears.evals.ops.host import OpsHost
-from threetears.evals.ops.jobs import JobsStarted
-from threetears.evals.schema import CalibrationRating, JudgedArtifact, JudgeEvidence, RubricDim, label_key_of
+from threetears.evals.ops.jobs import JobsStarted, job_cancel
+from threetears.evals.schema import (
+    CalibrationRating,
+    DocumentStore,
+    JudgedArtifact,
+    JudgeEvidence,
+    RubricDim,
+    label_key_of,
+)
 from threetears.evals.schema.blind_read import (
     BlindAgreement,
     BlindAnswer,
@@ -62,6 +70,7 @@ from threetears.evals.schema.blind_read import (
     BlindVerdictTable,
 )
 from threetears.evals.quick.blind import blind_read_html
+from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.sheet_conformance_support import SheetConformanceFailure, check_sheet_renderer
 from packages.evals.tests.factories import make_eval_trace, make_rubric_dim
 from packages.evals.tests.fixtured_client import FixturedClient
@@ -100,13 +109,15 @@ def _with(host: OpsHost, **changes: Any) -> OpsHost:
     return replace(host, launch=replace(launch, eval_host=replace(launch.eval_host, **changes)))
 
 
-def _world(*, reviewer_reply: str | None = None) -> tuple[OpsHost, OpsFixture, list[FixturedClient]]:
+def _world(
+    *, reviewer_reply: str | None = None, store: DocumentStore | None = None
+) -> tuple[OpsHost, OpsFixture, list[FixturedClient]]:
     """The toy corpus campaign made readable blind: its results judged with label keys and stored evidence, its
     criterion catalogued, its first arm the control; a host attesting :data:`CALLER` for anyone.
 
     ``reviewer_reply`` is what every model call answers, where a test reads with a model.
     """
-    fixture = off_loop(ops_fixture)
+    fixture = off_loop(ops_fixture, store=store)
     eval_host = fixture.host.eval_host
     storage = eval_host.storage
     off_loop(storage.save_rubric_dim, make_rubric_dim(scope_id=TOYHOST_SCOPE, key=DIM.name, dim=DIM))
@@ -261,6 +272,109 @@ async def test_the_draw_takes_no_seed_and_a_second_draw_over_the_same_outputs_ta
     assert one is not None and two is not None
     assert one.draw.population_digest == two.draw.population_digest
     assert [item.case_id for item in one.items] != [item.case_id for item in two.items]
+
+
+async def test_a_stored_read_s_seed_is_reproduced_from_what_it_states() -> None:
+    """The recipe is a contract: a seed derived any other way could not draw a stored read's order again."""
+    host, fixture, _ = _world()
+    for expected_earlier in (0, 1):
+        line = await _pair_read(host, fixture)
+        read, _ = _stored(host, line["read_id"])
+        arms = "|".join(sorted(f"{arm.role}:{arm.key}" for arm in read.arms))
+        said = f"blind-read-seed|{read.draw.population_digest}|{arms}|{line['earlier_reads']}"
+        assert line["earlier_reads"] == expected_earlier
+        assert read.draw.seed == int(hashlib.sha256(said.encode()).hexdigest()[:15], 16)
+
+
+def _counted_scope_reads(host: OpsHost, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each read of every blind read in the scope, as it is made."""
+    storage = host.eval_host.storage
+    query = storage.query_blind_reads
+    made: list[str] = []
+
+    def counted(scope_id: str, **asked: Any) -> list[BlindRead]:
+        made.append(scope_id)
+        return query(scope_id, **asked)
+
+    monkeypatch.setattr(storage, "query_blind_reads", counted)
+    return made
+
+
+async def test_answering_reading_reviewing_and_closing_a_read_load_no_other_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, fixture, _ = _world(reviewer_reply=_reply())
+    await _call(host, "blind_read_create", run_ids=[fixture.campaign.run_ids[0]])
+    created = await _call(host, "blind_read_create", run_ids=[fixture.campaign.run_ids[0]], reviewer=REVIEWER)
+    read, _ = _stored(host, created.structured["read_id"])
+    scope_reads = _counted_scope_reads(host, monkeypatch)
+
+    answered = await _call(
+        host, "blind_read_answer", read_id=read.id, item=read.items[0].item, person=PERSON, skip=True
+    )
+    got = await _call(host, "blind_read_get", read_id=read.id)
+    started = await _call(host, "blind_read_review", read_id=read.id)
+    reviewed = await settled(host, started.structured["jobs"][0]["job_id"])
+    closed = await _call(host, "blind_read_close", read_id=read.id)
+
+    assert reviewed.result is not None
+    lines = [answered.structured, got.structured, reviewed.result, closed.structured]
+    assert [line["earlier_reads"] for line in lines] == [1, 1, 1, 1], "each still says how many came before"
+    assert scope_reads == []
+
+
+async def test_a_read_stored_with_no_count_of_earlier_reads_still_says_how_many_came_before() -> None:
+    host, fixture, _ = _world()
+    first = await _pair_read(host, fixture)
+    second = await _pair_read(host, fixture)
+    for line in (first, second):
+        read, etag = _stored(host, line["read_id"])
+        document = read.to_dict()
+        assert document.pop("earlier_reads") == line["earlier_reads"], "the control: a new read stores its count"
+        older = BlindRead.from_dict(document)
+        assert "earlier_reads" not in older.to_dict(), "one stored without it is written back without it"
+        off_loop(host.eval_host.storage.save_blind_read, older, if_match=etag)
+
+    got = [(await _call(host, "blind_read_get", read_id=line["read_id"])).structured for line in (first, second)]
+    listed = (await _call(host, "blind_reads_list")).structured["reads"]
+
+    assert [line["earlier_reads"] for line in got] == [0, 1]
+    said = {line["read_id"]: line["earlier_reads"] for line in listed}
+    assert (said[first["read_id"]], said[second["read_id"]]) == (0, 1)
+
+
+async def test_the_listing_is_read_a_page_at_a_time_and_loads_only_the_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    host, fixture, _ = _world()
+    of_campaign = [(await _pair_read(host, fixture))["read_id"] for _ in range(3)]
+    of_runs = await _call(host, "blind_read_create", run_ids=[fixture.campaign.run_ids[0]])
+    every = [read.id for read in off_loop(host.eval_host.storage.query_blind_reads, TOYHOST_SCOPE)]
+    scope_reads = _counted_scope_reads(host, monkeypatch)
+
+    walked: list[list[str]] = []
+    asked: dict[str, Any] = {"limit": 2}
+    while True:
+        page = await _call(host, "blind_reads_list", **asked)
+        assert not page.is_error, page.text
+        walked.append([line["read_id"] for line in page.structured["reads"]])
+        if page.structured["next"] is None:
+            break
+        asked["cursor"] = page.structured["next"]
+    whole = await _call(host, "blind_reads_list", limit=len(every))
+    narrowed = await _call(host, "blind_reads_list", campaign_id=fixture.campaign.id, limit=5)
+    rest = await _call(
+        host, "blind_reads_list", campaign_id=fixture.campaign.id, limit=5, cursor=narrowed.structured["next"]
+    )
+    widened = await _call(host, "blind_reads_list", limit=2, cursor=narrowed.structured["next"])
+
+    assert set(of_campaign) | {of_runs.structured["read_id"]} <= set(every)
+    assert [len(page) for page in walked[:-1]] == [2] * (len(walked) - 1) and len(walked) > 1
+    assert [read_id for page in walked for read_id in page] == every, "oldest first, each read once"
+    assert (len(whole.structured["reads"]), whole.structured["next"]) == (len(every), None), "a full last page ends it"
+    drawn = [line["read_id"] for page in (narrowed, rest) for line in page.structured["reads"]]
+    assert set(of_campaign) <= set(drawn) and of_runs.structured["read_id"] not in drawn
+    assert rest.structured["next"] is None and len(drawn) == len(set(drawn))
+    assert widened.is_error and "other filters (campaign_id)" in widened.text
+    assert scope_reads == []
 
 
 async def test_an_exploratory_campaign_s_reference_is_what_a_pair_read_draws_a_candidate_against() -> None:
@@ -853,6 +967,82 @@ async def test_a_review_whose_job_fails_to_start_leaves_the_read_free_for_the_ne
     assert len(stored.answers) == len(stored.items), "the next review read every item"
 
 
+class _StallingReviewer(FixturedClient):
+    """A reviewer that answers its first ``answers`` calls and never answers the next, as a provider that hangs."""
+
+    def __init__(self, answers: int) -> None:
+        super().__init__(_reply())
+        self.answers = answers
+        self.stalled = asyncio.Event()
+
+    async def generate(self, **asked: Any) -> Any:
+        if len(self.calls) >= self.answers:
+            self.stalled.set()
+            await asyncio.Event().wait()
+        return await super().generate(**asked)
+
+
+async def test_a_cancelled_review_keeps_every_answer_it_paid_for_and_the_next_review_asks_only_the_rest() -> None:
+    host, fixture, _ = _world(reviewer_reply=_reply())
+    created = await _call(host, "blind_read_create", run_ids=[fixture.campaign.run_ids[0]], reviewer=REVIEWER)
+    assert not created.is_error, created.text
+    read_id = created.structured["read_id"]
+    stalling, patient = _StallingReviewer(2), FixturedClient(_reply())
+    clients = iter((stalling, patient))
+    host = _with(host, clients=lambda role, model, *, temperature=None: next(clients))
+
+    started = await _call(host, "blind_read_review", read_id=read_id)
+    assert not started.is_error, started.text
+    (handle,) = started.structured["jobs"]
+    async with asyncio.timeout(10):
+        await stalling.stalled.wait()
+    await job_cancel(host, handle["job_id"], TOYHOST_SCOPE)
+    assert (await settled(host, handle["job_id"])).status == "cancelled"
+    cut, _ = _stored(host, read_id)
+    resumed = await _call(host, "blind_read_review", read_id=read_id)
+    assert not resumed.is_error, resumed.text
+    assert (await settled(host, resumed.structured["jobs"][0]["job_id"])).status == "completed"
+    done, _ = _stored(host, read_id)
+
+    assert len(cut.items) > 2, "the control: the cancel cut a review with items left to ask"
+    assert [(answer.item, answer.rater) for answer in cut.answers] == [(i.item, REVIEWER) for i in cut.items[:2]]
+    (stopped,) = cut.reviews
+    assert (stopped.reviewer, stopped.calls) == (REVIEWER, 2)
+    assert stopped.cost_usd == pytest.approx(0.04), "what the kept answers cost"
+    assert stopped.stopped is not None, "a reading cut short never reads as one that asked every item"
+    assert len(patient.calls) == len(cut.items) - 2, "no answer already paid for is asked for again"
+    assert [answer.item for answer in done.answers] == [item.item for item in done.items]
+    first, second = done.reviews
+    assert first == stopped, "the next reading stands beside the cut one"
+    assert (second.calls, second.reused, second.stopped) == (len(done.items) - 2, 2, None)
+
+
+async def test_a_read_whose_review_job_s_record_is_gone_takes_the_next_review() -> None:
+    """A core reset deletes job records and keeps blind reads, which are durable."""
+    host, fixture, _ = _world(reviewer_reply=_reply())
+    created = await _call(host, "blind_read_create", run_ids=[fixture.campaign.run_ids[0]], reviewer=REVIEWER)
+    read_id = created.structured["read_id"]
+    stalling, patient = _StallingReviewer(1), FixturedClient(_reply())
+    clients = iter((stalling, patient))
+    host = _with(host, clients=lambda role, model, *, temperature=None: next(clients))
+    started = await _call(host, "blind_read_review", read_id=read_id)
+    (handle,) = started.structured["jobs"]
+    async with asyncio.timeout(10):
+        await stalling.stalled.wait()
+    running = await _call(host, "blind_read_review", read_id=read_id)
+    await job_cancel(host, handle["job_id"], TOYHOST_SCOPE)
+    await settled(host, handle["job_id"])
+    off_loop(host.eval_host.storage.reset_core, [TOYHOST_SCOPE])
+
+    again = await _call(host, "blind_read_review", read_id=read_id)
+
+    assert running.is_error and "is running as job" in running.text, "the control: a review under way is refused"
+    assert not again.is_error, again.text
+    assert (await settled(host, again.structured["jobs"][0]["job_id"])).status == "completed"
+    stored, _ = _stored(host, read_id)
+    assert len(stored.answers) == len(stored.items)
+
+
 async def test_a_read_with_no_declared_reviewer_starts_no_review() -> None:
     host, fixture, built = _world(reviewer_reply=_reply())
     line = await _pair_read(host, fixture)
@@ -1169,6 +1359,111 @@ async def test_a_closed_read_whose_missing_ratings_are_all_refused_says_why_and_
     assert "draw another read" not in refused.text, "the read is not the problem: each rating is"
     assert "nothing is left to close" in refused.text
     assert all(result_id in refused.text for result_id in gone), "each refused rating, with why"
+
+
+async def test_a_closed_read_says_how_many_of_its_ratings_are_stored_and_names_the_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, fixture, _ = _world()
+    line = await _pair_read(host, fixture)
+    read, _ = _stored(host, line["read_id"])
+    first = read.items[0]
+    await _call(
+        host,
+        "blind_read_answer",
+        read_id=read.id,
+        item=first.item,
+        person=PERSON,
+        verdicts={f"A/{DIM.name}": "4", f"B/{DIM.name}": "2"},
+    )
+    storage = host.eval_host.storage
+    save_rating = storage.save_calibration_rating
+    lost: list[str] = []
+
+    def the_second_write_fails(rating: CalibrationRating) -> None:
+        if len(lost) == 1:
+            raise StorageError("the ratings table is read-only for maintenance")
+        lost.append(rating.result_id)
+        save_rating(rating)
+
+    still_open = (await _call(host, "blind_read_get", read_id=read.id)).structured
+    monkeypatch.setattr(storage, "save_calibration_rating", the_second_write_fails)
+    assert (await _call(host, "blind_read_close", read_id=read.id)).is_error, "the control: the close lost a rating"
+    monkeypatch.setattr(storage, "save_calibration_rating", save_rating)
+
+    partly = (await _call(host, "blind_read_get", read_id=read.id)).structured
+    listed = (await _call(host, "blind_reads_list")).structured["reads"]
+    await _call(host, "blind_read_close", read_id=read.id)
+    whole = (await _call(host, "blind_read_get", read_id=read.id)).structured
+
+    (missing,) = {output.result_id for output in first.outputs} - set(lost)
+    assert (still_open["ratings_stored"], still_open["ratings_missing"]) == (None, []), "an open read has none"
+    assert partly["ratings_stored"] == 1
+    assert partly["ratings_missing"] == [f"{PERSON} on {DIM.name} of result {missing}"]
+    own = next(each for each in listed if each["read_id"] == read.id)
+    assert (own["ratings_stored"], own["ratings_missing"]) == (None, []), "a listing reads no rating, and claims none"
+    assert (whole["ratings_stored"], whole["ratings_missing"]) == (2, [])
+
+
+async def _reviewed_and_closed(host: OpsHost, run_id: str, served: str) -> BlindRead:
+    """A read of one run's outputs, answered by its reviewer as ``served`` serves it, and closed."""
+    client = FixturedClient(_reply())
+    client.completion.served_model = served
+    host = _with(host, clients=lambda role, model, *, temperature=None: client)
+    created = await _call(host, "blind_read_create", run_ids=[run_id], reviewer=REVIEWER)
+    read_id = created.structured["read_id"]
+    started = await _call(host, "blind_read_review", read_id=read_id)
+    assert (await settled(host, started.structured["jobs"][0]["job_id"])).status == "completed"
+    closed = await _call(host, "blind_read_close", read_id=read_id)
+    assert not closed.is_error, closed.text
+    return _stored(host, read_id)[0]
+
+
+async def test_each_read_s_model_ratings_stand_and_name_their_read_and_the_model_that_served_them() -> None:
+    """One reviewer id asked in three reads of the same outputs, a second model serving it from the second on."""
+    host, fixture, _ = _world()
+    run_id = fixture.campaign.run_ids[0]
+
+    served_by = ("vendor/a-1", "vendor/b-2", "vendor/b-2")
+    reads = [await _reviewed_and_closed(host, run_id, served) for served in served_by]
+
+    # A draw takes one of a case's repeats, so two reads share the results both drew.
+    drew = [{output.result_id for item in read.items for output in item.outputs} for read in reads]
+    assert drew[0] & drew[1] and drew[1] & drew[2], "the control: reads that rate one result, by two models and by one"
+    stored = {rating.id: rating for read in reads for rating in _ratings(host, read)}.values()
+    assert {(r.rater, r.rater_kind, r.collected_by, r.labelled_by) for r in stored} == {
+        (REVIEWER, "agent", None, "agent")
+    }
+    assert sorted((r.result_id, r.source, r.served_model) for r in stored) == sorted(
+        (result_id, f"blind_read:{read.id}", served)
+        for read, results, served in zip(reads, drew, served_by, strict=True)
+        for result_id in results
+    )
+    got = [(await _call(host, "blind_read_get", read_id=read.id)).structured for read in reads]
+    assert [(line["ratings_stored"], line["ratings_missing"]) for line in got] == [(len(each), []) for each in drew]
+
+
+async def test_a_read_closed_before_a_model_s_rating_named_its_read_has_nothing_left_to_write() -> None:
+    store = InMemoryDocumentStore()
+    host, fixture, _ = _world(store=store)
+    read = await _reviewed_and_closed(host, fixture.campaign.run_ids[0], "vendor/a-1")
+    storage = host.eval_host.storage
+    named = _ratings(host, read)
+    for rating in named:
+        document = rating.to_dict()
+        for field in ("id", "source", "served_model"):
+            del document[field]
+        assert off_loop(store.delete, rating.id, TOYHOST_SCOPE)
+        off_loop(storage.save_calibration_rating, CalibrationRating.model_validate(document))
+    before = _ratings(host, read)
+    assert {(r.source, r.served_model) for r in before} == {(None, None)} and len(before) == len(named), "the control"
+
+    got = await _call(host, "blind_read_get", read_id=read.id)
+    again = await _call(host, "blind_read_close", read_id=read.id)
+
+    assert (got.structured["ratings_stored"], got.structured["ratings_missing"]) == (len(named), [])
+    assert again.is_error and again.refusal is not None and again.refusal.status == 409
+    assert _ratings(host, read) == before, "the older ratings stand as they were stored"
 
 
 async def test_an_early_close_reads_the_preference_by_the_anytime_test() -> None:

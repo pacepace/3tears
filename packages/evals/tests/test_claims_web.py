@@ -17,6 +17,7 @@ both hold is read once. The text is invented: a reading room's almanac.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from dataclasses import dataclass, field
 from functools import partial
@@ -797,6 +798,45 @@ async def test_recording_a_query_the_file_holds_answers_from_the_file(tmp_path: 
     assert not first.replayed and not again.replayed, "a repeat of this port's own live search is no replay"
     assert later.replayed, "an answer from a recording made earlier is"
     assert first.searched and not again.searched and not later.searched, "only the live answer searched"
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85"], ids=["line", "paragraph", "next-line"])
+async def test_a_page_whose_text_holds_a_unicode_line_separator_replays_as_it_was_recorded(
+    tmp_path: Path, separator: str
+) -> None:
+    page = dataclasses.replace(_PAGE, text=f"before{separator}after")
+    recording = tmp_path / "search.jsonl"
+    await RecordedWebSearch.record(_FakeWebSearch(pages=(page,)), recording).search("q")
+
+    assert (await RecordedWebSearch.replay(recording).search("q")).pages == (page,)
+
+
+async def test_two_searches_of_one_query_at_once_are_both_answered_what_the_replay_serves(tmp_path: Path) -> None:
+    """Both miss the recording and both search live, and the engine answers them differently."""
+    both_asked = asyncio.Barrier(2)
+
+    @dataclass
+    class _FakeMovingWeb(_FakeWebSearch):
+        """A live search whose results change between two calls, which overlap."""
+
+        async def search(self, query: str) -> WebSearchResult:
+            self.queries.append(query)
+            nth = len(self.queries)
+            await both_asked.wait()
+            return WebSearchResult(pages=(dataclasses.replace(_PAGE, text=f"answer {nth}"),), usd=0.01 * nth)
+
+    live = _FakeMovingWeb()
+    recording = tmp_path / "search.jsonl"
+    recorder = RecordedWebSearch.record(live, recording)
+
+    async with asyncio.timeout(10):
+        answers = await asyncio.gather(recorder.search("q"), recorder.search("q"))
+    served = await RecordedWebSearch.replay(recording).search("q")
+
+    assert live.queries == ["q", "q"], "the control: both were sent"
+    assert [answer.pages for answer in answers] == [served.pages, served.pages]
+    assert sorted(answer.usd or 0.0 for answer in answers) == [0.01, 0.02], "each search says what it cost itself"
+    assert all(answer.searched and not answer.replayed for answer in answers), "each sent a search"
 
 
 async def test_a_recording_run_that_repeats_a_query_never_marks_its_own_grades_replayed(tmp_path: Path) -> None:

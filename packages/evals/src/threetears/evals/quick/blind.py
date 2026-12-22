@@ -26,6 +26,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
+import threading
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -92,7 +94,18 @@ SHEET_COLUMNS: tuple[str, ...] = (
 )
 
 #: The columns a labels file must carry: which answer a row is of, and the label.
-_REQUIRED: tuple[str, ...] = ("dimension", "label")
+_REQUIRED: tuple[str, ...] = ("item", "dimension", "label")
+
+#: The columns only an older ``to_label.csv`` has. It listed answers in store order, on no draw, so it has no ``item``,
+#: and its rows are paired by the output each label was given on.
+_TO_LABEL: Final[frozenset[str]] = frozenset({"case", "result_id"})
+
+#: A cell a spreadsheet would run as a formula once the file is opened, or a guarded one: what follows any apostrophes
+#: starts with =, +, - or @, or with a tab or return, which a spreadsheet drops before it reads the rest.
+_FORMULA: Final = re.compile(r"'*[=+\-@\t\r]")
+
+#: Held while a file is read under a raised field limit, which is the process's, not a reader's.
+_FIELD_LIMIT_LOCK = threading.Lock()
 
 #: What a row's label says when the rater passed on its item.
 _SKIP = "skip"
@@ -112,8 +125,24 @@ class LabelsRead(NamedTuple):
     unread: list[str]
 
 
+def _guarded(text: str) -> str:
+    """``text`` as a cell a spreadsheet shows and never runs: one that starts as a formula stands behind an apostrophe.
+
+    An answer is a model's text, and a sheet is opened by a person in a program that runs a cell starting with ``=``.
+    A text already behind apostrophes takes one more, so :func:`_unguarded` gives every text back as it was."""
+    return f"'{text}" if _FORMULA.match(text) else text
+
+
+def _unguarded(cell: str) -> str:
+    """The text a guarded cell was written from; any other cell, as it is."""
+    return cell[1:] if cell.startswith("'") and _FORMULA.match(cell) else cell
+
+
 def blind_read_csv(read: BlindRead) -> str:
     """``read`` as a sheet of rows in the drawn order: one per item, output and criterion, the labels blank.
+
+    An answer or a case's material that starts as a spreadsheet formula (with ``=``, ``+``, ``-``, ``@``, a tab or a
+    return) is written behind an apostrophe, so opening the sheet runs nothing; no other cell differs from its text.
 
     :param read: The read.
     :return: The CSV text, in :data:`SHEET_COLUMNS`. It names no arm, run or result, and carries no judge score.
@@ -130,8 +159,8 @@ def blind_read_csv(read: BlindRead) -> str:
                         "item": item.item,
                         "slot": output.slot,
                         "dimension": dim.name,
-                        "case_material": output.evidence.case_material,
-                        "answer": output.evidence.artifact,
+                        "case_material": _guarded(output.evidence.case_material),
+                        "answer": _guarded(output.evidence.artifact),
                         "label": "",
                         "reason": "",
                         "rater": "",
@@ -144,6 +173,39 @@ def blind_read_csv(read: BlindRead) -> str:
     return written.getvalue()
 
 
+def _labels_rows(path: Path) -> list[dict[str, str]]:
+    """The rows of the labels file at ``path``, by column.
+
+    A byte-order mark is not part of the first column's name: Excel's "CSV UTF-8" writes one. A cell may be of any
+    length, since the sheet carries every answer whole.
+
+    :raises ValueError: The file is no CSV the reader takes, named with the line; or a column is missing.
+    """
+    text = path.read_text(encoding="utf-8-sig", newline="")
+    reader = csv.DictReader(io.StringIO(text, newline=""))
+    with _FIELD_LIMIT_LOCK:
+        limit = csv.field_size_limit()
+        csv.field_size_limit(max(limit, len(text)))
+        try:
+            rows = list(reader)
+        except csv.Error as unread:
+            raise ValueError(
+                f"{path} line {reader.line_num} cannot be read as CSV ({unread}); save the labels again from the "
+                f"{BLIND_READ_HTML} a result wrote, or fill in its {BLIND_READ_CSV}"
+            ) from unread
+        finally:
+            csv.field_size_limit(limit)
+    columns = set(reader.fieldnames or ())
+    older = "item" not in columns and columns >= _TO_LABEL
+    missing = [column for column in _REQUIRED if column not in columns and not (older and column == "item")]
+    if rows and missing:
+        raise ValueError(
+            f"{path} lacks the column(s) {', '.join(missing)}; save the labels from the {BLIND_READ_HTML} a result "
+            f"wrote, or fill in its {BLIND_READ_CSV}"
+        )
+    return rows
+
+
 def read_labels(path: Path, read: BlindRead, results: Sequence[EvalResult]) -> LabelsRead:
     """Read a labels file against ``read``: the page's download, the sheet filled in, or an older ``to_label.csv``.
 
@@ -153,22 +215,18 @@ def read_labels(path: Path, read: BlindRead, results: Sequence[EvalResult]) -> L
     drawn at random. One whose output is no longer among the answers is listed unread, with why; so is a preference
     given on another draw, since the pair it chose between is gone. A blank ``rater`` is the file's name; a blank
     ``rater_kind`` is a person, and ``reference`` names a model in ``rater`` (with the model that served it in
-    ``served_model``, where the file has that column). A file's word for who answered is taken as written.
+    ``served_model``, where the file has that column). A file's word for who answered is taken as written. A file
+    Excel saved as "CSV UTF-8" reads as any other.
 
     :param path: The labels file.
     :param read: This run's draw.
     :param results: The results the draw was over.
     :return: The answers, the ratings outside the read, and the rows not read.
-    :raises ValueError: A missing column, a label not on its dimension's scale, a dimension the judge does not score,
+    :raises ValueError: A missing column (``item`` too, but in an older ``to_label.csv``, which had none), a line that
+        is no CSV, a label not on its dimension's scale, a dimension the judge does not score,
         a preference that is not A, B or tie, or a rater kind that is not person or reference.
     """
-    with path.open(encoding="utf-8", newline="") as opened:
-        rows = list(csv.DictReader(opened))
-    if rows and (missing := [column for column in _REQUIRED if column not in rows[0]]):
-        raise ValueError(
-            f"{path} lacks the column(s) {', '.join(missing)}; save the labels from the {BLIND_READ_HTML} a result "
-            f"wrote, or fill in its {BLIND_READ_CSV}"
-        )
+    rows = _labels_rows(path)
     scales = {dim.name: dim.scale for dim in read.criteria}
     items = {item.item: item for item in read.items}
     by_key: dict[tuple[str, str, str], EvalResult] = {}
@@ -190,7 +248,7 @@ def read_labels(path: Path, read: BlindRead, results: Sequence[EvalResult]) -> L
         kind = (row.get("rater_kind") or "").strip().lower() or "person"
         if kind not in ("person", "reference"):
             raise ValueError(f"{path} line {number} has rater_kind {kind!r}; it is person (or blank) or reference")
-        rater = (row.get("rater") or "").strip()
+        rater = _unguarded((row.get("rater") or "").strip())
         if kind == "reference" and not rater:
             raise ValueError(f"{path} line {number} is a model's (rater_kind reference) and names no model in rater")
         rater = rater or path.name
@@ -201,7 +259,7 @@ def read_labels(path: Path, read: BlindRead, results: Sequence[EvalResult]) -> L
         given = (row.get("output_fingerprint") or "").strip()
         on_draw = item is not None and output is not None and given in ("", output.output_fingerprint)
         if on_draw and item is not None:
-            served = (row.get("served_model") or "").strip() or None
+            served = _unguarded((row.get("served_model") or "").strip()) or None
             answer = answers.setdefault(
                 (item.item, rater, kind),
                 {
@@ -235,7 +293,7 @@ def read_labels(path: Path, read: BlindRead, results: Sequence[EvalResult]) -> L
         if score is None:
             scale_words = "pass or fail" if scale == "pass_fail" else "1 to 5"
             raise ValueError(f"{path} line {number} labels {dimension!r} {label!r}; its scale is {scale_words}")
-        reason = (row.get("reason") or "").strip()
+        reason = _unguarded((row.get("reason") or "").strip())
         if on_draw and item is not None and output is not None:
             answers[(item.item, rater, kind)]["verdicts"].append(
                 BlindVerdict(slot=output.slot, dim=dimension, score=score, reason=reason)
@@ -595,6 +653,9 @@ _KEPT_COLUMNS: tuple[str, ...] = (
 def keep_reviewed(path: Path, read: BlindRead, reviewer: str) -> None:
     """Write ``reviewer``'s answers on ``read`` to ``path`` as a labels file, so the same draw is not asked again.
 
+    The model's own words and its name are written so a spreadsheet runs none of them, as :func:`blind_read_csv` writes
+    an answer, and :func:`read_labels` gives them back as they were.
+
     :param path: Where they are kept; its directory is created when missing.
     :param read: The read, carrying the answers.
     :param reviewer: The reviewer's model id.
@@ -609,8 +670,8 @@ def keep_reviewed(path: Path, read: BlindRead, reviewer: str) -> None:
             if (answer.rater, answer.made_by) != (reviewer, "model"):
                 continue
             outputs = {output.slot: output for output in items[answer.item].outputs}
-            row = {"item": answer.item, "rater": reviewer, "rater_kind": "reference"}
-            row["served_model"] = answer.reviewer_served_model or ""
+            row = {"item": answer.item, "rater": _guarded(reviewer), "rater_kind": "reference"}
+            row["served_model"] = _guarded(answer.reviewer_served_model or "")
             if answer.skipped:
                 writer.writerow({**row, "slot": "A", "label": _SKIP})
                 continue
@@ -622,7 +683,7 @@ def keep_reviewed(path: Path, read: BlindRead, reviewer: str) -> None:
                         "slot": verdict.slot,
                         "dimension": verdict.dim,
                         "label": spec.labels.get(verdict.score, str(verdict.score)),
-                        "reason": verdict.reason,
+                        "reason": _guarded(verdict.reason),
                         "prefer": (answer.prefer or "") if number == 0 else "",
                         "output_fingerprint": outputs[verdict.slot].output_fingerprint,
                         "criterion_fingerprint": outputs[verdict.slot].criterion_fingerprints[verdict.dim],

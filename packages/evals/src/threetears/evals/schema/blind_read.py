@@ -507,7 +507,11 @@ class BlindReview(EvalDocumentModel, CoreShapeModel):
         description="Why each item the model was asked and gave no usable answer on has none, in order.",
     )
     stopped: str | None = Field(
-        default=None, description="Why the reading stopped before every item was asked; None where nothing stopped it."
+        default=None,
+        description=(
+            "Why the reading stopped before every item was asked; None where nothing stopped it. A reading is written "
+            "as each answer is kept, and says here that it was still under way until it writes how it ended."
+        ),
     )
 
 
@@ -586,6 +590,16 @@ class BlindRead(DurableDocumentModel):
         description=(
             "The job the declared reviewer reads the sheet in, by its record's id: a model's answers are taken into "
             "the read only from inside that job. None: no review was started."
+        ),
+    )
+    earlier_reads: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "How many reads were stored over the same population and arms when this one was drawn: the count its seed "
+            "was derived from. None: drawn before a read kept it, or by a door that stores no read, and it is counted "
+            "from the stored reads where it is asked for."
         ),
     )
     closed_at: str | None = None

@@ -1418,12 +1418,48 @@ def _rating_id(prefix: str, *rated: str | int) -> str:
     an agent's of the same thing; they are different facts — only the person's calibrates the
     judge — and an id without the kind would let either silently overwrite the other.
 
+    A model's rating given on a blind read is one more fact again (:func:`rating_holder`): the read, and the model that
+    served the answer, are part of it, since an alias a later read asks may be served by another model.
+
     :param prefix: The kind of rating (``rating``, ``unit-rating``), so an id can never collide with the result's own,
         its trace sibling's or another kind of rating's in a shared partition.
-    :param rated: The fields that identify the rating, in order (``_RatingDocument.identified_by``).
+    :param rated: The fields that identify the rating, in order (``_RatingDocument.identified_by``), then the read and
+        served model of a model's rating given on a blind read.
     :return: The id.
     """
     return f"{prefix}:{canonical_digest(list(rated))}"
+
+
+#: What a rating's ``source`` starts with where it was given on a blind read; the read's id follows.
+BLIND_READ_SOURCE: Final[str] = "blind_read:"
+
+
+def _given_on(rater_kind: str | None, source: str | None, served_model: str | None) -> tuple[str, ...]:
+    """What tells a model's rating given on one blind read from its rating on another: the read and the served model.
+    Empty for every other rating, so its id is what it was before a rating could name either."""
+    if rater_kind != "agent":
+        return ()
+    named = (("source", source), ("served_model", served_model))
+    return tuple(f"{name}:{value}" for name, value in named if value is not None)
+
+
+def rating_holder(
+    rubric_dim: str, rater: str, rater_kind: str, *, source: str | None = None, served_model: str | None = None
+) -> tuple[str, ...]:
+    """Whose rating of a thing's criterion this is: of two ratings of one thing, the later replaces the earlier where
+    these are equal, and stands beside it where they are not.
+
+    A person, and an agent rating directly, hold one rating of a criterion of a thing. A model that read it on a blind
+    read holds one per read and per model that served its answer.
+
+    :param rubric_dim: The criterion.
+    :param rater: Who rated.
+    :param rater_kind: ``person`` or ``agent``.
+    :param source: Where it was given; part of who holds it only on an agent's rating, which names a blind read.
+    :param served_model: The model that served an agent's answer on that read.
+    :return: The holder.
+    """
+    return (rubric_dim, rater, rater_kind, *_given_on(rater_kind, source, served_model))
 
 
 def _derived_rating_id(prefix: str, identified_by: Sequence[str], data: Mapping[str, Any]) -> str:
@@ -1432,7 +1468,8 @@ def _derived_rating_id(prefix: str, identified_by: Sequence[str], data: Mapping[
     Blank when one of them failed validation, which is then the error the construction reports.
     """
     try:
-        return _rating_id(prefix, *(data[name] for name in identified_by))
+        given_on = _given_on(data["rater_kind"], data.get("source"), data.get("served_model"))
+        return _rating_id(prefix, *(data[name] for name in identified_by), *given_on)
     except KeyError:
         return ""
 
@@ -1527,7 +1564,8 @@ class _RatingDocument(DurableDocumentModel):
         description=(
             "Who rated, as the host names them: a person's account or seat, or an agent's identity. Agreement pools "
             "a person's ratings with other people's and lists them; one rater's second rating of the same dimension "
-            "of the same result, as the same kind of rater, replaces the first."
+            "of the same result, as the same kind of rater, replaces the first, but for a model's given on two blind "
+            "reads or served by two models, which both stand."
         ),
     )
     rater_kind: RaterKind = Field(
@@ -1541,9 +1579,11 @@ class _RatingDocument(DurableDocumentModel):
         default=None,
         min_length=1,
         description=(
-            "Where the person gave the rating, as the relaying caller names it (a blind read's id, a review session). "
-            "Set with collected_by on a person's rating someone else relayed, or not at all; None on an agent's "
-            "rating, and on a person's the host recorded itself."
+            "Where the rating was given. On a person's rating someone else relayed, as the relaying caller names it (a "
+            "blind read's id, a review session), set with collected_by. On an agent's, the blind read its model "
+            "answered (blind_read:<id>), with no collected_by; that read is then part of the rating's id. None on a "
+            "person's rating the host recorded itself and on an agent's given outside a read or stored before its "
+            "read was named."
         ),
     )
     collected_by: str | None = Field(
@@ -1553,6 +1593,16 @@ class _RatingDocument(DurableDocumentModel):
             "Who relayed the person's rating into the store: the calling identity the host attested for this person "
             "(EvalHost.attests_person). Set with source, on a person's rating only, so a person's rating an agent "
             "relayed names the agent beside the person."
+        ),
+    )
+    served_model: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "On a model's rating given on a blind read: the model that served the answer, as the provider named it, "
+            "where rater is the id it was asked by. Part of the rating's id, so ratings two served models gave under "
+            "one id both stand. None on every other rating, and where the read recorded no served model."
         ),
     )
     id: str = Field(default="")
@@ -1614,6 +1664,13 @@ class _RatingDocument(DurableDocumentModel):
         return _label_key_halves(self.output_fingerprint, self.criterion_fingerprint, self.called)
 
     @property
+    def holder(self) -> tuple[str, ...]:
+        """Whose rating of its criterion this is (:func:`rating_holder`)."""
+        return rating_holder(
+            self.rubric_dim, self.rater, self.rater_kind, source=self.source, served_model=self.served_model
+        )
+
+    @property
     def labelled_by(self) -> LabelledBy:
         """Whose label this is: a person's own, a person-confirmed model draft, or an agent's own."""
         if self.rater_kind == "person":
@@ -1623,7 +1680,8 @@ class _RatingDocument(DurableDocumentModel):
     @model_validator(mode="after")
     def _score_on_scale_and_id_derived(self) -> Self:
         """Refuse a score its scale cannot hold, half a label key, rated content that is not what the key says or
-        not stated either way, half a relay record or one on an agent's rating, and an id that is not the one its
+        not stated either way, half a relay record or one on an agent's rating, a served model on a rating no
+        model gave on a read, and an id that is not the one its
         fields derive."""
         low, high = SCALES[self.scale].scores
         if not low <= self.score <= high:
@@ -1631,28 +1689,49 @@ class _RatingDocument(DurableDocumentModel):
         key = _label_key_halves(self.output_fingerprint, self.criterion_fingerprint, self.called)
         self._check_rated(key)
         self._check_relayed()
-        derived = _rating_id(self.id_prefix, *(getattr(self, name) for name in self.identified_by))
+        derived = _derived_rating_id(
+            self.id_prefix, self.identified_by, {name: getattr(self, name) for name in type(self).model_fields}
+        )
         if self.id != derived:
+            read_too = _given_on(self.rater_kind, self.source, self.served_model)
+            derives = (*self.identified_by, *(named.partition(":")[0] for named in read_too))
             raise ValueError(
-                f"id {self.id!r} is not the one ({', '.join(self.identified_by)}) derive ({derived!r}): a rating "
+                f"id {self.id!r} is not the one ({', '.join(derives)}) derive ({derived!r}): a rating "
                 "under another id would stand beside the rater's own rating of the same thing instead of replacing it"
             )
         return self
 
     def _check_relayed(self) -> None:
-        """Refuse half a relay record, and a relay record on an agent's rating, which no one relays for it.
+        """Refuse half a relay record on a person's rating, a relay on an agent's, which no one relays for it, and a
+        served model anywhere but on an agent's rating that names the read it was given on.
 
-        :raises ValueError: Naming which half is missing, or that the rating is an agent's.
+        :raises ValueError: Naming which half is missing, or what the rating is.
         """
-        if (self.source is None) != (self.collected_by is None):
+        if self.rater_kind == "agent" and self.collected_by is not None:
+            raise ValueError(
+                "collected_by records a person's rating relayed for them; an agent's rating is its own writer's, so it "
+                "carries none, and its source is the blind read its model answered"
+            )
+        if self.rater_kind == "agent" and self.source is not None and not self.source.startswith(BLIND_READ_SOURCE):
+            raise ValueError(
+                f"source on an agent's rating is the blind read its model answered ({BLIND_READ_SOURCE}<id>), and this "
+                f"one is {self.source!r}: an agent's rating given anywhere else names none"
+            )
+        if self.served_model is not None and (self.rater_kind != "agent" or self.source is None):
+            raise ValueError(
+                "served_model names the model that served an answer on a blind read, so it stands on an agent's rating "
+                f"beside the read (source); this one is {'a person' if self.rater_kind == 'person' else 'an agent'}'s"
+                f"{' and names no source' if self.source is None else ''}"
+            )
+        if self.confirmed_draft is not None and self.source is not None and self.rater_kind == "agent":
+            raise ValueError(
+                "a confirmed draft names where the person confirmed it in confirmed_draft; source on an agent's rating "
+                "is the blind read its model answered, and this one was not given on a read"
+            )
+        if self.rater_kind == "person" and (self.source is None) != (self.collected_by is None):
             raise ValueError(
                 "a relayed rating names where the person gave it (source) and who relayed it (collected_by), both or "
                 f"neither; this one sets only {'source' if self.source is not None else 'collected_by'}"
-            )
-        if self.source is not None and self.rater_kind != "person":
-            raise ValueError(
-                "source and collected_by record a person's rating relayed for them; an agent's rating is its own "
-                "writer's, so it carries neither"
             )
         if self.confirmed_draft is not None and self.rater_kind != "agent":
             raise ValueError(
@@ -1717,7 +1796,9 @@ class CalibrationRating(_RatingDocument):
     run's calibration read, both through :func:`threetears.evals.analysis.judge_agreement`.
 
     One per ``(result, dimension, rater, rater_kind)``: the ``id`` is derived from the four, and a stored
-    id that disagrees with its own fields is refused.
+    id that disagrees with its own fields is refused. A model's rating given on a blind read is one per read and served
+    model as well (``source``, ``served_model``), so a later read of the same outputs replaces none of an earlier
+    one's.
 
     **Also bound to what was read** (#628): ``output_fingerprint`` and ``criterion_fingerprint`` are the
     :class:`LabelKey` of the judge score it rates, copied from that score when the rating is written. The key
@@ -1738,7 +1819,8 @@ class CalibrationRating(_RatingDocument):
     store through someone else, an agent or a host's import, rather than the person's own write. Such a rating carries
     ``collected_by`` (the caller the host attested for that person, through ``EvalHost.attests_person``) and
     ``source`` (where the person gave it), so it reads as a person's and still names the
-    caller that put it there. An agent's rating carries neither: it is its writer's own.
+    caller that put it there. An agent's rating carries no ``collected_by``: it is its writer's own. One its model gave
+    on a blind read names that read in ``source``, and the model that served the answer in ``served_model``.
     """
 
     identified_by: ClassVar[tuple[str, ...]] = ("result_id", "rubric_dim", "rater", "rater_kind")
@@ -1752,7 +1834,7 @@ class CalibrationRating(_RatingDocument):
         ),
         description=(
             "Derived from (result_id, rubric_dim, rater, rater_kind): one rating per rater, per kind of rater, per "
-            "dimension per result."
+            "dimension per result; and from source and served_model on an agent's rating that names them."
         ),
     )
 
@@ -1814,7 +1896,7 @@ class UnitRating(_RatingDocument):
         default="",
         description=(
             "Derived from (result_id, rubric_dim, unit, rater, rater_kind): one rating per rater, per kind of rater, "
-            "per unit per dimension per result."
+            "per unit per dimension per result; and from source and served_model on an agent's rating that names them."
         ),
     )
     unit: int = Field(ge=0, description="The unit rated, by its index in the result's cut (`Segment.unit`, from 0).")

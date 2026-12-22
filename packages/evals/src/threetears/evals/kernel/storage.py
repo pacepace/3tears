@@ -2283,6 +2283,44 @@ class EvalStorage:
         items = self._store.by_doc_type("blind_read", scope_id, order_by="created_at", descending=False, **field_eq)
         return self._hydrate_all(BlindRead, items)
 
+    def query_blind_reads_page(
+        self,
+        scope_id: str,
+        *,
+        limit: int,
+        after: tuple[Any, str] | None = None,
+        campaign_id: str | None = None,
+    ) -> tuple[list[BlindRead], tuple[Any, str] | None]:
+        """One page of the scope's blind reads, oldest first by ``(created_at, id)``, the campaign filter in the read.
+
+        A read carries the evidence of every output it shows, so a listing reads the page it serves and no more;
+        :meth:`query_blind_reads` reads them all. Read through
+        :func:`~threetears.evals.schema.store_port.page_by_doc_type`, so a store that declares ``after`` pages in its
+        backend. One row past the page is asked for, so the next page's ``after`` is ``None`` exactly when no read
+        remains.
+
+        :param scope_id: The scope.
+        :param limit: The page's size, at least 1.
+        :param after: Where the page starts: the ``after`` of the page before, or ``None`` for the first.
+        :param campaign_id: Only the reads drawn over this campaign; ``None`` for every read.
+        :return: The page's reads, and the last one's ``(created_at, id)``: the next page's ``after``, or ``None`` when
+            no read remains past it.
+        :raises UnreadableRecordError: A read on the page does not validate under this build's model.
+        """
+        field_eq: dict[str, Any] = {} if campaign_id is None else {"campaign_id": campaign_id}
+        rows = page_by_doc_type(
+            self._store,
+            "blind_read",
+            scope_id,
+            order_by="created_at",
+            descending=False,
+            limit=limit + 1,
+            after=after,
+            **field_eq,
+        )
+        page, after_page = _cut_page(rows, limit)
+        return self._hydrate_all(BlindRead, page), after_page
+
     # =========================================================================
     # ClaimRead — a stratified draw of one claim criterion's graded claims and the answers given to it (durable v17.10)
     # =========================================================================
