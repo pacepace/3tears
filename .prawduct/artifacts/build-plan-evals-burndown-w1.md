@@ -92,9 +92,9 @@ reads it. Seeds stay byte-identical. Files: `ops/blind_reads.py`, `ops/claim_rea
 `run/ratings.py`, `schema/blind_read.py`, `actions/blind_reads.py`, `testing/recorded_web_search.py`. Delegate: Opus. Batch A.
 
 ### Chunk 08: declarations that refuse the right things
-#1302, #1551, #1298, #1290, #1316 (opt-in only), #1501 (readable labels; "(none)" and every fingerprint unchanged, tested
-first). Files: `kernel/declaration.py`, `kernel/host/measures.py`, `kernel/host/kinds.py`, `schema/reference.py`,
-`kernel/entity_extraction.py`, `kernel/set_grade.py`. Delegate: Sonnet. Batch A.
+#1302, #1551, #1298, #1290, #1316 (opt-in only). #1501 moved to wave 3b on 2026-12-22: Discodon's branch now rewrites how a
+level is displayed (`kernel/host/kinds.py`), so read it again after that merges, with #1438. Files: `kernel/declaration.py`,
+`kernel/host/measures.py`, `schema/reference.py`, `kernel/entity_extraction.py`, `kernel/set_grade.py`. Delegate: Sonnet. Batch A.
 
 ### Chunk 09: jobs, leases and the run loop
 #1516, #1636, #1267, #1274, #1633, #1613 (in a new test file), #1392, and #1272's docstring. Files:

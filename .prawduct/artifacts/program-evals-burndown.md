@@ -139,7 +139,6 @@ The owner accepted the recommendations for waves 1 to 3 on 2026-12-22 (`owner-ru
 | #1298 | S | A host measure declared with no family is described as a phase timing |
 | #1290 | S | A reference key's facts dedupe on the whole fact, not claim and source alone |
 | #1316 | M | Entity extractor credits a name the reply declines |
-| #1501 | S | Campaign_disposition's arm cannot be named from the page: label differs, is truncated mid-escape, and no variant key is shown |
 | #1522 | L | Statistics certificate goes stale on a moved fingerprint |
 | #1184 | S | A cost or latency bar seeded from the skewed interval sits far above the mean |
 | #1367 | S | The history compares elapsed-time measures across concurrency |
@@ -211,6 +210,7 @@ The owner accepted the recommendations for waves 1 to 3 on 2026-12-22 (`owner-ru
 | #1635 | M | One tool defect ends a paid report; answer the call with an error and go on |
 | #1318 | M | Campaign page claim does not link to its evidence |
 | #1438 | M | An exploratory campaign can't name its arms, so pages print overlay text |
+| #1501 | S | Campaign_disposition's arm cannot be named from the page: label differs, is truncated mid-escape, and no variant key is shown |
 | #1247 | S | A written-page family with no aspect reads no looks |
 | #1246 | S | No golden covers a plan of looks |
 | #1245 | S | A family read several times with no plan prints its bare joint level |
