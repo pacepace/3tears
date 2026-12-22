@@ -6,14 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.101.0 -- 2026-12-21
+
 ### core: a commit listener can tell the sweep's commits from a caller's
 
 **Added.** `CommitResult.swept`: `True` on a commit the git store's own sweep made (saved edits left idle past
 `safety_idle`), `False` on every commit a caller asked for. A host that meters its users' commits from
 `on_committed` counts an intent once and can now leave the sweep's commit of the same edits out, or count it apart.
 A forwarded commit is always a caller's, so the wire format is unchanged. Nothing for a consumer to do.
-
-## v0.101.0 -- 2026-12-21
 
 ### core: a BigQuery dataset as an L3
 
