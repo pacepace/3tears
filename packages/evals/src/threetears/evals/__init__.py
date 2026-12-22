@@ -110,11 +110,6 @@ def __getattr__(name: str) -> Any:  # Any: __version__ is a str, and a lazy expo
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def __dir__() -> list[str]:
-    """Every name the module holds, the lazily served ones among them."""
-    return sorted({*globals(), *_LAZY_EXPORTS})
-
-
 #: The public roots, as absolute module names. A consumer imports from these and from no module
 #: below them, and only the names each root's ``__all__`` declares. ``kernel.host`` is a root of its own inside a
 #: package: the contract a host implements. One root fails to import without an extra (:data:`ROOT_EXTRAS`):
