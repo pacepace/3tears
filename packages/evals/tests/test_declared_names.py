@@ -67,7 +67,7 @@ from threetears.evals.run.authoring import update_template
 from threetears.evals.run.definition_digests import measured_template_digest, template_digest
 from threetears.evals.run.rejudge import judged_template
 from threetears.evals.schema.hashing import identity_json
-from threetears.evals.schema.models import EvalTemplate, GoalStateOutcome, RoleUsage, utc_now_iso
+from threetears.evals.schema.models import EvalTemplate, GoalStateOutcome, RoleUsage
 from threetears.evals.schema.versioning import DURABLE_SCHEMA_MINOR, DURABLE_SCHEMA_VERSION
 from threetears.evals.analysis.style import measure_name_of
 from packages.evals.tests.campaign_support import ASKED_AT, ASSEMBLED_AT, QUESTION
@@ -851,10 +851,7 @@ class TestNamingAStoredTemplateCutsNoRunOff:
         fixture, template, runs = self._stored()
         before = self._readings(fixture, template.id, runs)
 
-        # Straight to the store, as a build that edited a run template in place left one: `update_template` refuses it.
-        fixture.host.eval_host.storage.save_template(
-            template.model_copy(update={"intent": f"{template.intent} Twice.", "updated_at": utc_now_iso()})
-        )
+        update_template(fixture.host.eval_host, template.id, TOYHOST_SCOPE, {"intent": f"{template.intent} Twice."})
 
         after = self._readings(fixture, template.id, runs)
         assert after["updated_at"] > before["updated_at"]
