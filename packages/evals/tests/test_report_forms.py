@@ -1019,6 +1019,11 @@ _RowMeasures = Mapping[tuple[str, int] | tuple[str, int, str], tuple[str, str]]
 _RowMeasureMap = dict[tuple[str, int] | tuple[str, int, str], tuple[str, str]]
 
 
+#: A column whose percent is no measure's figure: how often luck alone would give a comparison's gap, which
+#: ``luck_words`` alone spells.
+_LUCK_COLUMN = "luck"
+
+
 def _unheld(
     tables: list[TableBlock], forms: PageForms, *, by_measure: bool = False, measures: _RowMeasures | None = None
 ) -> tuple[int, list[str]]:
@@ -1062,7 +1067,7 @@ def _unheld(
         for at, row in enumerate(table.rows):
             for key, cell in row.items():
                 printing = _printing(cell, key in bare)
-                if printing is None:
+                if printing is None or key == _LUCK_COLUMN:
                     continue
                 own = (measures or {}).get((table.name, at, key)) or (measures or {}).get((table.name, at))
                 checked += 1

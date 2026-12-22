@@ -915,7 +915,7 @@ Top to bottom, simplest first:
 | Options | code's | every arm, with its settings, served model and cost (with its price source, the provider that served it and the share of calls priced); the recommended arms marked |
 | Claims | the analyst's words, code's blocks | the story in order, each with the evidence that shows it and the caveats that touch it |
 | Explore, next steps | the analyst's | what a reader could change and what it would do; each next step and what it would settle |
-| Appendix | code's | the arms key, every table the snapshot holds, what was left out and why, method, the editor's open findings, and the made line: the models, the served models, the cost, the skill's version and the date |
+| Appendix | code's | closed folds, each saying what is inside: the arms (settings in words, cost, who served them), every table the snapshot holds, what was left out and why, method, the editor's open findings, and the made line: the models, the served models, the cost, the skill's version and the date |
 
 **Confidence** says how sure the call is, read from the method and the variance of the evidence, never the result
 alone ([confidence](concepts.md#confidence)). `high` means nothing is open; `high, if the caveats below aren't material`

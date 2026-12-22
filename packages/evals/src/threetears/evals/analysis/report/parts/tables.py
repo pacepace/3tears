@@ -18,14 +18,20 @@ some arm declares either), its quality and its cost side by side:
 
 It reads no plan: which arms and columns it shows is the input's, and only the mark is the document's.
 
-**The arms key** (GENERATOR §2.8, §6.1): each arm's full configuration once: its chip, its role, its settings as the
-campaign declared them, its served model, the share of its output spent reasoning, and its usable trials, each column
+**The arms key** (GENERATOR §2.8, §6.1): each arm's full configuration once, and the one home of what it cost and who
+priced it: its chip, its role, its model, a column per setting that differs between the arms, its served model where
+that is not the model it names, the share of its output spent reasoning, its usable trials and its cost, then what
+priced the cost, who served its model calls and where its tools spent, each aspect named where they differ. A column is
 present where some arm holds it.
+
+**A setting is said in words** (:func:`setting_said`): ``served by Anthropic only, no fallback``, never the JSON it is
+stored as, which the table's last column keeps whole for whoever has to match it. A setting an arm leaves out has the
+control's value, which its cell says; one the control does not state either is ``not stated``.
 
 **More than one aspect.** The input's scoreboard holds the lead aspect's trials alone, so where more than one aspect
 counts usable trials, each table lays out one column group per aspect, in the input's aspect order, each head naming
 its aspect (``Speed pass rate``): the arms table each aspect's pass rate, its cost and its usable trials; the arms key
-each aspect's usable trials. Each aspect's figures are its keys'
+each aspect's cost and usable trials. Each aspect's figures are its keys'
 (``aspects.<aspect>.scoreboard.<arm>.*``, ``aspects.<aspect>.calls.unanswered.<arm>``), and its cost the one cost
 rule read on it (:func:`~threetears.evals.analysis.report.figure_keys.aspect_costs_per_thousand`), every aspect's cost
 in one form. An aspect's cost carries no uplift against the control's: that ratio's key reads the lead aspect alone.
@@ -34,7 +40,8 @@ An input of one aspect, or whose other aspects count no trials of their own, is 
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+import json
+from collections.abc import Callable, Collection, Iterable, Mapping
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.report.blocks import TableBlock, TableCell, TableColumn
@@ -49,9 +56,17 @@ from threetears.evals.analysis.report.keys.figure import Figure
 from threetears.evals.analysis.report.keys.reads import aspect_costs_per_thousand, cost_basis, cost_measure
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.parts.appendix_words import (
+    MODEL_HEADER,
+    NOT_STATED,
+    SERVED_BY_HEADER,
+    STORED_HEADER,
+    TOOLS_HEADER,
+    listed,
+)
 from threetears.evals.analysis.report.parts.look import ArmLook, PageLook
 from threetears.evals.analysis.report.parts.model import WRITER_SECTION, PageArmsKey
-from threetears.evals.analysis.report.words import given_name
+from threetears.evals.analysis.report.words import given_name, label_case
 from threetears.evals.analysis.report.parts.words import (
     ALL_PRICED_TEMPLATE,
     ARM_HEADERS,
@@ -78,7 +93,7 @@ from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.analysis.style import lever_reader_name
 from threetears.evals.kernel.numbers import UNPRICED
 
-__all__ = ["arms_key", "arms_table", "pass_rate_cell", "unanswered_calls_said"]
+__all__ = ["arms_key", "arms_table", "pass_rate_cell", "setting_said", "unanswered_calls_said"]
 
 
 def _said(figure: Figure | None, forms: PageForms, filters: tuple[str, ...] = ()) -> str | None:
@@ -500,46 +515,217 @@ def _settings(report_input: ReportInput, arm_id: str) -> str:
     )
 
 
+#: What a stored value cut short ends on, and what its words then say.
+_CUT = "…"
+_CUT_SAID = "and more, cut short where it was stored"
+
+#: How an unset value is stored, and how it is said.
+_UNSET = frozenset({"", "(none)"})
+_NONE_SAID = "none"
+
+
+def _stored_object(text: str) -> tuple[dict[str, object], bool] | None:
+    """The JSON object a stored setting holds, and whether it was cut short: one that ends on an ellipsis is read up to
+    its last whole entry. None for any other text."""
+    if not text.startswith("{"):
+        return None
+    cut = text.endswith(_CUT)
+    body = text.removesuffix(_CUT).rstrip(", ")
+    while body:
+        try:
+            read = json.loads(f"{body}}}" if cut else body)
+        except json.JSONDecodeError:
+            # NOSILENT: an entry the cut fell inside is dropped, and the words say the value was cut short; text that is
+            # no JSON at all is returned as it is.
+            if not cut or "," not in body:
+                return None
+            body = body.rpartition(",")[0]
+            continue
+        return (read, cut) if isinstance(read, dict) else None
+    return None
+
+
+def _entry_said(key: str, value: object) -> str:
+    """One entry of a stored object in words: a provider routing's by what it does, any other by its name and value."""
+    several = [str(item) for item in value] if isinstance(value, list) else []
+    if several and key == "only":
+        return f"served by {listed([label_case(item) for item in several])} only"
+    if several and key == "order":
+        return f"asks {', then '.join(label_case(item) for item in several)}"
+    if several and key == "ignore":
+        return f"never served by {listed([label_case(item) for item in several])}"
+    if key == "allow_fallbacks" and isinstance(value, bool):
+        return "fallback allowed" if value else "no fallback"
+    if isinstance(value, bool):
+        said = "yes" if value else "no"
+    elif isinstance(value, dict):
+        said = f"({_object_said(value)})"
+    else:
+        said = listed(several) if several else str(value)
+    return f"{lever_reader_name(key)} {said}"
+
+
+def _object_said(held: Mapping[str, object]) -> str:
+    """A stored object in words, who serves it first; an entry that is null or empty says nothing, so it is left out."""
+    first = ("only", "order", "ignore")
+    kept = {key: value for key, value in held.items() if value is not None and value != [] and value != {}}
+    return ", ".join(_entry_said(key, kept[key]) for key in sorted(kept, key=lambda key: key not in first)) or _NONE_SAID
+
+
+def setting_said(value: object) -> str:
+    """A setting's value as a person would say it: an unset one ``none``, a stored JSON object in words (``served by
+    Anthropic only, no fallback``), anything else as written.
+
+    :param value: The setting's value, as the input stores it.
+    :return: The words.
+    """
+    text = str(value).strip()
+    if text in _UNSET:
+        return _NONE_SAID
+    held = _stored_object(text)
+    if held is None:
+        return text
+    said, cut = held
+    return f"{_object_said(said)}, {_CUT_SAID}" if cut else _object_said(said)
+
+
+def _setting_columns(report_input: ReportInput) -> tuple[list[TableColumn], dict[str, dict[str, TableCell]]]:
+    """A column per setting some arm states, the model first, and each arm's cells; then, where a value was put in other
+    words than it is stored in, the values as stored."""
+    arms = report_input.arms
+    settings = list(dict.fromkeys(setting for arm in arms for setting in arm.settings))
+    settings.sort(key=lambda setting: setting != _MODEL)
+    control = next((arm.settings for arm in arms if arm.role == "control"), {})
+    columns = [
+        TableColumn(
+            key=f"setting:{setting}",
+            header=MODEL_HEADER if setting == _MODEL else label_case(_setting_name(report_input, setting)),
+        )
+        for setting in settings
+    ]
+    cells: dict[str, dict[str, TableCell]] = {}
+    for arm in arms:
+        held = {**control, **arm.settings}
+        cells[arm.id] = {
+            f"setting:{setting}": TableCell(value=setting_said(held[setting]) if setting in held else NOT_STATED)
+            for setting in settings
+        }
+    stored = {
+        arm.id: "; ".join(
+            f"{_setting_name(report_input, setting)} `{value}`"
+            for setting, value in arm.settings.items()
+            if _stored_object(str(value).strip()) is not None
+        )
+        for arm in arms
+    }
+    if any(stored.values()):
+        columns.append(TableColumn(key=_STORED, header=STORED_HEADER))
+        for arm_id, said in stored.items():
+            cells[arm_id][_STORED] = TableCell(value=said or None)
+    return columns, cells
+
+
+#: The setting naming an arm's model, and the column holding the settings as stored.
+_MODEL = "model"
+_STORED = "stored"
+
+
+def _by_aspect_said(held: Iterable[tuple[str, str]]) -> str | None:
+    """What was read on each aspect, said once where the aspects agree (``Anthropic``), else each with the aspects it
+    holds on (``Google on arrival; Anthropic on queue``); None where nothing was read."""
+    places: dict[str, list[str]] = {}
+    for aspect, said in held:
+        if said:
+            places.setdefault(said, []).append(aspect)
+    if len(places) <= 1:
+        return next(iter(places), None)
+    return "; ".join(f"{said} on {listed(aspects)}" for said, aspects in places.items())
+
+
+def _pricing_columns(
+    report_input: ReportInput, aspects: list[Aspect]
+) -> tuple[list[TableColumn], dict[str, dict[str, TableCell]]]:
+    """What priced each arm's cost, who served its model calls and where its tools spent, over every aspect laid out
+    (the one aspect the input reads where none is), each a column where some arm's pricing says it."""
+
+    def served(pricing: Pricing) -> str:
+        said = ", ".join(pricing.providers)
+        return f"{said}, the rest not recorded" if said and pricing.providers_in_part else said
+
+    readers: dict[str, tuple[str, Callable[[Pricing], str]]] = {
+        "served_by": (SERVED_BY_HEADER, served),
+        _PRICED: (PRICED_HEADER, lambda pricing: ", ".join(pricing.sources)),
+        "tools": (TOOLS_HEADER, lambda pricing: ", ".join(pricing.tool_providers)),
+    }
+    places: list[tuple[str, str | None]] = [(given_name(one.id, one.name), one.id) for one in aspects] or [("", None)]
+    columns: list[TableColumn] = []
+    cells: dict[str, dict[str, TableCell]] = {arm.id: {} for arm in report_input.arms}
+    for key, (header, read) in readers.items():
+        column = {}
+        for arm in report_input.arms:
+            held = [(name, _pricing(report_input, arm.id, aspect)) for name, aspect in places]
+            column[arm.id] = _by_aspect_said((name, read(pricing)) for name, pricing in held if pricing is not None)
+        if any(column.values()):
+            columns.append(TableColumn(key=key, header=header))
+            for arm_id, said in column.items():
+                cells[arm_id][key] = TableCell(value=said)
+    return columns, cells
+
+
 def arms_key(report_input: ReportInput, look: PageLook, *, forms: PageForms) -> PageArmsKey:
     """The arms key (this module's account).
 
     :param report_input: The report input.
     :param look: The page's look.
-    :param forms: The page's forms, which state each arm's reasoning share.
+    :param forms: The page's forms, which state each arm's reasoning share and cost.
     :return: The key, under code's eyebrow and takeaway.
     :raises ValueError: The forms were built from another input.
     """
     forms = forms.checked(report_input)
     arms = report_input.arms
     aspects = _laid_out_aspects(report_input)
+    settings, set_cells = _setting_columns(report_input)
+    header, costs = _arm_costs(report_input, look, forms)
+    costed = not aspects and any(cell.value is not None for cell in costs.values())
+    grouped, by_aspect = _aspect_groups(report_input, look, aspects, ("usable", _COST), per=1, forms=forms)
+    pricing, priced = _pricing_columns(report_input, aspects)
     present = {
-        "settings": any(arm.settings for arm in arms),
-        "served_model": any(arm.served_model for arm in arms),
+        "served_model": any(arm.served_model and arm.served_model != arm.settings.get(_MODEL) for arm in arms),
         "reasoning": any(arm.reasoning_ratio is not None for arm in arms),
         "usable": not aspects and any(_trials(report_input, arm.id).value is not None for arm in arms),
     }
-    keys = ["arm", "role", *(key for key, shown in present.items() if shown)]
-    # With more than one aspect, each aspect's usable trials, a column per aspect.
-    grouped, by_aspect = _aspect_groups(report_input, look, aspects, ("usable",), per=1, forms=forms)
-    columns = [*(TableColumn(key=key, header=ARM_HEADERS[key]) for key in keys), *grouped]
+    keys = [key for key, shown in present.items() if shown]
+    columns = [
+        *(TableColumn(key=key, header=ARM_HEADERS[key]) for key in ("arm", "role")),
+        *(column for column in settings if column.key != _STORED),
+        *(TableColumn(key=key, header=ARM_HEADERS[key]) for key in keys),
+        *([TableColumn(key=_COST, header=header)] if costed else []),
+        *grouped,
+        *pricing,
+        *(column for column in settings if column.key == _STORED),
+    ]
     rows = []
     for arm in arms:
         reasoning = held_figure(f"reasoning_ratio.{arm.id}", report_input) if arm.reasoning_ratio is not None else None
         cells: dict[str, TableCell] = {
             "arm": _chip(look.arm(arm.id)),
             "role": TableCell(value=_role_word(arm)),
-            "settings": TableCell(value=_settings(report_input, arm.id) or None),
             "served_model": TableCell(value=arm.served_model),
             "reasoning": TableCell(value=_said(reasoning, forms)),
             "usable": _trials(report_input, arm.id),
+            _COST: _unknown_cost(costs[arm.id]),
+            **set_cells[arm.id],
+            **by_aspect[arm.id],
+            **priced[arm.id],
         }
-        rows.append({**{key: cells[key] for key in keys}, **by_aspect[arm.id]})
+        rows.append({column.key: cells[column.key] for column in columns})
     table = TableBlock(
         section=WRITER_SECTION,
         name="arms_key",
         title=ARMS_EYEBROW,
         columns=columns,
-        rows=rows,
+        # The cost prints its measure's decided text, recorded as it prints.
+        rows=forms.as_printed(rows),
         order="in the campaign's arm order",
         total_rows=len(rows),
     )

@@ -407,6 +407,7 @@ _STRUCTURE = frozenset(
         "domain",
         "reference",
         "tag",
+        "better",
     }
 )
 

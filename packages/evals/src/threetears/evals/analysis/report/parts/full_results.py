@@ -10,8 +10,10 @@ table                 rows and cells
                       criterion on it reads, which the cell names), and, where no measure states a cost, its cost
                       per 1,000 (of what it counts) by the package's one cost rule
 ``contrasts``         a corrected comparison per row: the candidate, the measure (and the aspect, where the
-                      comparisons span several), the change and its interval in the measure's unit, the interval's
-                      level, the adjusted p, the verdict as a pill, the confounds named on it
+                      comparisons span several), the change, how often luck alone would do it and what that comes to
+                      as a pill, then the strict test's interval, its level and the adjusted p, and the confounds
+                      named on it; where no comparison holds a luck figure, the strict test's verdict as the pill
+``exploratory``       every other comparison with the control, the same way
 ``strata``            a slice per row and measure: every stratum, then, as its own table, every task, each with its
                       cases and every arm's figure on each measure the slice holds
 ``gate_matrix_full``  each gate and guardrail at each place it is read (overall, a task, a cell) per row, its line,
@@ -24,11 +26,13 @@ table                 rows and cells
 grouped by aspect in the input's order, the aspect named in its own column and every figure that aspect's own (a
 measure's ``per_arm`` on the lead aspect, its ``by_aspect`` entry on another; a dash where the aspect did not read it).
 
-**A page lays every arm by measure out the narrower way** (:func:`laid_out`): where the arms are fewer than the figures,
-a figure per row and an arm per column, headed by its tag and name, as every stratum is, so a frame as narrow as a
-host's (688 px) holds a two-arm campaign's fifteen figures; an arm per row where the arms are as many or more. The
-table's rows stay an arm each: the page's text form, which the editor and a writer eval's judge read, lays it out as
-it is.
+**A page lays a table out to be looked things up in** (:func:`laid_out`), the HTML page and the Markdown alike. Every arm
+by measure is a table per aspect, the pass rate first and then the measure whose gap luck is least likely to explain,
+turned a figure per row and an arm per column where the arms are fewer than the figures; a comparisons table is one per
+aspect, the least likely by luck first; the arms table is turned the same way. Rows that say one thing are said in one
+line: the measures at zero, or alike, in every arm, the comparisons that show no change at all, and those never tested.
+Nothing is left out. The tables themselves stay as built, an arm or a comparison a row in the input's order: the page's
+text form, which the editor and a writer eval's judge read, lays them out as they are.
 
 **Every table the input holds** (:func:`every_table`): a report document's full-results appendix. It is each table
 above, in that order, where the input holds a row of it: every arm by measure always, the
@@ -52,8 +56,9 @@ is the gate check spelled out, never a second reading of it.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.quantities import MONEY
@@ -70,17 +75,53 @@ from threetears.evals.analysis.report.keys.resolve import format_figure, held_fi
 from threetears.evals.analysis.report.keys.vocabulary import looks_of
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.number_forms.printed import ColumnMoney, MeasureForm
+from threetears.evals.analysis.report.luck_words import (
+    LUCK_HEADER,
+    LUCK_TAGS,
+    LUCK_UNKNOWN,
+    LuckBand,
+    luck_band,
+    luck_said,
+    luck_verdict,
+)
+from threetears.evals.analysis.report.parts.appendix_words import (
+    ALIKE_NOTE,
+    ARM_NOT_HERE,
+    ARMS_SAID,
+    ARROWS,
+    ARROWS_NOTE,
+    COMPARED_SAID,
+    CONFOUNDS_NOTE,
+    EXPLORATORY_LEAD,
+    EXPLORATORY_TITLE,
+    FIGURES_LAID_ORDER,
+    LEVEL_NOTE,
+    NO_CHANGE_INTERVAL,
+    NO_CHANGE_NOTE,
+    ORDER_NOTE,
+    RESULTS_SAID,
+    ROWS_SAID,
+    SAME_ARMS_NOTE,
+    SETTING_HEADER,
+    STRICT_AGREES,
+    STRICT_INTERVAL,
+    STRICT_WITHIN,
+    UNTESTED_NOTE,
+    VERDICT_HEADER,
+    ZERO_NOTE,
+    counted,
+    listed,
+)
 from threetears.evals.analysis.report.parts.charting import money_words, stat_value
 from threetears.evals.analysis.report.parts.look import GATE_STATUS, PageLook, Quantity
 from threetears.evals.analysis.report.parts.model import WRITER_SECTION
+from threetears.evals.analysis.report.parts.resolve_changes import higher_is_better
 from threetears.evals.analysis.report.parts.tables import pass_rate_cell
 from threetears.evals.analysis.report.words import given_name, label_case
 from threetears.evals.analysis.report.parts.words import (
     ASPECTS_TABLE_ORDER,
     CONTRAST_VERDICT_WORDS,
     COST_HEADER,
-    FIGURES_BY_ASPECT_ORDER,
-    FIGURES_TABLE_ORDER,
     FULL_RESULTS_HEADERS,
     FULL_RESULTS_TITLES,
     GATE_UNKNOWN,
@@ -95,7 +136,7 @@ from threetears.evals.analysis.report_input import Aspect, Contrast, Criterion, 
 from threetears.evals.analysis.report_margins import aspect_board, criterion_figures, criterion_places, on_aspect
 from threetears.evals.analysis.style import humanize, lever_reader_name
 
-__all__ = ["every_table", "laid_out"]
+__all__ = ["LaidPart", "LaidTable", "every_table", "laid_out"]
 
 
 #: Each corrected comparison's verdict's pill: a separated gain or equivalence good, a regression bad, the rest
@@ -128,11 +169,11 @@ def _table(
     carries the per-1,000 mark beside it. Every other figure prints its measure's decided text, which no column
     respells; the page's forms record what each rate's cell prints, and hold the money column rule."""
     money = forms.money_columns(rows, by_row=by_row, reconciles=reconciles)
-    laid = forms.as_printed(money, bare=bare_columns(list(columns)), keep=(_LEVEL,))
+    laid = forms.as_printed(money, bare=bare_columns(list(columns)), keep=(_LEVEL, "luck"))
     return TableBlock(
         section=WRITER_SECTION,
         name=name,
-        title=FULL_RESULTS_TITLES[name],
+        title=EXPLORATORY_TITLE if name == _EXPLORATORY else FULL_RESULTS_TITLES[name],
         columns=list(columns),
         rows=laid,
         order=order,
@@ -140,12 +181,58 @@ def _table(
     )
 
 
-#: The comparisons table's column holding each interval's level.
+#: The comparisons table's column holding each interval's level, and the exploratory comparisons' table.
 _LEVEL = "level"
+_EXPLORATORY = "exploratory"
 
 
-def _column(key: str, header: str | None = None) -> TableColumn:
-    return TableColumn(key=key, header=header or FULL_RESULTS_HEADERS[key])
+def _column(key: str, header: str | None = None, *, higher: bool | None = None) -> TableColumn:
+    """A column by its key, headed by its word unless given a head; ``higher`` says which way its measure is better."""
+    return TableColumn(
+        key=key,
+        header=header or FULL_RESULTS_HEADERS[key],
+        better=None if higher is None else "higher" if higher else "lower",
+    )
+
+
+def _figure_column(report_input: ReportInput, forms: PageForms, key: str, *, judged: bool = False) -> TableColumn:
+    """The column of one measure's or judged dimension's figures, by its reader name, with which way it is better."""
+    kind = "judged" if judged else None
+    return _column(
+        f"{kind or 'measure'}:{key}",
+        _named(report_input, forms, key, kind=kind),
+        higher=higher_is_better(report_input, key, kind=kind),
+    )
+
+
+def _luck_by_figure(report_input: ReportInput) -> dict[tuple[str | None, str, str], float]:
+    """Each comparison's luck, by its aspect, its arm and the column of every arm by measure that holds its figure."""
+    held: dict[tuple[str | None, str, str], float] = {}
+    for contrast in (*report_input.contrasts, *report_input.exploratory):
+        if contrast.luck is None:
+            continue
+        judged = contrast.kind == "judged" or contrast.measure not in report_input.measures
+        family = "judged" if judged else "measure"
+        column = "pass_rate" if contrast.kind == "trial" else f"{family}:{contrast.measure}"
+        held[contrast.aspect, contrast.arm, column] = float(contrast.luck)
+    return held
+
+
+def _with_luck(
+    table: TableBlock, report_input: ReportInput, places: Sequence[tuple[Collection[str | None], str]]
+) -> TableBlock:
+    """Every arm by measure with each figure's luck beside it (``TableCell.luck``), what a page orders its rows by.
+    ``places`` is each row's aspect, by every id a comparison there may carry, and its arm."""
+    held = _luck_by_figure(report_input)
+    if not held:
+        return table
+    rows = []
+    for (aspects, arm), row in zip(places, table.rows, strict=True):
+        found = {key: held[aspect, arm, key] for key in row for aspect in aspects if (aspect, arm, key) in held}
+        rows.append(
+            {key: cell.model_copy(update={"luck": found[key]}) if key in found else cell for key, cell in row.items()}
+        )
+    return table.model_copy(update={"rows": rows})
 
 
 def _chip(look: PageLook, arm: str) -> TableCell:
@@ -302,13 +389,15 @@ def _arms_by_measure(report_input: ReportInput, look: PageLook, forms: PageForms
     )
     columns = [
         _column("arm"),
-        *([_column("pass_rate")] if passing else []),
-        *(_column(f"judged:{key}", _named(report_input, forms, key, kind="judged")) for key in judged),
-        *(_column(f"measure:{key}", _named(report_input, forms, key)) for key in measures),
+        *([_column("pass_rate", higher=True)] if passing else []),
+        *(_figure_column(report_input, forms, key, judged=True) for key in judged),
+        *(_figure_column(report_input, forms, key) for key in measures),
         *(
             [
                 _column(
-                    "cost_per_1k", COST_HEADER.format(per=cost_ruler(report_input).words(cost_basis(report_input).noun))
+                    "cost_per_1k",
+                    COST_HEADER.format(per=cost_ruler(report_input).words(cost_basis(report_input).noun)),
+                    higher=False,
                 )
             ]
             if costed
@@ -345,16 +434,16 @@ def _arms_by_measure(report_input: ReportInput, look: PageLook, forms: PageForms
         if costed:
             cells["cost_per_1k"] = _cost(report_input, arm, forms)
         rows.append(cells)
-    return [
-        _table(
-            "arms_by_measure",
-            columns,
-            rows,
-            "in the campaign's arm order",
-            forms,
-            reconciles=_beside_a_month(report_input),
-        )
-    ]
+    table = _table(
+        "arms_by_measure",
+        columns,
+        rows,
+        "in the campaign's arm order",
+        forms,
+        reconciles=_beside_a_month(report_input),
+    )
+    lead = {None, *(aspect.id for aspect in (_measured_aspects(report_input) or report_input.aspects)[:1])}
+    return [_with_luck(table, report_input, [(lead, arm) for arm in arms])]
 
 
 def _measured_aspects(report_input: ReportInput) -> list[Aspect]:
@@ -400,11 +489,11 @@ def _arms_by_aspect_and_measure(
     columns = [
         _column("arm"),
         _column("aspect"),
-        *([_column("pass_rate")] if any(cell.value is not None for cell in passing.values()) else []),
-        *(_column(f"judged:{key}", _named(report_input, forms, key, kind="judged")) for key in judged),
-        *(_column(f"measure:{key}", _named(report_input, forms, key)) for key in measures),
+        *([_column("pass_rate", higher=True)] if any(cell.value is not None for cell in passing.values()) else []),
+        *(_figure_column(report_input, forms, key, judged=True) for key in judged),
+        *(_figure_column(report_input, forms, key) for key in measures),
         *(
-            [_column("cost_per_1k", COST_HEADER.format(per=ruler.words(cost_basis(report_input).noun)))]
+            [_column("cost_per_1k", COST_HEADER.format(per=ruler.words(cost_basis(report_input).noun)), higher=False)]
             if costed
             else []
         ),
@@ -454,9 +543,10 @@ def _arms_by_aspect_and_measure(
                 else TableCell(value=None)
             )
         rows.append(cells)
-    return [
-        _table("arms_by_measure", columns, rows, ASPECTS_TABLE_ORDER, forms, reconciles=_beside_a_month(report_input))
-    ]
+    table = _table(
+        "arms_by_measure", columns, rows, ASPECTS_TABLE_ORDER, forms, reconciles=_beside_a_month(report_input)
+    )
+    return [_with_luck(table, report_input, [({aspect.id}, arm) for aspect, arm in places])]
 
 
 def _beside_a_month(report_input: ReportInput) -> frozenset[str]:
@@ -492,9 +582,14 @@ def _change(forms: PageForms, contrast: Contrast) -> tuple[TableCell, TableCell]
     )
 
 
-def _level(report_input: ReportInput, forms: PageForms, contrast: Contrast) -> str | None:
+def _level(
+    report_input: ReportInput, forms: PageForms, contrast: Contrast, *, exploratory: bool = False
+) -> str | None:
     """A comparison's interval level as every surface reads it (:meth:`PageForms.confidence`): its own, else its
-    family's (the family on its aspect)."""
+    family's (the family on its aspect). An exploratory comparison is corrected in a family of its own, which the input
+    does not hold, so its own level is stated as it is."""
+    if exploratory:
+        return forms.confidence(contrast.level).text if contrast.level else None
     family = next(
         (family for family in report_input.contrast_families if family.aspect == contrast.aspect and family.level),
         None,
@@ -503,23 +598,59 @@ def _level(report_input: ReportInput, forms: PageForms, contrast: Contrast) -> s
     return forms.confidence(level, family, looks_of(report_input, contrast.aspect)).text if level else None
 
 
-def _verdict(contrast: Contrast) -> TableCell:
+def _strict_verdict(contrast: Contrast) -> TableCell:
+    """What the strict, corrected test says of a comparison, as its pill."""
     words = CONTRAST_VERDICT_WORDS.get(contrast.verdict) or label_case(humanize("dimension", contrast.verdict))
     return TableCell(value=words, status=_VERDICT_STATUS.get(contrast.verdict, "neutral"))
 
 
-def _contrasts(report_input: ReportInput, look: PageLook, forms: PageForms) -> list[TableBlock]:
-    held = report_input.contrasts
+def _verdict(report_input: ReportInput, contrast: Contrast) -> TableCell:
+    """What a comparison comes to, as its pill: as strongly as its luck supports, the strict test's own verdict beside
+    it where that decides too; the strict test's alone where the comparison holds no luck, with why it was not tested."""
+    if contrast.luck is None or contrast.delta is None:
+        strict = _strict_verdict(contrast)
+        return strict.model_copy(update={"flag": contrast.reason}) if contrast.verdict == _UNTESTED else strict
+    luck, up = float(contrast.luck), contrast.delta > 0
+    higher = higher_is_better(report_input, contrast.measure, kind=contrast.kind)
+    better = None if higher is None else up == higher
+    flag: str | None
+    status: ChartStatus
+    if contrast.verdict == "equivalent":
+        flag, status = STRICT_WITHIN, "good"
+    else:
+        flag = STRICT_AGREES if contrast.verdict in ("improved", "regressed") else None
+        status = "neutral" if better is None or luck_band(luck) == "chance" else "good" if better else "bad"
+    # The row's own arm cell names the arm, so the pill says the rest alone.
+    said = label_case(luck_verdict(luck, "", better=better, up=up).strip())
+    return TableCell(value=said, status=status, flag=flag)
+
+
+#: The strict test's verdict on a comparison it could not run.
+_UNTESTED = "untested"
+
+
+def _confound(report_input: ReportInput, confound: str) -> str:
+    """A confound as a reader is shown it: its setting by its reader name, without the namespace its id opens with."""
+    return lever_reader_name(confound.rpartition(":")[2], report_input.lever_names)
+
+
+def _comparisons(
+    name: str, held: Sequence[Contrast], order: str, report_input: ReportInput, look: PageLook, forms: PageForms
+) -> list[TableBlock]:
+    """A table of comparisons with the control, one a row in the order given. Where some hold a luck figure, each says
+    how often luck alone would do it and what that comes to, before the strict test's interval, level and p."""
+    if not held:
+        return []
     by_aspect = len({contrast.aspect for contrast in held}) > 1
+    lucky = any(contrast.luck is not None for contrast in held)
+    strict = [_column("interval", STRICT_INTERVAL if lucky else None), _column(_LEVEL), _column("p_adjusted")]
     columns = [
         _column("arm"),
         _column("measure"),
         *([_column("aspect")] if by_aspect else []),
         _column("change"),
-        _column("interval"),
-        _column("level"),
-        _column("p_adjusted"),
-        _column("verdict"),
+        *([_column("luck", LUCK_HEADER), _column("verdict", VERDICT_HEADER), *strict] if lucky else strict),
+        *([] if lucky else [_column("verdict")]),
         _column("confounds"),
     ]
     rows = []
@@ -530,21 +661,36 @@ def _contrasts(report_input: ReportInput, look: PageLook, forms: PageForms) -> l
             "measure": TableCell(value=_named(report_input, forms, contrast.measure, kind=contrast.kind)),
             "change": change,
             "interval": interval,
-            "level": TableCell(value=_level(report_input, forms, contrast)),
+            _LEVEL: TableCell(value=_level(report_input, forms, contrast, exploratory=name == _EXPLORATORY)),
             "p_adjusted": TableCell(
                 value=forms.p(float(contrast.p_adjusted)).text if contrast.p_adjusted is not None else None
             ),
-            "verdict": _verdict(contrast),
+            "verdict": _verdict(report_input, contrast) if lucky else _strict_verdict(contrast),
             "confounds": TableCell(
-                value=", ".join(humanize("dimension", confound) for confound in contrast.confounds) or None
+                value=", ".join(_confound(report_input, confound) for confound in contrast.confounds) or None
             ),
         }
+        if lucky:
+            cells["luck"] = (
+                TableCell(value=LUCK_UNKNOWN)
+                if contrast.luck is None
+                else TableCell(value=luck_said(float(contrast.luck)), luck=float(contrast.luck))
+            )
         if by_aspect:
             cells["aspect"] = TableCell(
                 value=look.reader("aspect", contrast.aspect) if contrast.aspect is not None else None
             )
         rows.append(cells)
-    return [_table("contrasts", columns, rows, "in the pipeline's order", forms)]
+    return [_table(name, columns, rows, order, forms)]
+
+
+def _contrasts(report_input: ReportInput, look: PageLook, forms: PageForms) -> list[TableBlock]:
+    return _comparisons("contrasts", report_input.contrasts, "in the pipeline's order", report_input, look, forms)
+
+
+def _exploratory(report_input: ReportInput, look: PageLook, forms: PageForms) -> list[TableBlock]:
+    order = "aspect by aspect, the least likely by luck first"
+    return _comparisons(_EXPLORATORY, report_input.exploratory, order, report_input, look, forms)
 
 
 # --- strata, tasks and cells -----------------------------------------------------------------------------------------
@@ -697,6 +843,7 @@ def _configs(report_input: ReportInput, look: PageLook, forms: PageForms) -> lis
 _TABLES: dict[str, _TableBuilder] = {
     "arms_by_measure": _arms_by_measure,
     "contrasts": _contrasts,
+    _EXPLORATORY: _exploratory,
     "strata": _strata,
     "gate_matrix_full": _gate_matrix_full,
     "configs": _configs,
@@ -717,51 +864,284 @@ def every_table(report_input: ReportInput, look: PageLook, *, forms: PageForms) 
     return [table for build in _TABLES.values() for table in build(report_input, look, forms) if table.rows]
 
 
-def laid_out(table: TableBlock) -> TableBlock:
-    """A Full results table as a page lays it out: every arm by measure the way that gives it fewer columns, each cell as
-    it was, its money's form included; any other table as it is.
+# --- the layout ------------------------------------------------------------------------------------------------------
 
-    Built, the table is an arm per row and a figure per column. Where the arms are fewer than the figures (two or three
-    arms read on fifteen figures), it is turned a figure per row and an arm per column, its aspect first where it names
-    one; where the arms are as many as the figures or more (an eighteen-arm sweep read on six), it stays as built. The
-    HTML page and the Markdown both lay it out here, so the two read alike.
 
-    :param table: A table :func:`every_table` returned.
-    :return: The table to lay out.
-    """
-    if table.name != "arms_by_measure" or not table.rows:
-        return table
+@dataclass(frozen=True)
+class LaidPart:
+    """One part of a laid-out table: its heading (an aspect's name; empty where the table has one part), the lines that
+    say what holds of all of it, its rows (None where its lines say them all), and the lines its alike rows are gathered
+    in."""
+
+    heading: str
+    table: TableBlock | None
+    lead: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LaidTable:
+    """A Full results table as a page lays it out: its title, what is inside and how much in one line, how to read it,
+    and its parts."""
+
+    name: str
+    title: str
+    said: str
+    parts: tuple[LaidPart, ...]
+    lead: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _Figure:
+    """One row of a table to lay out: its label, and each arm's cell."""
+
+    key: str
+    label: str
+    cells: tuple[TableCell, ...]
+    better: str | None = None
+
+    @property
+    def named(self) -> str:
+        """The label with the mark of which way is better, never alone on a line of its own."""
+        return f"{self.label}\N{NO-BREAK SPACE}{ARROWS[self.better]}" if self.better else self.label
+
+    @property
+    def luck(self) -> float | None:
+        """The least any arm's gap is put down to luck; None where no comparison holds one."""
+        held = [cell.luck for cell in self.cells if cell.luck is not None]
+        return min(held) if held else None
+
+    @property
+    def alike(self) -> bool:
+        """Whether every arm, two at least, prints one figure and no comparison finds more between them."""
+        if len(self.cells) < 2 or any(cell.value is None for cell in self.cells):
+            return False
+        told = self.luck is not None and luck_band(self.luck) != "chance"
+        return len({cell.text for cell in self.cells}) == 1 and not told
+
+
+#: The pass rate's columns: the scoreboard's, and the measure an input whose arms count no passes reads it from.
+_PASS_COLUMNS = frozenset({"pass_rate", "measure:pass_rate"})
+
+#: An exact zero as a cell prints it, whole, whatever its unit: a figure that only rounds to zero keeps its decimals.
+_ZERO = re.compile(r"[$]?0(?:%| .*)?")
+
+#: A figure with a unit of words after it: ``3.0 items``, ``0.82 share of declared items``.
+_WORDED = re.compile(r"([-+<>]? ?[\d.,]+) ([A-Za-z].*)")
+
+
+def _unit_once(figure: _Figure) -> _Figure:
+    """A figure whose every cell writes one unit of words, with that unit in its label once and the cells' numbers
+    alone; a label that already says the unit is left as it is. A percent sign and a dollar sign stay on their numbers."""
+    read = [None if cell.value is None else _WORDED.fullmatch(cell.figure) for cell in figure.cells]
+    units = {found[2] for found in read if found is not None}
+    if not units or any(found is None and cell.value is not None for found, cell in zip(read, figure.cells, strict=True)):
+        return figure
+    if len({unit.removesuffix("s") for unit in units}) > 1:
+        return figure
+    unit = max(units, key=len)
+    said = figure.label.casefold()
+    return replace(
+        figure,
+        label=figure.label if unit.casefold() in said else f"{figure.label} ({unit})",
+        cells=tuple(
+            cell if found is None else cell.model_copy(update={"value": found[1]})
+            for found, cell in zip(read, figure.cells, strict=True)
+        ),
+    )
+
+
+def _grid(table: TableBlock, arms: Sequence[TableCell], figures: Sequence[_Figure], head: str) -> TableBlock | None:
+    """Figures and arms as rows and columns, whichever way gives the fewer columns: a figure per row where the arms are
+    fewer; None for no figure."""
+    if not figures:
+        return None
+    if len(arms) >= len(figures):
+        first = next(column for column in table.columns if column.key == "arm")
+        columns = [first, *(TableColumn(key=figure.key, header=figure.named) for figure in figures)]
+        rows = [{"arm": arm, **{f.key: f.cells[at] for f in figures}} for at, arm in enumerate(arms)]
+        order = table.order
+    else:
+        heads = [
+            TableColumn(key=f"arm:{at}", header=f"{arm.tag} · {arm.text}" if arm.tag else arm.text)
+            for at, arm in enumerate(arms)
+        ]
+        columns = [TableColumn(key="measure", header=head), *heads]
+        rows = [
+            {"measure": TableCell(value=f.named), **{f"arm:{at}": cell for at, cell in enumerate(f.cells)}}
+            for f in figures
+        ]
+        order = FIGURES_LAID_ORDER
+    return table.model_copy(update={"columns": columns, "rows": rows, "order": order, "total_rows": len(rows)})
+
+
+def _labelled(arm: TableCell) -> str:
+    """An arm as a line names it: its tag and name."""
+    return f"{arm.tag} · {arm.text}" if arm.tag else arm.text
+
+
+def _by_place(table: TableBlock) -> dict[str, list[dict[str, TableCell]]]:
+    """A table's rows by the aspect they are read on, in its order; all under the empty name where it has no aspect."""
     grouped = any(column.key == "aspect" for column in table.columns)
     places: dict[str, list[dict[str, TableCell]]] = {}
     for row in table.rows:
         places.setdefault(row["aspect"].text if grouped else "", []).append(row)
-    arms = next(iter(places.values()))
-    figures = [column for column in table.columns if column.key not in ("arm", "aspect")]
-    if len(arms) >= len(figures):
-        return table
-    heads = [
-        TableColumn(key=f"arm:{at}", header=f"{chip.tag} · {chip.text}" if chip.tag else chip.text)
-        for at, chip in enumerate(row["arm"] for row in arms)
+    return places
+
+
+def _results_laid(table: TableBlock) -> LaidTable:
+    """Every arm by measure, a part per aspect (:func:`laid_out`)."""
+    columns = [column for column in table.columns if column.key not in ("arm", "aspect")]
+    parts = []
+    places = _by_place(table)
+    for aspect, rows in places.items():
+        here = [row for row in rows if any(row[column.key].value is not None for column in columns)]
+        away = [_labelled(row["arm"]) for row in rows if row not in here]
+        figures = [
+            _unit_once(_Figure(column.key, column.header, tuple(row[column.key] for row in here), column.better))
+            for column in columns
+            if any(row[column.key].value is not None for row in here)
+        ]
+        alike = [figure for figure in figures if figure.alike and figure.key not in _PASS_COLUMNS]
+        zero = [figure for figure in alike if _ZERO.fullmatch(figure.cells[0].text)]
+        same = [figure for figure in alike if figure not in zero]
+        shown = sorted(
+            (figure for figure in figures if figure not in alike),
+            key=lambda figure: (figure.key not in _PASS_COLUMNS, 2.0 if figure.luck is None else figure.luck),
+        )
+        notes = [
+            *([ZERO_NOTE.format(names=", ".join(figure.named for figure in zero))] if zero else []),
+            *([ALIKE_NOTE.format(names=_figured(same))] if same else []),
+            *([ARM_NOT_HERE.format(arms=listed(away))] if away and here else []),
+        ]
+        if here:
+            grid = _grid(table, [row["arm"] for row in here], shown, FULL_RESULTS_HEADERS["measure"])
+            parts.append(LaidPart(label_case(aspect), grid, notes=tuple(notes)))
+    arms = counted(len({_labelled(row["arm"]) for row in table.rows}), "arm")
+    across = f", across {counted(len(parts), 'aspect')}" if len(parts) > 1 else ""
+    said = RESULTS_SAID.format(measures=counted(len(columns), "measure"), arms=arms) + across
+    lucky = any(cell.luck is not None for row in table.rows for cell in row.values())
+    lead = [
+        *([ARROWS_NOTE] if any(column.better for column in columns) else []),
+        *([ORDER_NOTE] if lucky else []),
     ]
-    rows: list[dict[str, TableCell]] = []
-    for aspect, held in places.items():
-        for column in figures:
-            cells = {f"arm:{at}": row[column.key] for at, row in enumerate(held)}
-            if grouped and all(cell.value is None for cell in cells.values()):
-                continue
-            rows.append(
-                {
-                    **({"aspect": TableCell(value=aspect)} if grouped else {}),
-                    "measure": TableCell(value=column.header),
-                    **cells,
-                }
-            )
-    columns = [*([_column("aspect")] if grouped else []), _column("measure"), *heads]
-    return table.model_copy(
-        update={
-            "columns": columns,
-            "rows": rows,
-            "order": FIGURES_BY_ASPECT_ORDER if grouped else FIGURES_TABLE_ORDER,
-            "total_rows": len(rows),
-        }
+    return LaidTable(table.name, table.title, said, tuple(parts), (" ".join(lead),) if lead else ())
+
+
+def _figured(figures: Sequence[_Figure]) -> str:
+    """Figures alike in every arm, each with the figure it reads."""
+    return ", ".join(f"{figure.named} ({figure.cells[0].text})" for figure in figures)
+
+
+def _comparisons_laid(table: TableBlock) -> LaidTable:
+    """A comparisons table, a part per aspect, the least likely by luck first (:func:`laid_out`)."""
+    parts = []
+    for aspect, rows in _by_place(table).items():
+        shown = sorted(rows, key=lambda row: 2.0 if row["luck"].luck is None else row["luck"].luck)
+        untested = [row for row in shown if row["verdict"].value == CONTRAST_VERDICT_WORDS[_UNTESTED]]
+        still = [row for row in shown if row not in untested and _ZERO.fullmatch(row["change"].text)]
+        shown = [row for row in shown if row not in untested and row not in still]
+        dropped, lead = {"aspect"}, []
+        levels = {row[_LEVEL].text for row in rows if row["interval"].value is not None}
+        if len(levels) <= 1:
+            dropped.add(_LEVEL)
+            lead += [LEVEL_NOTE.format(level=level) for level in levels]
+        confounds: dict[str, set[str | None]] = {}
+        for row in rows:
+            held = row["confounds"]
+            confounds.setdefault(_labelled(row["arm"]), set()).add(held.text if held.value is not None else None)
+        if all(len(named) == 1 for named in confounds.values()):
+            dropped.add("confounds")
+            by_named: dict[str, list[str]] = {}
+            for arm, (named,) in ((arm, tuple(held)) for arm, held in confounds.items()):
+                if named is not None:
+                    by_named.setdefault(named, []).append(arm)
+            lead += [CONFOUNDS_NOTE.format(arms=listed(arms), confounds=named) for named, arms in by_named.items()]
+        columns = [column for column in table.columns if column.key not in dropped]
+        grid = table.model_copy(
+            update={
+                "columns": columns,
+                "rows": [{column.key: row[column.key] for column in columns} for row in shown],
+                "order": "the least likely by luck first",
+                "total_rows": len(shown),
+            }
+        )
+        notes = (
+            *_gathered(still, NO_CHANGE_NOTE, _zero_interval),
+            *_gathered(untested, UNTESTED_NOTE, _untested_reason),
+        )
+        parts.append(LaidPart(label_case(aspect), grid if shown else None, tuple(lead), notes))
+    said = COMPARED_SAID.format(comparisons=counted(len(table.rows), "comparison"), bands=_bands(table))
+    lead_lines = (EXPLORATORY_LEAD,) if table.name == _EXPLORATORY else ()
+    return LaidTable(table.name, table.title, said, tuple(parts), lead_lines)
+
+
+def _gathered(rows: Sequence[Mapping[str, TableCell]], note: str, why: Callable[[Mapping[str, TableCell]], str]) -> list[str]:
+    """Comparisons that read alike, a line per arm: their measures, those that share ``why`` (the strict interval of a
+    change of zero, the reason one was never tested) together before it."""
+    by_arm: dict[str, dict[str, list[str]]] = {}
+    for row in rows:
+        by_arm.setdefault(_labelled(row["arm"]), {}).setdefault(why(row), []).append(_gathered_name(row))
+    return [
+        note.format(arm=arm, names="; ".join(f"{', '.join(names)}{shared}" for shared, names in held.items()))
+        for arm, held in by_arm.items()
+    ]
+
+
+def _gathered_name(row: Mapping[str, TableCell]) -> str:
+    """A gathered comparison's measure, with its change where it has one that is not zero."""
+    change = row["change"]
+    said = change.value is not None and not _ZERO.fullmatch(change.text)
+    return f"{row['measure'].text} ({change.text})" if said else row["measure"].text
+
+
+def _zero_interval(row: Mapping[str, TableCell]) -> str:
+    interval = row["interval"]
+    return NO_CHANGE_INTERVAL.format(interval=interval.text) if interval.value is not None else ""
+
+
+def _untested_reason(row: Mapping[str, TableCell]) -> str:
+    reason = row["verdict"].flag
+    return f": {reason}" if reason else ""
+
+
+def _bands(table: TableBlock) -> str:
+    """How many of a table's comparisons fall in each band of luck, and how many hold no figure."""
+    lucks = [row["luck"].luck for row in table.rows]
+    bands: tuple[LuckBand, ...] = ("clear", "likely", "chance")
+    held = [(sum(luck is not None and luck_band(luck) == band for luck in lucks), LUCK_TAGS[band]) for band in bands]
+    held.append((lucks.count(None), LUCK_UNKNOWN))
+    return ": " + ", ".join(f"{count} {words}" for count, words in held if count)
+
+
+def _arms_laid(table: TableBlock) -> LaidTable:
+    """The arms table, what is the same for every arm said in one line (:func:`laid_out`)."""
+    arms = [row["arm"] for row in table.rows]
+    figures = [
+        _Figure(column.key, column.header, tuple(row[column.key] for row in table.rows))
+        for column in table.columns
+        if column.key != "arm"
+    ]
+    same = [figure for figure in figures if figure.alike]
+    grid = _grid(table, arms, [figure for figure in figures if not figure.alike], SETTING_HEADER)
+    notes = (SAME_ARMS_NOTE.format(names=_figured(same)),) if same else ()
+    said = ARMS_SAID.format(arms=counted(len(arms), "arm"))
+    return LaidTable(table.name, table.title, said, (LaidPart("", grid, notes=notes),))
+
+
+def laid_out(table: TableBlock) -> LaidTable:
+    """A Full results table, or the arms table, as a page lays it out (this module's account): its figures as they were
+    built, a unit of words moved from a row's cells to its label.
+
+    :param table: A table :func:`every_table` returned, or the arms key's.
+    :return: The table laid out.
+    """
+    if table.name == "arms_by_measure":
+        return _results_laid(table)
+    if table.name == "arms_key":
+        return _arms_laid(table)
+    if any(column.key == "luck" for column in table.columns):
+        return _comparisons_laid(table)
+    return LaidTable(
+        table.name, table.title, ROWS_SAID.format(rows=counted(table.total_rows, "row")), (LaidPart("", table),)
     )

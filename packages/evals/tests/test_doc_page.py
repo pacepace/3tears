@@ -34,6 +34,7 @@ import pytest
 
 from packages.evals.tests.plan_charts_support import PLAN_CHARTS
 from packages.evals.tests.report_doc_support import LATER_DOCS, PROTOTYPE1_DOCS, converted_doc, snapshot_of
+from threetears.evals.analysis.report.html_parts import check_anchor
 from threetears.evals.analysis.analyst.blocks import block_render, values_table
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.blocks import ChartBlock
@@ -321,8 +322,8 @@ def test_the_appendix_and_method_are_always_on_the_page_after_every_claim(name: 
     assert text.index(last) < text.index(f"# {APPENDIX_TITLE}") < text.index(f"- {page.method[0].term}")
     assert f"# {APPENDIX_TITLE}" not in above_appendix_text(page)
     for form, heading in (
-        (written, f"<h3>{METHOD_TITLE}</h3><dl"),
-        (markdown, f"### {METHOD_TITLE}\n\n- **"),
+        (written, f"<h3>{METHOD_TITLE}</h3>"),
+        (markdown, f"### {METHOD_TITLE}\n\n_"),
         (text, f"## {METHOD_TITLE}\n- "),
     ):
         assert form.index(f"{APPENDIX_TITLE}") < form.index(heading)
@@ -410,16 +411,44 @@ def test_the_findings_left_open_and_the_made_line_close_the_appendix_in_every_fo
     assert not any(said in above for said in (FINDINGS_TITLE, must, should, _MADE))
 
 
+def _fold(written: str, part: str) -> str:
+    """One closed fold of the appendix, whole."""
+    start = written.index(f'<details class="record" data-part="{part}">')
+    return written[start : written.index("</div></details>", start)]
+
+
+def test_the_appendix_opens_as_a_list_of_closed_folds_and_a_link_s_target_sits_inside_its_own() -> None:
+    """Each part is a closed fold whose summary says what is inside and how much; an id a link lands on is in the fold's
+    body, never on the fold, since a browser opens a fold for a target within it and leaves a targeted fold shut."""
+    page = build(_doc("prototype3/kairo"), _input("prototype3/kairo"), strict=True, findings=_FINDINGS, made=_MADE)
+    written = doc_page_html(page)
+    appendix = written[written.index('<div class="part" data-part="appendix"') : written.rindex('data-part="made"')]
+    parts = re.findall(
+        r'<details class="record" data-part="([^"]+)"><summary><h3>[^<]+</h3> <span class="said">', appendix
+    )
+    assert parts == [
+        "arms",
+        *(table.name for table in page.full_results),
+        "omitted",
+        "method",
+        *(["checks"] if page.checks else []),
+        "findings",
+    ]
+    assert "<details open" not in appendix and "<section" not in appendix
+    assert not re.search(r'<details class="record"[^>]* id=', appendix)
+    for check in page.checks:
+        assert f'id="{check_anchor(check.name)}"' in _fold(written, "checks")
+
+
 def test_the_findings_left_open_read_at_the_appendix_s_type_size_and_measure() -> None:
     """Discodon's re-shoot of host pass 5: "Review findings left open" printed its list at the body's size across the
     page's full width, beside Method and Checks at the appendix's. Its list is set as theirs are (the kit's
     ``.method``: the appendix's small type, at the prose column's measure)."""
     name = "prototype3/kairo"
     written = doc_page_html(build(_doc(name), _input(name), strict=True, findings=_FINDINGS, made=_MADE))
-    found = written[written.index('<section data-part="findings"') :]
-    assert found.startswith(f'<section data-part="findings" id="findings"><h3>{FINDINGS_TITLE}</h3><ul class="method">')
-    method = written[written.index('<section data-part="method"') :]
-    assert method.startswith(f'<section data-part="method"><h3>{METHOD_TITLE}</h3><dl class="method">'), "the control"
+    found = _fold(written, "findings")
+    assert FINDINGS_TITLE in found and '<div class="record-body" id="findings"><ul class="method">' in found
+    assert '<div class="record-body"><dl class="method">' in _fold(written, "method"), "the control"
 
 
 def test_a_finished_page_with_findings_open_counts_them_near_its_top_in_every_form() -> None:
@@ -431,7 +460,7 @@ def test_a_finished_page_with_findings_open_counts_them_near_its_top_in_every_fo
     written, markdown, text = doc_page_html(page), doc_page_markdown(page), doc_page_text(page)
 
     assert f'<p class="callout" data-part="open"><a href="#findings">{line}</a></p>' in written
-    assert '<section data-part="findings" id="findings">' in written
+    assert '<div class="record-body" id="findings">' in _fold(written, "findings")
     assert written.index('class="mast"') < written.index(line) < written.index("<h1")
     assert markdown.splitlines()[2] == f"_{line}_" and markdown.index(line) < markdown.index("\n# ")
     assert [said for said in text.splitlines() if said][1] == line

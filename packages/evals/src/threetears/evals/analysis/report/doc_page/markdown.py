@@ -8,8 +8,10 @@ left findings open) or a finished page's line counting the findings left open, c
 document no longer reads, the headline as the page's heading, the lede, the flag, the confidence (each caveat's
 label, then its clause or code's checked line), the decision's entries, the options table, each claim (its text as a
 heading, the labels of the caveats it lands, each block's values, notes, caption and code's lines), explore and the next steps, then the
-appendix under its heading: the arms key, every table the input holds, what was left out and why, Method under its
-own heading (each term with the labels of the caveats it lands), the review findings left open, and the made line.
+appendix under its heading, each part under its own heading and the line saying what is inside: the arms, every table
+the input holds (:func:`~threetears.evals.analysis.report.parts.full_results.laid_out`), what was left out and why,
+Method (each term with the labels of the caveats it lands), the checks, the review findings left open; then the made
+line.
 
 A block's values are :func:`~threetears.evals.analysis.analyst.blocks.values_table`'s, the table the analyst and the
 editor read. Nothing quoted is structure: the document's prose is laid out by the writers every page shares
@@ -21,6 +23,7 @@ it sits, and print a table cell on one line with its pipes escaped.
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 
 from threetears.evals.analysis.analyst.blocks import values_table
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
@@ -52,7 +55,14 @@ from threetears.evals.analysis.report.md_parts import (
     paragraphs,
     table_lines,
 )
-from threetears.evals.analysis.report.parts.full_results import laid_out
+from threetears.evals.analysis.report.parts.appendix_words import (
+    CHECKS_SAID,
+    FINDINGS_SAID,
+    METHOD_SAID,
+    OMITTED_SAID,
+    counted,
+)
+from threetears.evals.analysis.report.parts.full_results import LaidTable, laid_out
 from threetears.evals.analysis.report.parts.model import PageMasthead
 from threetears.evals.analysis.report.parts.words import CONFIDENCE_LABEL
 from threetears.evals.analysis.style import check_definition
@@ -94,6 +104,25 @@ def _claim(claim: DocClaim) -> list[str]:
     return lines
 
 
+def _record(title: str, said: str) -> list[str]:
+    """The opening of one part of the appendix: its heading, then what is inside."""
+    return [f"### {escaped(one_line(title))}", "", inert(f"_{one_line(said)}_"), ""]
+
+
+def _laid(laid: LaidTable, *, lead: str = "") -> list[str]:
+    """A table laid out: how to read it, then each part's heading, lines and rows."""
+    lines = _record(laid.title, laid.said)
+    for line in (*([lead] if lead else []), *laid.lead):
+        lines += [inert(one_line(line)), ""]
+    for one in laid.parts:
+        lines += [f"#### {escaped(one_line(one.heading))}", ""] if one.heading else []
+        lines += [said for line in one.lead for said in (inert(one_line(line)), "")]
+        if one.table is not None:
+            lines += [*table_lines(one.table), ""]
+        lines += [said for line in one.notes for said in (inert(one_line(line)), "")]
+    return lines[:-1]
+
+
 def _lines(page: DocPage) -> Iterator[list[str]]:
     """Each part's lines, in the page's order; a blank line goes between parts."""
     yield [_masthead(page.masthead)]
@@ -132,18 +161,16 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
         ]
     yield [f"## {APPENDIX_TITLE}"]
     key = page.arms_key
-    yield [f"### {escaped(one_line(key.eyebrow))}", "", inert(one_line(key.takeaway)), "", *table_lines(key.table)]
-    for table in map(laid_out, page.full_results):
-        yield [f"### {escaped(one_line(table.title))}", "", *table_lines(table)]
+    yield _laid(replace(laid_out(key.table), title=key.eyebrow), lead=key.takeaway)
+    for table in page.full_results:
+        yield _laid(laid_out(table))
     if page.omitted:
         yield [
-            f"### {OMITTED_TITLE}",
-            "",
+            *_record(OMITTED_TITLE, OMITTED_SAID.format(count=counted(len(page.omitted), "thing"))),
             *(f"- **{escaped(one_line(item.what))}** {escaped(one_line(item.why))}" for item in page.omitted),
         ]
     yield [
-        f"### {METHOD_TITLE}",
-        "",
+        *_record(METHOD_TITLE, METHOD_SAID.format(count=counted(len(page.method), "note"))),
         *(
             f"- **{escaped(one_line(item.term))}** {escaped(one_line(item.text))}"
             + (f" _{escaped(one_line(_caveats(item.caveats)))}_" if item.caveats else "")
@@ -152,8 +179,7 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
     ]
     if page.checks:
         yield [
-            f"### {CHECKS_TITLE}",
-            "",
+            *_record(CHECKS_TITLE, CHECKS_SAID.format(count=counted(len(page.checks), "goal check"))),
             *(
                 f'- <a id="{check_anchor(check.name)}"></a>**{escaped(one_line(check.name))}**: '
                 f"{check_definition([(check.expression, None)], span=code_span)}"
@@ -162,8 +188,7 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
         ]
     if page.findings:
         yield [
-            f"### {FINDINGS_TITLE}",
-            "",
+            *_record(FINDINGS_TITLE, FINDINGS_SAID.format(count=counted(len(page.findings), "finding"))),
             *(
                 f"- **{escaped(finding.severity)}** · {escaped(one_line(finding.about))}: {escaped(one_line(finding.said))}"
                 for finding in page.findings

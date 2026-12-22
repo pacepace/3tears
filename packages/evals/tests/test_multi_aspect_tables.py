@@ -8,7 +8,7 @@ beside its own (each its own scoreboard, cost figures and a measure of its own),
   usable trials beside it), its cost and its usable trials, each head naming its aspect, every cost column in one
   form;
 - every arm by measure: a row per aspect and arm, the aspect named, each figure the aspect's own;
-- the arms key: each aspect's usable trials.
+- the arms key: each aspect's usable trials and cost.
 
 Every figure a cell states is the one its aspect's figure key resolves to. An input of one aspect, and one whose other
 aspects hold no figures of their own, lays its tables out as for one aspect.
@@ -220,7 +220,7 @@ def test_the_arms_key_counts_each_aspects_usable_trials() -> None:
     table = arms_key(held, block_look(held, fact_arms(held)), forms=PageForms.of(held)).table
     keys = [column.key for column in table.columns]
     assert "usable" not in keys
-    assert [key for key in keys if "@" in key] == [f"usable@{aspect.id}" for aspect in held.aspects]
+    assert [key for key in keys if key.startswith("usable@")] == [f"usable@{aspect.id}" for aspect in held.aspects]
     assert _row(table, held, "1017")["usable@queue discipline"].value == "238 of 240"
 
 

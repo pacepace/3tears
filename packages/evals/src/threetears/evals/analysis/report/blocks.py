@@ -365,6 +365,12 @@ class TableColumn(EvalDocumentModel):
     term: str | None = Field(
         default=None, description="The glossary term the header links to, where it is a term of art; None for none."
     )
+    better: Literal["higher", "lower"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Which way the column's measure is better; None for a column that is no measure, or one with no "
+        "better direction.",
+    )
 
     @model_validator(mode="after")
     def _the_term_is_defined(self) -> Self:
@@ -493,6 +499,17 @@ class TableCell(EvalDocumentModel):
         min_length=1,
         exclude_if=lambda value: value is None,
         description="The interval's high end as its page decided it, written as `low_text` is; set with `high`.",
+    )
+    luck: float | None = Field(
+        default=None,
+        ge=0,
+        le=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "How often two identical arms would differ by at least this arm's gap from the control on the figure, 0 to "
+            "1: what a page orders its rows by, never printed from here. None for the control, and where no comparison "
+            "paired the arms."
+        ),
     )
     status: ChartStatus | None = Field(
         default=None,

@@ -70,6 +70,7 @@ from threetears.evals.analysis.report.doc_page.text import doc_page_text
 from threetears.evals.analysis.report.html_parts import table_html
 from threetears.evals.analysis.report.model import CampaignReport, ReportBlock, TableCell, TableColumn
 from threetears.evals.analysis.report.parts.full_results import laid_out
+from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel import STRATUM_MIN_CASES, EvalStorage
 from threetears.evals.kernel.chart_query import ChartQuery
@@ -479,11 +480,28 @@ def test_a_header_row_sets_its_labels_from_the_top_and_a_long_label_takes_two_li
     by = {(rule.at, rule.selector): rule.declarations() for rule in rules}
     assert by[("", "thead th")] == {"vertical-align": "top", "border-bottom": "1px solid var(--ink-2)"}
     assert by[("@container scroll-state(scrollable:x)", ".tbl thead th")] == {"min-width": "var(--head,4.5rem)"}
-    arms = _served()["doc"].split('data-table="arms_key"', 1)[1].split("</thead>", 1)[0]
-    widths = {label: width for width, label in _HEAD.findall(arms)}
-    assert widths["Share of output spent reasoning"], arms
-    assert 9 < float(widths["Share of output spent reasoning"]) < 11, "the width of two lines, not of one"
+    widths = {label: width for width, label in _HEAD.findall(table_html(_long_headed()))}
+    assert widths[_LONG_HEAD], widths
+    assert 9 < float(widths[_LONG_HEAD]) < 11, "the width of two lines, not of one"
     assert widths["Arm"] == widths["Role"] == widths["Served model"] == "", "pinned, or two lines at the floor"
+
+
+#: A label the header's floor sets in more than two lines.
+_LONG_HEAD = "Share of output spent reasoning"
+
+
+def _long_headed() -> TableBlock:
+    """A table too wide for a host's frame, one of its labels long."""
+    heads = ["Arm", "Role", "Served model", _LONG_HEAD, *(f"Figure {at}" for at in range(12))]
+    return TableBlock(
+        section="contrasts",
+        name="probe",
+        title="Probe",
+        columns=[TableColumn(key=f"c{at}", header=head) for at, head in enumerate(heads)],
+        rows=[{f"c{at}": TableCell(value="as read") for at in range(len(heads))}],
+        order="as built",
+        total_rows=1,
+    )
 
 
 #: A column header as a table writes it: the width it carries (``--head``), empty for none, and its label.
@@ -672,35 +690,42 @@ def test_to_settle_leads_with_the_arm_and_both_counts_which_show_unscrolled_at_6
 
 @pytest.mark.parametrize("name", DOCS)
 def test_every_arm_by_measure_is_laid_out_the_way_that_gives_it_fewer_columns(name: str) -> None:
-    """On the page (HTML and Markdown) a figure per row and an arm per column where the arms are fewer than the
-    figures, else an arm per row as built; every figure the table holds is in the layout as it was. The text the
-    editor and a writer eval's judge read keeps the table as built, so a recorded judge's replay reads what it was
-    recorded on."""
+    """On the page (HTML and Markdown) an aspect at a time, a figure per row and an arm per column where the arms are
+    fewer than the figures, else an arm per row; every figure the table holds is in the layout, in a row or in the line
+    that gathers the rows alike in every arm. The text the editor and a writer eval's judge read keeps the table as
+    built."""
     page = _doc_page(name)
     (table,) = [one for one in page.full_results if one.name == "arms_by_measure"]
-    grouped = any(column.key == "aspect" for column in table.columns)
-    arms = len({row["arm"].text for row in table.rows})
-    figures = len([column for column in table.columns if column.key not in ("arm", "aspect")])
-    shown = laid_out(table)
-    assert len(shown.columns) == min(arms, figures) + 1 + grouped, (name, arms, figures)
-    if arms >= figures:
-        assert shown == table, "as many arms as figures or more: an arm per row, as built"
-        header = "Arm"
-    else:
-        keys = [column.key for column in shown.columns]
-        assert keys == [*(["aspect"] if grouped else []), "measure", *(f"arm:{at}" for at in range(arms))]
-        assert {str(row["measure"].value) for row in shown.rows} == {
-            column.header for column in table.columns if column.key not in ("arm", "aspect")
-        }
-        for row in table.rows:
-            for column in table.columns:
-                if column.key not in ("arm", "aspect") and row[column.key].value is not None:
-                    assert any(row[column.key] in printed.values() for printed in shown.rows), column.header
-        header = "Measure"
-    written = doc_page_html(page).split('data-table="arms_by_measure"', 1)[1].split("</tr>", 1)[0]
-    assert re.findall(r"<th[^>]*>([^<]+)", written)[int(grouped and header == "Measure")] == header
-    markdown = doc_page_markdown(page).split("Every arm by measure", 1)[1].split("\n\n", 2)[1]
-    assert f"| {header} |" in markdown, "the Markdown lays it out as the HTML does"
+    laid, headers = laid_out(table), []
+    figures = [column for column in table.columns if column.key not in ("arm", "aspect")]
+    for part in laid.parts:
+        rows = [row for row in table.rows if "aspect" not in row or label_case(row["aspect"].text) == part.heading]
+        gathered = " ".join(part.notes)
+        shown = (
+            []
+            if part.table is None
+            else [
+                *(column.header for column in part.table.columns),
+                *(row["measure"].text for row in part.table.rows if "measure" in row),
+            ]
+        )
+        for column in figures:
+            texts = [row[column.key].figure for row in rows if row[column.key].value is not None]
+            if not texts:
+                continue
+            assert any(label.startswith(column.header) for label in shown) != (column.header in gathered), column.header
+            if part.table is not None and column.header not in gathered:
+                printed = {cell.figure for row in part.table.rows for cell in row.values()}
+                assert all(any(text.startswith(one) for one in printed) for text in texts), (column.header, texts)
+        if part.table is not None:
+            arms = len([row for row in rows if any(row[column.key].value is not None for column in figures)])
+            turned = part.table.columns[0].key == "measure"
+            assert turned == (arms < (len(part.table.rows) if turned else len(part.table.columns) - 1)), (name, arms)
+            headers.append(part.table.columns[0].header)
+    blocks = doc_page_html(page).split('data-table="arms_by_measure"')[1:]
+    assert [re.findall(r"<th[^>]*>([^<]+)", block)[0] for block in blocks] == headers and headers
+    markdown = doc_page_markdown(page).split("### Every arm by measure", 1)[1]
+    assert all(f"| {header} |" in markdown for header in headers), "the Markdown lays it out as the HTML does"
     text = doc_page_text(page).split("## Every arm by measure", 1)[1]
     assert text.split("\n")[1].startswith("| Arm |"), "the editor's and judge's text keeps the table as built"
 
@@ -710,9 +735,12 @@ def test_both_layouts_occur_a_few_arms_turned_and_a_sweep_as_built() -> None:
 
     def shown(name: str) -> TableBlock:
         (table,) = [one for one in _doc_page(name).full_results if one.name == "arms_by_measure"]
-        return laid_out(table)
+        (part,) = laid_out(table).parts
+        assert part.table is not None
+        return part.table
 
-    assert shown("prototype3/kairo").columns[0].key == "measure"
+    kairo = shown("prototype3/kairo")
+    assert [column.key for column in kairo.columns] == ["measure", "arm:0", "arm:1", "arm:2"]
     sweep = shown("prototype3/r2")
     assert sweep.columns[0].key == "arm" and len(sweep.rows) == 18
 
@@ -1095,10 +1123,10 @@ def test_a_frame_under_700_px_sets_its_headings_a_step_smaller() -> None:
     assert float(small["h2"]["font-size"].removesuffix("rem")) <= 1.25
 
 
-#: Each header of the written report's Arms table as drawn: how many lines its label sets in, where its first line
+#: Each header of a wide table as drawn: how many lines its label sets in, where its first line
 #: stands below the cell's top, and whether the frame scrolls.
 _HEAD_PROBE = """() => {
-  const table = document.querySelector('[data-table="arms_key"] table'), frame = table.closest('.tbl');
+  const table = document.querySelector('[data-table="probe"] table'), frame = table.closest('.tbl');
   const heads = [...table.querySelectorAll('thead th')].map(th => {
     const range = document.createRange(); range.selectNodeContents(th);
     const tops = [...new Set([...range.getClientRects()].map(rect => Math.round(rect.top)))].sort((a, b) => a - b);
@@ -1109,20 +1137,20 @@ _HEAD_PROBE = """() => {
 
 
 @pytest.mark.browser
-def test_the_arms_table_s_header_row_sets_every_label_from_the_top_in_two_lines_at_most_at_688_px(
+def test_a_wide_table_s_header_row_sets_every_label_from_the_top_in_two_lines_at_most_at_688_px(
     tmp_path: Path,
 ) -> None:
-    """Drawn in a host's 688 px frame, where the written report's Arms table scrolls anyway: no label takes more than
-    two lines (``Share of output spent reasoning`` took five, past the frame's edge, and set the row's height), and
-    every label's first line stands at one height, from the top."""
+    """Drawn in a host's 688 px frame, a table that scrolls anyway: no label takes more than
+    two lines (``Share of output spent reasoning`` took five, and set the row's height), and every label's first line stands at one height, from the top."""
     _browser()
     path = tmp_path / "doc.html"
-    path.write_text(_served()["doc"], encoding="utf-8")
+    page = _served()["doc"]
+    path.write_text(page.replace("</article>", f"{table_html(_long_headed())}</article>", 1), encoding="utf-8")
     drawn, errors = rendered(path, _HEAD_PROBE, width=FRAME_PX)
     assert not errors, errors
-    assert drawn["scrolls"], "the control: the Arms table scrolls in a 688 px frame"
+    assert drawn["scrolls"], "the control: the table scrolls in a 688 px frame"
     lines = {head["label"]: head["lines"] for head in drawn["heads"]}
-    assert lines["Share of output spent reasoning"] == 2, lines
+    assert lines[_LONG_HEAD] == 2, lines
     assert max(lines.values()) <= 2, lines
     assert len({head["first"] for head in drawn["heads"]}) == 1, drawn["heads"]
 
