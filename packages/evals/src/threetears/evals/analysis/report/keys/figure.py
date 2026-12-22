@@ -72,6 +72,9 @@ _FILTER_MEANS: dict[str, str] = {
 #: The least amount :data:`Filter` ``usd_whole`` reads: under it, whole dollars round away too much of the figure.
 _WHOLE_DOLLARS_FROM = 10.0
 
+#: The unit a cost read as a multiple of another is written in.
+MULTIPLE_UNIT = "times"
+
 #: How a count from zero to twenty reads as a word (the ``words`` filter), in order; a translation replaces them here.
 _COUNT_WORDS: tuple[str, ...] = (
     "zero",
@@ -235,6 +238,7 @@ def _listed(options: Sequence[str]) -> str:
 _SCALE_COUNTS: dict[str, int] = {"usd": 1, "usd_per_1k": 1000, "usd_per_1m": 1_000_000}
 
 __all__ = [
+    "MULTIPLE_UNIT",
     "FILTER_SPELLINGS",
     "PERCENTILE_NAMES",
     "Figure",

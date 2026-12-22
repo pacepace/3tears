@@ -17,6 +17,7 @@ from threetears.evals.analysis.costs import (
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.report.cost_unit import REPLIES, CostBasis, MoneyRuler, money_ruler, per_count, per_noun
 from threetears.evals.analysis.report.keys.figure import (
+    MULTIPLE_UNIT,
     DIRECTION_WORDS,
     Figure,
     Scale,
@@ -25,6 +26,7 @@ from threetears.evals.analysis.report.keys.figure import (
     _listed,
 )
 from threetears.evals.analysis.report.keys.luck import contrast_said, reading_said
+from threetears.evals.analysis.report.keys.multiples import cost_multiple
 from threetears.evals.analysis.report.keys.names import _measure_reader_name, reader_name
 from threetears.evals.analysis.report.keys.vocabulary import (
     _LedgerAs,
@@ -319,6 +321,7 @@ _CONTRAST_STATISTICS = (
     "pairing_r",
     "aa_delta",
     "aa_luck",
+    "multiple",
 )
 
 
@@ -349,6 +352,12 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
         if statistic == "aa_delta":
             return _number(path, contrast.aa.delta, apart, scale, unit=unit, change=True)
         return replace(_number(path, contrast.aa.luck, "how often luck alone would give that", "share"), luck=True)
+    if statistic == "multiple":
+        # The arm's cost over the control's, which only money spent has (keys/multiples.py).
+        multiple = cost_multiple(report_input, contrast)
+        if multiple is None:
+            raise _unstated(path, "names a cost as a multiple of the control's, and the two are no money both spent")
+        return Figure(path=path, kind="number", value=multiple, scale="plain", unit=MULTIPLE_UNIT)
     if statistic == "level":
         return _text(path, contrast.level, "the interval's level")
     if statistic in ("n_cases", "control_n_cases"):
