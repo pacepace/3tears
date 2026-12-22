@@ -64,6 +64,7 @@ from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import LateCriterion, ReportInput
 from threetears.evals.analysis.style import humanize, lever_reader_name
+from threetears.evals.kernel.analysis_measures import observed_name
 from threetears.evals.kernel.report_doc import ReportDoc, is_analyst_caveat
 
 __all__ = [
@@ -276,18 +277,23 @@ def _late_label(caveat_ids: Sequence[str], report_input: ReportInput, look: Page
     return LATE_SENTENCE["one" if len(choices) == 1 else "many"].format(count=count, choices=_and_list(choices))
 
 
-def _unreported_name(observation: str) -> str:
-    """An unreported observation as its label names it, whole: the measure's name in words, then its reason in
+def _unreported_name(observation: str, report_input: ReportInput) -> str:
+    """An unreported observation as its label names it, whole: a measure somebody declared by its reader name and why no
+    arm is compared on it, else the measure's name in words, then its reason in
     parentheses as written, where it has one (``grounded share (a judge-graded host measure: ...; dropped, not
     pooled)``). The reason is free text that may hold a colon, so nothing after the name is cut or reworded, and two
     measures dropped for one reason keep two labels."""
+    held = next((one for one in report_input.caveats.not_compared if one.measure == observed_name(observation)), None)
+    if held is not None:
+        return f"{held.name} ({held.why})"
     name, opened, reason = observation.partition(" (")
     return f"{humanize('dimension', name)}{opened}{reason}"
 
 
 def _setting_name(caveat_id: str, report_input: ReportInput) -> str:
-    """What a confound's id names, its namespace left off: a setting by its declared name, else in words."""
-    name = caveat_id.rsplit(":", 1)[-1]
+    """What a confound's id names, its namespace left off: a setting by its declared name, else in words; a resolved
+    setting folded into the one written into it by that one's, since the two are one change."""
+    name = report_input.caveats.knobs.get(caveat_id.partition(":")[2]) or caveat_id.rsplit(":", 1)[-1]
     if name in report_input.lever_names:
         return lever_reader_name(name, report_input.lever_names)
     return humanize("dimension", name)
@@ -301,7 +307,7 @@ def _confound_fact(
     one's change, so it is named only where it stands alone."""
     folded = [caveat_id for caveat_id in caveat_ids if caveat_id.startswith("confound:unverified_fold:")]
     named = [caveat_id for caveat_id in caveat_ids if caveat_id not in folded] or folded
-    settings = _and_list([_setting_name(caveat_id, report_input) for caveat_id in named])
+    settings = _and_list(list(dict.fromkeys(_setting_name(caveat_id, report_input) for caveat_id in named)))
     if touch.arms is not None and not touch.arms:
         return TANGLED_NOWHERE.format(settings=settings)
     if touch.arms is None:
@@ -355,7 +361,7 @@ def _fact(
     if named is not None:
         name = look.reader(named, rest)
     elif first.kind == "unreported":
-        name = _unreported_name(rest)
+        name = _unreported_name(rest, report_input)
     else:
         name = _setting_name(first.id, report_input)
     arms, ending = _clearing(first, look)

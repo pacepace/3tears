@@ -13,6 +13,10 @@ from collections.abc import Sequence
 from typing import Final
 
 __all__ = [
+    "ADDS_LEAD",
+    "LEAVES_OUT_LEAD",
+    "TEXT_HEADING",
+    "WHOLE_LEAD",
     "ABOUT_THE_TEST",
     "ABOUT",
     "AGAINST",
@@ -100,6 +104,13 @@ ALIKE_NOTE: Final = "The same in every arm: {names}."
 
 #: The rows of the arms table that are the same for every arm.
 SAME_ARMS_NOTE: Final = "The same for every arm. {names}."
+
+#: A setting too long for a cell, in its own fold: its heading, each sentence it changes in the text it is read against,
+#: and what opens the text whole.
+TEXT_HEADING: Final = "{arm}: {setting}"
+ADDS_LEAD: Final = "Added to {base}'s: {words}"
+LEAVES_OUT_LEAD: Final = "Left out of {base}'s: {words}"
+WHOLE_LEAD: Final = "The whole text, the entries the arms differ in first:"
 
 #: An arm that holds no figure on an aspect takes no column there.
 ARM_NOT_HERE: Final = "No figures here for {arms}."

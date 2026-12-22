@@ -16,9 +16,11 @@ priced`` in place of a cost, which would be a smaller total read as whole; an ar
 ``unpriced``, never ``$0``; and an arm that ran no trial on an aspect reads ``not run`` there, since nothing of it was
 left unpriced.
 
-**A setting is said in words** (:func:`setting_said`): ``served by Anthropic only, no fallback``, never the JSON it is
-stored as, which the table's last column keeps whole for whoever has to match it. A setting an arm leaves out has the
-control's value, which its cell says; one the control does not state either is ``not stated``.
+**A setting is said in words** (:mod:`~threetears.evals.analysis.report.setting_words`): ``served by Anthropic only, no
+fallback``, never the JSON it is stored as, which the table's last column keeps whole for whoever has to match it; one
+the arm did not set ``not changed``, with what stayed in place; and a long text by what it changes in another arm's
+(``V0's text, 1 sentence added``), with that change and the text whole in a fold of its own under the table. A setting an
+arm leaves out has the control's value, which its cell says; one the control does not state either is ``not stated``.
 
 **More than one aspect.** The input's scoreboard holds the lead aspect's trials alone, so where more than one aspect
 counts usable trials, the key lays out one column group per aspect, in the input's aspect order, each head naming
@@ -31,7 +33,6 @@ An input of one aspect, or whose other aspects count no trials of their own, is 
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Collection, Iterable, Mapping
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
@@ -56,7 +57,14 @@ from threetears.evals.analysis.report.parts.appendix_words import (
     listed,
 )
 from threetears.evals.analysis.report.parts.look import ArmLook, PageLook
-from threetears.evals.analysis.report.parts.model import WRITER_SECTION, PageArmsKey
+from threetears.evals.analysis.report.keys.names import page_arm_names
+from threetears.evals.analysis.report.setting_words import (
+    against_said,
+    is_stored_object,
+    setting_changes,
+    setting_name,
+)
+from threetears.evals.analysis.report.parts.model import WRITER_SECTION, PageArmsKey, PageSettingText
 from threetears.evals.analysis.report.words import given_name, label_case
 from threetears.evals.analysis.report.parts.words import (
     ALL_PRICED_TEMPLATE,
@@ -79,7 +87,7 @@ from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.analysis.style import lever_reader_name
 from threetears.evals.kernel.numbers import UNPRICED
 
-__all__ = ["arms_key", "pass_rate_cell", "setting_said", "unanswered_calls_said"]
+__all__ = ["arms_key", "pass_rate_cell", "unanswered_calls_said"]
 
 
 def _said(figure: Figure | None, forms: PageForms, filters: tuple[str, ...] = ()) -> str | None:
@@ -376,114 +384,40 @@ def _aspect_groups(
     return columns, cells
 
 
-def _setting_name(report_input: ReportInput, setting: str) -> str:
-    """A setting as a reader is shown it (:func:`~threetears.evals.analysis.style.lever_reader_name`, the one source
-    a computed arm name reads too): the name the input stores for its lever (``lever_names``) or for the factor its id
-    keys (``Reasoning budget``), else its id read as words where nothing declares it."""
-    declared = report_input.lever_names | {factor.id: factor.name for factor in report_input.factors if factor.name}
-    return lever_reader_name(setting, declared)
-
-
-#: What a stored value cut short ends on, and what its words then say.
-_CUT = "…"
-_CUT_SAID = "the rest was not stored"
-
-#: How an unset value is stored, and how it is said.
-_UNSET = frozenset({"", "(none)"})
-_NONE_SAID = "none"
-
-
-def _stored_object(text: str) -> tuple[dict[str, object], bool] | None:
-    """The JSON object a stored setting holds, and whether it was cut short: one that ends on an ellipsis is read up to
-    its last whole entry. None for any other text."""
-    if not text.startswith("{"):
-        return None
-    cut = text.endswith(_CUT)
-    body = text.removesuffix(_CUT).rstrip(", ")
-    while body:
-        try:
-            read = json.loads(f"{body}}}" if cut else body)
-        except json.JSONDecodeError:
-            # NOSILENT: an entry the cut fell inside is dropped, and the words say the value was cut short; text that is
-            # no JSON at all is returned as it is.
-            if not cut or "," not in body:
-                return None
-            body = body.rpartition(",")[0]
-            continue
-        return (read, cut) if isinstance(read, dict) else None
-    return None
-
-
-def _entry_said(key: str, value: object) -> str:
-    """One entry of a stored object in words: a provider routing's by what it does, any other by its name and value."""
-    several = [str(item) for item in value] if isinstance(value, list) else []
-    if several and key == "only":
-        return f"served by {listed([label_case(item) for item in several])} only"
-    if several and key == "order":
-        return f"asks {', then '.join(label_case(item) for item in several)}"
-    if several and key == "ignore":
-        return f"never served by {listed([label_case(item) for item in several])}"
-    if key == "allow_fallbacks" and isinstance(value, bool):
-        return "fallback allowed" if value else "no fallback"
-    if isinstance(value, bool):
-        said = "yes" if value else "no"
-    elif isinstance(value, dict):
-        said = f"({_object_said(value)})"
-    else:
-        said = listed(several) if several else str(value)
-    return f"{lever_reader_name(key)} {said}"
-
-
-def _object_said(held: Mapping[str, object]) -> str:
-    """A stored object in words, who serves it first; an entry that is null or empty says nothing, so it is left out."""
-    first = ("only", "order", "ignore")
-    kept = {key: value for key, value in held.items() if value is not None and value != [] and value != {}}
-    return ", ".join(_entry_said(key, kept[key]) for key in sorted(kept, key=lambda key: key not in first)) or _NONE_SAID
-
-
-def setting_said(value: object) -> str:
-    """A setting's value as a person would say it: an unset one ``none``, a stored JSON object in words (``served by
-    Anthropic only, no fallback``), anything else as written.
-
-    :param value: The setting's value, as the input stores it.
-    :return: The words.
-    """
-    text = str(value).strip()
-    if text in _UNSET:
-        return _NONE_SAID
-    held = _stored_object(text)
-    if held is None:
-        return text
-    said, cut = held
-    return f"{_object_said(said)}; {_CUT_SAID}" if cut else _object_said(said)
-
-
 def _setting_columns(report_input: ReportInput) -> tuple[list[TableColumn], dict[str, dict[str, TableCell]]]:
     """A column per setting some arm states, the model first, and each arm's cells; then, where a value was put in other
     words than it is stored in, the values as stored."""
     arms = report_input.arms
     settings = list(dict.fromkeys(setting for arm in arms for setting in arm.settings))
     settings.sort(key=lambda setting: setting != _MODEL)
-    control = next((arm.settings for arm in arms if arm.role == "control"), {})
+    control = next((arm for arm in arms if arm.role == "control"), None)
+    changes = setting_changes(report_input)
+    names = page_arm_names(report_input)
     columns = [
         TableColumn(
             key=f"setting:{setting}",
-            header=MODEL_HEADER if setting == _MODEL else label_case(_setting_name(report_input, setting)),
+            header=MODEL_HEADER if setting == _MODEL else label_case(setting_name(report_input, setting)),
         )
         for setting in settings
     ]
     cells: dict[str, dict[str, TableCell]] = {}
     for arm in arms:
-        held = {**control, **arm.settings}
-        cells[arm.id] = {
-            f"setting:{setting}": TableCell(value=setting_said(held[setting]) if setting in held else NOT_STATED)
-            for setting in settings
+        # A setting the arm leaves out is the control's, so its cell is the control's.
+        held = {
+            setting: against_said(change, names)
+            for states in (control, arm)
+            if states is not None
+            for setting, change in ((change.setting, change) for change in changes[states.id])
         }
+        model = arm.settings.get(_MODEL, control.settings.get(_MODEL) if control is not None else None)
+        if model is not None:
+            held[_MODEL] = str(model)
+        cells[arm.id] = {f"setting:{setting}": TableCell(value=held.get(setting, NOT_STATED)) for setting in settings}
     stored = {
         arm.id: "; ".join(
-            f"{_setting_name(report_input, setting)} `{value}`"
+            f"{setting_name(report_input, setting)} `{arm.setting_texts.get(setting, value)}`"
             for setting, value in arm.settings.items()
-            if _stored_object(str(value).strip()) is not None
+            if is_stored_object(value)
         )
         for arm in arms
     }
@@ -601,7 +535,22 @@ def arms_key(
         order="in the campaign's arm order",
         total_rows=len(rows),
     )
-    return PageArmsKey(eyebrow=ARMS_EYEBROW, takeaway=ARMS_TAKEAWAY, table=table)
+    names = page_arm_names(report_input)
+    texts = [
+        PageSettingText(
+            arm=look.arm(arm).name,
+            setting=change.name,
+            said=against_said(change, names),
+            base=names[change.base] if change.base is not None else "",
+            adds=list(change.adds),
+            leaves_out=list(change.leaves_out),
+            text=change.text,
+        )
+        for arm, held in setting_changes(report_input).items()
+        for change in held
+        if change.text
+    ]
+    return PageArmsKey(eyebrow=ARMS_EYEBROW, takeaway=ARMS_TAKEAWAY, table=table, texts=texts)
 
 
 def _role_word(arm: Arm) -> str:

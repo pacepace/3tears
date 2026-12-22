@@ -135,8 +135,15 @@ class Arm(_Part):
     settings: dict[str, SettingValue] = Field(
         description=(
             "Model plus every lever that differs from the control (the control lists every lever); a lever an arm "
-            "leaves out has the control's value."
+            "leaves out has the control's value. `(none)` is a lever the arm's run did not set, so its own setting "
+            "applied, and `(empty)` one it set to nothing."
         )
+    )
+    setting_texts: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda texts: not texts,
+        description="The whole text of each setting whose value above is cut short, by the setting, where the bundle "
+        "holds it: a string as it was set, anything else as JSON. A cut setting absent here is not held whole.",
     )
     reasoning_ratio: Number | None = Field(default=None, description="The share of output spent reasoning.")
     description: str | None = Field(default=None, description="What kind of candidate the arm is, in a few words.")
@@ -1035,6 +1042,15 @@ class StoppedRuns(_Part):
     )
 
 
+class NotCompared(_Part):
+    """A measure the runs recorded and the report compares no arm on."""
+
+    measure: str = Field(description="The measure's key, as the results carry it. No figure key reads it.")
+    name: str = Field(description="What a reader calls it.")
+    aspects: list[str] = Field(description="The aspects whose runs recorded it.")
+    why: str = Field(description="Why no arm is compared on it.")
+
+
 class Caveats(_Part):
     """Every disclosure the flag and the method section may need."""
 
@@ -1045,6 +1061,19 @@ class Caveats(_Part):
     latency: str | None = Field(default=None, description="Why latency is not compared, when it is not.")
     short_runs: list[ShortRun] = Field(default_factory=list, description="Runs short of usable measurements.")
     unreported: list[str] = Field(default_factory=list, description="Observations recorded but not reported.")
+    # The two below are left out of the document while empty, so an input built before them is keyed as it was.
+    not_compared: list[NotCompared] = Field(
+        default_factory=list,
+        exclude_if=lambda held: not held,
+        description="Each unreported observation that is a measure somebody declared, by its reader name and with why no "
+        "arm is compared on it: what the campaign recorded and no figure here can answer.",
+    )
+    knobs: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda held: not held,
+        description="For each confound that is a resolved setting folded into the one written into it, that one: the two "
+        "are one change, said once.",
+    )
     # Left out of the document while empty, so an input over runs that all finished reads, and is keyed, as one did
     # before the field existed.
     unfinished: list[str] = Field(
@@ -1739,6 +1768,12 @@ class ReportInput(_Part):
             "else the one its host declares. The one source every name of a lever reads (an arm's name computed from "
             "its levers, a setting, a factor, a lever-effect row); a lever absent here is printed as its id in words."
         ),
+    )
+    unset_means: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda means: not means,
+        description="What stayed in place where an arm left a setting unset, by the setting, as the host declares it "
+        "(`the persona's own directives`). A setting absent here has no declaration.",
     )
     configs: list[Config] = Field(default_factory=list, description="Each arm's level of each factor.")
     target_matrix: TargetMatrix | None = Field(default=None, description="A classifier's target matrix.")

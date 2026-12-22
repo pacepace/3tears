@@ -1118,6 +1118,7 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.kernel.host.Ordinal",
         "threetears.evals.kernel.host.RolePins",
         "threetears.evals.kernel.host.Triggered",
+        "threetears.evals.kernel.host.UnsetMeans",
         "threetears.evals.kernel.host.WorldConformanceError",
         "threetears.evals.kernel.host.check_world_conformance",
         "threetears.evals.run.ArmPlan",

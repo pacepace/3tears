@@ -146,9 +146,11 @@ class DocCompare(EvalDocumentModel):
     groups: list[DocCompareGroup] = Field(description="The rows by measure, in the document's order of measures.")
     luck: bool = Field(description="Whether any row states a luck figure, which then says how sure each gap is.")
     notes: list[str] = Field(
-        description="The small lines under it: how to read luck; how far one version run twice read apart, how many "
-        "trials each rate is over and what passes; what was not read."
+        description="The small lines under it, at most three with the document's own: how to read luck; what the arm "
+        "the others are read against is, and what was not read; how far one version run twice read apart, how many "
+        "trials each rate is over and what passes."
     )
+    aside: str = Field(description="What those lines had no room for, which Method says; empty for none.")
 
 
 class DocEntry(EvalDocumentModel):

@@ -156,7 +156,7 @@ from threetears.evals.analysis.report.parts.words import (
 )
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
 from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_TAGS, LUCK_UNKNOWN, luck_band, luck_beside, luck_said, likely_range_level
-from threetears.evals.analysis.report.keys.levers import arm_settings
+from threetears.evals.analysis.report.setting_words import arm_setting_said
 from threetears.evals.analysis.report.keys.luck import (
     ChangeLuck,
     arms_contrast,
@@ -1324,15 +1324,20 @@ def setting_value(context: ChartContext, setting: str, arm: str) -> str | None:
     :return: The value as a reader reads it, or None.
     """
     report_input = context.report_input
-    value = arm_settings(report_input).get(arm, {}).get(setting)
-    if value is None:
+    control = next((held for held in report_input.arms if held.role == "control"), None)
+    stated = next(
+        (held for held in (*(one for one in report_input.arms if one.id == arm), control) if held and setting in held.settings),
+        None,
+    )
+    value = stated.settings[setting] if stated is not None else None
+    if stated is None or value is None:
         return None
     spelled = value if isinstance(value, str) else context.forms.declared(float(value)).text
     factor = next((factor for factor in report_input.factors if factor.id == setting), None)
     for level in factor.levels if factor is not None else []:
         if spelled.casefold() in {level.id.casefold(), (level.name or level.id).casefold()}:
             return level.name or level.id
-    return spelled
+    return arm_setting_said(report_input, stated, setting) if isinstance(value, str) else spelled
 
 
 def lever_label(context: ChartContext, row: EffectRow | InteractionRow) -> tuple[str, str]:

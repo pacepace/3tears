@@ -300,6 +300,10 @@ OBSERVED_MECHANISM_PREFIX = "observed:"
 #: it, it is named there as a confound of its own with its own reason, which a bare name would overwrite.
 UNVERIFIED_FOLD_PREFIX = "unverified_fold:"
 
+#: The longest text of one level a bundle keeps whole (:attr:`LeverFacts.texts`): a standing prompt fits, and a corpus
+#: pasted into a setting does not weigh down every read of the bundle.
+LEVEL_TEXT_CHARS: Final[int] = 40_000
+
 #: The prefix a served-model confound's dimension carries — the role whose served model it names follows it.
 #: Prefixed for the reason the two above are: it shares ``confound_catalog`` with lever names, and a host
 #: may name a lever anything.
@@ -3469,6 +3473,30 @@ class ArmScoreboard(EvalDocumentModel):
         return self
 
 
+class LeverFacts(EvalDocumentModel):
+    """What a page needs to say what an arm was set to on one lever, beyond the level it is joined on."""
+
+    unset_means: str | None = Field(
+        default=None,
+        exclude_if=lambda words: words is None,
+        description="What applies where a run leaves the lever unset, as its host declares it "
+        "(`Sweepable.unset_means`): `the persona's own directives`. None = the host declares nothing.",
+    )
+    knob: str | None = Field(
+        default=None,
+        exclude_if=lambda lever: lever is None,
+        description="For a resolved surface, the fixed lever written into it (`Sweepable.resolves_into`): the two are one "
+        "change under two ids, so a page says it once. None = the lever is no knob's surface.",
+    )
+    texts: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda texts: not texts,
+        description="The whole text of each level the arms differ on whose display is cut short, by the level's content "
+        f"hash: a string as it was set, anything else as its canonical JSON. One past {LEVEL_TEXT_CHARS:,} characters is "
+        "cut there and ends on `…`. A cut level absent here is not held whole.",
+    )
+
+
 class AnalysisContextBundle(EvalDocumentModel):
     """The closed context bundle a generation prompt runs over.
 
@@ -3588,6 +3616,8 @@ class AnalysisContextBundle(EvalDocumentModel):
     # in the variant index, the coverage or the declared design (`LEVEL_PRESENTATION_FIELDS`), nor a trial's
     # `case_label` (`_TRIAL_PRESENTATION_FIELDS`): a bundle naming nothing is this shape byte for byte, and naming or
     # renaming a measure, a lever, a level or a test case moves no fingerprint.
+    # Unmoved by what a page says of a level: `lever_facts` and `unreported_names` are additive and optional, top-level
+    # fields outside `_V2_FIELDS`, written only where they hold something.
     # Unmoved by the run apparatus and the unanswered calls: each run summary's `apparatus` and each arm's
     # `scoreboard[].unanswered` are written only when the run recorded one or a usage row counted them, so a bundle over
     # runs that recorded neither is this shape byte for byte and its fingerprint stays put. A run recording either moves
@@ -3667,6 +3697,27 @@ class AnalysisContextBundle(EvalDocumentModel):
             "production check and a lever-effect row read, when a page is rendered. A lever absent here has no declaration at all "
             "and is printed as its id read as words. Presentation only: written only when a lever is named and no part "
             "of the bundle's fingerprint, so renaming a lever stales no analysis."
+        ),
+    )
+    lever_facts: dict[str, LeverFacts] = Field(
+        default_factory=dict,
+        exclude_if=lambda facts: not facts,
+        description=(
+            "What a page says of a lever's levels that their displays cannot, by lever id: what an unset level leaves in "
+            "place, the knob a resolved surface was written from, and each cut level's whole text. A lever absent here "
+            "has none of the three. Presentation only: the levels themselves are joined on their content hashes, so this "
+            "is written only where it holds something and is no part of the bundle's fingerprint. A bundle assembled "
+            "before the field holds none, and a page then says a cut level's text is not held."
+        ),
+    )
+    unreported_names: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda names: not names,
+        description=(
+            "What a reader calls each measure the results carry and the bundle does not compare "
+            "(`telemetry.measures.unreported_observations`), by its key, as its registry declares it; those measures are "
+            "in no catalogue. A measure absent here is named by its key in words. Presentation only, and no part of the "
+            "bundle's fingerprint."
         ),
     )
     template_id: str | None = Field(default=None, description="Referenced eval_template (the Behavior), or None.")
@@ -4655,9 +4706,10 @@ class AnalysisContextBundle(EvalDocumentModel):
 
 #: The bundle fields a version 2 fingerprint leaves out: what built the bundle, when its results
 #: were written, and how a page prints its aspect, its checks and its levers (the presentation fields of the aspect and
-#: the template, which the bundle carries under their own names, and ``lever_names``), not what it read.
+#: the template, which the bundle carries under their own names, ``lever_names``, ``lever_facts`` and
+#: ``unreported_names``), not what it read.
 _NOT_EVIDENCE: frozenset[str] = (
-    frozenset({"package_version", "first_result_at", "lever_names"})
+    frozenset({"package_version", "first_result_at", "lever_names", "lever_facts", "unreported_names"})
     | ASPECT_PRESENTATION_FIELDS
     | TEMPLATE_PRESENTATION_FIELDS
 )
@@ -5234,6 +5286,8 @@ def host_declarations_digest(profile: HostProfile) -> str:
 
 
 __all__ = [
+    "LEVEL_TEXT_CHARS",
+    "LeverFacts",
     "ASPECT_BUNDLE_SHAPE",
     "AliasedFactors",
     "AnalysisContextBundle",

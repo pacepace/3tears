@@ -81,6 +81,7 @@ from threetears.evals.analysis.report.doc_page.model import (
 )
 from threetears.evals.analysis.report.doc_page.words import (
     RUNS_TERM,
+    TABLE_TERM,
     CLAIM_WORD,
     CONFIDENCE_SAID,
     DEGRADED_BLOCK,
@@ -685,7 +686,11 @@ def build(
     labels = _labels(doc, reader, look)
     order = page_order(doc, report_input)
     unsaid = _still_unsaid([claim.caveats for claim in doc.claims], order[0])
-    compared = compare_table(report_input, doc.compare, look, forms=forms) if doc.compare is not None else None
+    compared = (
+        compare_table(report_input, doc.compare, look, forms=forms, also=doc.also_tested is not None)
+        if doc.compare is not None
+        else None
+    )
     said = [split_sentences(reader.written(claim.text, f"claims[{i}].text")) for i, claim in enumerate(doc.claims)]
     claims = [
         DocClaim(
@@ -747,6 +752,11 @@ def build(
             )
             for index, item in enumerate(doc.method)
         ]
+        + (
+            [DocTerm(term=TABLE_TERM, text=compared.aside, caveats=[])]
+            if compared is not None and compared.aside
+            else []
+        )
         + ([DocTerm(term=RUNS_TERM, text=method, caveats=[])] if method else []),
         findings=_findings(findings, {claim.id: claim.place for claim in claims}, reader),
         made=made,

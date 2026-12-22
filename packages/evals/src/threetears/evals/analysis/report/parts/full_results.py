@@ -94,7 +94,7 @@ from threetears.evals.analysis.report.parts import appendix_words as words
 from threetears.evals.analysis.report.parts.appendix_words import counted, listed
 from threetears.evals.analysis.report.parts.charting import measure_words, money_words, stat_value
 from threetears.evals.analysis.report.parts.look import GATE_STATUS, PageLook, Quantity
-from threetears.evals.analysis.report.parts.model import WRITER_SECTION
+from threetears.evals.analysis.report.parts.model import WRITER_SECTION, PageArmsKey
 from threetears.evals.analysis.report.parts.tables import pass_rate_cell
 from threetears.evals.analysis.report.words import given_name, label_case
 from threetears.evals.analysis.report.parts.words import (
@@ -133,7 +133,7 @@ from threetears.evals.analysis.style import humanize, lever_reader_name
 
 from threetears.evals.kernel.metrics import MEASURING_SPEND_MEASURES
 
-__all__ = ["LaidPart", "LaidTable", "every_table", "laid_out"]
+__all__ = ["LaidPart", "LaidTable", "arms_laid", "every_table", "laid_out"]
 
 
 #: Each corrected comparison's verdict's pill: a separated gain or equivalence good, a regression bad, the rest
@@ -1425,6 +1425,27 @@ def _arms_laid(table: TableBlock) -> LaidTable:
     notes = (words.SAME_ARMS_NOTE.format(names=alike),) if same else ()
     said = words.ARMS_SAID.format(arms=counted(len(arms), "arm"))
     return LaidTable(table.name, table.title, said, (LaidPart("", grid, notes=notes),))
+
+
+def arms_laid(key: PageArmsKey) -> LaidTable:
+    """The arms table with each setting too long for a cell in a fold of its own under it: what the arm changed first,
+    then its text whole.
+
+    :param key: The arms key.
+    :return: It laid out, under the key's own title.
+    """
+    laid = _arms_laid(key.table)
+    texts = []
+    for held in key.texts:
+        lines = [
+            *(words.ADDS_LEAD.format(base=held.base, words=said) for said in held.adds),
+            *(words.LEAVES_OUT_LEAD.format(base=held.base, words=said) for said in held.leaves_out),
+            words.WHOLE_LEAD,
+            *held.text.splitlines(),
+        ]
+        heading = words.TEXT_HEADING.format(arm=held.arm, setting=held.setting)
+        texts.append(LaidPart(heading, None, lead=tuple(lines), fold=held.said))
+    return replace(laid, title=key.eyebrow, parts=(*laid.parts, *texts))
 
 
 def laid_out(table: TableBlock, *, first: str = "") -> LaidTable:

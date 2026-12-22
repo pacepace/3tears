@@ -44,7 +44,6 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import replace
 
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.report.chart_levels import levels_said
@@ -104,7 +103,7 @@ from threetears.evals.analysis.report.parts.appendix_words import (
     PASS_RULE_TITLE,
     counted,
 )
-from threetears.evals.analysis.report.parts.full_results import LaidTable, laid_out
+from threetears.evals.analysis.report.parts.full_results import LaidTable, arms_laid, laid_out
 from threetears.evals.analysis.style import check_definition
 from threetears.evals.analysis.report.parts.model import PageArmsKey, PageMasthead
 
@@ -374,7 +373,7 @@ def _laid(part: str, laid: LaidTable, *, lead: str = "") -> str:
 
 
 def _arms_key(key: PageArmsKey) -> str:
-    return _laid("arms", replace(laid_out(key.table), title=key.eyebrow), lead=key.takeaway)
+    return _laid("arms", arms_laid(key), lead=key.takeaway)
 
 
 def _omitted(omitted: Sequence[DocOmitted]) -> str:

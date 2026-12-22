@@ -247,9 +247,20 @@ class MeasureCollection(EvalDocumentModel):
             "that absent_scopes cannot: a subsystem with undescribed telemetry still measures "
             "nothing, while one described phase timing keeps its scope off the absent list. An "
             "entry is a measure name, optionally followed by a parenthesised reason where one "
-            "applies to every withholding result — read for a human, not parsed."
+            "applies to every withholding result — read for a human; only its name is ever taken off it "
+            "(`observed_name`)."
         ),
     )
+
+
+def observed_name(observation: str) -> str:
+    """The measure an unreported observation is of (:attr:`MeasureCollection.unreported_observations`): its key, with no
+    reason. A key holds no space before a parenthesis, so the first `` (`` opens the reason.
+
+    :param observation: The entry.
+    :return: The measure's key.
+    """
+    return observation.partition(" (")[0]
 
 
 #: What a bar's verdict on one cell came to — see :attr:`BarVerdict.decision`.
@@ -455,4 +466,5 @@ __all__ = [
     "BarVerdict",
     "MeasureCollection",
     "MeasureSummary",
+    "observed_name",
 ]

@@ -60,6 +60,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     OMITTED_TITLE,
 )
 from threetears.evals.analysis.report.md_parts import one_line, pipe_table
+from threetears.evals.analysis.report.parts.full_results import arms_laid
 from threetears.evals.analysis.report.parts.words import RUN_TEMPLATE, SYNTHETIC
 
 #: The entry points, with their callers: the analyst's ``report_check`` (``ops/analyst.py``) returns a draft's
@@ -225,6 +226,8 @@ def _appendix(page: DocPage) -> Iterator[list[str]]:
     yield [f"# {APPENDIX_TITLE}"]
     key = page.arms_key
     yield [f"## {key.eyebrow}", key.takeaway, *_table(key.table)]
+    for one in arms_laid(key).parts[1:]:
+        yield [f"### {one.heading} ({one.fold})", *one.lead]
     for table in page.full_results:
         yield [f"## {table.title}", *_table(table)]
     if page.omitted:

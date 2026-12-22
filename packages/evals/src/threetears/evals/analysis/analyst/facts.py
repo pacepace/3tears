@@ -55,7 +55,10 @@ from threetears.evals.analysis.caveats import late_on
 from threetears.evals.analysis.cell_mean import NoCellMean, cell_mean_interval
 from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES, cost_source_keys, set_rate_said
-from threetears.evals.analysis.report.keys.names import NamedKind, reader_names
+from threetears.evals.analysis.report.keys.names import NamedKind, page_arm_names, reader_names
+from threetears.evals.analysis.report.level_words import is_unset
+from threetears.evals.analysis.report.setting_words import against_said, arm_is_said, setting_changes
+from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report.call import (
     Caveat,
     CaveatReach,
@@ -116,6 +119,16 @@ __all__ = [
 ]
 
 #: What every unknown-id refusal tells the analyst to do: read the ids the snapshot holds.
+#: What a long text is read against, in a row of the overview.
+OTHERS_READ_AGAINST = "Nothing: the other arms' texts are read against this one, the closest to all of them."
+READ_WHOLE = "Nothing: it is given as it is."
+UNREAD_BASE = (
+    "{base} left this setting as it was, and what that says was not recorded, so how this text differs from {base}'s "
+    "own is not known."
+)
+TEXT_CUT = "{shown:,} of {whole:,} characters are shown; the page's arms fold holds the text whole."
+SENTENCES_CUT = "{count} more changed sentences are too long to show; the page's arms fold holds them."
+
 _OVERVIEW_REMEDY = "campaign_overview lists every arm, aspect, measure key, stratum, task and cell this snapshot holds"
 
 #: Each listing's default page: as many rows as keep its text within what one tool result may take of an analyst's
@@ -284,6 +297,58 @@ def _known(value: str | None, held: Iterable[str], what: str) -> None:
 # --- campaign_overview ----------------------------------------------------------------------------------------------
 
 
+class SettingTextRow(_Fact):
+    """One long text an arm was set to: what it changes in the text it is read against, or the text itself."""
+
+    setting: str = Field(description="The setting, by its reader name.")
+    read_against: str = Field(
+        description="What it is read against: another arm's text, and how much of it this one keeps; or that nothing is, "
+        "and why."
+    )
+    adds: list[str] = Field(
+        default_factory=list, exclude_if=lambda held: not held, description="The sentences it adds to that text."
+    )
+    leaves_out: list[str] = Field(
+        default_factory=list, exclude_if=lambda held: not held, description="The sentences it leaves out of that text."
+    )
+    text: str | None = Field(
+        default=None,
+        exclude_if=lambda held: held is None,
+        description="The text, where it is read against none: the entries the arms differ in first, each by its number.",
+    )
+    cut: str | None = Field(
+        default=None,
+        exclude_if=lambda said: said is None,
+        description="What was cut from this row, where anything was.",
+    )
+
+
+class NotComparedRow(_Fact):
+    """Measures the runs recorded and no figure here compares an arm on, those not compared for one reason together."""
+
+    names: dict[str, str] = Field(
+        description="Each measure's reader name, by its figure key (`not_compared.<measure>`): name it on the page by "
+        "the key."
+    )
+    aspects: list[str] = Field(description="The aspects whose runs recorded them.")
+    why: str = Field(description="Why no arm is compared on them.")
+
+
+class SetOutToLearn(_Fact):
+    """What the campaign was run to learn, and what it recorded that no figure here can answer it with."""
+
+    asked: CitedFigure | None = Field(
+        description="Its question (`meta.question`), else the behaviour it was run on (`meta.behavior`); none where it "
+        "states neither."
+    )
+    not_compared: list[NotComparedRow] = Field(
+        default_factory=list,
+        exclude_if=lambda held: not held,
+        description="Measures recorded and not compared. Read these against `asked` before anything else: where what the "
+        "campaign asks about is measured only here, page one's first job is to say the question can't be answered.",
+    )
+
+
 class ArmRow(_Fact):
     """One arm: who it is, how it is set up, and how its trials came out."""
 
@@ -291,8 +356,21 @@ class ArmRow(_Fact):
     role: str = Field(description="control, or challenger: a candidate measured against the control.")
     short_name: str | None = Field(description="The arm's short name, where the input gives one.")
     served_model: str | None = Field(description="The model that served its replies.")
+    what_it_is: str = Field(
+        default="",
+        exclude_if=lambda said: not said,
+        description="What it is, from what it was set to: code's words, for you to name it by once.",
+    )
     settings: list[CitedFigure] = Field(
-        description="Its settings (`settings.<arm>.<setting>`): a number where the input holds one, else its text."
+        description="Its settings (`settings.<arm>.<setting>`): a number where the input holds one, else its words. `not "
+        "changed` is a setting its run left alone, so what the subject or its provider already had applied: never "
+        "write that the arm ran without it."
+    )
+    # Left out when empty, so an arm set to short values alone reads as it did before the field existed.
+    texts: list[SettingTextRow] = Field(
+        default_factory=list,
+        exclude_if=lambda rows: not rows,
+        description="Each long text it was set to, by what it changes in another arm's.",
     )
     scoreboard: list[CitedFigure] = Field(description="How its trials came out (`scoreboard.<arm>.<count>`).")
     # Left out when empty, so an arm whose calls all came back reads as it did before the field existed.
@@ -553,6 +631,9 @@ class CampaignOverview(_Fact):
 
     snapshot: str = Field(description="The snapshot every figure here is read from.")
     meta: list[CitedFigure] = Field(description="The campaign's own words (`meta.<field>`), each it states.")
+    set_out_to_learn: SetOutToLearn = Field(
+        description="What the campaign was run to learn, beside what it recorded about it and does not compare."
+    )
     n_candidates: CitedFigure = Field(description="How many candidates ran.")
     cases: CitedFigure | None = Field(description="The cases the asked aspect ran, where its arms agree on one count.")
     repeats: CitedFigure | None = Field(description="The repeats each case ran, where the arms agree.")
@@ -605,6 +686,77 @@ def _unanswered(report_input: ReportInput, arm_id: str) -> list[CitedFigure]:
     # The bare count is not counted where a role counted one kind only, so it is cited where it reads.
     keys = [f"calls.unanswered.{arm_id}", *(f"calls.unanswered.{arm_id}.{field}" for field in _UNANSWERED)]
     return _figures(keys, report_input)
+
+
+#: The most characters of one arm's text, or of what it changes in another's, an overview carries: a standing prompt's
+#: differing entries fit, and five arms' whole prompts do not crowd out the evidence.
+_TEXT_CHARS = 3_000
+
+
+def _setting_texts(report_input: ReportInput, arm_id: str) -> list[SettingTextRow]:
+    """Each long text an arm was set to (:func:`~threetears.evals.analysis.report.setting_words.setting_changes`): what
+    it changes in another arm's, or, for the text the others are read against, the text."""
+    base = report_input.base_arm
+    names = page_arm_names(report_input)
+    rows = []
+    for change in setting_changes(report_input)[arm_id]:
+        if not change.text:
+            continue
+        # The arm the others are read against ran a text of its own that no run recorded, so no change from it is known.
+        unread = base is not None and change.setting in base.settings and is_unset(base.settings[change.setting])
+        unknown = UNREAD_BASE.format(base=names[base.id]) if base is not None and unread else ""
+        if change.base is None:
+            read_by = any(
+                other.base == arm_id and other.setting == change.setting
+                for held in setting_changes(report_input).values()
+                for other in held
+            )
+            said = OTHERS_READ_AGAINST if read_by else READ_WHOLE
+            whole = len(change.text)
+            rows.append(
+                SettingTextRow(
+                    setting=change.name,
+                    read_against=" ".join(part for part in (said, unknown) if part),
+                    text=change.text[:_TEXT_CHARS],
+                    cut=TEXT_CUT.format(shown=_TEXT_CHARS, whole=whole) if whole > _TEXT_CHARS else None,
+                )
+            )
+            continue
+        left = _TEXT_CHARS
+        kept: dict[str, list[str]] = {"adds": [], "leaves_out": []}
+        dropped = 0
+        for field, sentences in (("adds", change.adds), ("leaves_out", change.leaves_out)):
+            for sentence in sentences:
+                if len(sentence) > left:
+                    dropped += 1
+                    continue
+                left -= len(sentence)
+                kept[field].append(sentence)
+        rows.append(
+            SettingTextRow(
+                setting=change.name,
+                read_against=" ".join(
+                    part for part in (f"{label_case(against_said(change, names))}.", unknown) if part
+                ),
+                adds=kept["adds"],
+                leaves_out=kept["leaves_out"],
+                cut=SENTENCES_CUT.format(count=dropped) if dropped else None,
+            )
+        )
+    return rows
+
+
+def _set_out_to_learn(report_input: ReportInput) -> SetOutToLearn:
+    alike: dict[tuple[tuple[str, ...], str], dict[str, str]] = {}
+    for held in report_input.caveats.not_compared:
+        named = cite(f"not_compared.{held.measure}", report_input)
+        alike.setdefault((tuple(held.aspects), held.why), {})[named.key] = named.reads
+    return SetOutToLearn(
+        asked=cite_if("meta.question", report_input) or cite_if("meta.behavior", report_input),
+        not_compared=[
+            NotComparedRow(names=names, aspects=list(aspects), why=why) for (aspects, why), names in alike.items()
+        ],
+    )
 
 
 def _late_name(late: LateCriterion) -> str:
@@ -745,6 +897,8 @@ def campaign_overview(
             role=arm.role,
             short_name=arm.short_name,
             served_model=arm.served_model,
+            what_it_is=arm_is_said(report_input, arm),
+            texts=_setting_texts(report_input, arm.id),
             settings=_figures((f"settings.{arm.id}.{name}" for name in arm.settings), report_input),
             scoreboard=(
                 _figures((f"scoreboard.{arm.id}.{count}" for count in _SCOREBOARD), report_input)
@@ -848,6 +1002,7 @@ def campaign_overview(
     return CampaignOverview(
         snapshot=snapshot_id,
         meta=_figures((f"meta.{field}" for field in _META_FIELDS), report_input),
+        set_out_to_learn=_set_out_to_learn(report_input),
         n_candidates=cite("n_candidates", report_input),
         cases=cite_if("cases", report_input),
         repeats=cite_if("repeats", report_input),
