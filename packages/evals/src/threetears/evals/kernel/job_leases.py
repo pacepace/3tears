@@ -132,6 +132,185 @@ async def _pending_after(
     return {future for future in waited if not future.done()}
 
 
+async def _returned_within(
+    sleep: Callable[[float], Awaitable[None]], waiting: asyncio.Future[Any], seconds: float
+) -> bool:
+    """Whether a store call returned within ``seconds`` by ``sleep``: the one bound every call here is waited for under.
+
+    A call still running then, or when its waiter is cancelled, is cancelled as a timeout cancels it. Its worker thread
+    runs on, and nothing reads what it returns.
+    """
+    try:
+        return not await _pending_after(sleep, [waiting], seconds)
+    finally:
+        if not waiting.done():
+            waiting.cancel()
+
+
+#: What one attempt to take, extend or release a record's lease found (:class:`RecordLease`): ``done``, the write
+#: landed; ``held``, another holding's unlapsed lease refused the take; ``gone``, there is no such record; ``closed``,
+#: nothing holds the record any more, by its own account; ``passed``, its lease is another holding's; ``lapsed``, it is
+#: this holding's and has expired in the store's time, which nothing revives; ``contended``, every write lost its race.
+LeaseState = Literal["done", "held", "gone", "closed", "passed", "lapsed", "contended"]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class LeaseAnswer[R]:
+    """What a :class:`RecordLease` found, and the record it found it on.
+
+    :ivar state: What was found.
+    :ivar read: The record as last read, before any write made of it; ``None`` where there is none, or for ``contended``.
+    """
+
+    state: LeaseState
+    read: R | None = None
+
+
+@dataclass(kw_only=True)
+class RecordLease[R]:
+    """One holding's lease on one stored record: taken, extended and released, each by a write conditional on what it read.
+
+    The one place that protocol is kept. :class:`JobLeases` extends and releases every job record it holds through one of
+    these, and the re-grade guard (:class:`~threetears.evals.run.guarded_regrade.RegradeGuard`) takes, extends and
+    releases its own document through one, so a rule about a holder is written once. (A job's lease is taken with its
+    record's first write, :meth:`JobLeases.grant`, which has nothing stored to contend with.)
+
+    **Two clocks decide whether it is still held.** The store's (:attr:`store_time`) stamps the expiry every reader
+    honours. The holder's own (:attr:`clock`) reckons how long since the lease was last extended, which is what tells a
+    holder whose store does not answer that its lease is gone: :meth:`within` gives a store call only what is left of it.
+
+    The three round-trips block, and are safe to call from any thread; the reckoning is moved on the event loop only.
+
+    :ivar holder: Who holds it.
+    :ivar epoch: Which holding of the record it is; a stored lease at another epoch has passed from this one.
+    :ivar lease_s: How long it lasts unless extended, in seconds.
+    :ivar load: Reads the record and the token a write of it is conditional on.
+    :ivar save: Writes the record over the one read under that token, raising
+        :class:`~threetears.evals.kernel.ConflictError` on a lost race.
+    :ivar store_time: Reads the store's time.
+    :ivar lease_of: The lease a record carries.
+    :ivar with_lease: The record carrying another lease, or none.
+    :ivar closed: Whether nothing holds the record any more, by its own account.
+    :ivar clock: The holder's own monotonic clock, in seconds.
+    :ivar sleep: How a bound on a store call passes.
+    :ivar renewed_at: When the lease was last known extended, on :attr:`clock`: as it was taken, then as each write
+        extending it was issued — before it, so the reckoning never credits the lease with more life than the store
+        gave it.
+    """
+
+    holder: str
+    epoch: int = 0
+    lease_s: float
+    load: Callable[[], tuple[R | None, str | None]]
+    save: Callable[[R, str | None], object]
+    store_time: Callable[[], datetime]
+    lease_of: Callable[[R], JobLease | None]
+    with_lease: Callable[[R, JobLease | None], R]
+    closed: Callable[[R], bool]
+    clock: Callable[[], float]
+    sleep: Callable[[float], Awaitable[None]]
+    renewed_at: float
+
+    def granted(self, now: datetime) -> JobLease:
+        """This holding's lease, granted at ``now`` in the store's time."""
+        return _granted(self.holder, now, self.lease_s, self.epoch)
+
+    def passed(self, lease: JobLease | None) -> bool:
+        """Whether a stored lease has passed from this holding (:func:`_passed`)."""
+        return _passed(lease, self.holder, self.epoch)
+
+    def left(self) -> float:
+        """How much of the lease is left by the holder's own count, in seconds; none or less once :meth:`outlived`."""
+        return self.renewed_at + self.lease_s - self.clock()
+
+    def outlived(self) -> bool:
+        """Whether the lease has gone unextended for its whole length by the holder's own count."""
+        return self.clock() - self.renewed_at >= self.lease_s
+
+    def extended_at(self, issued: float) -> None:
+        """Reckon the lease extended by a write issued at ``issued``; a write older than the last one counts for nothing."""
+        self.renewed_at = max(self.renewed_at, issued)
+
+    async def within(self, waiting: asyncio.Future[Any]) -> bool:
+        """Whether a store call returned within what is left of the lease, by the holder's own count.
+
+        A call still running then is let go of (:func:`_returned_within`): waiting longer for it could only learn of a
+        lease that has already lapsed.
+        """
+        return await _returned_within(self.sleep, waiting, self.left())
+
+    def take(self, write: Callable[[R | None, str | None, JobLease, datetime], object]) -> LeaseAnswer[R]:
+        """Take the lease on a record no unlapsed lease holds.
+
+        :param write: Writes the record under the lease handed to it, given the record as read (``None`` where there is
+            none, to be created), its token and the store's time; it raises
+            :class:`~threetears.evals.kernel.ConflictError` on a lost race.
+        :return: ``done``, ``held`` or ``contended``.
+        """
+        for _ in range(LEASE_WRITE_ATTEMPTS):
+            read, token = self.load()
+            now = self.store_time()
+            lease = self.lease_of(read) if read is not None else None
+            if lease is not None and lease.expires() > now:
+                return LeaseAnswer(state="held", read=read)
+            try:
+                write(read, token, self.granted(now), now)
+            except ConflictError:
+                # NOSILENT: another holder wrote the record first; the re-read names it
+                continue
+            return LeaseAnswer(state="done", read=read)
+        return LeaseAnswer(state="contended")
+
+    def extend(self) -> LeaseAnswer[R]:
+        """Extend the lease from the store's now, while it is this holding's and unlapsed.
+
+        :return: ``done``, or why it was not extended: ``gone``, ``closed``, ``passed``, ``lapsed`` or ``contended``.
+        """
+        for _ in range(LEASE_WRITE_ATTEMPTS):
+            read, token = self.load()
+            if read is None:
+                return LeaseAnswer(state="gone")
+            if self.closed(read):
+                return LeaseAnswer(state="closed", read=read)
+            lease = self.lease_of(read)
+            if lease is None or self.passed(lease):
+                return LeaseAnswer(state="passed", read=read)
+            now = self.store_time()
+            if lease.expires() <= now:
+                return LeaseAnswer(state="lapsed", read=read)
+            try:
+                self.save(self.with_lease(read, self.granted(now)), token)
+            except ConflictError:
+                # NOSILENT: another writer (the holder's own work, a cancel request) moved the record; re-read
+                continue
+            return LeaseAnswer(state="done", read=read)
+        return LeaseAnswer(state="contended")
+
+    def release(self, ending: Callable[[R], R]) -> LeaseAnswer[R]:
+        """Release the lease while no other holding has it: the record is written as ``ending`` leaves it, with none.
+
+        A lapsed lease is released too: that takes nothing from anyone.
+
+        :param ending: The record as it should stand once released.
+        :return: ``done``, or why nothing was written: ``gone``, ``closed``, ``passed`` or ``contended``.
+        """
+        for _ in range(LEASE_WRITE_ATTEMPTS):
+            read, token = self.load()
+            if read is None:
+                return LeaseAnswer(state="gone")
+            if self.closed(read):
+                return LeaseAnswer(state="closed", read=read)
+            if self.passed(self.lease_of(read)):
+                return LeaseAnswer(state="passed", read=read)
+            try:
+                self.save(self.with_lease(ending(read), None), token)
+            except ConflictError:
+                # NOSILENT: the holder's own last write moved the record; re-read and release it from there
+                continue
+            return LeaseAnswer(state="done", read=read)
+        return LeaseAnswer(state="contended")
+
+
 @dataclass(frozen=True, kw_only=True)
 class LeasedJobKind[R: EvalDocumentModel]:
     """One type of job record, as the lease machinery reads and ends it.
@@ -294,6 +473,11 @@ def lease_lapsed(record: LeasedRecord, now: datetime) -> bool:
     :return: ``True`` when the record carries no lease or its expiry is at or before ``now``.
     """
     return record.lease is None or record.lease.expires() <= now
+
+
+def _granted(holder: str, now: datetime, lease_s: float, epoch: int) -> JobLease:
+    """The lease of the holding ``(holder, epoch)``, lasting ``lease_s`` from ``now`` in the store's time."""
+    return JobLease(holder=holder, expires_at=(now + timedelta(seconds=lease_s)).isoformat(), epoch=epoch)
 
 
 def _passed(lease: JobLease | None, holder: str, epoch: int) -> bool:
@@ -684,9 +868,9 @@ class _Held:
     scope_id: str
     cancel: Callable[[str | None], object]
     stop: Callable[[], object]
-    #: The epoch of the lease this process was granted on the record: a stored lease at another epoch, or naming
-    #: another holder, is no longer this holding's (:func:`_passed`).
-    epoch: int = field(default=0)
+    #: This holding's lease on the record, and when it was last extended by this process's own count: as each successful
+    #: renewal's write, or the holder's own write extending it (:meth:`JobLeases.write_own`), was issued.
+    lease: RecordLease[Any]
     #: The cancel request last handed to the job (its ``cancel_requested_at``, :meth:`JobLeases._act_on`), and every
     #: one handed so far: a request not handed yet is a further cancel, handed over too, which the job's own rule
     #: reads (a run's first cancel drains it, a further one cuts it); one handed already, which a slower read reports
@@ -696,11 +880,6 @@ class _Held:
     #: Why the last renewal failed, as ``<error type>: <message>``, until one succeeds: the fault the record is given
     #: when the failures cost the lease (:meth:`JobLeases._expire`).
     last_failure: str | None = field(default=None)
-    #: When the lease was last known extended, on this process's monotonic clock: as it was held (just after the
-    #: write carrying its grant), then as each successful renewal's write, or the holder's own write extending it
-    #: (:meth:`JobLeases.write_own`), was issued — before it, so the reckoning never credits the lease with more life
-    #: than the store gave it. Moved on the event loop only. Read on the leases' own clock (:class:`JobLeases`).
-    renewed_at: float
     #: The renewal store call that outlived its deadline and has not yet returned, and when it was issued: while it is
     #: stuck no second renewal of the record is sent (:meth:`JobLeases._renew_one`).
     stuck_call: Future[tuple[float, _RenewalVerdict, _CancelAsked | None]] | None = field(default=None)
@@ -857,7 +1036,7 @@ class JobLeases:
             a job starting fresh.
         :return: The lease.
         """
-        return JobLease(holder=self._holder_id, expires_at=self._expiry(self._store.store_time()), epoch=epoch)
+        return _granted(self._holder_id, self._store.store_time(), self._lease_s, epoch)
 
     def _pool(self) -> ThreadPoolExecutor:
         """The leases' own pool, made when first needed (:meth:`_close_pool` lets it go; the next need makes another)."""
@@ -872,16 +1051,22 @@ class JobLeases:
         if pool is not None:
             pool.shutdown(wait=False)
 
-    def _expiry(self, now: datetime) -> str:
-        return (now + timedelta(seconds=self._lease_s)).isoformat()
-
-    def _extended(self, leased: LeasedRecord, now: datetime) -> JobLease | None:
-        """The lease ``leased`` is extended to at ``now``, by a renewal or a holder's own write; ``None`` when it is not
-        this process's to extend — another holder's, none, or lapsed by ``now``, which nothing revives."""
-        lease = leased.lease
-        if lease is None or lease.holder != self._holder_id or lease_lapsed(leased, now):
-            return None
-        return JobLease(holder=self._holder_id, expires_at=self._expiry(now), epoch=lease.epoch)
+    def _lease_on(self, kind: LeasedJobKind[Any], record_id: str, scope_id: str, epoch: int) -> RecordLease[Any]:
+        """This process's lease on a job's record, its first write just made under it."""
+        return RecordLease(
+            holder=self._holder_id,
+            epoch=epoch,
+            lease_s=self._lease_s,
+            load=lambda: self._store.load_job_record(kind.model, record_id, scope_id),
+            save=lambda record, token: self._store.save_job_record(_document(record), if_match=token),
+            store_time=self._store.store_time,
+            lease_of=lambda record: _leased(record).lease,
+            with_lease=lambda record, lease: record.model_copy(update={"lease": lease}),
+            closed=lambda record: _leased(record).lost is not None or kind.ended(record),
+            clock=self._clock,
+            sleep=self._sleep,
+            renewed_at=self._clock(),
+        )
 
     def write_own[R: EvalDocumentModel](self, stored: R, written: R, save: Callable[[R], None]) -> R:
         """The holder's own conditional write of a record it holds: ``written`` lands through ``save``, keeping the lease.
@@ -922,20 +1107,19 @@ class JobLeases:
             raise JobFenced(f"job '{leased.id}': this process let go of its lease; it writes nothing more")
         held = self._held.get(leased.id)
         lease = leased.lease
-        if held is not None and lease is not None and _passed(lease, self._holder_id, held.epoch):
+        if held is not None and lease is not None and held.lease.passed(lease):
             self._fence_passed(held, lease, ending=held.kind.ended(written))
             raise JobFenced(
                 f"{held.kind.name} job '{leased.id}': its lease passed to process {lease.holder} at epoch "
-                f"{lease.epoch}; this holding (epoch {held.epoch}) writes nothing more"
+                f"{lease.epoch}; this holding (epoch {held.lease.epoch}) writes nothing more"
             )
         issued = self._clock()  # before the store's time is read for the extension, as a renewal's is
         extended: JobLease | None = None
         if (
             held is not None
             and lease is not None
-            and lease.holder == self._holder_id
             and not held.kind.ended(written)
-            and issued - held.renewed_at >= self.renew_every_s / 2
+            and issued - held.lease.renewed_at >= self.renew_every_s / 2
         ):
             try:
                 now = self._store.store_time()
@@ -953,13 +1137,13 @@ class JobLeases:
                     level="warning",
                 )
             else:
-                extended = self._extended(leased, now)
-                if extended is None:
+                if lease_lapsed(leased, now):
                     self._fence_lapsed(held)
                     raise JobFenced(
                         f"{held.kind.name} job '{leased.id}': its lease lapsed at {lease.expires_at} by the store's "
                         "time; it writes nothing more"
                     )
+                extended = held.lease.granted(now)
         out = written.model_copy(update={"lease": extended if extended is not None else lease})
         save(out)
         if held is not None and extended is not None:
@@ -984,7 +1168,7 @@ class JobLeases:
             held.scope_id,
             lease.holder,
             lease.epoch,
-            held.epoch,
+            held.lease.epoch,
         )
         if not ending:
             self._on_loop(held.stop)
@@ -1050,7 +1234,7 @@ class JobLeases:
     @staticmethod
     def _renewed(held: _Held, issued: float) -> None:
         """Reckon ``held``'s lease extended by a write issued at ``issued``, clearing the last renewal failure."""
-        held.renewed_at = max(held.renewed_at, issued)
+        held.lease.extended_at(issued)
         held.last_failure = None
 
     def holds(self, record_id: str) -> bool:
@@ -1100,8 +1284,7 @@ class JobLeases:
                     scope_id=scope_id,
                     cancel=cancel,
                     stop=stop,
-                    epoch=epoch,
-                    renewed_at=self._clock(),
+                    lease=self._lease_on(kind, record_id, scope_id, epoch),
                 ),
             }
         )
@@ -1147,7 +1330,7 @@ class JobLeases:
         if record_id in self._let_go:
             return True
         held = self._held.get(record_id)
-        return held is not None and self._clock() - held.renewed_at >= self._lease_s
+        return held is not None and held.lease.outlived()
 
     def forget(self, record_id: str) -> None:
         """Forget a record this process let go of: its job has ended, and writes nothing more. Idempotent."""
@@ -1223,21 +1406,14 @@ class JobLeases:
             pool: ThreadPoolExecutor | None = None
             call: Future[tuple[float, _RenewalVerdict, _CancelAsked | None]] | None = None
             waiting: asyncio.Future[tuple[float, _RenewalVerdict, _CancelAsked | None]] | None = None
-            left = held.renewed_at + self._lease_s - self._clock()
             try:
                 if (
-                    left > 0
+                    held.lease.left() > 0
                 ):  # none left: the lease is already unrenewed for a whole lease, and the last failure says why
                     pool = self._pool()
                     call = pool.submit(contextvars.copy_context().run, self._renew, held)
                     waiting = asyncio.wrap_future(call)
-                    try:
-                        # Bounded by the leases' own sleep, not the loop's clock (_pending_after): a test driving
-                        # the clock drives this deadline too.
-                        hung = bool(await _pending_after(self._sleep, [waiting], left))
-                    finally:
-                        if not waiting.done():
-                            waiting.cancel()  # past its deadline, or this renewal cancelled: as a timeout cancels
+                    hung = not await held.lease.within(waiting)
                     if hung:
                         raise TimeoutError
                     started, verdict, asked = waiting.result()
@@ -1281,7 +1457,7 @@ class JobLeases:
             if verdict in ("renewed", "cancel"):
                 self._log_if_late(held, due, issued, started, self._clock())
                 self._renewed(held, issued)
-            elif verdict in (None, "contended") and self._clock() - held.renewed_at >= self._lease_s:
+            elif verdict in (None, "contended") and held.lease.outlived():
                 # Not renewed — failed, hung, or every write lost its race — for a whole lease. A hung call's deadline
                 # was the lease as it stood when the call began; the job's own writes may have extended it since
                 # (write_own), and then the lease is not lost, and the next interval renews it again.
@@ -1310,7 +1486,7 @@ class JobLeases:
             f"the renewal's store call has not returned in {round_half_even(now - held.stuck_since, 1)}s; no second renewal is sent "
             "while it is stuck, and its lease-pool thread was abandoned with the pool it ran on"
         )
-        if now - held.renewed_at >= self._lease_s:
+        if held.lease.outlived():
             held.last_failure = f"{type(stuck).__name__}: {stuck}"
             await self._expiring(held)
             return
@@ -1332,7 +1508,7 @@ class JobLeases:
         it) and the pool's wait (from then to when a lease-pool thread started it) are a starved or crowded process;
         the store call (from then until it returned) is a slow store.
         """
-        since = landed - held.renewed_at
+        since = landed - held.lease.renewed_at
         if since <= 1.5 * self.renew_every_s:
             return
         log.warning(
@@ -1403,16 +1579,10 @@ class JobLeases:
                 "the process's shutdown had ended its wait for this expiry before the write was made, and closed the "
                 "lease pool; no store call is made after it"
             )
-        # A hung store must not keep the job from stopping. Bounded by the leases' own sleep, not the loop's clock
-        # (_pending_after), and cancelled at the bound as a timeout cancels it.
+        # A hung store must not keep the job from stopping.
         writing = asyncio.ensure_future(run_blocking(self._pool(), call, *args))
         try:
-            try:
-                late = await _pending_after(self._sleep, [writing], bound)
-            finally:
-                if not writing.done():
-                    writing.cancel()
-            if late:
+            if not await _returned_within(self._sleep, writing, bound):
                 raise TimeoutError
             return writing.result()
         finally:
@@ -1585,34 +1755,21 @@ class JobLeases:
     def _renewal_round_trips(self, held: _Held) -> tuple[_RenewalVerdict, _CancelAsked | None]:
         """A renewal's reads and conditional writes: the verdict, and the cancel request its read found, when one was
         asked."""
-        for _ in range(LEASE_WRITE_ATTEMPTS):
-            record, etag = self._store.load_job_record(held.kind.model, held.record_id, held.scope_id)
-            if record is None:
-                return "fenced", None
-            leased = _leased(record)
-            if leased.lost is not None:
-                return "fenced", None
-            if held.kind.ended(record):
-                return "ended", None
-            if leased.lease is None or _passed(leased.lease, self._holder_id, held.epoch):
-                return "fenced", None
-            extended = self._extended(leased, self._store.store_time())
-            if extended is None:
-                # This process's lease, so lapsed: past its own expiry the lease is gone, whoever has noticed. Written
-                # lost here as any reader would, so this holder's later writes are refused by the record rather than
-                # by its own memory.
-                settle_job_record(self._store, held.kind, held.record_id, held.scope_id)
-                return "fenced", None
-            renewed = record.model_copy(update={"lease": extended})
-            try:
-                self._store.save_job_record(_document(renewed), if_match=etag)
-            except ConflictError:
-                # NOSILENT: another writer (the job's own progress, a cancel request) moved the record; re-read
-                continue
-            if leased.cancel_requested_at is None:
-                return "renewed", None
-            return "cancel", _CancelAsked(leased.cancel_requested_at, leased.cancel_request_reason)
-        return "contended", None
+        answer = held.lease.extend()
+        if answer.state == "contended":
+            return "contended", None
+        if answer.state == "closed" and answer.read is not None and _leased(answer.read).lost is None:
+            return "ended", None
+        if answer.state == "lapsed":
+            # This process's lease, past its own expiry: gone, whoever has noticed. Written lost here as any reader
+            # would, so this holder's later writes are refused by the record rather than by its own memory.
+            settle_job_record(self._store, held.kind, held.record_id, held.scope_id)
+        if answer.state != "done" or answer.read is None:
+            return "fenced", None
+        leased = _leased(answer.read)
+        if leased.cancel_requested_at is None:
+            return "renewed", None
+        return "cancel", _CancelAsked(leased.cancel_requested_at, leased.cancel_request_reason)
 
     async def shut_down(
         self,
@@ -1754,23 +1911,17 @@ class JobLeases:
         go (:meth:`let_go`): its job, unwinding after this, must not write its own ending, its completeness or anything
         else over the newer holding's record, and no loss on the record will refuse those writes for it.
         """
-        for _ in range(LEASE_WRITE_ATTEMPTS):
-            record, etag = self._store.load_job_record(held.kind.model, held.record_id, held.scope_id)
-            if record is None or held.kind.ended(record):
-                return False
-            if _passed(_leased(record).lease, self._holder_id, held.epoch):
-                self.let_go(held.record_id)
-                return False
-            now = self._store.store_time()
-            # The lease is released with the loss, which keeps the epoch it was held at: a take-up holds a higher one.
-            loss = JobLoss(at=now.isoformat(), cause=cause, epoch=held.epoch)
-            lost = held.kind.end_lost(record, loss, self._store)
-            try:
-                self._store.save_job_record(_document(lost.model_copy(update={"lease": None})), if_match=etag)
-            except ConflictError:
-                # NOSILENT: the job's own write moved the record; re-read and end it from there
-                continue
-            return True
+
+        def lost(record: Any) -> Any:
+            # The loss keeps the epoch it was held at: a take-up holds a higher one.
+            loss = JobLoss(at=self._store.store_time().isoformat(), cause=cause, epoch=held.lease.epoch)
+            return held.kind.end_lost(record, loss, self._store)
+
+        released = held.lease.release(lost)
+        if released.state == "passed":
+            self.let_go(held.record_id)
+        if released.state != "contended":
+            return released.state == "done"
         raise ConflictError(
             f"{held.kind.name} job '{held.record_id}' kept changing while being ended at shutdown",
             remedy="read it again with job_poll once the process has stopped",
@@ -1783,7 +1934,10 @@ __all__ = [
     "RUN_JOB",
     "SWEEP_JOB",
     "JobLeases",
+    "LeaseAnswer",
+    "LeaseState",
     "LeasedJobKind",
+    "RecordLease",
     "lease_lapsed",
     "note_job_fault",
     "read_to_take_up",
