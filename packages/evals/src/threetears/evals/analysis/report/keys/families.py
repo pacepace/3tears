@@ -259,9 +259,9 @@ _FAMILIES: tuple[_Family, ...] = (
         _keyed("<arm>", lambda ri: dict.fromkeys(c.arm for c in ri.contrasts)),
         _Ids("<measure>", _contrasted),
         _Statistic(_CONTRAST_STATISTICS),
-        what="a corrected contrast of an arm against the control on a measure or judged dimension; `aa_delta` and "
-        "`aa_luck` are how far two copies of one arm read apart on it, where one was run twice, which is what a delta "
-        "of that size is worth here",
+        what="a corrected contrast of an arm against the control on a measure or judged dimension; `luck` is how often "
+        "two identical arms would differ this much, and `verdict` what the delta comes to by it (`likely worse`); "
+        "`aa_delta` and `aa_luck` are how far two copies of one arm read apart on it, where one was run twice",
         resolve=_contrast,
         compares=lambda ri, values: _means_of(ri, values[1]),
     ),
@@ -429,8 +429,8 @@ _FAMILIES: tuple[_Family, ...] = (
         _Ids("<arm>", _aspect_contrast_arms),
         _Ids("<measure>", _aspect_contrasted),
         _Statistic(_CONTRAST_STATISTICS),
-        what="a contrast on one aspect, corrected or exploratory: the form for every exploratory one, and where `contrast.` reads an arm and measure the input holds on more "
-        "than one",
+        what="a contrast on one aspect: an exploratory one, which `contrast.` never reads, or a corrected one, where "
+        "`contrast.` reads an arm and measure the input holds on more than one",
         resolve=_aspect_contrast,
         example="aspects.answers.contrast.fast.v2.tone.kept.delta|pts",
         compares=lambda ri, values: _means_of(ri, values[2]),

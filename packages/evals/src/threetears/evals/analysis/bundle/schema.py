@@ -3230,10 +3230,6 @@ class CostSourceSpend(EvalDocumentModel):
         ge=0,
         description="Replies in which it made a call no price was observed for. Above 0, `usd` is at least this much.",
     )
-    by_case: dict[str, float] = Field(
-        default_factory=dict,
-        description="Its dollars per reply in each case, by case id: the independent draws a contrast of it is read on.",
-    )
 
 
 class ArmCostSources(EvalDocumentModel):
@@ -3246,6 +3242,10 @@ class ArmCostSources(EvalDocumentModel):
     candidate: CostSourceSpend = Field(description="The arm's own model calls (the judge under test's, for a judge).")
     inner_agent: CostSourceSpend = Field(description="The calls of the models its tools ran.")
     external: CostSourceSpend = Field(description="The metered tools it called, such as a web search.")
+    by_case: dict[str, tuple[float, float, float]] = Field(
+        description="Each case's dollars per reply by source, in the three's order, by case id: the independent draws a "
+        "contrast of a source is read on. A call nobody priced counts nothing here, as in the source's own figure."
+    )
 
     @property
     def total(self) -> float:

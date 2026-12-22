@@ -44,7 +44,6 @@ __all__ = [
     "METHOD_TITLE",
     "NEXT_TITLE",
     "NOT_READ",
-    "NOT_RUN",
     "NO_VERDICT",
     "OMITTED_TITLE",
     "PAGE_WORD",
@@ -89,8 +88,7 @@ COMPARE_PLACE: Final = "Aspect"
 #: The head of the comparison table's last column: what the gap comes to.
 SO_HEADER: Final = "So"
 
-#: What a comparison cell says for an arm that did not run on the aspect, or ran and holds no figure on the measure.
-NOT_RUN: Final = "not run"
+#: What a comparison cell says for an arm that ran on the aspect and holds no figure on the measure.
 NOT_READ: Final = "not read"
 
 #: What the last column says where there is no luck figure to rest a verdict on.

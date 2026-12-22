@@ -33,9 +33,7 @@ the page has or their order.
   :func:`~threetears.evals.analysis.report.block_spec.block_look` (the arms in the input's order, nothing
   recommended), so a block on the page is the block the analyst saw drawn, value for value.
 - *Explore*: a table of the document's prose rows. *Next steps*: after the claims.
-- *Appendix*: the arms key; the options, every arm with its role, the arms ``recommends`` names marked, its pass rate,
-  its cost and who served it (:func:`~threetears.evals.analysis.report.parts.tables.arms_table`, less the configuration
-  the arms key beside it holds); every table the input holds
+- *Appendix*: the arms key, the arms ``recommends`` names marked; every table the input holds
   (:func:`~threetears.evals.analysis.report.parts.full_results.every_table`), what was left out and why, Method
   (each term with the labels of the caveats landed on it), the editor's findings left open, and the made line.
 
@@ -90,7 +88,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     UNRESOLVED,
 )
 from threetears.evals.analysis.report.keys.figure import Figure
-from threetears.evals.analysis.report.keys.names import input_check_name
+from threetears.evals.analysis.report.keys.names import input_check_name, prose_arm_names
 from threetears.evals.analysis.report.keys.resolve import format_figure, is_figure_key, render, resolve
 from threetears.evals.analysis.report.md_parts import one_line
 from threetears.evals.analysis.report.unit_once import interval_beside
@@ -104,7 +102,7 @@ from threetears.evals.analysis.report.parts.model import (
     PageMasthead,
 )
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
-from threetears.evals.analysis.report.parts.tables import arms_key, arms_table
+from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.parts.words import REFERENCE_TEMPLATE
 from threetears.evals.analysis.report.call import (
     Caveat,
@@ -143,9 +141,6 @@ _CAVEAT_KEY = re.compile(r"\{caveats\.([^{}|]+)(?:\|[^{}]*)?\}")
 
 #: The kind of block a block that no longer draws as its own falls back to: a table of its values.
 _TABLE = "table"
-
-#: The options table's column of each arm's settings, which the arms key holds.
-_CONFIGURATION = "runs"
 
 #: How the explore table orders its rows.
 _EXPLORE_ORDER = "as the report lists them"
@@ -328,7 +323,8 @@ class _Labels:
         if len(caveat_ids) == 1:
             return label
         named = [arm for caveat_id in caveat_ids for arm in self._arms_named(caveat_id)]
-        arms = [self.look.arm(arm) for arm in dict.fromkeys(named) if arm in self.look.arms]
+        names = prose_arm_names(self.reader.report_input, self.reader.arm_names)
+        arms = [names[arm] for arm in dict.fromkeys(named) if arm in names]
         count = format_figure(
             Figure(path="count", kind="number", value=float(len(caveat_ids)), scale="count"),
             ("words",),
@@ -336,8 +332,7 @@ class _Labels:
         )
         if not arms:
             return CAVEAT_REPEATED.format(label=label, count=count)
-        written = ", ".join(arm.name for arm in arms)
-        return CAVEAT_REPEATED_ON.format(label=label, count=count, arms=written)
+        return CAVEAT_REPEATED_ON.format(label=label, count=count, arms=", ".join(arms))
 
     def _arms_named(self, caveat_id: str) -> list[str]:
         """The arms a code caveat's own record names: a short run's arm, an implied caveat's arms; none otherwise."""
@@ -406,15 +401,6 @@ def _lead_in(entry: DecisionEntry, index: int, reader: _Reader) -> str:
     if entry.title is None:
         return SLOT_TITLES[entry.slot]
     return reader.written(entry.title, f"decision[{index}].title").rstrip(" :.")
-
-
-def _options(doc: ReportDoc, report_input: ReportInput, look: PageLook, forms: PageForms) -> TableBlock:
-    """The options table, less its configuration column, which the arms key beside it holds whole."""
-    table = arms_table(report_input, look, doc.recommends, forms=forms)
-    kept = [column for column in table.columns if column.key != _CONFIGURATION]
-    keys = {column.key for column in kept}
-    rows = [{key: cell for key, cell in row.items() if key in keys} for row in table.rows]
-    return table.model_copy(update={"columns": kept, "rows": rows})
 
 
 def _planned(kind: str, evidence: Evidence, *, reference: bool) -> PlannedChart:
@@ -705,8 +691,8 @@ def build(
             )
             for index, step in enumerate(doc.next)
         ],
-        arms_key=arms_key(report_input, look, forms=forms),
-        full_results=[_options(doc, report_input, look, forms), *every_table(report_input, look, forms=forms)],
+        arms_key=arms_key(report_input, look, doc.recommends, forms=forms),
+        full_results=every_table(report_input, look, forms=forms),
         omitted=[
             DocOmitted(
                 what=reader.written(item.what, f"omitted[{index}].what"),

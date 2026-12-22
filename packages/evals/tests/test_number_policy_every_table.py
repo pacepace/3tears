@@ -138,7 +138,7 @@ def test_two_arms_compared_on_a_corrected_contrast_head_their_interval_with_its_
     lines = doc_page_markdown(build(ReportDoc.model_validate(doc), held, strict=True)).splitlines()
     at = lines.index("Two arms' cost, compared.")
     head = next(line for line in reversed(lines[:at]) if line.startswith("| Row |"))
-    assert head == "| Row | Value | 95% interval (adjusted for 16 comparisons) |"
+    assert head == ("| Row | Value | 95% interval (adjusted for 16 comparisons) | Luck alone would do this | So |")
     assert not any("99.69% interval" in line for line in lines)
 
 

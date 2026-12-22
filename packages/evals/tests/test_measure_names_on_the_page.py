@@ -461,7 +461,9 @@ def test_a_written_page_and_its_record_name_a_check_in_one_form() -> None:
     body = report_read(read.host, read.campaign_id, read.scope_id, format="markdown", static=False, trials="all").body
     # One spelling per figure on the page: the options table and Every arm by measure read the pass rate alike (N-4).
     assert body.count("44% (16 of 36)") >= 2 and "44.4%" not in body, "one figure, one spelling"
-    assert "| Field accuracy check | 0% | 44% |" in body, "the document's table names the check by what it tests"
+    assert "| Field accuracy check\N{NO-BREAK SPACE}↑ | 0% | 44% |" in body, (
+        "the document's table names the check by what it tests"
+    )
     assert "| failed | Field accuracy check |" in body, "the record's trials name it so too"
     assert "- `Field accuracy check`: `field_accuracy >= 0.92`" in body, "a trial's record prints its expression"
     assert "| `field_accuracy >= 0.92` |" not in body, "no table names it by its expression"
@@ -527,7 +529,7 @@ def test_a_stored_two_arm_document_s_turned_table_heads_each_row_and_links_its_c
     # A header link after the term's first is plain (``class="seen"``), its link kept.
     assert re.search(
         r'<th scope="row"[^>]*><a (?:class="seen" )?href="#g-check-field-accuracy-check" title="[^"]*">'
-        r"Field accuracy check</a></th>",
+        r"Field accuracy check\s↑</a></th>",
         table,
     ), table
 
@@ -600,7 +602,12 @@ def test_every_measure_a_written_page_s_full_results_name_starts_with_a_capital(
         ]
     ]
     named += [
-        row["measure"].text for table in page.doc_page.full_results for row in laid_out(table).rows if "measure" in row
+        row["measure"].text
+        for table in page.doc_page.full_results
+        for part in laid_out(table).parts
+        if part.table is not None
+        for row in part.table.rows
+        if "measure" in row
     ]
     # A judged score is named with its scale, so its two decimals read on a scale a reader knows.
     assert "extraction layout fidelity (1–5)" in [name.casefold() for name in named], (

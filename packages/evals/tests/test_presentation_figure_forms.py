@@ -44,6 +44,7 @@ from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock, Tabl
 from threetears.evals.kernel.chart_query import PlanChartKind
 from threetears.evals.analysis.report.figures import SHARE, UNITLESS
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER, RETIRED_UNDECIDED, SO_HEADER
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.kernel.chart_query import ChartQuery, PlannedChart
 from threetears.evals.analysis.report.doc_page.build import build
@@ -655,16 +656,16 @@ def test_a_judged_dimension_drawn_as_a_chart_is_named_with_a_capital_and_keeps_i
     assert all(" on persona holds character" in note for note in notes), notes
 
 
-def test_a_written_page_s_tables_say_an_undecided_reading_in_the_glossary_s_words() -> None:
-    """Owner ruling, landed with rung 5's judge recorded again (2026-11-07): every table a written page draws, the
-    corrected comparisons and a chart's values table among them, says an undecided reading ``cannot tell apart``, never
-    ``not separated``. The writer's own sentences are its words, not the package's, so only the rows code lays out are
+def test_a_written_page_s_tables_never_say_two_arms_cannot_be_told_apart() -> None:
+    """Owner ruling (2026-12-22): every table a written page draws, the corrected comparisons and a chart's values table
+    among them, says how likely luck is and what the change comes to by it, never ``cannot tell apart`` or ``not
+    separated``. The writer's own sentences are its words, not the package's, so only the rows code lays out are
     held here."""
     text = _kairo_text()
     rows = [line for line in text.splitlines() if line.startswith("|")]
-    assert not [row for row in rows if _RETIRED.search(row)], [row for row in rows if _RETIRED.search(row)][:3]
-    assert any("| Cannot tell apart |" in row for row in rows), "the corrected comparisons' verdict"
-    assert any(row.endswith(" cannot tell apart |") for row in rows), "a chart's note"
+    said = [row for row in rows if _RETIRED.search(row) or RETIRED_UNDECIDED.search(row)]
+    assert not said, said[:3]
+    assert any(LUCK_HEADER in row and SO_HEADER in row for row in rows), "a chart's values table says the luck"
 
 
 def test_a_forest_s_values_table_reads_each_figure_at_its_unit_s_one_precision() -> None:

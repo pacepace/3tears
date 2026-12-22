@@ -23,10 +23,12 @@ with no class, style or script of its own:
   paragraph under it, then each evidence
   block's ``.fig`` (or the table of its values), its caption and code's lines as ``.cap``;
 - the explore table and the next steps, each its own ``section``;
-- the appendix under its ``.part`` divider (``data-part="appendix"``): the arms key, every table the input holds,
-  what was left out and why, Method under its own heading (``dl.method``), the review findings left open
-  (``id="findings"``), and the made line; the caveats a claim or a Method term lands, by label, as code's ``.cap``
-  line under it;
+- the appendix under its ``.part`` divider (``data-part="appendix"``), a short list of closed folds
+  (``details.record``), each summary a title and what is inside: the arms, every table the input holds
+  (:func:`~threetears.evals.analysis.report.parts.full_results.laid_out`), what was left out and why, Method
+  (``dl.method``), the checks, the review findings left open (``id="findings"``); then the made line, never folded; the
+  caveats a claim or a Method term lands, by label, as code's ``.cap`` line under it. A link's id sits inside its fold,
+  never on it: a browser opens a fold for a target within it, with no script, and leaves a targeted fold shut;
 - the kit's script, last, on the default page only.
 
 **Nothing written into a field can make the page run or load anything**, as on every page this package writes: every
@@ -39,6 +41,7 @@ the server as inline SVG.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.report.chart_levels import levels_said
@@ -87,10 +90,16 @@ from threetears.evals.analysis.report.html_parts import (
     inline_html,
     one_line,
     page_head,
-    table_html,
 )
 from threetears.evals.analysis.report.luck_words import LUCK_HEADER
-from threetears.evals.analysis.report.parts.full_results import laid_out
+from threetears.evals.analysis.report.parts.appendix_words import (
+    CHECKS_SAID,
+    FINDINGS_SAID,
+    METHOD_SAID,
+    OMITTED_SAID,
+    counted,
+)
+from threetears.evals.analysis.report.parts.full_results import LaidTable, laid_out
 from threetears.evals.analysis.style import check_definition
 from threetears.evals.analysis.report.parts.model import PageArmsKey, PageMasthead
 
@@ -296,24 +305,44 @@ def _next(steps: Sequence[DocNext]) -> str:
     return f'<section data-part="next"><header><h2>{escape(NEXT_TITLE)}</h2></header><ul>{items}</ul></section>'
 
 
-def _arms_key(key: PageArmsKey) -> str:
+def _fold(part: str, title: str, said: str, body: str, *, anchor: str = "") -> str:
+    """One closed fold of the appendix: its title and what is inside, then its body, which carries the fold's id where
+    a link lands on it, so the browser opens the fold (this module's account)."""
+    landed = f' id="{anchor}"' if anchor else ""
     return (
-        f'<section data-part="arms"><header><span class="eyebrow">{escape(key.eyebrow)}</span>'
-        f'<p class="takeaway">{_said(key.takeaway)}</p></header>'
-        f'<div class="table-block" data-table="{escape(key.table.name)}">{grid_html(key.table)}</div></section>'
+        f'<details class="record" data-part="{part}"><summary><h3>{escape(title)}</h3> '
+        f'<span class="said">{_said(said)}</span></summary><div class="record-body"{landed}>{body}</div></details>'
     )
+
+
+def _laid(part: str, laid: LaidTable, *, lead: str = "") -> str:
+    """A table laid out in its fold: how to read it, then each part's heading, lines and rows."""
+    body = [f'<p class="cap">{_said(line)}</p>' for line in (*([lead] if lead else []), *laid.lead)]
+    for one in laid.parts:
+        body += [f"<h4>{_said(one.heading)}</h4>"] if one.heading else []
+        body += [f'<p class="cap">{_said(line)}</p>' for line in one.lead]
+        if one.table is not None:
+            body.append(f'<div class="table-block" data-table="{escape(laid.name)}">{grid_html(one.table)}</div>')
+        body += [f'<p class="cap gathered">{_said(line)}</p>' for line in one.notes]
+    return _fold(part, laid.title, laid.said, "".join(body))
+
+
+def _arms_key(key: PageArmsKey) -> str:
+    return _laid("arms", replace(laid_out(key.table), title=key.eyebrow), lead=key.takeaway)
 
 
 def _omitted(omitted: Sequence[DocOmitted]) -> str:
     terms = "".join(f"<dt>{_prose(item.what)}</dt><dd>{_prose(item.why)}</dd>" for item in omitted)
-    return f'<section data-part="omitted"><h3>{escape(OMITTED_TITLE)}</h3><dl class="method">{terms}</dl></section>'
+    said = OMITTED_SAID.format(count=counted(len(omitted), "thing"))
+    return _fold("omitted", OMITTED_TITLE, said, f'<dl class="method">{terms}</dl>')
 
 
 def _method(method: Sequence[DocTerm]) -> str:
     terms = "".join(
         f"<dt>{_prose(item.term)}</dt><dd>{_prose(item.text)}{_caveats(item.caveats)}</dd>" for item in method
     )
-    return f'<section data-part="method"><h3>{escape(METHOD_TITLE)}</h3><dl class="method">{terms}</dl></section>'
+    said = METHOD_SAID.format(count=counted(len(method), "note"))
+    return _fold("method", METHOD_TITLE, said, f'<dl class="method">{terms}</dl>')
 
 
 def _checks(checks: Sequence[DocCheck]) -> str:
@@ -324,7 +353,8 @@ def _checks(checks: Sequence[DocCheck]) -> str:
         f"<dd>{check_definition([(check.expression, None)], span=lambda said: f'<code>{escape(said)}</code>')}</dd>"
         for check in checks
     )
-    return f'<section data-part="checks"><h3>{escape(CHECKS_TITLE)}</h3><dl class="method">{terms}</dl></section>'
+    said = CHECKS_SAID.format(count=counted(len(checks), "goal check"))
+    return _fold("checks", CHECKS_TITLE, said, f'<dl class="method">{terms}</dl>')
 
 
 def _finding(finding: DocFinding) -> str:
@@ -338,17 +368,15 @@ def _findings(findings: Sequence[DocFinding]) -> str:
     """The review findings left open, at the appendix's type size and measure (the kit's ``.method``), as Method and
     Checks beside them read."""
     items = "".join(_finding(finding) for finding in findings)
-    return (
-        f'<section data-part="findings" id="findings"><h3>{escape(FINDINGS_TITLE)}</h3>'
-        f'<ul class="method">{items}</ul></section>'
-    )
+    said = FINDINGS_SAID.format(count=counted(len(findings), "finding"))
+    return _fold("findings", FINDINGS_TITLE, said, f'<ul class="method">{items}</ul>', anchor="findings")
 
 
 def _appendix(page: DocPage) -> list[str]:
     return [
         f'<div class="part" data-part="appendix"><h2>{escape(APPENDIX_TITLE)}</h2></div>',
         _arms_key(page.arms_key),
-        "<section>" + "".join(table_html(laid_out(table)) for table in page.full_results) + "</section>",
+        *(_laid(table.name, laid_out(table)) for table in page.full_results),
         *([_omitted(page.omitted)] if page.omitted else []),
         _method(page.method),
         *([_checks(page.checks)] if page.checks else []),

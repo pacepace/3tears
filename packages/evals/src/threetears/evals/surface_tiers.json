@@ -1184,6 +1184,7 @@
 "threetears.evals.analysis.LineSeries": "provisional",
 "threetears.evals.analysis.Looks": "provisional",
 "threetears.evals.analysis.LossCause": "provisional",
+"threetears.evals.analysis.LuckRead": "provisional",
 "threetears.evals.analysis.MeasureLine": "provisional",
 "threetears.evals.analysis.MeasurementWindow": "provisional",
 "threetears.evals.analysis.MeasureMovement": "provisional",

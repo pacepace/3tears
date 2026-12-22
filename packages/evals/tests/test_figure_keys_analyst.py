@@ -32,6 +32,7 @@ from packages.evals.tests.report_shapes_support import SHAPES
 from threetears.evals.analysis.campaign_bundle import build_campaign_bundle
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.keys.luck import contrast_said
 from threetears.evals.analysis.report.figure_keys import (
     figure_key_grammar,
     format_figure,
@@ -116,7 +117,7 @@ class TestAContrastOnOneAspect:
                 assert _value(f"{prefix}.delta", kairo) == contrast.delta
             if contrast.interval is not None:
                 assert _value(f"{prefix}.interval", kairo) == tuple(contrast.interval)
-            assert _value(f"{prefix}.verdict", kairo) == contrast.verdict
+            assert _value(f"{prefix}.verdict", kairo) == contrast_said(kairo, contrast)
             assert _value(f"{prefix}.level", kairo) == contrast.level
             assert _value(f"{prefix}.materiality", kairo) == contrast.materiality
 
@@ -151,7 +152,7 @@ class TestAContrastOnOneAspect:
                 with pytest.raises(UnresolvableReference, match=f"holds {len(held)} times"):
                     resolve(key, report_input)
             qualified = f"aspects.{contrast.aspect}.contrast.{contrast.arm}.{contrast.measure}.verdict"
-            assert _value(qualified, report_input) == contrast.verdict
+            assert _value(qualified, report_input) == contrast_said(report_input, contrast)
 
 
 # --- G2 and G3: a measure's and a judged dimension's figures -------------------------------------------------------

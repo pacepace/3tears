@@ -286,7 +286,7 @@ def _known(value: str | None, held: Iterable[str], what: str) -> None:
 class ArmRow(_Fact):
     """One arm: who it is, how it is set up, and how its trials came out."""
 
-    arm: CitedFigure = Field(description="The arm, as `arm:<id>`: its short name and letter tag.")
+    arm: CitedFigure = Field(description="The arm, as `arm:<id>`: its short name.")
     role: str = Field(description="control, or challenger: a candidate measured against the control.")
     short_name: str | None = Field(description="The arm's short name, where the input gives one.")
     served_model: str | None = Field(description="The model that served its replies.")
@@ -1087,7 +1087,9 @@ class ContrastRow(_Fact):
     aspect: str | None = Field(description="The aspect it is read on, where it names one.")
     confounds: list[str] = Field(description="Its confounds, by caveat id (caveats_list says what each touches).")
     figures: list[CitedFigure] = Field(
-        description="Its delta, interval, verdict, adjusted p, luck (how often two identical arms would differ this much), level, materiality, why, and where the input states them, "
+        description="Its delta, interval, verdict (what the delta comes to by its luck: `likely worse`), adjusted p, "
+        "luck (how often two identical arms would differ this much; its key takes `|said` and `|tag`), level, "
+        "materiality, why, and where the input states them, "
         "the cases its test read, whether it paired them and the arms' correlation across them; and, where an arm was "
         "run twice, how far its two copies read apart on the measure (aa_delta, and aa_luck where known): what a delta "
         "of that size is worth here."

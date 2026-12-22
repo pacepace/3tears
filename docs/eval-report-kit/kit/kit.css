@@ -381,3 +381,19 @@ select{font:inherit;font-size:var(--t-sm);padding:.35rem .5rem;border:1px solid 
 .excard .note{font-size:var(--t-sm);color:var(--ink-2)}
 .chart .legend svg{display:inline-block}
 @media (max-width:560px){.lattice .acc{font-size:var(--t-lg)}.lattice>div{padding:.5rem}}
+
+/* the appendix: a record to look things up in, so it opens as a list of closed folds, each line a title and what is
+   inside. A target within a fold opens it in every browser that opens a fold for a link; printed, each fold is open. */
+details.record{border-bottom:1px solid var(--line)}
+.part+details.record{margin-top:1rem;border-top:1px solid var(--line)}
+details.record>summary{padding-block:.7rem;font-size:var(--t-sm)}
+details.record>summary>h3{display:inline}
+details.record>summary>.said{color:var(--muted);margin-left:.4rem}
+details.record>summary:hover h3{color:var(--accent)}
+.record-body{display:grid;gap:.75rem;padding-block:.25rem 1.75rem}
+.record-body>*{min-width:0}
+.record-body>h4{margin-top:.75rem}
+.record-body>.cap{font-size:var(--t-sm);color:var(--muted);max-width:var(--col)}
+.record-body>.cap.gathered{color:var(--ink-2)}
+@media (max-width:700px){details.record>summary>.said{display:block;margin-left:1em}}
+@media print{details.record::details-content{content-visibility:visible;block-size:auto}}

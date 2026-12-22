@@ -21,8 +21,13 @@ __all__ = [
     "LUCK_TAGS",
     "LUCK_UNKNOWN",
     "RETIRED_UNDECIDED",
+    "SO_HEADER",
+    "UNDECIDED",
+    "UNDECIDED_NO_LUCK",
+    "WITHIN_MARGIN",
     "LuckBand",
     "luck_band",
+    "luck_beside",
     "luck_said",
     "luck_share",
     "luck_verdict",
@@ -48,6 +53,17 @@ LUCK_HEADER: Final = "Luck alone would do this"
 
 #: What a cell prints where the arms were not paired case by case, so there is no figure.
 LUCK_UNKNOWN: Final = "not measured"
+
+#: The head of the column that says what the change comes to, by its luck.
+SO_HEADER: Final = "So"
+
+#: What a change the strict test left undecided comes to where no luck figure is held: never "the same", and never
+#: that nothing was found. The longer form stands where no luck column or caption says the figure is missing.
+UNDECIDED: Final = "undecided"
+UNDECIDED_NO_LUCK: Final = "undecided, no luck figure"
+
+#: What a change shown to lie within its measure's declared margin adds to its verdict, whatever its luck.
+WITHIN_MARGIN: Final = "within the margin"
 
 #: The one line that explains the figure and its bands, near the top of a page, once.
 HOW_TO_READ_LUCK: Final = (
@@ -107,13 +123,24 @@ def luck_verdict(luck: float, arm: str, *, better: bool | None, up: bool) -> str
     """What a gap comes to for one arm, in a cell: its direction, as strongly as its luck supports.
 
     :param luck: The share, 0 to 1.
-    :param arm: The arm compared, as the reader knows it.
+    :param arm: The arm compared, as the reader knows it; empty where the row or the sentence names it already.
     :param better: Whether the gap is in the arm's favour; None where the measure has no better direction.
     :param up: Whether the arm reads higher than the control, which says the direction where ``better`` is None.
-    :return: ``1214 clearly worse``, ``1214 likely worse``, ``1214 maybe better``, or ``no sign of a difference``.
+    :return: ``1214 clearly worse``, ``1214 likely worse``, ``1214 maybe better``, or ``no sign of a difference``;
+        ``likely worse`` with no arm.
     """
     if luck >= _NO_SIGN:
         return "no sign of a difference"
     way = ("higher" if up else "lower") if better is None else ("better" if better else "worse")
     strength: dict[LuckBand, str] = {"clear": "clearly", "likely": "likely", "chance": "maybe"}
-    return f"{arm} {strength[luck_band(luck)]} {way}"
+    return f"{arm} {strength[luck_band(luck)]} {way}".lstrip()
+
+
+def luck_beside(said: str, luck: float) -> str:
+    """A verdict with its figure after it, where there is no column for the figure: a chart's row, a line of reasons.
+
+    :param said: The verdict (:func:`luck_verdict`).
+    :param luck: The share, 0 to 1.
+    :return: ``likely worse (luck 6%)``.
+    """
+    return f"{said} (luck {luck_share(luck)})"

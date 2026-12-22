@@ -269,11 +269,10 @@ class DocPage(EvalDocumentModel):
     claims: list[DocClaim] = Field(description="The claims, in the document's order.")
     explore: TableBlock | None = Field(description="What a reader could change, as prose rows; None for none.")
     next: list[DocNext] = Field(description="The next steps, after the claims; may be empty.")
-    arms_key: PageArmsKey = Field(description="Each arm's full configuration once, first in the appendix.")
-    full_results: list[TableBlock] = Field(
-        description="The options (every arm's role, the recommended marked, its pass rate, its cost and who served it), "
-        "then every table the input holds a row of."
+    arms_key: PageArmsKey = Field(
+        description="Each arm's full configuration and cost once, the recommended marked, first in the appendix."
     )
+    full_results: list[TableBlock] = Field(description="Every table the input holds a row of.")
     omitted: list[DocOmitted] = Field(description="What was left out of the body, and why.")
     method: list[DocTerm] = Field(description="The method's terms, each with the caveats landed on it.")
     checks: list[DocCheck] = Field(

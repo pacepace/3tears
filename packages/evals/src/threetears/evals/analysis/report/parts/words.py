@@ -8,7 +8,9 @@ translation replaces them in one place.
 
 from __future__ import annotations
 
-from threetears.evals.analysis.style import CANNOT_TELL_APART
+from typing import Literal
+
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER, SO_HEADER, UNDECIDED, luck_band
 
 __all__ = [
     "ZERO_TEMPLATE",
@@ -64,18 +66,13 @@ __all__ = [
     "ARM_ROLE_WORDS",
     "REFERENCE_ROLE_WORD",
     "ARMS_EYEBROW",
-    "ARMS_TABLE_ORDER",
     "ARMS_TAKEAWAY",
     "ASPECT_MEASURE_TEMPLATE",
-    "CONFIDENCE_LABEL",
     "COMPUTED_NOTE",
-    "CONFIDENCE_WORDS",
     "CONTRAST_VERDICT_WORDS",
     "EXPECTED_TERM",
     "EXPLORE_HEADERS",
     "EXPLORE_TITLE",
-    "FIGURES_BY_ASPECT_ORDER",
-    "FIGURES_TABLE_ORDER",
     "FULL_RESULTS_HEADERS",
     "FULL_RESULTS_TITLES",
     "GATE_UNKNOWN",
@@ -89,18 +86,14 @@ __all__ = [
     "MISSING_TEMPLATE",
     "NO_FIGURE",
     "NOT_RECORDED",
+    "NOT_RUN",
     "NO_REASON",
     "OVERALL",
-    "OPTIONS_TITLE",
-    "OPTION_HEADERS",
     "PASSES_TEMPLATE",
     "PRICED_HEADER",
     "REFERENCE_TEMPLATE",
     "REPEAT_TEMPLATE",
     "RECOMMENDED_MARK",
-    "SERVED_BY_IN_PART_TEMPLATE",
-    "SERVED_BY_TEMPLATE",
-    "TOOL_SPEND_TEMPLATE",
     "UPLIFT_NOT_COMPARABLE",
     "MONEY_DRAWN_NOTE",
     "RUN_TEMPLATE",
@@ -123,7 +116,18 @@ __all__ = [
     "REGION_LABEL",
     "TASK_DETAIL_TEMPLATE",
     "TASK_SHARE_TEMPLATE",
+    "EVERY_COMPARISON",
+    "INTERVAL_MARKS",
+    "LUCK_LEADS_NOTE",
+    "LUCK_REASON",
+    "LUCK_TAGGED",
+    "LUCK_TIP",
+    "NO_LUCK_FOR_ANY",
+    "NO_LUCK_NOTE",
+    "STRICTER_TEST",
+    "STRICT_INTERVAL_NOTE",
     "change_words",
+    "luck_status",
     "reading_words",
     "FLOOR_STRIP_NOTE",
     "MISSES_TEMPLATE",
@@ -147,35 +151,11 @@ __all__ = [
     "TABLE_ORDER",
 ]
 
-#: GENERATOR §2.5: how sure the decision is, in exactly three forms, verbatim.
-CONFIDENCE_WORDS: dict[str, str] = {
-    "high": "High",
-    "high_if_immaterial": "High, if the caveats below aren't material",
-    "low": "Low",
-}
+#: What a cell says for an arm that ran no trial on its aspect: nothing of it is missing or unpriced there.
+NOT_RUN = "not run"
 
-#: What the confidence box's first line opens with.
-CONFIDENCE_LABEL = "Confidence"
-
-#: The mark beside an arm's role in a report document's options table where the document recommends it.
+#: The mark beside an arm's role in the arms key where the document recommends it.
 RECOMMENDED_MARK = "recommended"
-
-#: How a report document's options table orders its rows: every arm, as the input lists them.
-ARMS_TABLE_ORDER = "every arm, in the campaign's arm order"
-
-#: The options table's title, which a reader of its values (a screen reader, Markdown) is given.
-OPTIONS_TITLE = "Options"
-
-#: The options table's column heads: the option and its role, then each column family's (a judged dimension's and a
-#: measure's head is its reader name).
-OPTION_HEADERS: dict[str, str] = {
-    "option": "Option",
-    "role": "Role",
-    "pass_rate": "Pass rate",
-    "reading.change": "Change (points)",
-    "reading.verdict": "Reading",
-    "gate": "Gates",
-}
 
 #: The cost column's head, wherever a table states the page's one cost: what it is per, as the input states it
 #: (:func:`~threetears.evals.analysis.report.cost_unit.per_count`, ``per 1,000 conversations``).
@@ -188,30 +168,11 @@ ASPECT_HEADER_TEMPLATE = "{aspect} {header}"
 #: The by-measure table's row order where it lays out more than one aspect.
 ASPECTS_TABLE_ORDER = "by aspect in the campaign's aspect order, then in the campaign's arm order"
 
-#: The order of every arm by measure as a page lays it out, a figure per row and an arm per column.
-FIGURES_TABLE_ORDER = "each figure in the input's order; the arms as columns in the campaign's arm order"
-
-#: The same, where more than one aspect holds figures.
-FIGURES_BY_ASPECT_ORDER = (
-    "by aspect in the campaign's aspect order, then each figure in the input's order; the arms as columns in the "
-    "campaign's arm order"
-)
-
 #: A count out of a total, as a cell's marker reads it: passes over usable trials, usable trials over those run.
 PASSES_TEMPLATE = "{passed} of {usable}"
 
 #: The arms table's column saying what priced each arm's cost: its price sources, and who served its calls beside them.
 PRICED_HEADER = "Priced by"
-
-#: Who served an arm's model calls, beside its price sources: the model's providers, never a tool it called.
-SERVED_BY_TEMPLATE = "served by {providers}"
-
-#: The same, where some of its replies named who served them and the rest named nobody.
-SERVED_BY_IN_PART_TEMPLATE = "served by {providers}, the rest not recorded"
-
-#: The tools an arm's cost counts spend on, beside who served its model calls: a web-search API it called is tool
-#: spend in the cost, never a provider of the model.
-TOOL_SPEND_TEMPLATE = "tool spend at {providers}"
 
 #: An arm's priced share of the calls its cost counts, beside its cost: all of them, or how many of how many. A partly
 #: priced arm says the second in place of its cost, which would be a smaller total read as whole.
@@ -252,7 +213,7 @@ GATE_WORDS: dict[str, str] = {"pass": "Passes", "borderline": "Borderline", "fai
 ARMS_EYEBROW = "The arms"
 
 #: The arms key's one-line takeaway, in code's words.
-ARMS_TAKEAWAY = "Each arm's full configuration, once. The rest of the page names an arm by its letter tag and name."
+ARMS_TAKEAWAY = "Each arm's full configuration, once. Tables and charts name an arm by its letter tag and name."
 
 #: Each Full results table's title, by the plan's name for it (GENERATOR §2.11); ``tasks`` is the strata table's
 #: second part, where the input holds tasks.
@@ -293,8 +254,8 @@ CONTRAST_VERDICT_WORDS: dict[str, str] = {
     "improved": "Improved",
     "regressed": "Regressed",
     "equivalent": "Equivalent",
-    # The undecided reading in the glossary's words, as a cell says it (owner ruling): never "not separated".
-    "not_separated": CANNOT_TELL_APART.capitalize(),
+    # A comparison that holds a luck figure says its verdict by it; this is one that holds none.
+    "not_separated": UNDECIDED.capitalize(),
     "untested": "Untested",
 }
 
@@ -422,8 +383,13 @@ REFERENCE_TEMPLATE = "{kind} {value}"
 #: A chart of per-slice or per-level changes code computed from point figures (GENERATOR §5.2: descriptive, not the
 #: pipeline's tests).
 UNCORRECTED_NOTE = (
-    "Changes computed from each arm's figures, uncorrected. Bold rows are separated at 95% before any correction; "
-    "read them as leads."
+    "Changes computed from each arm's figures, uncorrected. Bold rows clear zero at 95% before any correction; read "
+    "them as leads."
+)
+
+#: The same chart where the input holds its changes' luck, which its bold and faded rows then follow.
+LUCK_LEADS_NOTE = (
+    "Changes computed from each arm's figures, uncorrected: read them as leads. Bold rows are clear by luck."
 )
 
 #: A chart of lever effects (GENERATOR §1, shape B): code's averages, not the pipeline's tests.
@@ -529,14 +495,14 @@ HUMAN_PREF_NOTE = "The share of {n} blind ratings preferring {control} over {arm
 #: A chart whose figures have no mean, drawn at a percentile instead.
 STATISTIC_NOTE = "Each bar is the arm's {statistic}."
 
-#: GENERATOR §3: which way a change reads, by the direction of the change, never by the margin. An interval across
-#: zero is the undecided reading in the glossary's words, as a cell says it
-#: (:data:`~threetears.evals.analysis.style.CANNOT_TELL_APART`, owner ruling), never "not separated".
-_CHANGE_WORDS: dict[str, str] = {"worse": "worse", "better": "better", "": CANNOT_TELL_APART}
+#: GENERATOR §3: which way a change with no luck figure reads, by the direction of the change, never by the margin. An
+#: interval across zero is undecided, which the chart's caption says no luck figure is held for (:data:`NO_LUCK_NOTE`).
+_CHANGE_WORDS: dict[str, str] = {"worse": "worse", "better": "better", "": UNDECIDED}
 
 
 def change_words(direction: str) -> str:
-    """A change's direction as a chart note says it (GENERATOR §3): ``worse``, ``better``, or ``cannot tell apart``.
+    """The direction of a change with no luck figure, as a chart note says it (GENERATOR §3): ``worse``, ``better``, or
+    ``undecided``.
 
     :param direction: ``worse``, ``better``, or empty where the interval crosses zero.
     :return: The words.
@@ -544,23 +510,67 @@ def change_words(direction: str) -> str:
     return _CHANGE_WORDS[direction]
 
 
-#: GENERATOR §3: a reading's status as the options table's pill says it, the margin verdict in the words.
-#: An interval across zero is the undecided reading in the glossary's words
-#: (:data:`~threetears.evals.analysis.style.CANNOT_TELL_APART`), never "not separated".
-_READING_WORDS: dict[str, str] = {"worse": "Worse", "better": "Better", "": CANNOT_TELL_APART.capitalize()}
 _MARGIN_WORDS: dict[bool, str] = {True: "within margin", False: "outside margin"}
 
 
-def reading_words(direction: str, within: bool | None) -> str:
-    """A reading's status as its pill says it: its direction, then whether it is within the margin, where one is
-    declared (``Worse, within margin``).
+def reading_words(said: str, within: bool | None) -> str:
+    """A reading's status as its pill says it: what its change comes to, then whether it is within the margin, where one
+    is declared (``Likely worse, within margin``).
 
-    :param direction: ``worse``, ``better``, or empty where the interval crosses zero.
+    :param said: What the change comes to (:func:`~threetears.evals.analysis.report.luck_words.luck_verdict`), or,
+        with no luck figure, its direction (:func:`change_words`).
     :param within: Whether the reading is within its margin; None where no margin is declared.
     :return: The words.
     """
-    said = _READING_WORDS[direction]
-    return said if within is None else f"{said}, {_MARGIN_WORDS[within]}"
+    opened = said[:1].upper() + said[1:]
+    return opened if within is None else f"{opened}, {_MARGIN_WORDS[within]}"
+
+
+def luck_status(luck: float, better: bool | None) -> Literal["good", "warn", "bad", "neutral"]:
+    """The status a verdict's pill is drawn in, by its luck's band and its direction: a clear change in its direction's
+    colour; a likely loss as a warning; everything else quiet, a likely gain included, since a gain drawn as settled is
+    the costlier mistake. The words beside the colour say which.
+
+    :param luck: How often luck alone would give the change, 0 to 1.
+    :param better: Whether the change is in the arm's favour; None where the measure has no better direction.
+    :return: ``good``, ``warn``, ``bad`` or ``neutral``.
+    """
+    band = luck_band(luck)
+    if better is None or band == "chance":
+        return "neutral"
+    if band == "clear":
+        return "good" if better else "bad"
+    return "neutral" if better else "warn"
+
+
+#: The caption under a chart or table where some change's luck is under 10% while its interval reaches zero. The two are
+#: honest answers to two questions: the luck figure asks how often two identical arms would differ this much, the
+#: interval how far off this run could be, by a test that holds for results of any shape and for every comparison made
+#: at once, so at an eval's case counts it is much the wider. A reader who is told neither takes one of them for a
+#: mistake, so the caption says which is read for what. The interval is kept, never redrawn to agree with the luck: an
+#: interval read off the sign-flip is no interval on the mean where the values are skewed, and the wide one is the honest
+#: answer to "how big could it be". Filled with what holds the interval (:data:`INTERVAL_MARKS`) and why it is the wider:
+#: :data:`EVERY_COMPARISON` where its family corrects several comparisons, else :data:`STRICTER_TEST`.
+STRICT_INTERVAL_NOTE = (
+    "The {marks} {why}, so they can reach zero where luck is unlikely: read luck for whether there is a difference, and "
+    "the {marks} for how big it could be."
+)
+EVERY_COMPARISON = "allow for every comparison made"
+STRICTER_TEST = "come from a stricter test"
+INTERVAL_MARKS: dict[str, str] = {"chart": "lines", "table": "intervals"}
+
+#: A change with its luck's short tag, as a narrow chart's row ends.
+LUCK_TAGGED = "{change} ({tag})"
+
+#: A change's tooltip line where the input holds its luck, ``{said}`` the figure in words and ``{so}`` what it comes to.
+LUCK_TIP = "Luck alone would do this {said}: {so}"
+
+#: The same figure as a line of a readings cell, under its change.
+LUCK_REASON = "Luck alone would do this {said}"
+
+#: The caption under a chart or table of changes where none of its rows, or only some, hold a luck figure.
+NO_LUCK_NOTE = "No luck figure is held for {which}."
+NO_LUCK_FOR_ANY = "these changes"
 
 
 # --- the gate family's charts (GENERATOR §3, §5.1) ---------------------------------------------------------------
@@ -660,7 +670,8 @@ TABLE_HEADERS = {
     "measure": "Measure",
     "value": "Value",
     "change": "Change",
-    "reading": "Reading",
+    "luck": LUCK_HEADER,
+    "so": SO_HEADER,
     "verdict": "Verdict",
     "figure": "Figure",
     "floor": "Floor",

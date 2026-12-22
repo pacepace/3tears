@@ -118,7 +118,7 @@ def test_the_bundle_holds_each_source_over_the_replies_the_cost_reads() -> None:
     assert row.cost_sources is not None and row.reply_cost_usd is not None
     assert row.cost_sources.replies == CASES
     assert row.cost_sources.external.usd == pytest.approx(0.005)
-    assert row.cost_sources.external.by_case == {f"tc-{index}": 0.005 for index in range(CASES)}
+    assert row.cost_sources.by_case == {f"tc-{index}": (0.002, 0.001, 0.005) for index in range(CASES)}
     assert row.cost_sources.total == pytest.approx(row.reply_cost_usd)
 
 

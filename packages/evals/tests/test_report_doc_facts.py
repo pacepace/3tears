@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -392,7 +393,7 @@ def test_a_caveat_on_a_contrast_a_claim_reads_that_nothing_carries_is_a_fact() -
         ),
     ]
     assert facts[0].fact == (
-        "The evidence of claim cost reads 1017 (B)'s contrast on Production cost, +$0.49 per 1,000 replies (+$0.17 to "
+        "The evidence of claim cost reads 1017's contrast on Production cost, +$0.49 per 1,000 replies (+$0.17 to "
         f"+$0.81 per 1,000 replies), and code attaches caveat `{_REASONING}` to that contrast; neither the claim nor the confidence "
         "carries it."
     )
@@ -470,7 +471,7 @@ def test_a_contrast_the_input_leaves_untested_is_named_without_its_figures_and_n
     facts = _of(_facts(_STORED_KAIRO, input_change=untested), "caveat_not_carried")
 
     assert [(fact.path, fact.figures) for fact in facts][0] == ("claims[0].caveats", ["arm:1017"])
-    assert facts[0].fact.startswith("The evidence of claim cost reads 1017 (B)'s contrast on Production cost, and code")
+    assert facts[0].fact.startswith("The evidence of claim cost reads 1017's contrast on Production cost, and code")
 
 
 # --- who served the model calls of the arms whose costs the document compares ----------------------------------
@@ -501,8 +502,8 @@ def test_a_document_comparing_costs_is_told_who_served_each_arms_model_calls() -
     assert (fact.path, fact.figures) == ("", ["arm:September", "arm:qwen3.8-flash", "arm:1017"])
     assert fact.fact == (
         "The document compares costs (headline, decision[1].text, decision[2].text, decision[3].text, "
-        "claims[0].evidence[0].caption) of September (P), its model calls served by DeepInfra; and of qwen3.8-flash "
-        "(A), its model calls served by Together, with tool spend at searxng; and of 1017 (B), the provider of its "
+        "claims[0].evidence[0].caption) of September, its model calls served by DeepInfra; and of qwen3.8-flash, "
+        "its model calls served by Together, with tool spend at searxng; and of 1017, the provider of its "
         "model calls not recorded."
     )
 
@@ -517,7 +518,7 @@ def test_an_arm_whose_provider_was_recorded_for_part_of_its_calls_is_said_to_be_
 
     (fact,) = _of(_facts(_STORED_KAIRO, input_change=in_part), _SERVED)
 
-    assert "of September (P), its model calls served by DeepInfra in part, the rest not recorded; and of" in fact.fact
+    assert "of September, its model calls served by DeepInfra in part, the rest not recorded; and of" in fact.fact
 
 
 def test_a_document_citing_one_arms_cost_alone_is_no_cost_fact() -> None:
@@ -673,13 +674,40 @@ def test_differences_that_moved_alike_are_one_and_the_rest_past_three_are_counte
         _apart("1017", "d", 0.4, 0.0004),
         _apart("1017", "e", 0.5, 0.0005),
         _apart("1017", "cost_usd", 0.5, 0.0001),
-        _apart("qwen3.8-flash", "f", 0.5, 0.0001),
     )
 
     assert "`calls_three_times`" in fact.fact and "never_topped_up" not in fact.fact, "one difference, seen twice"
     assert "cost_usd" not in fact.fact, "what it cost to measure an arm is no difference of the arm"
     assert "`b`" in fact.fact and "`c`" in fact.fact and "`d`" not in fact.fact
     assert fact.fact.endswith("; and 2 more.")
+
+
+def _comparing(
+    arms: list[str], measures: list[str], input_change: Callable[[dict[str, Any]], None]
+) -> list[EditorFact]:
+    """The facts on Kairo's document with page one's table comparing ``arms`` on ``measures``."""
+    doc = ReportDoc.model_validate(converted_doc(_STORED_KAIRO))
+    object.__setattr__(doc, "compare", SimpleNamespace(arms=arms, measures=measures))
+    return editor_facts(doc, _input(_STORED_KAIRO, input_change))
+
+
+def test_page_ones_table_says_which_arms_are_compared_and_what_it_draws_is_said() -> None:
+    def planted(data: dict[str, Any]) -> None:
+        data["exploratory"] = [
+            _apart("1017", "speech_unreadable", 0.09, 0.0001),
+            _apart("1017", "greeting_warmth", 0.2, 0.0001),
+            _apart("qwen3.8-flash", "speech_unreadable", 0.09, 0.0001),
+        ]
+
+    (fact,) = _of(_comparing(["1017"], ["passed", "greeting_warmth"], planted), _UNSAID)
+
+    assert fact.figures[0] == "arm:1017", "an arm the table leaves out is not compared, though the prose cites it"
+    assert "`speech_unreadable`" in fact.fact and "greeting_warmth" not in fact.fact, "the table draws it"
+
+
+def test_a_cost_page_ones_table_compares_is_a_gap_to_explain() -> None:
+    (fact,) = _of(_comparing(["1017"], ["production_replicating_cost"], _split), _UNEXPLAINED)
+    assert "compare)" in fact.fact
 
 
 def test_a_difference_said_under_its_complement_is_said_and_a_cost_is_said_by_any_key_reading_it() -> None:

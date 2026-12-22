@@ -25,7 +25,6 @@ from threetears.evals.analysis.report.doc_page.model import DocCompare, DocCompa
 from threetears.evals.analysis.report.doc_page.words import (
     NO_VERDICT,
     NOT_READ,
-    NOT_RUN,
     PASS_RATE_NAME,
 )
 from threetears.evals.analysis.report.forms import PageForms
@@ -39,6 +38,7 @@ from threetears.evals.analysis.report.luck_words import (
 )
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.parts.tables import pass_rate_cell
+from threetears.evals.analysis.report.parts.words import NOT_RUN
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board

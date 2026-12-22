@@ -39,6 +39,11 @@ def _lines() -> tuple[str, ...]:
     return tuple(_markdown(converted_doc(_KAIRO)).splitlines())
 
 
+def _up(name: str) -> str:
+    """A measure's label in the results by arm, marked higher is better."""
+    return f"{name}\N{NO-BREAK SPACE}↑"
+
+
 def _row(*cells: str) -> str:
     """A Markdown table row of these cells."""
     return "| " + " | ".join(cells) + " |"
@@ -57,11 +62,18 @@ def test_the_change_chart_s_head_reads_the_pass_rate_at_its_measure_s_precision(
 
 
 def test_the_change_chart_reads_qwen_s_change_its_interval_and_its_note_at_one_precision() -> None:
-    """Change chart, qwen3.8-flash: ``-7.6 pts · -12.9 to -1.8 pts · -7.6 pts worse``, at the pass rate's one
-    precision, its values table writing the unit its values are read in (rule 3: an interval alone ends on its
-    unit)."""
+    """Change chart, qwen3.8-flash: ``-7.6 pts · -12.9 to -1.8 pts``, at the pass rate's one precision, its
+    values table writing the unit its values are read in (rule 3: an interval alone ends on its unit), then its luck and
+    what it comes to by it; the note's figure is the value's, so it is not printed twice."""
     assert (
-        _row("Pass rate · September 85.3%", "A · qwen3.8-flash", "-7.6 pts", "-12.9 to -1.8 pts", "-7.6 pts worse")
+        _row(
+            "Pass rate · September 85.3%",
+            "A · qwen3.8-flash",
+            "-7.6 pts",
+            "-12.9 to -1.8 pts",
+            "under 0.1% of the time",
+            "clearly worse",
+        )
         in _lines()
     )
 
@@ -70,16 +82,18 @@ def test_1017_s_change_reads_as_its_prose_does() -> None:
     """Prose, 1017: its drop of ``3.0`` points sits beside ``-3.0 pts (-7.4 to +2.6 pts)``, one precision."""
     lines = _lines()
     assert (
-        _row("Pass rate · September 85.3%", "B · 1017", "-3.0 pts", "-7.4 to +2.6 pts", "-3.0 pts cannot tell apart")
+        _row(
+            "Pass rate · September 85.3%", "B · 1017", "-3.0 pts", "-7.4 to +2.6 pts", "5% of the time", "likely worse"
+        )
         in lines
     )
-    assert any("1017 (B)'s drop of 3.0 points" in line for line in lines)
+    assert any("1017's drop of 3.0 points" in line for line in lines)
 
 
 def test_the_margin_reads_as_declared_on_the_chart_and_in_the_prose() -> None:
     """Margin line: ``margin -15 pts``, its value ``-15 pts``, never ``-15.0``, as the prose's ``15-point margin``."""
     lines = _lines()
-    assert _row("margin -15 pts; shaded: no worse than the margin", "-15 pts", "", "") in lines
+    assert _row("margin -15 pts; shaded: no worse than the margin", "-15 pts", "", "", "") in lines
     assert any("the 15-point margin" in line for line in lines)
     assert not any("-15.0" in line for line in lines)
 
@@ -87,7 +101,7 @@ def test_the_margin_reads_as_declared_on_the_chart_and_in_the_prose() -> None:
 def test_holds_character_reads_at_a_tenth_for_every_arm() -> None:
     """Holds character, arm by measure: ``91.5% · 85.4% · 86.6%`` (its comparisons' narrowest interval is 8.1 points
     wide, a tenth at two significant figures)."""
-    assert _row("Persona holds character", "91.5%", "85.4%", "86.6%") in _lines()
+    assert _row(_up("Persona holds character"), "91.5%", "85.4%", "86.6%") in _lines()
 
 
 def test_holds_character_s_strata_read_at_its_one_precision() -> None:
@@ -99,15 +113,20 @@ def test_the_send_message_check_keeps_its_decimal() -> None:
     """Send message check: ``99.7% · 98.7% · 100.0%`` and ``-1.0 pts (-3.6 to +1.6)``, unchanged: its interval is
     ±0.6 points, so it reads to a tenth."""
     lines = _lines()
-    assert _row("Send message or queue voice check", "99.7%", "98.7%", "100.0%") in lines
-    assert any("| Send message or queue voice check | -1.0 pts | -3.6 to +1.6 pts |" in line for line in lines)
+    assert _row(_up("Send message or queue voice check"), "99.7%", "98.7%", "100.0%") in lines
+    assert any(
+        "| Send message or queue voice check | -1.0 pts |" in line and "| -3.6 to +1.6 pts |" in line for line in lines
+    )
 
 
 def test_failed_reply_notices_read_at_two_figures_of_their_interval_s_width() -> None:
-    """Failed-reply notices: ``0.0022 notices`` and ``-0.0022 (-0.0069 to +0.0025)``; an exact zero ``0 notices``."""
+    """Failed-reply notices: ``0.0022`` under a label naming its unit, and ``-0.0022 (-0.0069 to +0.0025)``; an exact zero ``0``."""
     lines = _lines()
-    assert _row("Failed-reply notices", "0.0022 notices", "0 notices", "0 notices") in lines
-    assert any("| Failed-reply notices | -0.0022 notices | -0.0069 to +0.0025 notices |" in line for line in lines)
+    assert _row("Failed-reply notices\N{NO-BREAK SPACE}↓", "0.0022", "0", "0") in lines
+    assert any(
+        "| Failed-reply notices | -0.0022 notices |" in line and "| -0.0069 to +0.0025 notices |" in line
+        for line in lines
+    )
 
 
 def test_every_heading_states_the_joint_guarantee_and_method_keeps_the_per_interval_level() -> None:
@@ -123,8 +142,8 @@ def test_every_heading_states_the_joint_guarantee_and_method_keeps_the_per_inter
 def test_adjusted_p_values_read_as_apa_writes_them() -> None:
     """Adjusted p: ``< 0.001 · < 0.001 · 0.50 · 1.00`` for ``< 0.000001 · 0.00008342 · 0.4996 · 1``."""
     lines = _lines()
-    cost = _row("B · 1017", "Production cost, per 1,000 replies", "+$0.49", "+$0.17 to +$0.81")
-    assert any(line.startswith(cost.removesuffix(" |") + " |") and "| < 0.001 |" in line for line in lines)
+    cost = _row("B · 1017", "Production cost, per 1,000 replies", "+$0.49")
+    assert any(line.startswith(cost) and line.endswith("| +$0.17 to +$0.81 | < 0.001 |") for line in lines)
     assert any(
         line.startswith("| B · 1017 | Send message or queue voice check |") and "| 0.50 |" in line for line in lines
     )
@@ -134,7 +153,10 @@ def test_adjusted_p_values_read_as_apa_writes_them() -> None:
 
 def test_a_corrected_comparison_s_interval_writes_its_unit_once() -> None:
     """Corrected comparison interval: ``-12.9 to -1.8 pts``, never ``-12.9 pts to -1.8 pts``."""
-    assert any(line.startswith("| A · qwen3.8-flash | Pass rate | -7.6 pts | -12.9 to -1.8 pts |") for line in _lines())
+    assert any(
+        line.startswith("| A · qwen3.8-flash | Pass rate | -7.6 pts |") and "| -12.9 to -1.8 pts |" in line
+        for line in _lines()
+    )
 
 
 def test_only_the_family_level_key_prints_the_per_interval_level() -> None:

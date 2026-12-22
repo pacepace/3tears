@@ -418,7 +418,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 
 - `campaign_overview`: Read what a snapshot holds first: its campaign, arms, aspects, measures, criteria and caveats.
 - `readings_list`: List each aspect's readings against the control, pair readings, floors and bars, by their keys.
-- `contrasts_list`: List the corrected contrasts of each arm against the control, and the families correcting them.
+- `contrasts_list`: List each arm's contrasts against the control, corrected and exploratory, and the correcting families.
 - `measure_read`: Read one measure's or judged dimension's statistics, by arm or within each stratum, task or cell.
 - `examples_list`: List the failed trials the snapshot froze: each trial's reply, reason and stored result.
 - `caveats_list`: List every caveat, stated or implied: where it may land, whether it matters, and what it touches.
