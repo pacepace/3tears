@@ -156,7 +156,7 @@ from threetears.evals.analysis.report.parts.words import (
     change_words,
 )
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
-from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LIKELY_RANGE_LEVEL, LUCK_TAGS, LUCK_UNKNOWN, luck_band, luck_beside, luck_said
+from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_TAGS, LUCK_UNKNOWN, luck_band, luck_beside, luck_said, likely_range_level
 from threetears.evals.analysis.report.keys.levers import arm_settings
 from threetears.evals.analysis.report.keys.luck import (
     ChangeLuck,
@@ -1561,7 +1561,7 @@ def _forest(context: ChartContext) -> Drawn:
         rows=[_forest_row(change, context, lucky) for change in changes],
         domain=(domain[0], domain[1]),
         fmt=drawn.fmt,
-        level=LIKELY_RANGE_LEVEL if ranged else _family_level(context) if source == "contrasts" else context.level,
+        level=likely_range_level() if ranged else _family_level(context) if source == "contrasts" else context.level,
         range_name=LIKELY_RANGE if ranged else None,
         reference=reference,
         zero_label=zero,
@@ -1672,7 +1672,7 @@ def _diverging(context: ChartContext) -> Drawn:
     # Contrasts corrected together print the family's level in the head, as a forest of them does.
     ranged = any(change.likely for change in changes)
     level = (
-        LIKELY_RANGE_LEVEL
+        likely_range_level()
         if ranged
         else _family_level(context)
         if source in ("contrasts", "compare")

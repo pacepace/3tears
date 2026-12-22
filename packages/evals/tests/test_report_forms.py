@@ -41,6 +41,7 @@ from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.campaign_readings import AggregateFigure, CampaignReadings, campaign_readings
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
+from threetears.evals.analysis.report.keys.luck import printed_change
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import BarRow, BarsChart, ChartReference
 from threetears.evals.analysis.analyst.cited import cite
@@ -168,7 +169,8 @@ def test_every_measure_the_input_holds_has_one_form(name: str) -> None:
 @pytest.mark.parametrize("name", _WRITTEN)
 def test_every_comparison_reads_as_the_full_results_print_it(name: str) -> None:
     """A change and its interval: a rate's in points at one decimal, a score's at two, any other at its set's
-    decimals, money in its changes' form, each end kept within how far the measure moves."""
+    decimals, money in its changes' form, each end kept within how far the measure moves. The change is the difference
+    of the two levels the page prints, so a reader who subtracts one from the other gets it."""
     held = _written_inputs()[name]
     table = _tables(held).get("contrasts")
     if table is None:
@@ -176,7 +178,8 @@ def test_every_comparison_reads_as_the_full_results_print_it(name: str) -> None:
     forms = PageForms.of(held)
     for contrast, row in zip(held.contrasts, table.rows, strict=True):
         if contrast.delta is not None:
-            assert forms.change(contrast.measure, contrast.delta, kind=contrast.kind).text == row["change"].text
+            moved = printed_change(held, contrast)
+            assert forms.change(contrast.measure, moved, kind=contrast.kind).text == row["change"].text
         if contrast.interval is not None:
             low, high = contrast.interval
             printed = forms.interval(contrast.measure, low, high, kind=contrast.kind, change=True)
@@ -1241,7 +1244,7 @@ def test_a_cell_recorded_under_another_measure_fails_the_written_and_code_pages_
     tables = [*every_table(held, look, forms=forms), _priced_arms(held, look, forms)]
     measures = _written_cell_measures(held, tables)
     for cell, printed in (
-        (("contrasts", 0), "contrasts.change"),
+        (("contrasts", 0), "contrasts."),
         (("arms_by_measure", 0, "pass_rate"), "arms_by_measure.pass_rate"),
         (("arms_key", 0, "cost_per_1k"), "arms_key.cost_per_1k"),
         (("arms_by_measure", 0, "measure:cost_usd"), "arms_by_measure.measure:cost_usd"),

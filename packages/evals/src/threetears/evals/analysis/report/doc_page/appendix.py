@@ -5,18 +5,11 @@ The HTML page and the Markdown both read it here, so the two list the same arm f
 
 from __future__ import annotations
 
-import re
-from collections.abc import Sequence
-
 from threetears.evals.analysis.report.blocks import TableBlock
-from threetears.evals.analysis.report.doc_page.model import DocPage, DocTerm
+from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.parts.full_results import PASS_RULES
 
 __all__ = ["first_arm", "pass_rules", "result_tables"]
-
-#: A Method term that says what a pass is, and the engine's notation, which says it to nobody who does not know it.
-_PASS_TERM = re.compile(r"\bpass(?:es|ed|ing)?\b", re.IGNORECASE)
-_NOTATION = "pass^k"
 
 
 def first_arm(page: DocPage) -> str:
@@ -41,16 +34,10 @@ def result_tables(page: DocPage) -> list[TableBlock]:
 
 
 def pass_rules(page: DocPage) -> TableBlock | None:
-    """What a pass is on each aspect, in words, for the head of Method; none where the analyst's own Method term says it
-    in words already. A term that says it only in the engine's notation (``pass^k``) does not.
+    """What a pass is on each aspect, in words, for the head of Method: code's own statement, printed whatever the
+    analyst's terms say, since whether a term's prose defines a pass is not code's to judge.
 
     :param page: The page.
     :return: The table of rules, an aspect a row; None where there is none to state.
     """
-    if _worded(page.method):
-        return None
     return next((table for table in page.full_results if table.name == PASS_RULES), None)
-
-
-def _worded(method: Sequence[DocTerm]) -> bool:
-    return any(_PASS_TERM.search(term.term) and _NOTATION not in term.text for term in method)

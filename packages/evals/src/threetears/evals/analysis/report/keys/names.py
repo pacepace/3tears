@@ -54,8 +54,8 @@ def input_check_name(key: str, report_input: ReportInput) -> str | None:
 
 def known_capitals(name: str, report_input: ReportInput) -> str:
     """A name code made from a lower-case id, its initials in the capitals the campaign itself writes them in: a judged
-    dimension's ``dj announce`` reads ``DJ announce`` where the campaign's question or a declared label says ``DJ`` and
-    none says ``dj``. A word the campaign never writes in capitals is left as it is, never guessed.
+    dimension's ``faq answer`` reads ``FAQ answer`` where the campaign's question or a declared label says ``FAQ`` and
+    none says ``faq``. A word the campaign never writes in capitals is left as it is, never guessed.
 
     :param name: The name, as made from its id.
     :param report_input: The report input, whose question and declared names say how a word is written.

@@ -126,7 +126,7 @@ RANGE_HEADER: Final = "Likely range"
 
 #: The stricter test's own fold: its title, by how many comparisons it allows for, what it is for, and its heads.
 STRICTER_TITLE: Final = "Stricter test, allowing for {comparisons}"
-STRICTER_ON_EACH: Final = "{least} to {most} comparisons on each aspect"
+STRICTER_ON_EACH: Final = "{counts} comparisons on each aspect"
 STRICTER_LEAD: Final = (
     "Automatic gates and early stopping use this test. It has to be right about all the comparisons at once, so it "
     "asks for far more evidence before it calls a difference, and calls fewer. What it leaves uncalled may still be "

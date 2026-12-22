@@ -200,8 +200,10 @@ def _own_heads(page: DocPage) -> list[str]:
 def test_the_written_reports_draw_the_levels_the_test_reads() -> None:
     """The fixtures read above draw what the test says they draw, so a change to them fails here, not as a miscount."""
     assert [head for head in _own_heads(_doc_page("prototype2/s2")) if head] == [
-        "$ per 1,000 replies · 95% intervals"
-    ] * 3
+        "$ per 1,000 replies · 95% intervals",
+        "95% intervals",
+        "95% intervals",
+    ]
     s1 = [head for head in _own_heads(_doc_page("prototype2/s1")) if head]
     assert (
         s1.count("95% intervals (adjusted for 11 comparisons)") == 4

@@ -1583,14 +1583,15 @@ def luck_p(control: Sequence[float], contrast: Sequence[float], *, paired: bool)
         raise ValueError(f"paired samples must align: {len(control)} control cases against {len(contrast)}")
     exact = [exact_decimal(b) - exact_decimal(a) for a, b in zip(control, contrast)]
     observed = abs(float(sum(exact, Fraction(0))))
-    sizes = sorted((abs(float(difference)) for difference in exact), reverse=True)
-    slack = 1e-9 * max(sizes[0], observed)
-    sizes = [size for size in sizes if size > slack]
+    changes = sorted((float(difference) for difference in exact), key=abs, reverse=True)
+    slack = 1e-9 * max(abs(changes[0]), observed)
+    changes = [change for change in changes if abs(change) > slack]
+    sizes = [abs(change) for change in changes]
     if not sizes or observed <= slack:
         return 1.0
     whole = _on_one_step(sizes)
     if whole is not None:
-        return _luck_on_steps(whole, round(observed * sum(whole) / math.fsum(sizes)))
+        return _luck_on_steps(whole, abs(sum(size if change > 0 else -size for size, change in zip(whole, changes))))
     sums = [0.0]
     for size in sizes[:_LUCK_EXACT]:
         sums = [total + signed for total in sums for signed in (size, -size)]

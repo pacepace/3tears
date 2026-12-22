@@ -5,7 +5,7 @@ Contracts held here:
 - **round trip**: a stored report's sessions load from storage, all of them or one by name, each exactly as its
   session's ``to_json()`` gave it;
 - **the record holds refs and digests only**: the stored ``generation`` names each session by ``{digest, turns, ref}``
-  and holds no message, and the Kairo record falls from 253,272 bytes to under the plan's 75 KB;
+  and holds no message, and the Kairo record falls from 253,356 bytes to under the plan's 75 KB;
 - **a paid run never loses its sessions**: an ending that stores nothing, and a store that refuses, keep each session
   inline on the in-memory record;
 - **resume through storage is byte-identical**: an analyst session and an editor session reloaded from storage and
@@ -235,7 +235,7 @@ async def test_the_stored_record_names_each_session_by_digest_turns_and_ref_and_
 
 
 def test_the_kairo_record_falls_from_253_kb_to_under_75_kb() -> None:
-    """The fourth prototype's Kairo record, its sessions moved to their own documents: 253,272 bytes to 38,120."""
+    """The fourth prototype's Kairo record, its sessions moved to their own documents: 253,356 bytes to 38,120."""
     before = KAIRO_RECORD.read_text()
     record = json.loads(before)
     old = record["generation"]
@@ -249,7 +249,7 @@ def test_the_kairo_record_falls_from_253_kb_to_under_75_kb() -> None:
     )
     after = json.dumps({**record, "generation": generation}, indent=2, ensure_ascii=False) + "\n"
 
-    assert len(before.encode()) == 253_272
+    assert len(before.encode()) == 253_356
     assert len(after.encode()) < 75_000
     assert len(json.dumps(old["sessions"]).encode()) > 180_000, "the sessions were most of the record"
 

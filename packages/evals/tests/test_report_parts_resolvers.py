@@ -285,9 +285,11 @@ def test_diverging_bars_of_strata_draw_each_arm_less_the_control_bold_by_the_des
     if any(row.strong or row.muted for row in drawn):
         assert any("uncorrected" in note for note in notes), "a descriptive rule's bold says it is uncorrected"
     if spec.query.small_multiples_by == "arm" and len(arms) > 1:
-        assert data.panels is not None and [panel.tag for panel in data.panels] == [
-            arm_tags([arm.id for arm in report_input.arms], control)[arm] for arm in by_arm
-        ]
+        names = {fact.id: fact.name for fact in fact_arms(report_input)}
+        assert data.panels is not None
+        assert [(panel.title, panel.tag) for panel in data.panels] == [(names[arm], None) for arm in by_arm], (
+            "an arm is its name, with no letter beside it"
+        )
 
 
 @pytest.mark.parametrize(
