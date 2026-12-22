@@ -5449,7 +5449,8 @@ class NatsChangeLog:
         if consumer is None:
             if await self.state() is None:
                 raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket)
-            raise KvError(f"change log {self._stream} records after {seq} on {key} could not be read")
+            # a read the server cuts before its create's answer arrives ends here, as one cut later ends below
+            raise self._read_short(key, seq, [], "its consumer was not created, so the rest could not be read")
         records: list[ChangeLogEntry] = []
         try:
             async with asyncio.timeout(self._read_deadline_seconds):

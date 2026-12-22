@@ -196,13 +196,26 @@ class TestCrossPodSingleFlight:
         pod_a = _make_pod(store, nats_clients[0])
         pod_b = _make_pod(store, nats_clients[1])
 
+        await asyncio.gather(pod_a.fetch_from_store((1,)), pod_b.fetch_from_store((2,)))
+
+        assert sorted(store.derivations) == [(1,), (2,)]
+
+    @pytest.mark.loop_timing
+    async def test_distinct_keys_derive_concurrently_within_twice_one_delay(
+        self,
+        nats_clients: tuple[NatsClient, NatsClient],
+    ) -> None:
+        """the speed bound of the per-key lock: serialized would take ~2x one derivation's delay; concurrent ~1x. A
+        timing, so it runs apart (that both keys derive is in the test above, which CI runs)."""
+        store = _SharedStore()
+        pod_a = _make_pod(store, nats_clients[0])
+        pod_b = _make_pod(store, nats_clients[1])
+
         loop = asyncio.get_running_loop()
         started = loop.time()
         await asyncio.gather(pod_a.fetch_from_store((1,)), pod_b.fetch_from_store((2,)))
         elapsed = loop.time() - started
 
-        assert sorted(store.derivations) == [(1,), (2,)]
-        # serialized would be ~2x the delay; concurrent is ~1x.
         assert elapsed < _PodCollection.derive_delay * 2
 
 

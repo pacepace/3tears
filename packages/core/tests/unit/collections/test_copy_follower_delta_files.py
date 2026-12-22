@@ -32,6 +32,7 @@ statement reached L3" are both checked. The contract this pins:
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import threading
 import tracemalloc
@@ -52,7 +53,7 @@ pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 
 from prometheus_client import REGISTRY  # noqa: E402
-from threetears.core.cache.duckdb import DuckDBBackend  # noqa: E402
+from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
@@ -64,7 +65,12 @@ from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, PartialStamp  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.testing.published_copy import PublishedCopy  # noqa: E402
-from threetears.core.collections.delta_files import TableDelta, read_delta_file_keys, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_files import (  # noqa: E402
+    TableDelta,
+    read_delta_file_keys,
+    text_key_batch,
+    write_delta_file,
+)
 from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
 import threetears.core.collections.delta_recreate as delta_recreate  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
@@ -117,7 +123,7 @@ from threetears.core.collections.registry import WantedFile  # noqa: E402
 from threetears.core.collections.invalidation_rows import invalidation_batches  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.config import DefaultCoreConfig  # noqa: E402
-from packages.core.tests.copy_workers_support import COPY_WORKERS as _WORKERS  # noqa: E402
+from packages.core.tests.copy_workers_support import COPY_WORKERS as _WORKERS, as_the_pool  # noqa: E402
 from packages.core.tests.unit.collections.keys_only_files import keys_only_file  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.process_memory import MemoryReporter  # noqa: E402
@@ -278,14 +284,28 @@ class _Log:
             hook()
         return f"inc:{self.count}"
 
-    def commit(self, keys: Sequence[tuple[str, int]], delta_file: str | None = None) -> str:
+    def commit(
+        self,
+        keys: Sequence[tuple[str, int]],
+        delta_file: str | None = None,
+        *,
+        part: tuple[int, int] | None = None,
+        part_from: int | None = None,
+    ) -> str:
+        """one record listing ``keys``; ``part`` and ``part_from`` as the writer names them on each record of a commit
+        it splits into runs naming the commit's one file (``generation``'s ``changed_row_runs``)."""
         if len(keys) > _RECORD_ROWS:
             # past the record cap the broker records the commit keys unknown, naming its file (decision 21)
             return self.too_large(delta_file)
         self.count += 1
         token = f"inc:{self.count}"
         self.records[token] = EpochChange(
-            table=_TABLE, token=token, rows=[ChangedRow(ids=[s, str(g)]) for s, g in keys], delta_file=delta_file
+            table=_TABLE,
+            token=token,
+            rows=[ChangedRow(ids=[s, str(g)]) for s, g in keys],
+            delta_file=delta_file,
+            part=part,
+            part_from=part_from,
         )
         return token
 
@@ -758,6 +778,225 @@ async def test_a_key_left_out_of_a_change_is_staged_again_from_its_files_next_pa
     assert follower.stamp.epochs == lock.epochs
 
 
+def _kept_said(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
+    """what each pass's line on the stages it kept beside the copy said (:meth:`CopyFollower._leave_out`)."""
+    return [
+        getattr(record, "extra_data", {})
+        for record in caplog.records
+        if record.getMessage().startswith("copy follower left scopes out of a change")
+    ]
+
+
+def _stage_rows_and_keys(backend: DuckDBBackend) -> tuple[int, int]:
+    """the rows the table's rows stage holds, and its distinct keys."""
+    stage = f"{STAGE_PREFIX}{_TABLE}__rows"
+    with backend.read_snapshot() as cursor:
+        held = cursor.execute(
+            f'SELECT count(*), count(DISTINCT (state, geo_id)) FROM "{stage}"'  # noqa: S608
+        ).fetchone()
+    assert held is not None
+    return int(held[0]), int(held[1])
+
+
+def _va_load(volume: Path, l3: _L3, log: _Log, lock: _Scopes, write: str, keys: int) -> None:
+    """a load setting the note of VA's ``keys`` keys from 100: its own file, one record, L3 as it merged it."""
+    rows = [_row("VA", 100 + i, 40, write, _LATER) for i in range(keys)]
+    name = _save(volume, write, ("rows", rows, ["state", "geo_id", "note"]))
+    l3.insert(rows)
+    log.commit([("VA", 100 + i) for i in range(keys)], delta_file=name)
+    lock.commit("state:VA")
+
+
+@pytest.mark.parametrize("keys", [6, 3_000])
+async def test_a_kept_stage_topped_up_pass_after_pass_holds_each_key_once_and_each_epoch_of_it_once(
+    _volume: Path, caplog: pytest.LogCaptureFixture, keys: int
+) -> None:
+    """Flips if a stage kept beside the copy (its scope moved while a pass read) holds a key again each time a pass tops
+    it up: each top-up merges a key heard again from every epoch staged (:func:`taken_of`), and its keys were added to
+    the stage's keys and scopes beside the ones already there, so three passes of one moving state held 3,000 keys as
+    9,000 scope rows and 18,000 keys at epochs (2026-12-18), counted against :data:`KEPT_STAGE_ROWS` as if they were
+    that many keys. Here VA's keys are loaded again while each of three passes reads, so each pass keeps VA's stage and
+    tops it up with the epoch before: after each, the kept stage holds each key once (its rows, its scope rows) and each
+    key at each epoch it was staged from once; then the copy is L3's, with no L3 read. Two sizes: one on the loop, one
+    past ``INLINE_KEYS`` in the copy's worker."""
+    world = _world(page_size=5_000)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    caplog.set_level(logging.INFO, logger="threetears.core.collections")
+    _va_load(_volume, l3, log, lock, "w1", keys)
+    loads = iter(range(2, 5))
+
+    def moves() -> None:
+        _va_load(_volume, l3, log, lock, f"w{next(loads)}", keys)
+
+    for done in range(1, 4):
+        caplog.clear()
+        lock.on_read = (lock.reads + 2, moves)
+        # nothing applies: VA's every key is left out
+        await follower.catch_up()
+        (said,) = _kept_said(caplog)
+        assert said["kept_whole"] == [_TABLE], said
+        assert said["kept_keys"] == {_TABLE: keys * done}, (
+            f"pass {done}: each key at each of {done} epochs once: {said}"
+        )
+        assert said["kept_rows"] == {_TABLE: keys}, f"pass {done}: each key once: {said}"
+        assert _stage_rows_and_keys(backend) == (keys, keys), f"pass {done}"
+    lock.on_read = None
+    assert await follower.catch_up()
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+    assert follower.stamp.epochs == lock.epochs
+
+
+async def test_a_kept_stage_of_keys_changed_at_two_epochs_carries_its_keys_not_its_epochs(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a kept stage's carry counts each key once an epoch it was staged from: ``KEPT_STAGE_ROWS`` is the keys
+    staged since the stage last applied whole, and a backlog's keys each changed by two loads counted twice (the
+    held-cap test's 1,320,010 for 1,100,010 keys, 2026-12-18), so a stage under the bound was put back. Six keys of VA,
+    each changed by two loads, stay moving under a bound of 8: twelve keys at epochs, six keys, kept."""
+    monkeypatch.setattr(copy_follower, "KEPT_STAGE_ROWS", 8)
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    caplog.set_level(logging.INFO, logger="threetears.core.collections")
+    _va_load(_volume, l3, log, lock, "w1", 6)
+    _va_load(_volume, l3, log, lock, "w2", 6)
+    lock.on_read = (lock.reads + 2, lambda: _va_load(_volume, l3, log, lock, "w3", 6))
+    await follower.catch_up()
+    (said,) = _kept_said(caplog)
+    assert said["kept_whole"] == [_TABLE] and said["put_back_keys"] == {}, said
+    assert (said["kept_rows"], said["kept_keys"]) == ({_TABLE: 6}, {_TABLE: 12}), said
+    lock.on_read = None
+    assert await follower.catch_up()
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+
+
+#: the first geo_id of the held kept stage's keys (past the warmed rows')
+_HELD_FROM = 1_000
+#: the worker jobs a pass hands the stage to by design, to look keys up in it: the take (a key at an epoch staged
+#: already is not read again) and a moved scope's keys found among those staged
+_STAGE_LOOKUPS = frozenset({"taken_job", "leaving_keys_job"})
+
+
+def _held_va(volume: Path, l3: _L3, keys: int) -> str:
+    """VA's ``keys`` keys from :data:`_HELD_FROM` loaded in one commit: its file and L3's rows as Arrow (no Python row a
+    key). Blocking: run it on a thread."""
+    rows = pa.table(
+        {
+            "state": pa.array(["VA"] * keys, pa.string()),
+            "geo_id": pa.array(range(_HELD_FROM, _HELD_FROM + keys), pa.int64()),
+            "votes": pa.array(range(keys), pa.int64()),
+            "note": pa.array(["held"] * keys, pa.string()),
+            "date_created": pa.array([_LATER] * keys, pa.timestamp("us", tz="UTC")),
+        }
+    )
+    name = _save_arrow(volume, f"held{keys}", rows, list(_NAMES))
+    l3.db.register("_held", rows)
+    try:
+        l3.db.execute(f"INSERT INTO {_TABLE} ({', '.join(_NAMES)}) SELECT {', '.join(_NAMES)} FROM _held")  # noqa: S608
+    finally:
+        l3.db.unregister("_held")
+    return name
+
+
+def _top_up(volume: Path, l3: _L3, log: _Log, lock: _Scopes, write: str, keys: int) -> None:
+    """a load setting the note of the held stage's first ``keys`` keys: its own file, keys unknown (one record past the
+    record cap), L3 as it merged it."""
+    rows = pa.table(
+        {
+            "state": pa.array(["VA"] * keys, pa.string()),
+            "geo_id": pa.array(range(_HELD_FROM, _HELD_FROM + keys), pa.int64()),
+            "note": pa.array([write] * keys, pa.string()),
+        }
+    )
+    name = _save_arrow(volume, write, rows, ["state", "geo_id", "note"])
+    l3.db.execute(
+        f"UPDATE {_TABLE} SET note = ? WHERE state = 'VA' AND geo_id >= ? AND geo_id < ?",  # noqa: S608
+        [write, _HELD_FROM, _HELD_FROM + keys],
+    )
+    log.too_large(name, scopes=["state:VA"])
+    lock.commit("state:VA")
+
+
+@pytest.mark.parametrize("held", [100_000, 1_000_000])
+async def test_a_kept_stage_topped_up_costs_the_change_not_the_stage(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, held: int
+) -> None:
+    """Flips if a pass topping up a kept stage works its bookkeeping out again whole (every key at every epoch and every
+    scope row it holds, joined and made distinct in the copy's worker each pass: cost grew with the stage, 1,000,000
+    rows a pass for a load of 5,000), or adds again what the stage holds. A stage of ``held`` keys of VA kept beside the
+    copy (VA moves while each pass reads) is topped up by a load of 5,000 of its keys a pass: each pass stages 5,000
+    rows, adds 5,000 keys at their new epoch to the stage and no scope row, and the stage holds each key once and each
+    key at each epoch once; then the copy is L3's, with no L3 read."""
+    changed = 5_000
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 2 * held)
+    monkeypatch.setattr(copy_follower, "KEPT_STAGE_ROWS", 2 * held)
+    world = _world(page_size=50_000)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    name = await asyncio.to_thread(_held_va, _volume, l3, held)
+    log.too_large(name, scopes=["state:VA"])
+    lock.commit("state:VA")
+    loads = iter(range(1, 5))
+
+    def moves() -> None:
+        _top_up(_volume, l3, log, lock, f"top{next(loads)}", changed)
+
+    staged_rows: list[int] = []
+    stage_rows = backend.stage_rows
+
+    def counted(stage: str, table: str, rows: Any, key: Sequence[str], **kwargs: Any) -> int:
+        staged_rows.append(rows.num_rows)
+        return int(stage_rows(stage, table, rows, key, **kwargs))
+
+    monkeypatch.setattr(backend, "stage_rows", counted)
+    # each job's hand-off to the copy's worker this pass: its name and the bytes it was given
+    handed: list[tuple[str, int]] = []
+    run = _WORKERS.run
+
+    async def handing(job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
+        handed.append((job.__name__, sum(len(arg) for arg in args if isinstance(arg, bytes | bytearray))))
+        return await run(job, *args, inline=inline)
+
+    monkeypatch.setattr(_WORKERS, "run", handing)
+    caplog.set_level(logging.INFO, logger="threetears.core.collections")
+    kept: list[tuple[int, int]] = []
+    per_pass: list[int] = []
+    largest: list[dict[str, int]] = []
+    for _ in range(3):
+        caplog.clear()
+        staged_rows.clear()
+        handed.clear()
+        lock.on_read = (lock.reads + 2, moves)
+        # nothing applies: VA's every key is left out
+        await follower.catch_up()
+        (said,) = _kept_said(caplog)
+        kept.append((said["kept_keys"][_TABLE], said["kept_rows"][_TABLE]))
+        per_pass.append(sum(staged_rows))
+        jobs: dict[str, int] = {}
+        for job, size in handed:
+            jobs[job] = max(jobs.get(job, 0), size)
+        largest.append(jobs)
+    lock.on_read = None
+
+    # the first pass stages the held keys; each top-up after stages the change alone
+    assert per_pass == [held, changed, changed], per_pass
+    # each key at each epoch once: the held keys at their load, the changed ones at each top-up since; each key once
+    assert kept == [(held, held), (held + changed, held), (held + 2 * changed, held)], kept
+    # what a top-up hands the copy's worker is the change's size, whatever the stage holds: the take's lookup of the
+    # stage's keys (taken_job) and the moved scope's keys found in the stage (leaving_keys_job) are its only lookups of
+    # the stage, by key; nothing works the stage's bookkeeping out again (500 bytes a key changed: the merge's keys,
+    # rows and plan of a key at its three epochs are under 100)
+    for jobs in largest[1:]:
+        over = {job: size for job, size in jobs.items() if job not in _STAGE_LOOKUPS and size > 500 * changed}
+        assert not over, f"a top-up handed the worker the stage's size: {over} (held {held})"
+    assert await follower.catch_up()
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+
+
 async def test_a_commit_too_big_to_list_is_applied_whole_from_its_file_reading_neither_l3_nor_the_notes(
     _volume: Path,
 ) -> None:
@@ -979,12 +1218,22 @@ async def test_a_commit_of_several_records_naming_one_file_is_applied_once(
     )
     l3.update(("VA", 1), votes=51, note="again")
     l3.update(("VA", 2), votes=52)
-    # the commit's rows in two runs, each its own record naming the one file; VA 1 is in both
-    log.commit([("VA", 1)], delta_file=name)
-    log.commit([("VA", 1), ("VA", 2)], delta_file=name)
+    # the commit's rows in two runs, each its own record naming the one file, as the writer names them; VA 1 is in both
+    log.commit([("VA", 1)], delta_file=name, part=(0, 2))
+    log.commit([("VA", 1), ("VA", 2)], delta_file=name, part=(1, 2), part_from=log.count)
     lock.commit("state:VA")
     reads: list[Path] = []
     merges: list[Any] = []
+    heard: list[int] = []
+    held = copy_key_work.held_files_job
+
+    @functools.wraps(held)
+    def counted_held(*args: Any) -> Any:
+        answer = held(*args)
+        heard.append(copy_key_work.from_ipc(answer[0]).num_rows)
+        return answer
+
+    monkeypatch.setattr(copy_follower, "held_files_job", counted_held)
     read = delta_files.read_delta_table
 
     def counted_read(path: Path, **checks: Any) -> Any:
@@ -1007,6 +1256,118 @@ async def test_a_commit_of_several_records_naming_one_file_is_applied_once(
     assert l3.statements == 0
     assert len(reads) == 1
     assert sum(merge.applied for merge in merges) == 3, "VA 1's two changes and VA 2's one, each once"
+    # each record heard its own keys from the file at its epoch: VA 1 at both, VA 2 at the second; never the file's
+    # every key once a record (4)
+    assert sum(heard) == 3, heard
+
+
+def _listed(keys: Sequence[tuple[str, int]]) -> bytes:
+    """a record's listed keys as the copy hands them to its worker (``_records_keys``: text by position, IPC)."""
+    return copy_key_work.ipc_bytes(text_key_batch([[state, str(geo)] for state, geo in keys]))
+
+
+def _heard_of_runs(
+    volume: Path, name: str, runs: Sequence[Sequence[tuple[str, int]]], *, shared: bool = True
+) -> tuple[Any, int, str | None]:
+    """the worker's read of one file named by ``runs``' records (epochs inc:1, inc:2, ...), each listing its run."""
+    files = tuple((name, f"inc:{at + 1}", (), None) for at in range(len(runs)))
+    blob, read, why, _ = as_the_pool(
+        copy_key_work.held_files_job,
+        _TABLE,
+        _KEY,
+        frozenset(),
+        str(volume),
+        files,
+        None,
+        None,
+        None,
+        None,
+        tuple(_listed(run) for run in runs),
+        (shared,) * len(runs),
+    )
+    heard = copy_key_work.from_ipc(blob)
+    return heard, read, why
+
+
+def _keys_and_epochs(heard: Any) -> list[tuple[str, str, str]]:
+    return sorted(zip(*(heard.column(column).to_pylist() for column in (*_KEY, "__epoch")), strict=True))
+
+
+@pytest.mark.parametrize("keys", [6, 9_000])
+def test_a_split_commits_records_each_hear_only_their_own_keys_from_its_file(_volume: Path, keys: int) -> None:
+    """Flips if a record of a commit split into runs (each naming the commit's one file, ``part`` of several) hears
+    every key of the file at its epoch: a commit of N keys in R records was heard R x N times, staged that many rows
+    (a 100,000-key commit in ~25 records: 250,000, then 750,000 and 1,500,000 rows of 100,000 keys, 2026-12-18). Each
+    key is heard once, at the epoch of the record that lists it."""
+    rows = [_row("VA", geo, geo) for geo in range(keys)]
+    name = _save(_volume, "split", ("rows", rows, ["state", "geo_id", "votes"]))
+    every = [("VA", geo) for geo in range(keys)]
+    runs = [every[0 : keys // 3], every[keys // 3 : 2 * keys // 3], every[2 * keys // 3 :]]
+    heard, read, why = _heard_of_runs(_volume, name, runs)
+    assert (read, why) == (3, None)
+    assert heard.num_rows == keys, f"{heard.num_rows} keys heard of a commit of {keys}"
+    expected = sorted((state, str(geo), f"inc:{at + 1}") for at, run in enumerate(runs) for state, geo in run)
+    assert _keys_and_epochs(heard) == expected
+
+
+def test_a_split_commits_file_is_read_once_for_all_its_records(_volume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if the worker reads a file once a record of its commit rather than once a read: three records naming
+    the one file read it three times."""
+    name = _save(_volume, "split", ("rows", [_row("VA", geo, geo) for geo in range(6)], ["state", "geo_id", "votes"]))
+    reads: list[Path] = []
+    read = read_delta_file_keys
+
+    def counted(path: Path, **checks: Any) -> Any:
+        reads.append(path)
+        return read(path, **checks)
+
+    monkeypatch.setattr(copy_key_work, "read_delta_file_keys", counted)
+    _heard_of_runs(_volume, name, [[("VA", 0), ("VA", 1)], [("VA", 2), ("VA", 3)], [("VA", 4), ("VA", 5)]])
+    assert len(reads) == 1
+
+
+def test_a_split_commits_delete_is_heard_at_the_record_listing_it(_volume: Path) -> None:
+    """Flips if a delete inside a commit split into runs is heard at another record's epoch, or twice: VA 2's delete is
+    listed by the second record alone, VA 1's update by the first."""
+    name = _save(
+        _volume, "split", ("rows", [_row("VA", 1, 11)], ["state", "geo_id", "votes"]), ("deletes", [("VA", 2)], ())
+    )
+    heard, read, why = _heard_of_runs(_volume, name, [[("VA", 1)], [("VA", 2)]])
+    assert (read, why) == (2, None)
+    assert _keys_and_epochs(heard) == [("VA", "1", "inc:1"), ("VA", "2", "inc:2")]
+
+
+def test_a_single_record_commit_and_a_keys_unknown_record_hear_their_whole_file(_volume: Path) -> None:
+    """Flips if a commit of one record (``part`` (0, 1)) or a commit too big to list (keys unknown: no listed keys)
+    hears less than its file: their file is their keys' only full source, taken whole as before."""
+    name = _save(_volume, "one", ("rows", [_row("VA", geo, geo) for geo in range(4)], ["state", "geo_id", "votes"]))
+    heard, read, why = _heard_of_runs(_volume, name, [[("VA", geo) for geo in range(4)]], shared=False)
+    assert (read, why, heard.num_rows) == (1, None, 4)
+    blob, read, why, _ = as_the_pool(
+        copy_key_work.held_files_job,
+        _TABLE,
+        _KEY,
+        frozenset(),
+        str(_volume),
+        ((name, "inc:1", (), None),),
+        None,
+        None,
+        None,
+        None,
+        (None,),
+        (False,),
+    )
+    unknown = copy_key_work.from_ipc(blob)
+    assert (read, why, unknown.num_rows) == (1, None, 4)
+
+
+def test_a_split_commits_record_listing_a_key_its_file_lacks_still_waits(_volume: Path) -> None:
+    """Flips if hearing a split commit's own keys hides a file short of its record: the record lists VA 9, the file
+    holds no change of it, and the read stops there for the writer to recreate the file (``key_not_in_file``)."""
+    name = _save(_volume, "short", ("rows", [_row("VA", 1, 11)], ["state", "geo_id", "votes"]))
+    heard, read, why = _heard_of_runs(_volume, name, [[("VA", 1)], [("VA", 9)]])
+    assert (read, why) == (1, "key_not_in_file")
+    assert _keys_and_epochs(heard) == [("VA", "1", "inc:1")]
 
 
 def _whole_work(table: str = _TABLE) -> float:
@@ -1024,6 +1385,131 @@ def _whole_work(table: str = _TABLE) -> float:
 
 def _resets_from_file() -> float:
     return REGISTRY.get_sample_value("copy_follower_resets_from_file_total", {"table": _TABLE}) or 0.0
+
+
+def _held_files(
+    volume: Path,
+    files: Sequence[tuple[str, str, tuple[str, ...], tuple[str, ...] | None]],
+    listed: Sequence[bytes | None],
+    shared: Sequence[int],
+    states: tuple[str, str | None, str] | None = None,
+) -> tuple[Any, int, str | None, Any]:
+    """the worker's read of ``files`` (each a file, its epoch, the states left in it, those taken alone), as the pool
+    runs it."""
+    blob, read, why, left = as_the_pool(
+        copy_key_work.held_files_job,
+        _TABLE,
+        _KEY,
+        frozenset(),
+        str(volume),
+        tuple(files),
+        None,
+        None,
+        None,
+        states,
+        tuple(listed),
+        tuple(shared),
+    )
+    return copy_key_work.from_ipc(blob), read, why, left
+
+
+def test_a_read_of_several_files_holds_one_files_keys_at_a_time(_volume: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if the worker's read keeps every file's keys it read until the read ends (a take of many files held them
+    all at once): only the last file read is kept, for the next record of its commit (a commit's records are adjacent).
+    A, A, B reads A once and B once; A, B, A reads A again, since B's read let A go."""
+    one = _save(_volume, "one", ("rows", [_row("VA", 1, 1)], ["state", "geo_id", "votes"]))
+    two = _save(_volume, "two", ("rows", [_row("VA", 2, 2)], ["state", "geo_id", "votes"]))
+    reads: list[str] = []
+    read = read_delta_file_keys
+
+    def counted(path: Path, **checks: Any) -> Any:
+        reads.append(path.name)
+        return read(path, **checks)
+
+    monkeypatch.setattr(copy_key_work, "read_delta_file_keys", counted)
+    for order in ((one, one, two), (one, two, one)):
+        reads.clear()
+        files = [(name, f"inc:{at + 1}", (), None) for at, name in enumerate(order)]
+        _, read_count, why, _ = _held_files(_volume, files, [None] * 3, [0] * 3)
+        assert (read_count, why) == (3, None)
+        held_one_at_a_time = [Path(name).name for at, name in enumerate(order) if not at or order[at - 1] != name]
+        assert reads == held_one_at_a_time, (order, reads)
+
+
+def test_a_split_commits_file_is_read_for_its_states_once_for_all_its_records(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a commit split into records, read for a table whose state is judged from its rows with a state left in
+    the file (a write holds IL), has its file's states read once a record: three records read it three times. Read once,
+    each record keeps its own VA keys and leaves IL's in the file."""
+    rows = [_row("VA", geo, geo) for geo in range(3)] + [_row("IL", geo, geo) for geo in range(3)]
+    name = _save(_volume, "split", ("rows", rows, ["state", "geo_id", "votes"]))
+    runs = [[("VA", 0), ("IL", 0)], [("VA", 1), ("IL", 1)], [("VA", 2), ("IL", 2)]]
+    reads: list[Path] = []
+    read = delta_files.read_delta_file_key_scopes
+
+    def counted(path: Path, **checks: Any) -> Any:
+        reads.append(path)
+        return read(path, **checks)
+
+    monkeypatch.setattr(copy_key_work, "read_delta_file_key_scopes", counted)
+    files = [(name, f"inc:{at + 1}", ("state:IL",), None) for at in range(3)]
+    heard, read_count, why, left = _held_files(
+        _volume, files, [_listed(run) for run in runs], [1] * 3, ("state", None, "state:")
+    )
+    assert (read_count, why) == (3, None)
+    assert len(reads) == 1, f"the file's states read {len(reads)} times"
+    assert _keys_and_epochs(heard) == [("VA", str(at), f"inc:{at + 1}") for at in range(3)]
+    assert list(left) == [(("state:IL",), 1)] * 3
+
+
+@pytest.mark.parametrize("keys", [6, 9_000])
+async def test_a_split_prefix_runs_file_is_heard_once_at_its_last_records_epoch(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, keys: int
+) -> None:
+    """Flips if each record of a whole-table change split into prefix runs (each naming the commit's one file, ``part``
+    of several, listing no key) hears every key of the file at its own epoch: a load replacing VA in three runs was
+    heard three times, staged three times over (as a split commit of rows was, 2026-12-18). The file is heard once, at
+    the last record's epoch (the write's), and the copy ends equal to L3 with no L3 read."""
+    world = _world(page_size=5_000, workers=_HereWorkers())
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    rows = [_row("VA", 100 + geo, geo, "load", _LATER) for geo in range(keys)]
+    name = _save(_volume, "load", ("rows", rows, list(_NAMES)))
+    l3.insert(rows)
+    runs = 3
+    first: int | None = None
+    for index in range(runs):
+        token = await log.advance(_TABLE)
+        log.records[token] = EpochChange(
+            table=_TABLE,
+            token=token,
+            whole_table=True,
+            prefixes=[{"state": "VA", "geo_id": str(100 + index)}],
+            delta_file=name,
+            part=(index, runs),
+            part_from=first,
+        )
+        first = first if first is not None else log.count
+    lock.commit("state:VA")
+    heard: list[list[tuple[str, str, str]]] = []
+    held = copy_key_work.held_files_job
+
+    @functools.wraps(held)
+    def counted_held(*args: Any) -> Any:
+        answer = held(*args)
+        heard.append(_keys_and_epochs(copy_key_work.from_ipc(answer[0])))
+        return answer
+
+    monkeypatch.setattr(copy_follower, "held_files_job", counted_held)
+
+    assert await follower.catch_up()
+
+    every = [key for batch in heard for key in batch]
+    assert len(every) == keys, f"{len(every)} keys heard of a file of {keys}"
+    assert {epoch for _, _, epoch in every} == {f"inc:{log.count}"}
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
 
 
 async def test_a_reset_naming_its_file_is_applied_from_it_with_no_reload_and_no_l3_statement(_volume: Path) -> None:

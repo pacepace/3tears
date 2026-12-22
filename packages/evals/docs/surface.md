@@ -829,7 +829,7 @@ not start using one.
 - `ops.case_set_mint`: Store the next version of a named case set: append-only, so a change is a new version, never an edit. (action)
 - `ops.case_sets_list`: The scope's case sets — every version, or every version of one name. (action)
 - `ops.judge_case_author`: Write one judge case by hand into a judge template: an output, its criterion, and the verdict it must get. (action)
-- `actions.render_jobs_started`: What a start returned: each job, and how to poll it. (bound)
+- `actions.render_jobs_started`: What a start returned: each job, what starting it told the caller beside it, and how to poll it. (bound)
 - `transports.fastmcp.CatalogueTool`: One mounted tool, as FastMCP serves it: every call handed to the catalogue. (bound)
 - `negotiation.closest_settings`: What to send for `asked`: the closest settings `facts` say the model accepts, and why each one moved. (invoked)
 

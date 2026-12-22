@@ -252,12 +252,12 @@ async def test_a_whole_change_replaces_its_table_and_publishes_its_mark() -> Non
     assert shared.rows(MARK_TABLE) == [(5,)]
 
 
-@pytest.mark.parametrize("kind", ["cold_start", "schema_change", "rolling_upgrade", "recovery"])
+@pytest.mark.parametrize("kind", ["cold_start", "schema_change", "recovery"])
 async def test_the_apply_marks_a_table_whole_only_for_a_whole_change_never_on_a_keyed_pass(kind: str) -> None:
     """the proving test of the whole marks declared in SharedCopyStages.apply_staged: a keyed change (a normal pass)
     marks nothing whole, so every row it does not name is kept; only a change staged whole, under the declared whole
-    read that staged it (a cold start or an operator's reset, a schema change, an older writer's or an older hub's
-    whole record, a recovery's reload from the volume's full), marks
+    read that staged it (a cold start or an operator's reset, a schema change, a recovery's reload from the volume's
+    full), marks
     its table whole and replaces it. Flips if a keyed pass replaced the table, or a whole change of any kind did not."""
     shared = await _copy()
     copy = shared.copy
@@ -1218,7 +1218,7 @@ async def test_a_whole_settle_is_a_step_of_the_apply_lane_its_merge_run_and_a_ch
     order: list[str] = []
     gate = asyncio.Event()
     gate.set()
-    settle_whole, apply, merge = backend.settle_whole, backend.apply, backend.merge
+    settle_whole, apply, merge = backend.settle_whole, backend.apply, backend.merge_round
 
     async def gated_settle() -> Any:
         order.append("settle")
@@ -1229,13 +1229,14 @@ async def test_a_whole_settle_is_a_step_of_the_apply_lane_its_merge_run_and_a_ch
         order.append("apply")
         return await apply(*args, **kwargs)
 
-    async def spied_merge() -> Any:
+    async def spied_merge(*args: Any) -> Any:
         order.append("merge")
-        return await merge()
+        return await merge(*args)
 
     monkeypatch.setattr(backend, "settle_whole", gated_settle)
     monkeypatch.setattr(backend, "apply", spied_apply)
-    monkeypatch.setattr(backend, "merge", spied_merge)
+    # the lane's merge turn is a round (SharedCopyBackend.merge_round)
+    monkeypatch.setattr(backend, "merge_round", spied_merge)
     await stages.lane.apply([_vote_page(("VA", 1, 1), ("NC", 1, 2))])
     assert stages.defer_settles_until_whole()
     order.clear()

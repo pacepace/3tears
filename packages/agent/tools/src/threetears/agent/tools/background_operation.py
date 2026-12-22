@@ -113,6 +113,7 @@ __all__ = [
     "OperationStatusTool",
     "RecordedOutcome",
     "RequestOperationTool",
+    "RunEnded",
     "RunningElsewhere",
     "SharedOutcome",
     "SharedProgress",
@@ -200,6 +201,40 @@ class OperationOutcome(Generic[ResultT]):
         :rtype: bool
         """
         return self.error is None
+
+
+#: the ways a run that returned can say it ended (:class:`RunEnded`)
+_RUN_ENDINGS: Final = ("succeeded", "refused", "failed")
+
+
+@dataclass(frozen=True, slots=True)
+class RunEnded:
+    """how a run that returned (raised nothing) says it ended, as an operation's status tool reads it from the run's
+    result (``OperationStatusTool(ended=)``).
+
+    A run may return without raising and still not have done its work: a load every scope of which was refused, the
+    copy not ready for it. Said "succeeded", the status is wrong, not late. WHY (reports' prod, 2026-12-20): every LSF
+    load was refused (waiting for the writer's copy: not_ready on 51 states, 1,804 runs behind) while the load status
+    read "Ready" and "the last run succeeded". So a run's result says how it ended, and the tool words it so.
+
+    :ivar ended: ``succeeded`` (the work was done), ``refused`` (it returned without doing the work, and says why) or
+        ``failed`` (it returned a failure of its own rather than raising)
+    :ivar why: why it was refused or failed, said in the status line in place of the result; required for those
+    :raises ValueError: for another ending, or a refusal or failure with no why
+    """
+
+    ended: Literal["succeeded", "refused", "failed"]
+    why: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.ended not in _RUN_ENDINGS:
+            raise ValueError(f"a run ends {', '.join(_RUN_ENDINGS)}, not {self.ended!r}")
+        if self.ended != "succeeded" and not self.why:
+            raise ValueError(f"a run that {self.ended} says why")
+
+
+#: how the status line words each ending of the last run
+_ENDED_WORDS: Final = {"succeeded": "succeeded", "refused": "was refused", "failed": "failed"}
 
 
 @dataclass(frozen=True)
@@ -1537,6 +1572,12 @@ class OperationStatusTool(_OperationTool):
     ended. A pod whose operation shares its progress needs no ``progress`` to show a run's: it
     gives one only for what else the pod is doing.
 
+    **How the last run ended.** A run that raised ``failed``, with its error. One that returned ``succeeded``, with its
+    result, unless ``ended`` reads its result as refused or failed (:class:`RunEnded`): then it ``was refused`` or
+    ``failed``, with its why, and the answer's ``state`` says so too (``refused``, ``failed``) while no run is in
+    progress; with ``ended`` given, ``last.ended`` carries ``ended`` and ``why`` either way. WHY (reports' prod, 2026-12-20): every LSF load
+    was refused while the status read "the last run succeeded"; late is survivable, wrong is not.
+
     :param name: the tool's namespaced name (``<provider>.<noun>``)
     :ptype name: str
     :param description: the sentence a caller routes on
@@ -1552,6 +1593,12 @@ class OperationStatusTool(_OperationTool):
         may be a coroutine function, for a progress that asks what another replica is doing
         (:meth:`BackgroundOperation.running_elsewhere`)
     :ptype progress: Callable[[], dict[str, Any] | Awaitable[dict[str, Any]]] | None
+    :param ended: how a run that returned ended, read from its result as the answer carries it (``render_result``'s
+        JSON form, or the shared record's, so it reads alike whichever replica ran it; a record's result too large to
+        keep is a note of its size): a :class:`RunEnded`, or None for a run that says nothing (``succeeded``). None
+        reads every returned run as succeeded, as before. One that raises is contained and the run said failed, its
+        outcome unread: never succeeded on a guess
+    :ptype ended: Callable[[Any], RunEnded | None] | None
     :param version: the tool's version
     :ptype version: str
     """
@@ -1564,11 +1611,13 @@ class OperationStatusTool(_OperationTool):
         operation: Callable[[], BackgroundOperation[Any] | None],
         render_result: Callable[[Any], Any] | None = None,
         progress: Callable[[], dict[str, Any] | Awaitable[dict[str, Any]]] | None = None,
+        ended: Callable[[Any], RunEnded | None] | None = None,
         version: str = _DEFAULT_TOOL_VERSION,
     ) -> None:
         super().__init__(name=name, description=description, operation=operation, version=version)
         self._render_result = render_result
         self._progress = progress
+        self._ended = ended
 
     async def execute(self, **kwargs: Any) -> ToolResult:
         """refuse until the operation exists; then report it, its last run the newest of any replica's.
@@ -1678,6 +1727,15 @@ class OperationStatusTool(_OperationTool):
         :rtype: ToolResult
         """
         last = status["last"]
+        ending = None if last is None else self._ending(last)
+        if ending is not None and self._ended is not None:
+            # only for a caller that reads endings: an unchanged caller's answer is as it was, key for key
+            last["ended"] = {"ended": ending.ended, "why": ending.why}
+        if ending is not None:
+            if status["state"] == "succeeded":
+                # no run in progress here or elsewhere: the state is how the last run ended, never "succeeded" for one
+                # that was refused (the class's WHY)
+                status["state"] = ending.ended
         elsewhere = status.get("elsewhere")
         sentence = status["state"]
         if elsewhere is not None:
@@ -1692,12 +1750,32 @@ class OperationStatusTool(_OperationTool):
             status["progress"] = progress
             if progress.get("summary") and progress["summary"] != said:
                 sentence += f"; now: {progress['summary']}"
-        if last is not None:
-            ended = "failed" if last["error"] is not None else "succeeded"
-            detail = last["error"] if last["error"] is not None else last["result"]
+        if last is not None and ending is not None:
+            detail = last["result"] if ending.ended == "succeeded" else ending.why
             where = f", on another replica ({last['replica']})," if last.get("other_replica") else ""
-            sentence += f"; the last run{where} {ended} at {last['finished_at']}: {detail}"
+            sentence += f"; the last run{where} {_ENDED_WORDS[ending.ended]} at {last['finished_at']}: {detail}"
         return ToolResult(success=True, content=sentence, metadata=status)
+
+    def _ending(self, last: dict[str, Any]) -> RunEnded:
+        """how the last run ended: failed with its error when it raised; else as ``ended`` reads its result.
+
+        :param last: the last run, as the status carries it
+        :ptype last: dict[str, Any]
+        :return: the ending
+        :rtype: RunEnded
+        """
+        ending = RunEnded("succeeded")
+        if last["error"] is not None:
+            ending = RunEnded("failed", why=last["error"])
+        elif self._ended is not None:
+            try:
+                said = self._ended(last["result"])
+            except Exception as exc:  # prawduct:allow prawduct/broad-except -- the status must answer whatever the pod's reading of its result raises; logged, and the run said failed, never succeeded on a guess
+                contain(exc, log=log, what="how the last run ended could not be read from its result", level="error")
+                said = RunEnded("failed", why=f"its outcome could not be read ({type(exc).__name__}: {exc})")
+            if said is not None:
+                ending = said
+        return ending
 
 
 def _recorded_error(error: str | None) -> str | None:

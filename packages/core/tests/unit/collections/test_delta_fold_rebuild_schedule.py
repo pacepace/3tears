@@ -6,8 +6,13 @@ tables at once while it waited for a stream, and a big table was cut into just 6
 result_snapshots_geography (6,853 rows, ~3 s of reading) logged 370 s, ~367 of them queued behind the LSF tables'
 parts, and lsf_projections (12.57M rows) read alone for the last 254 s as its six parts ended one by one.
 
+And a split table's parts are sized by its rows, not a fixed count: cut into 48 parts however few rows it held, the
+2.0M-row speed test (17 tables, 50 states) read in ~1,000 statements against one stream's ~45, and its 6 streams read
+0.91-1.18x one stream's rows a second (2026-12-07 to 12-20).
+
 The read is timed on a virtual clock: each statement of the fake L3 costs its rows' time (one virtual millisecond a
-row), and a thread's work (DuckDB's statement, a page's write beside the full) costs none, so the schedule alone sets
+row), and for the parts' sizing also its round trip, its pages past the first sized to a reply cap as the broker's
+are; a thread's work (DuckDB's statement, a page's write beside the full) costs none, so the schedule alone sets
 every number and each run gives the same ones. A loop that moved its clock while a thread worked would make a stream
 look idle while its page was written: this one waits for the thread first.
 """
@@ -16,12 +21,10 @@ from __future__ import annotations
 
 import asyncio
 import re
-import selectors
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Executor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar, TypeVarTuple, Unpack
+from typing import Any
 
 import pytest
 
@@ -37,28 +40,37 @@ from threetears.core.keyed import ThreadedDuckDB  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.testing.delta_copies import NO_COPIES  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
+from threetears.core.testing.virtual_time import VirtualTimeLoop  # noqa: E402
 
-#: the rebuild's shape under test: the default, 4 tables and 6 streams at once
-_SHAPE = RebuildConcurrency()
-#: rows a page; every full page costs the same
+#: rows a part of a split table reads, as production's: under two of its biggest states (one state a part, run 18's
+#: fix), at the test's sizes 60 rows against states of 20 to 100
+_PART_ROWS = 60
+#: the rebuild's shape under test: the default's 4 tables and 6 streams at once
+_SHAPE = RebuildConcurrency(part_rows=_PART_ROWS)
+#: one stream, one table at a time: the old rebuild's shape, the speed test's baseline
+_SERIAL = RebuildConcurrency(tables=1, streams=1, part_rows=_PART_ROWS)
+#: rows a table's first page asks for (the rebuild's ``page_size``)
 _PAGE = 10
 #: virtual seconds a row of a statement's answer costs
 _ROW_SECONDS = 0.001
-#: how long, on the real clock, the loop waits for a thread or a worker process before calling the test stuck
-_REAL_WAIT_SECONDS = 60.0
+#: virtual seconds a statement's round trip costs whatever its rows (:class:`_CostedL3`): as 50 rows' (a cap-sized
+#: page's), so a statement a state costs as the speed test's did (its 6 streams' ~1,000 statements took ~20
+#: stream-seconds against one stream's 45 statements and 2.0M rows in ~3 s)
+_STATEMENT_SECONDS = 0.05
+#: the bytes a row's reply takes, and the cap the fake broker announces: pages past the first ask for 50 rows
+_ROW_BYTES = 100
+_REPLY_CAP = 6_250
+#: how many times one stream's speed the default shape must read at (the speed test's margin)
+_MARGIN = 2.0
 _SCOPE = ("state", "state:")
-_T = TypeVar("_T")
-_Args = TypeVarTuple("_Args")
 
 
 @dataclass(frozen=True)
 class _Shape:
-    """a fake table: each state's rows; ``led`` when its state leads its key (split past its first page); ``note``
-    the bytes of text a row holds besides, for a table of wide rows."""
+    """a fake table: each state's rows; ``led`` when its state leads its key (split past its first page)."""
 
     states: tuple[int, ...]
     led: bool = True
-    note: int = 0
 
     @property
     def rows(self) -> int:
@@ -78,6 +90,9 @@ _TABLES: Mapping[str, _Shape] = {
     "y_biggest": _Shape((40,) * 6 + (100, 100) + (40,) * 4),
     "z_tiny": _Shape((5,)),
 }
+#: for the parts' sizing, the same tables and small tables of many small states, as the night's fourteen small ones
+#: (~400 rows a state over 50 states): cut into a part a state, each costs 48 round trips against a whole read's few
+_SIZED: Mapping[str, _Shape] = {**_TABLES, **{f"m_many_{index}": _Shape((3,) * 48) for index in range(6)}}
 
 
 def _schema(name: str, shape: _Shape) -> TableSchema:
@@ -89,7 +104,6 @@ def _schema(name: str, shape: _Shape) -> TableSchema:
             Column("state", STRING_TYPE),
             Column("geo_id", BIGINT_TYPE),
             Column("votes", BIGINT_TYPE, nullable=True),
-            Column("note", STRING_TYPE, nullable=True),
         ],
         l1_eviction=TEST_L1_TABLE,
         delta_files=True,
@@ -98,105 +112,54 @@ def _schema(name: str, shape: _Shape) -> TableSchema:
 
 def _rows(shape: _Shape) -> list[dict[str, Any]]:
     return [
-        {"state": f"S{state:02d}", "geo_id": state * 1000 + geo, "votes": geo, "note": "n" * shape.note}
+        {"state": f"S{state:02d}", "geo_id": state * 1000 + geo, "votes": geo}
         for state, rows in enumerate(shape.states)
         for geo in range(rows)
     ]
 
 
-class _ThreadWaitingSelector(selectors.BaseSelector):
-    """the platform's selector, whose idle waits move the loop's virtual clock instead of passing, except while a
-    thread works for the loop: then it waits for the thread on the real clock, so a thread's work costs no virtual
-    time and the order of a moment's events is the schedule's alone."""
+class _WaitedWorkers(ProcessWorkers):
+    """the rebuild's worker processes, whose runs hold the virtual clock (``virtual_clock.holding``): a run is handed
+    to the process on a thread but answered through a future no executor counts, so the clock moved on while the
+    process worked, by the runner's real speed (the many-states bound read 14 against 12 on two loaded CI runners,
+    2026-12-20)."""
 
-    def __init__(self, loop: _VirtualLoop) -> None:
-        self._inner = selectors.DefaultSelector()
-        self._loop = loop
-
-    def register(self, fileobj: Any, events: int, data: Any = None) -> selectors.SelectorKey:
-        return self._inner.register(fileobj, events, data)
-
-    def unregister(self, fileobj: Any) -> selectors.SelectorKey:
-        return self._inner.unregister(fileobj)
-
-    def modify(self, fileobj: Any, events: int, data: Any = None) -> selectors.SelectorKey:
-        return self._inner.modify(fileobj, events, data)
-
-    def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
-        ready = self._inner.select(0)
-        if ready or (timeout is not None and timeout <= 0):
-            return ready
-        if self._loop.threads or timeout is None:
-            # a thread (or the worker process) answers by waking the loop: wait for it, the clock standing still
-            ready = self._inner.select(_REAL_WAIT_SECONDS)
-            if not ready:
-                raise RuntimeError("the loop waited for a thread or worker that never answered: the test is stuck")
-            return ready
-        self._loop.clock += timeout
-        return []
-
-    def close(self) -> None:
-        self._inner.close()
-
-    def get_key(self, fileobj: Any) -> selectors.SelectorKey:
-        return self._inner.get_key(fileobj)
-
-    def get_map(self) -> Any:
-        return self._inner.get_map()
-
-
-class _VirtualLoop(asyncio.SelectorEventLoop):
-    """a selector event loop on a virtual clock that counts the thread work it waits for."""
-
-    def __init__(self) -> None:
-        self.clock = 0.0
-        self.threads = 0
-        super().__init__(selector=_ThreadWaitingSelector(self))
-
-    def time(self) -> float:
-        return self.clock
-
-    def run_in_executor(
-        self, executor: Executor | None, func: Callable[[Unpack[_Args]], _T], *args: Unpack[_Args]
-    ) -> asyncio.Future[_T]:
-        self.threads += 1
-        future = super().run_in_executor(executor, func, *args)
-        future.add_done_callback(self._thread_done)
-        return future
-
-    def _thread_done(self, _: asyncio.Future[Any]) -> None:
-        self.threads -= 1
-
-    async def shutdown_default_executor(self, timeout: float | None = None) -> None:
-        # asyncio.run's bound on joining the executor's threads is a timer: on this clock it would pass at once
-        await super().shutdown_default_executor(timeout=None)
+    async def run(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
+        loop = asyncio.get_running_loop()
+        assert isinstance(loop, VirtualTimeLoop)
+        loop.virtual_clock.holding += 1
+        try:
+            return await super().run(job, *args, inline=inline)
+        finally:
+            loop.virtual_clock.holding -= 1
 
 
 @dataclass(frozen=True)
 class _Statement:
-    """a statement the fake L3 answered: its table, its text, and its virtual start and end."""
+    """a statement the fake L3 answered: its table, its virtual start and end, and whether it read the table's rows
+    (not its states: ``SELECT DISTINCT``, a page of them a statement, a few at production's page size)."""
 
     table: str
-    query: str
     start: float
     end: float
+    rows: bool = True
 
 
 class _TimedL3(ThreadedDuckDB):
     """L3 as a DuckDB whose every answer costs its rows' virtual time; keeps each statement's table, start and end."""
 
+    #: what a statement costs besides its rows
+    round_trip = 0.0
+
     def __init__(self, tables: Mapping[str, _Shape]) -> None:
         conn = duckdb.connect()
         for name, shape in tables.items():
             key = "state, geo_id" if shape.led else "geo_id, state"
-            conn.execute(
-                f"CREATE TABLE {name} (state VARCHAR, geo_id BIGINT, votes BIGINT, note VARCHAR, PRIMARY KEY ({key}))"
-            )
+            conn.execute(f"CREATE TABLE {name} (state VARCHAR, geo_id BIGINT, votes BIGINT, PRIMARY KEY ({key}))")
             conn.register("held", pa.Table.from_pylist(_rows(shape)))
             conn.execute(f"INSERT INTO {name} SELECT * FROM held")  # noqa: S608 - the test's own names
             conn.unregister("held")
         super().__init__(conn)
-        self.shapes = tables
         self.statements: list[_Statement] = []
 
     async def fetch(self, query: str, /, *params: Any) -> list[dict[str, Any]]:
@@ -210,26 +173,22 @@ class _TimedL3(ThreadedDuckDB):
         loop = asyncio.get_running_loop()
         start = loop.time()
         answer = await super().fetch_arrow(query, *params, types=types, size=size)
-        await asyncio.sleep(max(answer.num_rows, 1) * _ROW_SECONDS)
+        await asyncio.sleep(max(answer.num_rows, 1) * _ROW_SECONDS + self.round_trip)
         named = re.search(r'FROM\s+"?(\w+)"?', query)
         assert named is not None, query
-        self.statements.append(_Statement(named.group(1), query, start, loop.time()))
+        self.statements.append(_Statement(named.group(1), start, loop.time(), "DISTINCT" not in query))
         return answer
 
 
-#: the bytes a row of the capped L3's reply takes, and the cap it announces: a page after the first then asks for
-#: 100 rows (keyset sizes it to 80% of the cap at the first page's bytes a row), ten times the first page's
-_ROW_BYTES = 100
-_REPLY_CAP = 12_500
+class _CostedL3(_TimedL3):
+    """the timed L3 whose statements also cost a round trip, answered as the broker's pages: the bytes of the reply
+    and the cap it cuts at, so pages past the first ask for about 50 rows."""
 
-
-class _CappedL3(_TimedL3):
-    """the timed L3 as the rail's broker answers a keyset page: with its reply's bytes and the cap it cuts a reply at,
-    so the read sizes each page after the first to the cap, as a pod's read of L3 does."""
+    round_trip = _STATEMENT_SECONDS
 
     async def fetch_arrow_page(self, query: str, /, *params: Any, types: Mapping[str, Any]) -> L3Page:
-        rows = await self.fetch_arrow(query, *params, types=types)
-        return L3Page(rows=rows, truncated=False, reply_bytes=rows.num_rows * _ROW_BYTES, reply_cap=_REPLY_CAP)
+        answer = await self.fetch_arrow(query, *params, types=types)
+        return L3Page(rows=answer, truncated=False, reply_bytes=answer.num_rows * _ROW_BYTES, reply_cap=_REPLY_CAP)
 
 
 class _Generations:
@@ -259,17 +218,24 @@ def _in_flight(statements: Sequence[_Statement], at: float) -> list[_Statement]:
     return [each for each in statements if each.start <= at < each.end]
 
 
-async def _rebuilt(root: Path, l3: _TimedL3 | None = None) -> _TimedL3:
-    l3 = _TimedL3(_TABLES) if l3 is None else l3
-    tables = l3.shapes
-    workers = ProcessWorkers(workers=1, name="test rebuild schedule")
+async def _rebuilt(
+    root: Path,
+    shape: RebuildConcurrency = _SHAPE,
+    *,
+    costed: bool = False,
+    tables: Mapping[str, _Shape] | None = None,
+) -> _TimedL3:
+    if tables is None:
+        tables = _SIZED if costed else _TABLES
+    l3 = _CostedL3(tables) if costed else _TimedL3(tables)
+    workers = _WaitedWorkers(workers=1, name="test rebuild schedule")
     folds = DeltaFolds(
         root,
-        [FoldedTable.of(_schema(name, shape), scope=_SCOPE if shape.led else None) for name, shape in tables.items()],
+        [FoldedTable.of(_schema(name, held), scope=_SCOPE if held.led else None) for name, held in tables.items()],
         retention="delete",
         copies=NO_COPIES,
         workers=workers,
-        rebuild=_SHAPE,
+        rebuild=shape,
     )
     try:
         rebuilt = await folds.start(l3, _Generations(list(tables)), changes=_Log(), version=9, page_size=_PAGE)
@@ -285,7 +251,7 @@ def test_the_rebuild_keeps_its_streams_busy_and_reads_a_small_table_first(tmp_pa
     queues a small table behind a big table's parts, leaves the biggest table to read alone for longer than one state's
     read, reads more statements or tables at once than its shape (6 streams, 4 tables), or publishes a row other than
     L3's."""
-    l3 = asyncio.run(_rebuilt(tmp_path), loop_factory=_VirtualLoop)
+    l3 = asyncio.run(_rebuilt(tmp_path), loop_factory=VirtualTimeLoop)
     statements = l3.statements
     first = min(each.start for each in statements)
     last = max(each.end for each in statements)
@@ -324,117 +290,49 @@ def test_the_rebuild_keeps_its_streams_busy_and_reads_a_small_table_first(tmp_pa
         assert sum(held.rows for held in manifest.tables[name].parts) == shape.rows, name
 
 
-class _HashedLeadL3(_TimedL3):
-    """the timed L3 as YugabyteDB, whose keyset read walks a hashed lead: a page holds one state's rows, then a few
-    states' at a time."""
-
-    async def fetch(self, query: str, /, *params: Any) -> list[dict[str, Any]]:
-        if query.startswith("SELECT version()"):
-            return [{"v": "PostgreSQL 15.12-YB-2025.1.0.0-b0"}]
-        return await super().fetch(query, *params)
+def _read_seconds(statements: Sequence[_Statement]) -> float:
+    return max(each.end for each in statements) - min(each.start for each in statements)
 
 
-def _files_read(caplog: pytest.LogCaptureFixture) -> dict[str, int]:
-    """the files each table's read from L3 was written to, by table: one a read."""
-    return {
-        record.__dict__["extra_data"]["table"]: record.__dict__["extra_data"]["streams"]
-        for record in caplog.records
-        if record.getMessage() == "a table read from L3 for its full's rebuild"
-    }
+def test_the_rebuild_sizes_a_split_tables_parts_by_its_rows(tmp_path: Path) -> None:
+    """Flips if a split table's parts are a fixed count instead of sized by its rows: a small table of many small
+    states then costs a round trip a state, the default shape's read is under _MARGIN times one stream's (the speed
+    test's bar), and it takes more than twice one stream's statements; or if a big table's parts grow past one of its
+    states (run 18's slow last part: the first test's bound)."""
+    serial = asyncio.run(_rebuilt(tmp_path / "serial", _SERIAL, costed=True), loop_factory=VirtualTimeLoop).statements
+    streamed = asyncio.run(_rebuilt(tmp_path / "streamed", costed=True), loop_factory=VirtualTimeLoop).statements
+    ratio = _read_seconds(serial) / _read_seconds(streamed)
+    # the statements that read rows: a split table's states are read a page of them a statement besides
+    counts = tuple(sum(1 for each in statements if each.rows) for statements in (serial, streamed))
+    many = [
+        sum(1 for each in statements if each.rows and each.table == "m_many_0") for statements in (serial, streamed)
+    ]
+
+    # the speed test's bar, on the virtual clock. The old code (48 parts a table): 1.44x, 383 statements; now 2.82x
+    assert ratio >= _MARGIN, (ratio, counts, many)
+    # splitting costs at most a few times one stream's statements (here each one-state part of a big table asks its
+    # first page of _PAGE rows and ends on a short page, beside its cap-sized pages), never a statement a state: the
+    # old code 383 against 67, now 140
+    assert counts[1] <= 3 * counts[0], (counts, many)
+    # a small table of many states: its first page, its first parts a state each (at most a stream each before one
+    # ends and says its rows a state), then one part of the rest
+    assert many[1] <= many[0] + _SHAPE.streams + 2, many
 
 
-@pytest.mark.parametrize("l3", [_CappedL3, _TimedL3, _HashedLeadL3])
-def test_a_small_table_is_read_whole_and_one_that_goes_on_is_cut_about_a_part_a_state(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, l3: type[_TimedL3]
-) -> None:
-    """Flips if a small table whose first page holds several states is cut past its first pages, or if a big one whose
-    first states are small is cut into a few big parts. Each part is a statement, a file and a split of its own: cut
-    so, a 20,000-row table was read in 49 reads and the six streams' read of the speed test's tables ran slower than one
-    stream's (brooks-nuc, 2026-12-16: 0.72-0.81x). What a page after the first holds is the L3's, so each kind is read:
-    one that names its reply cap (a page of 100 rows here), one that names none (10), and a hashed lead (a few states').
-
-    The probe ends at 50 pages' rows, 500 here: ``few`` (56 states, 448 rows) ends in it and is one file, though
-    on the hashed lead each of its states is a page; ``skewed`` (small first
-    states, then 24 of 100 rows) goes on past it, at least 18 of its states whole, each a part: never a few read alone at
-    the end (run 18: 254 s); ``b_big``, whose first page lies inside one state, is cut past its first page."""
-    tables = {"few": _Shape((8,) * 56), "skewed": _Shape((3,) * 4 + (100,) * 24), "b_big": _Shape((40,) * 12)}
-    caplog.set_level("INFO", logger="threetears.core.collections.delta_fold")
-
-    asyncio.run(_rebuilt(tmp_path, l3(tables)), loop_factory=_VirtualLoop)
-
-    files = _files_read(caplog)
-    assert files["few"] == 1, files
-    assert files["skewed"] >= 18, files
-    assert files["b_big"] >= 12, files
-    manifest = current_full_manifest(tmp_path)
-    assert manifest is not None
-    for name, shape in tables.items():
-        assert sum(held.rows for held in manifest.tables[name].parts) == shape.rows, name
+#: a big table whose first part to end is a small state: the first part sized by rows a state hears 2 rows a state
+_SMALL_FIRST: Mapping[str, _Shape] = {"t_tail": _Shape((40, 2) + (40,) * 16)}
 
 
-class _ShortPagesL3(_TimedL3):
-    """the timed L3 behind a broker that cuts every page a row short and says so: a page inside one state looks short,
-    as a versioned table's does once its gone keys are dropped."""
-
-    keeps = _PAGE - 1
-
-    async def fetch_arrow_page(self, query: str, /, *params: Any, types: Mapping[str, Any]) -> L3Page:
-        rows = await self.fetch_arrow(query, *params, types=types)
-        return L3Page(rows=rows.slice(0, self.keeps), truncated=rows.num_rows > self.keeps, reply_bytes=0)
-
-
-class _SparsePagesL3(_ShortPagesL3):
-    """the same, each page one row: a versioned table most of whose keys are gone."""
-
-    keeps = 1
-
-
-@pytest.mark.parametrize(
-    ("l3", "states", "most"),
-    [
-        pytest.param(_ShortPagesL3, (400,) * 12, 6, id="a-first-page-that-looks-short"),
-        pytest.param(_HashedLeadL3, (3,) + (400,) * 12, 6, id="a-small-state-before-big-ones"),
-        pytest.param(_TimedL3, (3,) + (400,) * 12, 6, id="a-small-state-before-big-ones-ordered"),
-        pytest.param(_SparsePagesL3, (3,) * 200, 100, id="pages-that-keep-one-row"),
-    ],
-)
-def test_one_stream_reads_a_big_table_for_a_bounded_number_of_statements(
-    tmp_path: Path, l3: type[_TimedL3], states: tuple[int, ...], most: int
-) -> None:
-    """Flips if one stream reads on through a big state until it has read 50 pages' rows, because the table's first page
-    looked short or lay in a small state: 50 statements one after another, each of which, on a hashed lead, reads every
-    row of the states it names again. A state's 4 pages' rows end it: at most 6 statements here, the small state's and
-    the short pages' included, before the rest is listed by its states and cut. Pages that keep hardly a row (a
-    versioned table most of whose keys are gone) end it at 100 of them, not at 50 pages' rows."""
-    read = asyncio.run(_rebuilt(tmp_path, l3({"big": _Shape(states)})), loop_factory=_VirtualLoop)
-
-    rows = [statement for statement in read.statements if "geo_id" in statement.query.split("FROM")[0]]
-    listed = [statement for statement in read.statements if "DISTINCT" in statement.query and ">=" in statement.query]
-    assert listed, "the rest of the table is read split by its states"
-    alone = [statement for statement in rows if statement.end <= listed[0].start and "DISTINCT" not in statement.query]
-    assert 1 < len(alone) <= most, len(alone)
-    manifest = current_full_manifest(tmp_path)
-    assert manifest is not None
-    assert sum(held.rows for held in manifest.tables["big"].parts) == sum(states)
-
-
-def test_a_small_table_of_uneven_states_is_read_whole(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """Flips if a small table is cut because one of its states is bigger than the rest: a page of rows or two in one state
-    (a 20,000-row table's biggest, a tenth of it) does not make the table big."""
-    tables = {"uneven": _Shape((4,) * 5 + (20,) + (4,) * 30)}
-    caplog.set_level("INFO", logger="threetears.core.collections.delta_fold")
-
-    asyncio.run(_rebuilt(tmp_path, _HashedLeadL3(tables)), loop_factory=_VirtualLoop)
-
-    assert _files_read(caplog) == {"uneven": 1}
-
-
-def test_wide_rows_end_the_one_stream_read_by_their_bytes(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """Flips if a table's first rows are read by one stream however many bytes they hold: 50,000 rows of 12 KB are
-    600 MB. The same 400 rows the test above reads whole are 60 MB here (150 KB a row), and are cut."""
-    tables = {"wide": _Shape((8,) * 50, note=150_000)}
-    caplog.set_level("INFO", logger="threetears.core.collections.delta_fold")
-
-    asyncio.run(_rebuilt(tmp_path, _TimedL3(tables)), loop_factory=_VirtualLoop)
-
-    assert _files_read(caplog)["wide"] > _SHAPE.streams
+def test_a_part_never_takes_a_big_tables_tail_on_the_first_small_state_it_hears(tmp_path: Path) -> None:
+    """Flips if a part is sized by the first ended part's rows a state alone: the first to end is the smallest in
+    flight, so a 2k-row state of lsf_projections' 51 (~246k rows a state on average) sized the next part at 100
+    states, all 50 left on one stream (boundary review 2026-12-20). Here a 2-row state ends first and the part after
+    it took the 16 states of 40 left onto one stream. A part now holds at most twice the states heard of."""
+    l3 = asyncio.run(_rebuilt(tmp_path, tables=_SMALL_FIRST), loop_factory=VirtualTimeLoop)
+    reads = [each for each in l3.statements if each.rows]
+    span = max(each.end for each in reads) - min(each.start for each in reads)
+    shape = _SMALL_FIRST["t_tail"]
+    # the table shared by every stream: its rows' time over the streams, and at most one part of two states besides
+    # (the old code: the tail on one stream, 0.558 s; now 0.158 s, against 0.194 s)
+    bound = shape.rows * _ROW_SECONDS / _SHAPE.streams + 2 * max(shape.states) * _ROW_SECONDS
+    assert span <= bound, (span, bound)

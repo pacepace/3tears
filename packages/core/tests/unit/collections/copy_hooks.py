@@ -12,7 +12,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from threetears.core.collections.copy_parts import PartRule
-from threetears.core.collections.shared_copy import ROWS, AppliedTables, ChangePage, DerivedPages, LetGoRows
+from threetears.core.collections.shared_copy import ROWS, AppliedTables, ByCount, ChangePage, DerivedPages, LetGoRows
 
 #: the derived table: each state's votes, from the results' parts a change leaves
 TOTALS = "totals"
@@ -598,6 +598,8 @@ class WholeRuns:
 
     source: str = "votes"
     runs: int = 2
+    #: each state's rows a run
+    rows: int = 20
 
     def derive(self, applied: AppliedTables) -> Sequence[ChangePage]:
         """nothing: the runs are the whole settle's.
@@ -624,10 +626,10 @@ class WholeRuns:
                 RUNS,
                 pa.table(
                     {
-                        "state": pa.array([state] * 20, pa.string()),
-                        "run_id": pa.array([run] * 20, pa.int64()),
-                        "candidate_id": pa.array(np.arange(20), pa.int64()),
-                        "votes": pa.array(np.full(20, run), pa.int64()),
+                        "state": pa.array([state] * self.rows, pa.string()),
+                        "run_id": pa.array([run] * self.rows, pa.int64()),
+                        "candidate_id": pa.array(np.arange(self.rows), pa.int64()),
+                        "votes": pa.array(np.full(self.rows, run), pa.int64()),
                     },
                     schema=RUNS_SCHEMA,
                 ),
@@ -731,6 +733,7 @@ class HeardTables:
             ("deleted", applied.deleted),
             ("parts", applied.parts),
             ("deleted_rows", applied.deleted_rows),
+            ("replaced_rows", applied.replaced_rows),
             ("whole", applied.whole),
             ("reloaded", applied.reloaded),
             ("rules", applied.rules),
@@ -861,3 +864,233 @@ class ThinsSettledRuns:
             if held.num_rows:
                 let_go.append(LetGoRows(self.table, held.select(["state", "run_id"])))
         return DerivedPages(pages=[ChangePage(ROWS, self.table, settled)], let_go=let_go)
+
+
+#: the ``items`` rows the last change's writes replaced, as the hooks heard them (``AppliedTables.replaced_rows``)
+HEARD_OVER = "heard_over"
+
+
+def _with_epoch(rows: pa.Table) -> pa.Table:
+    """``items`` rows in :data:`HEARD_SCHEMA`, a null epoch where the table holds none."""
+    if "epoch" not in rows.column_names:
+        rows = rows.append_column("epoch", pa.nulls(rows.num_rows, pa.int64()))
+    return rows.select(HEARD_SCHEMA.names).cast(HEARD_SCHEMA)
+
+
+@dataclass(frozen=True, slots=True)
+class HeardReplaced:
+    """derives :data:`HEARD_OVER` (the ``items`` rows the change's writes replaced, as the version held them) and
+    :data:`HEARD_GONE` (the rows it deleted), each replaced whole by every change, and hands back named counts of what
+    it heard (``DerivedPages.counts``): ``heard_rows`` (rows upserted), ``heard_over_rows`` and ``heard_changes``."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """the rows the change wrote over and deleted, and counts of them.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: both tables, whole, and the counts
+        :rtype: DerivedPages
+        """
+        over = _with_epoch(applied.replaced_rows.get("items", HEARD_SCHEMA.empty_table()))
+        gone = applied.deleted_rows.get("items", HEARD_GONE_SCHEMA.empty_table())
+        gone = gone.select(HEARD_GONE_SCHEMA.names).cast(HEARD_GONE_SCHEMA)
+        upserted = applied.rows.get("items")
+        return DerivedPages(
+            pages=(ChangePage(ROWS, HEARD_OVER, over), ChangePage(ROWS, HEARD_GONE, gone)),
+            whole=frozenset({HEARD_OVER, HEARD_GONE}),
+            counts={
+                "heard_rows": 0 if upserted is None else upserted.num_rows,
+                "heard_over_rows": over.num_rows,
+                "heard_changes": 1,
+            },
+        )
+
+
+#: the ``items`` rows each change upserted, written again by key into a derived table: a derived page over held rows
+ECHO = "echo"
+
+
+@dataclass(frozen=True, slots=True)
+class HeardAndEchoed:
+    """:class:`HeardReplaced`, and the change's ``items`` rows written again by key into :data:`ECHO` (not whole): from
+    the second change on, a derived page that writes over the derived table's held rows."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """what :class:`HeardReplaced` derives, and the echo.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: the heard tables, whole, and the echo's rows page
+        :rtype: DerivedPages
+        """
+        heard = HeardReplaced().derive(applied)
+        upserted = _with_epoch(applied.rows.get("items", HEARD_SCHEMA.empty_table()))
+        return DerivedPages(pages=(*heard.pages, ChangePage(ROWS, ECHO, upserted)), whole=heard.whole)
+
+    def derive_whole(self, applied: AppliedTables) -> DerivedPages:
+        """every ``items`` row echoed by key, over the echo rows held.
+
+        :param applied: the current version, read whole
+        :ptype applied: AppliedTables
+        :return: the echo's rows page
+        :rtype: DerivedPages
+        """
+        return DerivedPages(pages=(ChangePage(ROWS, ECHO, _with_epoch(applied.table("items"))),))
+
+
+@dataclass(frozen=True, slots=True)
+class LeavesOutHeard:
+    """:class:`HeardReplaced`, leaving the change's own ``items`` rows of ``left`` ((scope, item) pairs) out of the
+    write (``LeaveOutHooks``) when written with a negative ``n`` (so a first load of them lands)."""
+
+    left: tuple[tuple[str, int], ...]
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """what :class:`HeardReplaced` derives.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: the heard tables, whole
+        :rtype: DerivedPages
+        """
+        return HeardReplaced().derive(applied)
+
+    def leave_out(self, change: AppliedTables) -> Sequence[LetGoRows]:
+        """the rows of ``left`` written with a negative ``n``, never written.
+
+        :param change: the change settled
+        :ptype change: AppliedTables
+        :return: ``items``' rows left out, by key
+        :rtype: Sequence[LetGoRows]
+        """
+        rows = change.rows.get("items")
+        if rows is None:
+            return []
+        keys = pa.table(
+            {
+                "scope": pa.array([scope for scope, _ in self.left], pa.string()),
+                "item": pa.array([item for _, item in self.left], pa.int64()),
+            }
+        )
+        negative = rows.filter(pc.less(rows["n"], 0)).select(["scope", "item"])
+        return [LetGoRows("items", negative.join(keys, keys=["scope", "item"], join_type="inner"))]
+
+
+@dataclass(frozen=True, slots=True)
+class CountsOnly:
+    """derives nothing and hands back ``counts`` as given (a whole settle's too, ``derive_whole``), letting go of the
+    ``items`` rows of ``let_go`` ((scope, item) pairs) after each change."""
+
+    counts: tuple[tuple[str, int], ...]
+    let_go: tuple[tuple[str, int], ...] = ()
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """the counts, and the let-go.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: no pages, the counts
+        :rtype: DerivedPages
+        """
+        gone: tuple[LetGoRows, ...] = ()
+        if self.let_go:
+            keys = pa.table(
+                {
+                    "scope": pa.array([scope for scope, _ in self.let_go], pa.string()),
+                    "item": pa.array([item for _, item in self.let_go], pa.int64()),
+                }
+            )
+            gone = (LetGoRows("items", keys),)
+        return DerivedPages(counts=dict(self.counts), let_go=gone)
+
+    def derive_whole(self, applied: AppliedTables) -> DerivedPages:
+        """the counts alone, of a whole settle.
+
+        :param applied: the current version, read whole
+        :ptype applied: AppliedTables
+        :return: no pages, the counts
+        :rtype: DerivedPages
+        """
+        return DerivedPages(counts=dict(self.counts))
+
+
+@dataclass(frozen=True, slots=True)
+class CountsByItems:
+    """derives nothing and hands back one count a written ``items`` item, named by it (``c<item>``): a hook whose
+    names grow with the rows it sees."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """a count named by each item written.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: no pages, the counts
+        :rtype: DerivedPages
+        """
+        rows = applied.rows.get("items")
+        items = [] if rows is None else rows["item"].to_pylist()
+        return DerivedPages(counts={f"c{item}": 1 for item in items})
+
+
+@dataclass(frozen=True, slots=True)
+class MergesWhile:
+    """a merge policy merging by count (``ByCount``) that, while a file exists, fails in the worker (``fail``) or holds
+    the merge there until the file is gone (60 s at most): a merge round failing, or running as long as a test wants.
+
+    :ivar path: the file
+    :ivar fail: fail, rather than hold
+    """
+
+    path: str
+    fail: bool = False
+
+    def due(
+        self, rule: PartRule, parts: Sequence[tuple[int, int, int, str]], runs: pa.Table | None
+    ) -> tuple[int, Sequence[str]] | None:
+        """``ByCount``'s merge due, failing or held while the file exists.
+
+        :param rule: the table's rule
+        :ptype rule: PartRule
+        :param parts: one scope's parts, by first run
+        :ptype parts: Sequence[tuple[int, int, int, str]]
+        :param runs: the scope's held runs (not read)
+        :ptype runs: pa.Table | None
+        :return: the level and the group, or None
+        :rtype: tuple[int, Sequence[str]] | None
+        :raises RuntimeError: while the file exists, with ``fail``
+        """
+        if self.fail and os.path.exists(self.path):
+            raise RuntimeError(f"a merge failing while {self.path} exists")
+        deadline = time.monotonic() + 60
+        while not self.fail and os.path.exists(self.path) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return ByCount().due(rule, parts, runs)
+
+
+@dataclass(frozen=True, slots=True)
+class RecordsRuns:
+    """a merge policy merging by count (``ByCount``) that appends, a line a scope it is asked about, the held runs'
+    rows it was handed for that scope (0 for none): which scopes a round looked at, and the runs' times it saw.
+
+    :ivar path: the file appended to
+    """
+
+    path: str
+
+    def due(
+        self, rule: PartRule, parts: Sequence[tuple[int, int, int, str]], runs: pa.Table | None
+    ) -> tuple[int, Sequence[str]] | None:
+        """``ByCount``'s merge due, the scope's runs' rows recorded.
+
+        :param rule: the table's rule
+        :ptype rule: PartRule
+        :param parts: one scope's parts, by first run
+        :ptype parts: Sequence[tuple[int, int, int, str]]
+        :param runs: the scope's held runs
+        :ptype runs: pa.Table | None
+        :return: the level and the group, or None
+        :rtype: tuple[int, Sequence[str]] | None
+        """
+        with open(self.path, "a", encoding="utf-8") as recorded:
+            recorded.write(f"{rule.table} {0 if runs is None else runs.num_rows}\n")
+        return ByCount().due(rule, parts, runs)

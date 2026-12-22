@@ -58,7 +58,7 @@
 
 [[release]]
 version = "unreleased"
-since = "v0.97.0"
+since = "v0.100.1"
 summary = """
 A large stored analysis or report snapshot is kept in parts, runs may be scheduled, their watched
 measures checked at figures of their own and their runs held to registered bars, a host is asked to vouch for a person
@@ -587,6 +587,52 @@ production code imports and no shipped example or page uses: they leave the publ
 use each from the module defining it, where it stays. Port: nothing; a host that used one reads the value or behaviour
 through the declared name that carries it.
 """
+
+[[release]]
+version = "0.100.1"
+since = "v0.100.0"
+summary = """
+Core's recreate from L3 does its key work on a thread, never on the event loop. No public name of 3tears-evals moved
+or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
+version = "0.100.0"
+since = "v0.99.0"
+summary = """
+Core's per-scope standing and a dead write's cleanup only: a copy's label and its writer's readiness judge each scope
+by one rule, and a status says a refused run was refused. No public name of 3tears-evals moved or was removed, and no
+judge wording changed.
+"""
+notes = []
+
+[[release]]
+version = "0.99.0"
+since = "v0.98.0"
+summary = """
+Core's copy fixes only: a takeover judges its copy by the table's newest data record, and a copy's merges publish a
+round at a time. No public name of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
+version = "0.98.0"
+since = "v0.97.1"
+summary = """
+Search's fetch digests off the event loop and core's 0.98.0 contract step (the older writers' whole-table record
+refused) only. No public name of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
+version = "0.97.1"
+since = "v0.97.0"
+summary = """
+A core fix only: the L1 ledger's scale is measured over the rows it holds, never over emptied tables' pages. No public
+name of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
 
 [[release]]
 version = "0.97.0"

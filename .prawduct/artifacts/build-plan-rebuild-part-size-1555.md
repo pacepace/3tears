@@ -11,6 +11,9 @@ partition: "serial, because it is one chunk in one module, built in the coordina
 
 # Build plan: a rebuild cuts a small table into as few parts as its rows warrant (#1555)
 
+**Superseded 2026-12-21.** develop's v0.100.0 sizes a rebuild's parts by rows, and evals/main takes that code with its
+merge of v0.100.1; the fix this plan built is dropped (`.prawduct/owner-rulings.md`, #1555 leaves the evals line).
+
 ## Goals
 
 **Response taken:** Proceed, citing #1555 and the owner's ruling of 2026-12-16 (".26 tagged past the two filed

@@ -19,8 +19,10 @@ Lint, typecheck and the dependency-floor suites run in a job of their own, `loop
 `yugabyte-nightly.yml` runs YugabyteDB on the pool nightly and on pull requests into `develop` and `main`. `check`
 stays the one required status.
 
-### Chunk 03: retry once
-The unit suite retries a failure once on another runner and reports it as flaky. The held-cap flake's fix belongs to
+### Chunk 03: flaky tests are fixed at their cause
+The unit suite retries no failed test: a pass on a second try would record a race as green. `packages/iam`'s cost test held a
+25 µs limit that a shared runner missed with nothing wrong; it now compares the cost of an operation at 50,000 live
+keys with the cost at 1,000, in CPU time in one process. The held-cap flake's fix belongs to
 the evals line, where its test lives.
 
 ### Chunk 04: CI's integration job green on a clean tree, and the release-records step

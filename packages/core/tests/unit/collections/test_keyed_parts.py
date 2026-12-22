@@ -12,6 +12,7 @@ not say it is in key order is refused, never sorted.
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import json
 import math
@@ -429,8 +430,14 @@ def _marks(store: SharedArrowStore, table: str) -> dict[str, bool]:
     return found
 
 
-def _ordered(store: SharedArrowStore, table: str, key: Sequence[str]) -> dict[str, bool]:
-    """each part's rows, judged in key order by reading them (what the mark must match)."""
+async def _ordered(store: SharedArrowStore, table: str, key: Sequence[str]) -> dict[str, bool]:
+    """each part's rows, judged in key order by reading them (what the mark must match). Read and sorted on a thread:
+    at 90,000 rows a part the judging held the loop past its stall limit on a loaded runner."""
+    return await asyncio.to_thread(_ordered_now, store, table, key)
+
+
+def _ordered_now(store: SharedArrowStore, table: str, key: Sequence[str]) -> dict[str, bool]:
+    """:func:`_ordered`'s reading and judging, off the loop."""
     current = store.current
     assert current is not None
     judged: dict[str, bool] = {}
@@ -487,7 +494,7 @@ class TestEveryWriterMarksOrder:
         try:
             await backend.apply([ChangePage(ROWS, "votes", _shuffled(_state_rows("VA", 500)))])
             await backend.apply([ChangePage(ROWS, "votes", _shuffled(_state_rows("VA", 50, start=1_000)))])
-            assert _marks(store, "votes") == {"VA": True} == _ordered(store, "votes", _KEY)
+            assert _marks(store, "votes") == {"VA": True} == await _ordered(store, "votes", _KEY)
         finally:
             await backend.close()
 
@@ -533,7 +540,7 @@ class TestEveryWriterMarksOrder:
 
             await VolumeFulls(root, [followed]).stage(shared.copy, manifest=manifest, apply_each=apply_each)
             marks = _marks(shared.store, "tallies")
-            assert marks == {"NC": True, "VA": True} == _ordered(shared.store, "tallies", ("state", "geo_id"))
+            assert marks == {"NC": True, "VA": True} == await _ordered(shared.store, "tallies", ("state", "geo_id"))
         finally:
             await shared.close()
 
@@ -575,7 +582,7 @@ class TestEveryWriterMarksOrder:
             )
             await backend.apply([ChangePage(ROWS, "tallies", _shuffled(_tally_rows(450, 100, "VA")))])
             assert _marks(store, located_table) == {"NC": True, "VA": True}
-            assert _ordered(store, located_table, _LOCATED_KEY) == {"NC": True, "VA": True}
+            assert await _ordered(store, located_table, _LOCATED_KEY) == {"NC": True, "VA": True}
             assert _marks(store, "tallies") == {"NC": True, "VA": True}
             current = store.current
             assert current is not None
@@ -610,7 +617,7 @@ class TestEveryWriterMarksOrder:
             assert applied.let_go.rows == {"votes": 2}
             current = store.current
             assert current is not None and current.name == applied.let_go.version
-            assert _marks(store, "votes") == {"NC": True, "VA": True} == _ordered(store, "votes", _KEY)
+            assert _marks(store, "votes") == {"NC": True, "VA": True} == await _ordered(store, "votes", _KEY)
             read = keyed_version_rows(
                 store.root, current.name, BY_STATE, _keys(_key("VA", 103), _key("VA", 104), _key("VA", 204))
             )
@@ -630,7 +637,7 @@ class TestEveryWriterMarksOrder:
             assert merged is not None
             marks = _marks(store, "runs")
             assert marks[merged.into] is True
-            assert marks == _ordered(store, "runs", _RUN_KEY)
+            assert marks == await _ordered(store, "runs", _RUN_KEY)
         finally:
             await backend.close()
 
@@ -649,7 +656,7 @@ class TestEveryWriterMarksOrder:
             assert merged is not None
             marks = _marks(store, "runs")
             assert marks[merged.into] is True
-            assert marks == _ordered(store, "runs", key)
+            assert marks == await _ordered(store, "runs", key)
             bound = _merge_bound([40] * len(merged.parts), len(key))
             assert 0 < merged.compared <= bound, (merged.compared, bound)
             assert merged.reordered == 0
@@ -689,7 +696,7 @@ class TestEveryWriterMarksOrder:
             assert (merged.reordered, merged.reordered_rows) == (1, 40)
             marks = _marks(store, "runs")
             assert marks[merged.into] is True
-            assert marks == _ordered(store, "runs", key)
+            assert marks == await _ordered(store, "runs", key)
         finally:
             await backend.close()
 
@@ -702,7 +709,7 @@ class TestEveryWriterMarksOrder:
             merged = await backend.merge()
             assert merged is not None
             marks = _marks(store, "runs")
-            assert all(marks.values()) and marks == _ordered(store, "runs", _RUN_KEY)
+            assert all(marks.values()) and marks == await _ordered(store, "runs", _RUN_KEY)
         finally:
             await backend.close()
 
@@ -740,7 +747,7 @@ class TestEveryWriterMarksOrder:
             assert all(len(parts) == parts_a_state for parts in by_state.values()), by_state
             assert set(marks) == {part for parts in by_state.values() for part in parts}, sorted(marks)
             assert all(marks.values()), marks
-            assert marks == _ordered(store, "runs", _RUN_KEY)
+            assert marks == await _ordered(store, "runs", _RUN_KEY)
         finally:
             await backend.close()
 
@@ -754,7 +761,7 @@ class TestEveryWriterMarksOrder:
                 pass
             marks = _marks(store, "votes")
             assert any(part.startswith("k.") for part in marks)
-            assert all(marks.values()) and marks == _ordered(store, "votes", _KEY)
+            assert all(marks.values()) and marks == await _ordered(store, "votes", _KEY)
         finally:
             await backend.close()
 
@@ -813,7 +820,7 @@ class TestAMergeNeverPublishesAPartUnmarked:
             assert merged is not None and {first, second} <= set(merged.parts)
             marks = _marks(store, "runs")
             assert marks[merged.into] is True
-            assert marks == _ordered(store, "runs", _RUN_KEY)
+            assert marks == await _ordered(store, "runs", _RUN_KEY)
             assert merged.superseded == 1
             assert _run_votes(store, BY_RUN, "VA", 1, 5) == [777]
         finally:
@@ -835,7 +842,7 @@ class TestAMergeNeverPublishesAPartUnmarked:
             assert merged is not None and first in merged.parts
             marks = _marks(store, "runs")
             assert marks[merged.into] is True
-            assert marks == _ordered(store, "runs", _RUN_KEY)
+            assert marks == await _ordered(store, "runs", _RUN_KEY)
             assert (merged.reordered, merged.superseded) == (1, 1)
             assert _run_votes(store, BY_RUN, "VA", 1, 5) == [888]
         finally:
@@ -881,7 +888,7 @@ class TestAMergeNeverPublishesAPartUnmarked:
                 pass
             marks = _marks(store, "votes")
             assert any(part.startswith("k.") for part in marks)
-            assert all(marks.values()) and marks == _ordered(store, "votes", _KEY)
+            assert all(marks.values()) and marks == await _ordered(store, "votes", _KEY)
             after = store.current
             assert after is not None
             read = keyed_version_rows(store.root, after.name, BY_STATE, _keys(_key("WY", 3)))
@@ -960,7 +967,7 @@ class TestAStartedPodHoldsOnlyMarkedParts:
                 await backend.apply([ChangePage(ROWS, "votes", rows)], whole={"votes"})
                 current = second.current
                 assert current is not None and current.name != "c-7"
-                assert _marks(second, "votes") == {"NC": True, "VA": True} == _ordered(second, "votes", _KEY)
+                assert _marks(second, "votes") == {"NC": True, "VA": True} == await _ordered(second, "votes", _KEY)
                 read = keyed_version_rows(second.root, current.name, BY_STATE, _keys(_key("VA", 250), _key("NC", 39)))
                 assert sorted(read.rows["votes"].to_pylist()) == [39, 250]
             finally:
@@ -993,7 +1000,7 @@ class TestAStartedPodHoldsOnlyMarkedParts:
             current = published.store.current
             assert current is not None
             assert _marks(published.store, "votes") == {"NC": True, "VA": True}
-            assert _ordered(published.store, "votes", _KEY) == {"NC": True, "VA": True}
+            assert await _ordered(published.store, "votes", _KEY) == {"NC": True, "VA": True}
             read = keyed_version_rows(
                 published.store.root, current.name, BY_STATE, _keys(_key("VA", 17), _key("NC", 40))
             )

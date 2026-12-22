@@ -975,3 +975,28 @@ change) is 74,692 passed in the default suite, and the release suite fails only
 `test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads`, the two
 the 2026-12-18 ruling covers. The recorder refuses that run as evidence, so verify-resolutions of
 rev-20261221T153902Z-130e42a7 runs with `--force` under the ruling; any other red still stops the merge.
+
+**2026-12-21 (no retry of failed tests).** The maintainer refused #1379 on 2026-12-17: a retry that records green hides
+a flaky test instead of fixing it. Told that #1558 and #1447 carry the same retry (`[suites.default.retry]
+failed = 1`, chunk 03) and asked whether to drop it from both, close #1379 and fix the 25 µs `packages/iam` test, the
+owner: "yes to all". This withdraws part (2) of the 2026-12-15 test-speed ruling (the retry; fixing the worst flakes
+stands). The same answer covers bringing #1558, #1601 and `evals/main` up to date with develop and pushing them, and
+taking #1618 (tagged in discodon-search-extract.34) into `evals/main`. Not granted: merging into `develop` or `main`.
+
+**2026-12-21 (#1555 leaves the evals line).** Applied, not asked again: develop's v0.100.0 sizes a rebuild's parts by
+rows (2.37x one stream on PostgreSQL, 2.95x on YugabyteDB, against the 2.0x bar), and the 2026-12-18 ruling held
+#1555's own fix back until it passed that bar (it read 1.79x). Merging develop v0.100.1 into evals/main takes develop's
+rebuild and its tests, and drops #1555's.
+
+**2026-12-21 (#1618 upstream, tagged as `.34`).** The owner to the Discodon session, asked whether to fix the
+estimate's spend mode and the search ceiling upstream (#1618, then a pin move) or in the host only: "Yes upstream fix"
+(recorded in Discodon's `.prawduct/owner-rulings.md`, 2026-12-21, "Chunk 03 of the search budget"). Relayed by the
+Discodon session, whose reading this is, not the owner's words: it covers #1618's two additive changes and a Discodon
+tag on `integrate/discodon-search-extract` that is `.33` plus them, under the same bounds as the `.33` ruling. It does
+not cover other commits riding along, a move onto `evals/main`, or #1615 (a resumed run's mode), which goes back to the
+owner first if it must share the mechanism. Building it also passes the sweep's own mode to its per-arm quote: a sweep
+quotes its arms through the same `quote_launch`, so that call is part of the change, not a separate one.
+
+**2026-12-21 (#1618 reaches evals/main).** Asked whether #1618, which the ruling above kept to the Discodon tag, should
+go into `evals/main` so the two lines don't drift apart, the owner: "yes to all". Its own commits only; the rest of
+that tag's line (#1597's work) lands through #1597.

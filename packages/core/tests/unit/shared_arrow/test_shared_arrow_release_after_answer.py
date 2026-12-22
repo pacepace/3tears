@@ -37,6 +37,7 @@ async def pool(tmp_path: Path) -> AsyncIterator[SharedArrowPool]:
     await made.close()
 
 
+@pytest.mark.loop_timing
 async def test_a_job_that_grew_its_worker_answers_before_the_release_in_place(pool: SharedArrowPool) -> None:
     """Flips if the release in place after a grown job runs before its answer goes back: on the old code the grown
     job's answer waited for the whole release (here made to take a second); now it answers in a fraction of it, the

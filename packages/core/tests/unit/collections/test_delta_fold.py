@@ -2020,12 +2020,10 @@ async def test_a_rebuild_reads_tables_and_states_at_once_within_its_streams_and_
     assert _held(tmp_path, "tallies") == _sorted(tallies)
     manifest = current_full_manifest(tmp_path)
     assert manifest is not None and len(manifest.tables["votes"].parts) == 12
-    # a part's own statement: the order of the states it was dealt on a hashed lead (no whole read issues it; its rows
-    # come a state at a time, as a whole read's do), a range of states on an ordered one
     split = [
         statement
         for statement in l3.statements
-        if ("unnest(" in statement if yugabyte else "DISTINCT" not in statement and "<=" in statement)
+        if "DISTINCT" not in statement and ("ANY" if yugabyte else "<=") in statement
     ]
     if streams > 1:
         assert split, "a table past one page is read in parts by its states"
@@ -4291,6 +4289,10 @@ async def test_a_failed_round_waits_its_backoff_however_many_commits_come_and_lo
         await _until(lambda: _failed_rounds() == failed + 2, "the round tried once its wait ended")
         await folds.wait()
         assert _failed_rounds() == failed + 2 and failures() == 2, "one round a wait"
+        # the doubled wait is slept by a task the failed round starts as it ends, whose first step runs on the loop's
+        # next turn: the round can end on the same turn the poll above wakes, the fold's wait then returning before
+        # that task asked its sleep (2 of 30 on a loaded runner). Wait for it to be asked, then judge it exactly
+        await _until(lambda: len(clock.waits) == 2, "the second wait asked")
         assert clock.waits == [1.0, 2.0], "the wait doubles"
         blocked.unlink()
         clock.end()
@@ -4372,6 +4374,10 @@ async def test_a_failed_recovery_waits_its_backoff_however_many_commits_come_and
         await _until(lambda: _failed_recoveries() == failed + 2, "the recovery tried once its wait ended")
         await folds.wait()
         assert _failed_recoveries() == failed + 2 and failures() == 2, "one try a wait"
+        # the doubled wait is slept by a task the failed round starts as it ends, whose first step runs on the loop's
+        # next turn: the round can end on the same turn the poll above wakes, the fold's wait then returning before
+        # that task asked its sleep (2 of 30 on a loaded runner). Wait for it to be asked, then judge it exactly
+        await _until(lambda: len(clock.waits) == 2, "the second wait asked")
         assert clock.waits == [1.0, 2.0], "the wait doubles"
         outage[0] = False
         clock.end()
