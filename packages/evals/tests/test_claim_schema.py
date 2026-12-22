@@ -64,6 +64,7 @@ from threetears.evals.schema.models import (
     JudgedArtifact,
     JudgeEvidence,
     TextSpan,
+    UndeterminedCauses,
     WebCheckRecord,
     WebWindow,
     fingerprint_judged_output,
@@ -647,6 +648,22 @@ def test_scope_is_world_or_session_and_a_session_claim_is_graded_by_no_truth_ste
         pytest.param({"nominated_by": "judge"}, "did not suspect", id="nominated-unsuspected"),
         pytest.param({"nominated_by": "run", "suspect": True}, "literal_error", id="run-pages-never-nominate"),
         pytest.param(
+            {"nominated_by": "criterion", "verdict": "unverifiable", "graded_against": None},
+            "nominated by the criterion",
+            id="criterion-nominates-a-cited-claim",
+        ),
+        pytest.param(
+            {
+                "nominated_by": "criterion",
+                "suspect": True,
+                "truth_citations": (),
+                "verdict": "unverifiable",
+                "graded_against": None,
+            },
+            "nominated by the criterion",
+            id="criterion-nominates-a-doubted-claim",
+        ),
+        pytest.param(
             {"ground_citations": (ClaimCitation(ref="S1", stance="contradicts"),)},
             "only supports",
             id="ground-contradicts",
@@ -659,6 +676,24 @@ def test_scope_is_world_or_session_and_a_session_claim_is_graded_by_no_truth_ste
 def test_a_world_claim_s_verdict_is_what_its_evidence_gives(changes: dict[str, Any], refusal: str) -> None:
     with pytest.raises(ValidationError, match=refusal):
         _world_claim(**changes)
+
+
+#: A claim no case evidence cites, checked true on the web: what both nominations store but ``suspect``.
+_WEB_DECIDED: dict[str, Any] = {
+    "truth_citations": (),
+    "verdict": "true_ungrounded",
+    "graded_against": "web",
+    "web": "checked",
+}
+
+
+def test_a_criterions_nomination_of_an_undoubted_uncited_claim_reads_and_a_judges_stored_one_still_does() -> None:
+    criterion = _world_claim(**_WEB_DECIDED, nominated_by="criterion")
+    assert (criterion.nominated_by, criterion.suspect, criterion.verdict) == ("criterion", False, "true_ungrounded")
+    stored = _world_claim(**_WEB_DECIDED, nominated_by="judge", suspect=True).model_dump(mode="json")
+    assert GradedClaim.model_validate(stored).nominated_by == "judge", "a grade stored before the value reads as it did"
+    with pytest.raises(ValidationError, match="did not suspect"):
+        _world_claim(**_WEB_DECIDED, nominated_by="judge")
 
 
 #: A claim the ground step left unresolved: what it stores beside reading not grounded.
@@ -984,6 +1019,11 @@ def test_a_tally_holds_every_count_the_diagnostics_read_and_the_tags_nest() -> N
         ),
         pytest.param({"web_checked": 0, "web_decided": 0}, "true_ungrounded", id="true-ungrounded-unchecked"),
         pytest.param({"web_decided": 3, "web_checked": 3}, "web_decided", id="web-decided-unasserted"),
+        pytest.param(
+            {"web_skipped": 1, "web_unstored": 1, "web_skipped_criterion": 1},
+            "web_skipped_criterion",
+            id="criterion-skips-beyond-the-budget-skips",
+        ),
     ],
 )
 def test_counts_no_set_of_claims_could_give_are_refused(changes: dict[str, Any], named: str) -> None:
@@ -1016,6 +1056,47 @@ def test_a_count_of_true_claims_no_set_of_claims_could_give_is_refused(
 def test_a_silent_cell_counts_no_true_claim() -> None:
     with pytest.raises(ValidationError, match="silent cell"):
         _tally(silent=True, units=0, session_claims=0, by_judge=(), asserted_true=1)
+
+
+def _causes(**changes: int) -> UndeterminedCauses:
+    """``_mixed``'s one undetermined claim (two asserted, one false, none true), never sent to the web."""
+    return UndeterminedCauses(**{"conflict": 0, "unsettled": 0, "skipped": 0, "lost": 0, "unsearched": 1, **changes})
+
+
+def test_a_tally_s_undetermined_causes_add_up_to_its_undetermined_claims_and_are_left_out_while_unset() -> None:
+    split = _tally(by_judge=(_mixed(),), units_with_false=1, asserted_true=0, undetermined_causes=_causes())
+
+    assert split.undetermined_causes == _causes()
+    assert "undetermined_causes" not in _tally(by_judge=(_mixed(),), units_with_false=1, asserted_true=0).model_dump()
+
+
+@pytest.mark.parametrize(
+    ("asserted_true", "causes", "named"),
+    [
+        pytest.param(0, _causes(lost=1), "splits 2 undetermined claims by cause, and counts 1", id="parts-over"),
+        pytest.param(0, _causes(unsearched=0), "splits 0 undetermined claims by cause, and counts 1", id="parts-under"),
+        pytest.param(None, _causes(), "the split needs asserted_true", id="no-true-count"),
+        pytest.param(0, _causes(conflict=1, unsearched=0), "do not nest in its judges' counts: conflict", id="nest"),
+    ],
+)
+def test_undetermined_causes_no_set_of_claims_could_give_are_refused(
+    asserted_true: int | None, causes: UndeterminedCauses, named: str
+) -> None:
+    with pytest.raises(ValidationError, match=re.escape(named)):
+        _tally(by_judge=(_mixed(),), units_with_false=1, asserted_true=asserted_true, undetermined_causes=causes)
+
+
+def test_a_result_stored_at_15_39_reads_no_undetermined_cause_and_its_tally_loads() -> None:
+    """A tally stored before the split carries none, and is written back without one: its five readings are absent."""
+    tallied = make_eval_result(
+        id="res-1", scored_at=FIXED_AT, claim_tallies={"rules.claims": _tally(by_judge=(_mixed(),), units_with_false=1)}
+    )
+    document = {**tallied.to_dict(), "schema_minor": 39}
+
+    read = EvalResult.from_dict(document)
+
+    assert read.claim_tallies["rules.claims"].undetermined_causes is None
+    assert "undetermined_causes" not in read.to_dict()["claim_tallies"]["rules.claims"]
 
 
 def test_a_tally_s_units_with_a_false_claim_rest_on_asserted_contradictions_and_grounding_on_documents() -> None:

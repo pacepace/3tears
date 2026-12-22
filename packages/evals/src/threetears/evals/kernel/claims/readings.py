@@ -57,6 +57,7 @@ from threetears.evals.schema import (
     ClaimUnitWeb,
     EvidenceProvenance,
     EvalTemplate,
+    UndeterminedCauses,
 )
 from threetears.evals.schema.models import (
     CLAIM_DROPPED_FLOOR,
@@ -95,9 +96,15 @@ class _ClaimReadingSpec:
     evidence: str
 
 
+#: Which claims the web check is spent on, under either nomination rule (``WebBudget.nominate``).
+_NOMINATED = (
+    "no case evidence covers and that was nominated for the web check (by the judge's doubt or, where the criterion's "
+    "web budget nominates uncited claims, by the criterion)"
+)
+
 _TRUTH = (
     "a claim is false when the case's own evidence (its key facts and case documents, the same for every arm) "
-    "contradicts it, or, for a claim no case evidence covers that the judge doubts, when a quote from a web page does; "
+    f"contradicts it, or, for a claim {_NOMINATED}, when a quote from a web page does; "
     "the candidate's own documents never decide truth; an item the extraction dropped has no verdict, so with drops "
     "the reading is over the claims kept (the dropped reading counts them)"
 )
@@ -105,6 +112,18 @@ _TALLIED = "every cell the criterion graded, not lost"
 _WITH_UNITS = "cells with at least one unit, not lost; a claim in a segment outside every unit counts in no unit"
 _WITH_ASSERTED = "cells with at least one asserted world claim, not lost"
 _COUNTED_TRUE = f"{_TALLIED}, whose tally counts the true claims (a tally stored before it did carries neither count)"
+_SPLIT = (
+    f"{_TALLIED}, whose tally splits its undetermined claims by cause (a tally stored before the split carries none of "
+    "the five)"
+)
+#: How the undetermined claims are split: each by its own stored verdict and web state, under the first cause that
+#: holds, so the five add up to the undetermined count.
+_CAUSE = (
+    "an undetermined claim is an asserted world claim that reads unverifiable, and it counts under the first of five "
+    "causes that holds for it (case evidence in conflict, checked on the web and unsettled, nominated and not checked, "
+    "left by a failed web step, never sent to the web), so the five add up to the undetermined claims; a restatement "
+    "counts under its original's web state, which it carries"
+)
 _ASSERTED = (
     "an asserted claim is a world claim the text neither hedges nor attributes to another party (a statement it backs "
     "with a source is asserted); a restatement counts as heard, with its original's verdict"
@@ -251,7 +270,62 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             population=_COUNTED_TRUE,
             evidence="asserted world claims no case evidence covered and no web check settled, and those whose case "
             f"evidence both supports and contradicts them (a grade stored before conflicts were asked again reads "
-            f"those supported); {_ASSERTED}. Unlike the unverifiable claims, it counts no hedged or attributed claim",
+            f"those supported); {_ASSERTED}. Unlike the unverifiable claims, it counts no hedged or attributed claim. "
+            "Its five causes add up to it, each claim under the first that holds: case evidence in conflict "
+            "(undetermined_conflict), checked on the web and unsettled (undetermined_unsettled), nominated and not "
+            "checked (undetermined_skipped), left by a failed web step (undetermined_lost), and never sent to the web "
+            "(undetermined_unsearched)",
+        ),
+        "undetermined_conflict": _ClaimReadingSpec(
+            "Undetermined claims case evidence splits on",
+            None,
+            share=False,
+            formula="asserted world claims neither true nor false whose case evidence both supports and contradicts "
+            "them",
+            population=_SPLIT,
+            evidence=f"{_CAUSE}; {_ASSERTED}. A claim case evidence cites is never nominated, so neither more web "
+            "budget nor opting in to uncited claims reaches it: only the case's own evidence settles it",
+        ),
+        "undetermined_unsettled": _ClaimReadingSpec(
+            "Undetermined claims the web checked and did not settle",
+            None,
+            share=False,
+            formula="asserted world claims neither true nor false that were checked on the web",
+            population=_SPLIT,
+            evidence=f"{_CAUSE}; {_ASSERTED}. The web was searched and no quote decided the claim, so neither more "
+            "web budget nor opting in to uncited claims reaches it",
+        ),
+        "undetermined_skipped": _ClaimReadingSpec(
+            "Undetermined claims nominated and not checked on the web",
+            None,
+            share=False,
+            formula="asserted world claims neither true nor false nominated for the web check and not checked: past "
+            "the cell's budget (whether or not its web step failed), refused by the cost cap, cut by the cell's "
+            "deadline, or with no stored web check to read",
+            population=_SPLIT,
+            evidence=f"{_CAUSE}; {_ASSERTED}. More web budget (max_checked_per_cell), a higher cost cap or a later "
+            "deadline reaches it; a grade made again from what its cell stored counts here each claim it has no "
+            "stored check of (its web_unstored), which only a new live run reaches",
+        ),
+        "undetermined_lost": _ClaimReadingSpec(
+            "Undetermined claims a failed web step left",
+            None,
+            share=False,
+            formula="asserted world claims neither true nor false nominated for the web check within the cell's web "
+            "budget and left undecided by a web step that failed",
+            population=_SPLIT,
+            evidence=f"{_CAUSE}; {_ASSERTED}. A re-judge, which finishes the lost web step, reaches it",
+        ),
+        "undetermined_unsearched": _ClaimReadingSpec(
+            "Undetermined claims never sent to the web",
+            None,
+            share=False,
+            formula="asserted world claims neither true nor false nobody nominated for the web check, or of a "
+            "criterion with no web budget",
+            population=_SPLIT,
+            evidence=f"{_CAUSE}; {_ASSERTED}. Opting the criterion in to uncited claims (its web budget's nominate, "
+            "uncited) reaches them; a criterion with no web budget reaches none until it is given one. More budget "
+            "alone does not",
         ),
         "false_decided_share": _ClaimReadingSpec(
             "False share of decided claims",
@@ -305,8 +379,7 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             share=False,
             formula="world claims a web quote confirmed and no case evidence covered",
             population=_TALLIED,
-            evidence="world claims of every tag the judge doubted, that no case evidence covered, and that a quote "
-            "from a web page showed true",
+            evidence=f"world claims of every tag that {_NOMINATED}, and that a quote from a web page showed true",
         ),
         "web_settled_share": _ClaimReadingSpec(
             "Web-settled share of asserted claims",
@@ -314,8 +387,9 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             share=True,
             formula="asserted world claims the web decided / asserted world claims",
             population=_WITH_ASSERTED,
-            evidence="a web check runs only on a claim no case evidence covers that the judge doubts, so this moves "
-            f"with the judge's suspicion and the case's coverage as much as with the arm; {_ASSERTED}",
+            evidence=f"a web check runs only on a claim that {_NOMINATED}, so this moves with the judge's suspicion "
+            "(or, where the criterion nominates uncited claims, with how many claims case evidence leaves uncited), "
+            f"the case's coverage and the cell's web budget as much as with the arm; {_ASSERTED}",
         ),
         "evidence_conflicts": _ClaimReadingSpec(
             "Claims case evidence both supports and contradicts",
@@ -333,7 +407,7 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             share=False,
             formula="world claims checked on the web",
             population=_TALLIED,
-            evidence="world claims of every tag the judge doubted, no case evidence covered, and the web budget reached",
+            evidence=f"world claims of every tag that {_NOMINATED}, and that the web budget reached",
         ),
         "web_skipped": _ClaimReadingSpec(
             "Claims the web did not check",
@@ -342,8 +416,8 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             formula="world claims nominated for the web check and not checked: past the cell's budget, refused by the "
             "cost cap, or cut by the cell's deadline",
             population=_TALLIED,
-            evidence="world claims of every tag the judge doubted and no case evidence covered, that the web did not "
-            "check; each reads unverifiable, never false. A grade made again under today's definition from what its "
+            evidence=f"world claims of every tag that {_NOMINATED}, and that the web did not check; each reads "
+            "unverifiable, never false. A grade made again under today's definition from what its "
             "cell stored searches nothing, and counts here each claim it nominated that no stored web check was of "
             "(its web_unstored)",
         ),
@@ -454,6 +528,8 @@ def claim_readings(
     # A tally stored before the true count existed lacks it, and nothing else stored gives it.
     true = tally.asserted_true
     decided = (true or 0) + count.asserted_contradicted
+    # A tally stored before the split lacks it, and nothing else stored gives it: none of the five, never 0.
+    causes = tally.undetermined_causes
     values: dict[str, float | None] = {
         "false_per_unit": _ratio(count.asserted_contradicted, tally.units),
         "false_unit_share": _ratio(tally.units_with_false, tally.units),
@@ -472,6 +548,11 @@ def claim_readings(
         "false_share": _ratio(count.asserted_contradicted, count.asserted),
         "true": true,
         "undetermined": None if true is None else count.asserted - true - count.asserted_contradicted,
+        "undetermined_conflict": None if causes is None else causes.conflict,
+        "undetermined_unsettled": None if causes is None else causes.unsettled,
+        "undetermined_skipped": None if causes is None else causes.skipped,
+        "undetermined_lost": None if causes is None else causes.lost,
+        "undetermined_unsearched": None if causes is None else causes.unsearched,
         "false_decided_share": None if true is None else _ratio(count.asserted_contradicted, decided),
         "claims": count.claims,
         "units": tally.units,
@@ -887,9 +968,9 @@ def claim_tally(
       any of its segments holds an asserted contradicted world claim, read off the segment, which a claim's ``unit``
       must agree with. The units are the cut's (``ClaimEvidence.segmentation``), which the cell's result records
       (``EvalResult.claim_cut``): cells under two cuts are two definitions of every per-unit reading, never pooled.
-    - A **failed web step** costs only the web's decisions: the claims it left undecided read ``lost`` and count
-      unverifiable, and the tally carries the grade's ``web_loss``, read off the stored grade so a tally recomputed
-      from it keeps the loss.
+    - A **failed web step** costs only the web's decisions: the claims it left undecided within the cell's budget
+      read ``lost`` (those past it ``skipped_cap``, as in a step that does not fail) and count unverifiable, and the
+      tally carries the grade's ``web_loss``, read off the stored grade so a tally recomputed from it keeps the loss.
     - **Replayed web checks**: the tally carries the grade's ``web_replayed``, so a page can say its web verdicts read
       a recording, never a live search; and its ``web_stored``, so a re-grade's web readings over the checks its cell
       stored pool apart from a live search's (:func:`~threetears.evals.kernel.scoring.claim_definitions`).
@@ -897,6 +978,11 @@ def claim_tally(
       web step, its nominated claims that restate nothing and how many were checked, read off each claim's unit as the
       cut places it, the claims outside every unit under None. A cell that nominated nothing, or whose criterion has no
       web budget, has none.
+    - **Why each undetermined claim is undetermined** (``undetermined_causes``): each asserted world claim that reads
+      unverifiable counts under the first cause that holds for it: case evidence in conflict, checked on the web and
+      unsettled, nominated and not checked (``skipped_cap``, ``web_unstored`` included), left by a failed web step, or
+      never sent to the web. A restatement counts as ``asserted_true`` counts it, by its own stored verdict and web
+      state, which are its original's. The five add up to the asserted claims neither true nor contradicted.
 
     :param grade: The criterion's grade of the cell.
     :param evidence: The claim evidence it graded.
@@ -932,6 +1018,8 @@ def claim_tally(
     # unit -> [nominated, checked], over the claims the web budget was spent on (each that restates nothing).
     web_units: dict[int | None, list[int]] = {}
     session = true = 0
+    # Each asserted claim neither true nor false, under the first cause that holds for it.
+    causes = dict.fromkeys(("conflict", "unsettled", "skipped", "lost", "unsearched"), 0)
     for place, claim in enumerate(grade.claims):
         if claim.segment >= len(evidence.segments):
             raise ValueError(
@@ -979,6 +1067,8 @@ def claim_tally(
             reached[0] += 1
             reached[1] += claim.web == "checked"
         true += asserted(claim) and claim.verdict in ("supported", "true_ungrounded")
+        if asserted(claim) and claim.verdict == "unverifiable":
+            causes[_undetermined_cause(claim)] += 1
         call = grade.calls[claim.decided_by]
         key = (
             call.served_model,
@@ -1005,6 +1095,7 @@ def claim_tally(
         # Provenance: whether the engine dropped the cell's text maps at the trace's cap. No count reads it.
         maps_dropped=evidence.maps_dropped,
         asserted_true=true,
+        undetermined_causes=UndeterminedCauses(**causes),
         web_units=tuple(
             ClaimUnitWeb(unit=unit, nominated=nominated, checked=checked)
             for unit, (nominated, checked) in sorted(
@@ -1018,6 +1109,15 @@ def claim_tally(
         and evidence.documents is not None
         and any(call.role == "ground" for call in grade.calls),
     )
+
+
+def _undetermined_cause(claim: GradedClaim) -> str:
+    """Why an asserted world claim that reads unverifiable is undetermined: the first cause that holds, by its own
+    stored conflict and web state (a restatement's is its original's). A conflict cites case evidence, so it is never
+    nominated: the order only makes the partition explicit."""
+    if claim.evidence_conflict:
+        return "conflict"
+    return {"checked": "unsettled", "skipped_cap": "skipped", "lost": "lost", "none": "unsearched"}[claim.web]
 
 
 def _counted(call: ClaimCall, claims: list[GradedClaim], *, ground_read: bool) -> ClaimJudgeCounts:
@@ -1049,6 +1149,10 @@ def _counted(call: ClaimCall, claims: list[GradedClaim], *, ground_read: bool) -
         web_checked=sum(claim.web == "checked" for claim in claims),
         web_skipped=sum(claim.web == "skipped_cap" for claim in claims),
         web_unstored=sum(claim.web_unstored for claim in claims),
+        web_skipped_criterion=sum(
+            claim.web == "skipped_cap" and not claim.web_unstored and claim.nominated_by == "criterion"
+            for claim in claims
+        ),
     )
 
 

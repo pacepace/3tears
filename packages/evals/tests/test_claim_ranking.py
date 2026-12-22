@@ -98,10 +98,12 @@ def _counts(
     grounded: int = 0,
     skipped: int = 0,
     unstored: int = 0,
+    criterion_skipped: int = 0,
     model: str = "judge-a",
 ) -> ClaimJudgeCounts:
     """One judge key's counts over asserted world claims: ``false`` contradicted, ``skipped`` unchecked on the web, of
-    them ``unstored`` with no stored web check in a re-grade and the rest past the web budget."""
+    them ``unstored`` with no stored web check in a re-grade and the rest past the web budget, ``criterion_skipped`` of
+    those nominated by the criterion's opt-in to uncited claims rather than the judge."""
     return ClaimJudgeCounts(
         served_model=model,
         judge_temperature=0.0,
@@ -123,6 +125,7 @@ def _counts(
         web_checked=0,
         web_skipped=skipped,
         web_unstored=unstored,
+        web_skipped_criterion=criterion_skipped,
     )
 
 
@@ -980,6 +983,27 @@ def test_a_claim_a_regrade_had_no_stored_web_check_for_is_its_own_caveat_and_lin
     for pattern in said.values():
         (line,) = [match for match in (re.match(pattern, held) for held in page.splitlines()) if match]
         assert line["arm"]
+
+
+def test_the_budget_skipping_only_the_criterions_own_nominations_raises_no_caveat_and_a_doubted_claim_still_does() -> (
+    None
+):
+    """Under a web budget that nominates uncited claims, skipping the criterion's nominations past the budget is the
+    opt-in's designed reach, which a rerun would skip again: no caveat says to rerun, and the undetermined_skipped
+    reading counts them. A claim the judge doubted that the budget skipped is still the caveat's."""
+
+    def built(criterion_skipped: int) -> set[str]:
+        def lookup(case: int, k: int) -> dict[str, Any]:
+            held: dict[str, Any] = _lookup_cell(case, k)
+            if case == 2 and k == 1:
+                counts = _counts(4, specific=4, grounded=3, skipped=2, criterion_skipped=criterion_skipped)
+                held["claim_tallies"][RULES] = _tally(grounded=3, by_judge=(counts,))
+            return held
+
+        return {caveat.id for caveat in report_input(campaign_bundle(_bundle(lookup=lookup))).caveat_list or ()}
+
+    assert f"claims_web_skipped:{RULES}" not in built(2), "every skipped claim was the criterion's own nomination"
+    assert f"claims_web_skipped:{RULES}" in built(1), "one skipped claim was doubted by the judge"
 
 
 def test_cells_stored_without_their_text_maps_are_a_method_caveat_and_no_reading_moves() -> None:

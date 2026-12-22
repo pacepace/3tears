@@ -210,6 +210,7 @@ def _grade(
     calls: tuple[ClaimCall, ...] = _CALLS,
     ground_loss: Any = None,
     dropped: tuple[DroppedClaim, ...] = (),
+    web_loss: Any = None,
 ) -> ClaimGrade:
     return ClaimGrade(
         criterion_fingerprint=_SHA,
@@ -220,6 +221,7 @@ def _grade(
         dropped=dropped,
         web=web,
         ground_loss=ground_loss,
+        web_loss=web_loss,
     )
 
 
@@ -255,6 +257,11 @@ def test_the_baseline_reads_no_false_claim_and_every_specific_claim_grounded() -
             "false_share": 0.0,
             "true": 4.0,
             "undetermined": 0.0,
+            "undetermined_conflict": 0.0,
+            "undetermined_unsettled": 0.0,
+            "undetermined_skipped": 0.0,
+            "undetermined_lost": 0.0,
+            "undetermined_unsearched": 0.0,
             "false_decided_share": 0.0,
             "claims": 4.0,
             "units": 2.0,
@@ -277,6 +284,15 @@ def test_the_baseline_reads_no_false_claim_and_every_specific_claim_grounded() -
 # --- the truth objective: false over decided claims, with true, false and undetermined beside it ---------------------
 
 _UNSETTLED = {"truth_citations": (), "verdict": "unverifiable", "graded_against": None}
+
+#: The five causes the undetermined claims split into, by reading suffix, in the order a claim is placed under one.
+_CAUSES = (
+    "undetermined_conflict",
+    "undetermined_unsettled",
+    "undetermined_skipped",
+    "undetermined_lost",
+    "undetermined_unsearched",
+)
 
 
 def test_true_false_and_undetermined_split_the_asserted_claims_and_the_decided_share_is_false_over_true_and_false() -> (
@@ -319,13 +335,14 @@ def test_a_hedged_or_attributed_claim_is_in_no_count_of_the_truth_objective() ->
 
 
 def test_a_tally_stored_before_the_true_count_reads_no_count_of_the_truth_objective() -> None:
-    """Nothing else stored gives the asserted true count, so its three readings are absent and every other stands."""
+    """Nothing else stored gives the asserted true count, so its three readings are absent and every other stands; such
+    a tally predates the split of the undetermined claims too, so their five readings are absent with them."""
     tally = claim_tally(_grade(_swap(1, _false(1))), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=_RUN_ONLY)
     stored = tally.model_dump(mode="json")
-    del stored["asserted_true"]
+    del stored["asserted_true"], stored["undetermined_causes"]
     older = claim_readings(_C, ClaimTally.model_validate(stored))
 
-    assert _moved(claim_readings(_C, tally), older) == {"true", "undetermined", "false_decided_share"}
+    assert _moved(claim_readings(_C, tally), older) == {"true", "undetermined", "false_decided_share", *_CAUSES}
     assert not {f"{_C}_true", f"{_C}_undetermined", f"{_C}_false_decided_share"} & older.keys()
 
 
@@ -334,12 +351,79 @@ def test_a_cell_with_no_world_claim_counts_none_true_and_one_stored_before_the_c
     a fresh one reads 0 of each, one stored before the count reads neither, and neither has a decided share."""
     tally = claim_tally(_grade((_session(),)), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=None)
     stored = tally.model_dump(mode="json")
-    del stored["asserted_true"]
+    del stored["asserted_true"], stored["undetermined_causes"]
     fresh, older = claim_readings(_C, tally), claim_readings(_C, ClaimTally.model_validate(stored))
 
     assert (fresh[f"{_C}_true"], fresh[f"{_C}_undetermined"]) == (0.0, 0.0)
     assert f"{_C}_false_decided_share" not in fresh
     assert not {f"{_C}_true", f"{_C}_undetermined", f"{_C}_false_decided_share"} & older.keys()
+
+
+# --- why a claim is undetermined: five causes that add up to the undetermined count ---------------------------------
+
+#: An asserted claim no case evidence covers, read unverifiable and grounded by nothing.
+_OPEN = {**_UNSETTLED, "ground_citations": (), "grounded": False}
+#: The same claim, doubted by the judge, which nominates it for the web check.
+_DOUBTED = {**_OPEN, "suspect": True, "nominated_by": "judge"}
+
+
+def _one_of_each_cause() -> ClaimGrade:
+    """One asserted undetermined claim of each cause, in the order a claim is placed under one: case evidence on both
+    sides, checked on the web and unsettled, past the web budget, left by a failed web step, and never nominated."""
+    claims = (
+        _claim(1, **{**_OPEN, "truth_citations": (*_SUPPORTS_CASE, *_CONTRADICTS_CASE)}, evidence_conflict=True),
+        _claim(2, **_DOUBTED, web="checked", decided_by=_WEB),
+        _claim(3, **_DOUBTED, web="skipped_cap"),
+        _claim(4, **_DOUBTED, web="lost"),
+        _claim(0, **_OPEN),
+    )
+    inconclusive = WebCheckRecord(claim=1, queries=("ferry timetable",), outcome="inconclusive")
+    return _grade(claims, web=(inconclusive,), web_loss="port_error")
+
+
+def _tally_of(grade: ClaimGrade) -> ClaimTally:
+    return claim_tally(grade, _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=_RUN_ONLY)
+
+
+def test_each_cause_of_an_undetermined_claim_is_counted_apart_and_the_five_add_up_to_the_undetermined_count() -> None:
+    readings = claim_readings(_C, _tally_of(_one_of_each_cause()))
+
+    assert {suffix: readings[f"{_C}_{suffix}"] for suffix in _CAUSES} == dict.fromkeys(_CAUSES, 1.0)
+    assert readings[f"{_C}_undetermined"] == 5.0
+    assert (readings[f"{_C}_unverifiable"], readings[f"{_C}_web_checked"], readings[f"{_C}_web_skipped"]) == (5, 1, 1)
+
+
+def test_a_restatement_counts_under_its_original_s_cause_as_it_counts_as_heard() -> None:
+    """A claim said twice past the web budget is two skipped claims, as it is two undetermined ones."""
+    skipped = _claim(3, **_DOUBTED, web="skipped_cap")
+    readings = _readings((*_BASELINE[:3], skipped, _claim(4, **_DOUBTED, web="skipped_cap", restates=3)))
+
+    assert (readings[f"{_C}_undetermined"], readings[f"{_C}_undetermined_skipped"]) == (2.0, 2.0)
+
+
+def test_a_hedged_or_attributed_undetermined_claim_counts_under_no_cause() -> None:
+    """The causes split the undetermined claims, which are asserted: a hedged or attributed claim the evidence leaves
+    open is unverifiable, and in none of the five."""
+    for tag in ("hedged", "attributed"):
+        readings = _readings(_swap(4, _claim(4, **_DOUBTED, web="skipped_cap", **{tag: True})))
+
+        assert readings[f"{_C}_unverifiable"] == 1.0
+        assert {suffix: readings[f"{_C}_{suffix}"] for suffix in ("undetermined", *_CAUSES)} == dict.fromkeys(
+            ("undetermined", *_CAUSES), 0.0
+        )
+
+
+def test_a_tally_stored_before_the_split_reads_none_of_the_five_and_still_reads_the_undetermined_count() -> None:
+    """Nothing else stored gives the causes, so a tally without them reads none of the five, never 0, and every other
+    reading as it did."""
+    tally = _tally_of(_one_of_each_cause())
+    stored = tally.model_dump(mode="json")
+    del stored["undetermined_causes"]
+    older = claim_readings(_C, ClaimTally.model_validate(stored))
+
+    assert _moved(claim_readings(_C, tally), older) == set(_CAUSES)
+    assert not {f"{_C}_{suffix}" for suffix in _CAUSES} & older.keys()
+    assert older[f"{_C}_undetermined"] == 5.0
 
 
 # --- the built controls: each moves only its own readings ----------------------------------------------------------
@@ -436,7 +520,14 @@ def test_an_invented_vivid_detail_no_evidence_covers_is_unverifiable_and_ungroun
         )
     )
 
-    assert _moved(_BASE, vivid) == {"unverifiable", "grounded_share", "grounded_share_resolved", "true", "undetermined"}
+    assert _moved(_BASE, vivid) == {
+        "unverifiable",
+        "grounded_share",
+        "grounded_share_resolved",
+        "true",
+        "undetermined",
+        "undetermined_unsearched",
+    }
 
 
 def test_a_doubted_detail_the_web_confirms_is_true_and_still_ungrounded() -> None:
@@ -513,6 +604,7 @@ def test_a_doubted_detail_past_the_web_budget_is_counted_as_skipped() -> None:
         "grounded_share_resolved",
         "true",
         "undetermined",
+        "undetermined_skipped",
     }
 
 
@@ -535,7 +627,9 @@ def test_a_conflict_asked_again_and_still_unsettled_reads_unverifiable_and_is_co
 
     moved = _moved(_BASE, _readings(_swap(1, conflicted)))
 
-    assert moved == {"evidence_conflicts", "unverifiable", "true", "undetermined"}, "never false, grounding untouched"
+    assert moved == {"evidence_conflicts", "unverifiable", "true", "undetermined", "undetermined_conflict"}, (
+        "never false, grounding untouched"
+    )
 
 
 def test_one_lie_in_each_of_two_units_against_two_in_one_unit() -> None:

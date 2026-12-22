@@ -366,6 +366,7 @@
 "threetears.evals.schema.TurnToolResult": "provisional",
 "threetears.evals.schema.TurnToolSpec": "stable",
 "threetears.evals.schema.TurnToolUse": "provisional",
+"threetears.evals.schema.UndeterminedCauses": "provisional",
 "threetears.evals.schema.UnitDimScores": "provisional",
 "threetears.evals.schema.UnitRating": "provisional",
 "threetears.evals.schema.UnitScore": "provisional",
