@@ -11,7 +11,6 @@ luck is never "the same": the evidence shows no sign of a difference, which is n
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING, Final, Literal
 
 from threetears.evals.analysis.luck import LUCK_EDGE
@@ -27,7 +26,6 @@ __all__ = [
     "LUCK_UNKNOWN",
     "LUCK_WITHHELD",
     "NO_LUCK",
-    "RETIRED_UNDECIDED",
     "SO_HEADER",
     "STRICT_AND_LUCK",
     "TOO_FEW",
@@ -101,14 +99,6 @@ STRICT_AND_LUCK: Final = "The stricter test calls it; luck alone would do this {
 HOW_TO_READ_LUCK: Final = (
     "How to read this: “luck” is how often two identical versions would differ this much. Under 1% is clear, 1–10% is "
     "likely, and over 10% could easily be chance."
-)
-
-#: The undecided wordings a written report no longer uses: each says less than the luck figure does, and a reader takes
-#: most of them for "the same".
-RETIRED_UNDECIDED: Final = re.compile(
-    r"(?:cannot|can['’]t|could not|couldn['’]t) (?:be )?t(?:ell|old)\b(?:[^.;:]{0,120}?\s)?apart\b"
-    r"|\bnot (?:be )?told apart\b|\bnone is told apart\b|\b(?:not|nothing) separated\b|\bseparated from zero\b",
-    re.IGNORECASE,
 )
 
 

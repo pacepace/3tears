@@ -8,7 +8,7 @@ puts it back on the page. Held here on every Markdown file of every skill the pa
 example's skills under ``examples/*/skills/``. A candidate skill is built from the shipped one where it runs, so no
 checked-in copy is scanned.
 
-The wordings are the page's own (:data:`~threetears.evals.analysis.report.luck_words.RETIRED_UNDECIDED`), and the
+The wordings are the page's own (:data:`~packages.evals.tests.retired_wording_support.RETIRED_UNDECIDED`), and the
 statistical verb "separated" in any form. A skill names them only to forbid them, as one quoted list (:data:`AVOIDED`):
 where the analyst is told what never to write (``writing.md``) and where the editor raises a draft that uses them
 (``editor.md``). Anywhere else a wording fails, naming its file and line.
@@ -29,7 +29,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
 
-from threetears.evals.analysis.report.luck_words import LUCK_TAGS, RETIRED_UNDECIDED
+from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
+from threetears.evals.analysis.report.luck_words import LUCK_TAGS
 
 PACKAGE: Final = Path(__file__).resolve().parents[1]
 

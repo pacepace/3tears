@@ -52,12 +52,11 @@ refused, so a revision sees everything at once.
    print their trial and case ids and are exempt: a card quotes one trial of one case, and its ids are how a reader
    finds that evidence.
 6. **Method is present**: at least one item. The full-results appendix is the renderer's, always built.
-8. **Page one is short, says what luck says, and compares what was compared.** Each of its parts, and each claim's
+8. **Page one is short, and compares what was compared.** Each of its parts, and each claim's
    heading, is held to its cap (:mod:`~threetears.evals.kernel.report_doc`'s) on the text as the page prints it, and to
-   its count of sentences; the fault states the length a reader would meet. No prose above the appendix uses an
-   undecided wording the luck figure replaces
-   (:data:`~threetears.evals.analysis.report.luck_words.RETIRED_UNDECIDED`), and none types a strength tag
-   (``(clear)``), which only a contrast's ``.luck|tag`` key prints. A caveat's condition says more than the caveat does.
+   its count of sentences; the fault states the length a reader would meet. How strongly the prose words a
+   difference is the editor's to judge, beside the luck its facts state (``untagged_difference``): no check reads a
+   document's words.
    ``compare`` is set wherever the snapshot compares an arm with a control, names candidates and measures it compares,
    the measure the question is decided on among them, and an arm it leaves out is spoken for in ``also_tested``.
 
@@ -69,7 +68,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -80,13 +79,12 @@ from threetears.evals.analysis.report.block_spec import block_look, chart_faults
 from threetears.evals.analysis.report.keys.names import page_arm_names, printed_arm_name, reader_names
 from threetears.evals.analysis.report.keys.resolve import keys_in, render
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.luck_words import LUCK_TAGS, RETIRED_UNDECIDED
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.analysis.report.call import Caveat, ImpliedCaveat, caveat_materiality, control_arm, every_caveat
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report.fact_arms import fact_arms
-from threetears.evals.analysis.report.doc_page.caveats import caveat_label, condition_clause, restates
+from threetears.evals.analysis.report.doc_page.caveats import condition_clause
 from threetears.evals.analysis.report.doc_page.compare import compared_measures, compared_with
 from threetears.evals.analysis.report.doc_page.prose import (
     internal_ids,
@@ -197,20 +195,7 @@ _SHORTEN = {
     "claim": "make the first sentence the finding alone and end it there; the sentences after it are set as text under "
     "the heading, and a line break ends the heading too",
 }
-_TAG_REMEDY = (
-    "let the contrast say it: put its `.luck|tag` key inside the parentheses, which prints the tag the figure earned "
-    "(figure_keys_check reads it); a difference with no luck figure takes no tag"
-)
-_RESTATES_REMEDY = (
-    "say what would have to be true for it to change the call, as `the judge favours one model's way of talking`; a "
-    "condition that only says the caveat again tells a reader nothing"
-)
 _DECIDING_REMEDY = "put it first in compare.measures, and a second beside it if the headline rests on one, as {example}"
-_RETIRED_REMEDY = (
-    "say the direction and its luck: the change by its key, then its tag in parentheses (`10 points lower (likely)`, the "
-    "tag by the contrast's `.luck|tag` key); where luck alone would give the gap half the time or more, write `no sign of "
-    "a difference`"
-)
 _COMPARE_REMEDY = (
     "name the one or two candidates the call turns on and the one or two measures the headline rests on, as "
     "{example}; contrasts_list reads what each arm is compared on"
@@ -273,7 +258,7 @@ def check_report_doc(doc: ReportDoc, report_input: ReportInput, *, above_appendi
     verdicts += _form_verdicts(doc)
     verdicts += _id_verdicts(doc, prose, report_input, caveats, above_appendix_text)
     verdicts += _method_verdicts(doc)
-    verdicts += _page_one_verdicts(doc, prose, forms)
+    verdicts += _page_one_verdicts(doc, forms)
     verdicts += _compare_verdicts(doc, report_input)
     return verdicts
 
@@ -552,7 +537,7 @@ def _capped(doc: ReportDoc) -> Iterator[_Capped]:
             yield f"confidence.caveats[{index}].label", "label", caveat.label, LABEL_CHARS, 1
 
 
-def _page_one_verdicts(doc: ReportDoc, prose: list[tuple[str, str]], forms: PageForms) -> Iterator[DocVerdict]:
+def _page_one_verdicts(doc: ReportDoc, forms: PageForms) -> Iterator[DocVerdict]:
     arms = fact_arms(forms.report_input)
     names = {arm.id: arm.name for arm in arms}
 
@@ -590,39 +575,10 @@ def _page_one_verdicts(doc: ReportDoc, prose: list[tuple[str, str]], forms: Page
                 f"heading, which holds at most {CLAIM_HEADING_CHARS}: {heading!r}"
             )
             yield DocVerdict(invariant=8, path=f"claims[{index}].text", fault=fault, remedy=_SHORTEN["claim"])
-    for path, text in prose:
-        if path.startswith(_APPENDIX):
-            continue
-        # The words around the keys are the writer's; what a key prints is code's.
-        own = _KEY.sub("it", text)
-        if (found := RETIRED_UNDECIDED.search(own)) is not None:
-            fault = f"says {found.group(0)!r}, which reads as `the same` and hides how likely luck is"
-            yield DocVerdict(invariant=8, path=path, fault=fault, remedy=_RETIRED_REMEDY)
-        if (typed := _TYPED_TAG.search(own)) is not None:
-            fault = f"types the strength tag {typed.group(0)!r}, which nothing checks against the figure"
-            yield DocVerdict(invariant=8, path=path, fault=fault, remedy=_TAG_REMEDY)
-    yield from _restating(doc, forms.report_input, printed)
 
 
 #: An arm key as prose holds it, whose name a cap counts at most NAME_CHARS of.
 _ARM_KEY = re.compile(r"\{arm:[^{}]*\}")
-
-#: A strength tag a writer typed: only a contrast's ``.luck|tag`` key prints one.
-_TYPED_TAG = re.compile(rf"\((?:{'|'.join(re.escape(tag) for tag in LUCK_TAGS.values())})\)", re.IGNORECASE)
-
-
-def _restating(doc: ReportDoc, report_input: ReportInput, printed: Callable[[str], str | None]) -> Iterator[DocVerdict]:
-    """Each caveat whose condition only says the caveat again."""
-    assigned = {caveat.id: caveat for caveat in every_caveat(report_input)}
-    look = block_look(report_input, fact_arms(report_input))
-    for index, caveat in enumerate(doc.confidence.caveats):
-        said = printed(caveat.material_if) if caveat.material_if is not None else None
-        held = assigned.get(caveat.id)
-        label = caveat_label([held], report_input, look) if held is not None else printed(caveat.label or "")
-        if said is not None and label is not None and restates(condition_clause(said), label):
-            fault = f"only says the caveat again: {label!r}, which matters if {condition_clause(said)!r}"
-            path = f"confidence.caveats[{index}].material_if"
-            yield DocVerdict(invariant=8, path=path, fault=fault, remedy=_RESTATES_REMEDY)
 
 
 def _decided_on(report_input: ReportInput, arm: str, compared: Collection[str]) -> str | None:

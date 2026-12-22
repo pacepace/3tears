@@ -26,6 +26,7 @@ from typing import Any
 
 import pytest
 
+from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
 from packages.evals.tests.fixtures.report_inputs.dataset import report_input_of
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
@@ -46,7 +47,6 @@ from threetears.evals.analysis.report.luck_words import (
     LUCK_HEADER,
     LUCK_UNKNOWN,
     LUCK_WITHHELD,
-    RETIRED_UNDECIDED,
     SO_HEADER,
 )
 from threetears.evals.analysis.report.parts.model import PageChart

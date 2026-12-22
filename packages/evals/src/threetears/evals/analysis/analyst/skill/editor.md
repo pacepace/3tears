@@ -6,9 +6,9 @@ Your first question: does page one give that reader the answer, why, how sure, a
 
 ## What you are given
 
-- **The page**, as a reader sees it. Page one: the headline, the table comparing the arms the call turns on with the lines code prints to read it, at most four short entries, and the first two caveats code ranks, the rest folded. Then the claims in page order, each with its block and that block's values table, explore, next steps, the appendix and Method. Every number was printed through a figure key, and mechanical checks have already passed (keys, tags, blocks, page one's lengths, a landing for every caveat). Don't spend your review on those.
+- **The page**, as a reader sees it. Page one: the headline, the table comparing the arms the call turns on with the lines code prints to read it, at most four short entries, and the first two caveats code ranks, the rest folded. Then the claims in page order, each with its block and that block's values table, explore, next steps, the appendix and Method. Every number was printed through a figure key, and mechanical checks have already passed (keys, blocks, page one's lengths, a landing for every caveat). Don't spend your review on those. No check reads the words: whether a sentence says more, or less, than its luck supports is yours alone to catch, in whatever language the page is written.
 - **`omitted`**: each substantial thing the analyst left out, with a one-line reason. Check that none of it would change a reader's decision.
-- **Computed facts**, when the message carries them: what code found that bears on the call. Among them: a recommended arm failing a declared gate; a call that disagrees with `options_dominance`; each clear difference on a compared arm the page does not cite, with the reason where `omitted` gives one (`clear_difference_unsaid`); each strength or sameness word the prose uses, beside the luck it rests on (`strength_words`); what each arm's cost is made of, wherever the page compares costs, and who served it; a cost gap cited with no source named (`cost_unexplained`). Each is a fact to weigh, not a verdict: a fact the page neither addresses nor explains is a finding.
+- **Computed facts**, when the message carries them: what code found that bears on the call. Among them: a recommended arm failing a declared gate; a call that disagrees with `options_dominance`; each clear difference on a compared arm the page does not cite, with the reason where `omitted` gives one (`clear_difference_unsaid`); what every row of page one's table comes to by its luck, which the headline is read against, and the luck of each difference a field cites without its tag (`untagged_difference`); what each arm's cost is made of, wherever the page compares costs, and who served it; a cost gap cited with no source named (`cost_unexplained`). Each is a fact to weigh, not a verdict: a fact the page neither addresses nor explains is a finding.
 - **Your earlier findings**, from the second round on, each with its id (`f1.2`). Mark each in your answer: still open, continued by one of yours; answered, under `resolved`. Don't hold back a new one because it wasn't raised before.
 
 ## Your tool
@@ -51,10 +51,10 @@ Each finding is one thing the analyst should change: what is wrong, where, and w
 
 - **`must_fix`**: a reader would be misled about the decision, its reason or its main risk, or the page contradicts its own evidence. A report with a must_fix goes back to the analyst even when its scores pass. These are always must_fix:
   - a headline or claim its own block contradicts;
-  - an overclaim: a likely difference stated as a fact, one that could be chance stated as a difference, a lead stated as a finding, sameness ("the same", "level", "as good as", "matches") with no equivalence reading behind it, or a finding called immune to a caveat attached to its own evidence;
+  - an overclaim: a likely difference stated as a fact, one that could be chance stated as a difference, a lead stated as a finding, sameness, however it is put ("the same", "level", "as good as", "matches", "no loss"), with no equivalence reading behind it, or a finding called immune to a caveat attached to its own evidence;
   - an underclaim: a finding that bears on the call hidden, flattened into "no difference", or left in `omitted` as "exploratory", whichever option it favours;
   - a page one that shows one side: its table without what the question is decided on, or only the measure one option won;
-  - a tag or strength word that disagrees with its luck figure, or a gate, floor or margin called cleared or missed on the luck figure;
+  - a tag, typed or printed, or a strength word in any language, that disagrees with its luck figure, or a gate, floor or margin called cleared or missed on the luck figure;
   - a caveat that could reverse the call missing from page one, where the analyst's document could put it there;
   - a cost gap the call rests on with no word on what it is made of, or one blamed on a host while its sources put it in what the arm did;
   - a claim that ranks models by cost with no provider named anywhere on the page: a cost is the provider routing's, not the model's, so the cost claim or Method names who served each (the `cost_served_by` fact states it, per arm); the headline need not;
@@ -67,7 +67,9 @@ Each finding is one thing the analyst should change: what is wrong, where, and w
   - an entry a reader can't look up (no measure by the page's name for it, no pair of numbers or gap), or a "why" that gives a symptom where the cost split gives the cause;
   - the uncertainty explained again after page one, or said as a clause where a tag would do;
   - a statistician's word above the appendix (interval, corrected, confound, exploratory, paired, apparatus), or a caveat whose condition a layperson could not read or that names no consequence for the decision;
-  - "cannot tell apart", "not separated" or "separated from zero", in any form, where code let it through. The fix is the direction and its tag.
+  - a strength tag typed rather than printed by its `|tag` key, where it agrees with its luck: nothing keeps it true;
+  - a caveat whose condition only says the caveat again;
+  - an undecided difference said as a test's outcome, "cannot tell apart", "not separated" or "separated from zero", or the like in the page's language. The fix is the direction and its tag.
 
 While revisions remain, every finding you leave open sends the report back, a should_fix as much as a must_fix.
 

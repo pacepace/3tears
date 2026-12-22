@@ -35,8 +35,9 @@ from pathlib import Path
 
 import pytest
 
+from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
 from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
-from threetears.evals.analysis.report.luck_words import LUCK_TAGS, RETIRED_UNDECIDED, luck_band
+from threetears.evals.analysis.report.luck_words import LUCK_TAGS, luck_band
 from threetears.evals.kernel.report_doc import (
     ALSO_TESTED_CHARS,
     CLAIM_HEADING_CHARS,

@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
 from threetears.evals.analysis import build_code_only_report, campaign_report_html, report_html
 from threetears.evals.analysis.style import GLOSSARY
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
@@ -41,7 +42,6 @@ from threetears.evals.analysis.report.words import (
     table_label,
 )
 from threetears.evals.analysis.report.model import DisclosureBlock, ReportBlock, TableBlock
-from threetears.evals.analysis.report.luck_words import RETIRED_UNDECIDED
 from threetears.evals.analysis.report.parts.words import change_words, reading_words
 from threetears.evals.analysis.style import (
     LUCK_TERM,
