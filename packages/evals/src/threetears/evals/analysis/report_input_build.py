@@ -121,7 +121,7 @@ from threetears.evals.analysis.report_input import (
     Stratum,
     Unanswered,
 )
-from threetears.evals.analysis.stats import INTERVAL_LEVEL
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, luck_p
 from threetears.evals.analysis.style import (
     check_held,
     declared_arm_names,
@@ -273,7 +273,13 @@ class _Builder:
         strata = self.strata()
         shown = self.examples(primary, strata, examples, per_slice=per_slice, excerpt=excerpt, inputs=counted)
         tallies: dict[str, object] = (
-            {"failed_trials": self.failed_trials(), "case_overlap": self.case_overlap()} if counted else {}
+            {
+                "failed_trials": self.failed_trials(),
+                "case_overlap": self.case_overlap(),
+                "exploratory": self.exploratory(),
+            }
+            if counted
+            else {}
         )
         return ReportInput.model_validate(
             {
@@ -939,44 +945,60 @@ class _Builder:
 
     def contrasts(self, *, counted: bool) -> list[Contrast]:
         """Every corrected contrast against the control, aspect by aspect, each aspect's separated ones first; an
-        analyst's (``counted``) with the cases each test read and whether it paired them."""
+        analyst's (``counted``) with the cases each test read, whether it paired them, and how often luck would do it."""
         contrasts: list[Contrast] = []
         for aspect in self.bundle.aspects:
             rows: list[tuple[tuple[int, float], Contrast]] = []
             for family in aspect.multiple_comparisons.families:
                 level = _level(family.interval_level)
                 for comparison in family.comparisons:
-                    aa = _aa_check(aspect.checks, comparison)
-                    rows.append(
-                        (
-                            (
-                                0 if comparison.verdict in SEPARATED_VERDICTS else 1,
-                                comparison.p_adjusted if comparison.p_adjusted is not None else 1.0,
-                            ),
-                            Contrast(
-                                arm=self.arm(comparison.contrast.variant_key),
-                                control=self.arm(comparison.control.variant_key),
-                                kind=comparison.reading,
-                                measure=comparison.name,
-                                aspect=aspect.aspect,
-                                verdict=comparison.verdict,
-                                delta=comparison.delta,
-                                interval=comparison.interval,
-                                level=level,
-                                p_adjusted=comparison.p_adjusted,
-                                materiality=comparison.materiality,
-                                confounds=[confound.dimension for confound in comparison.mechanism_confounds],
-                                # Stored words, verbatim: the input's digest is its snapshot's id, so a reworded
-                                # reason would mint a new snapshot of unchanged evidence. A page rewords it.
-                                reason=comparison.untested_reason or comparison.not_separated_reason,
-                                **_analyst_only(ANALYST_CONTRAST_FIELDS, counted, partial(_test_counts, comparison)),
-                                aa=aa,
-                                state=_set_aside_by(aa, comparison),
-                            ),
-                        )
+                    rank = (
+                        0 if comparison.verdict in SEPARATED_VERDICTS else 1,
+                        comparison.p_adjusted if comparison.p_adjusted is not None else 1.0,
                     )
+                    rows.append((rank, self.contrast(aspect, comparison, level, counted=counted)))
             contrasts.extend(contrast for _, contrast in sorted(rows, key=lambda row: row[0]))
         return contrasts
+
+    def exploratory(self) -> list[Contrast]:
+        """Every contrast beside the ones the question is decided on, aspect by aspect, the least likely by luck first,
+        so a clear difference nobody asked about leads the listing instead of hiding in a table."""
+        found: list[Contrast] = []
+        for aspect in self.bundle.aspects:
+            family = aspect.multiple_comparisons.exploratory
+            if family is None:
+                continue
+            level = _level(family.interval_level)
+            rows = [self.contrast(aspect, comparison, level, counted=True) for comparison in family.comparisons]
+            found.extend(sorted(rows, key=lambda row: (row.luck is None, row.luck)))
+        return found
+
+    def contrast(
+        self, aspect: AnalysisContextBundle, comparison: FamilyComparison, level: str | None, *, counted: bool
+    ) -> Contrast:
+        """One comparison of an arm against the control, as the report input holds it."""
+        aa = _aa_check(aspect.checks, comparison)
+        return Contrast(
+            arm=self.arm(comparison.contrast.variant_key),
+            control=self.arm(comparison.control.variant_key),
+            kind=comparison.reading,
+            measure=comparison.name,
+            aspect=aspect.aspect,
+            verdict=comparison.verdict,
+            delta=comparison.delta,
+            interval=comparison.interval,
+            level=level,
+            p_adjusted=comparison.p_adjusted,
+            materiality=comparison.materiality,
+            confounds=[confound.dimension for confound in comparison.mechanism_confounds],
+            # Stored words, verbatim: the input's digest is its snapshot's id, so a reworded reason would mint a new
+            # snapshot of unchanged evidence. A page rewords it.
+            reason=comparison.untested_reason or comparison.not_separated_reason,
+            **_analyst_only(ANALYST_CONTRAST_FIELDS, counted, partial(_test_counts, comparison)),
+            luck=_luck(aspect, comparison) if counted else None,
+            aa=aa,
+            state=_set_aside_by(aa, comparison),
+        )
 
     def families(self) -> list[ContrastFamily]:
         """Every family of contrasts corrected together, with the level each of its intervals is read at."""
@@ -1237,6 +1259,29 @@ def _analyst_only(declared: frozenset[str], counted: bool, fields: Callable[[], 
             f"the analyst-only fields built {sorted(filled)} are not the ones declared {sorted(declared)}"
         )
     return filled
+
+
+def _luck(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
+    """How often luck alone would give the comparison's gap (:func:`luck_p`), from its per-case values.
+
+    A comparison carries them where its reading declares a range. Cost declares none, and its values are the floor
+    contrast's on the same arm: the one other place the bundle holds a comparison case by case.
+    """
+    held, test = comparison.case_values, comparison.test
+    if held is None:
+        floor = next(
+            (
+                one
+                for one in aspect.floor_contrasts
+                if (one.reading, one.name) == (comparison.reading, comparison.name)
+                and one.contrast.variant_key == comparison.contrast.variant_key
+            ),
+            None,
+        )
+        if floor is None:
+            return None
+        held, test = floor.case_values, floor.test
+    return luck_p(*held, paired=test == "paired")
 
 
 def _test_counts(comparison: FamilyComparison) -> dict[str, Any]:

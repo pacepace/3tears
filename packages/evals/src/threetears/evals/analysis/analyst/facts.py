@@ -177,6 +177,7 @@ _CONTRAST = (
     "interval",
     "verdict",
     "p_adjusted",
+    "luck",
     "level",
     "materiality",
     "reason",
@@ -1046,14 +1047,17 @@ def readings_list(
 
 
 class ContrastRow(_Fact):
-    """One corrected contrast of an arm against the control."""
+    """One contrast of an arm against the control: corrected, or exploratory."""
 
+    standing: Literal["corrected", "exploratory"] = Field(
+        description="corrected: one the question is decided on. exploratory: every other measure on the aspect, a lead."
+    )
     arm: CitedFigure = Field(description="The arm contrasted.")
     measure: str = Field(description="The measure or judged dimension, by key.")
     aspect: str | None = Field(description="The aspect it is read on, where it names one.")
     confounds: list[str] = Field(description="Its confounds, by caveat id (caveats_list says what each touches).")
     figures: list[CitedFigure] = Field(
-        description="Its delta, interval, verdict, adjusted p, level, materiality, why, and where the input states them, "
+        description="Its delta, interval, verdict, adjusted p, luck (how often two identical arms would differ this much), level, materiality, why, and where the input states them, "
         "the cases its test read, whether it paired them and the arms' correlation across them."
     )
 
@@ -1069,7 +1073,10 @@ class FamilyRow(_Fact):
 class ContrastListing(_Fact):
     """A page of the contrasts, and every contrast family."""
 
-    contrasts: list[ContrastRow] = Field(description="The page's contrasts, in the input's order.")
+    contrasts: list[ContrastRow] = Field(
+        description="The page's contrasts: every corrected one, then the exploratory ones, aspect by aspect, the least "
+        "likely by luck first."
+    )
     families: list[FamilyRow] = Field(description="The contrast families, on the filtered aspect where one is.")
     #: What its total counts, one and many: its page says how much of the whole it holds in it.
     page_unit: ClassVar[tuple[str, str]] = ("contrast", "contrasts")
@@ -1101,7 +1108,7 @@ def contrasts_list(
     limit: int = CONTRASTS_LIMIT,
     offset: int = 0,
 ) -> ContrastListing:
-    """A page of the corrected contrasts, each by its figure keys, and the contrast families correcting them.
+    """A page of the contrasts, corrected then exploratory, each by its figure keys, and the families correcting them.
 
     :param report_input: The snapshot's frozen report input.
     :param arm_filter: Only this arm's contrasts.
@@ -1112,7 +1119,11 @@ def contrasts_list(
     :return: The page.
     :raises RefusedInput: A filter names an arm, measure or aspect the snapshot does not hold.
     """
-    contrasts = report_input.contrasts
+    corrected = len(report_input.contrasts)
+    contrasts = [*report_input.contrasts, *report_input.exploratory]
+    standing: dict[int, Literal["corrected", "exploratory"]] = {
+        id(contrast): "corrected" if place < corrected else "exploratory" for place, contrast in enumerate(contrasts)
+    }
     _known(arm_filter, _arm_ids(report_input), "arm_filter")
     measures = [*report_input.measures, *report_input.judged, *(c.measure for c in contrasts)]
     _known(measure_filter, measures, "measure_filter")
@@ -1129,6 +1140,7 @@ def contrasts_list(
     caveats = report_caveats(report_input)
     rows = [
         ContrastRow(
+            standing=standing[id(contrast)],
             arm=cite(f"arm:{contrast.arm}", report_input),
             measure=contrast.measure,
             aspect=contrast.aspect,

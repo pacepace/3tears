@@ -305,6 +305,7 @@ _CONTRAST_STATISTICS = (
     "high",
     "verdict",
     "p_adjusted",
+    "luck",
     "level",
     "materiality",
     "reason",
@@ -332,6 +333,8 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
         return _text(path, contrast.verdict, "the verdict")
     if statistic == "p_adjusted":
         return _number(path, contrast.p_adjusted, "the adjusted p", "plain")
+    if statistic == "luck":
+        return _number(path, contrast.luck, "how often luck alone would give the delta", "share")
     if statistic == "level":
         return _text(path, contrast.level, "the interval's level")
     if statistic in ("n_cases", "control_n_cases"):
@@ -348,6 +351,12 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
     return _text(path, getattr(contrast, statistic), f"the contrast's {statistic}")
 
 
+def _every_contrast(report_input: ReportInput) -> list[Contrast]:
+    """The corrected contrasts, then the exploratory ones: a key naming its aspect reads either, and a key naming none
+    reads a corrected one, so what the question is decided on keeps the short form."""
+    return [*report_input.contrasts, *report_input.exploratory]
+
+
 def _contrast(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
     arm_id, measure, statistic = values
     held = [c for c in report_input.contrasts if c.arm == arm_id and c.measure == measure]
@@ -362,17 +371,18 @@ def _contrast(report_input: ReportInput, values: tuple[str, ...], path: str) -> 
 
 
 def _aspect_contrast_arms(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
-    return list(dict.fromkeys(c.arm for c in report_input.contrasts if c.aspect == prior[0]))
+    return list(dict.fromkeys(c.arm for c in _every_contrast(report_input) if c.aspect == prior[0]))
 
 
 def _aspect_contrasted(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
     aspect_id, arm_id = prior
-    return list(dict.fromkeys(c.measure for c in report_input.contrasts if c.aspect == aspect_id and c.arm == arm_id))
+    held = _every_contrast(report_input)
+    return list(dict.fromkeys(c.measure for c in held if c.aspect == aspect_id and c.arm == arm_id))
 
 
 def _aspect_contrast(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
     aspect_id, arm_id, measure, statistic = values
-    held = [c for c in report_input.contrasts if (c.aspect, c.arm, c.measure) == (aspect_id, arm_id, measure)]
+    held = [c for c in _every_contrast(report_input) if (c.aspect, c.arm, c.measure) == (aspect_id, arm_id, measure)]
     if len(held) > 1:
         raise _refuse(path, f"names {arm_id}'s contrast on {measure}, which aspect {aspect_id} holds {len(held)} times")
     return _contrast_figure(report_input, held[0], statistic, path)

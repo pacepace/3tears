@@ -777,6 +777,12 @@ class Contrast(_Part):
         exclude_if=lambda value: value is None,
         description="The family the contrast was corrected in, by id.",
     )
+    luck: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How often two identical arms would differ by at least the delta, either way, 0 to 1: a figure for a "
+        "reader, uncorrected, never the verdict's test. None where the test did not pair the arms.",
+    )
     delta_note: Literal["paired_cases", "adjusted"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -1575,6 +1581,12 @@ class ReportInput(_Part):
     judged: dict[str, Judged] = Field(description="Each judged dimension, by key.")
     primary_judged: str | None = None
     contrasts: list[Contrast]
+    exploratory: list[Contrast] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="Every other measure and judged dimension of each arm against the control, aspect by aspect, the "
+        "least likely by luck first: leads for the analyst, never what the question is decided on.",
+    )
     contrast_families: list[ContrastFamily] = Field(default_factory=list)
     strata: list[Stratum] = Field(default_factory=list)
     examples: list[Example] = Field(default_factory=list)

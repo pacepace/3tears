@@ -185,7 +185,7 @@ def cite_written(
 
 def contrast_key(report_input: ReportInput, contrast: Contrast) -> str:
     """The key a contrast's figures are read under: unqualified, or by its aspect where the input holds its arm and
-    measure more than once. ``contrasts_list`` cites a contrast's figures under it, ``arms_compare`` its cases, and the
+    measure more than once, or where the contrast is an exploratory one. ``contrasts_list`` cites a contrast's figures under it, ``arms_compare`` its cases, and the
     editor's ``caveat_not_carried`` fact (``analysis/report/doc_page/facts.py``) names them alike.
 
     :param report_input: The snapshot's frozen report input.
@@ -193,7 +193,7 @@ def contrast_key(report_input: ReportInput, contrast: Contrast) -> str:
     :return: The key's path, before its statistic (``contrast.<arm>.<measure>``).
     """
     held = [c for c in report_input.contrasts if (c.arm, c.measure) == (contrast.arm, contrast.measure)]
-    if len(held) > 1 and contrast.aspect is not None:
+    if (len(held) != 1 or contrast not in held) and contrast.aspect is not None:
         return f"aspects.{contrast.aspect}.contrast.{contrast.arm}.{contrast.measure}"
     return f"contrast.{contrast.arm}.{contrast.measure}"
 

@@ -1020,3 +1020,10 @@ quotes its arms through the same `quote_launch`, so that call is part of the cha
 **2026-12-21 (#1618 reaches evals/main).** Asked whether #1618, which the ruling above kept to the Discodon tag, should
 go into `evals/main` so the two lines don't drift apart, the owner: "yes to all". Its own commits only; the rest of
 that tag's line (#1597's work) lands through #1597.
+
+**2026-12-22 (a report says how likely luck is).** On a specimen of page one for Discodon's round B report, the Discodon session asked whether a
+written report should show how often luck alone would give a gap ("6% of the time"), in three bands (under 1% clear, 1-10% likely, over 10% could
+easily be chance) explained once, with a short page one and folded caveats, and whether the report's verdicts may use that figure, the strict
+test staying for automatic decisions. The owner: "Fantastic, please also be sure this kind of thinking and logic is in the instructions used for
+the report, so we don't just do a one time fix of this particular report", then "Yes this is a huge improvement / Yes to using luck figure".
+Built under `build-plan-evals-report-luck.md`. Not granted: merging into `evals/main`, `develop` or `main`, or a tag.

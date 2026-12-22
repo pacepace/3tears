@@ -57,6 +57,11 @@
   },
   "primary_judged": {"type": ["string", "null"]},
   "contrasts": {"type": "array", "items": {"$ref": "#/$defs/Contrast"}},
+  "exploratory": {
+   "type": "array",
+   "items": {"$ref": "#/$defs/Contrast"},
+   "description": "Every other measure and judged dimension of each arm against the control, aspect by aspect, the least likely by luck first: leads for the analyst, never what the question is decided on."
+  },
   "contrast_families": {"type": "array", "items": {"$ref": "#/$defs/ContrastFamily"}},
   "strata": {"type": "array", "items": {"$ref": "#/$defs/Stratum"}},
   "examples": {"type": "array", "items": {"$ref": "#/$defs/Example"}},
@@ -557,6 +562,10 @@
     "pairing_r": {
      "type": ["number", "null"],
      "description": "The arms' correlation across the paired cases: how much pairing narrowed the interval."
+    },
+    "luck": {
+     "type": ["number", "null"],
+     "description": "How often two identical arms would differ by at least the delta, either way, 0 to 1: a figure for a reader, uncorrected, never the verdict's test. None where the test did not pair the arms."
     },
     "state": {
      "anyOf": [

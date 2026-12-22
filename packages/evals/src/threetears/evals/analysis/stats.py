@@ -1497,6 +1497,87 @@ def no_spread_p(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -
     return 1.0 if abs(a[0] - b[0]) <= tolerance else _constant_split_p(len(a), len(b))
 
 
+#: How many of the largest differences :func:`luck_p` flips one by one where the values share no step; the rest are read
+#: as one normal sum. ``2 ** 16`` patterns keep a comparison to a few milliseconds.
+_LUCK_EXACT = 16
+
+#: The finest step per-case values are looked for on: a share over up to this many trials, or a score's mean over them.
+_LUCK_STEPS = 1_000
+
+#: The most distinct sums :func:`luck_p` counts exactly on a shared step.
+_LUCK_SUMS = 200_000
+
+
+def _on_one_step(sizes: Sequence[float]) -> list[int] | None:
+    """Each size as a whole number of one shared step, or None where they share none coarse enough to count on.
+
+    A per-case share over six trials is a whole number of sixths, whatever its float says, and two sums of such shares
+    tie exactly: counting on the step keeps those ties, which a float sum or a normal curve loses.
+    """
+    steps = [Fraction(size).limit_denominator(_LUCK_STEPS) for size in sizes]
+    if any(abs(float(step) - size) > 1e-9 * max(1.0, size) for step, size in zip(steps, sizes)):
+        return None
+    shared = math.lcm(*(step.denominator for step in steps))
+    whole = [int(step * shared) for step in steps]
+    return whole if 0 < min(whole) and sum(whole) <= _LUCK_SUMS else None
+
+
+def _luck_on_steps(sizes: Sequence[int], observed: int) -> float:
+    """The share of sign patterns whose sum is at least ``observed`` from zero, counted exactly on whole numbers."""
+    shares = {0: 1.0}
+    for size in sizes:
+        landed: dict[int, float] = {}
+        for total, share in shares.items():
+            for moved in (total + size, total - size):
+                landed[moved] = landed.get(moved, 0.0) + share / 2.0
+        shares = landed
+    return min(1.0, math.fsum(share for total, share in shares.items() if abs(total) >= observed))
+
+
+def luck_p(control: Sequence[float], contrast: Sequence[float], *, paired: bool) -> float | None:
+    """How often two identical arms would differ on average by at least what was observed, either way.
+
+    A descriptive figure for a reader ("luck alone would do this 6% of the time"), never a verdict: the engine decides on
+    :func:`separation_p` and the bounded test. **Its null is that the arms are the same**, so each case's difference is
+    as likely to carry either sign, and the paired sign-flip is exact for it. It is not a test that the *mean* did not
+    move: on a skewed difference whose mean is zero it is too eager, which is why no gate, floor or stopping rule reads it.
+
+    Values on a shared step (a share of a case's trials, a mean of whole scores) are counted exactly at any number of
+    cases. Others (a cost, a time) flip the ``_LUCK_EXACT`` largest differences in every pattern and read what is left as
+    one normal sum of the same variance. It draws nothing at random and sums in order of size, so one input always reads
+    one figure, whatever the order of its cases.
+
+    :param control: The control's per-case values.
+    :param contrast: The compared arm's, aligned with ``control``.
+    :param paired: Whether the two are one-to-one; unpaired arms get no figure.
+    :return: The share, from ``2 ** (1 - n)`` for ``n`` differing cases to 1; None where unpaired or with no case.
+    :raises ValueError: Paired samples of different lengths.
+    """
+    if not paired or not control:
+        return None
+    if len(control) != len(contrast):
+        raise ValueError(f"paired samples must align: {len(control)} control cases against {len(contrast)}")
+    exact = [exact_decimal(b) - exact_decimal(a) for a, b in zip(control, contrast)]
+    observed = abs(float(sum(exact, Fraction(0))))
+    sizes = sorted((abs(float(difference)) for difference in exact), reverse=True)
+    slack = 1e-9 * max(sizes[0], observed)
+    sizes = [size for size in sizes if size > slack]
+    if not sizes or observed <= slack:
+        return 1.0
+    whole = _on_one_step(sizes)
+    if whole is not None:
+        return _luck_on_steps(whole, round(observed * sum(whole) / math.fsum(sizes)))
+    sums = [0.0]
+    for size in sizes[:_LUCK_EXACT]:
+        sums = [total + signed for total in sums for signed in (size, -size)]
+    spread = math.sqrt(math.fsum(size * size for size in sizes[_LUCK_EXACT:]))
+    if spread == 0.0:
+        return sum(1 for total in sums if abs(total) >= observed - slack) / len(sums)
+    scale = spread * math.sqrt(2.0)
+    tails = (math.erfc((observed - total) / scale) + math.erfc((observed + total) / scale) for total in sums)
+    return min(1.0, math.fsum(tails) / 2.0 / len(sums))
+
+
 def contrast_samples(
     control_values: Mapping[str, float], contrast_values: Mapping[str, float]
 ) -> tuple[list[float], list[float], bool]:
@@ -3522,6 +3603,7 @@ __all__ = [
     "kappa_moments",
     "level_difference",
     "lognormal_sum_prediction_band",
+    "luck_p",
     "mean_interval",
     "no_spread_p",
     "observed_mean_interval",
