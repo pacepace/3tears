@@ -670,7 +670,9 @@ def _plain_draft(held: ReportInput) -> dict[str, Any] | None:
         return None
     first = blocks[0]
     control = next((arm.id for arm in held.arms if arm.role == "control"), None)
-    contrast = next(iter([*held.contrasts, *held.exploratory]), None) if control is not None else None
+    # Page one compares what the question is decided on: the pass rate, where the input corrects its contrast.
+    compared = sorted([*held.contrasts, *held.exploratory], key=lambda each: each.measure != "passed")
+    contrast = next(iter(compared), None) if control is not None else None
     left = [arm.id for arm in held.arms if contrast is not None and arm.id not in (control, contrast.arm)]
     return {
         "schema": "report-doc/1",

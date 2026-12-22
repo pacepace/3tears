@@ -185,7 +185,7 @@
         "title": {
           "anyOf": [
             {
-              "maxLength": 40,
+              "maxLength": 160,
               "minLength": 1,
               "type": "string"
             },
@@ -194,7 +194,7 @@
             }
           ],
           "default": null,
-          "description": "The analyst's own lead-in where it says more than the slot's title: `Why it costs more`. The page writes the colon. Null for the slot's title.",
+          "description": "The analyst's own lead-in where it says more than the slot's title, at most 40 characters as printed: `Why it costs more`. The page writes the colon. Null for the slot's title.",
           "title": "Title"
         },
         "text": {
@@ -224,7 +224,7 @@
         "label": {
           "anyOf": [
             {
-              "maxLength": 110,
+              "maxLength": 330,
               "minLength": 1,
               "type": "string"
             },
@@ -233,7 +233,7 @@
             }
           ],
           "default": null,
-          "description": "The caveat as one short sentence, the fact alone, with no full stop: `The two models ran on different hosts`. Required for an `analyst:` caveat; leave it out for a code caveat, which code words.",
+          "description": "The caveat as one short sentence, the fact alone, at most 110 characters as printed, with no full stop: `The two models ran on different hosts`. Required for an `analyst:` caveat; leave it out for a code caveat, which code words.",
           "title": "Label"
         },
         "material_if": {
