@@ -816,6 +816,12 @@ def main(
         default=STALL_MINUTES,
         help="stall when the coordinator stops answering, or nothing moves, for this long",
     )
+    parser.add_argument(
+        "--run-hours",
+        type=float,
+        default=RUN_TIMEOUT_S / 3600,
+        help="stop the pool request after this long, time spent queueing included; raise it on a busy pool",
+    )
     parser.add_argument("--shard", help="run one shard here and print its counts (what each --local worker runs)")
     options = parser.parse_args(argv)
     if options.shard:
@@ -852,7 +858,7 @@ def main(
                 out,
                 shipped=lambda: require_unmoved(sent, "while the tree was sent"),
                 testament=testament,
-                **(pool_options or {}),
+                **{"timeout_s": options.run_hours * 3600, **(pool_options or {})},
             )
         with watchdog.phase("sources again"):
             require_unmoved(sent, "since the tree was sent")

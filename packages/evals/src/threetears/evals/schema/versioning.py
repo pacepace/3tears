@@ -779,7 +779,12 @@ CORE_SCHEMA_VERSION: int = 15
 #:   identity, key, label key or digest; a bundle's tally fingerprint leaves each out while unset. An older build reads
 #:   such a result under its newer-minor tolerance and keeps the fields.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 40
+#: - **v15.41** — a claim says whether a cut left it unchecked (#1604): ``GradedClaim.web_cut`` (default False, left out
+#:   while False), True for a claim within the cell's web budget that the cost cap, the criterion's hold or the deadline
+#:   stopped the web step before. ``ClaimJudgeCounts.web_skipped_criterion`` no longer counts such a claim. A grade
+#:   stored before it does not say, and keeps its reading. In no identity, key or digest.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 41
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When

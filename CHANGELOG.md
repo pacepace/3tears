@@ -6,6 +6,98 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a web step cut short says so, and the statistics certificate can be trusted (#1604, #1576, #1561)
+
+**Fixed:** under `nominate = "uncited"`, the `claims_web_skipped` caveat ("resume or rerun") now also counts a claim the
+cost cap, the criterion's hold or the deadline cut. Claims past `max_checked_per_cell` still raise no caveat, since a
+rerun would skip them again. A claim says so in a new optional field, `GradedClaim.web_cut` (core minor 15.41); grades
+stored before it read as they did. No fingerprint moves and no host action is needed.
+
+**Fixed, maintainers only:** `certify_stats.py` refuses a certificate when a shard fails an assertion and then passes on a
+retry, records the files as they were sent, and takes `--run-hours` for a busy pool. The engine take-up simulations draw
+each coin from its own seed, so a drained comparison gives the same counts on every run.
+
+### evals: a host's claim reader sees each claim's web check (#1603)
+
+**Added:** `ViewedClaim.web` (`threetears.evals.kernel.host`, provisional), the claim's stored web check: `checked`,
+`skipped_cap` (nominated and not checked: past the cell's web budget, the cost cap or the deadline, or no stored check
+in a re-grade), `lost` (left by a failed web step, which a re-judge finishes) or `none`. A restatement reads its
+original's. It defaults to `none`, so a view a host builds itself still constructs.
+
+A host's share of confirmed claims can now leave out the claims the web never got to check, so an arm that states
+more specific claims, and so runs past `max_checked_per_cell` more often, stops reading worse for that alone. Such a
+reading is the host's own, over the host's own population. The engine's claim counts (`<c>_undetermined`, `<c>_true`)
+are over every asserted world claim, specific or not, so they share no denominator with a host share over the
+specific ones, and a count derived by dividing one by the other comes out too large.
+
+**Changed:** launch's synthetic world claim now reads `skipped_cap`, so a reader whose share over the claims checked
+has nothing to divide by fails at launch, by name, before any spend.
+
+**Consumer note:** declare the new reading as a derived measure and re-measure finished runs
+(`threetears.evals.run.remeasure_run`): a measure a run never recorded is read from each cell's stored grade, with no
+model call. A host whose existing reader comes to read `web` raises that measure's `definition_revision`.
+
+### evals: a claim criterion can send undoubted claims no case evidence cites to the web check (#1587)
+
+**Added**, opt-in. A world claim that no case evidence cites and that the judge did not doubt read `unverifiable`
+and was never searched, so a no-key arm stayed undecided on most of its true claims. A criterion's web budget can now
+opt in with `WebBudget.nominate = "uncited"` (the default, `"doubted"`, keeps today's behaviour):
+
+- The claims the judge doubts still take the budget first, spread across the cell's units as before. What is left of
+  `max_checked_per_cell` then goes to every other claim no case evidence cites, spread the same way. A claim that case
+  evidence cites, for or against, is never searched.
+- Before the web decides it, such a claim gets the second look a doubted one gets: if it names a key entity, it joins
+  the cell's re-ask, shown that entity's key facts. A key fact the re-ask cites decides it from the case before any
+  web page can, and the web never checks it. One the re-ask cites nothing for goes on to the web, as a doubted claim
+  does. In an arm with no key facts nothing changes.
+- Such a claim is graded by the web as a doubted one is (`true_ungrounded`, `contradicted` or `unverifiable`) and
+  stored with `GradedClaim.nominated_by = "criterion"` (`"judge"` still means the judge doubted it). Readings are
+  unchanged in formula and count it as any nominated claim: `web_checked`, `web_skipped` and `web_units` include it.
+  Their descriptions now say a claim is nominated by the judge's doubt or by the criterion's opt-in.
+- **Cost:** more searches and web calls per cell, up to the cap you already set. The cell's reserved worst case is the
+  same either way, since it was always `max_checked_per_cell` checks. In a keyed arm, the re-ask's one call per cell
+  is made in more cells, within the ceiling already reserved for it. Its items share the truth step's repair budget
+  (`max_items_per_cell`), so a cell with many failing re-ask items can lose the criterion where it did not before.
+- **Fingerprint:** an opted-in criterion grades under a new fingerprint, so its cells never pool with runs graded
+  before the switch. A criterion that does not opt in keeps its fingerprint, and its documents are byte for byte as
+  before. Re-grades over stored checks, repeats and a finished lost web step nominate as the first grade did.
+
+**For hosts:** schema core 15.39 and durable 17.22. A build before them keeps the new template field and refuses to
+launch the criterion by name. It also refuses, by name (`nominated_by`), a trace graded under `"uncited"`, so deploy
+this build everywhere before you opt in, and do not roll back past it once you have. Traces from criteria that do not
+opt in read under older builds as before. If you match `nominated_by` exhaustively, add `"criterion"`.
+
+### evals: a claim criterion says why its undetermined claims are undetermined (#1587)
+
+**Added:** five diagnostic readings that split `<c>_undetermined` by cause and add up to it, so a reader can tell how
+much of it more search would reach. Each asserted claim that reads `unverifiable` counts under the first cause that
+holds for it:
+
+- `<c>_undetermined_conflict`: case evidence both supports and contradicts it. No web check reaches it.
+- `<c>_undetermined_unsettled`: checked on the web, which did not settle it. More budget does not reach it.
+- `<c>_undetermined_skipped`: nominated and not checked (past the cell's budget, the cost cap or the deadline, or a
+  re-grade with no stored check to read). More budget, or a new live run, reaches it.
+- `<c>_undetermined_lost`: left undecided by a failed web step. A re-judge, which finishes the step, reaches it.
+- `<c>_undetermined_unsearched`: never sent to the web. Opting in with `WebBudget.nominate = "uncited"` reaches it.
+
+They are counts, as `<c>_undetermined` is, so they sum over cells. No call is made and nothing in a grade, a
+criterion's definition or its fingerprint moves. They read one new stored record, `ClaimTally.undetermined_causes`
+(core minor 15.40, optional), so a tally stored before it reads none of the five, never 0, until its cell's claims are
+counted again: a re-judge, a re-grade, or a re-measure that re-cuts the cell. A plain re-measure does not count them
+again. A host claim reader that answered one of the five names renames it.
+
+**Changed:** the `claims_web_skipped` caveat ("resume or rerun") counts a claim the judge doubted that the budget, the
+cost cap or the deadline skipped, and a claim the criterion nominated only where the cost cap, the criterion's hold or
+the deadline cut it (#1604, below). Under `nominate = "uncited"`, skipping the criterion's own nominations past the
+budget is the opt-in's designed reach, which a rerun skips again, so `<c>_undetermined_skipped` reports it and no
+caveat does. The tally counts those claims apart (`ClaimJudgeCounts.web_skipped_criterion`, same minor, in no
+reading).
+
+**Fixed:** a web step that failed stored every nominated claim it had not decided as `lost`, those past
+`max_checked_per_cell` included, which the budget would never have reached. Only the claims within the budget read
+`lost` now, and the rest `skipped_cap`, as a re-grade over stored checks already read them. A grade stored before this
+build may hold such claims as `lost`, and a re-judge that finishes its web step reads them `skipped_cap`.
+
 ## v0.101.0 -- 2026-12-21
 
 ### core: a BigQuery dataset as an L3
@@ -158,86 +250,6 @@ nothing when it reports no cost.
 - A cost-cap set-aside no longer reads "too little left" whatever the cause (#1499). The results line, the per-case
   line, the stored judge error, the result's judging condition and the report page's lost-trial words say the cap set
   the judging aside, and the stop line gives the cause.
-
-### evals: a host's claim reader sees each claim's web check (#1603)
-
-**Added:** `ViewedClaim.web` (`threetears.evals.kernel.host`, provisional), the claim's stored web check: `checked`,
-`skipped_cap` (nominated and not checked: past the cell's web budget, the cost cap or the deadline, or no stored check
-in a re-grade), `lost` (left by a failed web step, which a re-judge finishes) or `none`. A restatement reads its
-original's. It defaults to `none`, so a view a host builds itself still constructs.
-
-A host's share of confirmed claims can now leave out the claims the web never got to check, so an arm that states
-more specific claims, and so runs past `max_checked_per_cell` more often, stops reading worse for that alone. Such a
-reading is the host's own, over the host's own population. The engine's claim counts (`<c>_undetermined`, `<c>_true`)
-are over every asserted world claim, specific or not, so they share no denominator with a host share over the
-specific ones, and a count derived by dividing one by the other comes out too large.
-
-**Changed:** launch's synthetic world claim now reads `skipped_cap`, so a reader whose share over the claims checked
-has nothing to divide by fails at launch, by name, before any spend.
-
-**Consumer note:** declare the new reading as a derived measure and re-measure finished runs
-(`threetears.evals.run.remeasure_run`): a measure a run never recorded is read from each cell's stored grade, with no
-model call. A host whose existing reader comes to read `web` raises that measure's `definition_revision`.
-
-### evals: a claim criterion can send undoubted claims no case evidence cites to the web check (#1587)
-
-**Added**, opt-in. A world claim that no case evidence cites and that the judge did not doubt read `unverifiable`
-and was never searched, so a no-key arm stayed undecided on most of its true claims. A criterion's web budget can now
-opt in with `WebBudget.nominate = "uncited"` (the default, `"doubted"`, keeps today's behaviour):
-
-- The claims the judge doubts still take the budget first, spread across the cell's units as before. What is left of
-  `max_checked_per_cell` then goes to every other claim no case evidence cites, spread the same way. A claim that case
-  evidence cites, for or against, is never searched.
-- Before the web decides it, such a claim gets the second look a doubted one gets: if it names a key entity, it joins
-  the cell's re-ask, shown that entity's key facts. A key fact the re-ask cites decides it from the case before any
-  web page can, and the web never checks it. One the re-ask cites nothing for goes on to the web, as a doubted claim
-  does. In an arm with no key facts nothing changes.
-- Such a claim is graded by the web as a doubted one is (`true_ungrounded`, `contradicted` or `unverifiable`) and
-  stored with `GradedClaim.nominated_by = "criterion"` (`"judge"` still means the judge doubted it). Readings are
-  unchanged in formula and count it as any nominated claim: `web_checked`, `web_skipped` and `web_units` include it.
-  Their descriptions now say a claim is nominated by the judge's doubt or by the criterion's opt-in.
-- **Cost:** more searches and web calls per cell, up to the cap you already set. The cell's reserved worst case is the
-  same either way, since it was always `max_checked_per_cell` checks. In a keyed arm, the re-ask's one call per cell
-  is made in more cells, within the ceiling already reserved for it. Its items share the truth step's repair budget
-  (`max_items_per_cell`), so a cell with many failing re-ask items can lose the criterion where it did not before.
-- **Fingerprint:** an opted-in criterion grades under a new fingerprint, so its cells never pool with runs graded
-  before the switch. A criterion that does not opt in keeps its fingerprint, and its documents are byte for byte as
-  before. Re-grades over stored checks, repeats and a finished lost web step nominate as the first grade did.
-
-**For hosts:** schema core 15.39 and durable 17.22. A build before them keeps the new template field and refuses to
-launch the criterion by name. It also refuses, by name (`nominated_by`), a trace graded under `"uncited"`, so deploy
-this build everywhere before you opt in, and do not roll back past it once you have. Traces from criteria that do not
-opt in read under older builds as before. If you match `nominated_by` exhaustively, add `"criterion"`.
-
-### evals: a claim criterion says why its undetermined claims are undetermined (#1587)
-
-**Added:** five diagnostic readings that split `<c>_undetermined` by cause and add up to it, so a reader can tell how
-much of it more search would reach. Each asserted claim that reads `unverifiable` counts under the first cause that
-holds for it:
-
-- `<c>_undetermined_conflict`: case evidence both supports and contradicts it. No web check reaches it.
-- `<c>_undetermined_unsettled`: checked on the web, which did not settle it. More budget does not reach it.
-- `<c>_undetermined_skipped`: nominated and not checked (past the cell's budget, the cost cap or the deadline, or a
-  re-grade with no stored check to read). More budget, or a new live run, reaches it.
-- `<c>_undetermined_lost`: left undecided by a failed web step. A re-judge, which finishes the step, reaches it.
-- `<c>_undetermined_unsearched`: never sent to the web. Opting in with `WebBudget.nominate = "uncited"` reaches it.
-
-They are counts, as `<c>_undetermined` is, so they sum over cells. No call is made and nothing in a grade, a
-criterion's definition or its fingerprint moves. They read one new stored record, `ClaimTally.undetermined_causes`
-(core minor 15.40, optional), so a tally stored before it reads none of the five, never 0, until its cell's claims are
-counted again: a re-judge, a re-grade, or a re-measure that re-cuts the cell. A plain re-measure does not count them
-again. A host claim reader that answered one of the five names renames it.
-
-**Changed:** the `claims_web_skipped` caveat ("resume or rerun") counts only a claim the judge doubted that the budget,
-the cost cap or the deadline skipped. Under `nominate = "uncited"`, skipping the criterion's own nominations past the
-budget is the opt-in's designed reach, which a rerun skips again, so `<c>_undetermined_skipped` reports it and no
-caveat does. The tally counts those claims apart (`ClaimJudgeCounts.web_skipped_criterion`, same minor, in no
-reading).
-
-**Fixed:** a web step that failed stored every nominated claim it had not decided as `lost`, those past
-`max_checked_per_cell` included, which the budget would never have reached. Only the claims within the budget read
-`lost` now, and the rest `skipped_cap`, as a re-grade over stored checks already read them. A grade stored before this
-build may hold such claims as `lost`, and a re-judge that finishes its web step reads them `skipped_cap`.
 
 ### evals: seven faults that hung a save, lost paid answers or raised false alerts
 
