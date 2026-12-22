@@ -44,7 +44,7 @@ from typing import Any
 import pytest
 
 from packages.evals.tests.fixtures.report_inputs import dataset
-from packages.evals.tests.report_doc_support import REPORT_DOCS, snapshot_of
+from packages.evals.tests.report_doc_support import REPORT_DOCS, snapshot_of, strict_only
 from packages.evals.tests.report_shapes_support import s1_change, s2_choice
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report import ChartBlock
@@ -106,7 +106,8 @@ def _record(name: str) -> dict[str, Any]:
 
 @cache
 def _input(name: str) -> ReportInput:
-    return ReportInput.model_validate(snapshot_of(name).report_input)
+    # The strict intervals are this module's subject, which a chart draws where no likely range is held.
+    return strict_only(ReportInput.model_validate(snapshot_of(name).report_input))
 
 
 @cache

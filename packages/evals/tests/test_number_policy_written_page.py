@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from functools import cache
 
-from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
+from packages.evals.tests.report_doc_support import converted_doc, snapshot_of, strict_only
 from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
 from threetears.evals.analysis.report.forms import PageForms
@@ -62,15 +62,15 @@ def test_the_change_chart_s_head_reads_the_pass_rate_at_its_measure_s_precision(
 
 
 def test_the_change_chart_reads_qwen_s_change_its_interval_and_its_note_at_one_precision() -> None:
-    """Change chart, qwen3.8-flash: ``-7.6 pts · -12.9 to -1.8 pts``, at the pass rate's one precision, its
+    """Change chart, qwen3.8-flash: ``-7.6 pts · -10.4 to -4.8 pts``, its likely range, at the pass rate's one precision, its
     values table writing the unit its values are read in (rule 3: an interval alone ends on its unit), then its luck and
     what it comes to by it; the note's figure is the value's, so it is not printed twice."""
     assert (
         _row(
             "Pass rate · September 85.3%",
-            "A · qwen3.8-flash",
+            "qwen3.8-flash",
             "-7.6 pts",
-            "-12.9 to -1.8 pts",
+            "-10.4 to -4.8 pts",
             "under 0.1% of the time",
             "clearly worse",
         )
@@ -79,12 +79,10 @@ def test_the_change_chart_reads_qwen_s_change_its_interval_and_its_note_at_one_p
 
 
 def test_1017_s_change_reads_as_its_prose_does() -> None:
-    """Prose, 1017: its drop of ``3.0`` points sits beside ``-3.0 pts (-7.4 to +2.6 pts)``, one precision."""
+    """Prose, 1017: its drop of ``3.0`` points sits beside ``-3.0 pts (-5.4 to -0.6 pts)``, one precision."""
     lines = _lines()
     assert (
-        _row(
-            "Pass rate · September 85.3%", "B · 1017", "-3.0 pts", "-7.4 to +2.6 pts", "5% of the time", "likely worse"
-        )
+        _row("Pass rate · September 85.3%", "1017", "-3.0 pts", "-5.4 to -0.6 pts", "5% of the time", "likely worse")
         in lines
     )
     assert any("1017's drop of 3.0 points" in line for line in lines)
@@ -130,11 +128,15 @@ def test_failed_reply_notices_read_at_two_figures_of_their_interval_s_width() ->
 
 
 def test_every_heading_states_the_joint_guarantee_and_method_keeps_the_per_interval_level() -> None:
-    """Interval level: every head reads ``95% interval (adjusted for 16 comparisons)``, never ``99.7%``; the
-    per-interval ``99.69%`` is Method's, at its stored precision."""
+    """Interval level: a chart of the corrected contrasts heads its strict intervals ``95% interval (adjusted for 16
+    comparisons)`` where it draws those, never ``99.7%``, and their likely range by its name and level where it draws
+    that; the per-interval ``99.69%`` is Method's, at its stored precision."""
     lines = _lines()
-    heads = [line for line in lines if "interval (" in line and line.startswith("| ")]
+    held = strict_only(ReportInput.model_validate(snapshot_of(_KAIRO).report_input))
+    strict = doc_page_markdown(build(ReportDoc.model_validate(converted_doc(_KAIRO)), held, strict=True)).splitlines()
+    heads = [line for line in strict if "interval (" in line and line.startswith("| ")]
     assert heads and all("95% interval (adjusted for 16 comparisons)" in line for line in heads), heads
+    assert any("| Likely range, 90% |" in line for line in lines)
     assert not any("99.7% (" in line or "99.7% interval" in line for line in lines)
     assert any(line.startswith("- **Intervals**") and "each interval at 99.69%" in line for line in lines)
 

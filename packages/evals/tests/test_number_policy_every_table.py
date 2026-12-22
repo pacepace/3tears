@@ -14,6 +14,7 @@ alone (``91% (81 to 96)``), and an interval standing alone carries it once, afte
 from __future__ import annotations
 
 import copy
+import itertools
 import html
 import re
 
@@ -21,7 +22,7 @@ from packages.evals.tests.campaign_bundle_support import arms_of, campaign_bundl
 from packages.evals.tests.campaign_page_support import kind_page_of
 from packages.evals.tests.fixtures.toyhost.campaign import toyhost_campaign
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
-from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
+from packages.evals.tests.report_doc_support import converted_doc, snapshot_of, strict_only
 from threetears.evals import Eval
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
@@ -135,10 +136,13 @@ def test_two_arms_compared_on_a_corrected_contrast_head_their_interval_with_its_
     )
     evidence["caption"] = "Two arms' cost, compared."
     held = ReportInput.model_validate(snapshot_of(_KAIRO).report_input)
-    lines = doc_page_markdown(build(ReportDoc.model_validate(doc), held, strict=True)).splitlines()
-    at = lines.index("Two arms' cost, compared.")
-    head = next(line for line in reversed(lines[:at]) if line.startswith("| Row |"))
-    assert head == ("| Row | Value | 95% interval (adjusted for 16 comparisons) | Luck alone would do this | So |")
+    lines = doc_page_markdown(build(ReportDoc.model_validate(doc), strict_only(held), strict=True)).splitlines()
+    at = next(index for index, line in enumerate(lines) if "Two arms' cost, compared." in line)
+    head = next(line for line in lines[at:] if line.startswith("| Row |"))
+    assert head == (
+        "| Row | Value, $ per 1,000 replies | 95% interval (adjusted for 16 comparisons) | Luck alone would do this "
+        "| So |"
+    )
     assert not any("99.69% interval" in line for line in lines)
 
 
@@ -232,20 +236,20 @@ def _kairo_chart(block: str, query: dict[str, object]) -> list[str]:
     evidence["caption"] = "The chart drawn here."
     held = ReportInput.model_validate(snapshot_of(_KAIRO).report_input)
     lines = doc_page_markdown(build(ReportDoc.model_validate(doc), held, strict=True)).splitlines()
-    at = lines.index("The chart drawn here.")
-    head = max(index for index in range(at) if lines[index].startswith("| ") and lines[index + 1].startswith("|---"))
-    return [line for line in lines[head + 2 : at] if line.startswith("| ")]
+    at = next(index for index, line in enumerate(lines) if "The chart drawn here." in line)
+    head = next(index for index in range(at, len(lines)) if lines[index].startswith("|---"))
+    return list(itertools.takewhile(lambda line: line.startswith("| "), lines[head + 1 :]))
 
 
 def test_a_change_chart_over_contrasts_names_its_unit_in_its_values_table() -> None:
     """Diverging bars over the contrasts, a change in points under a ``+num`` format: the values table writes ``pts``
-    on each change and once after its interval, never ``-7.6 | -12.9 to -1.8``."""
+    on each change and once after its interval, never ``-7.6 | -10.4 to -4.8``."""
     rows = _kairo_chart(
         "diverging_bars",
         {"source": "contrasts", "aspect": "character adherence (v2)", "measures": ["passed"], "arms": [], "strata": []},
     )
     assert rows and all(" pts | " in row for row in rows), rows
-    assert any("| -7.6 pts | -12.9 to -1.8 pts |" in row for row in rows), rows
+    assert any("| -7.6 pts | -10.4 to -4.8 pts |" in row for row in rows), rows
 
 
 def test_a_change_chart_over_strata_names_its_unit_in_its_values_table() -> None:

@@ -46,7 +46,7 @@ retired planned page) are here, once:
 - **A config's colour** (:func:`factor_token`, :func:`factor_legend`): a chart of a factorial grid's configs colours
   each by its first factor's level, the kit's series in that factor's order, and its legend names the levels.
 - **A scatter's labels** (:func:`point_labels`): every point's name where a chart draws at most eight, else only the
-  stressed one's, so labels never bury the points.
+  stressed one's, so labels never bury the points; narrow, the arm's letter tag.
 - **An interval's level** (:func:`~threetears.evals.analysis.report.number_forms.intervals.interval_level`): one
   form wherever it prints, a chart's head and a table's cell alike: where its family corrects its comparisons
   together, the joint guarantee they hold at (``95% (adjusted for 16 comparisons)``); any other level as the input
@@ -1216,9 +1216,10 @@ def point_labels(context: ChartContext, arm: str, name: str, count: int) -> tupl
     :param arm: The point's arm.
     :param name: What the point is called.
     :param count: How many points the panel it sits in draws.
-    :return: ``(label, narrow_label)``: its name at either width where the panel draws few points or it is stressed,
-        else None.
+    :return: ``(label, narrow_label)``: its name where the panel draws few points or it is stressed, else None;
+        narrow, where the names would lie across each other, the arm's tag where it is labelled.
     """
     if count > _LABEL_ALL_UP_TO and arm != context.emphasis:
         return None, None
-    return name, name
+    tag = context.look.arm(arm).tag if arm in context.look.arms else None
+    return name, tag

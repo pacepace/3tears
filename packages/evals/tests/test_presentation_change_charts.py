@@ -35,7 +35,7 @@ from typing import Any
 import pytest
 
 from packages.evals.tests.ladder_support import load, offline_copy
-from packages.evals.tests.report_doc_support import REPORT_DOCS, snapshot_of
+from packages.evals.tests.report_doc_support import REPORT_DOCS, snapshot_of, strict_only
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.report import ChartBlock, DotIntervalChart
 from threetears.evals.analysis.report.chart_svg import chart_drawing
@@ -83,7 +83,8 @@ def _record(name: str) -> dict[str, Any]:
 
 @cache
 def _input(name: str) -> ReportInput:
-    return ReportInput.model_validate(snapshot_of(name).report_input)
+    # The strict intervals are this module's subject, which a chart draws where no likely range is held.
+    return strict_only(ReportInput.model_validate(snapshot_of(name).report_input))
 
 
 @cache
@@ -183,7 +184,7 @@ def test_a_forest_shows_the_controls_level_where_its_rows_share_one() -> None:
     )
     (passes, _), (cost, cost_notes) = _kairo_passes(), _kairo_cost()
     assert isinstance(passes.data, ForestChart) and isinstance(cost.data, ForestChart)
-    assert passes.data.zero_label == "no change vs P · September"
+    assert passes.data.zero_label == "no change vs September"
     heads = list(dict.fromkeys(row.group for row in passes.data.rows))
     # Each measure's level at its one precision on the page (number policy, rule 1), in the order the forest asks them.
     assert heads == [
@@ -192,8 +193,9 @@ def test_a_forest_shows_the_controls_level_where_its_rows_share_one() -> None:
         "Persona booth stays offstage · September 93.0%",
     ], heads
     assert rate == "85.3%"
-    assert cost.data.zero_label == "no change vs P · September ($1.89, mean of 294 cases)"
-    assert "Production cost, per 1,000 replies, in dollars." in cost_notes
+    assert cost.data.zero_label == "no change vs September ($1.89, mean of 294 cases)"
+    assert cost.data.unit_head == "$ per 1,000 replies", "what its dollars are per, once, in its head"
+    assert not any("in dollars" in note for note in cost_notes)
 
 
 def test_each_place_carries_the_level_its_change_is_from() -> None:
@@ -202,7 +204,7 @@ def test_each_place_carries_the_level_its_change_is_from() -> None:
     drawn, _ = _one("prototype5/r2-with-one-gate", "compare")
     data = drawn.data
     assert isinstance(data, BarsChart) and data.rows is not None
-    assert data.zero_label == "no change vs J · Brisk-S · reasoning low · 1 retry"
+    assert data.zero_label == "no change vs Brisk-S · reasoning low · 1 retry"
     report_input = _input("prototype5/r2-with-one-gate")
     second = "brisk-s.low.r1"
     levels = {task.id: task.per_arm[second]["pass_rate"].mean for task in report_input.tasks}

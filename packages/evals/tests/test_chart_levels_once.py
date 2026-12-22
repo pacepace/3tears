@@ -183,7 +183,7 @@ def test_a_written_report_states_its_main_level_once_across_its_claims() -> None
     draws its adjusted level four times and 95% three: the adjusted level heads its first chart alone, and each 95%
     chart keeps its own head, the mark of a level other than the main one."""
     plain = _drawn_heads(doc_page_html(_doc_page("prototype2/s2"), static=True))
-    assert plain == ["95% intervals"] * 3, plain
+    assert plain == ["$ per 1,000 replies · 95% intervals", "$ per 1,000 replies", "$ per 1,000 replies"], plain
     mixed = _drawn_heads(doc_page_html(_doc_page("prototype2/s1"), static=True))
     adjusted = "95% intervals (adjusted for 11 comparisons)"
     assert mixed == [adjusted] * 3 + ["95% intervals"] * 9, mixed

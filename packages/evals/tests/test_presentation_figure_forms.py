@@ -338,13 +338,13 @@ def test_a_change_chart_names_its_zero_as_the_control(kairo_document: str) -> No
     ]
     assert changes, "the Kairo document draws a change chart"
     labels = [chart.get("zero_label") for chart in changes]
-    assert all(label is not None and label.startswith("no change vs P · September") for label in labels), labels
+    assert all(label is not None and label.startswith("no change vs September") for label in labels), labels
     (cost,) = [chart for chart in changes if chart.get("fmt", "").startswith("+usd")]
-    assert cost["zero_label"] == "no change vs P · September ($1.89, mean of 294 cases)", cost["zero_label"]
+    assert cost["zero_label"] == "no change vs September ($1.89, mean of 294 cases)", cost["zero_label"]
     grouped = [chart for chart in changes if any(row.get("group") for row in chart["rows"])]
     assert grouped, "the Kairo document draws a forest of several measures"
     for chart in grouped:
-        assert chart["zero_label"] == "no change vs P · September", chart["zero_label"]
+        assert chart["zero_label"] == "no change vs September", chart["zero_label"]
         assert all(row["group"].split(" · ")[1].startswith("September ") for row in chart["rows"]), chart["rows"]
     assert "zero_label" in KIT_JS and "zeroLabel" in KIT_JS
 
