@@ -118,7 +118,7 @@ def _check(apart: float) -> dict[str, Any]:
     [
         (0.0004, -0.08, "under 0.1% of the time", "1017 clearly worse", "clear"),
         (0.05, -0.03, "5% of the time", "1017 likely worse", "likely"),
-        (0.2, 0.02, "20% of the time", "1017 maybe better", "chance"),
+        (0.2, -0.02, "20% of the time", "1017 maybe worse", "chance"),
         (1.0, 0.0, "almost always", "no sign of a difference", "chance"),
     ],
 )
