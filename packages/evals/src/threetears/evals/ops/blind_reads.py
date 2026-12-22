@@ -33,8 +33,7 @@ catalogue: none is exported from :mod:`threetears.evals.ops`.
 from __future__ import annotations
 
 import asyncio
-import hashlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final, Literal, NamedTuple
 
@@ -72,8 +71,8 @@ from threetears.evals.kernel.offload import run_blocking, wait_through_cancellat
 from threetears.evals.kernel.out_of_run import OutOfRunBudget
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.ops.host import OpsHost
-from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted, start_job
-from threetears.evals.ops.read_door import job_under_way
+from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted
+from threetears.evals.ops.read_door import ReadDoor, named_runs, read_seed
 from threetears.evals.ops.runs import aspect_labels, attested_person, campaign_read_runs
 from threetears.evals.run.blind_review import REVIEWER_PURPOSE, answer_score, answer_sheet, plan_review
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
@@ -125,12 +124,6 @@ REVIEW_ACTION: Final = "blind_read_review"
 
 #: What a read's answer is written as: a rating of a whole output, or of the one unit an item showed.
 type _Rating = CalibrationRating | UnitRating
-
-#: A change to a read, applied to it as stored.
-_Apply = Callable[[BlindRead], BlindRead]
-
-#: How often a write that lost its race to another answer is read again and applied again before it is refused.
-_WRITE_ATTEMPTS: Final = 3
 
 #: What a caller relaying a person's answer does when the host vouches for no person at all.
 _UNCHECKED_REMEDY: Final = (
@@ -311,39 +304,24 @@ class BlindReadListing(EvalBaseModel):
 # --- reading the store -----------------------------------------------------------------------------------------
 
 
-def _loaded(host: EvalHost, read_id: str, scope_id: str) -> tuple[BlindRead, str]:
-    """The read and its etag.
-
-    :raises NotFoundError: No blind read with that id in the scope.
-    """
-    read, etag = host.storage.load_blind_read_with_etag(read_id, scope_id)
-    if read is None or etag is None:
-        raise NotFoundError("blind read", read_id, remedy=FIND_BLIND_READ)
-    return read, etag
-
-
-def _refuse_closed(read: BlindRead, what: str) -> None:
-    """:raises ConflictError: The read is closed."""
-    if read.closed_at is not None:
-        raise ConflictError(
-            f"blind read {read.id} was closed at {read.closed_at}, so it takes no {what}",
-            remedy="draw another read over the same outputs (blind_read_create)",
-        )
-
-
 def _same_population(read: BlindRead, other: BlindRead) -> bool:
     return other.draw.population_digest == read.draw.population_digest and sorted(
         arm.key for arm in other.arms
     ) == sorted(arm.key for arm in read.arms)
 
 
-def _earlier(reads: Sequence[BlindRead], read: BlindRead) -> int:
-    """How many of ``reads`` were drawn over ``read``'s population and arms before it."""
-    return sum(
-        1
-        for other in reads
-        if other.id != read.id and _same_population(read, other) and other.created_at <= read.created_at
-    )
+#: How a blind read is stored, claimed and refused, by the steps it shares with a claim read's door.
+_DOOR: Final = ReadDoor[BlindRead](
+    noun="blind read",
+    find=FIND_BLIND_READ,
+    redraw="draw another read over the same outputs (blind_read_create)",
+    load=lambda storage, read_id, scope_id: storage.load_blind_read_with_etag(read_id, scope_id),
+    save=lambda storage, read, etag: storage.save_blind_read(read, if_match=etag),
+    same_population=_same_population,
+    work="review",
+    job_field="review_job_id",
+    get="blind_read_get",
+)
 
 
 def _line(read: BlindRead, earlier: int, **close: object) -> BlindReadLine:
@@ -470,7 +448,7 @@ def _reviewer_check(check: BlindReviewerCheck) -> BlindReadReviewerCheck:
 
 
 def _line_of(host: EvalHost, read: BlindRead, **close: object) -> BlindReadLine:
-    return _line(read, _earlier(host.storage.query_blind_reads(read.scope_id), read), **close)
+    return _line(read, _DOOR.earlier(host.storage.query_blind_reads(read.scope_id), read), **close)
 
 
 # --- the draw --------------------------------------------------------------------------------------------------
@@ -495,17 +473,6 @@ def _named_arm(arms: Sequence[CampaignArm], named: str, campaign_id: str) -> Cam
             remedy=f"name one of its arms by label or variant key: {[each.label for each in arms]}",
         )
     return arm
-
-
-def _runs(host: EvalHost, run_ids: Sequence[str], scope_id: str) -> list[EvalRun]:
-    """:raises NotFoundError: A run named is not stored."""
-    runs: list[EvalRun] = []
-    for run_id in dict.fromkeys(run_ids):
-        run = host.storage.load_eval_run(run_id, scope_id)
-        if run is None:
-            raise NotFoundError("run", run_id, remedy="runs_list names this scope's runs")
-        runs.append(run)
-    return runs
 
 
 class _Drawn(NamedTuple):
@@ -557,7 +524,7 @@ def _campaign_arms(
     results: list[EvalResult] = []
     runs_of: dict[str, list[str]] = {arm.variant_key: [] for arm, _ in chosen}
     label, run_ids = campaign_read_runs(campaign, aspect)
-    for run in _runs(host, run_ids, scope_id):
+    for run in named_runs(host, run_ids, scope_id):
         held = host.storage.query_eval_results_by_run(run.id, scope_id)
         holders = {arm.variant_key for arm, _ in chosen if any(r.variant_key in _arm_keys(arm) for r in held)}
         if len(holders) > 1:
@@ -594,7 +561,7 @@ def _run_arm(host: EvalHost, run_ids: Sequence[str], scope_id: str) -> tuple[lis
     :raises ValidationFailedError: Their results carry more than one variant key, or none.
     """
     results: list[EvalResult] = []
-    for run in _runs(host, run_ids, scope_id):
+    for run in named_runs(host, run_ids, scope_id):
         results.extend(host.storage.query_eval_results_by_run(run.id, scope_id))
     keys = sorted({result.variant_key for result in results})
     if len(keys) != 1:
@@ -671,7 +638,7 @@ def _criteria(
 def _seed(digest: str, arms: Sequence[BlindArm], earlier: int) -> int:
     """The seed of the next read over a population: its digest, its arms and how many were drawn over it before."""
     keys = "|".join(sorted(f"{arm.role}:{arm.key}" for arm in arms))
-    return int(hashlib.sha256(f"blind-read-seed|{digest}|{keys}|{earlier}".encode()).hexdigest()[:15], 16)
+    return read_seed("blind-read-seed", digest, keys, earlier=earlier)
 
 
 def blind_read_create(
@@ -789,7 +756,7 @@ def _asked(
         model, whose answers would repeat the judge and check nothing.
     """
     results = list({result.id: result for drawn in draws for result in _mine(drawn)}.values())
-    runs = _runs(host, [run_id for drawn in draws for arm in drawn.arms for run_id in arm.run_ids], scope_id)
+    runs = named_runs(host, [run_id for drawn in draws for arm in drawn.arms for run_id in arm.run_ids], scope_id)
     asked, of_units = _criteria(host, runs, results, scope_id, criteria, draws[0].one_template)
     if of_units and any(len(drawn.arms) > 1 for drawn in draws):
         raise ValidationFailedError(
@@ -867,7 +834,7 @@ def _draw_over(
             remedy="judge the runs on the criteria asked, or ask fewer criteria",
         )
     stored = host.storage.query_blind_reads(scope_id)
-    earlier = sum(1 for other in stored if _same_population(probe, other))
+    earlier = _DOOR.drawn_over(stored, probe)
     read = draw(_seed(probe.draw.population_digest, arms, earlier))
     if reviewer is not None:
         read = read.model_copy(update={"reviewer": reviewer})
@@ -888,7 +855,7 @@ def blind_read_sheet(host: EvalHost, read_id: str, scope_id: str, *, rater: str 
     :return: The sheet.
     :raises NotFoundError: No such read.
     """
-    read, _ = _loaded(host, read_id, scope_id)
+    read, _ = _DOOR.loaded(host, read_id, scope_id)
     return blind_sheet(read, rater=rater, label_keys=False)
 
 
@@ -1012,7 +979,7 @@ def _record_answer(
     """
 
     def apply(read: BlindRead) -> BlindRead:
-        _refuse_closed(read, "answer")
+        _DOOR.refuse_closed(read, "answer")
         try:
             answer = BlindAnswer(
                 item=item,
@@ -1036,7 +1003,7 @@ def _record_answer(
         ]
         return read.model_copy(update={"answers": [*kept, answer]})
 
-    return _rewrite(host, read_id, scope_id, apply)
+    return _DOOR.rewrite(host, read_id, scope_id, apply)
 
 
 # --- a sitting: one sheet over several reads -------------------------------------------------------------------
@@ -1059,7 +1026,7 @@ def _sat(host: EvalHost, read_ids: Sequence[str], scope_id: str) -> list[BlindRe
     :raises NotFoundError: A read named is not stored.
     :raises ValidationFailedError: The reads cannot be sat together (:func:`sitting_order`).
     """
-    reads = [_loaded(host, read_id, scope_id)[0] for read_id in read_ids]
+    reads = [_DOOR.loaded(host, read_id, scope_id)[0] for read_id in read_ids]
     try:
         sitting_order(reads)
     except ValueError as refused:
@@ -1297,24 +1264,6 @@ def _verdicts(read: BlindRead, labels: Mapping[str, str], reason: str) -> list[B
     return verdicts
 
 
-def _rewrite(host: EvalHost, read_id: str, scope_id: str, apply: _Apply) -> BlindRead:
-    """Read the read, apply ``apply`` and write it back conditionally, again on a lost race, a few times.
-
-    :raises ConflictError: Every attempt lost its race.
-    """
-    for attempt in range(_WRITE_ATTEMPTS):
-        read, etag = _loaded(host, read_id, scope_id)
-        changed = apply(read)
-        try:
-            host.storage.save_blind_read(changed, if_match=etag)
-        except ConflictError:
-            if attempt + 1 == _WRITE_ATTEMPTS:
-                raise
-            continue
-        return changed
-    raise AssertionError("unreachable: the last attempt returns or raises")
-
-
 # --- a model's reading -----------------------------------------------------------------------------------------
 
 
@@ -1376,7 +1325,7 @@ def keep_review(
                 details={"read_id": read_id},
                 remedy="have the read's declared reviewer read it (blind_read_review)",
             )
-        _refuse_closed(read, "model's answers")
+        _DOOR.refuse_closed(read, "model's answers")
         for answer in answers:
             check_answer(read, answer)
         given = {answer.item for answer in answers}
@@ -1388,7 +1337,7 @@ def keep_review(
         reviews = [*read.reviews, review] if at is None else [*read.reviews[:at], review, *read.reviews[at + 1 :]]
         return read.model_copy(update={"answers": [*kept, *answers], "reviews": reviews})
 
-    return _rewrite(host, read_id, scope_id, apply)
+    return _DOOR.rewrite(host, read_id, scope_id, apply)
 
 
 async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsStarted:
@@ -1412,18 +1361,14 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
     :raises StorageError: The job's record could not be written; nothing started, and the read is as it was.
     """
     eval_host = host.eval_host
-    read, _ = await run_blocking(eval_host.blocking_executor, _loaded, eval_host, read_id, scope_id)
-    _refuse_closed(read, "review")
+    read, _ = await run_blocking(eval_host.blocking_executor, _DOOR.loaded, eval_host, read_id, scope_id)
+    _DOOR.refuse_closed(read, "review")
     if read.reviewer is None:
         raise ValidationFailedError(
             f"blind read {read_id} declared no reviewer, and one is declared when a read is drawn, never after",
             remedy="draw a read with a reviewer (blind_read_create, reviewer)",
         )
-    if await job_under_way(host, read.review_job_id, scope_id):
-        raise ConflictError(
-            f"blind read {read_id}'s review is running as job {ACTION_JOB_PREFIX}{read.review_job_id}",
-            remedy="poll it (job_poll) and ask again once it ends",
-        )
+    await _DOOR.refuse_under_way(host, read)
     answered = {answer.item for answer in read.answers if answer.made_by == "model"}
     todo = {item.item for item in read.items} - answered
     if not todo:
@@ -1504,35 +1449,13 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
         discard=client.aclose,
     )
 
-    def claim(current: BlindRead) -> BlindRead:
-        _refuse_closed(current, "review")
-        if current.review_job_id != read.review_job_id:
-            raise ConflictError(
-                f"blind read {read_id}'s review was started by another call as this one was",
-                remedy="poll its job (blind_read_get names it) and ask again once it ends",
-            )
-        return current.model_copy(update={"review_job_id": work.record_id})
-
-    try:
-        await run_blocking(eval_host.blocking_executor, _rewrite, eval_host, read_id, scope_id, claim)
-    # prawduct:ok-broad-except — not handled: the admitted client is released, and what refused is re-raised
-    except BaseException:
-        await client.aclose()
-        raise
-
-    def release(current: BlindRead) -> BlindRead:
-        # The claim this call made, and no later one, goes back to the job before it.
-        if current.review_job_id != work.record_id:
-            return current
-        return current.model_copy(update={"review_job_id": read.review_job_id})
-
-    try:
-        return await start_job(host, AdmittedJob(work=work, kind="action", target_id=REVIEW_ACTION, label=label))
-    # prawduct:ok-broad-except — not handled: a job that did not start releases its claim, and what refused is re-raised
-    except BaseException:
-        # A read names the last job that ran, which job_poll can answer for, never one that did not start.
-        await run_blocking(eval_host.blocking_executor, _rewrite, eval_host, read_id, scope_id, release)
-        raise
+    return await _DOOR.start(
+        host,
+        read,
+        AdmittedJob(work=work, kind="action", target_id=REVIEW_ACTION, label=label),
+        client.aclose,
+        admits=lambda current: _DOOR.refuse_closed(current, "review"),
+    )
 
 
 # --- close, and reading back -----------------------------------------------------------------------------------
@@ -1639,7 +1562,7 @@ def blind_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
     :raises StorageError: The store refused a rating; the read is closed, the store's failure is the cause, and the
         remedy is to close it again, which writes the ratings still missing.
     """
-    read, etag = _loaded(host, read_id, scope_id)
+    read, etag = _DOOR.loaded(host, read_id, scope_id)
     ratings: list[_Rating]
     result_ids = list(dict.fromkeys(output.result_id for item in read.items for output in item.outputs))
     results = [
@@ -1685,7 +1608,7 @@ def blind_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
     if read.closed_at is not None and not written:
         if not not_written:
             # Every rating is stored: nothing is left to close.
-            _refuse_closed(read, "second close")
+            _DOOR.refuse_closed(read, "second close")
         refused_all = ConflictError(
             f"blind read {read_id} is closed, and none of the {len(not_written)} rating(s) it has not written can be: "
             + "; ".join(not_written),
@@ -1715,7 +1638,7 @@ def blind_read_get(host: EvalHost, read_id: str, scope_id: str) -> BlindReadLine
     :return: Its line.
     :raises NotFoundError: No such read.
     """
-    read, _ = _loaded(host, read_id, scope_id)
+    read, _ = _DOOR.loaded(host, read_id, scope_id)
     return _line_of(host, read)
 
 
@@ -1729,7 +1652,7 @@ def blind_reads_list(host: EvalHost, scope_id: str, *, campaign_id: str | None =
     """
     every = host.storage.query_blind_reads(scope_id)
     shown = [read for read in every if campaign_id is None or read.campaign_id == campaign_id]
-    return BlindReadListing(reads=[_line(read, _earlier(every, read)) for read in shown])
+    return BlindReadListing(reads=[_line(read, _DOOR.earlier(every, read)) for read in shown])
 
 
 __all__ = [

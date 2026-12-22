@@ -18,6 +18,7 @@ Pinned here, each as the refusal it is and not only as a happy path:
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field, replace
 
@@ -253,6 +254,18 @@ async def test_the_draw_takes_no_seed_and_a_second_draw_over_the_same_claims_tak
     assert len(first["arms"]) == 2, "one arm per variant key the graded cells carry"
     assert first["questions"] == ["true", "grounded", "is_claim"], "grounded asked where a ground step read claims"
     assert first["excluded"] == {"redefined": 2}, "the cells of another definition are left out, counted"
+
+
+async def test_a_stored_read_s_seed_is_reproduced_from_what_it_states() -> None:
+    """The recipe is a contract: a seed derived any other way could not draw a stored read's items again."""
+    host, fixture, _ = _world()
+    for expected_earlier in (0, 1):
+        line = await _drawn(host, fixture)
+        read = _stored(host, line["read_id"])
+        asked = "|".join(read.questions)
+        said = f"claim-read-seed|{read.draw.population_digest}|{read.draw.stratify_by}|{asked}|{line['earlier_reads']}"
+        assert line["earlier_reads"] == expected_earlier
+        assert read.draw.seed == int(hashlib.sha256(said.encode()).hexdigest()[:15], 16)
 
 
 async def test_a_campaign_read_names_one_aspect_and_draws_over_that_aspect_s_runs_alone() -> None:

@@ -28,6 +28,7 @@ Pinned here, each as the refusal it is and not only as a happy path:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from dataclasses import replace
 from typing import Any, Literal
@@ -261,6 +262,18 @@ async def test_the_draw_takes_no_seed_and_a_second_draw_over_the_same_outputs_ta
     assert one is not None and two is not None
     assert one.draw.population_digest == two.draw.population_digest
     assert [item.case_id for item in one.items] != [item.case_id for item in two.items]
+
+
+async def test_a_stored_read_s_seed_is_reproduced_from_what_it_states() -> None:
+    """The recipe is a contract: a seed derived any other way could not draw a stored read's order again."""
+    host, fixture, _ = _world()
+    for expected_earlier in (0, 1):
+        line = await _pair_read(host, fixture)
+        read, _ = _stored(host, line["read_id"])
+        arms = "|".join(sorted(f"{arm.role}:{arm.key}" for arm in read.arms))
+        said = f"blind-read-seed|{read.draw.population_digest}|{arms}|{line['earlier_reads']}"
+        assert line["earlier_reads"] == expected_earlier
+        assert read.draw.seed == int(hashlib.sha256(said.encode()).hexdigest()[:15], 16)
 
 
 async def test_an_exploratory_campaign_s_reference_is_what_a_pair_read_draws_a_candidate_against() -> None:
