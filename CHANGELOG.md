@@ -132,6 +132,26 @@ log: `braveapi (access denied)`; an entry with no reason names the engine alone.
 engines unresponsive, so this result set is narrower than the query: ..." instead of "searxng engines did not answer,
 ...". Hosts that match on the old wording must match on the new one; no code in this repo does.
 
+### backup: the globals dump connects to the dsn's own database
+
+**Fixed:** `PostgresDriver.dump_globals_argv` and `YugabyteDriver.dump_globals_argv` pass `--database=<the dsn's
+database>` to `pg_dumpall` / `ysql_dumpall`. Both tools ignore the database named in `--dbname` and connect to
+`postgres`, then `template1`, unless `--database` names one, so a backup role with no CONNECT on those two failed
+every `ClusterBackup.create_backup` at its first step ("User does not have CONNECT privilege"). The database is read
+from either dsn form libpq takes: a URI (its path, or a `dbname` query parameter) or `key=value` pairs. A dsn naming
+no database gets the argv it got before.
+
+**Added:** `make_temp_db_provisioner(..., template=None)`: a name makes the temp database `CREATE DATABASE ...
+TEMPLATE "<name>"`, for a restore role that may not CREATE EXTENSION and needs a template already holding them.
+`BackupConfig.excluded_databases` (default empty): databases a cluster backup leaves out by exact name, each logged
+at WARNING on every backup that leaves it out. A database the role cannot connect to is still recorded failed in
+the manifest unless it is named here; nothing is left out on its own.
+
+**Consumers:** nothing to change. A host whose backup role may connect only to its own databases now gets a
+backup: hand `create_backup` a dsn naming a database the role can connect to, and name in `excluded_databases`
+every other database it cannot, or each is recorded failed and the set is incomplete. A host whose restore role may
+not CREATE EXTENSION passes `template=` a database holding the extensions its dumps create.
+
 ## v0.100.1 -- 2026-12-20
 
 ### core: a recreate's key work runs on a thread

@@ -626,7 +626,15 @@ class ClusterBackup:
                 "cluster backup: skipping transient databases",
                 extra={"extra_data": {"skipped": transient}},
             )
-        skip = set(transient)
+        excluded = [name for name in named if name in self._config.excluded_databases]
+        if excluded:
+            # WARNING, not INFO: unlike a scratch, an excluded database is real data this set
+            # does not hold, and the operator who reads the log must see that it is missing.
+            log.warning(
+                "cluster backup: leaving out excluded databases",
+                extra={"extra_data": {"excluded": excluded}},
+            )
+        skip = set(transient) | set(excluded)
         return [name for name in named if name not in skip]
 
     async def _count_tables(self, conn: _Connection) -> tuple[TableCount, ...]:

@@ -114,6 +114,12 @@ class RestoreVerifier:
         return VerificationResult(key=key, ok=True, checks=checks, hook_ran=hook_ran)
 
 
+def _quote_identifier(name: str) -> str:
+    """``name`` as a double-quoted SQL identifier, an embedded double quote doubled."""
+    escaped = name.replace('"', '""')
+    return f'"{escaped}"'
+
+
 def _swap_database(dsn: str, database: str) -> str:
     parsed = urlparse(dsn)
     return urlunparse(parsed._replace(path=f"/{database}"))
@@ -124,14 +130,19 @@ def make_temp_db_provisioner(
     *,
     connect: Callable[[str], Awaitable[Any]],
     name_prefix: str = "verify_restore_",
+    template: str | None = None,
 ) -> TempDbProvisioner:
     """Build a provisioner that CREATEs a temp database and DROPs it on exit (asyncpg).
 
     :param admin_dsn: a dsn with rights to CREATE/DROP DATABASE (e.g. the maintenance db).
     :param connect: an async connect callable (``asyncpg.connect``); injected for testability.
     :param name_prefix: prefix for the generated temp database name.
+    :param template: the database to copy the temp one from (``CREATE DATABASE ... TEMPLATE``),
+        or None for the server's default. A restore role that may not CREATE EXTENSION needs a
+        template that already holds the extensions the dump creates.
     :return: a :data:`TempDbProvisioner`.
     """
+    from_template = "" if template is None else f" TEMPLATE {_quote_identifier(template)}"
 
     @asynccontextmanager
     async def provision() -> AsyncIterator[str]:
@@ -142,7 +153,7 @@ def make_temp_db_provisioner(
         database = f"{name_prefix}{uuid7().hex[-12:]}"
         admin = await connect(admin_dsn)
         try:
-            await admin.execute(f'CREATE DATABASE "{database}"')
+            await admin.execute(f'CREATE DATABASE "{database}"{from_template}')
         finally:
             await admin.close()
         try:

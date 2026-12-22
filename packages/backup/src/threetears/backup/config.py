@@ -43,6 +43,10 @@ class BackupConfig:
         targets rather than data. A backup that dumps one is backing up a copy of another
         database it already dumped, and paying for it twice; the defaults are the prefixes this
         package and its callers generate.
+    :param excluded_databases: databases left out of a cluster backup BY NAME, exactly as named
+        (default none). For a database the backup role deliberately may not connect to; each one
+        left out is logged at WARNING on every backup, because a set missing a database that is
+        still live is not a backup of it.
     :param dump_concurrent_ddl_retries: how many more times one database's dump is taken when the
         dump tool failed because DDL changed the catalog under it (>= 0; 0 never retries).
     :param dump_concurrent_ddl_retry_delay_seconds: pause before the first such retry, doubled
@@ -77,6 +81,10 @@ class BackupConfig:
     #: the set already contains, and dumping it back into the same set doubles
     #: the storage to preserve nothing.
     transient_database_prefixes: tuple[str, ...] = ("scratch_", "verify_restore_")
+    #: Never filled in automatically. A database the role cannot connect to fails its own dump and
+    #: is recorded failed in the manifest, which is the honest outcome; leaving one out is a choice
+    #: somebody makes and names here, and the backup logs it every time it acts on it.
+    excluded_databases: tuple[str, ...] = ()
     #: A dump reads the catalog's list of objects, then asks the server about each one, and DDL
     #: running in the same database between the two -- an agent schema being created on a cold
     #: start, found live -- fails it with "schema with OID N does not exist". Only that database's
