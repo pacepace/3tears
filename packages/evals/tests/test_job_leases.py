@@ -60,6 +60,7 @@ from threetears.evals.kernel.job_leases import request_job_cancel
 from threetears.evals.kernel.job_leases import require_held
 from threetears.evals.kernel.job_leases import settle_job_record
 from threetears.evals.kernel import job_leases
+from threetears.evals.actions.render import render_job_status
 from threetears.evals.ops import OpsHost, analyses_list, job_cancel, job_poll, run_job_id, run_launch
 from threetears.evals.ops import LaunchArguments, SweepArguments, sweep_launch
 from threetears.evals.ops.jobs import generation_key
@@ -218,18 +219,25 @@ async def test_a_run_another_process_runs_is_cancelled_from_there_with_its_reaso
     elsewhere = other_process(holder.host)
     run_id = await _running_run(holder.host)
 
-    assert (await job_poll(elsewhere, run_job_id(run_id), TOYHOST_SCOPE)).state == "running"
+    before = await job_poll(elsewhere, run_job_id(run_id), TOYHOST_SCOPE)
+    assert before.state == "running" and "cancel_requested_at" not in before.model_dump(), "no cancel was asked"
     # The first cancel, heard at the holder's next renewal, lets the cells in flight finish: held, they keep the run
     # running. The second, a later request on the record, is heard too and cuts them.
     await job_cancel(elsewhere, run_job_id(run_id), TOYHOST_SCOPE, reason="wrong template")
     await renewed_at(clock, _HOST_EVERY_S)
     assert holder.host.launch.job_leases.delivered(run_id) is not None, "the holder heard it"
-    assert (await job_poll(elsewhere, run_job_id(run_id), TOYHOST_SCOPE)).state == "running", "the first drains"
+    draining = await job_poll(elsewhere, run_job_id(run_id), TOYHOST_SCOPE)
+    assert (draining.state, draining.cancel_requested_at) == ("running", T0.isoformat()), (
+        "the first drains, and says so"
+    )
+    assert f"cancel asked: {T0.isoformat()}, still stopping" in render_job_status(draining).splitlines()
     await job_cancel(elsewhere, run_job_id(run_id), TOYHOST_SCOPE, reason="wrong template")
     clock.advance_to(2 * _HOST_EVERY_S)
     ended = await settled(elsewhere, run_job_id(run_id))
 
     assert (ended.state, ended.status) == ("cancelled", "cancelled")
+    assert ended.cancel_requested_at == (T0 + timedelta(seconds=_HOST_EVERY_S)).isoformat(), "the latest request's"
+    assert "cancel asked" not in render_job_status(ended)
     assert ended.detail is not None and "wrong template" in ended.detail
     assert off_loop(_run, holder.host, run_id).lost is None
 
