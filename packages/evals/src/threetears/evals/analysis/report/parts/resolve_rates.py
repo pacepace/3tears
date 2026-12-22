@@ -118,6 +118,7 @@ from threetears.evals.analysis.report.parts.words import (
 )
 from threetears.evals.analysis.report.gates import gate_check
 from threetears.evals.analysis.report_input import BarRead, FloorRead, ScoreboardRow, Stat, Stratum, Task
+from threetears.evals.analysis.report_margins import higher_is_better
 from threetears.evals.analysis.style import humanize
 
 __all__ = ["RESOLVERS"]

@@ -830,13 +830,12 @@ def _ranged(context: ChartContext) -> bool:
     input holds one for a change it lists. A change with none then has a dash, never the stricter interval under the
     same head."""
     read = query_aspect(context.query.aspect, context.report_input)
-    lucks = [
-        contrast_luck(context.report_input, row.item)
-        if isinstance(row.item, Contrast)
-        else reading_luck(context.report_input, read.id, row.item)
-        for row in context.rows()
-        if isinstance(row.item, Contrast) or (isinstance(row.item, Reading) and read is not None)
-    ]
+    lucks: list[ChangeLuck | None] = []
+    for row in context.rows():
+        if isinstance(row.item, Contrast):
+            lucks.append(contrast_luck(context.report_input, row.item))
+        elif isinstance(row.item, Reading) and read is not None:
+            lucks.append(reading_luck(context.report_input, read.id, row.item))
     return any(luck is not None and luck.range is not None for luck in lucks)
 
 
