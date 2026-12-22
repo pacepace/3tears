@@ -32,7 +32,7 @@ last_validated: 2026-12-22
   code Discodon is rewriting. Each issue's own "Done when" is the acceptance; the chunk lines below add only what triage
   found that the issue does not say.
 - **Must hold:** no claim or rubric fingerprint moves for a criterion that opts into nothing. No evidence cut or stamp
-  moves. No file in Discodon's report-branch diff is edited, except `quick/blind.py` if Discodon agrees (chunk 07).
+  moves. No file in Discodon's report-branch diff is edited, except `quick/blind.py`, which Discodon agreed to (chunk 07).
 - **Inferred, not ruled:** #1447 is left alone once the maintainer has moved it (888066a37); this work reaches develop in a
   later pull request. #1485 part 2 raises `ConflictError` where a write was silently lost.
 - **Level:** High for chunks 04 to 14, each of which has an issue with a stated end. Medium for chunk 15 (#1522): exact
@@ -64,7 +64,9 @@ Builder: integrator.
 ### Chunk 03: the certificate can be trusted, then one certification covers everything
 #1576 (`packages/evals/scripts/certify_stats.py`: an assertion failure that passes on retry is refused; what is hashed is
 what was sent). #1561 (each coin drawn from its own seed; the exact check in place of the count bound). #1604
-(`GradedClaim.web_cut`). Then tell Discodon the tree is ready, so its certification can cover both. Delegate: Opus.
+(`GradedClaim.web_cut`). Chunks 01-03 then go to evals/main on their own, ahead of the rest,
+and Discodon is told: it merges evals/main into its report branch and certifies once for both (agreed 2026-12-22; it
+expects to be ready 2026-12-23 and asks before going first). Delegate: Opus.
 
 ### Chunk 04: an estimate says what the launch will do
 #1621, #1620, #1615 (three sites, the single-run resume included), #1622, #1617, #1413, then #1411. A parity test over
@@ -73,7 +75,8 @@ every `LaunchArguments` field, so the next one cannot be dropped. Files: `ops/le
 
 ### Chunk 05: definitions, seeds and resets
 #1627 first (one shared "edited" helper, read from the run's own digest), then #1223 (a template no run has used may
-still be edited), #1359, #1358, #1299, #1176. Files: `run/definition_drift.py`, `run/definition_seed.py`,
+still be edited; presentation fields, `goal_check_names` and `stratum_names`, stay editable in place on any template,
+since a host's boot seed fills them), #1359, #1358, #1299, #1176. Files: `run/definition_drift.py`, `run/definition_seed.py`,
 `run/definition_digests.py`, `run/authoring.py`, `run/rejudge.py`, `analysis/judge_profiles.py`. Delegate: Opus. Batch A.
 
 ### Chunk 06: two processes writing one campaign keep both writes
@@ -82,8 +85,9 @@ still be edited), #1359, #1358, #1299, #1176. Files: `run/definition_drift.py`, 
 Delegate: Opus. Batch A.
 
 ### Chunk 07: blind reads keep what was paid for
-#1590 and #1573 (the `quick/blind.py` items only with Discodon's agreement), #1484, #1234, #1233, #1235. `blind_reads_list`
-becomes paged. Seeds stay byte-identical. Files: `ops/blind_reads.py`, `ops/claim_reads.py`, `run/blind_review.py`,
+#1590 and #1573 (`quick/blind.py` included: Discodon agreed 2026-12-22; on a conflict keep both edits), #1484, #1234, #1233, #1235. `blind_reads_list`
+becomes paged; the storage call `query_blind_reads(scope_id)` keeps returning every read, because Discodon's label page
+reads it. Seeds stay byte-identical. Files: `ops/blind_reads.py`, `ops/claim_reads.py`, `run/blind_review.py`,
 `run/ratings.py`, `schema/blind_read.py`, `actions/blind_reads.py`, `testing/recorded_web_search.py`. Delegate: Opus. Batch A.
 
 ### Chunk 08: declarations that refuse the right things
@@ -137,6 +141,9 @@ Sent to Discodon before the wave merges, and again with the final wording.
 | 09 | `job_poll` lists why a report was refused |
 | 03, 04, 07, 09, 10 | New optional stored fields |
 | None | Fingerprints, evidence cut, stamps |
+
+Discodon answered on 2026-12-22, from a grep of its code and tests: no objection to any row, with the two limits now in
+chunks 05 and 07. It checks the measure-name refusal for real when it moves its pin.
 
 ## Done when
 
