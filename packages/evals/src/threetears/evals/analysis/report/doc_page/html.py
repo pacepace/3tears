@@ -42,6 +42,7 @@ the server as inline SVG.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import replace
 
@@ -62,6 +63,7 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocPage,
     DocTerm,
     caveat_parts,
+    caveats_said,
     caveats_line,
     draft_line,
     masthead_parts,
@@ -79,7 +81,6 @@ from threetears.evals.analysis.report.doc_page.words import (
     METHOD_TITLE,
     NEXT_TITLE,
     OMITTED_TITLE,
-    SO_HEADER,
 )
 from threetears.evals.analysis.report.html_parts import (
     KIT_JS,
@@ -93,7 +94,7 @@ from threetears.evals.analysis.report.html_parts import (
     one_line,
     page_head,
 )
-from threetears.evals.analysis.report.luck_words import LUCK_HEADER
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER, SO_HEADER
 from threetears.evals.analysis.report.parts.appendix_words import (
     CHECKS_SAID,
     FINDINGS_SAID,
@@ -165,9 +166,9 @@ def _luck(said: str) -> str:
 def _verdict(row: DocCompareRow) -> str:
     """What the gap comes to, the arm it opens on set apart as :func:`_luck`'s words are: its row or its column names
     it already."""
-    if not row.so.startswith(f"{row.arm} "):
-        return _said(row.so)
-    return f'<span class="said">{_said(row.arm)} </span>{escape(row.so.removeprefix(f"{row.arm} "))}'
+    named = f"{row.arm} "
+    said = _TOGETHER.sub(lambda aside: aside.group().replace(" ", "\N{NO-BREAK SPACE}"), row.so.removeprefix(named))
+    return (f'<span class="said">{_said(row.arm)} </span>' if row.so.startswith(named) else "") + escape(said)
 
 
 def _compare_row(row: DocCompareRow, compare: DocCompare) -> str:
@@ -181,14 +182,21 @@ def _compare_row(row: DocCompareRow, compare: DocCompare) -> str:
     )
 
 
-#: The longest name whose column a phone still has room for beside the verdict.
+#: A range or a tag in a verdict's parentheses, which a line break never splits.
+_TOGETHER = re.compile(r"\([^()]*\)")
+
+#: The longest name whose column a phone still has room for beside the verdict, and the longest verdict, less the arm it
+#: names, that it sets in two lines there.
 _NARROW_NAME = 8
+_NARROW_VERDICT = 24
 
 
 def _stacks(compare: DocCompare) -> bool:
     """Whether a phone sets each row as two lines, its aspect and verdict then its figures: where a name over a column, or
-    an arm named in each row, would push the verdict past the edge."""
-    return compare.several or max(len(compare.control), len(compare.arm)) > _NARROW_NAME
+    an arm named in each row, would push the verdict past the edge, or a long verdict would stand in a tall thin column."""
+    verdicts = [len(row.so.removeprefix(f"{row.arm} ")) for group in compare.groups for row in group.rows]
+    named = max(len(compare.control), len(compare.arm))
+    return compare.several or named > _NARROW_NAME or max(verdicts, default=0) > _NARROW_VERDICT
 
 
 def _compare(compare: DocCompare) -> str:
@@ -214,7 +222,7 @@ def _compare(compare: DocCompare) -> str:
         + "</tbody>"
         for group in compare.groups
     )
-    reading = f'<p class="how">{_said(" ".join(compare.notes))}</p>' if compare.notes else ""
+    reading = "".join(f'<p class="how">{_said(note)}</p>' for note in compare.notes)
     return (
         f'<div class="versus{" stacks" if _stacks(compare) else ""}" data-part="compare"><div class="tbl"><table><thead><tr>{"".join(heads)}</tr></thead>'
         f"{bodies}</table></div>{reading}</div>"
@@ -234,7 +242,7 @@ def _confidence(confidence: DocConfidence) -> str:
     the entries above them are, and every other in one closed fold on the same line under their count; nothing where
     there is none of it."""
     parts = [f'<p class="how-sure">{escape(confidence.sure)}</p>'] if confidence.sure else []
-    said = " ".join(_caveat_said(line) for line in confidence.leads)
+    said = _prose(caveats_said(confidence))
     lead = f'<p dir="auto"><b>{escape(BEFORE_RELYING)}:</b> {said}</p>' if said else ""
     fold = ""
     if confidence.rest:

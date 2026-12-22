@@ -18,8 +18,6 @@ __all__ = [
     "BEFORE_RELYING",
     "CAVEAT_LABELS",
     "CAVEATS_TEMPLATE",
-    "CAVEAT_REPEATED",
-    "CAVEAT_REPEATED_ON",
     "CHECKED_MARK",
     "CLAIM_WORD",
     "CODE_CONDITIONS",
@@ -44,6 +42,8 @@ __all__ = [
     "METHOD_TITLE",
     "NEXT_TITLE",
     "NOT_READ",
+    "LUCK_WITHHELD_ON",
+    "MANY_ARMS",
     "NOT_COMPARED",
     "NOT_READ_ON",
     "NO_SIGN_ON",
@@ -61,9 +61,9 @@ __all__ = [
     "SMALLER_CAVEATS",
     "SMALL_COUNTS",
     "SURE_SAID",
-    "SO_HEADER",
     "TANGLED",
     "TANGLED_ALONE",
+    "SHORT_RUNS",
     "TANGLED_NOWHERE",
     "UNRESOLVED",
 ]
@@ -95,9 +95,6 @@ COMPARE_CANDIDATE: Final = "Candidate"
 #: The comparison table's head over its aspects, for a reader who hears the table (the measure's name heads the rows).
 COMPARE_PLACE: Final = "Aspect"
 
-#: The head of the comparison table's last column: what the gap comes to.
-SO_HEADER: Final = "So"
-
 #: What a comparison cell says for an arm that ran on the aspect and holds no figure on the measure.
 NOT_READ: Final = "not read"
 
@@ -116,12 +113,17 @@ ENGINE_VERDICTS: Final[dict[str, str]] = {
 #: The rows of a long table that show no sign of a difference, in one line.
 NO_SIGN_ON: Final = "No sign of a difference on {places}."
 
-#: Under the table: what a trial has to do to pass, how many each rate is over, how far one version run twice read apart,
-#: and the aspects a measure was not read on.
-PASS_SAID: Final = "A trial passes when it meets every check{where}."
-TRIALS_SAID: Final = "{count} trials per version{where}."
-SCALE_SAID: Final = "For scale: {version} run twice differed by {amounts}."
+#: Under the table: how many trials each rate is over and what one has to do to pass, how far one version run twice read apart,
+#: and the aspects a measure was not read on, or luck was withheld on.
+PASS_SAID: Final = "A trial passes when it meets every check."
+TRIALS_SAID: Final[dict[str, str]] = {
+    "ruled": "Each rate is over {count} trials; a pass meets every check.",
+    "counted": "Each rate is over {count} trials.",
+}
+SCALE_SAID: Final = "For scale: {version} run twice differed by {amounts}{on}."
+SCALE_ON: Final = " on {measure}"
 ONE_VERSION: Final = "one version"
+LUCK_WITHHELD_ON: Final = "Luck is not measured on {places}: the two ran different numbers of repeats."
 NOT_READ_ON: Final = "{measure} was not read on {places}."
 
 #: What page one's caveats open on.
@@ -157,23 +159,23 @@ CONFIDENCE_SAID: Final[dict[str, str]] = {
 
 #: The sentence of each caveat code assigns, by its kind: the fact alone, with no full stop
 #: (:func:`~threetears.evals.analysis.report.call.every_caveat`). ``{name}`` is what the id names, as a reader is
-#: shown it (an aspect's or criterion's reader name, a setting in words), never the id. A kind not listed here is
-#: labelled by its kind in words.
+#: shown it (an aspect's or criterion's reader name, a setting in words), never the id; ``{arms}`` the arms it is about,
+#: and ``{s}`` their verb's ending. A kind not listed here is labelled by its kind in words.
 CAVEAT_LABELS: Final[dict[str, str]] = {
-    "aa_check": "The A/A check does not show the test setup level",
+    "aa_check": "One version run twice did not come out even",
     "judge_uncalibrated": "No person has checked the judge's scoring yet",
     "confound": "{name} also differed between the arms",
     "apparatus": "{name} may have differed between the arms",
-    "short_run": "A run fell short of its usable measurements",
-    "unsettled": "Left unsettled past its margin on {name}",
+    "short_run": "a run{arms} lost part of its measurements",
+    "unsettled": "On {name}, a loss bigger than the declared margin is not ruled out",
     "latency": "Latency is not compared",
     "unreported": "Recorded but not reported: {name}",
     "judge_unstated": "Nothing says which judge scored some of these figures",
     "judge_partly_uncalibrated": "No person has checked some of the judges' scoring yet",
     "no_control": "No arm is the control",
     "nothing_declared": "Nothing declares what is good enough",
-    "point_estimate": "{name} is cleared on a point estimate",
-    "borderline": "{name} is cleared on a borderline reading",
+    "point_estimate": "{arms} clear{s} the line for “{name}”, but nothing measured how firmly",
+    "borderline": "{arms} clear{s} the line for “{name}” by less than this run can measure",
     "best_of_n": "The pick is the best of several candidates",
     "claims_lost": "Some cells lost their {name} claim readings",
     "claims_pending": "Some {name} claim readings are not yet known",
@@ -185,6 +187,9 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
     "claims_web_replayed": "Some {name} web checks read a recording",
     "claims_maps_dropped": "Some {name} cells were stored without their text maps, which did not fit",
 }
+
+#: Several runs that fell short, as one sentence.
+SHORT_RUNS: Final = "{count} runs{arms} lost part of their measurements"
 
 #: The choices made after the results were in, as one sentence: how many, then each in plain words with the aspects it was
 #: late on (``what to compare against (character, arrival)``).
@@ -205,6 +210,9 @@ LATE_CHOICES: Final[dict[str, str]] = {
     "gate": "the line an option must pass",
     "guardrail": "what must not get worse",
 }
+
+#: The arms a line is about, where naming each would be a list no reader finishes.
+MANY_ARMS: Final = "{count} options"
 
 #: A small count as a sentence says it.
 SMALL_COUNTS: Final[dict[int, str]] = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
@@ -239,13 +247,6 @@ TANGLED_NOWHERE: Final = "{settings} differed between the arms, and nothing else
 #: The caveats a claim or a Method item names, by their labels, as the line beside it says them: each distinct label
 #: once.
 CAVEATS_TEMPLATE = "Caveats: {labels}."
-
-#: A label several of the caveats beside one claim or Method item share (two runs of one arm short of their usable
-#: measurements): said once, with how many caveats carry it, as a count in words, and the arms their records name.
-CAVEAT_REPEATED_ON = "{label} — {count} of them, on {arms}"
-
-#: The same, where no record among them names an arm.
-CAVEAT_REPEATED = "{label} — {count} of them"
 
 #: How a checked caveat's line is marked in Markdown and the page text: code's, not a caveat left open.
 CHECKED_MARK = "(checked)"

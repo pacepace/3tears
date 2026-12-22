@@ -79,8 +79,6 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocTerm,
 )
 from threetears.evals.analysis.report.doc_page.words import (
-    CAVEAT_REPEATED,
-    CAVEAT_REPEATED_ON,
     CLAIM_WORD,
     CONFIDENCE_SAID,
     DEGRADED_BLOCK,
@@ -94,8 +92,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     SURE_SAID,
     UNRESOLVED,
 )
-from threetears.evals.analysis.report.keys.figure import Figure
-from threetears.evals.analysis.report.keys.names import input_check_name, prose_arm_names
+from threetears.evals.analysis.report.keys.names import input_check_name
 from threetears.evals.analysis.report.keys.resolve import format_figure, is_figure_key, render, resolve
 from threetears.evals.analysis.report.md_parts import one_line
 from threetears.evals.analysis.report.unit_once import interval_beside
@@ -113,9 +110,11 @@ from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.parts.words import REFERENCE_TEMPLATE, explains_strict_intervals
 from threetears.evals.analysis.report.call import (
     Caveat,
+    CaveatTouch,
     ImpliedCaveat,
     Materiality,
     caveat_materiality,
+    caveat_touches,
     every_caveat,
 )
 from threetears.evals.analysis.report_input import ReportInput
@@ -293,6 +292,7 @@ class _Labels:
     reader: _Reader
     look: PageLook
     code: Mapping[str, Caveat | ImpliedCaveat]
+    touches: Mapping[str, CaveatTouch]
     declared: Mapping[str, str]
 
     def label(self, caveat_id: str, path: str) -> str:
@@ -311,45 +311,27 @@ class _Labels:
         return self.reader.written(own, path) if own is not None else UNRESOLVED
 
     def landed(self, caveat_ids: Sequence[str], path: str, *, printed: str = "") -> list[str]:
-        """The labels of the caveats a claim or a Method item names, in its order, each distinct label once.
+        """The labels of the caveats a claim or a Method item names, in its order, those of one cause in one label, as
+        page one says them (:func:`~threetears.evals.analysis.report.call.caveat_touches`), and each label once.
 
-        A label several of them share (two short runs, which code labels alike) is said once, with how many carry it
-        and what tells them apart where their records say it: the arms they name, as the page writes each arm. A
-        caveat whose own words the item's text prints by its key (``printed``: ``{caveats.latency}``) is read, so a
+        A caveat whose own words the item's text prints by its key (``printed``: ``{caveats.latency}``) is read, so a
         caveat neither code's nor the analyst's is still refused, and not labelled again beside the words that say it.
         """
         said = set(_CAVEAT_KEY.findall(printed))
-        shared: dict[str, list[str]] = {}
+        causes: dict[str, list[str]] = {}
+        labels: dict[str, str] = {}
         for index, caveat_id in enumerate(caveat_ids):
-            label = self.label(caveat_id, f"{path}[{index}]")
+            labels[caveat_id] = self.label(caveat_id, f"{path}[{index}]")
             if caveat_id not in said:
-                shared.setdefault(label, []).append(caveat_id)
-        return [self._said(label, held) for label, held in shared.items()]
+                touch = self.touches.get(caveat_id)
+                causes.setdefault(touch.cause if touch is not None else caveat_id, []).append(caveat_id)
+        return list(dict.fromkeys(self._of_one_cause(held, labels) for held in causes.values()))
 
-    def _said(self, label: str, caveat_ids: Sequence[str]) -> str:
-        if len(caveat_ids) == 1:
-            return label
-        named = [arm for caveat_id in caveat_ids for arm in self._arms_named(caveat_id)]
-        names = prose_arm_names(self.reader.report_input, self.reader.arm_names)
-        arms = [names[arm] for arm in dict.fromkeys(named) if arm in names]
-        count = format_figure(
-            Figure(path="count", kind="number", value=float(len(caveat_ids)), scale="count"),
-            ("words",),
-            forms=self.reader.forms,
-        )
-        if not arms:
-            return CAVEAT_REPEATED.format(label=label, count=count)
-        return CAVEAT_REPEATED_ON.format(label=label, count=count, arms=", ".join(arms))
-
-    def _arms_named(self, caveat_id: str) -> list[str]:
-        """The arms a code caveat's own record names: a short run's arm, an implied caveat's arms; none otherwise."""
-        assigned = self.code.get(caveat_id)
-        if isinstance(assigned, ImpliedCaveat):
-            return list(assigned.arms)
-        if assigned is not None and assigned.kind == "short_run":
-            runs = self.reader.report_input.caveats.short_runs
-            return [run.arm for run in runs if f"short_run:{run.run}" == caveat_id and run.arm is not None]
-        return []
+    def _of_one_cause(self, caveat_ids: Sequence[str], labels: Mapping[str, str]) -> str:
+        distinct = list(dict.fromkeys(caveat_ids))
+        if len(distinct) == 1:
+            return labels[distinct[0]]
+        return caveat_label([self.code[one] for one in distinct], self.reader.report_input, self.look)
 
 
 def _labels(doc: ReportDoc, reader: _Reader, look: PageLook) -> _Labels:
@@ -357,6 +339,7 @@ def _labels(doc: ReportDoc, reader: _Reader, look: PageLook) -> _Labels:
         reader=reader,
         look=look,
         code={caveat.id: caveat for caveat in every_caveat(reader.report_input)},
+        touches=caveat_touches(reader.report_input),
         declared={caveat.id: caveat.label for caveat in doc.confidence.caveats if caveat.label is not None},
     )
 

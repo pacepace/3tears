@@ -196,7 +196,7 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
     if page.compare is not None:
         yield [
             *pipe_table(*compare_rows(page.compare)),
-            *([" ".join(page.compare.notes)] if page.compare.notes else []),
+            *page.compare.notes,
         ]
     if page.also_tested:
         yield [one_line(page.also_tested)]
