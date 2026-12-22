@@ -8,8 +8,9 @@ first, and a unit every value of a group shares is said once, beside the group's
 
 **What a row never invents.** An arm, or the control, that did not run on the aspect says so and has no verdict. A gap
 with no luck figure (the arms were not paired case by case) says the figure was not measured and gives no verdict. An
-aspect the measure was not read on for either arm has no row. A direction is the measure's own better way; one with
-none says higher or lower.
+aspect the measure was not read on for either arm has no row. What a gap comes to is said by the one owner of those
+words (:mod:`~threetears.evals.analysis.report.keys.luck`), so the table, a chart and the appendix never say one gap two
+ways.
 
 Each value is spelled by the page's forms, as every other table of the page spells it.
 """
@@ -28,13 +29,13 @@ from threetears.evals.analysis.report.doc_page.words import (
     PASS_RATE_NAME,
 )
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.keys.luck import contrast_luck
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure
 from threetears.evals.analysis.report.luck_words import (
     HOW_TO_READ_LUCK,
     LUCK_UNKNOWN,
     luck_band,
     luck_said,
-    luck_verdict,
 )
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.parts.tables import pass_rate_cell
@@ -85,14 +86,6 @@ def _value(report_input: ReportInput, aspect: str | None, arm: str, measure: str
     return format_figure(figure, forms=forms) if figure is not None else None
 
 
-def _better(report_input: ReportInput, measure: str) -> bool | None:
-    """Whether a higher figure is the better one: a pass rate's and a judged score's is, a measure's as it declares."""
-    if measure == TRIAL_PASS_NAME or measure in report_input.judged:
-        return True
-    held = report_input.measures.get(measure)
-    return held.higher_is_better if held is not None else None
-
-
 def _ran(report_input: ReportInput, aspect: str | None, arm: str) -> bool:
     board = aspect_board(report_input, aspect)
     return not board or arm in board
@@ -121,11 +114,9 @@ def _row(
     strength: Literal["clear", "likely", "chance", "none"] = "none"
     if None not in values.values():
         luck = LUCK_UNKNOWN
-        if contrast is not None and contrast.luck is not None and contrast.delta is not None:
-            higher, up = _better(report_input, measure), contrast.delta > 0
-            luck = luck_said(contrast.luck)
-            so = luck_verdict(contrast.luck, name, better=None if higher is None else up is higher, up=up)
-            strength = luck_band(contrast.luck)
+        read = contrast_luck(report_input, contrast) if contrast is not None else None
+        if read is not None:
+            luck, so, strength = luck_said(read.luck), read.verdict(name), luck_band(read.luck)
     return DocCompareRow(
         aspect=label_case(place_name),
         arm=name,

@@ -126,6 +126,7 @@ __all__ = [
     "NO_LUCK_NOTE",
     "STRICTER_TEST",
     "STRICT_INTERVAL_NOTE",
+    "explains_strict_intervals",
     "change_words",
     "luck_status",
     "reading_words",
@@ -558,6 +559,22 @@ STRICT_INTERVAL_NOTE = (
 EVERY_COMPARISON = "allow for every comparison made"
 STRICTER_TEST = "come from a stricter test"
 INTERVAL_MARKS: dict[str, str] = {"chart": "lines", "table": "intervals"}
+
+
+def explains_strict_intervals(note: str) -> bool:
+    """Whether a caption is the one saying what a strict interval beside a luck figure is read for
+    (:data:`STRICT_INTERVAL_NOTE`, however filled): it explains the page's marks, not one chart's figures, so a page
+    says it once.
+
+    :param note: A caption.
+    :return: Whether it is that one.
+    """
+    return note in {
+        STRICT_INTERVAL_NOTE.format(marks=marks, why=why)
+        for marks in INTERVAL_MARKS.values()
+        for why in (EVERY_COMPARISON, STRICTER_TEST)
+    }
+
 
 #: A change with its luck's short tag, as a narrow chart's row ends.
 LUCK_TAGGED = "{change} ({tag})"

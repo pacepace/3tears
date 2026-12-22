@@ -144,6 +144,8 @@ code,.mono{font-family:var(--f-mono)}
 .before li.checked{color:var(--muted)}
 .before li.checked::before{content:"✓  "}
 section>header .body{color:var(--ink-2)}
+.evidence{display:grid;gap:.4rem;min-width:0}
+.evidence .title{font-size:var(--t-sm);font-weight:600;color:var(--ink);max-width:var(--col)}
 [data-part="claim"] .cap{font-size:var(--t-sm);color:var(--ink-2)}
 [data-part="claim"]>header .cap{color:var(--muted)}
 /* a phone keeps the table's five columns, so its last, what each gap comes to, is never past the edge: figures a step
@@ -155,6 +157,7 @@ section>header .body{color:var(--ink-2)}
   .versus .tbl :is(thead th,tr.of th){font-size:var(--t-xs)}
   .versus tbody th span:not(.id){display:block;margin-left:0}
   .versus .tbl .so{min-width:4.6rem}
+  .versus:not(.several) .tbl .so{min-width:6.2rem}
   .versus td>.said{display:none}
   .versus .tbl .id{white-space:normal}
 }

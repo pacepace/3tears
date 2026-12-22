@@ -67,7 +67,7 @@ WITHIN_MARGIN: Final = "within the margin"
 
 #: The one line that explains the figure and its bands, near the top of a page, once.
 HOW_TO_READ_LUCK: Final = (
-    "How to read this: “luck” is how often two identical arms would differ this much. Under 1% is clear, 1–10% is "
+    "How to read this: “luck” is how often two identical versions would differ this much. Under 1% is clear, 1–10% is "
     "likely, and over 10% could easily be chance. With many comparisons, a few will look unlikely by luck alone."
 )
 
@@ -119,19 +119,24 @@ def luck_said(luck: float) -> str:
     return "almost always" if luck >= _ALWAYS else f"{luck_share(luck)} of the time"
 
 
-def luck_verdict(luck: float, arm: str, *, better: bool | None, up: bool) -> str:
+def luck_verdict(luck: float, arm: str, *, better: bool | None, up: bool, spend: bool = False) -> str:
     """What a gap comes to for one arm, in a cell: its direction, as strongly as its luck supports.
 
     :param luck: The share, 0 to 1.
     :param arm: The arm compared, as the reader knows it; empty where the row or the sentence names it already.
     :param better: Whether the gap is in the arm's favour; None where the measure has no better direction.
     :param up: Whether the arm reads higher than the control, which says the direction where ``better`` is None.
+    :param spend: Whether the measure is money spent, whose direction is said as what it is, ``costs more``: "worse" on
+        a row of dollars reads as a judgment of the arm.
     :return: ``1214 clearly worse``, ``1214 likely worse``, ``1214 maybe better``, or ``no sign of a difference``;
-        ``likely worse`` with no arm.
+        ``likely worse`` with no arm; ``1214 clearly costs more`` for money spent.
     """
     if luck >= _NO_SIGN:
         return "no sign of a difference"
-    way = ("higher" if up else "lower") if better is None else ("better" if better else "worse")
+    if spend:
+        way = "costs more" if up else "costs less"
+    else:
+        way = ("higher" if up else "lower") if better is None else ("better" if better else "worse")
     strength: dict[LuckBand, str] = {"clear": "clearly", "likely": "likely", "chance": "maybe"}
     return f"{arm} {strength[luck_band(luck)]} {way}".lstrip()
 

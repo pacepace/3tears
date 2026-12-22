@@ -137,12 +137,12 @@ def _caveat(line: DocCaveatLine) -> str:
 
 def _evidence(evidence: DocEvidence, *, editor: bool) -> list[str]:
     lines = [_fixed(evidence)] if editor else []
+    lines.append(one_line(evidence.caption))
     if evidence.chart is not None and (editor or not _cards(evidence)):
         lines += _table(evidence.chart.chart)
         lines += evidence.chart.notes
         if not editor:
             lines += _drawn_text(evidence.chart.chart)
-    lines.append(one_line(evidence.caption))
     if evidence.degraded:
         lines.append(evidence.degraded)
     return lines

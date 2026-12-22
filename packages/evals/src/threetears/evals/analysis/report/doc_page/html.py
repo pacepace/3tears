@@ -21,7 +21,8 @@ with no class, style or script of its own:
 - each claim a ``section`` (``data-part="claim"``, ``id="claim-<place>"``) headed by its first sentence at its weight's
   size (an ``h2`` for a lead claim, an ``h3`` for support, a ``.takeaway`` paragraph for detail), what else it says as a
   paragraph under it, then each evidence
-  block's ``.fig`` (or the table of its values), its caption and code's lines as ``.cap``;
+  block in its ``.evidence``: its caption as the ``.title`` line above it, its ``.fig`` (or the table of its values),
+  and code's lines under it as ``.cap``;
 - the explore table and the next steps, each its own ``section``;
 - the appendix under its ``.part`` divider (``data-part="appendix"``), a short list of closed folds
   (``details.record``), each summary a title and what is inside: the arms, every table the input holds
@@ -197,7 +198,7 @@ def _compare(compare: DocCompare) -> str:
     )
     reading = f'<p class="how">{escape(compare.reading)}</p>' if compare.reading else ""
     return (
-        f'<div class="versus" data-part="compare"><div class="tbl"><table><thead><tr>{"".join(heads)}</tr></thead>'
+        f'<div class="versus{" several" if compare.several else ""}" data-part="compare"><div class="tbl"><table><thead><tr>{"".join(heads)}</tr></thead>'
         f"{bodies}</table></div>{reading}</div>"
     )
 
@@ -232,7 +233,7 @@ def _confidence(confidence: DocConfidence) -> str:
 
 
 def _block(evidence: DocEvidence, chart_id: str, *, static: bool) -> str:
-    """An evidence block as the page draws it, its caption under it, then code's lines."""
+    """An evidence block as the page draws it: its caption as its title line, the block, then code's lines under it."""
     drawn = ""
     if evidence.chart is not None:
         block = evidence.chart.chart
@@ -242,7 +243,7 @@ def _block(evidence: DocEvidence, chart_id: str, *, static: bool) -> str:
             drawn = f'<div class="table-block" data-table="{escape(block.name)}">{grid_html(block)}</div>'
         drawn += "".join(f'<p class="cap">{_said(note)}</p>' for note in evidence.chart.notes)
     degraded = f'<p class="cap">{_said(evidence.degraded)}</p>' if evidence.degraded else ""
-    return f'{drawn}<p class="cap">{_prose(evidence.caption)}</p>{degraded}'
+    return f'<div class="evidence"><p class="title">{_prose(evidence.caption)}</p>{drawn}{degraded}</div>'
 
 
 def _levels_said(claims: Sequence[DocClaim]) -> list[DocClaim]:

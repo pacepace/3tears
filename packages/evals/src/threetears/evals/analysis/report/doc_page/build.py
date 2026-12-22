@@ -103,7 +103,7 @@ from threetears.evals.analysis.report.parts.model import (
 )
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.analysis.report.parts.tables import arms_key
-from threetears.evals.analysis.report.parts.words import REFERENCE_TEMPLATE
+from threetears.evals.analysis.report.parts.words import REFERENCE_TEMPLATE, explains_strict_intervals
 from threetears.evals.analysis.report.call import (
     Caveat,
     ImpliedCaveat,
@@ -615,6 +615,24 @@ def _checks(report_input: ReportInput) -> list[DocCheck]:
     return sorted(named, key=lambda held: held.expression)
 
 
+def _explained_once(claims: Sequence[DocClaim]) -> list[DocClaim]:
+    """The claims with the caption that explains a strict interval beside a luck figure kept under the first block that
+    needs it and taken off every later one: it teaches a reader to read the page's marks, which one telling does."""
+    told = False
+    said: list[DocClaim] = []
+    for claim in claims:
+        evidence = []
+        for block in claim.evidence:
+            chart = block.chart
+            if chart is not None:
+                notes = [note for note in chart.notes if not (told and explains_strict_intervals(note))]
+                told = told or any(explains_strict_intervals(note) for note in notes)
+                block = block.model_copy(update={"chart": chart.model_copy(update={"notes": notes})})
+            evidence.append(block)
+        said.append(claim.model_copy(update={"evidence": evidence}))
+    return said
+
+
 def build(
     doc: ReportDoc,
     report_input: ReportInput,
@@ -682,7 +700,7 @@ def build(
             )
             for index, entry in enumerate(doc.decision)
         ],
-        claims=claims,
+        claims=_explained_once(claims),
         explore=_explore(doc, reader),
         next=[
             DocNext(

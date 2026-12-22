@@ -8,7 +8,7 @@ left findings open) or a finished page's line counting the findings left open, c
 document no longer reads, the headline as the page's heading, how weak the call is where it is weak, the lede, the flag,
 the comparison table with its how-to-read line and the arms it leaves out, the entries, the caveats (the ones page one
 says, then the rest in one ``<details>``, as every fold this package writes in Markdown is), each claim (its first
-sentence as a heading, the rest under it, the labels of the caveats it lands, each block's values, notes, caption and code's lines), explore and the next steps, then the
+sentence as a heading, the rest under it, the labels of the caveats it lands, each block's caption, values, notes and code's lines), explore and the next steps, then the
 appendix under its heading, each part under its own heading and the line saying what is inside: the arms, every table
 the input holds (:func:`~threetears.evals.analysis.report.parts.full_results.laid_out`), what was left out and why,
 Method (each term with the labels of the caveats it lands), the checks, the review findings left open; then the made
@@ -121,10 +121,10 @@ def _claim(claim: DocClaim) -> list[str]:
     if claim.caveats:
         lines += ["", inert(f"_{_caveats(claim.caveats)}_")]
     for evidence in claim.evidence:
+        lines += ["", *paragraphs(evidence.caption)]
         if evidence.chart is not None:
             lines += ["", *_values(evidence.chart.chart)]
             lines += [line for note in evidence.chart.notes for line in ("", inert(one_line(note)))]
-        lines += ["", *paragraphs(evidence.caption)]
         if evidence.degraded:
             lines += ["", inert(f"_{one_line(evidence.degraded)}_")]
     return lines
