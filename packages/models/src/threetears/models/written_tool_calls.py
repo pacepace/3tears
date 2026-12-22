@@ -12,7 +12,11 @@ shows it to the person, and nothing runs. Each model family writes its own synta
 - **Hermes'** ``<function=NAME>`` with ``<parameter=KEY>VALUE`` blocks, each optionally closed.
 - ``<tool_call>{"name": ..., "arguments": {...}}</tool_call>``, and **GLM's**
   ``<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>``.
-- **DeepSeek's** ``<｜DSML｜ invoke name="NAME">`` with ``<｜DSML｜ parameter name="KEY">`` values.
+- **DeepSeek's** ``<｜DSML｜ invoke name="NAME">`` with ``<｜DSML｜ parameter name="KEY">`` values, and
+  its native block ``<｜tool▁calls▁begin｜>`` holding ``<｜tool▁call▁begin｜>`` calls: V3
+  ``function<｜tool▁sep｜>NAME`` then the arguments as fenced JSON, V3.1 ``NAME<｜tool▁sep｜>{json}``.
+  Its arguments must be a JSON object; a call whose name or arguments cannot be read without guessing
+  is no call (it is still stripped).
 
 Every syntax is one row of :data:`WRITTEN_CALL_OPENERS`, which :func:`has_written_tool_call` (the
 detector) and :func:`strip_written_tool_calls` (the stripper) both read, so a syntax one knows the
@@ -115,6 +119,30 @@ _DSML_PARAM_RE = re.compile(
 # Every DSML tag, open or close.
 _DSML_ANY_RE = re.compile(r"</?" + _DSML[1:] + r"[^>]*>", re.IGNORECASE)
 
+# DeepSeek's native block: U+FF5C FULLWIDTH VERTICAL LINE and U+2581 LOWER ONE EIGHTH BLOCK in its token
+# words. A block or call left unclosed runs to the end of the reply.
+_DS_CALLS_BEGIN = "<｜tool▁calls▁begin｜>"
+_DS_CALLS_END = "<｜tool▁calls▁end｜>"
+_DS_CALL_BEGIN = "<｜tool▁call▁begin｜>"
+_DS_CALL_END = "<｜tool▁call▁end｜>"
+_DS_SEP = "<｜tool▁sep｜>"
+_DS_CALLS_BLOCK_RE = re.compile(re.escape(_DS_CALLS_BEGIN) + r".*?(?:" + re.escape(_DS_CALLS_END) + r"|\Z)", re.DOTALL)
+# One call: its body runs to its end token, the next call, the block's end, or the end of the reply.
+_DS_CALL_RE = re.compile(
+    re.escape(_DS_CALL_BEGIN)
+    + r"(.*?)(?:"
+    + re.escape(_DS_CALL_END)
+    + r"|(?="
+    + re.escape(_DS_CALL_BEGIN)
+    + r")|(?="
+    + re.escape(_DS_CALLS_END)
+    + r")|\Z)",
+    re.DOTALL,
+)
+# Any of its tokens, left over once the blocks are cut.
+_DS_TOKEN_RE = re.compile(r"<｜tool▁(?:calls?▁(?:begin|end)|sep)｜>")
+_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL)
+
 # Anthropic: other attributes may come before or after the name. An unclosed block ends at the next
 # block of its kind, so its values stay its own.
 _INVOKE_RE = re.compile(
@@ -145,6 +173,8 @@ WRITTEN_CALL_OPENERS: tuple[str, ...] = (
     r"tool_use\b",
     r"function_calls\b",
     "｜DSML｜",
+    "｜tool▁calls▁begin｜",
+    "｜tool▁call▁begin｜",
 )
 
 #: a run of calls written the way a flattened history shows past ones: ``[Tool calls: name({...}), ...]``
@@ -199,6 +229,9 @@ def strip_written_tool_calls(text: str) -> str:
     out = text
     for (start, end), _calls in reversed(_bracket_calls(text)):
         out = out[:start] + out[end:]
+    out = _DS_CALLS_BLOCK_RE.sub("", out)
+    out = _DS_CALL_RE.sub("", out)
+    out = _DS_TOKEN_RE.sub("", out)
     out = _DSML_INVOKE_RE.sub("", out)
     out = _DSML_ANY_RE.sub("", out)
     out = _TOOL_CALL_BLOCK_RE.sub("", out)
@@ -227,6 +260,36 @@ def _invoke_value(value: str) -> Any:
         except json.JSONDecodeError:
             return value
     return value
+
+
+def _deepseek_call(body: str) -> tuple[str, dict[str, Any]] | None:
+    """One DeepSeek-native call's body as ``(name, args)``; ``None`` when it cannot be read without guessing.
+
+    V3 writes ``function<｜tool▁sep｜>NAME`` and the arguments on the lines after, usually fenced as
+    JSON; V3.1 writes ``NAME<｜tool▁sep｜>`` and the JSON. A name holding whitespace, or arguments that
+    are not a JSON object, make no call.
+
+    :param body: the text between a call's begin token and its end
+    :ptype body: str
+    :return: the call, or ``None``
+    :rtype: tuple[str, dict[str, Any]] | None
+    """
+    head, separator, tail = body.partition(_DS_SEP)
+    if not separator:
+        return None
+    if head.strip() == "function":
+        name, _newline, raw = tail.partition("\n")
+    else:
+        name, raw = head, tail
+    name = name.strip()
+    fenced = _JSON_FENCE_RE.match(raw)
+    text = (fenced.group(1) if fenced else raw).strip()
+    try:
+        args: Any = json.loads(text) if text else {}
+    except json.JSONDecodeError:  # NOSILENT: arguments that are not JSON make no call; the markup is still cut
+        args = None
+    readable = bool(name) and not any(ch.isspace() for ch in name) and isinstance(args, dict)
+    return (name, args) if readable else None
 
 
 def _named_args(pairs: Iterable[tuple[str, Any]]) -> dict[str, Any]:
@@ -340,6 +403,11 @@ def parse_written_tool_calls(text: str) -> list[ToolCall]:
         segment = text[match.end() : end]
         args = _named_args((p.group(1), p.group(2).strip()) for p in _PARAMETER_RE.finditer(segment))
         found.append((match.group(1).strip(), args))
+
+    for call in _DS_CALL_RE.finditer(text):
+        parsed = _deepseek_call(call.group(1))
+        if parsed is not None:
+            found.append(parsed)
 
     for block in _DSML_INVOKE_RE.finditer(text):
         args = _named_args((p.group(1), p.group(2).strip()) for p in _DSML_PARAM_RE.finditer(block.group(2)))

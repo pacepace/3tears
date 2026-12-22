@@ -57,6 +57,17 @@ _DSML = (
     "</｜DSML｜ calls>"
 )
 
+#: DeepSeek's native block, V3: ``function<sep>NAME`` then fenced JSON (scriob's production incident, 2026-07-22).
+_DEEPSEEK_V3 = (
+    "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>read_story_overview\n"
+    '```json\n{"section": "all"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>'
+)
+#: DeepSeek V3.1: ``NAME<sep>{json}``.
+_DEEPSEEK_V31 = (
+    '<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>read_story_overview<｜tool▁sep｜>{"section": "all"}'
+    "<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+)
+
 _GLM = (
     "<tool_call>personality_prompt_update<arg_key>text</arg_key><arg_value>I am sarcastic by default.\n\n"
     "I do not pad answers."
@@ -182,6 +193,42 @@ class TestDeepSeekAndGlm:
     def test_dsml(self) -> None:
         assert _calls(_DSML) == [("conversation_recall", {"conversation_id": "01a0c7a6-2018-70d1-b28b-056a5a4dbf78"})]
 
+    @pytest.mark.parametrize("text", [_DEEPSEEK_V3, _DEEPSEEK_V31])
+    def test_deepseek_native_v3_and_v31(self, text: str) -> None:
+        assert _calls(text) == [("read_story_overview", {"section": "all"})]
+        assert strip_written_tool_calls(f"Reading.\n\n{text}\n\nDone.") == "Reading.\n\nDone."
+
+    def test_deepseek_native_several_calls_in_one_block(self) -> None:
+        text = (
+            "<｜tool▁calls▁begin｜>"
+            '<｜tool▁call▁begin｜>look_up<｜tool▁sep｜>{"q": "ferry"}<｜tool▁call▁end｜>'
+            '<｜tool▁call▁begin｜>function<｜tool▁sep｜>look_up\n```json\n{"q": "tide"}\n```<｜tool▁call▁end｜>'
+            "<｜tool▁calls▁end｜>"
+        )
+        assert _calls(text) == [("look_up", {"q": "ferry"}), ("look_up", {"q": "tide"})]
+
+    def test_deepseek_native_unclosed_runs_to_the_end(self) -> None:
+        text = 'Checking.\n<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>look_up<｜tool▁sep｜>{"q": "ferry"}'
+        assert _calls(text) == [("look_up", {"q": "ferry"})]
+        assert strip_written_tool_calls(text) == "Checking."
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "look_up<｜tool▁sep｜>not json",
+            'look_up<｜tool▁sep｜>["a list"]',
+            "look_up",
+            'two words<｜tool▁sep｜>{"q": 1}',
+            'function<｜tool▁sep｜>\n```json\n{"q": 1}\n```',
+        ],
+    )
+    def test_deepseek_native_arguments_that_are_no_object_make_no_call(self, body: str) -> None:
+        """Flips if a block whose name or arguments cannot be read without guessing becomes a call."""
+        text = f"<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>{body}<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+        assert has_written_tool_call(text)
+        assert _calls(text) == []
+        assert strip_written_tool_calls(text) == ""
+
     def test_glm_unclosed(self) -> None:
         assert _calls(_GLM) == [
             ("personality_prompt_update", {"text": "I am sarcastic by default.\n\nI do not pad answers."})
@@ -226,6 +273,8 @@ _ONE_OF_EACH = {
     r"tool_use\b": '<tool_use id="t1" name="web_search">{"query": "ferry"}</tool_use>',
     r"function_calls\b": '<function_calls>\n<invoke name="web_search"></invoke>\n</function_calls>',
     "｜DSML｜": _DSML,
+    "｜tool▁calls▁begin｜": _DEEPSEEK_V31,
+    "｜tool▁call▁begin｜": '<｜tool▁call▁begin｜>look_up<｜tool▁sep｜>{"q": "ferry"}<｜tool▁call▁end｜>',
 }
 
 #: The rows that carry no call of their own: a Hermes value, read with its <function=>, and the

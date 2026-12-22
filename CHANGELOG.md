@@ -8,6 +8,15 @@ packages (bumped in lock-step).
 
 ## v0.101.0 -- 2026-12-21
 
+### models: DeepSeek's native tool-call block is a written call
+
+**Added.** `threetears.models.written_tool_calls` reads DeepSeek's native block, `<｜tool▁calls▁begin｜>` holding
+`<｜tool▁call▁begin｜>` calls, in both bodies: V3 `function<｜tool▁sep｜>NAME` then fenced JSON, and V3.1
+`NAME<｜tool▁sep｜>{json}`. Two rows join `WRITTEN_CALL_OPENERS`, so the detector, the stripper, the parser and a
+model's stream hold (`recover_written_tool_calls`) all know it; an unclosed block or call runs to the end. Arguments
+must be a JSON object: a call whose name or arguments cannot be read without guessing is no call, and is still
+stripped (#1644). A host that kept its own DeepSeek parser can delete it.
+
 ### core: a BigQuery dataset as an L3
 
 **Added:** `threetears.core.backends.BigQueryL3Backend` (the `bigquery` extra), opened by
