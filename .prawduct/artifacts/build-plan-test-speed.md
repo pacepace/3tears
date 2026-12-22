@@ -129,6 +129,18 @@ test-speed PR review).
 
 - Profile `agent/memory`, `agent/wake` and `agent/acl` integration files on YugabyteDB (median 36 s a test against
   0.13 s on PostgreSQL) through `tests/pg_template.py`'s kept-schema path; cut the cost at its cause.
+- Measured 2026-12-22, on `agent/memory`:
+  - The cost is repeated setup: 78% of the suite's test time over seven days, and 34,605 s of setup against 76 s of calls
+    in nine ordinary tests. A run of 384 tests went out in 269 batches, 240 of them of one test, and each batch starts a
+    cluster and migrates a schema (about 75 s; about 240 s on monad-1). First lever to try: tests that share the
+    session's schema travel in one batch (`xdist_group` under `--dist loadgroup`, or a file's tests kept together).
+  - monad-1's reds in this suite are slowness, not a fault in a test: its disk takes about 16 ms a forced write (0.5 ms
+    on most runners), so a setup runs to testament's stall bound (300 s, or 3x the usual time). testament #1484 scales
+    that bound by runner.
+  - Refuted: a thread limit (861 of 4096 at most), and `--num_cpus`.
+  - Do not retry `--never_fsync=true`. It took monad-1's ordinary tests from a median of 242 s to 183 s, but a `DROP
+    SCHEMA ... CASCADE` then sometimes hung in its commit (`TransactionCommit`, `FinishTransaction` in flight for over
+    200 s, its timeout 720 s) on brooks-14th-mbp and brooks-5950x; the same two tests had 54 passes and no hang without it.
 
 ### Chunk 06 (later session, after 01-02): production-size and render tests at the boundary
 
