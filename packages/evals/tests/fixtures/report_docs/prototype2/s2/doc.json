@@ -4,7 +4,16 @@
   "headline": "Use {arm:beta}, provisionally: of the arms inside both bars it gets the total right most often",
   "lede": "{arm:beta} leads {arm:gamma} by {aspects.answers.pair.beta.gamma.change|pts} points on the right total, an interval that reaches below zero, while {arm:alpha}, the strongest answerer, misses both bars.",
   "flag": "Only the cost and turn-time bars were set in advance.",
-  "compare": null,
+  "compare": {
+    "arms": [
+      "alpha",
+      "gamma"
+    ],
+    "against": "beta",
+    "measures": [
+      "passed"
+    ]
+  },
   "also_tested": null,
   "recommends": [
     "beta"

@@ -832,7 +832,7 @@ def _comparing(
 ) -> list[EditorFact]:
     """The facts on Kairo's document with page one's table comparing ``arms`` on ``measures``."""
     doc = ReportDoc.model_validate(converted_doc(_STORED_KAIRO))
-    object.__setattr__(doc, "compare", SimpleNamespace(arms=arms, measures=measures))
+    object.__setattr__(doc, "compare", SimpleNamespace(arms=arms, measures=measures, against=None))
     return editor_facts(doc, _input(_STORED_KAIRO, input_change))
 
 
