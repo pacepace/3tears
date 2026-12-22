@@ -34,11 +34,11 @@ uv sync                    # install all packages in dev mode
 |---|---|
 | `./scripts/test.sh` | Run tests. One package while you work (`./scripts/test.sh core`, `agent/memory`), which leaves evals out unless you name it; all packages with no argument. Before a PR, `./scripts/check-all.sh`, which runs it and CI's other suites |
 | `./scripts/test-sidecar.sh` | Run the nodriver sidecar's own tests |
-| `./scripts/test-integration.sh` | Run the integration suite on the testament pool; `--here` runs the docker and credentialed tests on this machine |
+| `./scripts/test-integration.sh` | Run the integration suite on the testament pool, only the areas the branch's changes reach (a change to the harness, a script or the lockfile runs them all; docs alone run none, a pass); `--all` runs every area, as `check-all.sh --boundary` and CI do; `--here` runs the docker and credentialed tests on this machine ([docs/testing.md](docs/testing.md), "The areas a change reaches") |
 | `./scripts/test-live-claude-cli.sh` | Run the live Claude CLI batch -- structured output and the session pool -- and record the result (needs `CLAUDE_CODE_OAUTH_TOKEN`; before tagging a `packages/models` release) |
 | `./scripts/lint.sh` | ruff check plus format check. `--fix` to auto-fix |
 | `./scripts/typecheck.sh` | mypy, strict, on every package's sources and tests, or one package's: `./scripts/typecheck.sh evals`; `--src` / `--tests` for one half |
-| `./scripts/check-all.sh` | lint plus typecheck plus tests, including CI's MCP-floor and OpenTelemetry-floor suites |
+| `./scripts/check-all.sh` | lint plus typecheck plus tests, including CI's MCP-floor and OpenTelemetry-floor suites; the pool suites run while the local steps do (off the pool route the unit suite runs here first, alone), and a red ends it (a pool red when the local step then running ends). `--boundary` (before a PR into develop or main) runs the integration suite on YugabyteDB whatever changed |
 
 Extra args pass through: `./scripts/test.sh core -v -k lease`
 
