@@ -324,7 +324,9 @@ def documents() -> dict[str, str]:
                         for k, v in _less_luck_evidence(_less_case_places(bundle.to_dict())).items()
                         # `evidence`: the manifest a bundle carries since fingerprint version 3 (#1062), the one
                         # field added; less it each bundle is written as before.
-                        if k not in ("package_version", "lever_names", "evidence")
+                        # `lever_facts`, `unreported_names`: words a page says of a lever and of a measure not
+                        # compared, declared by the host beside `lever_names`.
+                        if k not in ("package_version", "lever_names", "lever_facts", "unreported_names", "evidence")
                     }
                 ).encode()
             ).hexdigest()
