@@ -35,6 +35,7 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocConfidence,
     DocPage,
     caveat_parts,
+    caveats_said,
     caveats_line,
     draft_line,
     masthead_parts,
@@ -105,7 +106,7 @@ def _caveat(line: DocCaveatLine) -> str:
 def _confidence(confidence: DocConfidence) -> list[str]:
     """How sure the call is where the page's table cannot say, the caveats page one says after their bold lead-in, then
     the rest folded under their count; nothing where there is none of it."""
-    said = " ".join("".join(caveat_parts(line)) for line in confidence.leads)
+    said = caveats_said(confidence)
     lines = [inert(confidence.sure), ""] if confidence.sure else []
     if said:
         lines += [f"**{BEFORE_RELYING}:** {escaped(said)}", ""]

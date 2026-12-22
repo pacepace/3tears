@@ -22,7 +22,7 @@ code caveat touches is read off the input (:func:`~threetears.evals.analysis.rep
 campaign, arm or setting is named here.
 
 **One cause is one line.** Choices made late read as one sentence naming each in plain words, with its aspects where the
-input says which; settings that changed together on the same arms read as one tangle; and everything that touches only
+input says which; runs that lost measurements are counted, on the arms they ran; settings that changed together on the same arms read as one tangle; and everything that touches only
 arms the comparison leaves out reads under those arms' name. Each caveat keeps its own condition, a condition two share
 said once. A checked caveat never joins an open one.
 """
@@ -51,7 +51,9 @@ from threetears.evals.analysis.report.doc_page.words import (
     DIFFERED,
     LATE_CHOICES,
     LATE_SENTENCE,
+    MANY_ARMS,
     ONLY_ON,
+    SHORT_RUNS,
     SMALL_COUNTS,
     TANGLED,
     TANGLED_ALONE,
@@ -310,6 +312,28 @@ def _confound_fact(
     return (TANGLED if len(named) > 1 else TANGLED_ALONE).format(settings=settings) + arms
 
 
+def _short_label(caveat_ids: Sequence[str], report_input: ReportInput, look: PageLook, *, named_arms: bool) -> str:
+    """The runs that lost measurements, counted, with the arms that ran them where the line does not open on those."""
+    runs = {caveat_id.partition(":")[2] for caveat_id in caveat_ids}
+    ran = dict.fromkeys(run.arm for run in report_input.caveats.short_runs if run.run in runs and run.arm)
+    arms = f" on {_and_list([look.arm(arm).name for arm in ran])}" if named_arms and ran else ""
+    if len(caveat_ids) == 1:
+        return CAVEAT_LABELS["short_run"].format(arms=arms)
+    return SHORT_RUNS.format(count=SMALL_COUNTS.get(len(caveat_ids), str(len(caveat_ids))), arms=arms)
+
+
+#: The most arms a sentence names before it counts them.
+_NAMED_ARMS = 3
+
+
+def _clearing(caveat: Caveat | ImpliedCaveat, look: PageLook) -> tuple[str, str]:
+    """The arms a caveat about a gate they clear is about, as its sentence opens on them, and its verb's ending."""
+    arms = caveat.arms if isinstance(caveat, ImpliedCaveat) else ()
+    if len(arms) > _NAMED_ARMS:
+        return MANY_ARMS.format(count=SMALL_COUNTS.get(len(arms), str(len(arms)))), ""
+    return _and_list([look.arm(arm).name for arm in arms]), "s" if len(arms) == 1 else ""
+
+
 def _fact(
     caveats: Sequence[Caveat | ImpliedCaveat], report_input: ReportInput, look: PageLook, *, named_arms: bool = True
 ) -> str:
@@ -321,6 +345,8 @@ def _fact(
         return _late_label(ids, report_input, look)
     if first.kind == "confound":
         return _confound_fact(ids, caveat_touches(report_input)[first.id], report_input, look, named_arms=named_arms)
+    if first.kind == "short_run":
+        return _short_label(ids, report_input, look, named_arms=named_arms)
     named = _READER_NAMED.get(first.kind)
     if named is not None:
         name = look.reader(named, rest)
@@ -328,7 +354,8 @@ def _fact(
         name = _unreported_name(rest)
     else:
         name = _setting_name(first.id, report_input)
-    return CAVEAT_LABELS.get(first.kind, humanize("dimension", first.kind)).format(name=name)
+    arms, ending = _clearing(first, look)
+    return CAVEAT_LABELS.get(first.kind, humanize("dimension", first.kind)).format(name=name, arms=arms, s=ending)
 
 
 def caveat_label(

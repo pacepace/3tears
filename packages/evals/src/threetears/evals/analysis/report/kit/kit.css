@@ -109,7 +109,8 @@ code,.mono{font-family:var(--f-mono)}
 [data-page="doc"]>.mast .name{flex-basis:auto}
 [data-page="doc"]>.mast :is(.kind,b){color:inherit;font-weight:400}
 [data-page="doc"]>.mast+.callout{margin-top:.75rem}
-[data-page="doc"]>.bluf>h1,.versus .id{overflow-wrap:anywhere}
+[data-page="doc"]>.bluf>h1,.versus .id,.versus tbody th span{overflow-wrap:anywhere}
+@media (min-width:561px){.versus .tbl td.luck{white-space:nowrap}}
 [data-page="doc"]>.bluf{gap:.9rem;padding-block:1.25rem 1.5rem}
 [data-page="doc"]>.bluf :is(p,li){max-width:var(--one)}
 [data-page="doc"]>.bluf :is(p:not(.how),li){text-wrap:pretty}
@@ -131,7 +132,8 @@ code,.mono{font-family:var(--f-mono)}
 .versus [data-luck="likely"] .so{color:var(--ink)}
 .versus [data-luck="clear"] .so{color:var(--ink);font-weight:600}
 .versus .how,.also{font-size:var(--t-sm);line-height:1.45;color:var(--muted)}
-.versus+.also{margin-top:-.55rem}
+.versus .how+.how{margin-top:-.3rem}
+.versus+.also{margin-top:-.75rem}
 .points{display:grid;gap:.35rem}
 .points b{font-weight:600}
 .before{display:grid;gap:.35rem}
@@ -167,15 +169,17 @@ section>header .body{color:var(--ink-2)}
   .versus td>.said{display:none}
   .stacks :is(table,thead,tbody){display:block}
   .versus.stacks .tbl thead th:not(:first-child){display:none}
+  .stacks:has(tr.of) thead{display:none}
   .stacks tr{display:flex;flex-wrap:wrap;gap:.1rem .9rem;padding-block:.4rem;border-bottom:1px solid var(--line)}
   .versus.stacks .tbl tr>*{display:block;border:0;padding:0;min-width:0;max-width:none;text-align:left;white-space:normal}
-  .versus.stacks .tbl tr>th{flex:1 1 36%;width:auto}
-  .versus.stacks .tbl tr>.so{order:1;flex:0 1 auto;max-width:58%;text-align:right;text-wrap:balance}
+  .versus.stacks .tbl tr>th{flex:1 1 28%;width:auto}
+  .versus.stacks .tbl tr>.so{order:1;flex:0 1 auto;max-width:66%;text-align:right;text-wrap:balance}
   .versus.stacks .tbl tr::after{content:"";order:2;flex-basis:100%}
   .versus.stacks .tbl tr>:is(.r,.luck){order:3;color:var(--ink-2);font-size:var(--t-xs)}
   .versus.stacks .tbl td.r::before{content:attr(data-of) " ";color:var(--muted)}
   .versus.stacks .tbl :is(tr.of,tr.quiet)::after{display:none}
   .versus.stacks .tbl td.luck::before{content:"luck ";color:var(--muted)}
+  .versus.stacks .tbl :is(th,td){overflow-wrap:anywhere}
   .versus.stacks .tbl .id{white-space:normal}
 }
 

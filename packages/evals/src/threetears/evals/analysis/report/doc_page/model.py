@@ -57,6 +57,7 @@ __all__ = [
     "DocPage",
     "DocTerm",
     "caveat_parts",
+    "caveats_said",
     "caveats_line",
     "draft_line",
     "masthead_parts",
@@ -316,6 +317,24 @@ def caveat_parts(line: DocCaveatLine) -> tuple[str, str]:
     if not line.text:
         return f"{one_line(line.label)}.", ""
     return one_line(line.label), f"{CONDITION_TEMPLATE.format(condition=one_line(line.text))}."
+
+
+#: The words a caveat may open on that are no name, so that after a colon they read in lower case.
+_OPENERS = frozenset(
+    "a an another each every few most no nobody none not nothing one only some the these this those two three four five "
+    "six seven eight".split()
+)
+
+
+def caveats_said(confidence: DocConfidence) -> str:
+    """The caveats page one says, run in after its lead-in as its entries are: the first in lower case where it opens on
+    a word that is no name.
+
+    :param confidence: The page's confidence.
+    :return: The sentences; empty for none.
+    """
+    said = " ".join("".join(caveat_parts(line)) for line in confidence.leads)
+    return said[:1].lower() + said[1:] if said.partition(" ")[0].lower() in _OPENERS else said
 
 
 def smaller_caveats(confidence: DocConfidence) -> str:
