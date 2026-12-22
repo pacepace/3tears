@@ -94,6 +94,8 @@ from threetears.evals.schema.models import (
     EvalTemplate,
     EvalTestCase,
     RunLifetime,
+    ScheduleStamp,
+    SpendMode,
     ended_lifetimes,
     run_ending_reason,
 )
@@ -1016,7 +1018,13 @@ async def _check_take_up(host: LaunchHost, resuming: RunResumption) -> tuple[str
         refused now.
     :raises NotFoundError: Its template is gone.
     """
-    group = LaunchGroup(candidate_models=[resuming.run.candidate_model], group_id=str(host.ids()))
+    run = resuming.run
+    group = LaunchGroup(
+        candidate_models=[run.candidate_model],
+        group_id=str(host.ids()),
+        spend_mode=run.spend_mode or "apparatus",
+        schedule=run.schedule,
+    )
     try:
         await (await admit_resumed_run(host, resuming, launch_group=group)).start()
         return tuple(group.notices)
@@ -1158,6 +1166,31 @@ async def read_job_to_take_up[R: EvalDocumentModel](
     return record, etag
 
 
+def _spent_for(launch_id: str, runs: Sequence[EvalRun]) -> tuple[SpendMode, ScheduleStamp | None]:
+    """What a launch's runs were launched to spend for, and the schedule that launched them: what the group taking them
+    up again carries, so their kind reads the mode it read when they were launched.
+
+    :param launch_id: The launch, as a refusal names it.
+    :param runs: The runs taken up, at least one.
+    :return: The mode, ``apparatus`` for runs stored before the mode was, and the schedule.
+    :raises ValidationFailedError: The runs disagree. One launch stamps every run it starts alike, and one group plans
+        its arms under one mode, so taking them up together would plan some under a mode they were not launched in.
+    """
+    first, *others = [(run.spend_mode or "apparatus", run.schedule) for run in runs]
+    if any(other != first for other in others):
+        said = ", ".join(
+            f"run '{run.id}' {run.spend_mode or 'apparatus'}"
+            + (f" (schedule {run.schedule.schedule_id!r} version {run.schedule.version})" if run.schedule else "")
+            for run in runs
+        )
+        raise ValidationFailedError(
+            f"launch '{launch_id}' is not taken up again: its runs record different spend modes or schedules "
+            f"({said}), and one launch spends for one",
+            remedy="take each run up on its own (job_resume with run:<run id>)",
+        )
+    return first
+
+
 async def resume_launch(
     host: LaunchHost, launch_id: str, scope_id: str, *, max_cost_usd: float | None = None
 ) -> TakenUp[EvalLaunch]:
@@ -1181,7 +1214,8 @@ async def resume_launch(
         admitting them (a served-model check that could not be made), each once.
     :raises NotFoundError: There is no such launch, or a run's template is gone.
     :raises ValidationFailedError: The launch cannot be taken up (still running, completed, failed, or it started no
-        run), every run it started has ended, or a run cannot be taken up — every run's refusal named.
+        run), every run it started has ended, its runs record different spend modes or schedules, or a run cannot be
+        taken up — every run's refusal named.
     :raises ConflictError: Another take-up of the launch or of one of its runs won, or another writer moved it;
         nothing was started.
     :raises AdmissionRefusedError: The host has no room for the runs.
@@ -1206,6 +1240,7 @@ async def resume_launch(
             f"every run launch '{launch.id}' started has ended completed or failed, so there is nothing to take up",
             remedy="read each run with run_get",
         )
+    spend_mode, schedule = _spent_for(launch.id, [by_id[run_id] for _model, run_id in unfinished])
     take_up, refusals = await take_up_arms(host, unfinished, scope_id, max_cost_usd=max_cost_usd)
     if refusals:
         raise refused_as_one(f"launch '{launch.id}'", refusals)
@@ -1214,6 +1249,8 @@ async def resume_launch(
         candidate_models=[resuming.run.candidate_model for resuming in take_up.resumptions],
         arm_schedule=launch.arm_schedule,
         group_id=launch.id,
+        spend_mode=spend_mode,
+        schedule=schedule,
     )
 
     async def form() -> tuple[LaunchGroup, None]:

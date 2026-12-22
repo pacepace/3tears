@@ -2330,10 +2330,11 @@ async def admit_resumed_run(
     """Admit a stored run taken up again as its own launch would be admitted now, from the arguments it recorded.
 
     The inverse of what :func:`launch_run` stamps: the run's template, subject, model, repeats, cassette, overlays,
-    apparatus settings, margins, latency declaration and arm schedule, each as the run recorded it, and every role
-    pin it recorded replayed as chosen — its judge, the judge configs it was judged by (by id, so a config the scope
-    has since replaced is still the one replayed), and its simulator — so the launch makes every refusal a launch
-    makes, prices the arm, and the kind's launcher wires it as it would now. Its cost cap is the take-up's
+    apparatus settings, margins, latency declaration, arm schedule, spend mode (``apparatus`` for a run stored before
+    the mode was) and the schedule that launched it, each as the run recorded it, and every role pin it recorded
+    replayed as chosen — its judge, the judge configs it was judged by (by id, so a config the scope has since replaced
+    is still the one replayed), and its simulator — so the launch makes every refusal a launch makes, prices the arm,
+    and the kind's launcher wires it as it would now. Its cost cap is the take-up's
     (:attr:`RunResumption.max_cost_usd`); a metered-call ceiling or a deadline the run's launch named is replayed, and
     one it inherited is inherited again.
     It generates nothing: the run's cases are its own
@@ -2345,7 +2346,8 @@ async def admit_resumed_run(
     :param attach: Records the run before its group starts: the take-up's own write of it. ``None`` with
         ``launch_group``, whose caller records its members.
     :param launch_group: Prepare the run into this group, beside the other arms its caller takes up or launches with
-        it, instead of starting it in a group of its own; the caller admits and starts the group.
+        it, instead of starting it in a group of its own; the caller admits and starts the group, whose mode and
+        schedule are what the run's kind reads.
     :return: The admitted launch of the one run; prepared only, with ``launch_group``.
     :raises ValidationFailedError: The run is ad hoc (no template), or any refusal a launch of it would make now.
     :raises NotFoundError: Its template is gone.
@@ -2383,6 +2385,9 @@ async def admit_resumed_run(
         margins=run.declared_margins,
         measure_latency=bool(run.measure_latency),
         arm_schedule=run.arm_schedule,
+        # Together: a monitoring run's mode without the schedule that launched it is refused as a hand launch's.
+        spend_mode=run.spend_mode or "apparatus",
+        schedule=run.schedule,
         resuming=resuming,
         attach=attach,
         replicate=replicate_of(run.apparatus_settings),
