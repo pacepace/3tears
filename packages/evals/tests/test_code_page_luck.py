@@ -1,0 +1,188 @@
+"""Code's own page of a campaign, with no written report, says how likely luck is, as the written page does.
+
+Contracts held here, on one stored bundle read both ways:
+
+- each comparison's luck, its words and its likely range read off the bundle are the ones the analyst's report input
+  gives, so the written page and the code page never answer one gap two ways;
+- no line, cell or fold of the page prints a retired wording, whether the comparison holds a luck figure or not;
+- the line that explains luck stands once, on the campaign's first screen, and in no fold;
+- a contrasts table says the luck and what it comes to, and the stricter test's interval, p and call sit together in its
+  statistics, never beside the luck;
+- a row draws its likely range, and one whose margin is drawn the stricter interval that margin is read on;
+- a comparison with no value case by case says its luck was not measured, and keeps the engine's range;
+- the engine's typed verdicts are what the bundle decided, whatever the words say.
+"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+
+from packages.evals.tests.campaign_page_support import kairo_page, page_of
+from packages.evals.tests.fixtures.report_inputs.dataset import kairo_bundle
+from threetears.evals.analysis.analyst.snapshot import analyst_input
+from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
+from threetears.evals.analysis.report.blocks import TableBlock
+from threetears.evals.analysis.report.build import build_code_only_report
+from threetears.evals.analysis.report.keys.luck import comparison_change, contrast_luck
+from threetears.evals.analysis.report.luck_words import (
+    HOW_TO_READ_LUCK,
+    LUCK_UNKNOWN,
+    RETIRED_UNDECIDED,
+    luck_clause,
+)
+from threetears.evals.analysis.report.model import Report
+from threetears.evals.analysis.report.serialize_html import campaign_report_html
+from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
+
+
+def _table(report: Report, name: str) -> TableBlock:
+    (found,) = [block for block in report.blocks if isinstance(block, TableBlock) and block.name == name]
+    return found
+
+
+def _unpaired(bundle: AnalysisContextBundle) -> AnalysisContextBundle:
+    """The bundle with no comparison holding a value case by case."""
+    comparisons = bundle.multiple_comparisons
+    families = [
+        family.model_copy(
+            update={
+                "comparisons": [
+                    one.model_copy(update={"test": "welch", "case_values": None, "paired_values": None})
+                    for one in family.comparisons
+                ]
+            }
+        )
+        for family in comparisons.families
+    ]
+    held = comparisons.model_copy(update={"families": families, "exploratory": None})
+    return bundle.model_copy(update={"multiple_comparisons": held, "floor_contrasts": []})
+
+
+def test_a_comparison_reads_the_luck_the_written_page_reads() -> None:
+    bundle = kairo_bundle()
+    held = analyst_input(bundle)
+    read = {(one.aspect, one.arm, one.kind, one.measure): contrast_luck(held, one) for one in held.every_contrast}
+    names = {arm.variant_key: arm.id for arm in held.arms}
+    lucky = 0
+    for aspect in bundle.aspects:
+        for family in aspect.multiple_comparisons.stated_families():
+            for comparison in family.comparisons:
+                ours = comparison_change(aspect, comparison)
+                key = (aspect.aspect, names[comparison.contrast.variant_key], comparison.reading, comparison.name)
+                assert ours == read[key] or (
+                    ours is not None
+                    and read[key] is not None
+                    and (ours.verdict("v2"), ours.luck, ours.range)
+                    == (read[key].verdict("v2"), read[key].luck, read[key].range)  # type: ignore[union-attr]
+                ), key
+                lucky += ours is not None
+    assert lucky, "the bundle holds comparisons paired case by case"
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["luck-held", "none-held"])
+def test_no_part_of_an_aspect_page_prints_a_retired_wording(held: bool) -> None:
+    (aspect, *_) = kairo_bundle().aspects
+    page = report_markdown(
+        build_code_only_report(aspect if held else _unpaired(aspect), assembled_at="2026-10-31T00:00:00+00:00")
+    )
+    assert RETIRED_UNDECIDED.search(page) is None
+    assert ("luck alone would do this" in page) is held
+
+
+def test_the_line_that_explains_luck_stands_once_on_the_first_screen() -> None:
+    page = kairo_page()
+    for said in (campaign_report_markdown(page), re.sub(r"<[^>]+>", "", campaign_report_html(page))):
+        assert said.count(HOW_TO_READ_LUCK) == 1
+        assert said.index(HOW_TO_READ_LUCK) < said.index("Scorecard")
+        assert RETIRED_UNDECIDED.search(said) is None
+
+
+def test_the_stricter_test_s_figures_sit_together_apart_from_the_luck() -> None:
+    (aspect, *_) = kairo_bundle().aspects
+    report = build_code_only_report(aspect, assembled_at="2026-10-31T00:00:00+00:00")
+    table, statistics = _table(report, "comparisons"), _table(report, "comparison_statistics")
+    shown = [column.key for column in table.columns]
+    assert {"luck", "verdict", "range"} <= set(shown) and "interval" not in shown
+    assert {"interval", "strict", "p_adjusted"} <= {column.key for column in statistics.columns}
+    assert statistics.details, "folded under the table it is about"
+    assert len(table.rows) == len(statistics.rows) > 0
+
+
+def test_a_row_draws_its_likely_range_and_a_margin_the_stricter_interval() -> None:
+    (aspect, *_) = kairo_bundle().aspects
+    report = build_code_only_report(aspect, assembled_at="2026-10-31T00:00:00+00:00")
+    held = {
+        (one.contrast.variant_key, one.name, one.reading): (one, comparison_change(aspect, one))
+        for family in aspect.multiple_comparisons.families
+        for one in family.comparisons
+    }
+    ranged = 0
+    drawn = [
+        cell
+        for row in _table(report, "comparisons").rows
+        if (cell := row["change"]).low is not None and cell.high is not None
+    ]
+    for cell in drawn:
+        if cell.margin is None:
+            # The range a row draws is one of the bundle's likely ranges, never the stricter interval.
+            ranged += any(
+                luck is not None
+                and luck.range is not None
+                and any(cell.low == pytest.approx(luck.range[0] * by) for by in (1.0, 100.0, 1_000.0))
+                for _, luck in held.values()
+            )
+    assert ranged == sum(cell.margin is None for cell in drawn) > 0
+
+
+def test_a_comparison_with_no_figure_says_so_and_keeps_the_engine_s_range() -> None:
+    (aspect, *_) = kairo_bundle().aspects
+    comparisons = aspect.multiple_comparisons
+    (family, *others) = comparisons.families
+    (index, bare), *_ = [
+        (at, one)
+        for at, one in enumerate(family.comparisons)
+        if one.verdict == "not_separated" and one.interval is not None and comparison_change(aspect, one) is not None
+    ]
+    stripped = bare.model_copy(update={"test": "welch", "case_values": None, "paired_values": None})
+    held = [stripped if at == index else one for at, one in enumerate(family.comparisons)]
+    changed = comparisons.model_copy(update={"families": [family.model_copy(update={"comparisons": held}), *others]})
+    bundle = aspect.model_copy(update={"multiple_comparisons": changed, "floor_contrasts": []})
+    rows = _table(build_code_only_report(bundle, assembled_at="2026-10-31T00:00:00+00:00"), "comparisons").rows
+    (row,) = [row for row in rows if row["luck"].value == LUCK_UNKNOWN]
+    assert re.match(r"undecided \(\S+ to \S+", str(row["verdict"].value)), row["verdict"].value
+    assert row["range"].value is None and row["change"].low is None or bare.equivalence_margin is not None
+
+
+def test_the_engine_s_decisions_are_the_bundle_s_whatever_the_words_say() -> None:
+    (aspect, *_) = kairo_bundle().aspects
+    report = build_code_only_report(aspect, assembled_at="2026-10-31T00:00:00+00:00")
+    decided = [one for family in aspect.multiple_comparisons.families for one in family.comparisons]
+    typed = [verdict for verdict in report.verdicts if verdict.kind == "contrast"]
+    assert [verdict.outcome for verdict in typed] == [one.verdict for one in decided]
+    assert [verdict.p_adjusted for verdict in typed] == [one.p_adjusted for one in decided]
+
+
+async def test_a_row_under_a_margin_keeps_the_interval_the_margin_is_read_on() -> None:
+    page = await page_of("steady")
+    (matrix,) = [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "scorecard"]
+    (reading,) = page.readings.readings
+    (cell,) = [cell for cell in matrix.rows[0].values() if cell.margin is not None]
+    assert reading.within_interval is not None
+    assert (cell.low, cell.high) == pytest.approx(reading.within_interval)
+    assert str(cell.flag).startswith("no worse than the margin")
+
+
+@pytest.mark.parametrize(
+    ("luck", "spend", "multiple", "said"),
+    [
+        (0.055, False, None, "v2 likely worse than v1 (luck alone would do this 6% of the time)"),
+        (0.72, False, None, "no sign of a difference between v2 and v1 (luck alone would do this 72% of the time)"),
+        (0.0004, True, 2.6, "v2 costs 2.6× as much as v1 (luck alone would do this under 0.1% of the time)"),
+        (0.06, True, 1.27, "v2 costs 27% more than v1 (luck alone would do this 6% of the time)"),
+        (0.3, True, 1.27, "no clear difference between v2 and v1 (luck alone would do this 30% of the time)"),
+    ],
+)
+def test_a_sentence_names_both_arms_and_the_figure(luck: float, spend: bool, multiple: float | None, said: str) -> None:
+    assert luck_clause(luck, "v2", "v1", better=False, up=True, spend=spend, multiple=multiple) == said

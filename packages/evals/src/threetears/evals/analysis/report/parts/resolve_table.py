@@ -70,7 +70,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from threetears.evals.analysis.quantities import MONEY, is_money
 from threetears.evals.analysis.report.blocks import CellValue, TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import OPEN_ABOVE
-from threetears.evals.analysis.report.cost_unit import MoneyRuler
+from threetears.evals.analysis.report.cost_unit import MoneyRuler, per_count
 from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_UNKNOWN, LUCK_WITHHELD, UNDECIDED, UNDECIDED_NO_LUCK, luck_said, likely_range_level
 from threetears.evals.analysis.report.number_forms.printed import ColumnMoney
 from threetears.evals.analysis.report.parts.charting import (
@@ -100,6 +100,7 @@ from threetears.evals.analysis.report.keys.luck import (
 from threetears.evals.analysis.report.keys.reads import cost_basis, held_means
 from threetears.evals.analysis.report.keys.resolve import figure_unit
 from threetears.evals.analysis.report.parts.look import Quantity, in_change_form, quantity, quantity_of
+from threetears.evals.analysis.report.parts.cost_sources import cost_parts, cost_source_notes
 from threetears.evals.analysis.report.parts.model import WRITER_SECTION
 from threetears.evals.analysis.report.parts.resolve_changes import (
     compare_basis,
@@ -749,6 +750,27 @@ def _prices(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
         yield row
 
 
+def _cost_sources(context: ChartContext, laid: _Laid) -> Iterator[_Row]:
+    """cost_sources: a row per source and arm, each figure as the bars print it; no aspect's column where one is read."""
+    parts = cost_parts(context)
+    per = per_count(cost_basis(context.report_input).noun, 1000)
+    laid += [("cost", f"{TABLE_HEADERS['cost']} {per}")]
+    if any(part.change for part in parts):
+        laid += [("cost_change", TABLE_HEADERS["change"]), ("gap_share", TABLE_HEADERS["gap_share"])]
+        laid += [("cost_luck", TABLE_HEADERS["luck"])]
+    several = len({part.aspect for part in parts}) > 1
+    for part in parts:
+        yield {
+            "cost_source": _words(part.source),
+            "aspect": _words(part.aspect if several else None),
+            "arm": _arm(context, part.arm),
+            "cost": _words(part.said),
+            "cost_change": _words(part.change),
+            "gap_share": _words(part.share),
+            "cost_luck": _words(part.luck),
+        }
+
+
 #: Each source's rows, and its columns in order: its fixed ones, with the measure columns its reader lays out (a wide
 #: table's) where :data:`_MEASURE_COLUMN` stands.
 _SOURCES: dict[str, tuple[Callable[[ChartContext, _Laid], Iterator[_Row]], tuple[str, ...]]] = {
@@ -770,6 +792,7 @@ _SOURCES: dict[str, tuple[Callable[[ChartContext, _Laid], Iterator[_Row]], tuple
     "compare": (_compare, ("place", "first", "second", "difference", "interval", "level", "luck", "so", "basis")),
     "settle": (_settle, ("arm", "against", "needed", "needed_one_sided")),
     "levers": (_levers, ("setting", "move", "difference", "interval", "level", "luck", "so", "verdict")),
+    "cost_sources": (_cost_sources, ("cost_source", "aspect", "arm", _MEASURE_COLUMN)),
 }
 
 
@@ -882,6 +905,8 @@ def _table(context: ChartContext) -> Drawn:
         if context.query.source == "settle"
         else narrow_notes(context)
         if context.query.source == "compare"
+        else cost_source_notes(context)
+        if context.query.source == "cost_sources"
         else computed_notes(context)
     )
     table = TableBlock(

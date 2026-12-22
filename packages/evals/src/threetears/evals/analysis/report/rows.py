@@ -40,6 +40,9 @@ the evidence allows any price above its low end, so the row carries no two-ended
 end it does state (:attr:`PriceStep.open_from`), which a chart draws as a whisker open above and a table writes as
 having no upper bound, never as a bare price.
 
+**A cost split** is one arm's production cost on one aspect by what spent it (``ReportInput.cost_sources``), on the
+aspect a ``cost_sources`` query names, else on every one the input splits.
+
 **The rows an analysis computes** (``compare``, ``settle``, ``levers``) are its function's own rows, never computed
 again here: :func:`~threetears.evals.analysis.analyst.compare.arms_compare`,
 :func:`~threetears.evals.analysis.analyst.settle.settle_cases` and
@@ -97,6 +100,7 @@ from threetears.evals.analysis.report_input import (
     Config,
     ConfusionTable,
     Contrast,
+    CostSources,
     Example,
     Factor,
     FloorRead,
@@ -117,6 +121,7 @@ from threetears.evals.kernel.chart_query import ChartQuery
 
 __all__ = [
     "OVERALL",
+    "CostSplit",
     "PriceStep",
     "SourceRow",
     "config_grid",
@@ -164,6 +169,20 @@ class PriceStep:
 
 
 @dataclass(frozen=True)
+class CostSplit:
+    """What one arm's production cost on one aspect is made of, as the input holds it.
+
+    :ivar aspect: The aspect, by id.
+    :ivar arm: The arm, by id.
+    :ivar sources: Each source's part.
+    """
+
+    aspect: str
+    arm: str
+    sources: CostSources
+
+
+@dataclass(frozen=True)
 class SourceRow:
     """One row a chart query selects (this module's table of what each source's rows are).
 
@@ -189,6 +208,7 @@ class SourceRow:
         | ConfusionTable
         | PreferenceRow
         | PriceStep
+        | CostSplit
         | BarRead
         | ComparisonRow
         | SettleRow
@@ -679,6 +699,17 @@ def _levers(query: ChartQuery, report_input: ReportInput) -> Iterator[SourceRow]
             yield SourceRow("→".join(moved), row, key=measure, interval=interval)
 
 
+def _cost_sources(query: ChartQuery, report_input: ReportInput) -> Iterator[SourceRow]:
+    """Each kept arm's cost by source, on the aspect the query names, else on every aspect the input splits."""
+    arms = _arms(query, report_input)
+    for aspect, held in report_input.cost_sources.items():
+        if query.aspect and aspect != query.aspect:
+            continue
+        for arm, sources in held.items():
+            if arm in arms:
+                yield SourceRow(f"{arm}/{aspect}", CostSplit(aspect, arm, sources), arm=arm)
+
+
 #: Each source's selector (this module's table).
 _SELECTORS: dict[str, Callable[[ChartQuery, ReportInput], Iterator[SourceRow]]] = {
     "readings": _readings,
@@ -699,4 +730,5 @@ _SELECTORS: dict[str, Callable[[ChartQuery, ReportInput], Iterator[SourceRow]]] 
     "compare": _compare,
     "settle": _settle,
     "levers": _levers,
+    "cost_sources": _cost_sources,
 }

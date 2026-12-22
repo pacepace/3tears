@@ -19,7 +19,7 @@ Contracts held here (``threetears.evals.ops.campaigns_list``, ``CampaignLine``):
   recommendation (a draft's marked ``Draft: ``, as its headline is), ``No call`` for a report recommending none, None
   with neither; the arm found by its variant key and printed as the title prints it;
 - **outcome_short** is code's, read off the report's frozen readings and distinct from the decision: the answer
-  leads (a change: which candidate improved, else ``Cannot tell apart`` where a reading is undecided and none is
+  leads (a change: which candidate improved, else ``Undecided`` where a reading is undecided and none is
   shown worse, else none did; a choice: which arm leads; a measurement: measured;
   `No readings yet` for no rows) and the floors the answer's arms broke and the bars they miss only qualify it, floor
   first, counted past a length; a warning on an arm the answer does not name changes nothing; None with no report;
@@ -535,9 +535,9 @@ def _outcomes_read(host: EvalHost, campaign_id: str) -> None:
 
     assert read("change") == "No readings yet"
     # Nothing separated is an open question, never a decided no (the host's re-shoot, 0.93): the glossary's phrase.
-    assert read("change", readings=[_change_row(aspect, *two, "unclear")]) == "Cannot tell apart"
+    assert read("change", readings=[_change_row(aspect, *two, "unclear")]) == "Undecided"
     open_and_held = [_change_row(aspect, *two, "within_margin"), _change_row(aspect, *third, "unclear")]
-    assert read("change", readings=open_and_held) == "Cannot tell apart"
+    assert read("change", readings=open_and_held) == "Undecided"
     open_and_worse = [_change_row(aspect, *two, "worse"), _change_row(aspect, *third, "unclear")]
     assert read("change", readings=open_and_worse) == "No candidate improved", "a candidate shown worse is decided"
     assert read("change", readings=[_change_row(aspect, *two, "worse")]) == "No candidate improved"
@@ -547,7 +547,7 @@ def _outcomes_read(host: EvalHost, campaign_id: str) -> None:
     assert read("change", readings=both) == "2 candidates improved"
     assert read("change", readings=[_change_row(aspect, *third, "better")]) == "third improved", "label, no short name"
     assert read("choice") == "No readings yet"
-    assert read("choice", pairs=[_pair(aspect, one, two, None)]) == "Cannot tell apart"
+    assert read("choice", pairs=[_pair(aspect, one, two, None)]) == "Undecided"
     assert read("choice", pairs=[_pair(aspect, one, two, two[0])]) == "fast ahead"
     cycle = [_pair(aspect, one, two, one[0]), _pair(aspect, two, third, two[0]), _pair(aspect, third, one, third[0])]
     assert read("choice", pairs=cycle) == "Arms differ", "an arm ahead of one and behind another leads nowhere"

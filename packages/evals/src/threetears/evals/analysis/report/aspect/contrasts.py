@@ -55,6 +55,22 @@ from threetears.evals.analysis.report.model import (
     VerdictReason,
 )
 from threetears.evals.analysis.report.number_forms.printed import Printed
+from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change
+from threetears.evals.analysis.report.luck_words import (
+    LUCK_HEADER,
+    LUCK_UNKNOWN,
+    SO_HEADER,
+    STRICT_AND_LUCK,
+    UNDECIDED,
+    UNDECIDED_NO_LUCK,
+    luck_said,
+)
+from threetears.evals.analysis.report.parts.appendix_words import (
+    RANGE_HEADER,
+    STRICT_CALL_HEADER,
+    STRICT_CALLS,
+    STRICTER_LEAD,
+)
 from threetears.evals.analysis.report.parts.words import FAMILY_LEVEL_TEMPLATE
 from threetears.evals.analysis.report.verdict import (
     MIN_CASES,
@@ -81,6 +97,7 @@ from threetears.evals.analysis.report.words import (
     reason_words,
     standing_side,
     standing_words,
+    written_reason,
 )
 from threetears.evals.analysis.stats import (
     DECLARED_DIRECTION_SHARE,
@@ -88,7 +105,7 @@ from threetears.evals.analysis.stats import (
     EVIDENCE_STEPS,
     INTERVAL_LEVEL,
 )
-from threetears.evals.analysis.style import CANNOT_TELL_APART, evidence_grade
+from threetears.evals.analysis.style import evidence_grade
 from threetears.evals.kernel.metrics import ACCURACY_MEASURE, METRIC_DESCRIPTORS
 from threetears.evals.kernel.surface import DecisionSurface
 
@@ -126,6 +143,18 @@ def aspect_verdict(
         evidence=contrast_evidence(bundle, forms=forms),
         advice=contrast_advice(bundle, forms=forms),
     )
+
+
+#: What a sentence calls the interval a change's luck is read by.
+_RANGE_SAID = "The likely range"
+
+#: What a drawn margin is read on, said once under a table that draws likely ranges on its other rows.
+MARGIN_DRAWN = "Where a row draws a margin, its line is the stricter test's interval, which the margin is read on."
+
+
+def _uncapped(head: str) -> str:
+    """A header as the words after an adjective: ``interval``, ``95% interval``."""
+    return head[:1].lower() + head[1:]
 
 
 def _tested(
@@ -184,15 +213,18 @@ def contrast_evidence(
         paired = (
             comparison.test == "paired" and not comparison.control.n_left_out and not comparison.contrast.n_left_out
         )
+        luck = comparison_change(bundle, comparison) if comparison.evidence_better is None else None
+        likely = luck.range if luck is not None and _contrast_margin(bundle, comparison) is None else None
         allows = page.ruled_allows(
             verdict.arm,
             ruler,
-            comparison.interval,
+            likely or comparison.interval,
             form=form,
             places=places,
             higher_is_better=comparison.higher_is_better,
             measure=comparison.name,
             kind=comparison.reading,
+            named=_RANGE_SAID if likely is not None else "The interval",
         )
         if _unvaried_means(surface, comparison) is not None:
             # Neither arm varied, so the table draws no interval, and the sentence claims none either.
@@ -225,7 +257,20 @@ def contrast_evidence(
                 ),
             ]
             return " ".join([*lead, *said])
-        if paired:
+        if luck is not None and comparison.verdict != "not_separated":
+            # An undecided contrast's own words say its luck; a decided one's say what the stricter test called.
+            said.insert(0, STRICT_AND_LUCK.format(luck=luck_said(luck.luck)))
+        if paired and luck is not None and comparison.verdict == "not_separated":
+            size = page.ruled_change_size(
+                ruler, comparison.delta, form=form, places=places, measure=comparison.name, kind=comparison.reading
+            )
+            unit = "" if ruler.unit != PERCENT else " point" if size == "1" else " points"
+            side = standing_side(comparison.delta, higher_is_better=comparison.higher_is_better)
+            stands = estimate_sentence(
+                side, verdict.arm, verdict.control, cases=comparison.control.n_cases, size=f"{size}{unit}"
+            )
+            said += [stands, allows]
+        elif paired:
             said.append(f"Over {comparison.control.n_cases} paired cases, {allows[:1].lower()}{allows[1:]}")
         else:
             said += [f"The test read {_comparison_cases(comparison)} cases.", allows]
@@ -832,27 +877,28 @@ def contrast_verdicts(
             named = arm(comparison.contrast.variant_key, comparison.contrast.apparatus_class_id)
             control = arm(comparison.control.variant_key, comparison.control.apparatus_class_id)
             outcome = comparison.verdict
+            small = PageForms.small_n(comparison)
             if (nothing := _nothing_graded_why(comparison, silent, named, control)) is not None:
                 detail = nothing
                 words = f"not tested ({nothing})"
-            elif (small := PageForms.small_n(comparison)) is not None:
+            elif small is not None:
                 reason = "too_few_cases"
                 detail = f"{small} case{'' if small == 1 else 's'}, under the {MIN_CASES} a rate needs"
                 words = f"not tested (n={small})"
             else:
-                secondary = family.primary is not None and (
-                    comparison.name != family.primary or comparison.reading == "trial"
-                )
+                primary = comparison.name == family.primary and comparison.reading != "trial"
                 words = _contrast_words(
+                    bundle,
                     comparison,
                     (named, control),
                     margin,
                     heading,
                     ruler,
                     forms,
-                    secondary=secondary,
-                    provable=family.primary is not None and not secondary,
+                    on_its_bet=_on_its_bet(family, comparison),
+                    provable=primary,
                 )
+            luck = comparison_change(bundle, comparison) if nothing is None and small is None else None
             verdicts.append(
                 Verdict(
                     kind="contrast",
@@ -875,22 +921,46 @@ def contrast_verdicts(
                     margin=margin,
                     margin_source=comparison.margin_source,
                     materiality=None if nothing else comparison.materiality,
+                    luck=luck.luck if luck is not None else None,
                     words=words,
                 )
             )
     return verdicts
 
 
-def _verdict_cell(verdict: Verdict) -> str:
-    """A contrast's verdict as the contrasts table's cell says it: its words, the undecided reading in its short cell
-    form (:data:`~threetears.evals.analysis.style.CANNOT_TELL_APART`), since the row's columns name both arms."""
-    if verdict.outcome != "not_separated" or verdict.control is None:
+def _on_its_bet(family: ComparisonFamily, comparison: FamilyComparison) -> bool:
+    """Whether an undecided contrast is said by where the arm stands: a bet read it, or it is a secondary reading of a
+    family decided on its primary."""
+    secondary = family.primary is not None and (comparison.name != family.primary or comparison.reading == "trial")
+    return comparison.verdict == "not_separated" and (comparison.evidence_better is not None or secondary)
+
+
+def _verdict_cell(
+    verdict: Verdict, comparison: FamilyComparison, family: ComparisonFamily, luck: ChangeLuck | None, added: str
+) -> str:
+    """What a contrast came to as the contrasts table's cell says it, the arms left to the row's own columns: by its
+    luck where it holds one, the luck column beside it holding the figure; else that it is undecided, or what the
+    strict test called. A contrast its bet speaks for keeps its whole words.
+
+    :param verdict: The contrast's verdict.
+    :param comparison: The comparison it was read from.
+    :param family: Its family.
+    :param luck: What its change comes to by luck; None where it holds none.
+    :param added: What its words add to the decision (:func:`_added_words`).
+    :return: The cell's text.
+    """
+    if verdict.outcome == "untested" or _on_its_bet(family, comparison):
         return verdict.words
-    sentence = comparison_words("not_separated", verdict.arm, verdict.control)
-    # prose-canary: allow — Verdict.words is the sentence comparison_words rendered, not anything a model wrote
-    rest = verdict.words.removeprefix(sentence)
-    # An undecided contrast the bet read says where the arm stands (:func:`_contrast_words`), which has no short form.
-    return verdict.words if rest == verdict.words else CANNOT_TELL_APART + rest
+    if luck is not None:
+        return luck.verdict() + added
+    return UNDECIDED_NO_LUCK + added if verdict.outcome == "not_separated" else verdict.words
+
+
+def _strict_cell(verdict: Verdict, comparison: FamilyComparison) -> str:
+    """What the stricter test calls a contrast, and why where it could call none."""
+    called = STRICT_CALLS.get(verdict.outcome, verdict.outcome)
+    why = written_reason(comparison.not_separated_reason)
+    return f"{called}: {why}" if why else called
 
 
 def _decided_when(comparison: FamilyComparison, forms: PageForms) -> str:
@@ -904,6 +974,7 @@ def _decided_when(comparison: FamilyComparison, forms: PageForms) -> str:
 
 
 def _contrast_words(
+    bundle: AnalysisContextBundle,
     comparison: FamilyComparison,
     arms: tuple[str, str],
     margin: float | None,
@@ -911,30 +982,51 @@ def _contrast_words(
     ruler: MeasureRuler,
     forms: PageForms,
     *,
-    secondary: bool = False,
+    on_its_bet: bool = False,
     provable: bool = False,
 ) -> str:
     """A tested contrast's verdict in words: the verdict naming the arm and the control (``arms``) by label, why where
     there is more to say, its margin, materiality. An undecided contrast the bet read, and every secondary reading of a
     family decided on its primary, says where the arm stands (``v2 ahead of v1, undecided``), never that the evidence
-    cannot tell the arms apart; a question's undecided primary (``provable``), which its bet can still decide, says its
+    leaves the arms undecided; any other undecided one is said by its luck where it holds one; a question's undecided primary (``provable``), which its bet can still decide, says its
     proof is pending (``v2 ahead of v1, proof pending``)."""
-    on_runs = ", declared on the runs" if comparison.margin_source == "run" else ""
-    undecided_bet = comparison.verdict == "not_separated" and (comparison.evidence_better is not None or secondary)
-    return (
-        (
-            standing_words(
-                standing_side(comparison.delta, higher_is_better=comparison.higher_is_better),
-                *arms,
-                higher_is_better=comparison.higher_is_better,
-                provable=provable and comparison.evidence_better is not None,
-            )
-            if undecided_bet
-            else comparison_words(comparison.verdict, *arms, higher_is_better=comparison.higher_is_better)
-            + _decided_when(comparison, forms)
+    luck = comparison_change(bundle, comparison) if comparison.verdict == "not_separated" else None
+    if on_its_bet:
+        said = standing_words(
+            standing_side(comparison.delta, higher_is_better=comparison.higher_is_better),
+            *arms,
+            higher_is_better=comparison.higher_is_better,
+            provable=provable and comparison.evidence_better is not None,
         )
+    elif luck is not None:
+        said = luck.clause(*arms)
+    else:
+        said = comparison_words(comparison.verdict, *arms, higher_is_better=comparison.higher_is_better)
+    by_luck = luck is not None and not on_its_bet
+    return said + _added_words(comparison, margin, heading, ruler, forms, by_luck=by_luck)
+
+
+def _added_words(
+    comparison: FamilyComparison,
+    margin: float | None,
+    heading: str,
+    ruler: MeasureRuler,
+    forms: PageForms,
+    *,
+    by_luck: bool,
+) -> str:
+    """What a contrast's words add to its decision: when its bet decided it, why it was not tested or not decided, its
+    margin, its materiality.
+
+    :param by_luck: Whether the decision is said by its luck: why the stricter test did not call it is then that test's
+        own (:func:`_strict_cell`), never the change's.
+    """
+    on_runs = ", declared on the runs" if comparison.margin_source == "run" else ""
+    undecided_why = None if by_luck else reason_words(comparison.not_separated_reason)
+    return (
+        _decided_when(comparison, forms)
         + (f" ({reason_words(comparison.untested_reason)})" if comparison.untested_reason else "")
-        + (f" ({reason_words(comparison.not_separated_reason)})" if comparison.not_separated_reason else "")
+        + (f" ({undecided_why})" if undecided_why else "")
         + (
             f" (margin {_margin_text(margin, ruler, forms, comparison)}{on_runs})"
             if comparison.verdict == "equivalent" and margin is not None
@@ -960,6 +1052,9 @@ class _ContrastRows(NamedTuple):
     bracketed: bool
     #: What every shown interval guarantees, one entry per guarantee.
     levels: set[str | None]
+    #: Whether a row holds a luck figure: the table then says each change by it, and the stricter test's interval sits
+    #: with its p and what it calls, in the statistics.
+    lucky: bool
 
 
 def _contrast_table_rows(
@@ -983,6 +1078,7 @@ def _contrast_table_rows(
     shown: list[dict[str, TableCell]] = []
     statistics: list[dict[str, TableCell]] = []
     under: list[int] = []
+    lucky = False
     # What every shown interval guarantees: one guarantee, and the header says it; more, and each cell says its own.
     levels = {
         _family_guarantee(bundle, family, forms)
@@ -1016,11 +1112,17 @@ def _contrast_table_rows(
                 measure=comparison.name,
                 kind=comparison.reading,
             )
+            luck = comparison_change(bundle, comparison)
+            margin = _contrast_margin(bundle, comparison)
+            # A row draws how big the change could be by its luck, which holds zero exactly where its luck is over 10%;
+            # one whose margin is drawn draws the stricter interval, the one the margin is read on.
+            likely = luck.range if luck is not None else None
+            drawn = likely if likely is not None and margin is None else comparison.interval
             # The interval is drawn in the row only where both arms have the cases and one was computed.
             arm_ok = charts.drawable(
                 comparison.contrast.variant_key,
                 min(comparison.contrast.n_cases, comparison.control.n_cases),
-                comparison.interval if comparison.delta is not None else None,
+                drawn if comparison.delta is not None else None,
                 heading,
             )
             control_ok = charts.drawable(
@@ -1047,8 +1149,8 @@ def _contrast_table_rows(
                     "change": forms.ruled_change_cell(
                         ruler,
                         comparison.delta,
-                        interval=comparison.interval if arm_ok and control_ok and unvaried is None else None,
-                        margin=_contrast_margin(bundle, comparison),
+                        interval=drawn if arm_ok and control_ok and unvaried is None else None,
+                        margin=margin,
                         form=form,
                         places=places.change if places is not None else None,
                         measure=comparison.name,
@@ -1057,7 +1159,32 @@ def _contrast_table_rows(
                     "interval": forms.of_measure(
                         TableCell(value=interval), measure=comparison.name, kind=comparison.reading
                     ),
-                    "verdict": TableCell(value=_verdict_cell(verdict)),
+                    "range": forms.of_measure(
+                        TableCell(
+                            value=unvaried
+                            or _interval_on_delta(
+                                likely,
+                                ruler,
+                                forms,
+                                form=form,
+                                places=places,
+                                measure=comparison.name,
+                                kind=comparison.reading,
+                            )
+                        ),
+                        measure=comparison.name,
+                        kind=comparison.reading,
+                    ),
+                    "luck": TableCell(value=luck_said(luck.luck) if luck is not None else LUCK_UNKNOWN),
+                    "verdict": TableCell(
+                        value=_verdict_cell(
+                            verdict,
+                            comparison,
+                            family,
+                            luck,
+                            _added_words(comparison, margin, verdict.heading, ruler, forms, by_luck=luck is not None),
+                        )
+                    ),
                     "cases": TableCell(value=_comparison_cases(comparison) + _lost_text(held_control, held_arm)),
                 }
             )
@@ -1082,9 +1209,19 @@ def _contrast_table_rows(
                         )
                     ),
                     "p_adjusted": _fixed_cell(forms.p(comparison.p_adjusted)),
+                    "interval": shown[-1]["interval"],
+                    "strict": TableCell(value=_strict_cell(verdict, comparison)),
                 }
             )
-    return _ContrastRows(shown, statistics, under, bracketed, levels)
+            lucky |= luck is not None
+    if lucky:
+        # A pair with no luck figure says so, and keeps what the engine's own test came to, with its range beside it,
+        # since no column of this table holds that interval.
+        for row in shown:
+            if row["luck"].value == LUCK_UNKNOWN and row["interval"].value not in (None, row["range"].value):
+                said = str(row["verdict"].value).replace(UNDECIDED_NO_LUCK, UNDECIDED, 1)
+                row["verdict"] = TableCell(value=f"{said} ({row['interval'].value})")
+    return _ContrastRows(shown, statistics, under, bracketed, levels, lucky)
 
 
 def _comparison_blocks(
@@ -1162,6 +1299,14 @@ def _comparison_blocks(
         )
     if shown:
         blocks += _contrasts_tables(bundle, comparisons.families, laid, arm, forms)
+        if laid.lucky:
+            blocks.append(_note(STRICTER_LEAD))
+            if any(
+                _contrast_margin(bundle, one) is not None
+                for family in comparisons.families
+                for one in family.comparisons
+            ):
+                blocks.append(_note(MARGIN_DRAWN))
     blocks += _nothing_compared_note(bundle, arm)
     blocks.extend(_note(disclosure_words(family.disclosure)) for family in comparisons.families)
     # The decision's plan sentence follows its own table's notes, before the leads' table and theirs.
@@ -1272,10 +1417,29 @@ def _contrasts_tables(
         TableColumn(key="control", header=f"▸ {controls[0]}" if len(controls) == 1 else "Control", term="control"),
         TableColumn(key="arm", header=candidates[0] if two_arms else "Value", term="arm mean"),
         TableColumn(key="change", header="Change", term="change"),
-        TableColumn(key="interval", header=interval_head, term="interval"),
-        TableColumn(key="verdict", header="Verdict", term="verdict"),
+        *(
+            [
+                TableColumn(key="luck", header=LUCK_HEADER, term="luck"),
+                TableColumn(key="verdict", header=SO_HEADER, term="verdict"),
+                TableColumn(key="range", header=RANGE_HEADER, term="likely range"),
+            ]
+            if laid.lucky
+            else [
+                TableColumn(key="interval", header=interval_head, term="interval"),
+                TableColumn(key="verdict", header="Verdict", term="verdict"),
+            ]
+        ),
         TableColumn(key="cases", header="Cases", term="cases"),
     ]
+    stricter = (
+        [
+            TableColumn(key="interval", header=f"Stricter {_uncapped(interval_head)}", term="interval"),
+            TableColumn(key="strict", header=STRICT_CALL_HEADER),
+        ]
+        if laid.lucky
+        else []
+    )
+    titled = "Stricter test and statistics" if laid.lucky else "Statistics"
     against = f"against {arm(control)}" if control is not None else "against the control"
     return [
         TableBlock(
@@ -1296,18 +1460,22 @@ def _contrasts_tables(
         TableBlock(
             section="contrasts",
             name="exploratory_comparison_statistics" if exploratory else "comparison_statistics",
-            title="Exploratory statistics" if exploratory else "Statistics",
+            title=f"Exploratory: {titled[:1].lower()}{titled[1:]}" if exploratory else titled,
             columns=[
                 TableColumn(key="question", header="Question"),
                 TableColumn(key="reading", header="Reading", term="reading"),
                 TableColumn(key="contrast", header="Arm"),
                 TableColumn(key="control_mean", header="Control mean", term="control mean"),
                 TableColumn(key="arm_mean", header="Arm mean", term="arm mean"),
+                *stricter,
                 TableColumn(key="hedges_g", header="Hedges' g", term="Hedges' g"),
                 TableColumn(key="pairing_r", header="Pairing r", term="pairing r"),
                 TableColumn(key="p_adjusted", header="Adjusted p", term="adjusted p"),
             ],
-            rows=statistics,
+            rows=[
+                {key: cell for key, cell in row.items() if laid.lucky or key not in ("interval", "strict")}
+                for row in statistics
+            ],
             order="row for row as the contrasts above",
             total_rows=len(statistics),
             details=True,

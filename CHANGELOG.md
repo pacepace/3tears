@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a page with no written report says how likely luck is
+
+**Changed.** Code's own campaign and aspect pages, the quick print and the exit line say a change by how often luck alone
+would do it, in the words and by the reader a written report uses, where they said the evidence could not tell two arms
+apart. One line near the top explains the figure. A row draws its likely range; where a margin is declared it draws the
+stricter interval, which the margin is read on. The stricter test's interval, adjusted p and call sit together in the fold
+under the table. No verdict, gate, floor, margin or stored value moves. `CampaignLine.outcome_short` reads `Undecided`
+where it read `Cannot tell apart`.
+
+**Fixed.** The likely range of a cost under a billionth of a dollar ran backwards: its step was matched by a fixed amount,
+which took every such cost for none.
+
 ### evals: an estimate plans and prices under the launch's spend mode, and says what the kind disclosed
 
 **Fixed** (#1618). A kind planning or pricing an estimate's arms read `launch_group.spend_mode` as `apparatus`

@@ -560,14 +560,18 @@ def arm_display_name(name: str, levers: Iterable[str], declared: Mapping[str, st
     return name
 
 
-#: The reader's words for a contrast the evidence leaves undecided, as a table cell says them and the glossary defines
-#: them once: never "not separated", which a first-time reader takes for "the two are the same". A sentence says it
-#: whole, naming the arms (:func:`cannot_tell_apart`).
-CANNOT_TELL_APART = "cannot tell apart"
+#: The reader's word for a contrast neither the strict test nor a luck figure decides, as the glossary defines it once:
+#: never a phrase a first-time reader takes for "the two are the same". A contrast that holds a luck figure is said by
+#: it (:mod:`~threetears.evals.analysis.report.luck_words`); a sentence says one with none whole, naming the arms
+#: (:func:`left_undecided`).
+UNDECIDED_TERM = "undecided"
 
-#: The undecided reading where a sentence says it about its arms (``the evidence cannot tell v2 and v1 apart``,
-#: :func:`cannot_tell_apart`) or a cell in its short form: what a page links to the glossary's entry.
-CANNOT_TELL_APART_PHRASE = re.compile(r"cannot tell\b(?:[^<>]{0,160}?\s)?apart\b", re.IGNORECASE)
+#: The undecided reading where a sentence says it about its arms (``the evidence leaves v2 and v1 undecided``,
+#: :func:`left_undecided`) or a cell in its short form: what a page links to the glossary's entry.
+UNDECIDED_PHRASE = re.compile(r"\bleaves\b[^<>]{1,160}?\sundecided\b|^\s*undecided\b", re.IGNORECASE)
+
+#: The glossary's term for how often chance alone would give a difference, which a page's verdicts are said by.
+LUCK_TERM = "luck"
 
 
 #: The glossary's term for the graded evidence a bet holds, which a lead that grades it links.
@@ -605,47 +609,47 @@ def evidence_grade(evidence: float) -> str:
     )
 
 
-#: How the undecided reading opens in each of its forms (:func:`cannot_tell_apart`, :func:`cannot_tell_any_apart`): the
+#: How the undecided reading opens in each of its forms (:func:`left_undecided`, :func:`all_left_undecided`): the
 #: one owner of those words, so whether a sentence opening on them is capitalised (:func:`as_sentence`) never rests on a
 #: copy of them that a rewording would leave behind.
-_UNDECIDED_OPENING = "the evidence cannot tell "
+_UNDECIDED_OPENING = "the evidence leaves "
 
 
-def cannot_tell_apart(arms: Sequence[str], control: str) -> str:
-    """The undecided reading as a sentence says it, each arm by name and the control last: ``the evidence cannot tell
-    v2 and v1 apart``; with several arms ``the evidence cannot tell v2 or v3 apart from v1``.
+def left_undecided(arms: Sequence[str], control: str) -> str:
+    """The undecided reading as a sentence says it, each arm by name and the control last: ``the evidence leaves v2 and
+    v1 undecided``; with several arms ``the evidence leaves v2 or v3 against v1 undecided``.
 
-    The one sentence form of :data:`CANNOT_TELL_APART`: every page, print and exit line that says a contrast is
-    undecided says it so, and never "not separated" or "nothing separated".
+    The one sentence form of :data:`UNDECIDED_TERM`: every page, print and exit line that says a contrast is undecided,
+    with no luck figure to say it by, says it so.
 
     :param arms: The arms read against the control, as the page names them; at least one.
     :param control: The control, as the page names it.
     :return: The clause, with no closing stop.
     """
     if len(arms) == 1:
-        return f"{_UNDECIDED_OPENING}{arms[0]} and {control} apart"
+        return f"{_UNDECIDED_OPENING}{arms[0]} and {control} undecided"
     named = f"{', '.join(arms[:-1])} or {arms[-1]}"
-    return f"{_UNDECIDED_OPENING}{named} apart from {control}"
+    return f"{_UNDECIDED_OPENING}{named} against {control} undecided"
 
 
-def cannot_tell_any_apart(arms: Sequence[str]) -> str:
-    """The undecided reading where no arm is the control, as a choice's arms are read: ``the evidence cannot tell
-    alpha and beta apart``, with more arms ``the evidence cannot tell C, R-ground and Bad apart``. Said where no
-    reading separates any of them, plainly, without naming what was compared.
+def all_left_undecided(arms: Sequence[str]) -> str:
+    """The undecided reading where no arm is the control, as a choice's arms are read: ``the evidence leaves alpha and
+    beta undecided``, with more arms ``the evidence leaves C, R-ground and Bad undecided``. Said where no reading
+    separates any of them, plainly, without naming what was compared.
 
     :param arms: The arms, as the page names them; at least two.
     :return: The clause, with no closing stop.
-    :raises ValueError: Fewer than two arms: there is nothing to tell apart.
+    :raises ValueError: Fewer than two arms: there is nothing to decide between.
     """
     if len(arms) < 2:
-        raise ValueError(f"telling arms apart needs two or more, and {len(arms)} were given")
+        raise ValueError(f"deciding between arms needs two or more, and {len(arms)} were given")
     *first, last = arms
-    return f"{_UNDECIDED_OPENING}{', '.join(first)} and {last} apart"
+    return f"{_UNDECIDED_OPENING}{', '.join(first)} and {last} undecided"
 
 
 def as_sentence(said: str) -> str:
-    """``said`` as it opens a sentence: the undecided reading's opening word capitalised (``The evidence cannot tell v2
-    and v1 apart``), anything else as given, since an arm's name or a reading's heading opens a sentence as written.
+    """``said`` as it opens a sentence: the undecided reading's opening word capitalised (``The evidence leaves v2
+    and v1 undecided``), anything else as given, since an arm's name or a reading's heading opens a sentence as written.
     The one rule every lead, fold and bold decision capitalises by.
 
     :param said: A clause.
@@ -656,7 +660,7 @@ def as_sentence(said: str) -> str:
 
 def as_clause(said: str) -> str:
     """``said`` as it stands inside a sentence, the inverse of :func:`as_sentence`: the undecided reading's opening word
-    in lower case (``the evidence cannot tell v2 and v1 apart``), anything else as given.
+    in lower case (``the evidence leaves v2 and v1 undecided``), anything else as given.
 
     :param said: A clause, maybe sentence-cased.
     :return: The clause.
@@ -699,9 +703,15 @@ GLOSSARY: dict[str, str] = {
         "Five independent cases per arm: below it a gap has no interval; from there an interval says whether the "
         "gap would hold on more cases."
     ),
-    CANNOT_TELL_APART: (
+    UNDECIDED_TERM: (
         "The difference from the control could be chance either way, so neither arm is shown better, and it never "
         "means the two are the same."
+    ),
+    LUCK_TERM: (
+        "How often two identical versions would differ this much: the smaller it is, the less a change could be chance."
+    ),
+    "likely range": (
+        "How big the change could be by the same reading luck takes; it holds zero exactly where luck is over 10%."
     ),
     "interval": "The range the true value likely lies in; a wide one means the run measured it loosely.",
     EVIDENCE_TERM: "How strongly the cases so far favour one arm: weak below 3, moderate from 3, strong from 10.",
@@ -731,7 +741,7 @@ GLOSSARY: dict[str, str] = {
     "pairing r": "How much a case's result on one arm predicts its result on the other; high means pairing helped.",
     "adjusted p": (
         "The chance of a change this large with no real difference, raised to allow for every comparison tested; "
-        "under 0.05 the evidence tells the arms apart."
+        "under 0.05 the stricter test calls the change."
     ),
     "decision": "What the guardrail or bar came to on this arm: held or breached, cleared or missed, else undecided.",
     "stratum": "A named group of cases the author set apart, read on its own beside the whole.",
@@ -753,8 +763,8 @@ GLOSSARY: dict[str, str] = {
     "marks": "✓ passed, ✗ failed, – lost to the test setup; one mark per repeat.",
     "ran": "Every trial the arm ran, usable or not.",
     "verdict": (
-        "What a contrast came to for the arm against the control: shown better or worse, within the margin, or the "
-        "evidence cannot tell them apart."
+        "What a contrast came to for the arm against the control: shown better or worse, within the margin, or "
+        "undecided."
     ),
     "passed": "Usable trials that met every check and cleared every judged bar.",
     "answered": (
@@ -975,10 +985,11 @@ __all__ = [
     "printed_arm_labels",
     "trial_dimension",
     "BANNED_PHRASES",
-    "CANNOT_TELL_APART",
+    "LUCK_TERM",
+    "UNDECIDED_TERM",
     "EVIDENCE_TERM",
     "UNDO_LOWERING_IGNORED_SENTENCE",
-    "CANNOT_TELL_APART_PHRASE",
+    "UNDECIDED_PHRASE",
     "CASE_LABEL_CHARS",
     "CHECK_LINK_TITLE",
     "GLOSSARY",
@@ -991,8 +1002,8 @@ __all__ = [
     "HumanizeKind",
     "arm_display_name",
     "arm_name",
-    "cannot_tell_apart",
-    "cannot_tell_any_apart",
+    "left_undecided",
+    "all_left_undecided",
     "as_sentence",
     "as_clause",
     "evidence_grade",

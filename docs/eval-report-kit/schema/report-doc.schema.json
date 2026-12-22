@@ -24,7 +24,8 @@
             "bar_reads",
             "compare",
             "settle",
-            "levers"
+            "levers",
+            "cost_sources"
           ],
           "title": "Source",
           "type": "string"

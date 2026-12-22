@@ -342,6 +342,8 @@ _UNEXERCISED_FILTERS = {
     *(("compare", field) for field in ("arms", "measures", "strata")),
     ("levers", "arms"),
     ("levers", "strata"),
+    # No fixture splits a cost by source; test_cost_sources holds these.
+    *(("cost_sources", field) for field in ("arms", "aspect")),
 }
 
 #: The sources said to carry an interval whose rows no fixture gives one: no fixture's judged or config figure states

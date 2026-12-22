@@ -26,8 +26,10 @@ __all__ = [
     "LUCK_TAGS",
     "LUCK_UNKNOWN",
     "LUCK_WITHHELD",
+    "NO_LUCK",
     "RETIRED_UNDECIDED",
     "SO_HEADER",
+    "STRICT_AND_LUCK",
     "TOO_FEW",
     "UNDECIDED",
     "UNDECIDED_NO_LUCK",
@@ -36,6 +38,7 @@ __all__ = [
     "likely_range_level",
     "luck_band",
     "luck_beside",
+    "luck_clause",
     "luck_said",
     "luck_share",
     "luck_verdict",
@@ -56,8 +59,9 @@ LIKELY_RANGE: Final = "likely range"
 _NO_SIGN: Final = 0.50
 
 #: What a gap comes to that so few cases could never have shown to be clear: that nothing was seen says nothing.
-TOO_FEW: Final = "only {cases} cases, too few to tell"
-TOO_FEW_ONE: Final = "only 1 case, too few to tell"
+TOO_FEW_END: Final = "too few to tell"
+TOO_FEW: Final = f"only {{cases}} cases, {TOO_FEW_END}"
+TOO_FEW_ONE: Final = f"only 1 case, {TOO_FEW_END}"
 
 #: From here up a cost is said as a multiple of the control's; under it, as a percentage more or less.
 _TIMES_FROM: Final = 1.5
@@ -84,10 +88,14 @@ SO_HEADER: Final = "So"
 #: What a change the strict test left undecided comes to where no luck figure is held: never "the same", and never
 #: that nothing was found. The longer form stands where no luck column or caption says the figure is missing.
 UNDECIDED: Final = "undecided"
-UNDECIDED_NO_LUCK: Final = "undecided, no luck figure"
+NO_LUCK: Final = "no luck figure"
+UNDECIDED_NO_LUCK: Final = f"{UNDECIDED}, {NO_LUCK}"
 
 #: What a change shown to lie within its measure's declared margin adds to its verdict, whatever its luck.
 WITHIN_MARGIN: Final = "within the margin"
+
+#: What a change the strict test decided says of both readings, where a sentence states it.
+STRICT_AND_LUCK: Final = "The stricter test calls it; luck alone would do this {luck}."
 
 #: The one line that explains the figure and its bands, near the top of a page, once.
 HOW_TO_READ_LUCK: Final = (
@@ -201,6 +209,43 @@ def luck_verdict(
         way = ("higher" if up else "lower") if better is None else ("better" if better else "worse")
     strength: dict[LuckBand, str] = {"clear": "clearly", "likely": "likely", "chance": "maybe"}
     return f"{arm} {strength[luck_band(luck)]} {way}".lstrip()
+
+
+def luck_clause(
+    luck: float,
+    arm: str,
+    control: str,
+    *,
+    better: bool | None,
+    up: bool,
+    spend: bool = False,
+    multiple: float | None = None,
+    cases: int | None = None,
+) -> str:
+    """What a gap comes to where a sentence says it of its two arms, with the figure it is read from: a line that opens a
+    page, a listing's or an exit line, where no column holds either.
+
+    :param luck: The share, 0 to 1.
+    :param arm: The arm compared, as the reader knows it.
+    :param control: The arm it is compared with.
+    :param better: As :func:`luck_verdict` reads it.
+    :param up: As :func:`luck_verdict` reads it.
+    :param spend: As :func:`luck_verdict` reads it.
+    :param multiple: As :func:`luck_verdict` reads it.
+    :param cases: As :func:`luck_verdict` reads it.
+    :return: ``v2 likely worse than v1 (luck alone would do this 6% of the time)``, ``no sign of a difference between v2
+        and v1 (luck alone would do this 72% of the time)``, ``v2 costs 2.6× as much as v1 (luck alone would do this
+        under 0.1% of the time)``, ``only 5 cases, too few to tell v2 from v1 (…)``; with no closing stop.
+    """
+    said = luck_verdict(luck, "", better=better, up=up, spend=spend, multiple=multiple, cases=cases)
+    said = said.removesuffix(f" ({LUCK_TAGS[luck_band(luck)]})")
+    if said.endswith(" difference"):
+        said = f"{said} between {arm} and {control}"
+    elif said.endswith(TOO_FEW_END):
+        said = f"{said} {arm} from {control}"
+    else:
+        said = f"{arm} {said} {'as' if said.endswith(' as much') else 'than'} {control}"
+    return f"{said} (luck alone would do this {luck_said(luck)})"
 
 
 def _spend_verdict(luck: float, multiple: float) -> str:

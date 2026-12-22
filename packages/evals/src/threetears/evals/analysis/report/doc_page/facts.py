@@ -76,6 +76,11 @@ already hold:
   (``aspects.<aspect>.cost_source.<arm>.``), and ``cost_split`` where it cites one: one source cited is not the gap
   explained. An arm whose cost luck alone could easily set apart on every aspect has no gap to explain, and is no part of
   either. One fact of each kind for the document.
+- ``cost_at_set_rate``: page one gives an arm's cost as a multiple of the control's, by a key or in
+  its comparison table, some of that cost is a paid tool
+  priced at a rate the team set (:func:`~threetears.evals.analysis.report.keys.cost_sources.set_rate_tools`), and page
+  one neither says so nor cites the multiple without it. The fact names the tools and states that multiple on each
+  aspect holding one: a rate somebody chose moves the headline's number the day they choose another.
 - ``clear_difference_unsaid``: an arm the document compares (on page one, else by a figure key) or recommends differs
   clearly from the control (luck under 1%) on a measure outside the ones the question is decided on
   (``ReportInput.exploratory``, ``ReportInput.descriptive``), and the document neither cites that measure on that aspect
@@ -135,7 +140,7 @@ from threetears.evals.analysis.analyst.facts import confound_caveat_id, contrast
 from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE
 from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS
 from threetears.evals.analysis.errors import UnresolvableReference
-from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES
+from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES, set_rate_tools
 from threetears.evals.analysis.report.keys.figure import Figure
 from threetears.evals.analysis.report_margins import higher_is_better
 from threetears.evals.analysis.report.keys.names import reader_name
@@ -176,6 +181,7 @@ EditorFactKind = Literal[
     "cost_served_by",
     "cost_unexplained",
     "cost_split",
+    "cost_at_set_rate",
     "clear_difference_unsaid",
     "strength_words",
     "high_over_open",
@@ -221,6 +227,7 @@ def editor_facts(doc: ReportDoc, report_input: ReportInput) -> list[EditorFact]:
     facts += _caveat_facts(doc, report_input)
     facts += _served_facts(doc, report_input)
     facts += _cost_facts(doc, report_input, keys)
+    facts += _set_rate_facts(doc, report_input)
     facts += _unsaid_facts(doc, report_input, keys)
     facts += _strength_facts(doc, report_input)
     facts += _high_facts(doc, report_input)
@@ -413,7 +420,12 @@ def _call_facts(doc: ReportDoc, report_input: ReportInput, options: Dominance) -
         code = [_arm(dominant[0]), " as the one option dominating"]
     elif "decide" not in call.modes and doc.recommends:
         modes = " or ".join(_MODE_WORDS[mode] for mode in call.modes)
-        code = [f"code's call as {modes}, with no option dominating"]
+        code = [f"code's call as {modes}, with no one option at least as good as every other, cost weighed"]
+        for row in options.survivors:
+            if row.dominated_by:
+                over = [arm.removeprefix("arm:") for arm in row.dominated_by]
+                code += ["; pair by pair, ", *_arms_said([row.arm.removeprefix("arm:")], held)]
+                code += [" is dominated by ", *_arms_said(over, held)]
     else:
         return
     parts: list[_Part] = [
@@ -867,6 +879,51 @@ def _cost_fact(
     if unheld:
         parts += ["; the input holds no split of it for ", *_arms_said(unheld, set(unheld)), ", so it is not known"]
     return _fact(kind, "", [*parts, "."], report_input)
+
+
+# --- a multiple resting on a rate the team set ---------------------------------------------------------------------
+
+#: Where page one's prose sits in a document.
+_PAGE_ONE = ("headline", "lede", "decision", "confidence", "flag", "also_tested")
+
+#: Words that say a price was set, whether or not a key beside them leaves it out.
+_RATE_SAID = re.compile(
+    r"\b(?:set|configured|fixed|assumed|flat|chosen)\s+(?:\w+\s+)?(?:rate|price)|\bnot\s+(?:a\s+)?bill", re.I
+)
+
+
+def _set_rate_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[EditorFact]:
+    said = [(path, text) for path, text in report_doc_prose(doc) if path.startswith(_PAGE_ONE)]
+    keys = [(path, match.group(1)) for path, text in said for match in _KEY.finditer(text)]
+    if any(key.endswith(".times_without") for _, key in keys) or any(_RATE_SAID.search(text) for _, text in said):
+        return
+    compared, measures = _compared(doc)
+    for arm in (held.id for held in report_input.arms):
+        multiples = (f"multiples.{arm}.{FLOOR_COST_MEASURE}", f".contrast.{arm}.{FLOOR_COST_MEASURE}.multiple")
+        cited = list(dict.fromkeys(path for path, key in keys if key.endswith(multiples)))
+        # The comparison table prints each compared arm's cost as a multiple wherever it compares production cost.
+        cited += ["compare"] if arm in compared and FLOOR_COST_MEASURE in measures else []
+        on = {aspect: set_rate_tools(report_input, aspect, arm) for aspect in report_input.cost_sources}
+        tools = sorted({tool for held in on.values() for tool in held})
+        if not cited or not tools:
+            continue
+        parts: list[_Part] = [
+            f"Page one ({', '.join(cited)}) says how many times the control's cost ",
+            _arm(arm),
+            f" costs, and not that the paid tools in it ({', '.join(tools)}) are priced at a rate the team set, not at "
+            "what a provider charged",
+        ]
+        without = [
+            (aspect, f"aspects.{aspect}.cost_source.{arm}.external.times_without") for aspect in on if on[aspect]
+        ]
+        held = [(aspect, key) for aspect, key in without if _resolves(key, report_input)]
+        for index, (aspect, key) in enumerate(held):
+            parts += [
+                ", " if index else "; without them it is ",
+                _Key(key),
+                f" on {_aspect_name(report_input, aspect)}",
+            ]
+        yield _fact("cost_at_set_rate", "", [*parts, "."], report_input)
 
 
 # --- a clear difference the document says nothing of ---------------------------------------------------------------

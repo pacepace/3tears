@@ -24,10 +24,10 @@ no verdict (:func:`unfinished_line`, the ``unfinished`` rule): whether there is 
 3. **Too small.** An arm has fewer than :data:`MIN_CASES` usable cases: which arm passed more trials, and that no
    difference is called; the case floor itself is a caveat line under the scoreboard (:func:`caveat_lines`).
 4. **A declared question.** What its contrasts came to on the measure it leads on, in their own verdict words
-   (``Accuracy: the evidence cannot tell v2 and v1 apart.``), then what else the evidence tells apart.
-5. **Exploratory.** ``Exploratory:`` and the same, or with no lead measure ``the evidence cannot tell v2 and v1 apart
+   (``Accuracy: the evidence leaves v2 and v1 undecided.``), then what else the evidence tells apart.
+5. **Exploratory.** ``Exploratory:`` and the same, or with no lead measure ``the evidence leaves v2 and v1 undecided
    on any reading``, never "no difference" and never "not separated", which a first-time reader took for "the same"
-   (:func:`~threetears.evals.analysis.style.cannot_tell_apart`).
+   (:func:`~threetears.evals.analysis.style.left_undecided`).
 
 A guardrail an arm is not shown safe on is a second sentence, what it means for the decision first: ``v2 may do worse
 than v1 on the No invented total score guardrail.``
@@ -35,7 +35,7 @@ than v1 on the No invented total score guardrail.``
 **An arm not read against the control is never compared with it** (:func:`~threetears.evals.analysis.cells.unread_arms`,
 the one question every arm-level reader asks): an arm split on the answering model or on a host measure's definition,
 or two arms read under different definitions, or under none recorded. No rule says it passed more or less often, or
-that the evidence cannot tell it apart; a sentence of its own says it is not compared, and why (:func:`_not_compared`).
+that it is undecided; a sentence of its own says it is not compared, and why (:func:`_not_compared`).
 
 **One result, one sentence.** The aspect page's verdict and the quick print's first line print
 :attr:`VerdictLine.text`; the exit line opens with :attr:`~VerdictLine.lead`. A campaign page leading on a measure a
@@ -52,7 +52,7 @@ contrast on it can tell the arms apart, so a line leading on it would state the 
 evidence does show. Where each arm passed the same count of the same graded trials (:func:`arms_tie_on_pass_rate`), or
 reads a grader's measure, check or judged dimension the same over the same cases (:func:`arms_tie_on`), no contrast on
 it can separate them, so the line leads on the next reading listed; where none separates them, it says the evidence
-cannot tell the arms apart, plainly, never listing what was compared. A tied reading stays in the tables, as data. A tie a
+leaves the arms undecided, plainly, never listing what was compared. A tied reading stays in the tables, as data. A tie a
 margin settles is none: it answers the question. The advice above the line is never moved by a tie: it reads the
 reading fixed in advance (:func:`advised_verdicts`), and where that one ties it says its action alone
 (``Advice: keep v1.``).
@@ -100,7 +100,7 @@ from threetears.evals.analysis.completeness import (
 )
 from threetears.evals.analysis.floors import definitions_moved, margin_held
 from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR
-from threetears.evals.analysis.style import cannot_tell_apart, measure_name
+from threetears.evals.analysis.style import left_undecided, measure_name
 from threetears.evals.analysis.report.words import PASS_RATE, comparison_words, judged_heading
 from threetears.evals.kernel.metrics import (
     ACCURACY_MEASURE,
@@ -396,10 +396,11 @@ class VerdictLine:
     :ivar decisions: Each decision ``text`` says, word for word and in its order, which a page sets in bold while the
         figures it rests on and the guardrails stay regular; none where nothing is decided (one arm's count, a failed
         setup, too few cases).
-    :ivar undecided: Whether a decision ``text`` says leaves arms undecided, so its words say the evidence cannot tell
-        them apart: a led contrast not separated, or no reading telling any arm apart from the control. Read off the
+    :ivar undecided: Whether a decision ``text`` says leaves arms undecided, so its words say so: a led contrast not separated, or no reading telling any arm apart from the control. Read off the
         verdicts, never off the words, so a page links that phrase's definition where the line says it. A led contrast
         the bet read is not one: it says where the arm stands and how strong the evidence is (``graded``).
+    :ivar by_luck: Whether a decision ``text`` says is said by how often luck alone would do it, so a page links that
+        word's definition and prints the line that explains it.
     :ivar graded: Whether a decision ``text`` says leaves a contrast the bet read undecided, so its words say where the
         arm stands and grade the evidence, and a page links the evidence's definition.
     :ivar advice: What to do, said above ``text`` (the proof) on every first screen: the advice line over the
@@ -414,6 +415,7 @@ class VerdictLine:
     decisions: tuple[str, ...] = ()
     undecided: bool = False
     graded: bool = False
+    by_luck: bool = False
     advice: str = ""
 
     @property
@@ -671,6 +673,7 @@ def interval_words(
     amount: Callable[[float], str],
     unit: str = "",
     higher_is_better: bool = True,
+    named: str = "The interval",
 ) -> str:
     """What an interval on an arm's change from the control allows, in a reader's words, the arm the subject: ``The
     interval allows v2 to be as much as 19.7 points worse or 17.8 better.`` where it reaches both sides of zero,
@@ -683,17 +686,18 @@ def interval_words(
     :param amount: A change's size as the sentence states it, unsigned.
     :param unit: What follows the sizes once, `` points`` for a rate; empty where ``amount`` carries the unit.
     :param higher_is_better: The reading's direction: a rise is better where True.
+    :param named: What the sentence calls the interval, its subject: ``The likely range`` for the one luck is read by.
     :return: The sentence, with its closing stop.
     """
     worse_end, better_end = (low, high) if higher_is_better else (high, low)
     sign = 1 if higher_is_better else -1
     if sign * worse_end >= 0:
         near, far = sorted((abs(low), abs(high)))
-        return f"The interval puts {arm} between {amount(near)} and {amount(far)}{unit} better."
+        return f"{named} puts {arm} between {amount(near)} and {amount(far)}{unit} better."
     if sign * better_end <= 0:
         near, far = sorted((abs(low), abs(high)))
-        return f"The interval puts {arm} between {amount(near)} and {amount(far)}{unit} worse."
-    return f"The interval allows {arm} to be as much as {amount(worse_end)}{unit} worse or {amount(better_end)} better."
+        return f"{named} puts {arm} between {amount(near)} and {amount(far)}{unit} worse."
+    return f"{named} allows {arm} to be as much as {amount(worse_end)}{unit} worse or {amount(better_end)} better."
 
 
 def _is_cost(measure: str, bundle: AnalysisContextBundle) -> bool:
@@ -750,7 +754,7 @@ def led_sentences(
     also: Sequence[str] = (),
 ) -> list[str]:
     """The result's sentence for each arm on the measure it leads on (:func:`_lead_measure`), in its verdict's words:
-    ``Accuracy: the evidence cannot tell v2 and v1 apart.`` A contrast the question does not ask, where one is asked,
+    ``Accuracy: the evidence leaves v2 and v1 undecided.`` A contrast the question does not ask, where one is asked,
     is marked a lead. Empty where no contrast was tested on a lead measure.
 
     :param bundle: The aspect's evidence.
@@ -903,6 +907,7 @@ def verdict_line(
                     verdict.outcome == "not_separated" and not graded_contrast(bundle, verdict) for verdict in led
                 ),
                 graded=any(verdict.outcome == "not_separated" and graded_contrast(bundle, verdict) for verdict in led),
+                by_luck=any(verdict.luck is not None and not graded_contrast(bundle, verdict) for verdict in led),
                 advice=advised_said,
             )
     said = (
@@ -926,14 +931,14 @@ def verdict_line(
     if said and costs_only and read:
         # A cost is never the lead on its own: what the evidence leaves undecided first, then the cost. Only where
         # some arm is read against the control: an arm never compared with it is not undecided.
-        result = f"{_undecided(bundle, arm)} on every reading but cost; " + "; ".join(said)
+        result = f"{_undecided(bundle, arm, verdicts, ' on every reading but cost')}; " + "; ".join(said)
     elif said:
         result, undecided = "; ".join(said), False
     elif declared_question and not any(family.aspect is not None for family in bundle.multiple_comparisons.families):
         result, undecided = "The declared question is untested", False
     elif read:
-        result = _undecided(bundle, arm) + (
-            " on any reading the question asks" if declared_question else " on any reading"
+        result = _undecided(
+            bundle, arm, verdicts, " on any reading the question asks" if declared_question else " on any reading"
         )
     else:
         # Every arm is apart from the control: nothing was compared, so nothing is undecided either, and the line is
@@ -952,6 +957,7 @@ def verdict_line(
         lead=f"{result}.",
         decisions=(result,),
         undecided=undecided,
+        by_luck=undecided and _least_lucky(bundle, verdicts) is not None,
         advice=advised_said,
     )
 
@@ -1120,13 +1126,42 @@ def _control_of(bundle: AnalysisContextBundle) -> str:
     return _control_key(bundle) or bundle.scoreboard[0].variant_key
 
 
-def _undecided(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> str:
+def _least_lucky(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> Verdict | None:
+    """The undecided contrast luck is least likely to give, a cost's aside: what a line with no reading decided leads
+    on. None where none holds a luck figure, or a bet read them, whose words grade its evidence."""
+    held = [
+        verdict
+        for verdict in verdicts
+        if verdict.kind == "contrast"
+        and verdict.outcome == "not_separated"
+        and verdict.luck is not None
+        and not _is_cost(verdict.name, bundle)
+        and not graded_contrast(bundle, verdict)
+    ]
+    return min(held, key=lambda verdict: verdict.luck or 0.0, default=None)
+
+
+def _undecided(
+    bundle: AnalysisContextBundle, arm: Callable[[str], str], verdicts: Sequence[Verdict], where: str
+) -> str:
+    """What a line says where the strict test calls no reading, ``where`` naming the readings: the reading luck is least
+    likely to give and what it comes to, since "undecided" beside a luck of 2% says less than is known; where none
+    holds a luck figure, that the evidence leaves them undecided (:func:`_left_undecided`)."""
+    least = _least_lucky(bundle, verdicts)
+    if least is None:
+        return _left_undecided(bundle, arm) + where
+    return (
+        f"the stricter test calls no difference{where}; the least likely to be luck is {least.heading}: {least.words}"
+    )
+
+
+def _left_undecided(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> str:
     """That the evidence tells no arm apart from the control, the arms by name, the control last:
-    ``the evidence cannot tell v2 and v1 apart`` (:func:`~threetears.evals.analysis.style.cannot_tell_apart`). Never
+    ``the evidence leaves v2 and v1 undecided`` (:func:`~threetears.evals.analysis.style.left_undecided`). Never
     "no difference", and never "nothing separated": an undecided contrast claims none. Only the arms read against the
     control are named (:func:`_read_against_control`), and the caller asks only where one is: an arm never compared with it
     is not undecided."""
-    return cannot_tell_apart([arm(key) for key in _read_against_control(bundle)], arm(_control_of(bundle)))
+    return left_undecided([arm(key) for key in _read_against_control(bundle)], arm(_control_of(bundle)))
 
 
 def _not_read(bundle: AnalysisContextBundle) -> list[str]:

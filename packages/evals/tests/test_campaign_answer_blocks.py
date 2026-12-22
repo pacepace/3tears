@@ -35,10 +35,11 @@ from packages.evals.tests.campaign_page_support import (
 #: The lead on billing and tone: each aspect's decision, what Accuracy was on each arm, what the interval allows, at
 #: the whole points its intervals of about 35 points set (number policy, rule 2).
 _LEAD = (
-    "Accuracy on billing: v2 worse than production. Of 60 trials each, Accuracy was right on 54 for production and "
-    "18 for v2. Over 20 paired cases, the interval puts v2 between 20 and 91 points worse. Accuracy on tone: v2 "
-    "better than production. Of 60 trials each, Accuracy was right on 18 for production and 57 for v2. Over 20 "
-    "paired cases, the interval puts v2 between 24 and 95 points better."
+    "Accuracy on billing: v2 worse than production. The stricter test calls it; luck alone would do this under "
+    "0.1% of the time. Of 60 trials each, Accuracy was right on 54 for production and "
+    "18 for v2. Over 20 paired cases, the likely range puts v2 between 40 and 80 points worse. Accuracy on tone: v2 "
+    "better than production. The stricter test calls it; luck alone would do this under 0.1% of the time. Of 60 trials each, Accuracy was right on 18 for production and 57 for v2. Over 20 "
+    "paired cases, the likely range puts v2 between 45 and 83 points better."
 )
 
 
@@ -99,13 +100,13 @@ async def test_a_call_that_keeps_the_control_overrides_nothing() -> None:
 
 async def test_a_choice_aspect_every_arm_ties_on_sets_its_plain_conclusion_in_bold_as_the_other_aspects() -> None:
     """On a page of several aspects each aspect's decision is bold; refunds, where alpha and beta tie on the pass rate,
-    concludes plainly that the evidence cannot tell them apart, so that is bold too."""
+    concludes plainly that the evidence leaves them undecided, so that is bold too."""
     page = await kind_page_of("billing", "refunds")
     (lead,) = [block for block in page.blocks if isinstance(block, DisclosureBlock) and block.source == "verdict"]
 
     assert lead.emphasis == [
-        "On billing, the evidence cannot tell alpha and beta apart",
-        "On refunds, the evidence cannot tell alpha and beta apart",
+        "On billing, the evidence leaves alpha and beta undecided",
+        "On refunds, the evidence leaves alpha and beta undecided",
     ]
 
 
@@ -119,8 +120,8 @@ async def test_a_choice_with_no_report_leads_on_its_pairs_then_lays_the_pairs_ou
     assert page.readings.kind == "choice" and "recommendation" not in page.json_document()
     # The lead is each aspect's pairs; the cost's routing is a Design & provenance row, not a first-screen line.
     lead = (
-        "On billing, the evidence cannot tell alpha and beta apart. On refunds, the evidence cannot tell alpha and "
-        "beta apart."
+        "On billing, the evidence leaves alpha and beta undecided. On refunds, the evidence leaves alpha and "
+        "beta undecided."
     )
     assert opening(page) == [("verdict", lead)]
     # The pairs are code's readings, laid out after the answer wherever the scorecard puts them.

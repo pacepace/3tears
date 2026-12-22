@@ -433,8 +433,9 @@ class SurvivorRow(BaseModel):
         "by its id; the figures of each floor it is not shown to hold are among its figures."
     )
     dominated_by: list[str] = Field(
-        description="The survivors at least as good on every axis while it is not as good as them, as arm:<id>; "
-        "empty for every survivor where cost is the only axis declared."
+        description="Pair by pair: the survivors at least as good as this one on every axis, cost among them, while it "
+        "is not as good as them, as arm:<id>. An option can be dominated here with `dominant` empty, since `dominant` "
+        "must beat every survivor, not this one. Empty for every survivor where cost is the only axis declared."
     )
     dominated_with_axes: list[str] = Field(
         description="The survivors at least as good on cost, the declared axes and every extra axis with a direction, "
@@ -523,8 +524,9 @@ class Dominance(BaseModel):
         "cost."
     )
     dominant: list[str] = Field(
-        description="The survivors each at least as good as every other on every axis; two or more tie, none: none "
-        "dominates, or cost is the only axis declared (code_call.withheld says so).",
+        description="The survivors each at least as good as every other survivor on every axis, cost among them; two "
+        "or more tie. None: no one option beats them all (one may still beat another: each survivor's dominated_by), or "
+        "cost is the only axis declared (code_call.withheld says so).",
     )
     axes: list[AxisRow] = Field(description="The extra axes asked for, each compared on point estimates.")
     dominant_with_axes: list[str] = Field(
@@ -690,6 +692,12 @@ def _code_reading(report_input: ReportInput, decision: DecisionAt) -> DecisionAt
     return decision
 
 
+#: What a result says where one option beats another and none beats them all, so the two answers are not read as one.
+_PAIRS_ONLY_NOTE = (
+    "{pairs}, pair by pair, cost weighed. No option is dominant because none is at least as good as every other "
+    "survivor: the tradeoff is with the options not listed as dominated"
+)
+
 #: What a dominance result says where some options are undecided.
 _UNDECIDED_NOTE = (
     "undecided: {arms}. A gate or guardrail has no figure for them at some place it reads and none they have fails, "
@@ -840,6 +848,10 @@ def dominance(
     if undecided:
         notes.append(_UNDECIDED_NOTE.format(arms=_named_arms(undecided)))
     dominant = [] if alone else dominant_options(report_input)
+    beaten = {} if alone or dominant else {arm: over for arm in survivors if (over := dominated(arm, at_least))}
+    if beaten:
+        pairs = "; ".join(f"{_arm(arm)} is dominated by {', '.join(over)}" for arm, over in beaten.items())
+        notes.append(_PAIRS_ONLY_NOTE.format(pairs=pairs))
     dominant_with_axes = [arm for arm in survivors if all(with_axes(arm, other) for other in survivors if other != arm)]
     declared = _code_reading(report_input, decision_at(report_input))
     rule = list(dict.fromkeys(axis for family in report_input.contrast_families for axis in family.merit_axes))
