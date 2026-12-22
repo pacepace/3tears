@@ -12,7 +12,7 @@ from threetears.evals.analysis.report.blocks import TableBlock, TableCell
 from threetears.evals.analysis.report.figure_keys import aspect_costs_per_thousand, cost_basis, resolve
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.full_results import every_table
-from threetears.evals.analysis.report.parts.tables import arms_table
+from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report_input import Aspect, ReportInput, ScoreboardRow, Stat
 
@@ -39,11 +39,11 @@ def _tables(held: ReportInput) -> tuple[TableBlock, TableBlock]:
         for table in every_table(held, look, forms=forms)
         if any(column.key == f"measure:{_COST}" for column in table.columns)
     )
-    return arms_table(held, look, (), forms=forms), full
+    return arms_key(held, look, forms=forms).table, full
 
 
 def _cell(table: TableBlock, held: ReportInput, key: str, arm: str) -> TableCell:
-    """The arm's cell in a column of the options table (a row per arm, in the input's order) or of the full results
+    """The arm's cell in a column of the arms key (a row per arm, in the input's order) or of the full results
     table (found by the arm's chip)."""
     if key.startswith("cost_per_1k"):
         row = table.rows[[held_arm.id for held_arm in held.arms].index(arm)]

@@ -57,7 +57,7 @@ from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigu
 from threetears.evals.analysis.report.figure_keys import format_figure, resolve
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
-from threetears.evals.analysis.report.parts.tables import arms_table
+from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report_input import ReportInput, Unanswered
 from threetears.evals.analysis.report_input_build import report_input
@@ -466,13 +466,13 @@ def test_the_overview_of_an_arm_whose_calls_all_came_back_cites_none() -> None:
 
 
 def _cost_flags(held: ReportInput) -> list[str | None]:
-    """Each arm's cost flag in a report document's options table (the arms table) over ``held``."""
-    table = arms_table(held, block_look(held, fact_arms(held)), (), forms=PageForms.of(held))
+    """Each arm's cost flag in a report document's arms key over ``held``."""
+    table = arms_key(held, block_look(held, fact_arms(held)), forms=PageForms.of(held)).table
     return [row["cost_per_1k"].flag for row in table.rows]
 
 
 def _flag_changes(unanswered: Unanswered) -> list[tuple[str | None, str | None]]:
-    """On the Kairo round 2 input, whose options table has a cost column: each cost flag that changes when its first
+    """On the Kairo round 2 input, whose arms key has a cost column: each cost flag that changes when its first
     arm is given ``unanswered``, before and after."""
     held = dataset.report_input_of("r5")
     arm = next(iter(held.scoreboard))

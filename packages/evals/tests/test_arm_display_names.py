@@ -228,7 +228,7 @@ def _labels(node: Any) -> Iterator[str]:
 
 
 def _doc_page_surfaces(page: DocPage) -> dict[str, list[str]]:
-    """Where the document's page prints an arm: its prose, the options table, the arms key and the chart's labels."""
+    """Where the document's page prints an arm: its prose, the arms key and the chart's labels."""
     (claim,) = page.claims
     (evidence,) = claim.evidence
     assert evidence.chart is not None and isinstance(evidence.chart.chart, ChartBlock)
@@ -236,7 +236,6 @@ def _doc_page_surfaces(page: DocPage) -> dict[str, list[str]]:
     assert drawn is not None
     return {
         "prose": [above_appendix_text(page)],
-        "options": _cells(page.full_results[0], "option"),
         "arms key": _cells(page.arms_key.table, "arm"),
         "chart": list(_labels(drawn[1])),
     }
@@ -395,7 +394,7 @@ def test_a_name_capitalised_in_prose_rendering_instead_fails_the_surfaces_check(
     page = build(_draft(unmade), unmade, strict=True)
     surfaces = _doc_page_surfaces(page)
     assert _PRINTED[1] in surfaces["prose"][0], "the control: the mutation capitalises the prose"
-    assert _COMPUTED[1] in " | ".join(surfaces["options"]), "the control: the tables print the name as made"
+    assert _COMPUTED[1] in " | ".join(surfaces["arms key"]), "the control: the tables print the name as made"
     with pytest.raises(AssertionError):
         _assert_printed_everywhere(page)
 

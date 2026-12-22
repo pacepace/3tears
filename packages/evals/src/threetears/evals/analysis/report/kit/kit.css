@@ -144,6 +144,8 @@ code,.mono{font-family:var(--f-mono)}
 .before li.checked{color:var(--muted)}
 .before li.checked::before{content:"✓  "}
 section>header .body{color:var(--ink-2)}
+[data-part="claim"] .cap{font-size:var(--t-sm);color:var(--ink-2)}
+[data-part="claim"]>header .cap{color:var(--muted)}
 /* a phone keeps the table's five columns, so its last, what each gap comes to, is never past the edge: figures a step
    smaller, a row's arm under its aspect, a luck figure without the words its head says, and a verdict without the arm
    its row or its column names */

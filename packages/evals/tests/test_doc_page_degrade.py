@@ -148,8 +148,7 @@ def test_a_caveat_checked_where_code_proves_nothing_prints_a_dash() -> None:
 def test_a_recommended_arm_the_input_lacks_marks_no_row_and_the_page_one_note() -> None:
     page = _read(_recommends_gone)
 
-    options = page.full_results[0]
-    assert options.name == "options" and all(row["role"].flag is None for row in options.rows)
+    assert all(row["role"].flag is None for row in page.arms_key.table.rows)
     assert page.degraded == DEGRADED_PAGE
 
 

@@ -24,8 +24,7 @@ from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.blocks import TableBlock, TableCell
 from threetears.evals.analysis.report.figure_keys import aspect_costs_per_thousand, render, resolve
 from threetears.evals.analysis.report.parts.full_results import every_table
-from threetears.evals.analysis.report.parts.look import figure_text, quantity
-from threetears.evals.analysis.report.parts.tables import arms_key, arms_table
+from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report_input import Aspect, Measure, ReportInput, ScoreboardRow, Stat
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.forms import PageForms
@@ -89,48 +88,38 @@ def _row(table: TableBlock, report_input: ReportInput, arm: str) -> dict[str, Ta
     return table.rows[index]
 
 
-def _pass_rate_text(passed: float, usable: float) -> str:
-    drawn = quantity("share")
-    return figure_text(passed / usable * drawn.factor, drawn)
-
-
 def _key_count(report_input: ReportInput, aspect: str, arm: str, statistic: str) -> int:
     figure = resolve(f"aspects.{aspect}.scoreboard.{arm}.{statistic}", report_input)
     assert isinstance(figure.value, float)
     return int(figure.value)
 
 
-def test_the_arms_table_lays_out_a_column_group_per_aspect_in_the_inputs_order() -> None:
+def test_the_arms_key_lays_out_a_column_group_per_aspect_in_the_inputs_order() -> None:
     held = _three_aspects()
-    table = arms_table(held, block_look(held, fact_arms(held)), (), forms=PageForms.of(held))
+    table = arms_key(held, block_look(held, fact_arms(held)), forms=PageForms.of(held)).table
     keys = [column.key for column in table.columns]
     aspects = [aspect.id for aspect in held.aspects]
     grouped = [key for key in keys if "@" in key]
-    assert grouped == [
-        f"{family}@{aspect}" for aspect in aspects for family in ("pass_rate", "cost_per_1k", "usable")
-    ], "one group per aspect, in the input's order: pass rate, cost, trials"
-    assert "pass_rate" not in keys and "cost_per_1k" not in keys, "no column reads the lead aspect alone"
+    assert grouped == [f"{family}@{aspect}" for aspect in aspects for family in ("cost_per_1k", "usable")], (
+        "one group per aspect, in the input's order: cost, trials"
+    )
+    assert "usable" not in keys and "cost_per_1k" not in keys, "no column reads the lead aspect alone"
     headers = {column.key: column.header for column in table.columns}
-    assert headers["pass_rate@character adherence (v2)"] == "Character pass rate"
-    assert headers["pass_rate@queue discipline"] == "Queue discipline pass rate"
+    assert headers["usable@character adherence (v2)"] == "Character trials usable"
     assert headers["usable@arrival"] == "Arrival trials usable"
     # Every aspect's cost reads in one form, its head naming the count.
     costs = {headers[key] for key in grouped if key.startswith("cost_per_1k@")}
     assert costs == {f"{name} cost per 1,000 replies" for name in ("Character", "Arrival", "Queue discipline")}
 
 
-def test_each_aspects_pass_rate_trials_and_cost_are_what_its_keys_resolve_to() -> None:
+def test_each_aspects_trials_and_cost_are_what_its_keys_resolve_to_and_an_arm_that_ran_none_says_not_run() -> None:
     held = _three_aspects()
-    table = arms_table(held, block_look(held, fact_arms(held)), (), forms=PageForms.of(held))
+    table = arms_key(held, block_look(held, fact_arms(held)), forms=PageForms.of(held)).table
     for aspect in (aspect.id for aspect in held.aspects):
         costs = aspect_costs_per_thousand(held, aspect)
         for arm in (arm.id for arm in held.arms):
             row = _row(table, held, arm)
-            passed, usable, ran = (_key_count(held, aspect, arm, field) for field in ("passed", "usable", "ran"))
-            # The key's figure at its column's one precision (C-15, N-4): whole, or one decimal for the column.
-            shown, keyed = str(row[f"pass_rate@{aspect}"].value), _pass_rate_text(passed, usable)
-            assert abs(float(shown.rstrip("%")) - float(keyed.rstrip("%"))) <= 0.5, (shown, keyed)
-            assert row[f"pass_rate@{aspect}"].flag == f"{passed} of {usable}"
+            usable, ran = (_key_count(held, aspect, arm, field) for field in ("usable", "ran"))
             assert row[f"usable@{aspect}"].value == f"{usable} of {ran}"
             said = row[f"cost_per_1k@{aspect}"].value
             assert isinstance(said, str) and said.startswith("$"), (aspect, arm, said)
@@ -140,6 +129,17 @@ def test_each_aspects_pass_rate_trials_and_cost_are_what_its_keys_resolve_to() -
     assert _row(table, held, "qwen3.8-flash")["cost_per_1k@arrival"].value == "$2.60"
     # The cells' figures are ones prose can cite: their keys render.
     assert render("{aspects.arrival.scoreboard.September.passed}", {}, forms=PageForms.of(held)) == "127"
+    # An arm the arrival aspect never ran is not one whose calls went unpriced there.
+    arrival = next(aspect for aspect in held.aspects if aspect.id == "arrival")
+    board = {arm: row for arm, row in (arrival.scoreboard or {}).items() if arm != "1017"}
+    aspects = [
+        aspect.model_copy(update={"scoreboard": board}) if aspect.id == "arrival" else aspect for aspect in held.aspects
+    ]
+    moved = held.model_copy(update={"aspects": aspects})
+    unrun = arms_key(moved, block_look(moved, fact_arms(moved)), forms=PageForms.of(moved)).table
+    row = _row(unrun, moved, "1017")
+    assert (row["cost_per_1k@arrival"].value, row["usable@arrival"].value) == ("not run", "not run")
+    assert row["usable@queue discipline"].value == "238 of 240"
 
 
 def test_every_arm_by_measure_is_a_row_per_aspect_and_arm_with_each_aspects_own_figures() -> None:
@@ -228,6 +228,5 @@ def test_an_input_whose_other_aspects_hold_no_figures_lays_its_tables_out_for_on
     held = fixture_inputs()["r5"]
     bare = held.model_copy(update={"aspects": [*held.aspects, Aspect(id="arrival", name="arrival", readings=[])]})
     look = block_look(held, fact_arms(held))
-    assert arms_table(bare, look, (), forms=PageForms.of(bare)) == arms_table(held, look, (), forms=PageForms.of(held))
     assert arms_key(bare, look, forms=PageForms.of(bare)) == arms_key(held, look, forms=PageForms.of(held))
     assert every_table(bare, look, forms=PageForms.of(bare)) == every_table(held, look, forms=PageForms.of(held))

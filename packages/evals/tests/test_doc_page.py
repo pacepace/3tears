@@ -11,9 +11,8 @@ document itself, the input's arms, the figure keys and code's caveats.
 - **Every block is the block the analyst saw**: each evidence block's values table on the page is ``block_render``'s
   for the same kind, query, reference line and emphasis, row for row; a claim of two blocks draws both, in order; a
   reference line is code's, at the figure its key reads; emphasis is drawn.
-- **The options table** opens the appendix's tables: every arm of the input in its order, the ones ``recommends`` names
-  marked, no other, and no configuration, which the arms key beside it holds; the four tradeoff documents recommend
-  nothing, so none is.
+- **The arms key** opens the appendix: every arm of the input in its order, the ones ``recommends`` names marked, no
+  other; the four tradeoff documents recommend nothing, so none is. No table of configurations stands above it.
 - **The appendix and Method** are always on the page, in every form, after every claim.
 - **No internal id above the appendix**: no caveat id, measure key, claim id or arm id (where its name differs) is in
   the text above the appendix, which holds each block's values and every string its drawn chart shows a reader.
@@ -278,24 +277,21 @@ def test_emphasis_is_drawn() -> None:
     assert kit(_page(name)) != kit(build(plain, _input(name), strict=True))
 
 
-# --- the options table -----------------------------------------------------------------------------------------------
+# --- the arms key -----------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("name", _ALL)
-def test_every_arm_is_in_the_options_table_and_only_the_recommended_are_marked(name: str) -> None:
-    """A row per arm of the input, in its order, each named by its arm; the recommended rows say so. Each arm's
-    configuration is the arms key's alone."""
+def test_every_arm_is_in_the_arms_key_and_only_the_recommended_are_marked(name: str) -> None:
+    """A row per arm of the input, in its order, each named by its arm; the recommended rows say so. What an
+    arm ran and who priced it are nowhere above the appendix."""
     doc, page, held = _doc(name), _page(name), _input(name)
-    options = page.full_results[0]
-    marked = [index for index, row in enumerate(options.rows) if (row["role"].flag or "") == "recommended"]
+    rows = page.arms_key.table.rows
+    marked = [index for index, row in enumerate(rows) if (row["role"].flag or "") == "recommended"]
 
-    assert [row["option"].tag for row in options.rows] == [row["arm"].tag for row in page.arms_key.table.rows]
-    assert len(options.rows) == len(held.arms)
+    assert [row["arm"].tag for row in rows] == [arm.tag for arm in fact_arms(held)]
     assert marked == [i for i, arm in enumerate(held.arms) if arm.id in doc.recommends]
-    assert options.name == "options" and "Configuration" not in [column.header for column in options.columns]
-    assert "Configuration" in [column.header for column in page.arms_key.table.columns]
     above = doc_page_html(page).split('data-part="appendix"')[0]
-    assert "Priced by" not in above and "Configuration" not in above, "page one and the claims hold no options table"
+    assert "Priced by" not in above and "Configuration" not in above, "page one and the claims hold no settings"
 
 
 def test_the_four_tradeoff_documents_recommend_nothing_and_mark_no_arm() -> None:
@@ -303,7 +299,7 @@ def test_the_four_tradeoff_documents_recommend_nothing_and_mark_no_arm() -> None
     tradeoffs = [name for name in _ALL if _doc(name).story == "tradeoff"]
 
     assert len(tradeoffs) == 4
-    assert all(row["role"].flag is None for name in tradeoffs for row in _page(name).full_results[0].rows)
+    assert all(row["role"].flag is None for name in tradeoffs for row in _page(name).arms_key.table.rows)
 
 
 # --- the appendix and Method ---------------------------------------------------------------------------------------
@@ -316,7 +312,7 @@ def test_the_appendix_and_method_are_always_on_the_page_after_every_claim(name: 
     written, markdown, text = doc_page_html(page), doc_page_markdown(page), doc_page_text(page)
     last = page.claims[-1].text.split("{")[0][:24]
 
-    assert page.method and [table.name for table in page.full_results[:2]] == ["options", "arms_by_measure"]
+    assert page.method and page.full_results and page.full_results[0].name == "arms_by_measure"
     assert (
         written.index(f'id="claim-{len(page.claims)}"')
         < written.index('data-part="appendix"')
