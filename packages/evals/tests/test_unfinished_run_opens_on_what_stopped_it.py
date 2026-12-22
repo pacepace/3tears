@@ -28,7 +28,6 @@ import dataclasses
 import html
 import re
 from collections.abc import Mapping
-from functools import partial
 from typing import Any, cast
 
 import pytest
@@ -419,16 +418,11 @@ STORED: dict[str, dict[str, Any]] = {
 }
 
 
-def _end_stored(host: EvalHost, run_id: str, scope: str, status: str, *, short_by: int = 0) -> None:
-    """End the stored run ``status``, as its record would read, ``short_by`` cells before its last; ``completed`` puts it
-    back as a finished run."""
+def _end_stored(host: EvalHost, run_id: str, scope: str, status: str) -> None:
+    """End the stored run ``status``, as its record would read; ``completed`` puts it back as a finished run."""
     run = host.storage.load_eval_run(run_id, scope)
     assert run is not None
     cleared: dict[str, Any] = {"error_details": [], "cancellation_reason": None, "budget_stop_reason": None}
-    if short_by:
-        assert run.completeness is not None
-        planned = run.completeness.expected_cells + short_by
-        cleared["completeness"] = run.completeness.model_copy(update={"expected_cells": planned})
     host.storage.save_eval_run(run.model_copy(update={**cleared, "status": status, **STORED.get(status, {})}))
 
 
@@ -568,7 +562,7 @@ async def test_a_report_written_over_an_unfinished_run_is_listed_by_what_stopped
     fixture = off_loop(ops_fixture)
     host = fixture.host.eval_host
     run_id = fixture.campaign.run_ids[-1]
-    off_loop(partial(_end_stored, short_by=1), host, run_id, TOYHOST_SCOPE, "cancelled")
+    off_loop(_end_stored, host, run_id, TOYHOST_SCOPE, "cancelled")
     (job,) = (await generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)).jobs
     status = await settled(fixture.host, job.job_id)
     await run_blocking(
@@ -592,7 +586,10 @@ def _listed_then_finished(host: EvalHost, campaign_id: str, analysis_id: str | N
     # While the run stands unfinished, the page it is served says what stopped it, and nothing has moved.
     served = campaign_report(host, campaign_id, TOYHOST_SCOPE).doc_page
     assert served is not None and served.moved == ""
-    assert served.stopped.startswith("One run was cancelled; one result of ") and run_id not in served.stopped
+    assert (
+        served.stopped.startswith("One run was cancelled; how many results are missing")
+        and run_id not in served.stopped
+    )
     assert any(run_id in term.text for term in served.method), "Method lists the run and why it ended"
     assert f" was cancelled{NO_VERDICT}{REASON_SAID}" in listed.report.headline
     assert listed.outcome_short == "Did not finish"
