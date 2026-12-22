@@ -18,6 +18,7 @@ from typing import Any, get_args
 
 import pytest
 
+from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK
 from threetears.evals.analysis.report.campaign.names import aspect_name
 from threetears.evals import Answer, Eval
 from threetears.evals.analysis import (
@@ -278,12 +279,14 @@ async def test_a_broken_floor_s_warning_is_one_line_under_the_verdict_never_abov
     assert lint_prose(warning) == []
     header = [block for block in report.blocks if block.section == "header"]
     sources = [block.source for block in header if isinstance(block, DisclosureBlock)]
-    assert sources.index("verdict") + 1 == sources.index("floor"), "the warning is the line under the verdict"
+    said = [block.text for block in header if isinstance(block, DisclosureBlock)]
+    under = [text for text in said[sources.index("verdict") + 1 :] if text != HOW_TO_READ_LUCK]
+    assert under[0] == warning, "the warning is under the verdict and the line that explains its luck"
     markdown = report_markdown(report)
     lines = markdown.splitlines()
     assert lines[0] == f"# {report.title}"
     verdict = next(block.text for block in header if isinstance(block, DisclosureBlock) and block.source == "verdict")
-    assert lines.index(f"**{warning}**") == lines.index(f"**{verdict}**") + 2
+    assert lines.index(f"**{warning}**") == lines.index(HOW_TO_READ_LUCK) + 2 == lines.index(f"**{verdict}**") + 4
     # The line's words as printed: a term it first uses is linked inside it.
     page = unlinked(report_html(report))
     header_html = page[page.index("<header>") : page.index("</header>")]

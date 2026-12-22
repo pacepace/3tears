@@ -74,6 +74,7 @@ from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.report.luck_words import (
     HOW_TO_READ_LUCK,
     LUCK_UNKNOWN,
+    NO_SIGN_FROM,
     luck_band,
     luck_said,
 )
@@ -94,10 +95,6 @@ _MANY_ROWS = 8
 
 #: The small lines under the table, the document's own among them.
 _LINES = 3
-
-#: From here up luck gives a gap at least as often as not (:func:`~threetears.evals.analysis.report.luck_words.
-#: luck_verdict`'s "no sign of a difference").
-_NO_SIGN_FROM = 0.5
 
 #: A value's number, then the unit its spelling carries after it (``$16 per 1,000 replies``); a percent stays with its
 #: number.
@@ -240,7 +237,7 @@ def _row(
         so=so,
         strength=strength,
         too_few=read is not None and read.too_few,
-        quiet=read is not None and read.luck >= _NO_SIGN_FROM and not read.too_few,
+        quiet=read is not None and read.luck >= NO_SIGN_FROM and not read.too_few,
     )
 
 

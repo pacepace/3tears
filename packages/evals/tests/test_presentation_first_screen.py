@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 
+from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK
 from threetears.evals.analysis import campaign_report_html
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
@@ -177,7 +178,8 @@ _COUNT = re.compile(r"\b\d+ of \d+\b")
 def test_every_first_screen_rate_carries_its_count(rungs: dict[str, _Rung], name: str) -> None:
     page = rungs[name].page
     for block in _said(page.blocks):
-        if _RATE.search(block.text) and block.section != "warnings":
+        # The line that explains luck names the edges of its bands, no rate this page read.
+        if _RATE.search(block.text) and block.section != "warnings" and block.text != HOW_TO_READ_LUCK:
             assert _COUNT.search(block.text), block.text
     # The scorecard's matrix, which a desktop's first screen shows under the caveats: each rate cell its count.
     (matrix,) = [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "scorecard"]
@@ -254,7 +256,7 @@ def test_a_lead_the_caller_supplies_replaces_code_s_in_place_and_the_rest_of_the
     given = DisclosureBlock(
         section="answer",
         source="verdict",
-        text="Undecided, so production stays: 10 cases cannot tell v2 apart from it.",
+        text="Undecided, so production stays: luck alone could part v2 from it on 10 cases.",
         tone="open",
     )
     supplied = build_campaign_report(shape.campaign, shape.readings, shape.reports, lead=[given])

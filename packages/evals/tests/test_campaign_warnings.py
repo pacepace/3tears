@@ -305,8 +305,9 @@ async def test_a_campaign_stating_no_grader_order_and_asking_no_question_leads_o
     (row,) = result.page.readings.readings
     lead, _ = _bold(build_campaign_report(unstated, result.page.readings, reports))
     assert lead == (
-        f"**Pass rate: same against current {READING_WORDS[row.reading]}. Of 30 cases each, current passed 20 and same "
-        "26. The interval puts same between 0.01 and 43 points better.**"
+        f"**Pass rate: same against current {READING_WORDS[row.reading]}. The stricter test calls it; luck alone would do this "
+        "3% of the time. Of 30 cases each, current passed 20 and same 26. The likely range puts same between 7 and 33 "
+        "points better.**"
     )
     led, _ = _bold(build_campaign_report(stated, result.page.readings, reports))
     assert led.startswith(f"**{_ADVICE}Right score: ") and led.endswith(".**") and ", a lead" not in led
@@ -380,8 +381,8 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
     lead, warning = _bold(page)
     assert lead == (
         f"**Pass rate: v2 against production {READING_WORDS[row.reading]}. The stricter test calls it; luck alone would "
-        "do this under 0.1% of the time. Of 20 cases each, production passed 6 and v2 19. The likely range puts v2 "
-        "between 45 and 83 points better.**"
+        "do this under 0.1% of the time. Of 20 cases each, production passed 6 and v2 19. The interval puts v2 between "
+        "28 and 88 points better.**"
     )
     assert warning == "**v2 may do worse than production on the reply polite (judged) guardrail on billing.**"
     html = header_html(page)
@@ -531,7 +532,7 @@ def test_a_pass_rate_one_arm_differs_on_keeps_the_pass_rate_lead() -> None:
 
     (lead,) = _warned(shape.page().blocks, "verdict")
 
-    assert lead.startswith("Pass rate: R-ground against C ")
+    assert lead.startswith("Pass rate: R-ground is level with C, no sign of a difference: luck alone would do this ")
 
 
 def test_a_tie_a_margin_settles_is_no_tie() -> None:

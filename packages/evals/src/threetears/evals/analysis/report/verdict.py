@@ -101,6 +101,7 @@ from threetears.evals.analysis.completeness import (
 from threetears.evals.analysis.floors import definitions_moved, margin_held
 from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR
 from threetears.evals.analysis.style import left_undecided, measure_name
+from threetears.evals.analysis.report.luck_words import NO_SIGN_FROM
 from threetears.evals.analysis.report.words import PASS_RATE, comparison_words, judged_heading
 from threetears.evals.kernel.metrics import (
     ACCURACY_MEASURE,
@@ -1152,9 +1153,13 @@ def _undecided(
     least = _least_lucky(bundle, verdicts)
     if least is None:
         return _left_undecided(bundle, arm) + where
-    return (
-        f"the stricter test calls no difference{where}; the least likely to be luck is {least.heading}: {least.words}"
-    )
+    if least.luck is not None and least.luck >= NO_SIGN_FROM:
+        named, control = [arm(key) for key in _read_against_control(bundle)], arm(_control_of(bundle))
+        if len(named) == 1:
+            return f"no sign of a difference between {named[0]} and {control}{where}"
+        return f"no sign of a difference from {control} for {' or '.join(named)}{where}"
+    said = f"The least likely to be luck is {least.heading}: {least.words}"
+    return f"the stricter test calls no difference{where}. {said}"
 
 
 def _left_undecided(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> str:

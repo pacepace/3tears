@@ -550,13 +550,15 @@ def _with_equal_weight_row(
         if likely and unit == POINTS and cell.low_text is not None and cell.high_text is not None:
             level = _level_text(forms, INTERVAL_LEVEL)
             ends = f"{level} interval {cell.low_text} to {cell.high_text}"
-            row[column] = cell.model_copy(
+            said = cell.model_copy(
                 update={
                     "flag": _marks(cell.flag, ends),
                     **dict.fromkeys(("low", "high", "low_text", "high_text")),
                     "zero_line": False,
                 }
             )
+            # The copy is recorded under the pass rate again, as every cell of the row is.
+            row[column] = forms.of_measure(said, measure=TRIAL_PASS_NAME, kind="trial")
     return [row]
 
 

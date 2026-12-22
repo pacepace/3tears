@@ -1025,8 +1025,9 @@ _RowMeasureMap = dict[tuple[str, int] | tuple[str, int, str], tuple[str, str]]
 
 
 #: The columns whose percent is no measure's figure: how often luck alone would give a comparison's gap, which
-#: ``luck_words`` alone spells, and the share of an arm's output spent reasoning, a fact of the arm.
-_NO_MEASURE_COLUMNS = frozenset({"luck", "reasoning"})
+#: ``luck_words`` alone spells; what the gap comes to, whose percent is how much more one arm costs than the other; and the
+#: share of an arm's output spent reasoning, a fact of the arm.
+_NO_MEASURE_COLUMNS = frozenset({"luck", "verdict", "reasoning"})
 
 
 def _unheld(
