@@ -259,6 +259,11 @@ def _globals_argv(tool: str, dsn: str) -> list[str]:
     though the dsn it was handed named a database it could read. So the dsn's own database is
     passed as ``--database``; a dsn naming none keeps the tool's own default.
 
+    A name containing ``=`` or starting ``postgresql://`` / ``postgres://`` is NOT passed: the
+    tools hand ``--database`` to libpq as a ``dbname``, and libpq expands such a value as a whole
+    connection string, so the dump would connect somewhere other than the database named. For
+    that rare name the argv stays as it was before ``--database`` existed.
+
     :param tool: the dumpall executable
     :ptype tool: str
     :param dsn: the connection string, URI or key=value
@@ -268,7 +273,7 @@ def _globals_argv(tool: str, dsn: str) -> list[str]:
     """
     argv = [tool, "--dbname", dsn]
     database = _dsn_database(dsn)
-    if database:
+    if database and not _is_conninfo(database):
         argv.append(f"--database={database}")
     argv += ["--globals-only", "--no-role-passwords"]
     return argv
@@ -279,7 +284,9 @@ def _dsn_database(dsn: str) -> str | None:
 
     Both forms libpq takes: a URI, whose path names the database and whose ``dbname`` query
     parameter overrides it (libpq applies the query after the path), and ``key=value`` pairs.
-    A ``dbname`` value that is itself a connection string is expanded the way libpq expands it.
+    The value is returned as written, never expanded: the dumpall tools read ``--dbname`` with
+    ``PQconninfoParse``, which does not expand a nested ``dbname`` either, and a value that would
+    be expanded when it is used is screened out by the caller (:func:`_is_conninfo`).
 
     :param dsn: the connection string
     :ptype dsn: str
@@ -293,10 +300,12 @@ def _dsn_database(dsn: str) -> str | None:
         if query:
             database = query[-1]
         return database or None
-    database = _conninfo_pairs(dsn).get("dbname", "")
-    if "=" in database or database.startswith(_URI_SCHEMES):
-        return _dsn_database(database)
-    return database or None
+    return _conninfo_pairs(dsn).get("dbname") or None
+
+
+def _is_conninfo(value: str) -> bool:
+    """Whether libpq would expand ``value``, given as a ``dbname``, as a connection string."""
+    return "=" in value or value.startswith(_URI_SCHEMES)
 
 
 def _conninfo_pairs(conninfo: str) -> dict[str, str]:

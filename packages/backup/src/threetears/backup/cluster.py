@@ -254,7 +254,7 @@ class ClusterBackup:
         moment = when or datetime.now(UTC)
         backup_id = uuid7()
         driver = await self._detect(admin_dsn)
-        databases = await self._list_databases(admin_dsn)
+        databases, excluded = await self._list_databases(admin_dsn)
         # the WHOLE id: its leading hex is its millisecond timestamp, so a prefix of it put two sets
         # started in one millisecond under one root, the second's dumps replacing the first's. every
         # reader takes a dump's key from the manifest, so roots already written stay valid.
@@ -396,6 +396,7 @@ class ClusterBackup:
             databases=tuple(dumps),
             globals_key=globals_key,
             failed_databases=tuple(failures),
+            excluded_databases=tuple(excluded),
         )
         await self._store.put(
             manifest_key(self._config.prefix, backup_id),
@@ -609,7 +610,8 @@ class ClusterBackup:
             await conn.close()
         return driver_for_version(str(version))
 
-    async def _list_databases(self, admin_dsn: str) -> list[str]:
+    async def _list_databases(self, admin_dsn: str) -> tuple[list[str], list[str]]:
+        """The databases to dump, and the excluded ones present in the cluster (for the manifest)."""
         conn = await self._connect(admin_dsn)
         try:
             rows = await conn.fetch(_DATABASES_SQL)
@@ -635,7 +637,7 @@ class ClusterBackup:
                 extra={"extra_data": {"excluded": excluded}},
             )
         skip = set(transient) | set(excluded)
-        return [name for name in named if name not in skip]
+        return [name for name in named if name not in skip], excluded
 
     async def _count_tables(self, conn: _Connection) -> tuple[TableCount, ...]:
         """Exact per-table row counts on ``conn``: estimates would poison later verification.

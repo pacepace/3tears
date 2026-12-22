@@ -360,7 +360,6 @@ class TestTheGlobalsDumpConnectsToTheDsnsOwnDatabase:
             ("host=h dbname='my db' user=backup", "my db"),
             (r"host=h dbname='it\'s' user=backup", "it's"),
             ("dbname=first host=h dbname=second", "second"),
-            ("host=h dbname=postgresql://u@h2/inner", "inner"),
         ],
     )
     def test_the_dsns_database_is_passed_as_database(
@@ -386,9 +385,15 @@ class TestTheGlobalsDumpConnectsToTheDsnsOwnDatabase:
             "postgresql://backup@h/?sslmode=require",
             "host=h port=5432 user=backup",
             "host=h dbname='' user=backup",
+            # libpq would expand any of these, given as --database, as a whole connection string
+            "host=h dbname=postgresql://u@h2/inner user=backup",
+            "host=h dbname='postgres://u@h2/inner'",
+            "host=h dbname='a=b' user=backup",
+            "postgresql://backup@h/a%3Db",
+            "postgresql://backup@h/?dbname=postgres%3A%2F%2Fu%40h2%2Finner",
         ],
     )
-    def test_a_dsn_naming_no_database_keeps_the_tools_own_default(
+    def test_no_database_or_one_libpq_would_expand_keeps_the_old_argv(
         self, driver: PostgresDriver | YugabyteDriver, dsn: str
     ) -> None:
         argv = driver.dump_globals_argv(dsn)

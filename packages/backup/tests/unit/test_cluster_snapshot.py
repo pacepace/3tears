@@ -457,6 +457,14 @@ class TestADatabaseIsLeftOutOnlyByName:
         assert [d.database for d in manifest.databases] == ["app", "other"]
         assert "locked" not in {f.database for f in manifest.failed_databases}
         assert not any(arg.endswith("/locked") for argv in dump_argv for arg in argv)
+        assert manifest.excluded_databases == ("locked",), "the set must say it does not hold `locked`"
+
+    async def test_a_name_absent_from_the_cluster_is_not_recorded(
+        self, tmp_path: Any, dump_argv: list[list[str]]
+    ) -> None:
+        manifest = await _backup_with(tmp_path, ["app"], excluded_databases=("gone",))
+
+        assert manifest.excluded_databases == ()
 
     async def test_the_name_must_match_exactly(self, tmp_path: Any, dump_argv: list[list[str]]) -> None:
         """a name, not a prefix: excluding `app` must not take `app_archive` with it."""

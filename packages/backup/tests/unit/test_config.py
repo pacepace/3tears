@@ -98,3 +98,19 @@ def test_invalid_prefix_rejected(bad_prefix: str) -> None:
 @pytest.mark.parametrize("ok_prefix", ["backups", "ranch/db-backups", "a"])
 def test_valid_prefix_accepted(ok_prefix: str) -> None:
     assert BackupConfig(passphrase=SecretStr("pw"), prefix=ok_prefix).prefix == ok_prefix
+
+
+class TestExcludedDatabasesMustBeNames:
+    """a bare str is a tuple of its characters to `in`, so "app" would exclude "a" and "p"."""
+
+    def test_the_default_is_none(self) -> None:
+        assert BackupConfig(passphrase=SecretStr("x" * 16)).excluded_databases == ()
+
+    def test_a_list_is_frozen_into_a_tuple(self) -> None:
+        config = BackupConfig(passphrase=SecretStr("x" * 16), excluded_databases=["app", "other"])  # type: ignore[arg-type]
+        assert config.excluded_databases == ("app", "other")
+
+    @pytest.mark.parametrize("bad", ["app", ("app", 3), {"app"}, None])
+    def test_anything_else_is_refused(self, bad: object) -> None:
+        with pytest.raises(ValueError, match="excluded_databases must be a tuple"):
+            BackupConfig(passphrase=SecretStr("x" * 16), excluded_databases=bad)  # type: ignore[arg-type]

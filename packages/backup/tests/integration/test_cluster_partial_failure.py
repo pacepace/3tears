@@ -269,6 +269,7 @@ class TestARoleWithoutConnectOnTheMaintenanceDatabasesStillBacksUp:
 
             assert manifest.is_complete, manifest.failed_databases
             assert [d.database for d in manifest.databases] == [app]
+            assert set(manifest.excluded_databases) == {row["datname"] for row in others}
             assert manifest.globals_key is not None
             plain = EncryptedObjectStore(store, config.passphrase, scrypt_n=config.encryption_work_factor)
             globals_sql = b"".join([chunk async for chunk in gunzip_stream(plain.open_read(manifest.globals_key))])
