@@ -144,7 +144,15 @@ def _luck(said: str) -> str:
     share, of_the_time, after = said.partition(_OF_THE_TIME)
     if not of_the_time or after:
         return escape(said or "—")
-    return f"{escape(share)}<span>{escape(of_the_time)}</span>"
+    return f'{escape(share)}<span class="said">{escape(of_the_time)}</span>'
+
+
+def _verdict(row: DocCompareRow) -> str:
+    """What the gap comes to, the arm it opens on set apart as :func:`_luck`'s words are: its row or its column names
+    it already."""
+    if not row.so.startswith(f"{row.arm} "):
+        return _said(row.so)
+    return f'<span class="said">{_said(row.arm)} </span>{escape(row.so.removeprefix(f"{row.arm} "))}'
 
 
 def _compare_row(row: DocCompareRow, *, several: bool) -> str:
@@ -152,7 +160,7 @@ def _compare_row(row: DocCompareRow, *, several: bool) -> str:
     return (
         f'<tr data-luck="{row.strength}"><th scope="row">{_said(row.aspect)}{arm}</th>'
         f'<td class="r">{_said(row.control_value)}</td><td class="r">{_said(row.value)}</td>'
-        f'<td class="luck">{_luck(row.luck)}</td><td class="so">{_said(row.so)}</td></tr>'
+        f'<td class="luck">{_luck(row.luck)}</td><td class="so">{_verdict(row)}</td></tr>'
     )
 
 
