@@ -223,8 +223,8 @@ class UnsetMeans:
     """Say what applies where a launch leaves an overlay knob unset (``None``) — its lever's ``unset_means``.
 
     An unset knob is not an empty one: the run keeps whatever its subject or its provider already has, and only the
-    host knows what that is. ``Annotated[list[str] | None, UnsetMeans("the persona's own directives")]`` has every page
-    print ``not changed (the persona's own directives)``; without the marker a page prints ``not changed (its own)``.
+    host knows what that is. ``Annotated[list[str] | None, UnsetMeans("the subject's own directives")]`` has every page
+    print ``not changed (the subject's own directives)``; without the marker a page prints ``not changed (its own)``.
     A few words that finish a parenthesis, never a sentence. Presentation: it moves no variant key.
     """
 

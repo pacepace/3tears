@@ -275,6 +275,14 @@ _SETTLES_REMEDY = (
 )
 
 
+def _keys_read(text: str) -> list[str]:
+    """Each figure key's path in a piece of prose, in order; none where one does not parse, which has its own verdict."""
+    try:
+        return [key.path for key in keys_in(text)]
+    except UnresolvableReference:
+        return []
+
+
 def _settle_verdicts(doc: ReportDoc, report_input: ReportInput) -> Iterator[DocVerdict]:
     """Each figure page one's settling line reads off an aspect with too few cases to say anything."""
     base = compared_with(report_input, doc.compare)
@@ -282,8 +290,7 @@ def _settle_verdicts(doc: ReportDoc, report_input: ReportInput) -> Iterator[DocV
     for index, entry in enumerate(doc.decision):
         if entry.slot != _SETTLES:
             continue
-        for key in _KEY.findall(entry.text):
-            path = key.strip("{}").partition("|")[0]
+        for path in _keys_read(entry.text):
             for aspect in sorted(small):
                 if f".{aspect}." in f".{path}.":
                     fault = (

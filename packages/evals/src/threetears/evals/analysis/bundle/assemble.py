@@ -1389,7 +1389,7 @@ def _lever_facts(
     """What a page says of a lever's levels that their displays cannot (:attr:`AnalysisContextBundle.lever_facts`).
 
     A cut level's whole text is kept for a lever the arms differ on alone: a level every arm shares explains no
-    difference, and a persona's or a prompt's whole text beside every bundle would outweigh the evidence. It is read off
+    difference, and a prompt's whole text beside every bundle would outweigh the evidence. It is read off
     the runs' frozen overlays, and kept under the hash the index joins the level on, so a text is never shown for
     another level.
 

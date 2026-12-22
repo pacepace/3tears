@@ -1497,10 +1497,24 @@ is supposed to move, and `ResolvesInto(lever)` names the host lever the knob is 
 entries are distinct knobs, so `ActsOn` is refused there; `MemberActsOn({"max_search_calls": "search_calls"})`
 names the measure per entry instead, and every entry it does not list reads `unchecked`. `UnsetMeans(words)` says
 what applies where a launch leaves an optional knob unset. An unset knob is not an empty one: the run keeps what its
-subject or its provider already has, so every page says it was `not changed`, and with
-`Annotated[list[str] | None, UnsetMeans("the persona's own directives")]` it says what stayed in place, `not changed (the
-persona's own directives)`. Declare it on each knob whose unset level has content of its own; a lever you register
-yourself takes it as `Sweepable(unset_means=...)`.
+subject or its provider already has, so every page says it was `not changed`, and with the marker it says what stayed
+in place: `not changed (the agent's own directives)`. Declare it on each knob whose unset level has content of its own; a
+lever you register yourself takes it as `Sweepable(unset_means=...)`.
+
+```python
+from typing import Annotated
+
+from pydantic import Field
+
+from threetears.evals.kernel.host import UnsetMeans
+from threetears.evals.schema import EvalBaseModel
+
+
+class AgentOverlays(EvalBaseModel):
+    directives: Annotated[list[str] | None, UnsetMeans("the agent's own directives")] = Field(
+        None, title="directives", description="The rules the agent is given; unset leaves the agent's own."
+    )
+```
 
 `ResolvesInto` is for a knob whose effect your host also records, resolved, as a lever of its own: a
 `reasoning_effort` overlay and an `llm_parameters` lever hashing the model parameters it resolved into, say.

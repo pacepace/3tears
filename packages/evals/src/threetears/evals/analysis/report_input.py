@@ -1775,7 +1775,7 @@ class ReportInput(_Part):
         default_factory=dict,
         exclude_if=lambda means: not means,
         description="What stayed in place where an arm left a setting unset, by the setting, as the host declares it "
-        "(`the persona's own directives`). A setting absent here has no declaration.",
+        "(`the subject's own directives`). A setting absent here has no declaration.",
     )
     configs: list[Config] = Field(default_factory=list, description="Each arm's level of each factor.")
     target_matrix: TargetMatrix | None = Field(default=None, description="A classifier's target matrix.")

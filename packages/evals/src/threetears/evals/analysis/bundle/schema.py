@@ -3480,7 +3480,7 @@ class LeverFacts(EvalDocumentModel):
         default=None,
         exclude_if=lambda words: words is None,
         description="What applies where a run leaves the lever unset, as its host declares it "
-        "(`Sweepable.unset_means`): `the persona's own directives`. None = the host declares nothing.",
+        "(`Sweepable.unset_means`): `the subject's own directives`. None = the host declares nothing.",
     )
     knob: str | None = Field(
         default=None,
@@ -3492,7 +3492,7 @@ class LeverFacts(EvalDocumentModel):
         default_factory=dict,
         exclude_if=lambda texts: not texts,
         description="The whole text of each level the arms differ on whose display is cut short, by the level's content "
-        f"hash: a string as it was set, anything else as its canonical JSON. One past {LEVEL_TEXT_CHARS:,} characters is "
+        "hash: a string as it was set, anything else as its canonical JSON. One longer than `LEVEL_TEXT_CHARS` characters is "
         "cut there and ends on `…`. A cut level absent here is not held whole.",
     )
 

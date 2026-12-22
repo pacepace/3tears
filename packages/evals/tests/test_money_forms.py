@@ -754,17 +754,18 @@ def _costing(held: ReportInput, per_1k: dict[str, float]) -> ReportInput:
     )
 
 
-def test_an_arms_key_whose_costs_are_a_cent_or_more_a_run_reads_per_run() -> None:
-    """r4 with each arm costing $0.05 to $0.09 a reply: the column reads per reply, in dollars, one form."""
+def test_an_arms_key_whose_costs_are_a_cent_or_more_a_run_reads_per_1000_as_the_charts_do() -> None:
+    """r4 with each arm costing $0.05 to $0.09 a reply: the column reads per 1,000 replies, as every chart of the page
+    states a cost, one form."""
     held = INPUTS["r4"]
     arms = [arm.id for arm in held.arms]
     planted = _costing(held, {arm: 50.0 + 10 * index for index, arm in enumerate(arms)})
     table = arms_key(planted, block_look(planted, fact_arms(planted)), forms=PageForms.of(planted)).table
     (column,) = [column for column in table.columns if column.key == "cost_per_1k"]
-    assert column.header == "Cost per reply"
+    assert column.header == "Cost per 1,000 replies"
     cells = [str(row["cost_per_1k"].value) for row in table.rows]
-    assert cells == [money_form([0.05, 0.06, 0.07, 0.08]).spell(0.05 + 0.01 * index) for index in range(len(arms))]
-    assert cells[0] == "$0.050"
+    assert cells == [money_form([50, 60, 70, 80]).spell(50.0 + 10 * index) for index in range(len(arms))]
+    assert cells[0] == "$50"
 
 
 def test_an_arms_key_under_a_cent_per_1000_runs_reads_per_1000000() -> None:

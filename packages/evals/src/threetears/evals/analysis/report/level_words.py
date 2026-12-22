@@ -45,7 +45,7 @@ def is_empty(value: object) -> bool:
 
 
 def unset_said(means: str | None = None) -> str:
-    """A level its run did not set: ``not changed (the persona's own directives)``.
+    """A level its run did not set: ``not changed (the subject's own directives)``.
 
     :param means: What stayed in place, as the host says; None where it does not.
     :return: The words.

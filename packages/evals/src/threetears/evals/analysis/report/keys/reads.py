@@ -115,6 +115,15 @@ def _the_page_s_cost(*statistics: str) -> _LedgerAs:
     return held
 
 
+def _the_page_s_cost_change(
+    report_input: ReportInput, _values: tuple[str, ...], figure: Figure
+) -> tuple[str, str, Role] | None:
+    """Two arms' costs apart per 1,000 is the change the page's tables print on its cost (:func:`cost_measure`); a
+    month's total and a multiple are no table's change."""
+    measure = cost_measure(report_input)
+    return (*measure, "change") if measure is not None and figure.statistic == "per_1k" else None
+
+
 #: An arm's cost per reply, on its scoreboard: the page's cost.
 _A_REPLY_COST = _the_page_s_cost("reply_cost_usd")
 

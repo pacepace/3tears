@@ -427,8 +427,8 @@ class Sweepable:
     """
 
     unset_means: str | None = None
-    """What applies where a run leaves this input unset, in the few words a page puts in a parenthesis: ``the persona's
-    own directives``, printed ``not changed (the persona's own directives)``. None reads ``not changed (its own)``. An unset
+    """What applies where a run leaves this input unset, in the few words a page puts in a parenthesis: ``the subject's
+    own directives``, printed ``not changed (the subject's own directives)``. None reads ``not changed (its own)``. An unset
     input is never an absent one, and only the host knows what stayed in place. Presentation, like :attr:`reader_name`.
     """
 

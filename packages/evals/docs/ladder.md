@@ -563,7 +563,7 @@ exit 4: ... The gate failed on Production cost: Prompt v1, effort high worse tha
 and the report's row for v2 at high effort:
 
 ```text
-| grid | Prompt v2, effort high | 30 | 73 of 90 trials | 90 of 90 trials | +19 pts | +1 to +30 | — | shown better, a lead |
+| grid | Prompt v2, effort high | 30 | 73 of 90 trials | 90 of 90 trials | +19 pts | 0.8% of the time | clearly better | +8 to +30 | +1 to +30 | — | shown better, a lead |
 ```
 
 **The lesson: a lever has a price, and the gate reads it.** v2 at high effort is the one cell whose pass rate is shown
@@ -799,8 +799,8 @@ sentence, and the same two side-by-side tables head its Scorecard:
 Further down it reads the two code measures that moved most:
 
 ```text
-| Report finished | 43% (16 to 75) | 86% (49 to 97) | +43 pts | 25% of the time | maybe better | 0 to +100 pts | 7 paired |
-| Must-fix findings open | 0.43 (0 to 0.92) | 0.29 (0 to 0.98) | -0.14 | almost always | no sign of a difference | -0.67 to +0.33 | 7 paired |
+| Report finished | 43% (16 to 75) | 86% (49 to 97) | +43 pts | 25% of the time | only 7 cases, too few to tell | 0 to +100 pts | 7 paired |
+| Must-fix findings open | 0.43 (0 to 0.92) | 0.29 (0 to 0.98) | -0.14 | almost always | only 7 cases, too few to tell | -0.67 to +0.33 | 7 paired |
 ```
 
 | What | Recorded |

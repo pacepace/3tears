@@ -963,9 +963,11 @@ def test_plan_kept_reads_the_planner_sized_row_s_upper_bound() -> None:
 
 
 def _page_lines(bundle: AnalysisContextBundle) -> tuple[str, list[str], list[dict[str, str]]]:
-    """An aspect page's contrast table's interval head, every line under it, and each row's reading and interval."""
+    """An aspect page's stricter test's table's interval head, every line under it, and each row's reading and interval."""
     report = build_code_only_report(bundle, assembled_at=_stamp(0))
-    (table,) = [block for block in report.blocks if isinstance(block, TableBlock) and block.name == "comparisons"]
+    (table,) = [
+        block for block in report.blocks if isinstance(block, TableBlock) and block.name == "comparison_statistics"
+    ]
     head = next(column.header for column in table.columns if column.key == "interval")
     rows = [{key: str(row[key].value) for key in ("reading", "interval")} for row in table.rows]
     return head, [block.text for block in report.blocks if isinstance(block, DisclosureBlock)], rows

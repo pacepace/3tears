@@ -4,7 +4,7 @@
 (:data:`~threetears.evals.kernel.host.kinds.NO_VALUE_DISPLAY`), and so is one it set to nothing
 (:data:`~threetears.evals.kernel.host.kinds.EMPTY_VALUE_DISPLAY`). They are different facts. An unset setting leaves in
 place whatever the subject or its provider already has, so it reads ``not changed``, with what stayed in place where the
-host says (``the persona's own directives``), else ``its own``. An empty one was taken away, and reads ``empty``. A
+host says (``the subject's own directives``), else ``its own``. An empty one was taken away, and reads ``empty``. A
 page, a tool or an editor that printed ``none`` for both would say an arm ran without something it had. Neither
 placeholder is ever shown (owner ruling, 2026-11-07).
 
@@ -30,6 +30,7 @@ from threetears.evals.analysis.report_input import Arm, ReportInput, SettingValu
 from threetears.evals.analysis.report.keys.names import page_arm_names
 from threetears.evals.analysis.report.level_words import EMPTY, is_empty, is_unset, unset_said
 from threetears.evals.analysis.style import lever_reader_name
+from threetears.evals.kernel.numbers import spell_count
 
 __all__ = [
     "SettingChange",
@@ -231,7 +232,7 @@ def _sentences(text: str) -> list[str]:
 
 def _size(text: str) -> str:
     entries = _entries(text)
-    characters = f"{sum(len(entry) for entry in entries):,} characters"
+    characters = f"{spell_count(sum(len(entry) for entry in entries))} characters"
     return f"{len(entries)} entries, {characters}" if len(entries) > 1 else characters
 
 

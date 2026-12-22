@@ -45,14 +45,17 @@ async def test_one_change_prints_one_text_on_the_written_page_the_code_page_an_a
         store=":memory:", scope=SCOPE
     )
     (fold,) = result.page.aspects
-    (row,) = [
-        row
-        for block in fold.report.blocks
-        if isinstance(block, TableBlock) and block.name == "comparisons"
-        for row in block.rows
-        if row["reading"].text == "Accuracy"
-    ]
-    change, interval = row["change"].text, row["interval"].text
+    row, strict = (
+        next(
+            row
+            for block in fold.report.blocks
+            if isinstance(block, TableBlock) and block.name == name
+            for row in block.rows
+            if row["reading"].text == "Accuracy"
+        )
+        for name in ("comparisons", "comparison_statistics")
+    )
+    change, interval = row["change"].text, strict["interval"].text
     # careful against hasty, 100% against 50% of 16 paired cases: whole points, which the interval's width sets.
     assert (change, interval) == ("+50 pts", "+5 to +84 pts")
 

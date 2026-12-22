@@ -549,7 +549,7 @@ def _with_equal_weight_row(
         cell = row[column]
         if likely and unit == POINTS and cell.low_text is not None and cell.high_text is not None:
             level = _level_text(forms, INTERVAL_LEVEL)
-            ends = f"{level} interval {cell.low_text} to {cell.high_text}"
+            ends = f"{level} interval {interval_beside(cell.low_text, cell.high_text)}"
             said = cell.model_copy(
                 update={
                     "flag": _marks(cell.flag, ends),
