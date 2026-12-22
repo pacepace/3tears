@@ -106,7 +106,10 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
     turned = change * float(contrast.delta or 0.0) < 0
     if ends is not None and turned:
         ends = (-float(ends[1]), -float(ends[0]))
-    multiple = cost_multiple(report_input, contrast)
+    multiple, levels = cost_multiple(report_input, contrast), contrast_levels(report_input, contrast)
+    if multiple is not None and levels is not None and min(levels) > 0:
+        # Where the page prints the change over the shared cases, its size is said over the same ones.
+        multiple = levels[1] / levels[0]
     if multiple is not None and turned:
         multiple = 1.0 / multiple
     return ChangeLuck(

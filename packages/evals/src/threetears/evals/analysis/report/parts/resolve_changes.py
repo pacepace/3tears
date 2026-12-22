@@ -141,6 +141,7 @@ from threetears.evals.analysis.report.parts.words import (
     PAIRED_BASIS_TEMPLATE,
     PAIRED_CASES,
     SHARED_CASES,
+    SHARED_CHANGES_NOTE,
     STRICT_INTERVAL_NOTE,
     STRICT_READ_ON,
     LUCK_WITHHELD_NOTE,
@@ -211,7 +212,8 @@ class _Change:
     What it comes to (``so``) is said after its ``note``, which is its value alone: by its ``luck`` where the input
     holds one, else in the strict test's direction. A row read by its luck carries no weight of its own (``strong``
     None): its words and its range say how sure it is, and bold would pick out the arm with the largest gap, which is
-    often the one set aside. ``likely`` marks an ``interval`` that is the likely range, and ``withheld`` a luck not given
+    often the one set aside. ``likely`` marks an ``interval`` that is the likely range, ``shared`` a ``base``
+    over the cases both arms ran in place of the control's own figure, and ``withheld`` a luck not given
     because the two arms ran different numbers of repeats."""
 
     id: str
@@ -233,6 +235,7 @@ class _Change:
     so: str = ""
     luck: ChangeLuck | None = None
     likely: bool = False
+    shared: bool = False
     withheld: bool = False
 
 
@@ -350,6 +353,8 @@ def _luck_captions(
                 every=EVERY_COMPARISON.format(n=context.forms.count_alone(several).text) if several else "",
             )
         )
+    if any(change.shared for change in changes) and _one_base(changes) is None:
+        notes.append(SHARED_CHANGES_NOTE)
     for withheld, template in ((True, LUCK_WITHHELD_NOTE), (False, NO_LUCK_NOTE)):
         without = [change for change in changes if change.luck is None and change.withheld is withheld]
         if without:
@@ -609,6 +614,10 @@ def _baselined(context: ChartContext, changes: list[_Change]) -> list[_Change]:
     reference = _reference_arm(context)
     if reference is None or _one_base(changes) is not None or all(change.base is None for change in changes):
         return changes
+    if any(change.shared for change in changes):
+        # A level over some of the control's cases is no figure the page states elsewhere, and a row has no room to say
+        # which cases: the caption says what the changes are over (:data:`SHARED_CHANGES_NOTE`).
+        return [dataclasses.replace(change, base=None) if change.shared else change for change in changes]
     groups = list(dict.fromkeys(change.group for change in changes))
     if None not in groups and all(_one_base([c for c in changes if c.group == group]) for group in groups):
         return [
@@ -755,6 +764,7 @@ def _contrast_change(
         tip=[look.name, contrast_words(report_input, contrast, named), printed.text],
         base=base,
         count=count,
+        shared=levels is not None,
         measure=key,
         kind=kind,
         texts=_decided(context, here, key, kind, printed.digits, None),

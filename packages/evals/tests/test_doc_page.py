@@ -206,8 +206,7 @@ def test_every_block_is_the_values_block_render_returns(name: str) -> None:
             assert shown.chart is not None
             columns, rows = values_table(shown.chart.chart)
             assert (columns, rows) == (seen.columns, [row.cells for row in seen.rows])
-            # A block of likely ranges states the range it draws, where its stored level is the strict interval's.
-            assert shown.unit == seen.unit and (shown.level == seen.level or seen.level == "likely range, 90%")
+            assert (shown.level, shown.unit) == (seen.level, seen.unit)
 
 
 def test_a_claim_of_two_blocks_draws_both_in_its_order() -> None:

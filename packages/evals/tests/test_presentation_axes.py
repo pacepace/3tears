@@ -655,5 +655,5 @@ def test_a_family_corrected_level_reads_plainly_in_the_chart_head() -> None:
             assert "95% interval (adjusted for 16 comparisons)" in headers
             for width, svg in _svgs(block):
                 texts = _texts(svg)
-                assert "95% intervals (adjusted for 16 comparisons)" in texts, width
+                assert any(text.endswith("95% intervals (adjusted for 16 comparisons)") for text in texts), width
                 assert not [text for text in texts if "99.69" in text], width

@@ -57,17 +57,17 @@ from threetears.evals.analysis.report.block_spec import (
     small_multiple_faults,
 )
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
-from threetears.evals.analysis.report.charts import KIT_CHARTS, level_head
+from threetears.evals.analysis.report.charts import KIT_CHARTS
 from threetears.evals.analysis.report.keys.grammar import figure_key_grammar
 from threetears.evals.analysis.report.keys.prices import price_frontier
 from threetears.evals.analysis.report.keys.resolve import render
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.parts.resolve import resolve_chart
+from threetears.evals.analysis.report.parts.resolve import as_drawn, resolve_chart
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.rows import query_rows
 from threetears.evals.kernel.errors import RefusedInput
-from threetears.evals.kernel.chart_query import ChartQuery, ChartSpec, PlannedChart
+from threetears.evals.kernel.chart_query import ChartQuery, PlannedChart
 
 __all__ = [
     "BLOCK_ROWS",
@@ -368,7 +368,7 @@ def block_render(
             valid_values_from="block_catalog",
         )
     columns, rows = values_table(drawn.chart)
-    level, domain = _as_drawn(drawn.chart, spec)
+    level, domain = as_drawn(drawn.chart, spec)
 
     def rendered(page: list[list[str]]) -> RenderedBlock:
         after = offset + len(page)
@@ -440,18 +440,6 @@ def _parameter(path: str) -> str:
     if field.startswith("reference["):
         return "reference"
     return field
-
-
-def _as_drawn(block: ChartBlock | TableBlock, spec: ChartSpec) -> tuple[str, Sequence[float]]:
-    """The interval level and the axis a drawn block prints: its spec's, but where it draws its changes' likely ranges,
-    whose name and level its head states and whose axis is fitted to them; no level where it draws no interval."""
-    data = block.data if isinstance(block, ChartBlock) else None
-    name: str | None = getattr(data, "range_name", None)
-    if name is not None:
-        return level_head(getattr(data, "level", None) or "", name), getattr(data, "domain", None) or ()
-    if data is not None and spec.level and hasattr(data, "level") and data.level is None:
-        return "", spec.domain
-    return spec.level, spec.domain
 
 
 def values_table(block: ChartBlock | TableBlock) -> tuple[list[str], list[list[str]]]:

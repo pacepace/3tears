@@ -193,7 +193,10 @@ def test_a_forest_shows_the_controls_level_where_its_rows_share_one() -> None:
         "Persona booth stays offstage · September 93.0%",
     ], heads
     assert rate == "85.3%"
-    assert cost.data.zero_label == "no change vs September ($1.89, mean of 294 cases)"
+    # The control ran cost on more cases than either candidate, and each candidate on its own share of them, so no one
+    # level is every row's start and the caption says what the changes are over.
+    assert cost.data.zero_label == "no change vs September"
+    assert "Each change is over the cases both arms ran." in cost_notes
     assert cost.data.unit_head == "$ per 1,000 replies", "what its dollars are per, once, in its head"
     assert not any("in dollars" in note for note in cost_notes)
 
