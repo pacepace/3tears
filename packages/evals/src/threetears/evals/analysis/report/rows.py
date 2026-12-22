@@ -91,6 +91,8 @@ from threetears.evals.analysis.analyst.levers import EffectRow, InteractionRow, 
 from threetears.evals.analysis.analyst.settle import Settle, SettleRow, settle_cases
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.keys.levers import arm_settings
+from threetears.evals.analysis.report.level_words import level_of
+from threetears.evals.analysis.report.setting_words import arm_setting_said
 from threetears.evals.analysis.report.keys.prices import price_frontier
 from threetears.evals.analysis.report.keys.resolve import resolve
 from threetears.evals.analysis.report_input import (
@@ -476,6 +478,12 @@ def config_grid(report_input: ReportInput) -> ReportInput:
     ids: dict[str, dict[str, str]] = {}
     for name in varying:
         values = list(dict.fromkeys(str(values[name]) for values in settings.values()))
+        # Told apart by its whole text, and named in the words every page says it in.
+        said = {
+            str(level_of(arm, name)): arm_setting_said(report_input, arm, name)
+            for arm in report_input.arms
+            if isinstance(arm.settings.get(name), str)
+        }
         own = declared.get(name)
         levels = own.levels if own is not None else []
         held = {spelled.casefold(): level.id for level in levels for spelled in (level.id, level.name or level.id)}
@@ -487,7 +495,7 @@ def config_grid(report_input: ReportInput) -> ReportInput:
                 Factor(
                     id=name,
                     name=lever_reader_name(name, report_input.lever_names),
-                    levels=[Level(id=value, name=value) for value in values],
+                    levels=[Level(id=value, name=said.get(value, value)) for value in values],
                 )
             )
             ids[name] = {value: value for value in values}

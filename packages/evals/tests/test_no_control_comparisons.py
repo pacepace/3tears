@@ -360,7 +360,7 @@ def test_a_measure_every_arm_reads_at_one_end_of_on_few_cases_is_a_line_not_the_
     table = _table(changed, arms=[DEAR], measures=[TRIAL_PASS_NAME, FLOOR_COST_MEASURE])
     assert table is not None and len(table.groups) == (1 if gathered else 2)
     said = f"Pass rate on {ASPECT.capitalize()}: only 5 cases, too few to tell (every version passed "
-    assert any(note.startswith(said) for note in table.notes) is gathered
+    assert any(said in note for note in table.notes) is gathered
     assert any("passes when" in note or "per rate" in note for note in table.notes) is not gathered
     # Alone, it is the table: a page with no row at all says less.
     alone = _table(changed, arms=[DEAR], measures=[TRIAL_PASS_NAME])

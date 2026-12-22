@@ -165,6 +165,8 @@ from threetears.evals.analysis.report.keys.reads import (
     _judged_field,
     _judged_stat,
     _late_criterion_set_at,
+    _not_compared,
+    _not_compared_measures,
     _late_names,
     _late_set_at,
     _latency,
@@ -716,6 +718,14 @@ _FAMILIES: tuple[_Family, ...] = (
         example="late_criteria.floor:answers/rate_drop/*.set_at",
     ),
     _family_of(
+        _Word("not_compared"),
+        _Ids("<measure>", _not_compared_measures),
+        what="the name of a measure the runs recorded and no arm is compared on, by its key: the only key that reads "
+        "one, so a page naming it says what could not be answered",
+        resolve=_not_compared,
+        example="not_compared.tone_lapses",
+    ),
+    _family_of(
         _Word("families"),
         _Ids("<family>", _family_places),
         _Statistic(_FAMILY_FIELDS, "<field>"),
@@ -1054,6 +1064,7 @@ _FAMILY_GROUPS: tuple[tuple[str, str, frozenset[str]], ...] = (
                 "depth",
                 "late_criteria",
                 "caveats",
+                "not_compared",
                 "overlap",
             }
         ),

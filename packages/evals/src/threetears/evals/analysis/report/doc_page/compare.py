@@ -22,9 +22,13 @@ screen; the appendix holds every one.
 every arm reads at 0% or 100% on one, would open the page on a gap of nothing: each is said once, small, wherever the
 table still has a row without it.
 
-**Under the table, a small line each**: how to read luck; then how far one version run twice read apart on the first
-measure, the scale a reader weighs the gaps above by, with how many trials each pass rate is over and what one has to do
-to pass; then what was not read. Each is said only where the input holds it.
+**Under the table, at most** :data:`_LINES` **small lines**, the document's own line on the arms the table leaves out
+among them: how to read luck; then what the arm the others are read against is, where the campaign says or nothing
+corrects for the reader taking it for something else, with what was too small to read or was not read; then how far one
+version run twice read apart on the first measure, the scale a reader weighs the gaps above by, with how many trials each
+pass rate is over and what one has to do to pass, and what the arms left out came to. A line past the last goes to Method,
+whole (:attr:`~threetears.evals.analysis.report.doc_page.model.DocCompare.aside`): small print longer than the table it
+explains is read by nobody. Each is said only where the input holds it.
 
 Each value is the arm's own figure on the aspect, as every other table of the page states and spells it, so a reader never
 meets two. Where those two would mislead beside the verdict (:func:`~threetears.evals.analysis.report.keys.luck.
@@ -77,6 +81,7 @@ from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.parts.tables import pass_rate_cell
 from threetears.evals.analysis.report.parts.words import NOT_RUN, SHARED_CASES
+from threetears.evals.analysis.report.setting_words import arm_is_said
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
@@ -86,6 +91,9 @@ __all__ = ["compare_table", "compared_measures", "compared_with"]
 
 #: The rows past which a table gathers the ones that show no sign of a difference.
 _MANY_ROWS = 8
+
+#: The small lines under the table, the document's own among them.
+_LINES = 3
 
 #: From here up luck gives a gap at least as often as not (:func:`~threetears.evals.analysis.report.luck_words.
 #: luck_verdict`'s "no sign of a difference").
@@ -474,8 +482,20 @@ def _scale_said(
     return SCALE_SAID.format(version=twice, amounts=_spread(sizes), on=on)
 
 
+def _base_said(report_input: ReportInput, base: str, look: PageLook) -> str:
+    """What the arm the table reads the others against is, once: ``C is the reference: nothing changed for this run (its
+    own directives and goals).`` A control is said only where the campaign describes it, since its name and its column's
+    place say what it is; a reference is nobody's idea of today's version until the page says so."""
+    arm = next(arm for arm in report_input.arms if arm.id == base)
+    if arm.role == "control" and not arm.description:
+        return ""
+    held = report_input.base_arm
+    said = arm_is_said(report_input, arm) if held is not None and held.id == base else ""
+    return f"{look.arm(base).name} is {said}." if said else ""
+
+
 def compare_table(
-    report_input: ReportInput, compare: PageCompare, look: PageLook, *, forms: PageForms
+    report_input: ReportInput, compare: PageCompare, look: PageLook, *, forms: PageForms, also: bool = False
 ) -> DocCompare | None:
     """Page one's comparison table (this module's account).
 
@@ -483,6 +503,8 @@ def compare_table(
     :param compare: What the document compares; an arm or a measure the input does not hold draws no row.
     :param look: The page's look.
     :param forms: The page's forms, which spell each value.
+    :param also: Whether the document says a line of its own on the arms the table leaves out, which then takes one of
+        the lines under it.
     :return: The table; None where nothing says which arm to read the others against, or nothing named has a figure on
         it.
     """
@@ -555,9 +577,11 @@ def compare_table(
     passed = _pass_said(report_input, [control.id, *arms], aspects, forms) if TRIAL_PASS_NAME in drawn else ""
     notes = [
         HOW_TO_READ_LUCK if figured else "",
-        " ".join(said for said in (left, tried) if said),
-        " ".join(said for said in (scale, passed, *shared) if said),
+        " ".join(said for said in (_base_said(report_input, base, look), *few, *unread) if said),
+        " ".join(said for said in (scale, passed, *shared, left, tried) if said),
     ]
+    lines = [note for note in notes if note]
+    room = _LINES - also
     if sum(len(group.rows) for group in groups) > _MANY_ROWS:
         groups = [_gathered(group, several=arms_said) for group in groups]
     return DocCompare(
@@ -566,5 +590,6 @@ def compare_table(
         several=arms_said,
         groups=groups,
         luck=figured,
-        notes=[note for note in (*notes, *few, *unread) if note],
+        notes=lines[:room],
+        aside=" ".join(lines[room:]),
     )

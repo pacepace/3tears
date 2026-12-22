@@ -933,6 +933,8 @@ def test_a_confidence_that_does_not_read_high_over_open_caveats_is_no_fact(form:
 #:   of what each field cites. True of each; the editor weighs the words.
 #: - r4: the weakest margin is f16's on music facts, which the document does not recommend, and its decision block has no
 #:   Watch entry. True.
+#: - s2's runs recorded orchestration time, which nothing compares, and its question asks about latency; page one names no
+#:   such measure (``aim_not_compared``). True.
 #: - Every document but s2 reads high, if the caveats aren't material, over caveats it leaves open (``high_over_open``,
 #:   added 2026-10-29 after a stored page printed that line above four uncleared caveats). True of each: s2 is low,
 #:   and every other one's form is high_if_immaterial; whether each high stands is the editor's.
@@ -942,7 +944,7 @@ _EXPECTED: dict[str, list[str]] = {
     "prototype2/r2-with-one-gate": [_SERVED, "high_over_open"],
     "prototype2/r3-without-its-configs": [_SERVED, "high_over_open"],
     "prototype2/s1": ["call_vs_dominance", "weakest_not_in_watch", _SERVED, _UNEXPLAINED, _UNTAGGED, "high_over_open"],
-    "prototype2/s2": ["call_vs_dominance", _SERVED, "clear_difference_unsaid", _UNTAGGED],
+    "prototype2/s2": ["call_vs_dominance", _SERVED, "clear_difference_unsaid", "aim_not_compared", _UNTAGGED],
     "prototype2/s3": ["high_over_open"],
     "prototype3/kairo": ["weakest_not_in_watch", _SERVED, _UNEXPLAINED, _UNTAGGED, "high_over_open"],
     "prototype3/r1": [_SERVED, "high_over_open"],

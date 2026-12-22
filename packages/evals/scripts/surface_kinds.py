@@ -325,6 +325,7 @@ KIND_ENTRIES: Mapping[str, Kind] = MappingProxyType(
         "threetears.evals.kernel.host.Ordinal": "bound",
         "threetears.evals.kernel.host.ResolvesInto": "bound",
         "threetears.evals.kernel.host.Triggered": "bound",
+        "threetears.evals.kernel.host.UnsetMeans": "bound",
         # Shapes: records, declarations and values a callable takes as well as hands back, or that only another
         # shape or a constant names. Each is read, and none is a seam.
         "threetears.evals.RootExtra": "received",

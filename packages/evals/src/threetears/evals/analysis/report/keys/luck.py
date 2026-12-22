@@ -48,6 +48,7 @@ __all__ = [
     "read_from",
     "reading_luck",
     "reading_said",
+    "small_aspects",
 ]
 
 
@@ -284,6 +285,25 @@ def read_from(report_input: ReportInput, held: Iterable[Contrast], base: str) ->
         for contrast in held
         if base in (read_against(report_input, contrast), contrast.arm if contrast.control is not None else None)
     ]
+
+
+def small_aspects(report_input: ReportInput, base: str) -> set[str]:
+    """The aspects read over too few cases to say anything against one arm
+    (:func:`~threetears.evals.analysis.report.luck_words.too_few_cases`, on every comparison of theirs that holds a luck
+    figure). A clear gap on one of them does not lift its aspect: among many measures of a few cases one always looks it.
+    None where every aspect compared is that small, since the evidence is then all of one size.
+
+    :param report_input: The report input.
+    :param base: The arm the others are read against, by id.
+    :return: The aspects, by id.
+    """
+    few: dict[str, bool] = {}
+    for contrast in read_from(report_input, [*report_input.contrasts, *report_input.exploratory], base):
+        read = contrast_luck(report_input, contrast) if contrast.aspect is not None else None
+        if read is not None and contrast.aspect is not None:
+            small = read.cases is not None and too_few_cases(read.cases)
+            few[contrast.aspect] = few.get(contrast.aspect, True) and small
+    return {aspect for aspect, small in few.items() if small} if not all(few.values()) else set()
 
 
 def contrast_levels(report_input: ReportInput, contrast: Contrast) -> tuple[float, float] | None:

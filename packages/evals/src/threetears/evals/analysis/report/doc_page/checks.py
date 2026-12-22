@@ -58,7 +58,8 @@ refused, so a revision sees everything at once.
    difference is the editor's to judge, beside the luck its facts state (``untagged_difference``): no check reads a
    document's words.
    ``compare`` is set wherever the snapshot compares an arm with a control, names candidates and measures it compares,
-   the measure the question is decided on among them, and an arm it leaves out is spoken for in ``also_tested``.
+   the measure the question is decided on among them, and an arm it leaves out is spoken for in ``also_tested``. What
+   would settle it cites no figure of an aspect with too few cases to read.
 
 Invariant 7 (``check.py`` at 1200, 1104, 688 and 390 px, light and dark) needs a browser, so it is not checked at
 storage; the package's browser tests (the ``browser`` marker) run it.
@@ -76,6 +77,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.block_spec import block_look, chart_faults, complete_chart, small_multiple_faults
+from threetears.evals.analysis.report.keys.luck import small_aspects
 from threetears.evals.analysis.report.keys.names import page_arm_names, printed_arm_name, reader_names
 from threetears.evals.analysis.report.keys.resolve import keys_in, render
 from threetears.evals.analysis.report.forms import PageForms
@@ -260,7 +262,34 @@ def check_report_doc(doc: ReportDoc, report_input: ReportInput, *, above_appendi
     verdicts += _method_verdicts(doc)
     verdicts += _page_one_verdicts(doc, forms)
     verdicts += _compare_verdicts(doc, report_input)
+    verdicts += _settle_verdicts(doc, report_input)
     return verdicts
+
+
+#: The slot that says what would settle the question.
+_SETTLES = "what_settles_it"
+
+_SETTLES_REMEDY = (
+    "size the rerun on an aspect the evidence can read (settle_cases lists each), or give this one a step of its own in "
+    "next[], which says what a larger set of its cases would show"
+)
+
+
+def _settle_verdicts(doc: ReportDoc, report_input: ReportInput) -> Iterator[DocVerdict]:
+    """Each figure page one's settling line reads off an aspect with too few cases to say anything."""
+    base = compared_with(report_input, doc.compare)
+    small = small_aspects(report_input, base) if base is not None else set()
+    for index, entry in enumerate(doc.decision):
+        if entry.slot != _SETTLES:
+            continue
+        for key in _KEY.findall(entry.text):
+            path = key.strip("{}").partition("|")[0]
+            for aspect in sorted(small):
+                if f".{aspect}." in f".{path}.":
+                    fault = (
+                        f"rests on {path!r}, and {aspect!r} has too few cases for any comparison on it to say anything"
+                    )
+                    yield DocVerdict(invariant=8, path=f"decision[{index}].text", fault=fault, remedy=_SETTLES_REMEDY)
 
 
 # --- 1. numbers come through figure keys ---------------------------------------------------------------------------

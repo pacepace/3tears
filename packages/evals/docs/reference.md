@@ -433,6 +433,7 @@ The host contract — what a consuming product declares, and what the engine nev
 - **`TemplateCaseFields`** · *host contract* · protocol · What a host's check over a template case reads of it: the fields of a seed corpus's `threetears.evals.run.SeedTemplateCase`, which is what the check is handed.
 - **`TemplateChecks`** · *host contract* · dataclass · The questions about a template, and about one of its own cases, that only the host can answer, and the kinds it launches, read wherever a template or a template case is admitted.
 - **`Triggered`** · dataclass · State that arrives on a condition rather than at t=0.
+- **`UnsetMeans`** · dataclass · Say what applies where a launch leaves an overlay knob unset (`None`) — its lever's `unset_means`.
 - **`UnsupportedSchemaError`** · exception · A schema uses a construct outside `HONOURED_KEYWORDS` — a gap to extend, never a value to pass.
 - **`WorldConformanceError`** · exception · An ENGINE gap: a check the kit cannot run, or a record its own vocabulary forbids.
 - **`WorldConformanceReport`** · dataclass · Every verdict from one run of the kit over one registry.
@@ -1233,6 +1234,8 @@ Its top-level fields, in declaration order; each one's type is described in the 
 | `goal_check_names` | `dict[str, str]` | `{}` | What a page prints for a goal check, by its expression, as the member runs' templates declare it (`EvalTemplate.goal_check_names`). |
 | `stratum_names` | `dict[str, str]` | `{}` | What a page prints for a stratum, by the stratum id a case declares, as the member runs' templates declare it (`EvalTemplate.stratum_names`). |
 | `lever_names` | `dict[str, str]` | `{}` | What every page calls each lever this bundle names, by its id, by one rule across the campaign: the name the first of the campaign's declared axes to name it stores (`SweptAxis.reader_name`, in aspect order), else the one the host declares for it (`Sweepable.reader_name`, a kind field's title, an open family's member name), so every aspect of a campaign names a lever alike. |
+| `lever_facts` | `dict[str, LeverFacts]` | `{}` | What a page says of a lever's levels that their displays cannot, by lever id: what an unset level leaves in place, the knob a resolved surface was written from, and each cut level's whole text. |
+| `unreported_names` | `dict[str, str]` | `{}` | What a reader calls each measure the results carry and the bundle does not compare (`telemetry.measures.unreported_observations`), by its key, as its registry declares it; those measures are in no catalogue. |
 | `template_id` | `str \| None` | `None` | Referenced eval_template (the Behavior), or None. |
 | `scope_id` | `str` | required | Storage scope the member runs were loaded from. |
 | `run_ids` | `list[str]` | `[]` | Resolved member-run ids (sorted). |

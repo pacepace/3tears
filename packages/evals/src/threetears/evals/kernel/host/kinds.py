@@ -81,7 +81,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from threetears.evals.kernel.errors import ValidationFailedError
-from threetears.evals.schema.hashing import canonical_json
+from threetears.evals.schema.hashing import canonical_digest, canonical_json
 from threetears.evals.kernel.host.sweepables import (
     FamilyMemberTest,
     ProductionDepartureReader,
@@ -101,9 +101,10 @@ if TYPE_CHECKING:
 #: hash, so the cut costs a reader nothing but the tail of a long value.
 _DISPLAY_LIMIT = 60
 
-#: How a frozen level with no value is displayed, and one whose value is empty: placeholders, which a reader-facing
-#: name replaces with words (``no system prompt``, :func:`~threetears.evals.analysis.report.words.reader_arm_name`). The display is
-#: what a stored variant index holds, so neither spelling ever changes.
+#: How a frozen level with no value is displayed, and one whose value is empty: placeholders, which every reader-facing
+#: surface replaces with words (:mod:`~threetears.evals.analysis.report.setting_words`). The two are different facts. A
+#: level with no value was not set by the run, which kept what its subject or provider already had; an empty one was
+#: set, to nothing. The display is what a stored variant index holds, so neither spelling ever changes.
 NO_VALUE_DISPLAY = "(none)"
 EMPTY_VALUE_DISPLAY = "(empty)"
 
@@ -217,6 +218,19 @@ class ResolvesInto:
     read_residual: ResidualReader | None = None
 
 
+@dataclass(frozen=True)
+class UnsetMeans:
+    """Say what applies where a launch leaves an overlay knob unset (``None``) — its lever's ``unset_means``.
+
+    An unset knob is not an empty one: the run keeps whatever its subject or its provider already has, and only the
+    host knows what that is. ``Annotated[list[str] | None, UnsetMeans("the persona's own directives")]`` has every page
+    print ``not changed (the persona's own directives)``; without the marker a page prints ``not changed (its own)``.
+    A few words that finish a parenthesis, never a sentence. Presentation: it moves no variant key.
+    """
+
+    words: str
+
+
 class KindContractError(TypeError):
     """A kind's model cannot be read the way the engine promises to read it — raised where it is declared."""
 
@@ -237,6 +251,7 @@ class _Knob:
     resolves_into: str | None
     member_acts_on: tuple[tuple[str, str], ...] = ()
     resolves_into_residual: ResidualReader | None = None
+    unset_means: str | None = None
 
 
 @dataclass(frozen=True)
@@ -421,6 +436,7 @@ class KindContract:
                     resolves_into=knob.resolves_into,
                     read_residual=knob.resolves_into_residual,
                     departs_production=self._departs(knob.field_name),
+                    unset_means=knob.unset_means,
                 )
             )
             if knob.family:
@@ -464,6 +480,28 @@ class KindContract:
             absent = SweepableValue.not_this_kind(self.kind)
             return {knob.lever: absent for knob in self._knobs}
         return {knob.lever: _level(knob, overlays.get(knob.field_name)) for knob in self._knobs}
+
+    def level_texts(self, run: EvalRun) -> dict[str, tuple[str, str]]:
+        """The whole text of each overlay level of a run that its display cuts short, an open family's entries included.
+
+        A level's display is a label (:data:`_DISPLAY_LIMIT` characters), so two long texts alike at their start display
+        alike; what a run was set to is read here.
+
+        :param run: The run, of this kind or another.
+        :return: Lever name -> the level's content hash and its text: a string as it was set, anything else as its
+            canonical JSON. A level displayed whole is not here; a run of another kind has none.
+        """
+        texts: dict[str, tuple[str, str]] = {}
+        for knob in self._knobs:
+            value = (self._overlays_of(run) or {}).get(knob.field_name)
+            named = {knob.lever: value}
+            if knob.family:
+                named |= {f"{knob.lever}.{key}": entry for key, entry in (value or {}).items()}
+            for lever, held in named.items():
+                text = held if isinstance(held, str) else canonical_json(held)
+                if held is not None and len(" ".join(text.split())) > _DISPLAY_LIMIT:
+                    texts[lever] = (canonical_digest(held), text)
+        return texts
 
     def _overlays_of(self, run: EvalRun) -> Mapping[str, Any] | None:
         """The run's frozen overlays when it is a run of this kind, else ``None``."""
@@ -629,6 +667,7 @@ def _read_knob(prefix: str, name: str, info: FieldInfo) -> tuple[_Knob | None, l
     acts_on = [marker.measure for marker in info.metadata if isinstance(marker, ActsOn)]
     resolves_into_markers = [marker for marker in info.metadata if isinstance(marker, ResolvesInto)]
     resolves_into = [marker.lever for marker in resolves_into_markers]
+    unset_means = [marker.words for marker in info.metadata if isinstance(marker, UnsetMeans)]
     member_acts_on = [marker.members for marker in info.metadata if isinstance(marker, MemberActsOn)]
     numeric = annotation in (int, float)
     family = typing.get_origin(annotation) in (dict, Mapping)
@@ -663,6 +702,15 @@ def _read_knob(prefix: str, name: str, info: FieldInfo) -> tuple[_Knob | None, l
             "is marked ResolvesInto more than once, and a knob written into two surfaces could not be folded "
             "into either — each would also carry whatever the other did"
         )
+    if len(unset_means) > 1:
+        problems.append("is marked UnsetMeans more than once, and an unset knob leaves one thing in place")
+    if unset_means and type(None) not in typing.get_args(info.annotation):
+        problems.append("is marked UnsetMeans but cannot be None, so a launch cannot leave it unset")
+    problems.extend(
+        "is marked UnsetMeans with no words, and a page would print an empty parenthesis"
+        for words in unset_means
+        if not words.strip()
+    )
     if problems:
         return None, problems
     return (
@@ -679,6 +727,7 @@ def _read_knob(prefix: str, name: str, info: FieldInfo) -> tuple[_Knob | None, l
             resolves_into=resolves_into[0] if resolves_into else None,
             member_acts_on=member_acts_on[0] if member_acts_on else (),
             resolves_into_residual=resolves_into_markers[0].read_residual if resolves_into_markers else None,
+            unset_means=unset_means[0] if unset_means else None,
         ),
         [],
     )
@@ -741,5 +790,6 @@ __all__ = [
     "KindContract",
     "KindContractError",
     "Ordinal",
+    "UnsetMeans",
     "freeze",
 ]

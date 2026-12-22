@@ -56,6 +56,7 @@ __all__ = [
     "RUNS_LISTED",
     "RUNS_REMEDY",
     "RUNS_TERM",
+    "TABLE_TERM",
     "RUN_ENDED",
     "BEST_OF",
     "OTHERS_ALIKE",
@@ -175,6 +176,9 @@ NOTHING_MISSING: Final = "all {planned} planned results were recorded, so nothin
 
 #: Method's entry on the same runs: its term, each run by id, and what to do.
 RUNS_TERM: Final = "Runs that stopped"
+
+#: What page one's table is read with and had no line for.
+TABLE_TERM: Final = "Page one's table"
 RUNS_LISTED: Final = "By id: {runs}."
 RUNS_REMEDY: Final = (
     "Until every run finishes the pipeline states no verdict: resume them, or leave them out of the campaign."

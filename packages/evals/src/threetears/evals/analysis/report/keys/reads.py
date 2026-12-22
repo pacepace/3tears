@@ -54,6 +54,7 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _unstated,
 )
 from threetears.evals.analysis.report.number_forms.kinds import Role
+from threetears.evals.analysis.report.setting_words import arm_setting_said
 from threetears.evals.analysis.report.words import given_name, written_reason
 from threetears.evals.analysis.report_input import (
     Arm,
@@ -940,6 +941,17 @@ def _late_criterion_set_at(report_input: ReportInput, values: tuple[str, ...], p
     return _text(path, when[0], f"when {named} was set")
 
 
+def _not_compared_measures(report_input: ReportInput, _: tuple[str, ...]) -> list[str]:
+    return [held.measure for held in report_input.caveats.not_compared]
+
+
+def _not_compared(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
+    """A measure recorded and not compared, by its reader name."""
+    (measure,) = values
+    held = next(one for one in report_input.caveats.not_compared if one.measure == measure)
+    return _text(path, held.name, "a measure recorded and not compared")
+
+
 def _setting_arms(report_input: ReportInput, _: tuple[str, ...]) -> list[str]:
     return [arm.id for arm in report_input.arms if arm.settings]
 
@@ -949,13 +961,16 @@ def _setting_names(report_input: ReportInput, prior: tuple[str, ...]) -> list[st
 
 
 def _setting(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
-    """One of an arm's settings as the input holds it: a number where it holds a number, else its text."""
+    """One of an arm's settings: a number where the input holds a number, else its words
+    (:func:`~threetears.evals.analysis.report.setting_words.setting_said`), so one the arm did not set never reads as one
+    it runs without."""
     arm_id, name = values
-    value = _arm(report_input, arm_id).settings[name]
+    arm = _arm(report_input, arm_id)
+    value = arm.settings[name]
     # The lever by its stored reader name, as every page names it, never its id.
     what = f"the arm's {lever_reader_name(name, report_input.lever_names)} setting"
     if isinstance(value, str) or value is None:
-        return _text(path, value, what)
+        return _text(path, arm_setting_said(report_input, arm, name), what)
     return _number(path, value, what, "plain")
 
 

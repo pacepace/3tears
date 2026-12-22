@@ -24,7 +24,6 @@ it sits, and print a table cell on one line with its pipes escaped.
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from dataclasses import replace
 
 from threetears.evals.analysis.analyst.blocks import values_table
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
@@ -73,7 +72,7 @@ from threetears.evals.analysis.report.parts.appendix_words import (
     PASS_RULE_TITLE,
     counted,
 )
-from threetears.evals.analysis.report.parts.full_results import LaidTable, laid_out
+from threetears.evals.analysis.report.parts.full_results import LaidTable, arms_laid, laid_out
 from threetears.evals.analysis.report.parts.model import PageMasthead
 from threetears.evals.analysis.style import check_definition
 
@@ -217,7 +216,7 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
         ]
     yield [f"## {APPENDIX_TITLE}"]
     key = page.arms_key
-    yield _laid(replace(laid_out(key.table), title=key.eyebrow), lead=key.takeaway)
+    yield _laid(arms_laid(key), lead=key.takeaway)
     for table in result_tables(page):
         yield _laid(laid_out(table, first=first_arm(page)))
     if page.omitted:

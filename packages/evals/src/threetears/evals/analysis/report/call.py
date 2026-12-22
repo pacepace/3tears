@@ -65,7 +65,7 @@ caveat proved immaterial gets the one checked line code renders for it.
 **What a caveat touches** (:func:`caveat_touches`): the arms and the measures a caveat could move, read off the input,
 so a page ranks its caveats by whether each bears on what decides the call and never by a list of names. A setting that
 moved on its own is what an arm's comparison tests, never something tangled with it, so a confound on a setting touches
-only the arms that differ from the control in another setting too.
+only the arms that differ from the arm they are read against (the control, else the reference) in another setting too.
 """
 
 from __future__ import annotations
@@ -99,6 +99,7 @@ from threetears.evals.analysis.caveats import (
     unstated_judges,
 )
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
+from threetears.evals.analysis.report.level_words import level_of
 from threetears.evals.analysis.report_input import CaveatEntry, ReportInput
 from threetears.evals.schema.reading_states import CaveatReach
 
@@ -229,9 +230,11 @@ def report_caveats(report_input: ReportInput) -> list[Caveat]:
 
     :param report_input: The report input.
     :return: Late criteria, the judge, confounds, apparatus confounds, short runs, unsettled aspects, latency, then
-        unreported observations, each in the input's order.
+        unreported observations, each in the input's order; a confound that is only the change its comparisons test
+        is none (:func:`_under_test`).
     """
-    return [Caveat(entry.id, entry.kind, entry.reach) for entry in from_legacy(report_input)]
+    stated = [Caveat(entry.id, entry.kind, entry.reach) for entry in from_legacy(report_input)]
+    return [caveat for caveat in stated if not _under_test(report_input, caveat)]
 
 
 def _implied(report_input: ReportInput, entry: CaveatEntry) -> ImpliedCaveat:
@@ -333,19 +336,35 @@ _QUESTIONS = frozenset(
 
 
 def _moved_settings(report_input: ReportInput) -> dict[str, frozenset[str]]:
-    """The settings each candidate runs at another value than the control, by arm; empty with no control. An arm leaves
-    out a setting it shares with the control, and one the control does not state is a difference."""
-    control = next((arm for arm in report_input.arms if arm.role == "control"), None)
-    if control is None:
+    """The settings each arm runs at another value than the arm it is read against (the control, else the reference), by
+    arm; empty where the campaign names neither. An arm leaves out a setting it shares with a control, and one the arm it
+    is read against does not state is a difference."""
+    base = report_input.base_arm
+    if base is None:
         return {}
-    absent = object()
     return {
         arm.id: frozenset(
-            lever for lever, value in arm.settings.items() if control.settings.get(lever, absent) != value
+            lever
+            for lever in arm.settings
+            if lever not in base.settings or level_of(base, lever) != level_of(arm, lever)
         )
         for arm in report_input.arms
-        if arm.id != control.id
+        if arm.id != base.id
     }
+
+
+def _under_test(report_input: ReportInput, caveat: Caveat) -> bool:
+    """Whether a confound is only the change its comparisons test. With no control and no axis declared, every setting the
+    arms differ on is raised against every comparison; but where each arm that moved this one moved nothing else, a gap
+    can come from nothing else, so nothing is confounded. A campaign with a control states what it tests, and its
+    confounds are read as they are raised."""
+    if caveat.kind != "confound" or any(arm.role == "control" for arm in report_input.arms):
+        return False
+    dimension = caveat.id.partition(":")[2]
+    setting = report_input.caveats.knobs.get(dimension) or _setting_named(dimension)
+    moved = [settings for settings in _moved_settings(report_input).values() if setting in settings]
+    named = any(dimension in contrast.confounds for contrast in report_input.contrasts)
+    return bool(moved) and not named and all(settings == {setting} for settings in moved)
 
 
 def _setting_named(dimension: str) -> str:
@@ -357,14 +376,17 @@ def _confound_touch(report_input: ReportInput, dimension: str, caveat_id: str) -
     """What a confound touches: the candidates whose contrasts name it, and, where it is a setting, those that differ
     from the control in it and in another setting. One no contrast names and no arm sets could be on any arm."""
     named = {contrast.arm for contrast in report_input.contrasts if dimension in contrast.confounds}
-    moved, setting = _moved_settings(report_input), _setting_named(dimension)
+    # A resolved setting folded into the one written into it is that one's change, so the two are one cause.
+    knob = report_input.caveats.knobs.get(dimension)
+    moved, setting = _moved_settings(report_input), knob or _setting_named(dimension)
+    cause = f"confound:{knob}" if knob is not None else caveat_id
     if any(setting in settings for settings in moved.values()):
         tangled = {arm for arm, settings in moved.items() if setting in settings and settings - {setting}}
         arms = tuple(arm.id for arm in report_input.arms if arm.id in tangled | named)
         # Settings that changed together on the same arms are one tangle, whichever of them a caveat names.
-        return CaveatTouch(arms, None, True, f"settings:{'|'.join(arms)}" if arms else caveat_id)
+        return CaveatTouch(arms, None, True, f"settings:{'|'.join(arms)}" if arms else cause)
     arms = tuple(arm.id for arm in report_input.arms if arm.id in named)
-    return CaveatTouch(arms or None, None, True, caveat_id)
+    return CaveatTouch(arms or None, None, True, cause)
 
 
 def _rests_on(report_input: ReportInput, measure: str) -> set[str]:

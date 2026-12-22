@@ -88,6 +88,10 @@ already hold:
   difference, and so is a measure clear on several aspects. What it cost to measure the arm is no difference of the arm.
   One fact per arm. A difference the document names only in ``omitted`` is a fact of its own at that entry, carrying the
   reason written there: whether the reason holds for a clear difference is the editor's.
+- ``aim_not_compared``: the runs recorded measures no arm is compared on (``ReportInput.caveats.not_compared``), and page
+  one cites none of them by its key (``not_compared.<measure>``), the only way a document names one. The fact states what
+  the campaign set out to learn, its question else its behaviour, and names them. Whether one of them is the measure the
+  campaign was run for, so that page one has to say its question can't be answered, is the editor's.
 - ``untagged_difference``: the luck of what the prose says, wherever the prose does not print it. The one fact states
   every row page one compares, each with what its luck makes of it, which is what the headline is read against; then each
   field above the appendix whose keys read a comparison's figures (its change, an arm's value on a compared measure, a
@@ -183,6 +187,7 @@ EditorFactKind = Literal[
     "cost_split",
     "cost_at_set_rate",
     "clear_difference_unsaid",
+    "aim_not_compared",
     "untagged_difference",
     "high_over_open",
 ]
@@ -229,6 +234,7 @@ def editor_facts(doc: ReportDoc, report_input: ReportInput) -> list[EditorFact]:
     facts += _cost_facts(doc, report_input, keys)
     facts += _set_rate_facts(doc, report_input)
     facts += _unsaid_facts(doc, report_input, keys)
+    facts += _aim_facts(doc, report_input)
     facts += _untagged_facts(doc, report_input)
     facts += _high_facts(doc, report_input)
     return facts
@@ -1060,6 +1066,37 @@ def _unsaid_facts(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str]
                 f'. The reason given: "{reason}"',
             ]
             yield _fact("clear_difference_unsaid", f"omitted[{at}]", parts, report_input)
+
+
+# --- what the campaign was run to learn --------------------------------------------------------------------------
+
+#: The most measures recorded and not compared a fact names; the rest are counted.
+_NOT_COMPARED_NAMED = 20
+
+
+def _aim_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[EditorFact]:
+    held = report_input.caveats.not_compared
+    cited = [
+        key.group(1)
+        for path, text in report_doc_prose(doc)
+        if path.startswith(_PAGE_ONE)
+        for key in _KEY.finditer(text)
+    ]
+    aim = next((key for key in ("meta.question", "meta.behavior") if _resolves(key, report_input)), None)
+    if not held or aim is None or any(key.startswith("not_compared.") for key in cited):
+        return
+    parts: list[_Part] = [
+        "The campaign was run to learn this: ",
+        _Key(aim),
+        ". Its runs recorded measures no arm is compared on, and page one cites none of them: ",
+    ]
+    for index, one in enumerate(held[:_NOT_COMPARED_NAMED]):
+        # A measure's own name may hold a comma.
+        parts += ["; "] if index else []
+        parts.append(_Key(f"not_compared.{one.measure}"))
+    more = len(held) - _NOT_COMPARED_NAMED
+    parts.append(f"; and {more} more." if more > 0 else ".")
+    yield _fact("aim_not_compared", "", parts, report_input)
 
 
 # --- the luck of what the prose says, where it does not print it ---------------------------------------------------

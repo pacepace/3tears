@@ -8,7 +8,7 @@ markdown and text):
   ``caveats`` beside the headline, never inside it, and ``analyses_list``'s verdict is those lines then that verdict
   (owner ruling). A document whose snapshot is gone, or that no longer reads, lists code's verdict and says to regenerate;
 - **no cut**: no listing line holds a cut of a prompt or of the question. At render time only, an arm whose level is
-  too long to print is named by its campaign label, else by its lever alone (``Extractor instructions``), one name on
+  too long to print is named by its campaign label, else by its lever alone (``Changed extractor instructions``), one name on
   every surface; where two arms would then read alike, each surface adds the tag it prints the arm by (``Extractor
   instructions (B)``), the document page and the listing alike, which no figure key appends twice; the empty level of
   a text lever reads ``no <lever>``, never ``(none)``, and an empty number lever keeps its placeholder; the question
@@ -208,8 +208,8 @@ def _batch(label: str, instructions: str | None, chunk_tokens: int = 256) -> Any
     return run if instructions is None else run.model_copy(update={"overlays": {"instructions": instructions}})
 
 
-#: Each arm's batch label and extractor instructions: two long prompts and none (an empty level, which the engine
-#: displays ``(none)``).
+#: Each arm's batch label and extractor instructions: two long prompts and none (a level the run left unset,
+#: which the engine displays ``(none)``).
 _THREE_ARMS: tuple[tuple[str, str | None], ...] = (("twice", _PROMPTS[0]), ("once", _PROMPTS[1]), ("plain", None))
 
 #: One long prompt and none.
@@ -301,7 +301,7 @@ def test_no_listing_line_holds_a_cut_of_a_prompt_or_of_the_question() -> None:
         assert "(none)" not in printed, printed
         assert not any(prompt[:20] in printed for prompt in _PROMPTS), printed
     assert line.title == (
-        "Extractor instructions (A) vs Extractor instructions (B) vs no extractor instructions · "
+        "Changed extractor instructions (A) vs Changed extractor instructions (B) vs Extractor instructions not changed · "
         "extract_invoice_fields (instructions)"
     )
     assert line.question == question, "the question prints whole, in its own field"
@@ -427,7 +427,7 @@ def test_a_derived_arm_named_by_one_cut_level_holding_a_comma_reads_by_its_lever
     listed = " ".join(_lines(line))
     for arm in derived:
         name = named[arm.variant_key]
-        assert _bare(name) == "Extractor instructions", name
+        assert _bare(name) == "Changed extractor instructions", name
         assert name in page and name in listed, (name, listed)
     for printed in _lines(line):
         assert "=" not in printed and not any(lever in printed for lever in levers), printed
@@ -480,7 +480,10 @@ def test_an_arm_reads_one_name_on_every_page_and_one_tag_on_one_listing_line(
         )
         for name, tags in ((code[key], code_tags), (listed[key], listed_tags)):
             assert name == _bare(name) or name.endswith(f" ({tags[key]})"), name
-    assert {_bare(name) for name in listed.values()} == {"Extractor instructions", "no extractor instructions"}
+    assert {_bare(name) for name in listed.values()} == {
+        "Changed extractor instructions",
+        "extractor instructions not changed",
+    }
     told = [name for name in listed.values() if name != _bare(name)]
     assert len(told) == (0 if arms == _TWO_ARMS else 2), "only arms that would read alike carry a tag"
     for printed in (page, aspect, caveats, line.title):
@@ -498,7 +501,10 @@ def test_only_a_name_two_arms_share_is_written_with_its_tag() -> None:
     )
 
     assert [arm.id for arm in built.arms] == _FROZEN_LABELS, "the report input keeps the frozen names"
-    assert written == "Extractor instructions (A) vs Extractor instructions (B) vs no extractor instructions"
+    assert (
+        written
+        == "Changed extractor instructions (A) vs Changed extractor instructions (B) vs extractor instructions not changed"
+    )
 
 
 def test_an_arm_a_person_labelled_is_listed_by_its_label() -> None:
@@ -526,10 +532,11 @@ def test_an_arm_a_person_labelled_is_listed_by_its_label() -> None:
     for printed in _lines(line):
         assert ELISION not in printed, printed
     assert line.report.headline == (
-        "The evidence cannot tell Extractor instructions or read twice apart from plain on any reading the question "
-        "asks."
+        "The stricter test calls no difference on any reading the question asks; the least likely to be luck is "
+        "extraction layout fidelity (judged): no sign of a difference between Changed extractor instructions and plain "
+        "(luck alone would do this almost always)."
     )
-    assert "Adopting Extractor instructions overrides the bar it misses on extract_invoice_fields." in (
+    assert "Adopting Changed extractor instructions overrides the bar it misses on extract_invoice_fields." in (
         line.report.caveats
     ), "the arm no one labelled reads one name in the headline and its caveats"
 
@@ -542,20 +549,21 @@ def test_a_cut_level_two_settings_share_keeps_its_text_rather_than_take_one_leve
     text = frozenset({"system_prompt", "tool_prompt"})
     levels = {"system_prompt": shown, "tool_prompt": shown}
     assert reader_arm_name(cut, levels, text=text) == cut
-    assert reader_arm_name(cut, {"system_prompt": shown}, text=text) == "System prompt", "one alone is named"
+    assert reader_arm_name(cut, {"system_prompt": shown}, text=text) == "Changed system prompt", "one alone is named"
 
 
-def test_an_empty_text_level_reads_no_lever_and_an_empty_number_keeps_its_placeholder() -> None:
+def test_a_level_left_unset_reads_not_changed_and_one_set_to_nothing_reads_as_an_absence() -> None:
     text = frozenset({"system_prompt"})
 
-    assert reader_arm_name("(none)", {"system_prompt": "(none)"}, text=text) == "no system prompt"
-    assert reader_arm_name("(none)", {"temperature": "(none)"}, text=text) == "(none)"
+    assert reader_arm_name("(none)", {"system_prompt": "(none)"}, text=text) == "system prompt not changed"
+    assert reader_arm_name("(empty)", {"system_prompt": "(empty)"}, text=text) == "no system prompt"
+    assert reader_arm_name("(none)", {"temperature": "(none)"}, text=text) == "temperature not changed"
     shown = _PROMPTS[0][:59] + ELISION  # as the engine displays a long level, which a name then cuts again
     cut = _FROZEN_LABELS[0]
-    assert reader_arm_name(cut, {"system_prompt": shown}, text=text) == "System prompt"
-    assert reader_arm_name(f"{cut} (arm 0123456789ab)", {"system_prompt": shown}, text=text) == "System prompt", (
-        "a tag, never a digest, tells two cut alike apart"
-    )
+    assert reader_arm_name(cut, {"system_prompt": shown}, text=text) == "Changed system prompt"
+    assert (
+        reader_arm_name(f"{cut} (arm 0123456789ab)", {"system_prompt": shown}, text=text) == "Changed system prompt"
+    ), "a tag, never a digest, tells two cut alike apart"
     assert reader_arm_name("v2", {"system_prompt": shown}, text=text) == "v2", "a given name is as given"
     assert told_apart(
         {"a": "System prompt", "b": "System prompt", "c": "v1"}, {"a": "A", "b": "B", "c": "P"}, "ab"

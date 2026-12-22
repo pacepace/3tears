@@ -173,8 +173,8 @@ def _strata_names(report_input: ReportInput) -> dict[str, str]:
 
 def page_arm_names(report_input: ReportInput) -> dict[str, str]:
     """The name a page prints for each arm, read at render time: its declared short name, else its alias read by
-    :func:`~threetears.evals.analysis.report.words.reader_arm_name` (a cut level by its lever, an empty text level
-    ``no system prompt``), told apart by its tag where two arms then read alike
+    :func:`~threetears.evals.analysis.report.words.reader_arm_name` (a cut level by its lever, a level the arm did not
+    set ``not changed``), told apart by its tag where two arms then read alike
     (:func:`~threetears.evals.analysis.report.words.told_apart`), else its id. The input itself is never renamed: a
     snapshot's id is its content's digest. The page, its blocks, the analyst's cited figures and the store gate all
     read arms by these names.

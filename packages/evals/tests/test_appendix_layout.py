@@ -28,7 +28,8 @@ from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.html_parts import check_header_links
 from threetears.evals.analysis.report.parts.full_results import LaidTable, every_table, laid_out
 from threetears.evals.analysis.report.keys.names import known_capitals
-from threetears.evals.analysis.report.parts.tables import arms_key, pass_rate_cell, setting_said
+from threetears.evals.analysis.report.parts.tables import arms_key, pass_rate_cell
+from threetears.evals.analysis.report.setting_words import setting_said
 from threetears.evals.analysis.report_input import (
     Aspect,
     Contrast,
@@ -60,8 +61,13 @@ _ARMS = ("September", "qwen3.8-flash", "1017")
             '{"only":["anthropic"],"max_price":{"prompt":1,"comp…',
             "served by Anthropic only; the rest was not stored",
         ),
-        ("{}", "none"),
-        ("(none)", "none"),
+        ("{}", "nothing set"),
+        # Not set is not empty: the first left in place what was there, the second took it away.
+        ("(none)", "not changed (its own)"),
+        (None, "not changed (its own)"),
+        ("(empty)", "empty"),
+        ("", "empty"),
+        ("[]", "empty"),
         ("{not json", "{not json"),
         ("medium", "medium"),
         (3, "3"),

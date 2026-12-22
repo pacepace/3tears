@@ -66,6 +66,7 @@ from threetears.evals.analysis.bundle.schema import (
     FLOOR_COST_MEASURE,
     SEPARATED_VERDICTS,
     TRIAL_PASS_NAME,
+    UNVERIFIED_FOLD_PREFIX,
     AnalysisContextBundle,
     ArmCases,
     ArmCostSources,
@@ -77,6 +78,7 @@ from threetears.evals.analysis.bundle.schema import (
     JudgedMeasure,
     TrialRow,
 )
+from threetears.evals.analysis.bundle.measures import JUDGED_HOST_DROP
 from threetears.evals.analysis.campaign_bundle import KIND_MEANS, CampaignBundle
 from threetears.evals.analysis.cells import split_arms
 from threetears.evals.analysis.aa_check import check_reading
@@ -118,6 +120,7 @@ from threetears.evals.analysis.report_input import (
     LateCriterion,
     Measure,
     Meta,
+    NotCompared,
     PairRead,
     PassK,
     PassRule,
@@ -141,11 +144,13 @@ from threetears.evals.analysis.style import (
     check_held,
     declared_arm_names,
     declared_check_name,
+    humanize,
     measure_name,
     measure_name_of,
     printed_arm_labels,
     trial_dimension,
 )
+from threetears.evals.kernel.analysis_measures import observed_name
 from threetears.evals.kernel.campaign import VariantIndexEntry
 from threetears.evals.kernel.evidence_tiers import JudgeEvidenceTier
 from threetears.evals.kernel.host.bars import PassCriterion, pass_threshold_label
@@ -197,6 +202,11 @@ MEANING_CHARS = 200
 
 #: The id of the stratum holding the cases that declare none.
 UNSTRATIFIED = "unstratified"
+
+#: Why no arm is compared on a measure a judge of the host's own scored, as a writer is told it.
+JUDGED_BY_HOST = (
+    "scored by a judge outside the campaign's rubric and claim checks, which is recorded and never compared"
+)
 
 #: A JSON escape left in a transcript's text, where a tool call's arguments were written as JSON: a surrogate pair, one
 #: code point, or a one-character escape.
@@ -319,6 +329,11 @@ class _Builder:
                 "examples": shown,
                 "caveats": self.caveats(counted=counted),
                 "lever_names": bundle.lever_names,
+                "unset_means": {
+                    lever: facts.unset_means
+                    for lever, facts in bundle.lever_facts.items()
+                    if facts.unset_means is not None
+                },
                 "prior_insights": [
                     PriorInsight(statement=insight.statement, confidence=insight.confidence)
                     for insight in bundle.aspects[0].prior_insights
@@ -363,6 +378,7 @@ class _Builder:
         ratios = self.reasoning_ratios()
         control = bundle.control()
         control_levers = self.levers(control.variant_key, entries) if control is not None else {}
+        facts = bundle.lever_facts
         arms: list[Arm] = []
         seen: set[str] = set()
         roles = {key: arm.role for arm in bundle.arms for key in bundle.arm_keys(arm)}
@@ -400,10 +416,16 @@ class _Builder:
                 ),
                 None,
             )
+            texts = {
+                axis: whole
+                for axis in settings
+                if axis in levers and axis in facts and (whole := facts[axis].texts.get(levers[axis][0])) is not None
+            }
             arms.append(
                 Arm(
                     id=label,
                     name=name,
+                    setting_texts=texts,
                     role="control" if roles.get(key) == "control" else "challenger",
                     served_model=model,
                     variant_key=key,
@@ -1402,9 +1424,40 @@ class _Builder:
             latency=" ".join(latency) or None,
             short_runs=list(short.values()),
             unreported=list(unreported),
+            not_compared=self.not_compared(),
+            knobs={
+                dimension: knob
+                for dimension in confounds
+                if dimension.startswith(UNVERIFIED_FOLD_PREFIX)
+                and (facts := self.bundle.lever_facts.get(dimension.removeprefix(UNVERIFIED_FOLD_PREFIX))) is not None
+                and (knob := facts.knob) is not None
+            },
             unfinished=unfinished,
             stopped=self.stopped() if counted else [],
         )
+
+    def not_compared(self) -> list[NotCompared]:
+        """The measures the runs recorded and the bundle dropped with a reason, each with the aspects that recorded it: a
+        measure somebody declared, which may be the one the campaign was run for. A number nobody described carries no
+        reason and is no measure a question could be asked of."""
+        held: dict[str, NotCompared] = {}
+        for aspect in self.ordered:
+            for observation in aspect.telemetry.measures.unreported_observations:
+                measure = observed_name(observation)
+                reason = observation.removeprefix(measure).strip().removeprefix("(").removesuffix(")")
+                if not reason:
+                    continue
+                known = held.setdefault(
+                    measure,
+                    NotCompared(
+                        measure=measure,
+                        name=aspect.unreported_names.get(measure) or humanize("dimension", measure),
+                        aspects=[],
+                        why=JUDGED_BY_HOST if reason.startswith(JUDGED_HOST_DROP) else reason,
+                    ),
+                )
+                known.aspects.append(aspect.aspect)
+        return list(held.values())
 
     def stopped(self) -> list[StoppedRuns]:
         """Each aspect's runs that did not finish, with how many of the aspect's planned results are missing."""
