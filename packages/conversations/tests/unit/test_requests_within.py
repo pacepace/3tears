@@ -36,11 +36,11 @@ from threetears.core.collections import CallerTransaction
 
 from .static_resolver import StaticAddressResolver
 
-_CUSTOMER = uuid7()
-_OTHER_CUSTOMER = uuid7()
-_AGENT = Address.agent(uuid7())
-_PEER = Address.agent(uuid7())
-_ALICE = Address.user(uuid7())
+_CUSTOMER = UUID("01930000-0000-7000-8007-000000000001")
+_OTHER_CUSTOMER = UUID("01930000-0000-7000-8007-000000000002")
+_AGENT = Address.agent(UUID("01930000-0000-7000-8007-000000000003"))
+_PEER = Address.agent(UUID("01930000-0000-7000-8007-000000000004"))
+_ALICE = Address.user(UUID("01930000-0000-7000-8007-000000000005"))
 
 
 class _StoreBeforeConn:
