@@ -27,6 +27,10 @@ try:
 except ImportError:  # NOSILENT: the snapshot extra is optional; a held Arrow table needs it, a held mapping does not
     _ARROW = False
 
+if _ARROW:
+    # 3tears' own module, outside the try: a failure to import it is a failure, never "no Arrow here"
+    from threetears.core.arrow_keys import _instant_texts
+
 __all__ = [
     "Held",
     "HeldArrow",
@@ -292,12 +296,12 @@ def _arrow_key_texts(column: pa.Array, kind: HashKind, scale: int | None, key_te
                 if pa.types.is_timestamp(typed):
                     raise ValueError("a date key value is a date, got a time")
                 if pa.types.is_date(typed):
-                    return pc.strftime(column.cast(pa.timestamp("s")), format="%Y-%m-%d")
+                    return pc.cast(column.cast(pa.date32()), pa.string())
             case HashKind.TIMESTAMP:
                 if pa.types.is_timestamp(typed) or pa.types.is_date(typed):
                     # a zoned time is held as UTC: dropping its zone keeps the UTC wall time; a naive one is UTC
                     naive = column.cast(pa.timestamp("us", tz=typed.tz)) if pa.types.is_timestamp(typed) else column
-                    return pc.strftime(naive.cast(pa.timestamp("us")), format="%Y-%m-%d %H:%M:%S")
+                    return _instant_texts(naive.cast(pa.timestamp("us")), separator=" ")
     except pa.ArrowInvalid as refused:
         raise ValueError(f"a {kind} key value is no value of its kind: {refused}") from refused
     return _texts_by_value(column, kind, scale, key_text)

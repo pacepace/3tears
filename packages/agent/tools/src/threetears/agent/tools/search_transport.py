@@ -60,6 +60,7 @@ from threetears.search.standalone import (
     DEFAULT_TRANSPORT_USER_AGENT,
     StandaloneTransport,
 )
+from threetears.search.workers import PageWorkers
 
 if TYPE_CHECKING:
     from threetears.core.egress import EgressDriver
@@ -366,6 +367,7 @@ def build_fetch_transport(
     allow_private_addresses: bool = False,
     max_redirects: int = DEFAULT_FETCH_MAX_REDIRECTS,
     user_agent: str | None = None,
+    workers: PageWorkers | None = None,
 ) -> StandaloneTransport:
     """The :class:`~threetears.search.contracts.transport.FetchTransport` this host injects.
 
@@ -396,6 +398,10 @@ def build_fetch_transport(
         same one its robots checks are matched against. None keeps the standalone transport's
         own default
     :ptype user_agent: str | None
+    :param workers: where each received body is fingerprinted and content-decoded: the host's pool, the same one
+        it passes ``extract(..., workers=...)``. None runs that CPU on the caller's event loop, so a serving host
+        always passes its pool
+    :ptype workers: PageWorkers | None
     :return: the configured fetch transport
     :rtype: StandaloneTransport
     """
@@ -406,4 +412,5 @@ def build_fetch_transport(
         allow_private_addresses=allow_private_addresses,
         max_redirects=max_redirects,
         user_agent=user_agent or DEFAULT_TRANSPORT_USER_AGENT,
+        workers=workers,
     )

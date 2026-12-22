@@ -18,6 +18,7 @@ from threetears.agent.tools.background_operation import (
     OperationOutcome,
     OperationStatusTool,
     RequestOperationTool,
+    RunEnded,
     SharedOutcome,
     SharedProgress,
     StartOperationTool,
@@ -306,6 +307,99 @@ async def test_a_progress_that_fails_still_answers_the_last_runs_error() -> None
     assert answer.success and answer.metadata is not None
     assert answer.metadata["last"]["error"] is not None and "warehouse went away" in answer.metadata["last"]["error"]
     assert answer.metadata["progress"]["summary"] == "progress unavailable (LookupError)"
+
+
+def _refused_when_it_says(result: Any) -> RunEnded | None:
+    """the consumer's reading of its result: a load that loaded nothing says it was refused, and why."""
+    if isinstance(result, dict) and result.get("refused"):
+        return RunEnded("refused", why=str(result["refused"]))
+    return None
+
+
+async def test_a_run_whose_result_says_refused_is_worded_refused_with_its_why_never_succeeded() -> None:
+    """Reports' prod, 2026-12-20: every LSF load was refused (waiting for the writer's copy: not_ready on 51 states,
+    1,804 runs behind), yet the load status read "Ready" and "the last run succeeded". Late is survivable, wrong is
+    not. Flips if a run whose result says it was refused is worded or stated "succeeded" anywhere, or loses its why."""
+
+    async def refused() -> dict[str, Any]:
+        return {"refused": "waiting for the writer's copy: not_ready on 51 states, 1,804 runs behind", "rows": 0}
+
+    operation = BackgroundOperation("load", refused)
+    status = OperationStatusTool(
+        name="enr.load_status",
+        description="Report the load.",
+        operation=lambda: operation,
+        progress=lambda: {"summary": "Ready"},
+        ended=_refused_when_it_says,
+    )
+    operation.start()
+    await operation.wait()
+
+    answer = await status.run()
+
+    assert answer.metadata is not None
+    assert "succeeded" not in answer.content, answer.content
+    assert "the last run was refused at" in answer.content, answer.content
+    assert "not_ready on 51 states, 1,804 runs behind" in answer.content, answer.content
+    assert answer.metadata["state"] == "refused"
+    assert answer.metadata["last"]["ended"] == {
+        "ended": "refused",
+        "why": "waiting for the writer's copy: not_ready on 51 states, 1,804 runs behind",
+    }
+
+
+async def test_a_caller_declaring_no_ending_still_reads_succeeded() -> None:
+    """Flips if a status tool given no ``ended``, or one whose reading says nothing of a result, words a returned run
+    as anything but succeeded with its result."""
+    for ended in (None, _refused_when_it_says):
+        body = _gate()
+        operation = BackgroundOperation("load", body)
+        status = OperationStatusTool(
+            name="enr.load_status", description="Report the load.", operation=lambda: operation, ended=ended
+        )
+        operation.start()
+        body.release.set()
+        await operation.wait()
+
+        answer = await status.run()
+
+        assert answer.metadata is not None
+        assert answer.metadata["state"] == "succeeded"
+        assert "the last run succeeded at" in answer.content and "{'rows': 3}" in answer.content, answer.content
+        if ended is None:
+            assert "ended" not in answer.metadata["last"], "an unchanged caller's answer gained a key"
+        else:
+            assert answer.metadata["last"]["ended"] == {"ended": "succeeded", "why": None}
+
+
+async def test_an_ending_that_cannot_be_read_is_said_failed_never_succeeded() -> None:
+    """Flips if a consumer's reading of its result that raises leaves the run said succeeded, or fails the answer."""
+
+    def broken(result: Any) -> RunEnded | None:
+        raise KeyError("phase")
+
+    body = _gate()
+    operation = BackgroundOperation("load", body)
+    status = OperationStatusTool(
+        name="enr.load_status", description="Report the load.", operation=lambda: operation, ended=broken
+    )
+    operation.start()
+    body.release.set()
+    await operation.wait()
+
+    answer = await status.run()
+
+    assert answer.success and answer.metadata is not None
+    assert answer.metadata["state"] == "failed"
+    assert "succeeded" not in answer.content and "its outcome could not be read (KeyError" in answer.content
+
+
+def test_a_refusal_or_failure_says_why() -> None:
+    """Flips if a run can be said refused or failed with no why, or end some other way."""
+    with pytest.raises(ValueError, match="says why"):
+        RunEnded("refused")
+    with pytest.raises(ValueError, match="not 'skipped'"):
+        RunEnded("skipped")  # type: ignore[arg-type]
 
 
 async def test_the_start_tool_refuses_a_second_start_as_a_conflict() -> None:

@@ -39,14 +39,14 @@ import json
 import re
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import wraps
 from typing import Annotated, Any, ClassVar, Final, Generic, Literal, TypeVar, assert_never, overload
 from uuid import UUID
 
 import sqlalchemy as sa
-from sqlalchemy import BigInteger, Boolean, DateTime, Integer, Numeric, Text
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, Float, Integer, Numeric, Text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import BYTEA, JSONB, TSVECTOR
@@ -229,6 +229,7 @@ __all__ = [
     "rail_text",
     "sql_cast",
     "BIGINT_TYPE",
+    "DATE_TYPE",
     "MAX_INDEX_COLUMNS",
     "BOOL_TYPE",
     "BYTES_TYPE",
@@ -242,11 +243,13 @@ __all__ = [
     "Index",
     "IndexDef",
     "JSONB_TYPE",
+    "FLOAT_TYPE",
     "NUMERIC_TYPE",
     "OnConflict",
     "OnDelete",
     "PartitionEnforcementError",
     "SchemaBackedCollection",
+    "STRING_LIST_TYPE",
     "STRING_TYPE",
     "TSVECTOR_TYPE",
     "TableSchema",
@@ -464,6 +467,18 @@ INT_TYPE = "int"
 BIGINT_TYPE = "bigint"
 BOOL_TYPE = "bool"
 VECTOR_TYPE = "vector"
+# DATE_TYPE: a calendar date (``DATE``), no time and no zone: an election day, a deadline, a birthday. A row
+# holds a ``datetime.date`` and never a ``datetime``; a write of an instant is refused, because the day an
+# instant falls on depends on a zone the column does not hold. May be a key column and a filter operand.
+DATE_TYPE = "date"
+# FLOAT_TYPE: a 64-bit IEEE float (``DOUBLE PRECISION``): a coordinate, a score, a share. A value column only:
+# a float compares inexactly and prints differently on each engine, so it is never a key, a bucket hash input or
+# a set-filter operand (every such site refuses a tag it does not list). Money and counts are ``NUMERIC_TYPE``.
+FLOAT_TYPE = "float"
+# STRING_LIST_TYPE: a list of strings in the order written (``TEXT[]``): the ids a row names, its tags. A value
+# column only: never a key, a filter operand or a bucket hash input. A row that holds no list reads back the
+# empty list on every store, because one of them (BigQuery) stores no null array.
+STRING_LIST_TYPE = "string_list"
 
 #: the kind of hash (:func:`~threetears.core.ddl.row_epoch.key_hash_sql`) a stamped table's key column of each type tag
 #: feeds its restore bucket; a key column of any other type refuses the table
@@ -558,7 +573,9 @@ def _moved_values(schema: TableSchema, name: str, new: Any, stamp: int) -> dict[
 
 #: the L3 column types the rail's JSON answers as text: ``fetch`` answers them as text (a ``NUMERIC`` arrives as
 #: its digits, a timestamp outside ``date_*`` as its ISO text)
-_RAIL_TEXT_TYPES: Final = frozenset({STRING_TYPE, UUID_TYPE, ENUM_TYPE, TSVECTOR_TYPE, NUMERIC_TYPE, DATETIMETZ_TYPE})
+_RAIL_TEXT_TYPES: Final = frozenset(
+    {STRING_TYPE, UUID_TYPE, ENUM_TYPE, TSVECTOR_TYPE, NUMERIC_TYPE, DATETIMETZ_TYPE, DATE_TYPE}
+)
 
 
 def rail_text(column_type: str) -> bool:
@@ -585,8 +602,8 @@ def rail_arrow_types(columns: Sequence[Any]) -> dict[str, Any]:
     """each column's Arrow type as the L3 rail's reply carries it: what :meth:`NatsProxyL3Backend.fetch_arrow
     <threetears.core.backends.nats_proxy.NatsProxyL3Backend.fetch_arrow>` reads the rows as, so they equal ``fetch``'s.
 
-    Text, a UUID, an enum, a ``NUMERIC`` and a timestamp are text (as ``fetch`` answers them); an integer is
-    ``int64``; a boolean is ``bool``; a ``date_*`` timestamp is an instant in UTC (``fetch`` makes those aware
+    Text, a UUID, an enum, a ``NUMERIC``, a calendar date and a timestamp are text (as ``fetch`` answers them); an
+    integer is ``int64``; a float is ``float64``; a boolean is ``bool``; a ``date_*`` timestamp is an instant in UTC (``fetch`` makes those aware
     datetimes). A column ``fetch`` answers otherwise than the reply's JSON (``jsonb``, bytes, a vector), or a
     ``date_*`` column that is not a timestamp (``fetch`` parses any ISO text there), has no such type: read it
     with ``fetch``.
@@ -617,6 +634,8 @@ def rail_arrow_types(columns: Sequence[Any]) -> dict[str, Any]:
             types[name] = pa.int64()
         elif kind == BOOL_TYPE:
             types[name] = pa.bool_()
+        elif kind == FLOAT_TYPE:
+            types[name] = pa.float64()
         else:
             raise ValueError(
                 f"column {name!r} ({kind}): the rail answers it otherwise than one Arrow type; read it with fetch"
@@ -2873,6 +2892,10 @@ class TableSchema:
             BOOL_TYPE: lambda col: Boolean(),
             VECTOR_TYPE: lambda col: require_pgvector()(col.vector_dim),
             NUMERIC_TYPE: lambda col: Numeric(col.precision, col.scale),
+            DATE_TYPE: lambda col: Date(),
+            # 53 bits of mantissa: DOUBLE PRECISION, never the 24-bit REAL a bare Float may render as
+            FLOAT_TYPE: lambda col: Float(53),
+            STRING_LIST_TYPE: lambda col: postgresql.ARRAY(Text()),
             TSVECTOR_TYPE: lambda col: TSVECTOR(),
             ENUM_TYPE: lambda col: SAEnum(
                 *(col.enum_type or ()),
@@ -3229,6 +3252,9 @@ _COLUMN_PYTHON_TYPES: Mapping[str, Any] = {
     BIGINT_TYPE: int,
     BOOL_TYPE: bool,
     VECTOR_TYPE: list,
+    DATE_TYPE: date,
+    FLOAT_TYPE: float,
+    STRING_LIST_TYPE: list,
 }
 
 #: the types a hand-written field-type map may name for a column type besides
@@ -4026,6 +4052,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         max_rows: int | None = None,
         max_bytes: int | None = None,
         copy: bool = False,
+        last: bool = False,
     ) -> int:
         """upsert many rows on a caller's transaction, through the collection's durable store.
 
@@ -4071,6 +4098,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype max_bytes: int | None
         :param copy: insert with ``COPY`` rather than upsert; a key already held fails the write
         :ptype copy: bool
+        :param last: this is the table's last write in the caller's transaction: once its keys are enrolled and
+            recorded, the table's delta file starts saving while the write's request (and any later one of the
+            transaction) is in flight, and the commit waits for it (:class:`CallerTransaction`); any later write of the
+            table in the transaction is refused. No effect on a table that does not opt in to delta files
+        :ptype last: bool
         :return: how many rows were submitted: every row given, whether the conflict clause updated
             a row already held, left it as it was (``on_conflict="ignore"``) or raised
         :rtype: int
@@ -4108,7 +4140,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # enrolled before the write, so a write whose outcome is unknown is settled with the rest; a versioned table's
         # append names its epoch, which the transaction checks against its run markers of the table (enroll_all)
         transaction.enroll_all(enrollments, epoch=self._appended_epoch(stamps))
-        transaction.record_rows(self, stamped, self._bulk_written(stamped, store, copy=copy))
+        transaction.record_rows(self, stamped, self._bulk_written(stamped, store, copy=copy), last=last)
         # every key leaves L1 in one write before the store's, not one write a key
         await self._evict_l1_many_off_loop(keys)
         written = 0
@@ -4200,7 +4232,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             raise ValueError(f"{type(self).__name__}.save_rows: two rows share a key; one statement upserts a key once")
         return stamped, keys, CallerTransaction.enrollments(self, keys, stamped, turns)
 
-    async def save_arrow(self, rows: Any, *, conn: Any, copy: bool = False, max_rows: int | None = None) -> int:
+    async def save_arrow(
+        self, rows: Any, *, conn: Any, copy: bool = False, max_rows: int | None = None, last: bool = False
+    ) -> int:
         """:meth:`save_rows` for rows already in an Arrow table: upserted (or, with ``copy``, inserted) as they are,
         through the store's Arrow write door, never a Python value a row.
 
@@ -4238,6 +4272,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :param max_rows: the most rows one request writes, at least one; when None, :attr:`BULK_MAX_ROWS` for an
             upsert and the request's bytes alone for a copy
         :ptype max_rows: int | None
+        :param last: this is the table's last write in the caller's transaction: once its keys are enrolled and
+            recorded, the table's delta file starts saving while the write's request (and any later one of the
+            transaction) is in flight, and the commit waits for it (:class:`CallerTransaction`); any later write of the
+            table in the transaction is refused. No effect on a table that does not opt in to delta files
+        :ptype last: bool
         :return: how many rows were submitted
         :rtype: int
         :raises ValueError: as :meth:`save_rows`: no :class:`CallerTransaction` open on ``conn``; no durable store, a
@@ -4260,6 +4299,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         if missing:
             raise KeyError(f"{self.table_name}.save_arrow: the rows have no key column {missing[0]!r}")
         if not rows.num_rows:
+            if last:
+                # nothing to write: the table's writes are marked done all the same
+                transaction.record_arrow(self, rows, (), last=True)
             return 0
         now = datetime.now(UTC)
         stamps: dict[str, datetime | int] = {
@@ -4301,7 +4343,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                     "the store writes no arrow" if arrow_store is None else "no arrow write plan for these columns",
                 )
             return await self.save_rows(
-                await asyncio.to_thread(arrow_python_rows, rows), conn=conn, copy=copy, max_rows=max_rows
+                await asyncio.to_thread(arrow_python_rows, rows), conn=conn, copy=copy, max_rows=max_rows, last=last
             )
         # the keys read, checked and enrolled from a worker thread taking turns with the loop: on the loop, 33,786 of
         # them held it 6-7 ms with the collector held and 50-55 ms with it running (the WD2 bench, 179 columns,
@@ -4314,7 +4356,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # the INSERT stored it (versioned_write_set: why); any other table's, the SET list its upsert names
         whole = versioned_write_set(self.schema)
         written: Sequence[str] = plan.update_columns if whole is None else whole
-        transaction.record_arrow(self, stamped, written)
+        transaction.record_arrow(self, stamped, written, last=last)
         # every key leaves L1 in one write before the store's, not one write a key
         await self._evict_l1_many_off_loop(keys)
         bound = max_rows if max_rows is not None or copy else self.BULK_MAX_ROWS
@@ -4740,8 +4782,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         checked = self._load_reach(constants or {}, prefixes) if delta is not None and files else None
         if checked is not None:
             self._refuse_past_prefix_bound(checked, dropped)
+        # the load's write deadline bounds its replaced prefixes' delete too: left to the connection's own, the delete
+        # took the serving read's 5 s (plus the reply's 2 s grace), which 1,400 replaced runs' markers outran on prod
+        # (2026-12-20)
+        bound = self.LOAD_TIMEOUT_MS if timeout_ms is None else timeout_ms
         if delta is not None and delta.replaces:
-            await self._delete_replaced(store, delta.replaces, on_commit, write_version=write_version, lane=lane)
+            await self._delete_replaced(
+                store, delta.replaces, on_commit, write_version=write_version, lane=lane, timeout_ms=bound
+            )
         if not files:
             return 0
         if self.schema.stamps_epoch:
@@ -4763,7 +4811,6 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # the reach of the load's last request: its record names the drops beside it (EpochChange.copy_prefixes)
         carried = WholeReach(prefixes=reach.prefixes, copy_prefixes=dropped) if dropped else reach
         per_transaction = self.LOAD_ROWS_PER_TRANSACTION if rows_per_transaction is None else rows_per_transaction
-        bound = self.LOAD_TIMEOUT_MS if timeout_ms is None else timeout_ms
         # refused here, before anything is sent: only a single file too long for one reply
         requests = load_requests(files, rows_per_transaction=per_transaction, timeout_ms=bound)
         if connections > 1:
@@ -5100,6 +5147,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         *,
         write_version: int | None,
         lane: str | None = None,
+        timeout_ms: int | None = None,
     ) -> None:
         """delete every row of the key prefixes a load replaces, in a transaction of its own committed before the
         load: a load is insert-only, so the rows it replaces leave L3 first. Its delta file names the prefixes
@@ -5118,6 +5166,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :param lane: the load's writer lane: a versioned table's transaction takes its turn, so the scopes it touches
             land on the lane's marks (``CallerTransaction.take_lane``); None the default lane
         :ptype lane: str | None
+        :param timeout_ms: the transaction's deadline, the load's write deadline (:meth:`load_files`' ``timeout_ms``);
+            None leaves the connection's own, a serving read's
+        :ptype timeout_ms: int | None
         :return: nothing
         :rtype: None
         :raises ValueError: when the store opens no connection of its own, or as :meth:`delete_prefixes`
@@ -5128,7 +5179,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"{type(self).__name__}.load_files: the store of {self.table_name} opens no connection to delete the "
                 f"prefixes the load replaces on"
             )
-        async with acquire() as conn, CallerTransaction(conn) as transaction:
+        async with acquire() as conn, CallerTransaction(conn, timeout_ms=timeout_ms) as transaction:
             if write_version is not None:
                 transaction.note_write_version(write_version)
             declared = self.schema.row_epoch
@@ -5597,6 +5648,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         conn: Any,
         delta_scope: Any = None,
         source_version: int | None = None,
+        last: bool = False,
     ) -> int:
         """delete every row of some key prefixes on a caller's transaction, in statements whose count and cost do not
         grow with the rows already held: what a load does when whole runs, or whole parts, are gone from its source.
@@ -5644,6 +5696,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             2026-12-13: a dead write's clear of a run counts for no reader, ``threetears.interfaces.keyed.keys.
             CountCut``); its run-marker table must hold the column (``RUN_MARKERS_EXPAND``). None leaves it NULL
         :ptype source_version: int | None
+        :param last: this is the table's last write in the caller's transaction: once its keys are enrolled and
+            recorded, the table's delta file starts saving while the write's request (and any later one of the
+            transaction) is in flight, and the commit waits for it (:class:`CallerTransaction`); any later write of the
+            table in the transaction is refused. No effect on a table that does not opt in to delta files
+        :ptype last: bool
         :return: the rows deleted
         :rtype: int
         :raises ValueError: when no :class:`CallerTransaction` is open on ``conn``; when the collection has no durable
@@ -5672,6 +5729,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"of a prefix would land after the prefix was deleted"
             )
         if not prefixes:
+            if last:
+                # nothing to delete: the table's writes are marked done all the same
+                transaction.record_prefixes(self, (), last=True)
             return 0
         reach = self._load_reach({}, prefixes)
         # a versioned table's prefixes are run markers at the delete's epoch, ONE a prefix, never a DELETE. Drawn before
@@ -5684,7 +5744,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # a table that opts in to delta files: the commit's file names the prefixes, which a copy and the fold clear
         # from their own rows (decision 23); no row is listed, so L3 is never read for them. Beside each, the run
         # markers' epoch, so a reader comparing row epochs knows which rows the clear hides (2026-12-05)
-        transaction.record_prefixes(self, prefixes, scope=delta_scope, epoch=marking.get("epoch"))
+        transaction.record_prefixes(self, prefixes, scope=delta_scope, epoch=marking.get("epoch"), last=last)
         # the write's version on each run marker, named only when given: a store from before it takes the call as before
         stamp = {"source_version": source_version} if marking and source_version is not None else {}
         deleted = await store.delete_prefixes(
@@ -5875,6 +5935,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         max_rows: int | None = None,
         delta_scope: Any = None,
         scope: Any = None,
+        last: bool = False,
     ) -> int:
         """delete many rows by key on a caller's transaction, through the collection's durable store.
 
@@ -5910,6 +5971,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             scope of every key deleted, which each gone marker carries; when None, ``delta_scope`` where the table's
             delta scope is that column. None for any other table
         :ptype scope: Any
+        :param last: this is the table's last write in the caller's transaction: once its keys are enrolled and
+            recorded, the table's delta file starts saving while the write's request (and any later one of the
+            transaction) is in flight, and the commit waits for it (:class:`CallerTransaction`); any later write of the
+            table in the transaction is refused. No effect on a table that does not opt in to delta files
+        :ptype last: bool
         :return: how many keys were named (a key no row holds is not an error)
         :rtype: int
         :raises ValueError: when no :class:`CallerTransaction` is open on ``conn``; when the collection
@@ -5955,7 +6021,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         transaction.record_deletes(self, named, scope=delta_scope, epoch=stamp)
         marker_scope = self._marker_scope(delta_scope, scope) if versioned else None
         if self.invalidation_columns and named and isinstance(store, ReturningDeletingStore) and not marks:
-            return await self._delete_rows_returning(store, named, transaction, conn=conn, max_rows=max_rows)
+            return await self._delete_rows_returning(store, named, transaction, conn=conn, max_rows=max_rows, last=last)
         # a collection whose row messages carry columns reads each row before it goes, on the caller's
         # transaction, so the message can say whose it was: a statement a batch of keys where the store reads
         # many (one a key was a round trip each, on the rail a NATS request each), a read a key where it
@@ -5981,6 +6047,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 # enrolled before the delete, so a delete whose outcome is unknown is settled with the rest
                 transaction.enroll(self, entity_key, row=seen)
                 entity_keys.append(entity_key)
+        if last:
+            # every key enrolled and recorded (above): the table's file starts saving under the delete below
+            transaction.record_deletes(self, (), last=True)
         # every key leaves L1 in one write before the store's delete, not one write a key
         await self._evict_l1_many_off_loop(entity_keys)
         deleted = 0
@@ -6111,7 +6180,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         return entity_keys, CallerTransaction.enrollments(self, entity_keys, seen, turns)
 
     async def delete_arrow(
-        self, keys: Any, *, conn: Any, max_rows: int | None = None, delta_scope: Any = None, scope: Any = None
+        self,
+        keys: Any,
+        *,
+        conn: Any,
+        max_rows: int | None = None,
+        delta_scope: Any = None,
+        scope: Any = None,
+        last: bool = False,
     ) -> int:
         """:meth:`delete_rows` for keys already in an Arrow table: deleted through the store's Arrow write door, the
         keys sent as Arrow and merged by one ``DELETE ... USING`` a request, at most ``max_rows`` keys a request
@@ -6137,6 +6213,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :param scope: a versioned table's scope of every key, when neither its key nor ``keys`` carry the scope column
             (as :meth:`delete_rows`)
         :ptype scope: Any
+        :param last: as :meth:`delete_rows`
+        :ptype last: bool
         :return: how many keys were named (a key no row holds is not an error)
         :rtype: int
         :raises ValueError: as :meth:`delete_rows`: no :class:`CallerTransaction` open on ``conn``; no durable store,
@@ -6163,6 +6241,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         if missing:
             raise ValueError(f"{self.table_name}.delete_arrow: the keys have no key column {missing[0]!r}")
         if not keys.num_rows:
+            if last:
+                # nothing to delete: the table's writes are marked done all the same
+                transaction.record_deletes(self, (), last=True)
             return 0
         # a stamped table's keys are marked gone in place by keyed UPDATEs, never the door's DELETE: from their Arrow
         # columns where the store takes them so (mark_gone_arrow), no Python object a key bound
@@ -6176,7 +6257,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             )
             marker_keys = await self._delete_marker_keys(keys)
             transaction.enroll_all(enrollments)
-            transaction.record_deletes(self, marker_keys, scope=delta_scope, epoch=stamp)
+            transaction.record_deletes(self, marker_keys, scope=delta_scope, epoch=stamp, last=last)
             await self._evict_l1_many_off_loop(entity_keys)
             return await store.mark_gone_arrow(
                 self.table_name,
@@ -6210,14 +6291,16 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             # no door for these keys, or messages that carry each row's columns: today's delete, which takes the keys
             # as Python tuples (delete_rows), read on a worker thread
             named = await asyncio.to_thread(self._arrow_key_tuples, keys, asyncio.get_running_loop())
-            return await self.delete_rows(named, conn=conn, max_rows=max_rows, delta_scope=delta_scope, scope=scope)
+            return await self.delete_rows(
+                named, conn=conn, max_rows=max_rows, delta_scope=delta_scope, scope=scope, last=last
+            )
         entity_keys, enrollments = await asyncio.to_thread(
             self._arrow_delete_enrollments, keys, asyncio.get_running_loop()
         )
         marker_keys = await self._delete_marker_keys(keys)
         # enrolled before the delete, so a delete whose outcome is unknown is settled with the rest
         transaction.enroll_all(enrollments)
-        transaction.record_deletes(self, marker_keys, scope=delta_scope, epoch=marked)
+        transaction.record_deletes(self, marker_keys, scope=delta_scope, epoch=marked, last=last)
         # every key leaves L1 in one write before the store's delete, not one write a key
         await self._evict_l1_many_off_loop(entity_keys)
         await arrow_store.write_arrow(
@@ -6328,6 +6411,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         *,
         conn: Any,
         max_rows: int | None,
+        last: bool = False,
     ) -> int:
         """:meth:`delete_rows` for a collection whose messages carry columns, on a store that returns what it deletes.
 
@@ -6348,6 +6432,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype conn: Any
         :param max_rows: the most keys one statement names; :attr:`BULK_MAX_ROWS` when None
         :ptype max_rows: int | None
+        :param last: as :meth:`delete_rows`
+        :ptype last: bool
         :return: the keys named
         :rtype: int
         """
@@ -6361,6 +6447,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             else self._delete_enrollments(named, None)
         )
         transaction.enroll_all(enrollments)
+        if last:
+            # every key enrolled and recorded (delete_rows): the table's file starts saving under the delete below
+            transaction.record_deletes(self, (), last=True)
         await self._evict_l1_many_off_loop(entity_keys)
         try:
             deleted = await store.delete_many_returning(
@@ -6380,7 +6469,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             if loop is not None
             else self._restated_rows(deleted)
         )
-        transaction.restate_many(self, restated)
+        # restated is this call's own dict (_restated_rows), handed over whole: copying its 33,786 keys on the loop
+        # held it 0.8 ms (a 10-core Apple host, 2026-12-19)
+        transaction.restate_many(self, restated, owned=True)
+        if loop is not None and isinstance(deleted, dict):
+            # the rows by key, the keys and their enrollments are this call's alone once laid on the transaction (its
+            # enrollments a tuple of their own, the rows held by ``restated``): dropped as it returned, with the copy
+            # restate_many no longer makes, they held the loop 1.3 ms in one turn (a 10-core Apple host, 2026-12-19)
+            await asyncio.to_thread(emptied, [deleted, enrollments, entity_keys], loop)
         log.debug(
             "bulk delete written on the caller's transaction, its rows returned",
             extra={"extra_data": {"table": self.table_name, "rows": len(deleted)}},

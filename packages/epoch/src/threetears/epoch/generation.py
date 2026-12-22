@@ -1048,6 +1048,35 @@ class _ChangeLogReading:
             raise GenerationUnavailableError(f"write generation for {table_name!r} could not be read: {exc}") from exc
         return _token(state.incarnation, newest.seq if newest is not None else 0)
 
+    async def read_data(self, table_name: str) -> str | None:
+        """:meth:`read`, the table's newest record that is not quiet-time cleanup's in place of its newest
+        (:meth:`_newest_and_data`): the same reads (the log's state, then one direct get a key of the table), no other.
+
+        WHY (prod 2026-12-19, lsf_county_projections: a history load stalled 8 hours, 35 states behind, both followers
+        current): a copy's mark of a table is its newest data record (``GenerationMarks.held_at``); a cleanup record
+        only vouches and never moves it. Compared against :meth:`read`, a quiet table whose newest record is cleanup's
+        is behind for ever, as nothing writes data to move it. What a takeover's readiness is judged against
+        (``WriterDrops``), as the fold's quiet pass judges by :meth:`newest_data_epochs` (owner's ruling 2026-12-15).
+
+        :param table_name: the collection's table
+        :ptype table_name: str
+        :return: the token ``incarnation:sequence`` (``:0`` when the log holds no data record of it), or ``None`` when
+            the broker holds no log
+        :rtype: str | None
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        state = await self._state()
+        if state is None:
+            return None
+        try:
+            _, data = await self._newest_and_data(table_name, state.held_from)
+        except KvBucketNotFoundError:
+            # NOSILENT: the log went between the two reads: as absent as before the first
+            return None
+        except KvError as exc:
+            raise GenerationUnavailableError(f"write generation for {table_name!r} could not be read: {exc}") from exc
+        return _token(state.incarnation, data)
+
     async def read_vouched(self, table_name: str) -> str | None:
         """the table's generation as a position the log vouches for: what a full, or a copy's cold-start mark, is
         stamped at, its rows read AFTER this returns.
@@ -1840,6 +1869,35 @@ class EpochGenerationSource(_ChangeLogReading):
             log is lost and the keeper owns putting it back
         """
         token = await self.read(table_name)
+        if token is not None:
+            return token
+        if self._restored_from_l3:
+            raise GenerationUnavailableError("the epoch change log is lost and waits for its restore from L3")
+        state = await self._declare_now()
+        return _token(state.incarnation, 0)
+
+    @property
+    def reads_data(self) -> bool:
+        """whether :meth:`current_data` answers a table's newest data record: always, it reads the log itself
+        (``threetears.core.collections.writer_drops.LogHead``: a consumer checks it as it starts).
+
+        :return: ``True``
+        :rtype: bool
+        """
+        return True
+
+    async def current_data(self, table_name: str) -> str:
+        """the table's newest data record (:meth:`read_data`), declaring the log when there is none and this source may:
+        what a copy's data mark is judged against (``threetears.core.collections.writer_drops.LogHead.current_data``).
+
+        :param table_name: the collection's table
+        :ptype table_name: str
+        :return: the generation token, ``incarnation:sequence``
+        :rtype: str
+        :raises GenerationUnavailableError: when the generation cannot be read or the log declared, or the log is
+            lost and the keeper owns putting it back
+        """
+        token = await self.read_data(table_name)
         if token is not None:
             return token
         if self._restored_from_l3:

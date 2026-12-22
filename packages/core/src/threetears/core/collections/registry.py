@@ -129,6 +129,17 @@ UNCONFIRMED_FILE_WAIT: Final = "file_unconfirmed"
 #: (``EpochChange.delta_file_owed``): the behind reason it holds the mark with, until the owner has written it
 OWED_FILE_WAIT: Final = "owed_file"
 
+#: why a catch-up stops at a record naming the whole table with no key prefix, no partition and no reason (only a hub
+#: older than 3tears 0.96.4 records one; none is supported from 0.98.0): refused, never a drop or a read, and the mark
+#: held before it, so the table is said behind and its as-of stays true. WHY (0.98.0 review, "late is survivable,
+#: wrong is not"): refused and passed, the copy served its old rows as current past a change it never applied
+WHOLE_RECORD_REFUSED: Final = "whole_record_refused"
+
+#: why a copy says a table behind once it refused a partition on columns no key leads (only a writer older than 3tears
+#: 0.95.0 records one): ``CopyFollower`` holds the table behind until a whole read of it (a reset) covers the change or
+#: the process restarts; never read whole for it. Same WHY as :data:`WHOLE_RECORD_REFUSED`
+UNKEYED_PARTITION_REFUSED: Final = "unkeyed_partition_refused"
+
 #: the reasons a catch-up from the durable list (:meth:`CollectionRegistry.catch_up_from_list`) waits on, reading the
 #: list again next pass, rather than recovering the table: the writer has not begun this log's list yet, the log is
 #: being restored from the mark's own, the log moved under the walk after the list's end, the list has not reached the
@@ -245,6 +256,19 @@ BEHIND_REASONS: Final[dict[str, str]] = {
         "serving what it holds and reloads the table from the writer's full at or past the record, asking the writer "
         "for it once; ends when that reload lands. Never a read of L3"
     ),
+    WHOLE_RECORD_REFUSED: (
+        "a record names the whole table with no key prefix, no partition and no reason (only a hub older than 3tears "
+        "0.96.4 records one; none is supported from 0.98.0): refused, nothing dropped and nothing read, and the mark "
+        "held before it, so the pod serves what it holds as of before that change. Ends at a restart where the start "
+        "takes the mark at the head (a first sight); a copy follower restarted from a checkpoint older than the record "
+        "meets it again until a checkpoint past it is loaded or an operator forgets the table from the checkpoints "
+        "(CopyCheckpoints.forget)"
+    ),
+    UNKEYED_PARTITION_REFUSED: (
+        "a copy follower was told a partition on columns no key of the table leads (only a writer older than 3tears "
+        "0.95.0 records one) and refused it, reading nothing: the copy serves what it holds as of before that change. "
+        "Ends when a whole read of the table (an operator's reset) covers the change, or at a restart"
+    ),
 }
 
 
@@ -267,10 +291,6 @@ WHOLE_TABLE_DROPS: Final = WholeReads(
     subject="tables a process dropped whole from its caches",
     whys={
         "reset": "an operator's reset (SchemaBackedCollection.reset), here or in an epoch record naming reason='reset'",
-        # TODO(3tears 0.98.0 contract step, dated 2026-11-09): zero once no hub older than 0.96.4 is left to record one;
-        # a 0.97.0 process still drops for it (a release reads what the release before it writes, during a roll)
-        "whole_record": "an epoch record naming the whole table with no key prefix and no reason: a migration a hub "
-        "older than 0.96.4 announced mid-roll (from 0.96.4 an announcement records a reset)",
         "local": "this process dropped it itself, for a change it made (a schema migration, a failed reset)",
         "restored": (
             "a restored change log's record of the table (EpochChange.restored): its keys are not paged, so the "
@@ -279,6 +299,46 @@ WHOLE_TABLE_DROPS: Final = WholeReads(
     },
     expected={"reset", "local"},
 )
+
+
+def _whole_records_refused() -> Any:
+    return counter(
+        "collection_epoch_whole_records_refused_total",
+        description=(
+            "epoch records naming the whole table with no key prefix, no partition and no reason that this process "
+            "refused: only a hub older than 3tears 0.96.4 records one, none supported from 0.98.0; nothing is dropped, "
+            "and the table is behind at it (whole_record_refused)"
+        ),
+        label_names=("table",),
+    )
+
+
+def _reaches_nothing(change: EpochChange) -> bool:
+    """whether ``change`` names the whole table with no key prefix, no partition and no reason: the record only a hub
+    older than 3tears 0.96.4 makes, refused from 0.98.0 (:data:`WHOLE_RECORD_REFUSED`).
+
+    :param change: an epoch's change record
+    :ptype change: EpochChange
+    :return: whether it reaches nothing a copy can apply
+    :rtype: bool
+    """
+    return change.whole_table and change.reason != RESET_REASON and not change.prefixes and not change.partition
+
+
+def _refuse_whole_record(change: EpochChange) -> None:
+    """count and log, at ERROR, a refused whole-table record naming no reach (:func:`_reaches_nothing`).
+
+    :param change: the record
+    :ptype change: EpochChange
+    :return: nothing
+    :rtype: None
+    """
+    _whole_records_refused().labels(table=change.table).inc()
+    log.error(
+        "an epoch record names the whole table with no reach: only a hub older than 3tears 0.96.4 records one, and "
+        "none is supported from 0.98.0; refused, nothing dropped, and the table is behind at it",
+        extra={"extra_data": {"table": change.table, "epoch": change.token}},
+    )
 
 
 def _tables_behind() -> Any:
@@ -1563,6 +1623,13 @@ class CollectionRegistry:
                 # the clear would be cleared by it), the table keeps what it holds, and the next pass reads again
                 hole = hole or (change.token, OWED_FILE_WAIT)
                 break
+            if _reaches_nothing(change) and not marks.heard_in_full(table_name, change.token):
+                # refused, never applied: the mark holds before it and the table is said behind (WHOLE_RECORD_REFUSED),
+                # never current past a change it did not apply. Said once a stretch behind, as _fall_behind says it
+                if self._behind.get(table_name) != WHOLE_RECORD_REFUSED:
+                    _refuse_whole_record(change)
+                hole = hole or (change.token, WHOLE_RECORD_REFUSED)
+                continue
             if hole is None:
                 reached = change.token
             if marks.heard_in_full(table_name, change.token):
@@ -2025,9 +2092,13 @@ class CollectionRegistry:
                     change.table, change.partition, reason=f"epoch {change.token} loaded a partition"
                 )
             else:
-                self.drop_table(
-                    change.table, reason=f"epoch {change.token} changed the whole table", why="whole_record"
-                )
+                # the whole table with no key prefix, no partition and no reason: a migration a hub older than 0.96.4
+                # announced. No writer of 0.97.0 or later records one (from 0.96.4 an announcement records a reset), so
+                # from 0.98.0 it is refused, loudly: never a drop, which every copy read again whole (the
+                # rolling_upgrade read and this drop stayed until 0.98.0: owner ruling 2026-12-03). The table is said
+                # behind (the catch-up's walk never hands one here: it holds the mark before it, WHOLE_RECORD_REFUSED)
+                _refuse_whole_record(change)
+                self._fall_behind(change.table, reason=WHOLE_RECORD_REFUSED, detail={"epoch": change.token})
             return
         batched = self._key_batch_takers(change.table)
         if batched:

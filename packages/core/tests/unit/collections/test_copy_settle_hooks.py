@@ -663,6 +663,56 @@ class TestCutByItsScopeFromTheStart:
         finally:
             await backend.close()
 
+    @pytest.mark.parametrize("runs", [4, 12])
+    async def test_a_whole_settle_publishes_a_derived_table_over_the_tier_floor_in_its_final_shape(
+        self, store: SharedArrowStore, runs: int
+    ) -> None:
+        """Flips if a whole settle cuts a derived per-run table by the rule held before it and leaves the crossing to
+        the regrow after its publish: then the next change to one run re-cuts every part of the table, its rows
+        written growing with the table (reports' prod roll, 2026-12-20: ``lsf_figure_holders``, ``lsf_needle_rows``
+        and ``lsf_projections_newest`` re-cut whole, 51 parts and 31,208 rows, after every start). Cut by the rule its
+        own size names, the settle changes no rule after it, and the next one-row change rewrites the one part that
+        row lands in (one state's of five), at 4 runs held a state and at 12."""
+        shape = DeclaredTable(copy_hooks.RUNS, _RUN_KEY, ("state", "state:"))
+        declared = PartDeclaration(tables=(_followed("results"), shape), runs={copy_hooks.RUNS: "run_id"}, floor=8_000)
+        rules = declared.rules()
+        assert rules[copy_hooks.RUNS].run_column is None  # nothing held: under the floor
+        backend = await _backend(
+            store,
+            [("results", SCHEMA, rules["results"]), (copy_hooks.RUNS, copy_hooks.RUNS_SCHEMA, rules[copy_hooks.RUNS])],
+            hooks=copy_hooks.WholeRuns(source="results", runs=runs),
+            declared=declared,
+        )
+        try:
+            backend.defer_hooks_until_whole()
+            await backend.apply(
+                [ChangePage(ROWS, "results", pa.concat_tables([_rows(state, 4) for state in _STATES]))],
+                whole={"results"},
+            )
+            settled = await backend.settle_whole()
+            assert settled is not None
+            assert settled.rules_changed == frozenset()
+            assert backend.rules[copy_hooks.RUNS].run_column == "run_id"
+            assert all(tier_of(part) is not None for part in _inodes(store, copy_hooks.RUNS))
+            held = _held(store, copy_hooks.RUNS, copy_hooks.RUNS_SCHEMA).num_rows
+            assert held == len(_STATES) * runs * 20
+            before = _inodes(store, copy_hooks.RUNS)
+            row = pa.table(
+                {"state": ["GA"], "run_id": [1], "candidate_id": [0], "votes": [99]}, schema=copy_hooks.RUNS_SCHEMA
+            )
+            changed = await backend.apply([ChangePage(ROWS, copy_hooks.RUNS, row)])
+            assert changed.rules_changed == frozenset()
+            after = _inodes(store, copy_hooks.RUNS)
+            rewritten = sorted(part for part, inode in before.items() if after.get(part) != inode)
+            assert len(rewritten) == 1 and tier_of(rewritten[0]) is not None
+            # the one part the row lands in, GA's tier (the settle lands each state's runs as one tier part, as a whole
+            # change does): a fifth of the table at both sizes, never the table's every part re-cut
+            assert changed.parts == {copy_hooks.RUNS: {rewritten[0]: True}}
+            assert _written_rows(store, changed.version, copy_hooks.RUNS, changed.parts) == runs * 20
+            assert _held(store, copy_hooks.RUNS, copy_hooks.RUNS_SCHEMA).num_rows == held
+        finally:
+            await backend.close()
+
     async def test_a_derived_table_declared_by_its_shape_alone_is_cut_by_its_scope(
         self, store: SharedArrowStore
     ) -> None:

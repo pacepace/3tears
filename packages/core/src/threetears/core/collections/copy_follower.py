@@ -105,7 +105,7 @@ import sys
 import time
 from itertools import chain, compress
 from operator import attrgetter
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -133,6 +133,9 @@ from threetears.core.collections.copy_rail import rail_typed
 from threetears.core.collections.copy_key_work import (
     StagedFullParts,
     HEARD_INLINE_TEXT_KEYS,
+    HEAR_NONE,
+    HEAR_OWN,
+    HEAR_WHOLE,
     INLINE_KEYS,
     RecordSpec,
     cleared_reach_job,
@@ -220,6 +223,7 @@ from threetears.core.collections.delta_files import (
     DeltaFileUnreadableError,
     delta_file_version,
     delta_files_root,
+    joined_key_texts,
     key_text_table,
     read_delta_file_keys,
     text_key_batch,
@@ -239,8 +243,11 @@ from threetears.core.collections.epoch_change import (
 from threetears.core.collections.copy_full_wait import RECOVERED_WHYS, FullWait, ReloadWhy, merged_wait
 from threetears.core.collections.generation import HeldMarks, split_generation_token
 from threetears.core.collections.recreate_answers import RecreateOutcome, recreate_answer
+from threetears.core.collections.scope_standing import scope_standings
 from threetears.core.collections.registry import (
     UNCONFIRMED_FILE_WAIT,
+    UNKEYED_PARTITION_REFUSED,
+    WHOLE_RECORD_REFUSED,
     CacheInvalidationMessage,
     ListCatchUp,
     WantedFile,
@@ -280,6 +287,8 @@ from threetears.core.collections.volume_fulls import (
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
     BOOL_TYPE,
+    DATE_TYPE,
+    FLOAT_TYPE,
     DATETIMETZ_TYPE,
     INT_TYPE,
     NUMERIC_TYPE,
@@ -341,9 +350,6 @@ _WHOLE_READS: Final = WholeReads(
         "cold_start": "a first start with no checkpoint: every table is read once",
         "reset": "an operator's reset of the table (SchemaBackedCollection.reset): that table's cold start",
         "schema_change": "a table dropped or recreated (CopyFollower.schema_changed): only that table is read again",
-        # TODO(3tears 0.98.0 contract step, dated 2026-11-09): remove once no hub older than 0.96.4 is left to record one
-        "legacy_whole_record": "an epoch record naming the whole table, from a writer older than 0.95.0 or a hub older "
-        "than 0.96.4 announcing a migration, mid-roll",
     },
     expected={"cold_start", "reset"},
 )
@@ -356,6 +362,11 @@ GATED_WHOLE_READ_WHYS: Final = _WHOLE_READS.gated
 
 #: behind reasons the change notes have already failed to answer this pass: asking them again would only wait again
 _NOTES_CANNOT: Final = frozenset({"notes_unavailable", "notes_not_covered", "notes_whole"})
+
+#: behind reasons for a change the copy refused to apply (a record no supported writer makes): never resolved from the
+#: change notes, which would call the table current past a change it never applied; the copy says it behind and
+#: serves what it holds (late, never wrong), and nothing is read whole or reloaded for it
+_REFUSED_CHANGES: Final = frozenset({WHOLE_RECORD_REFUSED, UNKEYED_PARTITION_REFUSED})
 
 #: the registry's behind reasons that mean the copy can no longer walk a table's epoch log from its mark: the log was
 #: replaced under a new incarnation (every NATS replica lost), it moved under the walk (``record_missing``), a record of
@@ -1365,6 +1376,8 @@ class _Take:
     :ivar left_keys: how many keys ``left`` holds
     :ivar later: whether some of them were heard past the generation read before the pass's stamp
         (:func:`~threetears.core.collections.copy_key_work.later_than`)
+    :ivar fresh_pairs: per pair, whether the table's stage lacked it (numpy); None for every one
+    :ivar fresh_keys: per key, whether the table's stage lacked it (numpy); None for every one
     """
 
     keys: Any
@@ -1373,6 +1386,8 @@ class _Take:
     left: Any
     left_keys: int
     later: bool = False
+    fresh_pairs: Any = None
+    fresh_keys: Any = None
 
 
 def record_window(held: int | None, staged: int | None, newest: int) -> tuple[int, int]:
@@ -1405,6 +1420,27 @@ def _scope_at(table: FollowedTable) -> tuple[str, int] | None:
     """
     at = table.scope_in_key
     return None if table.scope is None or at is None else (table.scope[1], at)
+
+
+def _hears(record: EpochChange) -> int:
+    """how a record hears its delta file (:func:`~threetears.core.collections.copy_key_work.held_files_job`): one of
+    several records of a split commit of rows (``part`` of a count above 1, each naming the commit's one file) its own
+    listed keys alone (``HEAR_OWN``); a split whole-table change's prefix run (no keys listed) before its last, nothing
+    (``HEAR_NONE``), the last the whole file once, at the write's epoch; any other record the whole file. Why
+    (2026-12-18): each record of such a commit heard every key of the file at its own epoch, so a commit in R records
+    was staged R times over.
+
+    :param record: the record
+    :ptype record: EpochChange
+    :return: how it hears its file
+    :rtype: int
+    """
+    part = record.part
+    if part is None or part[1] <= 1:
+        return HEAR_WHOLE
+    if record.rows and not record.keys_unknown:
+        return HEAR_OWN
+    return HEAR_NONE if part[0] < part[1] - 1 else HEAR_WHOLE
 
 
 def _write_parked(state: _TableState, held: frozenset[str] | None) -> Any:
@@ -1453,17 +1489,27 @@ def _unparked(state: _TableState, held: frozenset[str] | None) -> tuple[Any, ...
     return state.heard if parked is None else tuple(batch for batch in state.heard if batch is not parked)
 
 
-def _take_of(answer: tuple[Any, Any, Any, int, bool]) -> _Take:
+def _take_of(answer: tuple[Any, Any, Any, int, bool, Any, Any]) -> _Take:
     """a take from :func:`taken_of`'s answer: the pairs' positions read as numpy (the column's own buffer).
 
-    :param answer: the keys, the pairs, those left pending, their keys' count, and whether some were heard late
-    :ptype answer: tuple[pyarrow.Table, pyarrow.Table, pyarrow.Table | None, int, bool]
+    :param answer: the keys, the pairs, those left pending, their keys' count, whether some were heard late, and the
+        flags of the pairs and keys the stage lacked
+    :ptype answer: tuple[pyarrow.Table, pyarrow.Table, pyarrow.Table | None, int, bool, numpy.ndarray, numpy.ndarray]
     :return: the take
     :rtype: _Take
     """
-    keys, pairs, left, left_keys, later = answer
+    keys, pairs, left, left_keys, later, fresh_pairs, fresh_keys = answer
     at = np.asarray(pairs.column(_AT).to_numpy(), dtype=np.int64)
-    return _Take(keys=keys, pairs=pairs, at=at, left=left, left_keys=left_keys, later=later)
+    return _Take(
+        keys=keys,
+        pairs=pairs,
+        at=at,
+        left=left,
+        left_keys=left_keys,
+        later=later,
+        fresh_pairs=fresh_pairs,
+        fresh_keys=fresh_keys,
+    )
 
 
 def _taken(
@@ -1579,7 +1625,7 @@ def _stage_cut_and_source(
         whose scope is not in its rows), and the column's IPC or None
     :rtype: tuple[pyarrow.Table, pyarrow.Table | None, pyarrow.Table, pyarrow.Table | None, bytes | None]
     """
-    pairs, late, kept = stage_cut(key, take.keys, take.pairs, staged, left_out)
+    pairs, late, kept = stage_cut(key, take.keys, take.pairs, staged, left_out, take.fresh_pairs)
     joined_scopes = None if row_scopes is None else _joined(row_scopes, schema)
     if at is not None:
         source: bytes | None = ipc_bytes(kept.select([key[at[1]]]))
@@ -1588,6 +1634,30 @@ def _stage_cut_and_source(
     else:
         source = None
     return pairs, late, kept, joined_scopes, source
+
+
+def _scope_rows_lacked(key: Sequence[str], rows: Any, held: Sequence[Any]) -> tuple[Any, frozenset[str | None]]:
+    """of a pass's staged keys with their rows' scopes (a table whose scope is in its rows), those the stage does not
+    hold already, each key with its scope matched as text in Arrow, and every scope of them (one a scope). Blocking:
+    run it on a thread.
+
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param rows: the staged keys with their scopes (key columns as text, ``__scope``)
+    :ptype rows: pyarrow.Table
+    :param held: the stage's keys with their scopes
+    :ptype held: Sequence[pyarrow.Table]
+    :return: those of ``rows`` the stage lacks, and the distinct scopes of ``rows``
+    :rtype: tuple[pyarrow.Table, frozenset[str | None]]
+    """
+    every = frozenset(pc.unique(rows.column(_SCOPE)).to_pylist())  # one a scope (a state), never a key
+    known = [batch for batch in held if batch.num_rows]
+    if not known or not rows.num_rows:
+        return rows, every
+    columns = [*key, _SCOPE]
+    texts = joined_key_texts(pa.concat_tables([batch.select(columns) for batch in known]), columns)
+    there = pc.fill_null(pc.is_in(joined_key_texts(rows, columns), value_set=texts), False)
+    return rows.filter(pc.invert(there)), every
 
 
 def _merge_ipc(
@@ -1964,6 +2034,7 @@ class _Keeping:
     :ivar carry: the rows the stage carries, its own keys and those applied from it (:data:`KEPT_STAGE_ROWS`)
     :ivar copies: each of the change's stages with the stage holding its kept keys through the apply; empty when the
         whole stage is kept, in place, and none of it applied
+    :ivar scope_counts: the rows kept of each scope (:attr:`CopyFollower._staged_scope_counts`)
     """
 
     change: StagedChange
@@ -1972,6 +2043,71 @@ class _Keeping:
     scope_set: frozenset[str | None]
     carry: int
     copies: tuple[tuple[str, str], ...]
+    scope_counts: Mapping[str | None, int]
+
+
+#: no rows of any scope
+_NO_COUNTS: Mapping[str | None, int] = frozen()
+
+
+def _stage_rows(scope_rows: Sequence[Any]) -> int:
+    """the rows a keyed stage holds: its keys with their scopes (:attr:`CopyFollower._staged_scope_rows`), each key
+    once a scope (:func:`~threetears.core.collections.copy_key_work.taken_of`'s flags), as the rows stage holds each key once. Never its keys at their
+    epochs: a key staged from two loads' files is two of those and one row (the held-cap test's backlog, 2026-12-18:
+    1,320,010 keys at epochs, 1,100,010 rows, counted as the former against :data:`KEPT_STAGE_ROWS`).
+
+    :param scope_rows: the stage's batches of keys with their scopes
+    :ptype scope_rows: Sequence[pyarrow.Table]
+    :return: the rows
+    :rtype: int
+    """
+    return sum(batch.num_rows for batch in scope_rows)
+
+
+def _scope_counts(scopes: Any) -> dict[str | None, int]:
+    """the rows of each scope among some keys with their scopes (key columns, ``__scope``): one count a scope (a
+    state), never one a key, counted in Arrow. Function-local to the caller, read-only once kept.
+
+    :param scopes: the keys with their scopes
+    :ptype scopes: pyarrow.Table
+    :return: the rows of each scope
+    :rtype: dict[str | None, int]
+    """
+    if not scopes.num_rows:
+        return {}
+    counted = pc.value_counts(scopes.column(_SCOPE))
+    return dict(
+        zip(
+            counted.field("values").to_pylist(),  # one a scope
+            (int(count) for count in counted.field("counts").to_pylist()),
+            strict=True,
+        )
+    )
+
+
+def _counts_moved(
+    held: Mapping[str | None, int],
+    add: Mapping[str | None, int] | None = None,
+    less: Mapping[str | None, int] | None = None,
+) -> Mapping[str | None, int]:
+    """a stage's rows of each scope with ``add`` staged and ``less`` taken out: a new mapping, ``held`` left as it is
+    (replaced whole, never edited), a scope of none dropped.
+
+    :param held: the rows of each scope held
+    :ptype held: Mapping[str | None, int]
+    :param add: the rows of each scope added; None for none
+    :ptype add: Mapping[str | None, int] | None
+    :param less: the rows of each scope taken out; None for none
+    :ptype less: Mapping[str | None, int] | None
+    :return: the rows of each scope after
+    :rtype: Mapping[str | None, int]
+    """
+    moved = dict(held)  # function-local, frozen below
+    for scope, count in (add or {}).items():
+        moved[scope] = moved.get(scope, 0) + count
+    for scope, count in (less or {}).items():
+        moved[scope] = moved.get(scope, 0) - count
+    return frozen({scope: count for scope, count in moved.items() if count > 0})
 
 
 def _prefix_keys(columns: Sequence[str], lead: Sequence[str], last: Sequence[str]) -> Any:
@@ -2030,6 +2166,10 @@ def typed_text(kind: str, text: str) -> Any:
         return Decimal(text)
     if kind == DATETIMETZ_TYPE:
         return datetime.fromisoformat(text)
+    if kind == DATE_TYPE:
+        return date.fromisoformat(text)
+    if kind == FLOAT_TYPE:
+        return float(text)
     return text
 
 
@@ -2717,13 +2857,23 @@ def _current_said(label: Any, held: frozenset[str], deferred: frozenset[str] = f
     :ptype deferred: frozenset[str]
     :return: the status text
     :rtype: str
+
+    A scope a dead write withheld is said as that, by the one rule its writer's readiness judges it by
+    (``scope_standing.scope_standings``: only withheld, ``PartialStamp.withheld``). Why (reports' prod, 2026-12-20,
+    write 4309 abandoned): its 441 scopes no later write had committed were said "held by a write in progress" for an
+    hour after the close, with no write in progress.
     """
     if not isinstance(label, PartialStamp):
         return "current"
-    bound = label.held & deferred
-    by_write = (label.held & held) - deferred
-    behind = label.held - held - deferred
+    standing = scope_standings(label.held, held=label.held, withheld=label.withheld)
+    dead = standing.withheld
+    rest = standing.held
+    bound = rest & deferred
+    by_write = (rest & held) - deferred
+    behind = rest - held - deferred
     why = []
+    if dead:
+        why.append(f"{len(dead)} withheld by a dead write (loaded again only by a load replacing it)")
     if by_write:
         why.append(f"{len(by_write)} held by a write in progress")
     if bound:
@@ -4080,6 +4230,10 @@ class CopyFollower:
         #: each table's keyed stage: its keys with the scope of each row of them, immutable batches: a scope the stamp
         #: moved under while a pass read (or a write took) leaves the stage by these keys alone (:meth:`_still`)
         self._staged_scope_rows: Mapping[str, tuple[Any, ...]] = frozen()
+        #: by table, the rows its stage holds of each scope, kept with :attr:`_staged_scope_rows` (added as each pass
+        #: stages, less what goes back or is let go): what a sliced state is judged against :data:`KEPT_STAGE_ROWS` by,
+        #: a number, never a read of the stage's rows. Replaced whole, never edited
+        self._staged_scope_counts: Mapping[str, Mapping[str | None, int]] = frozen()
         #: the keys each partition stage of a table with no scope replaces, immutable batches: with the keyed stage's,
         #: what a checkpoint patches the table's one part by
         self._staged_touched: Mapping[str, tuple[Any, ...]] = frozen()
@@ -4166,7 +4320,8 @@ class CopyFollower:
         #: the mark of the change the copy holds now (the last apply that succeeded); None before the first. A pass
         #: that only relabels the copy relabels this one in place (:meth:`_relabel`)
         self._applied_mark: int | None = None
-        self._stamps: Mapping[int, tuple[Any, Mapping[str, str | None]]] = frozen()
+        #: each recent change's stamp, its tables' marks, and the marks its label holds at (:meth:`_marks_labelled`)
+        self._stamps: Mapping[int, tuple[Any, Mapping[str, str | None], Mapping[str, str | None]]] = frozen()
         #: each table's mark when the keys being staged were taken: what the next change applied holds
         self._staging_marks: Mapping[str, str | None] = frozen()
         #: the tables whose loads' waits hold only their own states as this pass took its keys, onto those states
@@ -4222,6 +4377,10 @@ class CopyFollower:
         #: falls behind on is resolved from the change notes since then (:meth:`CollectionRegistry
         #: .resolve_behind_from_notes`), never by a warm
         self._current_at: Mapping[str, datetime] = frozen()
+        #: the tables told a partition on columns no key leads, which the copy refused (:meth:`_partition_heard`):
+        #: each is said behind (``unkeyed_partition_refused``) until a whole read of it covers the change
+        #: (:meth:`_read_whole`) or the process restarts. Replaced whole, never changed in place
+        self._refused_partitions: frozenset[str] = frozenset()
         #: the task looking for each such table's full (it reads the volume, then hands the owner what it found)
         self._reloads: Mapping[str, asyncio.Task[None]] = frozen()
         self._recreate = recreate
@@ -4374,24 +4533,12 @@ class CopyFollower:
 
     def _on_dropped(self, table: str) -> Callable[[], None]:
         def dropped() -> None:
-            # every writer of 0.95.0 records keys or a partition, and from 0.96.4 a migration's announcement records a
-            # reset: a whole-table record is an older writer's, or a migration a hub older than 0.96.4 announced, mid-roll.
-            # A 0.97.0 copy still reads it so (the rolling_upgrade read, until 0.98.0): a release reads what the release
-            # before it writes. This process's own whole drop (a migration here, a failed reset) is counted the same until
-            # then, as 0.96.x counts it; from 0.98.0 every drop heard here is a schema change
-            log.warning(
-                "an epoch record names a whole table: a writer older than 3tears 0.95.0 recorded neither keys nor a "
-                "partition, or a hub older than 0.96.4 announced a migration; this one table is read again whole, and "
-                "counted",
-                extra={
-                    "extra_data": {
-                        "table": table,
-                        "why": "legacy_whole_record",
-                        "writer": "3tears < 0.95.0, or a hub < 0.96.4",
-                    }
-                },
-            )
-            self._post(_WholeHeard(table=table, why="legacy_whole_record"))
+            # from 0.98.0 every drop heard here is this process's own (a migration here): the registry refuses an epoch
+            # record naming the whole table with no reach, which no writer of 0.97.0 or later records (a migration's
+            # announcement records a reset from 0.96.4, every load and clear its key prefixes), so the older writers'
+            # re-read (legacy_whole_record, the rolling_upgrade read until 0.98.0) is gone. A table this process
+            # dropped whole is a schema change: read again once, or reloaded from its full (schema_changed)
+            self.schema_changed(table)
 
         return dropped
 
@@ -5250,6 +5397,8 @@ class CopyFollower:
         :rtype: None
         """
         self._put(table, self._states[table].covered_by_whole(why))
+        # the whole read covers a partition the copy refused: no longer behind for it
+        self._refused_partitions = self._refused_partitions - {table}
         self._poked.set()
 
     def _partition_heard(self, table: str, partition: Mapping[str, str]) -> None:
@@ -5298,12 +5447,27 @@ class CopyFollower:
             # a load into the table a reset left: read once its full is reloaded (no pass takes it meanwhile)
             self._queue_partition(table, partition)
             return
-        if not _key_prefix(self._tables[table], partition):
-            # an older writer's partition on columns no key leads: no index reads it exactly, so it is the table's
-            self._read_whole(table, "legacy_whole_record")
-            return
         if self._states[table].whole is not None:
-            return  # the whole read to come covers it
+            return  # the whole read to come covers it, a partition on any columns
+        if not _key_prefix(self._tables[table], partition):
+            # a partition on columns no key leads: only a writer older than 0.95.0 recorded one, and from 0.98.0 none is
+            # left in a roll (a release reads what the release before it writes; every 0.97.x load names key
+            # prefixes). Refused, loudly: never read whole, which the rolling_upgrade read did until 0.98.0
+            counter(
+                "copy_follower_unkeyed_partition_refused_total",
+                description="partitions on columns no key leads a copy was told to read again (only a writer older "
+                "than 3tears 0.95.0 records one) and refused, reading nothing",
+                label_names=("table",),
+            ).labels(table=table).inc()
+            log.error(
+                "a copy refused a partition on columns no key leads: only a writer older than 3tears 0.95.0 records "
+                "one, and none is supported from 0.98.0; nothing is read, and the table is behind until a whole read "
+                "of it (a reset) or a restart",
+                extra={"extra_data": {"table": table, "partition": dict(partition)}},
+            )
+            # never current past a change it did not apply: the pass says the table behind and holds the stamp
+            self._refused_partitions = self._refused_partitions | {table}
+            return
         self._queue_partition(table, partition)
 
     def _clear_heard(self, table: str, epoch: str, prefixes: Sequence[Mapping[str, str]]) -> None:
@@ -7950,6 +8114,8 @@ class CopyFollower:
         # a thread, _records_keys), None for one that lists none: as the writer does, since the keys heard are the
         # file's now
         listing: list[EpochChange | None] = []
+        # function-local: by position with ``files``, how its record hears its file (copy_key_work.HEAR_*)
+        shared: list[int] = []
         named: dict[str, _HeldFile] = {}  # function-local: an epoch's states, its record's
         # function-local: each epoch's write version, as its entry holds it or its record's file names it (the record
         # read here for the take, option A's one read: no other). One an epoch taken, never one a key
@@ -8000,6 +8166,7 @@ class CopyFollower:
             # the record's own keys, already decoded as the log answered it; bounded by a record's size cap (a commit
             # too big to list names none, keys_unknown), one batch a record, never kept past this read
             listing.append(record if record.rows and not record.keys_unknown else None)
+            shared.append(_hears(record))
             # a wait names the states its record names (a commit too big to list, decision 31), never its keys'
             stop = (epoch, record.delta_file, "file_missing", None if record.scopes is None else states)
         taken: list[str] = []  # function-local: the epochs heard as keys, every state of them
@@ -8034,6 +8201,7 @@ class CopyFollower:
                     if leaves and scope is not None
                     else None,
                     tuple(listed),
+                    tuple(shared),
                 )
                 heard = from_ipc(blob)
                 why = answer or why
@@ -9244,7 +9412,13 @@ class CopyFollower:
         after = self._states[table].full_after
         self._say_waiting_for_full(table, short if after is None else f"{after.why}: {short}")
 
-    def _stamp(self, mark: int, label: Any, marks: Mapping[str, str | None]) -> None:
+    def _stamp(
+        self,
+        mark: int,
+        label: Any,
+        marks: Mapping[str, str | None],
+        labelled: Mapping[str, str | None] | None = None,
+    ) -> None:
         """record the stamp and epoch marks of the change at ``mark``, keeping the newest :data:`_STAMPS_KEPT`.
 
         :param mark: the change's mark
@@ -9253,10 +9427,14 @@ class CopyFollower:
         :ptype label: Any
         :param marks: each table's epoch mark it holds
         :ptype marks: Mapping[str, str | None]
+        :param labelled: each table's mark the label holds at (:meth:`_marks_labelled`); None for ``marks`` (a change
+            no pass labelled: a reload, a start)
+        :ptype labelled: Mapping[str, str | None] | None
         :return: nothing
         :rtype: None
         """
-        stamps = with_entry(self._stamps, mark, (label, frozen(marks)))
+        held = frozen(marks)
+        stamps = with_entry(self._stamps, mark, (label, held, held if labelled is None else frozen(labelled)))
         if len(stamps) > _STAMPS_KEPT:
             stamps = frozen(sorted(stamps.items())[len(stamps) - _STAMPS_KEPT :])
         self._stamps = stamps
@@ -10662,6 +10840,25 @@ class CopyFollower:
         """
         return {name: self._registry.generation_marks.held(name) for name in self._tables}
 
+    def labelled(self) -> dict[str, str | None]:
+        """each table's position the copy's label holds at now, at its data: what a pin's ``HeldMarks.labelled`` says
+        of the change applied now (``WriterCopy.label_at``, what the one per-scope rule judges each scope by:
+        ``scope_standing``), read with no pin from what the follower keeps of that change (its stamp record,
+        :meth:`_marks_labelled`); :meth:`marks` for a table it records none of. Read with :meth:`marks` and
+        :attr:`stamp` on the loop, no await between, for the same moment. Nothing read: a few tokens a table.
+
+        WHY (the owner's ruling of 2026-12-20; reports' LSF writer waiting on its copy): a consumer waiting for a
+        change that could make a scope ready compared :meth:`marks` and the held scopes alone, and a label whose
+        position moved with both unchanged (a dead write's held-back changes keep the table's mark short) woke no wait.
+
+        :return: table -> the label's position at its data
+        :rtype: dict[str, str | None]
+        """
+        entry = None if self._applied_mark is None else self._stamps.get(self._applied_mark)
+        walk: Mapping[str, str | None] = {} if entry is None else entry[2]
+        marks = self._registry.generation_marks
+        return {name: marks.held_at(name, walk[name]) if name in walk else marks.held(name) for name in self._tables}
+
     def withheld(self) -> frozenset[str]:
         """the tables whose :meth:`marks` read None now because the mark is withheld (``GenerationMarks.withheld``: a
         full's floor loaded with no data mark, until the catch-up reads the table's newest or applies a record of it),
@@ -10857,6 +11054,7 @@ class CopyFollower:
                     not from_list
                     and reason is not None
                     and reason not in _NOTES_CANNOT
+                    and reason not in _REFUSED_CHANGES
                     and token is not None
                     and name in self._current_at
                 ):
@@ -10871,6 +11069,9 @@ class CopyFollower:
                         # a whole-table note: the table waits for a full at or past the generation read, and holds no
                         # other table back
                         continue
+                if reason is None and name in self._refused_partitions:
+                    # a change the copy refused (BEHIND_REASONS): behind, never current past it
+                    reason = UNKEYED_PARTITION_REFUSED
                 if reason is not None:
                     # the registry's reason (BEHIND_REASONS): the status and collection_epoch_behind_total say the same
                     behind[name] = reason
@@ -11328,13 +11529,16 @@ class CopyFollower:
                 )
             # each table current at the marks taken for this pass (:meth:`_marks_current`)
             self._current_marks = self._marks_current(self._staging_marks)
-            self._stamp(mark, label, self._current_marks)
+            self._stamp(
+                mark, label, self._current_marks, self._marks_labelled(label, self._staging_marks, self._current_marks)
+            )
             # why each table read whole was: the situation a checkpoint writing it whole again is in
             whole_whys = {name: why for name, why in self._staged_whole.items() if name in touched}
             self._newest_applied(touched)
             self._staged = frozen()
             self._staged_heard = frozen()
             self._staged_scope_rows = frozen()
+            self._staged_scope_counts = frozen()
             self._staged_touched = frozen()
             self._staged_whole = frozen()
             self._staged_emptied = frozen()
@@ -11506,7 +11710,8 @@ class CopyFollower:
         if not await self._still(first, second):
             self._say(FollowerPhase.WAITING, "the stamp moved while the change was read; the next pass tops it up")
             return False
-        self._relabelled(label, held, self._marks_current(marks))
+        current = self._marks_current(marks)
+        self._relabelled(label, held, current, labelled=self._marks_labelled(label, marks, current))
         return True
 
     def _marks_current(self, marks: Mapping[str, str | None]) -> Mapping[str, str | None]:
@@ -11531,12 +11736,78 @@ class CopyFollower:
             },
         )
 
+    def _marks_labelled(
+        self, label: Any, marks: Mapping[str, str | None], current: Mapping[str, str | None]
+    ) -> Mapping[str, str | None]:
+        """each table's mark the pass's label holds at: ``marks`` (the pass's, taken with its keys) for a table with
+        nothing of it left but changes of scopes ``label`` holds, else its mark ``current`` (:meth:`_marks_current`).
+        What ``scope_standing``'s rule judges each scope by: at it, every record of the table is applied or held back
+        for a scope the label holds, so a scope the label does not hold is held at every record up to it, and one only
+        withheld lacks only a dead write's (``PartialStamp.withheld``).
+
+        WHY (reports' prod, 2026-12-20, write 4309 abandoned): the table's own mark moves only once the whole table is
+        current, and a dead write's changes stay held back until a later write commits each of its scopes; a writer
+        judging readiness by that mark refused every state, the rescue too (``scope_standing``'s why). Held back by
+        scope, a change keeps only its scopes behind.
+
+        Only what names its scope counts as held for one: a batch parked behind the label's held scopes
+        (:func:`_write_parked`), and a change held by file name naming only held states. Anything else left of the
+        table (keys heard not parked, a whole read, a partition, a prefix cleared, a reset, a wait for a file or a
+        full, keys kept staged, a landing) may be of any scope, and keeps the table at ``current``: late, never wrong.
+        Metadata only: no key read, one look a table.
+
+        :param label: the stamp the pass labels the copy with (:meth:`_label`)
+        :ptype label: Any
+        :param marks: the marks taken with the pass's keys
+        :ptype marks: Mapping[str, str | None]
+        :param current: each table's mark once the pass labels it (:meth:`_marks_current`)
+        :ptype current: Mapping[str, str | None]
+        :return: the marks, every table's
+        :rtype: Mapping[str, str | None]
+        """
+        held = label.held if isinstance(label, PartialStamp) else frozenset()
+        if not held:
+            return current
+        return with_entries(current, {name: marks.get(name) for name in self._tables if self._held_only_by(name, held)})
+
+    def _held_only_by(self, name: str, held: frozenset[str]) -> bool:
+        """whether everything left of ``name`` is a change of a scope of ``held`` (:meth:`_marks_labelled`), and
+        something is: a table current takes its mark from :meth:`_marks_current` already.
+
+        :param name: the table
+        :ptype name: str
+        :param held: the scopes the label holds
+        :ptype held: frozenset[str]
+        :return: whether it is
+        :rtype: bool
+        """
+        state = self._states[name]
+        if (
+            state.current
+            or self._tables[name].scope is None
+            or name in self._keeping
+            or name in self._landings
+            or state.waiting
+            or state.whole is not None
+            or state.partitions
+            or state.cleared
+            or state.emptied is not None
+            or state.after_files
+        ):
+            return False
+        parked = _write_parked(state, held)
+        if any(batch is not parked and batch.num_rows for batch in state.heard):
+            return False
+        return all(entry.states is not None and entry.states <= held for entry in state.files_heard.values())
+
     def _relabelled(
         self,
         label: Any,
         held: frozenset[str],
         current: Mapping[str, str | None],
         bound: frozenset[str] = frozenset(),
+        *,
+        labelled: Mapping[str, str | None] | None = None,
     ) -> None:
         """label the change the copy holds with ``label`` and ``current`` in place (:meth:`_relabel`): no apply, no
         publish; the listeners told once.
@@ -11549,13 +11820,15 @@ class CopyFollower:
         :ptype current: Mapping[str, str | None]
         :param bound: the scopes the pass held back for its bound, said as left for the next pass, never as a write's
         :ptype bound: frozenset[str]
+        :param labelled: each table's mark the label holds at (:meth:`_marks_labelled`); None for ``current``
+        :ptype labelled: Mapping[str, str | None] | None
         :return: nothing
         :rtype: None
         """
         assert self._applied_mark is not None  # noqa: S101 -- narrowed by the callers (a mark in self._stamps)
         self._current_marks = current
         # one assignment: a reader on another thread reads the old entry or the new, never half of one
-        self._stamp(self._applied_mark, label, self._current_marks)
+        self._stamp(self._applied_mark, label, self._current_marks, labelled)
         self._status.stamp = label
         self._status.relabelled += 1
         _RELABELS.inc()
@@ -11655,6 +11928,7 @@ class CopyFollower:
         self._staged = frozen()
         self._staged_heard = frozen()
         self._staged_scope_rows = frozen()
+        self._staged_scope_counts = frozen()
         self._staged_touched = frozen()
         self._staged_whole = frozen()
         self._let_go_of_left_out()
@@ -11663,7 +11937,14 @@ class CopyFollower:
         await self._keep_left_out()
         self._staged_files = frozen()
         current = self._marks_current(self._staging_marks)
+        labelled = self._marks_labelled(label, self._staging_marks, current)
         moved = label != self._status.stamp or dict(current) != dict(self._current_marks)
+        stored = None if self._applied_mark is None else self._stamps.get(self._applied_mark)
+        if not moved and self._applied_mark is not None and stored is not None and dict(labelled) != dict(stored[2]):
+            # only where the label holds moved (keys of its held scopes heard and put back): kept on the change for the
+            # writer's per-scope readiness (``scope_standing``), nothing a reader's rows or label changed, so no
+            # listener is told and no relabel counted
+            self._stamp(self._applied_mark, stored[0], stored[1], labelled)
         # at INFO with the keys pending (local run 16, 2026-12-07: the copy applied nothing for its last 14 minutes,
         # and at DEBUG nothing said why or what it held)
         log.info(
@@ -11680,7 +11961,7 @@ class CopyFollower:
             },
         )
         if moved:
-            self._relabelled(label, held, current, bound)
+            self._relabelled(label, held, current, bound, labelled=labelled)
         else:
             self._say(FollowerPhase.FOLLOWING, _current_said(label, held | bound, self._files_left | bound))
             self._checkpoint_when_due(0, {}, {}, {})
@@ -11737,8 +12018,7 @@ class CopyFollower:
         :ptype touched: Mapping[str, frozenset[str] | None]
         :param keys: each table with no scope the change applied (not whole), and the keys it replaced (Arrow)
         :ptype keys: Mapping[str, pyarrow.Table]
-        :param whys: each table read whole, onto why (``cold_start``, ``reset``, ``schema_change``,
-            ``legacy_whole_record``)
+        :param whys: each table read whole, onto why (``cold_start``, ``reset``, ``schema_change``)
         :ptype whys: Mapping[str, str]
         :return: nothing
         :rtype: None
@@ -12900,7 +13180,7 @@ class CopyFollower:
             if change is None:
                 continue
             pairs = self._staged_heard.get(name, ())
-            carry = self._kept_carry.get(name, 0) + sum(batch.num_rows for batch in pairs)
+            carry = self._kept_carry.get(name, 0) + _stage_rows(self._staged_scope_rows.get(name, ()))
             if carry > KEPT_STAGE_ROWS and self._part_past_keep(name, carry):
                 returned[name] = sum(batch.num_rows for batch in pairs)
                 continue
@@ -12908,6 +13188,10 @@ class CopyFollower:
                 returned[name] = sum(batch.num_rows for batch in pairs)
                 self._forget_tables_now([name])
                 continue
+            if carry > KEPT_STAGE_ROWS:
+                # the sliced state within its own bound keeps its slices; every other state's kept keys go back
+                returned[name] = await self._put_back_unsliced(name, self._staged_scopes.get(name, frozenset()))
+                pairs = self._staged_heard.get(name, ())
             schema = _heard_schema(self._tables[name].key)
             keeping[name] = _Keeping(
                 change=change,
@@ -12916,17 +13200,19 @@ class CopyFollower:
                 scope_set=self._staged_scopes.get(name, frozenset()),
                 carry=self._kept_carry.get(name, 0),
                 copies=(),
+                scope_counts=self._staged_scope_counts.get(name, _NO_COUNTS),
             )
             # held aside: neither applied nor dropped by this change
             self._staged = without_entry(self._staged, name)
             self._staged_heard = without_entry(self._staged_heard, name)
             self._staged_scope_rows = without_entry(self._staged_scope_rows, name)
+            self._staged_scope_counts = without_entry(self._staged_scope_counts, name)
             self._staged_scopes = without_entry(self._staged_scopes, name)
         for name, keys in leaving.items():
             change = self._staged.get(name)
             if change is None:
                 continue
-            carry = self._kept_carry.get(name, 0) + sum(batch.num_rows for batch in self._staged_heard.get(name, ()))
+            carry = self._kept_carry.get(name, 0) + _stage_rows(self._staged_scope_rows.get(name, ()))
             if carry > KEPT_STAGE_ROWS and self._part_past_keep(name, carry):
                 returned[name] = returned.get(name, 0) + keys.num_rows
                 continue
@@ -12935,6 +13221,20 @@ class CopyFollower:
                 returned[name] = returned.get(name, 0) + keys.num_rows
                 continue
             table = self._tables[name]
+            if carry > KEPT_STAGE_ROWS:
+                # the sliced state within its own bound keeps its slices; every other state left out goes back
+                sliced = self._part_staged & self._staged_scopes.get(name, frozenset())
+                returned[name] = returned.get(name, 0) + await self._put_back_unsliced(
+                    name, self._left_scopes & self._staged_scopes.get(name, frozenset())
+                )
+                keys, _ = await self._leaving_keys(
+                    table,
+                    self._staged_scope_rows.get(name, ()),
+                    self._staged_heard.get(name, ()),
+                    sliced & self._left_scopes,
+                )
+                if not keys.num_rows:
+                    continue
             stages = [stage for stage in (change.keys, change.rows) if stage is not None]
             copies = tuple((stage, f"{stage}{_KEPT_STAGE_SUFFIX}") for stage in stages)
             kept = await self._without_keys(
@@ -12951,11 +13251,17 @@ class CopyFollower:
                 pairs=kept.back,
                 scopes=kept.back_scopes,
                 scope_set=kept.back_scope_set,
-                carry=carry - kept.back.num_rows,
+                carry=carry - kept.back_scopes.num_rows,
                 copies=copies,
+                scope_counts=frozen(_scope_counts(kept.back_scopes)),
             )
             self._staged_heard = with_entry(self._staged_heard, name, (kept.pairs,))
             self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (kept.scopes,))
+            self._staged_scope_counts = with_entry(
+                self._staged_scope_counts,
+                name,
+                _counts_moved(self._staged_scope_counts.get(name, _NO_COUNTS), less=_scope_counts(kept.back_scopes)),
+            )
             self._staged_scopes = with_entry(self._staged_scopes, name, frozenset(kept.scope_set))
         self._keeping = with_entries(self._keeping, keeping)
         if leaving or returning or every:
@@ -12969,6 +13275,7 @@ class CopyFollower:
                         },
                         "kept_whole": sorted(name for name in every if name in keeping),
                         "kept_keys": {name: held.pairs.num_rows for name, held in sorted(keeping.items())},
+                        "kept_rows": {name: held.scopes.num_rows for name, held in sorted(keeping.items())},
                         "kept_carry": {name: held.carry for name, held in sorted(keeping.items())},
                         "put_back_keys": dict(sorted(returned.items())),
                         "left_scopes": len(self._left_scopes),
@@ -12977,7 +13284,7 @@ class CopyFollower:
             )
 
     def _part_past_keep(self, name: str, carry: int) -> bool:
-        """``name``'s stage, holding a state staged in slices (:attr:`_part_staged`), carries past
+        """``name``'s stage holds a state staged in slices (:attr:`_part_staged`) whose own staged rows pass
         :data:`KEPT_STAGE_ROWS`: the state is too large to stage beside the copy, a slice a pass, and apply whole. With
         fulls for the table it waits for the writer's full of the states its keys name instead, as a table waiting for
         a delta file past :data:`HELD_WHILE_WAITING_CAP` does (``held_past_cap``, :meth:`_wait_for_reload`, the writer
@@ -12990,16 +13297,28 @@ class CopyFollower:
         night's loads (~175k rows each) behind; the writer folds them into the state's part once, and the copy loads
         it, cheaper than replaying them a slice a pass.
 
+        The bound is the sliced state's own rows, never the stage's carry summed over every state (the owner's ruling:
+        one state past the bound waits for its full). Why: a stage of many states each under the bound carries past it
+        together, and judged by the whole carry a load's 1,100,000-key backlog over ten states of ~110,000 keys each
+        (one of them sliced) waited for a full it never needed, the writer asked for every state
+        (``test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it`` with records of
+        the writer's bound, 2026-12-18). Read off the stage's rows of each scope, counted as its slices were staged
+        (:attr:`_staged_scope_counts`): a number, no row of the stage read.
+
         :param name: the table
         :ptype name: str
-        :param carry: the rows its stage carries
+        :param carry: the rows its stage carries (said in the log)
         :ptype carry: int
         :return: whether it now waits for the full (its stage forgotten); False when it does not hold a state staged in
-            slices, or keeps it past the bound
+            slices, when that state's own rows are within the bound, or when it keeps it past the bound
         :rtype: bool
         """
         part = frozenset(scope for scope in self._staged_scopes.get(name, frozenset()) if scope in self._part_staged)
         if not part:
+            return False
+        counts = self._staged_scope_counts.get(name, _NO_COUNTS)
+        sliced = sum(counts.get(scope, 0) for scope in part)
+        if sliced <= KEPT_STAGE_ROWS:
             return False
         if self._fulls is None or name not in self._fulls.tables:
             log.warning(
@@ -13009,6 +13328,7 @@ class CopyFollower:
                     "extra_data": {
                         "table": name,
                         "carry": carry,
+                        "sliced_rows": sliced,
                         "bound": KEPT_STAGE_ROWS,
                         "cut": sorted(self._part_staged),
                     }
@@ -13022,6 +13342,7 @@ class CopyFollower:
                 "extra_data": {
                     "table": name,
                     "carry": carry,
+                    "sliced_rows": sliced,
                     "bound": KEPT_STAGE_ROWS,
                     "cut": sorted(self._part_staged),
                 }
@@ -13053,7 +13374,35 @@ class CopyFollower:
         self._unmark_finished(frozenset(kept.back_scope_set))
         self._staged_heard = with_entry(self._staged_heard, name, (kept.pairs,))
         self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (kept.scopes,))
+        self._staged_scope_counts = with_entry(
+            self._staged_scope_counts,
+            name,
+            _counts_moved(self._staged_scope_counts.get(name, _NO_COUNTS), less=_scope_counts(kept.back_scopes)),
+        )
         self._staged_scopes = with_entry(self._staged_scopes, name, frozenset(kept.scope_set))
+
+    async def _put_back_unsliced(self, name: str, scopes: AbstractSet[str | None]) -> int:
+        """of ``name``'s stage past :data:`KEPT_STAGE_ROWS`, holding a state staged in slices within its own bound, the
+        keys of ``scopes`` but the sliced states' taken out and put back pending at the epochs they were staged from
+        (:meth:`_unstage_back`), as any stage past the bound's left-out keys are: the sliced state keeps its slices, and
+        the stage does not grow past the bound while it is sliced.
+
+        :param name: the table
+        :ptype name: str
+        :param scopes: the scopes whose keys may go back
+        :ptype scopes: AbstractSet[str | None]
+        :return: how many keys went back
+        :rtype: int
+        """
+        others = frozenset(scope for scope in scopes if scope is not None and scope not in self._part_staged)
+        if not others:
+            return 0
+        keys, _ = await self._leaving_keys(
+            self._tables[name], self._staged_scope_rows.get(name, ()), self._staged_heard.get(name, ()), others
+        )
+        if keys.num_rows:
+            await self._unstage_back(name, keys)
+        return int(keys.num_rows)
 
     async def _keep_left_out(self) -> None:
         """once the change applied (or nothing of it is): each kept stage of :meth:`_leave_out` is its table's stage
@@ -13072,6 +13421,7 @@ class CopyFollower:
             self._staged = with_entry(self._staged, name, held.change)
             self._staged_heard = with_entry(self._staged_heard, name, (held.pairs,))
             self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (held.scopes,))
+            self._staged_scope_counts = with_entry(self._staged_scope_counts, name, held.scope_counts)
             self._staged_scopes = with_entry(self._staged_scopes, name, held.scope_set)
         self._kept_carry = frozen({name: held.carry for name, held in keeping.items()})
 
@@ -13314,6 +13664,7 @@ class CopyFollower:
             self._staged = without_entry(self._staged, name)
             self._staged_scopes = without_entry(self._staged_scopes, name)
             self._staged_scope_rows = without_entry(self._staged_scope_rows, name)
+            self._staged_scope_counts = without_entry(self._staged_scope_counts, name)
             self._staged_touched = without_entry(self._staged_touched, name)
             self._staged_files = without_entry(self._staged_files, name)
             # its keys at their epochs go back heard (each key is staged again from its files), its partitions go
@@ -13551,18 +13902,7 @@ class CopyFollower:
                         kind="schema_change",
                         reason="a followed table was dropped or recreated by a migration: that table alone is read again",
                         ruling="Pace 2026-11-12: the one full load is a true no-data cold start; coordinator 2026-11-12: reset, schema change, rolling upgrade",
-                        proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_change_or_a_legacy_whole_record",
-                        speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
-                    )
-                elif why == "legacy_whole_record":
-                    kind = "rolling_upgrade"
-                    scopes = await whole_read(
-                        self._stage_legacy_whole_record(table, rows_stage, by_whole),
-                        kind="rolling_upgrade",
-                        reason="a writer older than 0.95.0 recorded the whole table mid-roll: that table is read again",
-                        until="0.98.0",
-                        ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.96.4 still records a migration this way mid-roll; kept in 0.97.0, derived 2026-12-03 from the 2026-11-12 rolling_upgrade ruling: a 0.97.0 copy reads what a 0.96.3 hub announces) (the older writers' whole record is read for one release)",
-                        proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_change_or_a_legacy_whole_record",
+                        proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_or_a_schema_change",
                         speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
                     )
                 else:
@@ -13572,7 +13912,7 @@ class CopyFollower:
                         kind="cold_start",
                         reason="the copy holds nothing valid for the table: a first start with no checkpoint, or an operator's reset",
                         ruling="Pace 2026-11-12: the one full load is a true no-data cold start; coordinator 2026-11-12: reset, schema change, rolling upgrade",
-                        proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_change_or_a_legacy_whole_record",
+                        proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_or_a_schema_change",
                         speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
                     )
                 # the apply empties the copy's table under the same declared kind as this read (apply_staged)
@@ -13656,7 +13996,9 @@ class CopyFollower:
         finished: frozenset[str] | None = None,
     ) -> None:
         """a table's keyed stage this pass, added to what earlier passes staged of it: its change, its keys at their
-        epochs and their scopes (the owner's, on the loop).
+        epochs and their scopes (the owner's, on the loop). ``staged`` holds only what the stage lacked
+        (:func:`~threetears.core.collections.copy_key_work.taken_of`'s flags), so the append holds each key at each
+        epoch once and each key with each scope once.
 
         With ``finished``, the keys were staged from the files of finished loads alone (order B5 of design "the copy
         applies finished loads under a write", :meth:`_catch_up`): the states of them in ``finished`` carry the mark
@@ -13694,6 +14036,11 @@ class CopyFollower:
         self._staged_heard = with_entry(self._staged_heard, name, (*self._staged_heard.get(name, ()), staged.pairs))
         self._staged_scope_rows = with_entry(
             self._staged_scope_rows, name, (*self._staged_scope_rows.get(name, ()), staged.scopes)
+        )
+        self._staged_scope_counts = with_entry(
+            self._staged_scope_counts,
+            name,
+            _counts_moved(self._staged_scope_counts.get(name, _NO_COUNTS), add=_scope_counts(staged.scopes)),
         )
         self._staged_scopes = with_entry(
             self._staged_scopes, name, self._staged_scopes.get(name, frozenset()) | frozenset(staged.scope_set)
@@ -14741,6 +15088,15 @@ class CopyFollower:
         row_scoped = table.scope is not None and table.scope_in_key is None
         schema = pa.schema([(column, pa.string()) for column in key] + [(_SCOPE, pa.string())])
         late_keys = int(np.count_nonzero(left_out))
+        # every scope staged this pass, a key's the stage held already among them (its finished mark, _staged_more)
+        also: frozenset[str | None] = frozenset()
+        if row_scoped and take.fresh_keys is not None and not take.fresh_keys[staged].all():
+            # a key the stage holds already, whose scope is in its rows: its row's scope is new to the stage only if
+            # the stage lacks that key with that scope (the row may have moved state)
+            lacked, also = await asyncio.to_thread(
+                _scope_rows_lacked, key, _joined(row_scopes, schema), self._staged_scope_rows.get(table.name, ())
+            )
+            row_scopes = (lacked,)
         if take.pairs.num_rows < INLINE_KEYS:
             pairs, scopes, scope_set, late, late_keys = staged_of(
                 key,
@@ -14751,8 +15107,12 @@ class CopyFollower:
                 staged,
                 left_out,
                 _joined(row_scopes, schema) if row_scoped else None,
+                take.fresh_pairs,
+                take.fresh_keys,
             )
-            return _Staged(pairs=pairs, scopes=scopes, scope_set=frozenset(scope_set), late=late, late_keys=late_keys)
+            return _Staged(
+                pairs=pairs, scopes=scopes, scope_set=frozenset(scope_set) | also, late=late, late_keys=late_keys
+            )
         # the cut is filters, a copy of the rows kept (memory, as _filtered): on a thread, with the scope column's hand-off
         at = _scope_at(table)
         pairs, late, kept, joined_scopes, source = await asyncio.to_thread(
@@ -14766,8 +15126,14 @@ class CopyFollower:
             column, scope_set = await self._workers.run(staged_scopes_job, None if at is None else at[0], source)
             assert at is not None or joined_scopes is not None  # noqa: S101 -- a source is one or the other
             scopes = joined_scopes if at is None else kept.append_column(_SCOPE, from_ipc(column).column(_SCOPE))
+        if take.fresh_keys is not None and not row_scoped:
+            # a key the stage holds already holds its scope there (its key, or none, names it): its row is staged
+            # again, never its scope
+            scopes = await asyncio.to_thread(scopes.filter, pa.array(take.fresh_keys[staged]))
         scopes = scopes.select([*key, _SCOPE])
-        return _Staged(pairs=pairs, scopes=scopes, scope_set=frozenset(scope_set), late=late, late_keys=late_keys)
+        return _Staged(
+            pairs=pairs, scopes=scopes, scope_set=frozenset(scope_set) | also, late=late, late_keys=late_keys
+        )
 
     async def _heard_batches(self, table: FollowedTable, batches: Sequence[tuple[Any, str | None]]) -> list[Any]:
         """each batch of keys at its epoch as the batch heard (:func:`_heard_batch`), spelled in the copy's worker
@@ -15809,7 +16175,7 @@ class CopyFollower:
             kind="cold_start",
             reason="the copy holds nothing valid for the table: a first start with no checkpoint, or an operator's reset",
             ruling="Pace 2026-11-12: the one full load is a true no-data cold start; coordinator 2026-11-12: reset, schema change, rolling upgrade",
-            proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_change_or_a_legacy_whole_record",
+            proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_or_a_schema_change",
             speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
         )
         return await self._stage_whole(table, rows_stage, why, held, pages)
@@ -15836,39 +16202,10 @@ class CopyFollower:
             kind="schema_change",
             reason="a followed table was dropped or recreated by a migration: that table alone is read again",
             ruling="Pace 2026-11-12: the one full load is a true no-data cold start; coordinator 2026-11-12: reset, schema change, rolling upgrade",
-            proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_change_or_a_legacy_whole_record",
+            proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_or_a_schema_change",
             speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
         )
         return await self._stage_whole(table, rows_stage, "schema_change", held, pages)
-
-    async def _stage_legacy_whole_record(
-        self, table: FollowedTable, rows_stage: str, held: frozenset[str]
-    ) -> set[str | None]:
-        """read a table whole beside the copy because a writer older than 0.95.0 recorded the whole table mid-roll
-        (``legacy_whole_record``; gone by 0.98.0).
-
-        :return: the scopes of the rows staged
-        :rtype: set[str | None]
-        """
-        select, types, lead = self._whole_select(table)
-        pages = whole_read(
-            keyset_arrow_pages(
-                self._l3,
-                select,
-                table.read_order,
-                types=types,
-                page_size=self._page_size,
-                lead_array=lead,
-                table=table.name,
-            ),
-            kind="rolling_upgrade",
-            reason="a writer older than 0.95.0 recorded the whole table mid-roll: that table is read again",
-            until="0.98.0",
-            ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.96.4 still records a migration this way mid-roll; kept in 0.97.0, derived 2026-12-03 from the 2026-11-12 rolling_upgrade ruling: a 0.97.0 copy reads what a 0.96.3 hub announces) (the older writers' whole record is read for one release)",
-            proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_change_or_a_legacy_whole_record",
-            speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
-        )
-        return await self._stage_whole(table, rows_stage, "legacy_whole_record", held, pages)
 
     async def _stage_whole(
         self,
@@ -16293,9 +16630,14 @@ class CopyFollower:
             if mark is None or not self._holds_applied(mark):
                 yield state, None, {}
             else:
-                stamp, marks = self._stamps.get(mark, (None, {}))
-                # each mark at the data the change holds, the walk's beside it for a checkpoint (HeldMarks' why)
-                yield state, stamp, HeldMarks(marks, self._registry.generation_marks, derived_whole=filled)
+                stamp, marks, labelled = self._stamps.get(mark, (None, {}, {}))
+                # each mark at the data the change holds, the walk's beside it for a checkpoint (HeldMarks' why), and
+                # where the label holds (``scope_standing``: what a writer judges each scope by)
+                yield (
+                    state,
+                    stamp,
+                    HeldMarks(marks, self._registry.generation_marks, derived_whole=filled, labelled=labelled),
+                )
         finally:
             await state.close()
 

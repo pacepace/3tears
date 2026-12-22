@@ -15,8 +15,10 @@ columns cast to text the same way); ``epoch`` the delete's epoch, stamped as eve
 the scope column, which makes the scope one of its values.
 
 **Who writes it.** The store that runs the delete: on the L3 rail the hub's broker (``l3.tx.delete_prefixes``, the
-request carrying the epoch), on a direct connection 3tears' ``SqlL3Backend.delete_prefixes``; both through
-:func:`run_marker_insert_sql`, so the text form of every value is the database's own. Its declaration, the table's DDL
+request carrying the epoch), on a direct connection 3tears' ``SqlL3Backend.delete_prefixes``, which writes a delete's
+markers as ONE statement (:func:`run_markers_insert_sql`, its prefixes unnested; one ``INSERT`` a prefix outran its
+transaction on prod 2026-12-20). Every value is cast to text by the database, the same terms as
+:func:`run_marker_insert_sql`'s, so the text form of every value is the database's own. Its declaration, the table's DDL
 for Postgres and YugabyteDB, is :data:`threetears.core.collections.run_markers.RUN_MARKERS_SCHEMA`.
 
 **A table reset is one row too** (:func:`table_reset_marker_sql`). A ``TRUNCATE`` (an operator's reset, a
@@ -50,6 +52,7 @@ __all__ = [
     "TABLE_RESET_SCOPE",
     "record_table_reset",
     "run_marker_insert_sql",
+    "run_markers_insert_sql",
     "table_reset_marker_sql",
 ]
 
@@ -125,6 +128,53 @@ def run_marker_insert_sql(
         f"INSERT INTO {table} ({', '.join(columns)}) "
         f"VALUES ($1, {terms[scope_position]}, "
         f"array_to_string(ARRAY[{', '.join(terms)}], chr({ord(_PREFIX_SEPARATOR)})), $2{version})"
+    )
+
+
+def run_markers_insert_sql(
+    declared: Sequence[str], scope_position: int, *, table: str = RUN_MARKERS_TABLE, stamped: bool = False
+) -> str:
+    """the ONE statement that writes every run marker of a delete whose prefixes share their columns: ``$1`` the table
+    marked, ``$2`` the delete's epoch, ``$3``... one array a prefix column, in key order, the i-th of each array one
+    prefix (``unnest``), each element of its column's type and cast to text by the database exactly as
+    :func:`run_marker_insert_sql` casts one; ``stamped``, the write's version bound after them. Each distinct prefix is
+    one row, the rows :func:`run_marker_insert_sql` writes one statement a prefix.
+
+    WHY one statement (prod, 2026-12-20): a load replacing 1,400 prefixes (35 states x 40 runs) wrote its markers as
+    1,400 single-row INSERTs one after another in one transaction, about 4.5 ms each, 2.2-6.4 s of database time; the
+    transaction ran past the 7 s it was given and the load was abandoned. One set-based statement costs one round trip
+    and the markers' rows, whatever the number of prefixes.
+
+    :param declared: each prefix column's type as declared (``format_type``), in key order; TRUSTED (the catalog's or a
+        schema's)
+    :ptype declared: Sequence[str]
+    :param scope_position: the scope column's place among the prefix's columns
+    :ptype scope_position: int
+    :param table: the run-marker table as the statement names it (bare, resolved by the session's ``search_path``)
+    :ptype table: str
+    :param stamped: bind the write's version after the prefix arrays (the table holds :data:`RUN_MARKERS_EXPAND`'s
+        column)
+    :ptype stamped: bool
+    :return: the ``INSERT ... SELECT``
+    :rtype: str
+    :raises ValueError: when the prefix is empty or the scope is not one of its columns
+    """
+    if not declared:
+        raise ValueError("a run marker's prefix names at least one key column")
+    if not 0 <= scope_position < len(declared):
+        raise ValueError(f"a run marker's scope is one of its prefix's {len(declared)} columns, got {scope_position}")
+    names = [f"c{index}" for index in range(len(declared))]
+    arrays = [f"${index + 3}::{kind}[]" for index, kind in enumerate(declared)]
+    terms = [_text_term(f"marked.{name}", kind) for name, kind in zip(names, declared, strict=True)]
+    columns = (*_RUN_MARKER_COLUMNS, RUN_MARKER_VERSION) if stamped else _RUN_MARKER_COLUMNS
+    version = f", ${len(declared) + 3}::bigint" if stamped else ""
+    # DISTINCT: a prefix named twice is one marker (the key is the prefix and the epoch), as the per-prefix writer
+    # wrote each prefix once
+    return (
+        f"INSERT INTO {table} ({', '.join(columns)}) "
+        f"SELECT $1::text, {terms[scope_position]}, "
+        f"array_to_string(ARRAY[{', '.join(terms)}], chr({ord(_PREFIX_SEPARATOR)})), $2::bigint{version} "
+        f"FROM (SELECT DISTINCT * FROM unnest({', '.join(arrays)}) AS named({', '.join(names)})) AS marked"
     )
 
 

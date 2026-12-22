@@ -81,3 +81,35 @@ def test_a_file_it_cannot_read_is_kept_and_a_docstring_is_no_mark(tmp_path: Path
         [python, "-I", str(_SCRIPT), "--process-only", str(tmp_path)], capture_output=True, text=True, check=True
     )
     assert [Path(line).name for line in process_only.stdout.splitlines()] == ["test_two_nodes.py"]
+
+
+def test_an_area_option_naming_no_area_is_refused_by_name(tmp_path: Path) -> None:
+    """``--area=`` and a trailing ``--area`` name no area: a clear refusal, never a traceback or an option read as
+    the area's name."""
+    (tmp_path / ".testament.toml").write_text('[suites.default.areas]\ncore = ["packages/core/**"]\n')
+    for options in (["--area="], ["--area"], ["--not-area="]):
+        ran = subprocess.run(
+            [shutil.which("python3") or "python3", "-I", str(_SCRIPT), "--in-areas", *options, "--", "packages/x.py"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ran.returncode != 0 and "needs an area name" in ran.stderr, (options, ran.stderr)
+        assert "Traceback" not in ran.stderr, ran.stderr
+    selected = subprocess.run(
+        [
+            shutil.which("python3") or "python3",
+            "-I",
+            str(_SCRIPT),
+            "--in-areas",
+            "--area=core",
+            "--",
+            "packages/core/t.py",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert selected.stdout.splitlines() == ["packages/core/t.py"]

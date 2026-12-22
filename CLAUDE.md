@@ -67,7 +67,7 @@ Squashing collapses commit history and can silently drop or corrupt file content
 
 ### Releasing
 
-A release is: bump the version, PR into `develop`, PR `develop` into `main` with no bump, then **push a tag** from `main` (`git tag -a vX.Y.Z <commit>` then `git push origin vX.Y.Z`) -- the tag push is the only thing that creates the GitHub Release. **Never run `gh workflow run release.yml` to cut a release**: that is the republish command, and it publishes to PyPI with no tag and no release. A green release run does not mean a release exists; confirm with `git ls-remote --tags origin`. The full procedure, and republishing an already-tagged version: [docs/releasing.md](docs/releasing.md).
+A release is: bump the version, PR into `develop`, PR `develop` into `main` with no bump, then **push a tag** from `main` (`git tag -a vX.Y.Z <commit>` then `git push origin vX.Y.Z`) -- the tag push is the only thing that creates the GitHub Release -- then at once PR `main` back into `develop`, so the release's records (MIGRATIONS.toml, CHANGELOG) reach every branch before its checks go red on them. **Never run `gh workflow run release.yml` to cut a release**: that is the republish command, and it publishes to PyPI with no tag and no release. A green release run does not mean a release exists; confirm with `git ls-remote --tags origin`. The full procedure, and republishing an already-tagged version: [docs/releasing.md](docs/releasing.md).
 
 ---
 
@@ -90,7 +90,8 @@ A three-tier data object framework. A uv-workspace monorepo of independently ver
 The layout, every script and how each runs: [docs/dev-workflow.md](docs/dev-workflow.md).
 
 **Always use the scripts** (`./scripts/test.sh`, `test-integration.sh`, `lint.sh`, `typecheck.sh`, `check-all.sh`).
-Never run pytest, ruff or mypy directly. Before a PR: `./scripts/check-all.sh` and `./scripts/test-integration.sh -rs`.
+Never run pytest, ruff or mypy directly. Before a PR: `./scripts/check-all.sh` (it runs the integration suite), or
+`./scripts/check-all.sh --boundary` before a PR into `develop` or `main`, which runs it on YugabyteDB whatever changed.
 
 **When the pool can't take a run** (`test.sh` exits 2, "testament gave no verdict"), stop and tell the person. Never
 rerun a unit-suite package or the whole unit suite with `TESTAMENT=off`, never run `ci-unit-tests.sh` or raw `pytest`

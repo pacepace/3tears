@@ -1589,16 +1589,8 @@ class DeltaRecreator:
             if at not in held.copy_only and dict(prefix) not in dropped
         ]
         delta, _ = await self._delta_from_l3(table, (), cleared, dropped, bracket=record)
-        keys = held.keys
-        if keys.num_rows and (cleared or dropped):
-            under = _under_texts(
-                {column: keys.column(column) for column in table.key},
-                keys.num_rows,
-                [*cleared, *dropped],
-                table.instant_keys,
-            )
-            if under.any():
-                keys = keys.filter(pa.array(~under))
+        # the file's keys less those under a clear or a drop, on a thread: CPU that grows with the file's keys
+        keys = await asyncio.to_thread(_keys_not_under, held.keys, [*cleared, *dropped], table)
         return delta, await self._keys_from_l3(table, delta, keys)
 
     async def _confirm_lost(
@@ -2322,20 +2314,9 @@ class DeltaRecreator:
             async for page in pages:
                 delta.arrow(page, every)
         # the record's keys (their text, ``key_text``'s spelling) as Arrow key columns, each once in the order named;
-        # what L3 answers is matched against them in Arrow, never a key held as a Python object
-        # an instant key in its one canonical text (key_text with ``instant``), as L3's rows are matched below
-        keys = (
-            _first_written(key_text_table(_record_keys(rows, table.key), table.key, table.instant_keys), table.key)
-            if rows
-            else None
-        )
-        if keys is not None and keys.num_rows and dropped:
-            # a key under a drop is never read: its rows stay out of every copy (the drop's clear after the rows)
-            under = _under_texts(
-                {column: keys.column(column) for column in table.key}, keys.num_rows, dropped, table.instant_keys
-            )
-            if under.any():
-                keys = keys.filter(pa.array(~under))
+        # what L3 answers is matched against them in Arrow, never a key held as a Python object. Built on a thread: its
+        # texts, uniques and drop filter are CPU that grows with the change's keys (the loop held 0.255 s, v0.100.0)
+        keys = await asyncio.to_thread(_named_keys, rows, table, dropped) if rows else None
         if keys is None or not keys.num_rows:
             return delta, 0
         return delta, await self._keys_from_l3(table, delta, keys)
@@ -2371,22 +2352,91 @@ class DeltaRecreator:
                     delta.arrow(page, every)
                     # the rail's ``...Z`` of an instant key matched in the record's canonical text, never as given
                     found.append(joined_key_texts(key_text_table(page, table.key, table.instant_keys), table.key))
-        held = pa.concat_arrays(found) if found else pa.array([], pa.string())
-        gone = keys.filter(pc.invert(pc.is_in(joined_key_texts(keys, table.key), value_set=held)))
-        if gone.num_rows:
+        # the keys L3 no longer holds, matched on a thread: CPU that grows with the change's keys
+        gone = await asyncio.to_thread(_gone_keys, keys, found, table, types)
+        if gone is not None:
             # a key L3 no longer holds: a delete marker, its values typed as the column binds them. With no epoch
             # (2026-12-05): the keyed read answers each key's newest LIVE version, so the version that hid it (a gone
             # marker, a run marker, a reset) and its stamp are never read, and a marker given a guessed stamp is worse
             # than none; the file then claims no stamps (TableDelta.stamped), the readers' fallback
-            delta.deletes(
-                pa.table(
-                    {
-                        column: _typed_texts(gone.column(column), table.kind(column), types[column])
-                        for column in table.key
-                    }
-                )
-            )
+            delta.deletes(gone)
         return int(keys.num_rows)
+
+
+def _named_keys(rows: Any, table: FollowedTable, dropped: Any) -> Any:
+    """the record's keys as text key columns, each once in the order first named, less any under a drop: the CPU half
+    of :meth:`DeltaRecreator._delta_from_l3`, run on a thread.
+
+    :param rows: the record's rows
+    :ptype rows: Any
+    :param table: the table
+    :ptype table: FollowedTable
+    :param dropped: the drops the keys are judged against
+    :ptype dropped: Any
+    :return: the keys
+    :rtype: pyarrow.Table
+    """
+    keys = _first_written(key_text_table(_record_keys(rows, table.key), table.key, table.instant_keys), table.key)
+    # a key under a drop is never read: its rows stay out of every copy (the drop's clear after the rows)
+    return _keys_not_under(keys, dropped, table)
+
+
+def _keys_not_under(keys: Any, prefixes: Sequence[Mapping[str, Any]], table: FollowedTable) -> Any:
+    """``keys`` less those under any of ``prefixes``: the one filter of a key under a clear or a drop, for a record's
+    keys and a file's alike. Pure Arrow CPU, for a thread.
+
+    :param keys: text key columns
+    :ptype keys: pyarrow.Table
+    :param prefixes: the clears and drops, as text
+    :ptype prefixes: Sequence[Mapping[str, Any]]
+    :param table: the table
+    :ptype table: FollowedTable
+    :return: the keys under none of them
+    :rtype: pyarrow.Table
+    """
+    if not keys.num_rows or not prefixes:
+        return keys
+    under = _under_texts(
+        {column: keys.column(column) for column in table.key}, keys.num_rows, prefixes, table.instant_keys
+    )
+    return keys.filter(pa.array(~under)) if under.any() else keys
+
+
+def _gone_keys(keys: Any, found: list[Any], table: FollowedTable, types: Any) -> Any:
+    """the keys L3 answered no row for, typed as their columns bind them, or None when L3 held every one: the CPU half
+    of :meth:`DeltaRecreator._keys_from_l3`, run on a thread.
+
+    :param keys: the keys asked, text key columns
+    :ptype keys: pyarrow.Table
+    :param found: the joined key texts of the rows L3 answered, a page each
+    :ptype found: list[pyarrow.Array]
+    :param table: the table
+    :ptype table: FollowedTable
+    :param types: each column's Arrow type as the rail answers it
+    :ptype types: Any
+    :return: the gone keys' columns, or None
+    :rtype: pyarrow.Table | None
+    """
+    held = pa.concat_arrays(found) if found else pa.array([], pa.string())
+    gone = keys.filter(pc.invert(pc.is_in(joined_key_texts(keys, table.key), value_set=held)))
+    if not gone.num_rows:
+        return None
+    return pa.table(
+        {column: _typed_texts(gone.column(column), table.kind(column), types[column]) for column in table.key}
+    )
+
+
+def _unique_noted(found: list[Any], table: FollowedTable) -> Any:
+    """the noted keys' pages as one table, each key once in its canonical text: :func:`_bracket_keys`' CPU half.
+
+    :param found: the pages' key batches, named by the table's key
+    :ptype found: list[pyarrow.Table]
+    :param table: the table
+    :ptype table: FollowedTable
+    :return: the keys
+    :rtype: pyarrow.Table
+    """
+    return _first_written(key_text_table(pa.concat_tables(found), table.key, table.instant_keys), table.key)
 
 
 def _load_request_stamp(record: EpochChange) -> int | None:
@@ -2515,8 +2565,9 @@ async def _bracket_keys(notes: NotedKeysReader, table: FollowedTable, s_min: int
                 found.append(batch.rename_columns(list(table.key)))
     if not found:
         return pa.table({column: pa.array([], pa.string()) for column in table.key})
-    # each key once, in its one canonical text (an instant's with ``instant``), as the log path's keys are
-    return _first_written(key_text_table(pa.concat_tables(found), table.key, table.instant_keys), table.key)
+    # each key once, in its one canonical text (an instant's with ``instant``), as the log path's keys are; on a
+    # thread, CPU that grows with the bracket's keys
+    return await asyncio.to_thread(_unique_noted, found, table)
 
 
 def _covered_by_full(root: Path, table: str, file: str) -> bool:

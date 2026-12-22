@@ -224,6 +224,37 @@ def test_a_value_returned_goes_back_only_to_the_call_that_handed_it_in(tmp_path:
     assert "Report._names" in _symbols(tmp_path / "leaked", leaked)
 
 
+#: a call handed to the one function its module defines by that name, while another module's same-named one keeps it
+_FILLED = """\
+class Report:
+    def __init__(self):
+        self._names = []
+
+def _filled(report, names):
+    report._names.extend(names)
+    return len(report._names)
+
+def fill(names):
+    return _filled(Report(), names)
+"""
+_KEEPS_FILLED = "KEPT = []\n\ndef _filled(report, names):\n    KEPT.append(report)\n    return 0\n"
+
+
+@pytest.mark.parametrize(
+    "rebinding",
+    ["_filled = _filled\n", "for _filled in (_filled,):\n    pass\n", "global _filled\n"],
+    ids=["assigned", "loop-target", "declared-global"],
+)
+def test_a_name_its_module_rebinds_reaches_every_same_named_function(tmp_path: Path, rebinding: str) -> None:
+    """Python's lookup picks the module's own ``def`` only when nothing else binds the name at the module's top; a
+    rebinding leaves the call unsure, so every same-named function in the trees is followed (stricter)."""
+    assert _symbols(tmp_path, _FILLED, other=_KEEPS_FILLED) == {"(module).KEPT"}
+    assert _symbols(tmp_path / "rebound", _FILLED + rebinding, other=_KEEPS_FILLED) == {
+        "(module).KEPT",
+        "Report._names",
+    }
+
+
 #: gap (d): module-level state
 _MODULE_STATE = """\
 from collections import deque
@@ -415,3 +446,55 @@ def test_weak_containers_changed_in_place_are_refused(tmp_path: Path) -> None:
 
 def test_frozen_weak_holders_replaced_whole_pass(tmp_path: Path) -> None:
     assert _symbols(tmp_path, _WEAK_REPLACED) == set()
+
+
+#: a class whose every use in its own package keeps it in the call, and a package that keeps one for good
+_WALL = """\
+class Wall:
+    def __init__(self, rows):
+        self._edges = {}
+        for row in rows:
+            self._edges.setdefault(row, set()).add(row)
+
+def visible(rows):
+    wall = Wall(rows)
+    return len(wall._edges)
+"""
+_KEEPER = "from pkg.mod import Wall\n\nclass Service:\n    def __init__(self):\n        self.wall = Wall(())\n"
+
+
+def test_call_scope_is_decided_across_every_root_not_root_by_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A class built in one source root and kept by another is no call-scoped class: the walk is not separable by root,
+    and a walk of the class's own root alone would excuse it."""
+    monkeypatch.setenv("DICT_STATE_ENFORCEMENT_MODE", "strict")
+    repo = tmp_path / "repo"
+    home, other = repo / "packages" / "home" / "src", repo / "packages" / "other" / "src"
+    (home / "pkg").mkdir(parents=True)
+    (other / "keeping").mkdir(parents=True)
+    (home / "pkg" / "mod.py").write_text(_WALL)
+    (other / "keeping" / "service.py").write_text(_KEEPER)
+    alone = DictStateConfig(repo_root=repo, src_roots=(home,), immutable_roots=(home,), immutable_widened=True)
+    run_dict_state_enforcement(alone, walker="detect")
+    both = DictStateConfig(
+        repo_root=repo, src_roots=(home, other), immutable_roots=(home, other), immutable_widened=True
+    )
+    with pytest.raises(pytest.fail.Exception, match="Wall._edges"):
+        run_dict_state_enforcement(both, walker="detect")
+
+
+def test_the_two_walks_over_other_roots_each_decide_call_scope_over_their_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the ``__init__`` walk and the changed-in-place walk are given different roots, each still decides call
+    scope across its own roots (the runner shares one parse only when the roots are the same)."""
+    monkeypatch.setenv("DICT_STATE_ENFORCEMENT_MODE", "strict")
+    repo, root = _repo(tmp_path, {"mod.py": _WALL})
+    other = repo / "other"
+    (other / "keeping").mkdir(parents=True)
+    config = DictStateConfig(repo_root=repo, src_roots=(root, other), immutable_roots=(root,), immutable_widened=True)
+    run_dict_state_enforcement(config, walker="detect")
+    (other / "keeping" / "service.py").write_text(_KEEPER)
+    with pytest.raises(pytest.fail.Exception, match="Wall._edges"):
+        run_dict_state_enforcement(config, walker="detect")

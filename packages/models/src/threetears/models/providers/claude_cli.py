@@ -221,6 +221,7 @@ from threetears.models.written_tool_calls import promote_written_tool_calls
 from threetears.tool_schema import self_contained_input_schema
 
 from threetears.observe import get_logger
+from threetears.observe.build_once import BuildOnce
 
 #: why the claude-cli extra is unavailable, when it is not installed
 _CLAUDE_CLI_IMPORT_ERROR: ImportError | None = None
@@ -656,11 +657,16 @@ def _pooled_launch_options(options: Any) -> Any:
     )
 
 
-def _subscription_model_cls() -> type:
-    """The ``ClaudeCodeChatModel`` subclass with the bound-tool wrapper fixed.
+#: the subscription chat model class, built once a process: building it is a pydantic schema build of a large
+#: LangChain model, about 0.3 s of CPU, which a call building it each time spent on the caller's event loop (#1548)
+_SUBSCRIPTION_MODEL: BuildOnce[None, type] = BuildOnce()
 
-    ``ClaudeSDKClient`` is read off :mod:`claude_agent_sdk` here, when the class is built, so the
-    class drives whatever client the SDK module holds at that moment.
+
+def _subscription_model_cls() -> type:
+    """The ``ClaudeCodeChatModel`` subclass with the bound-tool wrapper fixed, built on first use.
+
+    The class reads ``ClaudeSDKClient`` off :mod:`claude_agent_sdk` each time it opens a session, never when it is
+    built, so one class drives whatever client the SDK module holds at the call.
 
     :return: the subscription chat model class
     :rtype: type
@@ -670,7 +676,15 @@ def _subscription_model_cls() -> type:
         raise ImportError(
             "a Claude subscription model needs the claude-cli extra: install 3tears-models[claude-cli]",
         ) from _CLAUDE_CLI_IMPORT_ERROR
-    sdk_client_cls = claude_agent_sdk.ClaudeSDKClient
+    return _SUBSCRIPTION_MODEL.get(None, _built_subscription_model_cls)
+
+
+def _built_subscription_model_cls() -> type:
+    """The subscription chat model class, built: :func:`_subscription_model_cls` builds it once.
+
+    :return: the subscription chat model class
+    :rtype: type
+    """
 
     class _SubscriptionChatModel(ClaudeCodeChatModel):
         """``ClaudeCodeChatModel`` whose bound-tool wrapper invokes via the public ``ainvoke`` API.
@@ -927,7 +941,7 @@ def _subscription_model_cls() -> type:
                 if client is None:
                     # started without forking the worker, as a pooled CLI is (_claude_cli_spawn)
                     spawn_clis_without_fork()
-                    client = await stack.enter_async_context(sdk_client_cls(options=options))
+                    client = await stack.enter_async_context(claude_agent_sdk.ClaudeSDKClient(options=options))
                 try:
                     yield client
                 except ModelProviderError as failure:
