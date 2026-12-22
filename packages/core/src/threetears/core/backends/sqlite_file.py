@@ -36,8 +36,9 @@ event loop waits on the table change. Build the collections at startup, before a
 
 **Values.** A UUID, a ``NUMERIC`` (its exact decimal text), a JSONB value (JSON text), a vector (its bracketed
 text) and a ``TIMESTAMPTZ`` (its UTC instant to the microsecond, :func:`~threetears.core.cache.base.stored_instant`,
-which sorts and compares as the instant) are stored as text under a declared type the reader converts back from;
-a boolean as ``0`` / ``1``; ints and bytes as themselves. Reads answer the Python types the Postgres store answers.
+which sorts and compares as the instant) are stored as text under a declared type the reader converts back from,
+as is a calendar date (its ISO text, which sorts as the date); a boolean as ``0`` / ``1``; a float as ``REAL``; ints
+and bytes as themselves. Reads answer the Python types the Postgres store answers.
 
 **Errors.** A statement the file's constraints refuse raises the ``asyncpg`` exception Postgres raises for it
 (``asyncpg.UniqueViolationError`` for a key already held, ``NotNullViolationError`` ...), so a caller's
@@ -72,7 +73,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
@@ -81,6 +82,7 @@ from typing import TYPE_CHECKING, Any, Final, TypeVar
 import asyncpg
 
 from threetears.core.backends import schema_sql
+from threetears.core.backends.row_filter import PostgresSpelling, RowFilter, filters_to_delete, read_where
 from threetears.core.backends.schema_sql import json_default
 from threetears.core.cache.base import stored_instant
 from threetears.core.declared import whole_read
@@ -137,6 +139,8 @@ _JSON_DECL: Final = "tt3_json TEXT"
 _DECIMAL_DECL: Final = "tt3_decimal TEXT"
 _BOOL_DECL: Final = "tt3_bool INTEGER"
 _VECTOR_DECL: Final = "tt3_vector TEXT"
+_DATE_DECL: Final = "tt3_date TEXT"
+_STRING_LIST_DECL: Final = "tt3_strings TEXT"
 
 
 def _decl_for(column: Column) -> str:
@@ -154,6 +158,10 @@ def _decl_for(column: Column) -> str:
         "numeric": _DECIMAL_DECL,
         "bool": _BOOL_DECL,
         "vector": _VECTOR_DECL,
+        "date": _DATE_DECL,
+        "string_list": _STRING_LIST_DECL,
+        # REAL affinity: a whole number written to it is stored, and read back, as a float
+        "float": "REAL",
         "int": "INTEGER",
         "bigint": "INTEGER",
         "bytes": "BLOB",
@@ -174,6 +182,9 @@ def _bound(value: Any) -> Any:
         return str(value)
     if isinstance(value, datetime):
         return stored_instant(value)
+    if isinstance(value, date):
+        # after the instant: a datetime is a date too. A calendar date is kept as its ISO text
+        return value.isoformat()
     if isinstance(value, Decimal):
         return str(value)
     if isinstance(value, (dict, list)):
@@ -190,6 +201,8 @@ sqlite3.register_converter("tt3_instant", _instant)
 sqlite3.register_converter("tt3_json", lambda raw: json.loads(raw.decode()))
 sqlite3.register_converter("tt3_decimal", lambda raw: Decimal(raw.decode()))
 sqlite3.register_converter("tt3_bool", lambda raw: bool(int(raw)))
+sqlite3.register_converter("tt3_date", lambda raw: date.fromisoformat(raw.decode()))
+sqlite3.register_converter("tt3_strings", lambda raw: [str(v) for v in json.loads(raw.decode())])
 sqlite3.register_converter("tt3_vector", lambda raw: [float(v) for v in json.loads(raw.decode())])
 
 
@@ -307,6 +320,45 @@ def _sqlite_statement(sql: str) -> str:
     return _PLACEHOLDER.sub(r"?\1", _CAST.sub("", sql))
 
 
+#: what a pattern's characters are in a ``GLOB``: its two wildcards, and the three ``GLOB`` reads as its own
+_GLOB: Final[Mapping[str, str]] = MappingProxyType({"%": "*", "_": "?", "*": "[*]", "?": "[?]", "[": "[[]"})
+
+
+class _SqliteSpelling(PostgresSpelling):
+    """a row filter's conditions as SQLite reads them: Postgres's text, but for a set of values and a pattern."""
+
+    def one_of(self, schema: TableSchema, column: Column, values: Sequence[Any]) -> str:
+        """``"column" IN (SELECT value FROM json_each($n))``, the values one JSON array; a parameter a value for a
+        bytes column, which JSON does not hold.
+
+        :param schema: the column's table
+        :ptype schema: TableSchema
+        :param column: the column compared
+        :ptype column: Column
+        :param values: the values
+        :ptype values: Sequence[Any]
+        :return: the test
+        :rtype: str
+        """
+        held = [_bound(schema_sql.normalize_write_value(column, value)) for value in values]
+        name = self.name(column.name)
+        if column.column_type == "bytes":
+            return f"{name} IN ({', '.join(self.bind(value) for value in held)})"
+        return f"{name} IN (SELECT value FROM json_each({self.bind(held)}))"
+
+    def matches(self, column: Column, pattern: str) -> str:
+        """``"column" GLOB $n``: SQLite's ``LIKE`` ignores case, its ``GLOB`` does not.
+
+        :param column: the column compared
+        :ptype column: Column
+        :param pattern: the pattern, ``%`` and ``_`` its wildcards
+        :ptype pattern: str
+        :return: the test
+        :rtype: str
+        """
+        return f"{self.name(column.name)} GLOB {self.bind(''.join(_GLOB.get(char, char) for char in pattern))}"
+
+
 def _default_sql(column: Column) -> str | None:
     """the SQLite ``DEFAULT`` clause for ``column``'s ``server_default``, or ``None`` when it declares none.
 
@@ -406,6 +458,17 @@ class _SqliteStoreConnection:
         """
         return self._store
 
+    async def answers_from_yugabyte(self) -> bool:
+        """``False``, as the store this connection writes answers: a keyset read handed this connection (a read or a
+        filtered delete inside a transaction, of a table keyed by more than one column) asks which database spells
+        its statement, and SQLite has no ``version()`` to be asked
+        (:func:`~threetears.core.backends.dialect.known_on_yugabyte`).
+
+        :return: ``False``
+        :rtype: bool
+        """
+        return await self._store.answers_from_yugabyte()
+
     async def fetch(self, query: str, *params: Any, **_scope: Any) -> list[dict[str, Any]]:
         """run a SELECT on this connection; every row as a dict."""
         self._held()
@@ -442,6 +505,23 @@ def _rows(conn: sqlite3.Connection, query: str, params: Sequence[Any]) -> list[d
     cursor = _run(conn, query, params)
     names = [d[0] for d in cursor.description or ()]
     return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+
+
+def _delete_each(sql: str, keys: Sequence[Sequence[Any]]) -> Callable[[sqlite3.Connection], int]:
+    """the work of deleting the row of each key by one keyed statement, answering the rows deleted.
+
+    :param sql: the keyed delete
+    :ptype sql: str
+    :param keys: each row's key values, as the statement binds them
+    :ptype keys: Sequence[Sequence[Any]]
+    :return: the work, for the writing connection
+    :rtype: Callable[[sqlite3.Connection], int]
+    """
+
+    def work(writer: sqlite3.Connection) -> int:
+        return sum(_changed(writer, sql, key) for key in keys)
+
+    return work
 
 
 def _changed(conn: sqlite3.Connection, query: str, params: Sequence[Any]) -> int:
@@ -960,6 +1040,110 @@ class SqliteL3Backend:
             lead_array=schema.hashed_lead_array(order),
         )
         return [schema_sql.coerce_row(schema, row) for row in read.rows]
+
+    async def fetch_where(
+        self,
+        table: str,
+        where: RowFilter,
+        *,
+        columns: Sequence[str] | None = None,
+        newest_by: str | None = None,
+        limit: int | None = None,
+        conn: Any = None,
+    ) -> list[dict[str, Any]]:
+        """the rows of ``table`` that ``where`` names, read-coerced
+        (:class:`~threetears.core.backends.protocol.FilteredReadingStore`).
+
+        In key order the read is paged as :meth:`scan` is, by the declared index the filter's equality conditions
+        lead (:meth:`TableSchema.keyset_order`), under this store's page. With ``newest_by`` it is one statement, newest first,
+        a row holding no value last.
+
+        :param table: the table; its schema must be registered (:meth:`register_schema`)
+        :ptype table: str
+        :param where: the rows to read
+        :ptype where: RowFilter
+        :param columns: the columns each row answers; every declared column when None
+        :ptype columns: Sequence[str] | None
+        :param newest_by: the column to order by, newest first; key order when None
+        :ptype newest_by: str | None
+        :param limit: the most rows to answer; required with ``newest_by``
+        :ptype limit: int | None
+        :param conn: the caller's connection the read runs on; ``None`` uses the store's reading connection
+        :ptype conn: Any
+        :return: the rows, in the order read
+        :rtype: list[dict[str, Any]]
+        :raises ValueError: when the table is not registered, the filter or ``columns`` names what the store does
+            not hold, ``limit`` is under one, or ``newest_by`` is given without a limit or with one past a page
+        """
+        if conn is not None:
+            self._own(conn)
+        return await read_where(
+            self if conn is None else conn,
+            self._schema(table),
+            self._schemas.get,
+            where,
+            spelling=_SqliteSpelling,
+            columns=columns,
+            newest_by=newest_by,
+            limit=limit,
+            page_size=_SCAN_PAGE_ROWS,
+            table=None,
+        )
+
+    async def delete_where(self, table: str, where: RowFilter | Sequence[RowFilter], *, conn: Any = None) -> int:
+        """delete every row of ``table`` that ``where`` names; the rows deleted
+        (:class:`~threetears.core.backends.protocol.FilterDeletingStore`).
+
+        A page of the named rows' keys is read and those rows deleted by key, until none is left. All of it runs in
+        one transaction: the caller's, or one of the store's own.
+
+        :param table: the table; its schema must be registered (:meth:`register_schema`)
+        :ptype table: str
+        :param where: the rows to delete: one filter, or several whose rows all go
+        :ptype where: RowFilter | Sequence[RowFilter]
+        :param conn: the caller's connection whose transaction the delete binds to; ``None`` uses one of the store's
+        :ptype conn: Any
+        :return: the rows deleted
+        :rtype: int
+        :raises ValueError: when the table is not registered, a filter is refused, or a filter holds no condition
+        """
+        schema = self._schema(table)
+        filters = filters_to_delete(where, schema, self._schemas.get)
+        if not filters:
+            return 0
+        if conn is not None:
+            return await self._delete_named(table, schema, filters, conn)
+        async with self.transaction() as own:
+            return await self._delete_named(table, schema, filters, own)
+
+    async def _delete_named(self, table: str, schema: TableSchema, filters: Sequence[RowFilter], conn: Any) -> int:
+        """delete the rows ``filters`` name on ``conn``: a page of their keys read, those rows deleted by key, again
+        until a filter names none.
+
+        :param table: the table
+        :ptype table: str
+        :param schema: its schema
+        :ptype schema: TableSchema
+        :param filters: the filters, each checked and holding a condition
+        :ptype filters: Sequence[RowFilter]
+        :param conn: the connection whose transaction holds the delete
+        :ptype conn: Any
+        :return: the rows deleted
+        :rtype: int
+        """
+        key = [schema.column(name) for name in schema.pk_columns]
+        sql = schema_sql.build_delete_sql(schema)
+        deleted = 0
+        for one in filters:
+            while True:
+                named = await self.fetch_where(table, one, columns=schema.pk_columns, limit=_SCAN_PAGE_ROWS, conn=conn)
+                if not named:
+                    break
+                keys = [[schema_sql.normalize_write_value(column, row[column.name]) for column in key] for row in named]
+                deleted += await self._write(_delete_each(sql, keys), conn)
+                if len(named) < _SCAN_PAGE_ROWS:
+                    break
+        return deleted
 
     async def truncate(self, table: str, *, reason: str | None = None) -> None:
         """remove every row of ``table``; an empty table is not an error.

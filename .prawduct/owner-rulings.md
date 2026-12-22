@@ -84,6 +84,54 @@ randomness and other ambient sources, not per-site patches. Phases 2 and 3 (the 
 `Test caching` switch) wait for a measured rerun. Phase 0 lands in `build-plan-test-cacheability.md` on
 `chore/test-cacheability`; phase 1, the family-wide standard, in `build-plan-ambient.md` on `feat/ambient`.
 
+**2026-12-13 (the nearest-vector read).** Shown that the nearest-vector reader this repo already has
+(`read_nearest`) refuses a read that pins no column, and asked whether the new store contract should (1) allow an
+unpinned read through a statement of the store's own or (2) require a pin and reuse `read_nearest`: "2". Shown then
+that the no-whole-reads gate names the Postgres store's `fetch_nearest`, because it passes a `read_nearest` call only
+where the table and the pinned columns are written at the call and a store method is handed them at run time, and
+asked whether to (1) teach the gate that one shape, the store method refusing at run time a filter that pins no
+column and a column whose table declares no vector index, or (2) drop the store contract and leave vector search to
+Postgres alone: "1". Landed in `threetears.enforcement.no_whole_reads.walker` (`_store_nearest`, its tests in
+`packages/enforcement/tests/no_whole_reads/test_walker_store_nearest.py`) and
+`threetears.core.backends.row_filter.nearest_checked`. Plan: `build-plan-filtered-store-contracts.md`.
+
+**2026-12-13 (later).** Replaces the part of the entry below that says the keyed helpers run on BigQuery. Shown that
+every keyed helper sends Postgres-only SQL, that none runs on the SQLite store either, and asked whether to (A) port
+the keyed helpers to BigQuery and SQLite now or (B) add only the shared optional contracts and leave the keyed helpers
+on Postgres, as they are for SQLite: "B". Asked after that for an issue saying the keyed helpers need support on the
+other L3s where it applies ("it might not be possible on git l3"): issue 1506. Plan:
+`build-plan-filtered-store-contracts.md`.
+
+**2026-12-13 (the v0.96.7 ledger tests).** Shown that three tests of the whole suite fail on this branch and on a
+clean checkout of develop alike, because the tag v0.96.7 has no section in `CHANGELOG.md` or
+`packages/evals/MIGRATIONS.toml` (`packages/evals/tests/test_api_surface.py`, two tests;
+`tests/enforcement/test_changelog_names_consumer_changes.py`, one), and asked whether this branch should add that
+section, the owner said: "0.97.0 is sitting on develop, that is what we'll be working with, so I don't know, we
+shouldn't be trying to do anything to 0.96.7". Asked then whether to hold the BigQuery store's review on those three
+or override the gate for them, the owner said: "override". So the BigQuery branch leaves the three as develop has
+them, and its review runs with `--force` for those three alone; any other failing test still blocks.
+
+**2026-12-13 (the v0.96.7 ledger tests, the filtered-store-contracts branch).** Shown that the review of the
+branch stacked on the BigQuery one is refused for the same three tests, failing for the same cause, and asked
+whether the same override holds for it, the owner said: "yes to the override." So that branch's review runs with
+`--force` for those three alone; any other failing test still blocks.
+
+**2026-12-17 (the v0.96.7 ledger tests, the date-and-float-column-types branch).** Shown that the review of the
+branch stacked on the filtered-store-contracts one blocks on the same three tests, run again that day and failing
+for the same cause on develop, and offered two ways out (1: an override for this branch, which changes no code;
+2: the maintainer adds the two missing 0.96.7 sections on develop), the owner said: "1." So that branch's review
+runs with `--force` for those three alone; any other failing test still blocks.
+
+**2026-12-13.** On BigQuery as a durable store, shown a store kept outside this repo that held the four basic
+operations and about fifteen methods no contract here names: "we have sqlite l3, postgres l3, git l3, this needs to
+add in like those, no half way done. SO do this all the way this time." Asked before that whether an application
+converted to 3tears keeps BigQuery as a full peer of Postgres (A) or drops it (B): "A". So BigQuery is built here as a
+supported L3 beside Postgres and SQLite: it passes the shared contract's schema tier and the collection tier unchanged,
+it carries no method outside this repo's contracts, and the keyed helpers run on it. Earlier the same day, on the
+operations that store has and this repo's contracts lack, becoming optional contracts every SQL store implements:
+"yes". Plan: `build-plan-bigquery-l3.md` (the store), then the keyed helpers and the added contracts on their own
+branches.
+
 **2026-12-03** (derived, not newly given). Whether 0.97.0 keeps a copy's read of the old whole-table record
 (`legacy_whole_record`), which #1395 left open when it kept develop's contract step. Derived from the owner's
 rolling-upgrade ruling of 2026-11-12 (`rolling_upgrade`: a release reads what the release before it writes, during a

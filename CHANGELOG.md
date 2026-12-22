@@ -6,6 +6,70 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.101.0 -- 2026-12-21
+
+### core: a BigQuery dataset as an L3
+
+**Added:** `threetears.core.backends.BigQueryL3Backend` (the `bigquery` extra), opened by
+`l3_store("bigquery://<project>/<dataset>[?location=<location>]")`: the tables of one BigQuery dataset behind the
+durable-store seams, held to the contract suite the Postgres and SQLite stores keep. It creates a registered table
+or checks the stored one (a nullable or defaulted column is added; any other difference raises
+`BigQueryStoreFormatError`), enforces the primary key, unique constraints, unique indexes and declared `NOT NULL`
+itself, raises the `asyncpg` exceptions Postgres raises, runs a caller's transaction as a BigQuery session, and
+rewrites raw statements written for Postgres. Every statement is a job of seconds and a table has one writer at a
+time (docs/adoption/core-bigquery.md).
+
+**Consumers:** nothing to change. A host whose durable data is in BigQuery installs `3tears-core[bigquery]` and
+names the dataset in its L3 URL.
+
+### core: a store reads and deletes the rows a filter names, and reads the rows nearest a vector
+
+**Added:** `threetears.core.backends.row_filter.RowFilter` (and `Membership`): the rows of one table that meet
+every condition given (a value held, one of several, none of several, not null, a pattern, an age, a membership in
+another table). Three optional store contracts take it, and none takes SQL:
+`FilteredReadingStore.fetch_where` (paged in key order, or the newest by a column),
+`FilterDeletingStore.delete_where` (one filter or several, in one transaction; a filter with no condition is
+refused) and `NearestReadingStore.fetch_nearest` (the rows nearest a vector by cosine or euclidean distance, each
+with its distance; refused unless the filter pins a column and the table declares a vector index of the column).
+The Postgres, SQLite and BigQuery stores keep the first two and Postgres and BigQuery the third, each held to one
+contract suite (`packages/core/tests/filtered_contract.py`). The no-whole-reads gate passes one new reviewed
+shape: the Postgres store's nearest read, after the check that refuses an unpinned filter and an undeclared index
+(docs/adoption/core-sqlite.md#rows-by-a-filter).
+
+**Consumers:** nothing to change. A host that wrote SQL for such a read or delete can name the rows in a
+`RowFilter` instead and run on any of the three stores. The keyed helpers stay Postgres only.
+
+### core: a calendar date and a float are column types
+
+**Added:** `DATE_TYPE` and `FLOAT_TYPE` in `threetears.core.collections.schema_backed`. A `date` column holds a
+`datetime.date`: Postgres `date`, BigQuery `DATE`, ISO text in the SQLite store. It is written from a `date` or its
+ISO text; an instant is refused, because the day it falls on depends on a zone the column does not hold. It may be
+a key and a filter operand. A `float` column holds a `float`: Postgres `double precision`, BigQuery `FLOAT64`,
+SQLite `REAL`. It is written from a `float`, an `int` or a `Decimal` and reads back a `float`; a value that is no finite
+number (`nan`, `inf`) is refused with `ValueError`, since the stores disagree on them. A float is a value
+column only: a filter, an array of keys and a restore bucket each refuse it, since a float compares inexactly and
+differently on each store. A stamped table keyed by a date is refused as before. The shared store contract and the
+filter contract write, read and filter both on Postgres, YugabyteDB, SQLite and BigQuery
+(docs/adoption/core-sqlite.md#limits).
+
+**Consumers:** nothing to change. A table that kept a date as text or an instant, or a float as a `NUMERIC`, may
+declare the column as what it is; the stored column's type has to match (a migration on Postgres).
+
+### core: a list of strings is a column type
+
+**Added:** `STRING_LIST_TYPE` in `threetears.core.collections.schema_backed`. A `string_list` column holds a
+`list` of `str` in the order written: Postgres `text[]`, BigQuery `ARRAY<STRING>`, the JSON text of the list in
+the SQLite store. It is written from a list or a tuple of strings; a bare string is refused with `TypeError` (it
+would be stored as its characters), and so is a member that is no string. A row with no list reads back `[]` on
+every store and tier, because BigQuery stores no null array and the empty list is the one answer all of them can
+give. It is a value column only: a filter, an array of keys and a restore bucket each refuse it, and a read of
+the rail as Arrow has no type for it (read it with `fetch`). The shared store contract writes and reads it on
+Postgres, YugabyteDB, SQLite and BigQuery.
+
+**Consumers:** nothing to change. A table that kept a list of strings as `jsonb` may declare the column as what
+it is; the stored column's type has to match (a migration on Postgres), and its readers get `[]` where they got
+`None`.
+
 ### evals: a name imported from the schema, kernel or host root loads only what it needs (#1567)
 
 **Changed:** `threetears.evals.schema`, `threetears.evals.kernel` and `threetears.evals.kernel.host` serve each name of
