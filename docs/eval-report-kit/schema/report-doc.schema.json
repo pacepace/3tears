@@ -481,7 +481,7 @@
     },
     "PageCompare": {
       "additionalProperties": false,
-      "description": "What page one's table compares with the control: code draws a row for each aspect, arm and measure.",
+      "description": "What page one's table compares with the control, or with no control another arm: code draws a row for each aspect, arm and measure.",
       "properties": {
         "arms": {
           "description": "The one or two candidates the call turns on, by id; never the control.",
@@ -493,6 +493,20 @@
           "minItems": 1,
           "title": "Arms",
           "type": "array"
+        },
+        "against": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "In a campaign with no control, the arm those are read against, by id: null for the reference arm, where the campaign marks one.",
+          "title": "Against"
         },
         "measures": {
           "description": "The one or two measures the headline rests on, by key, the first the most important: `passed` for the pass rate, else a measure or judged dimension contrasts_list reads.",
@@ -583,7 +597,7 @@
         }
       ],
       "default": null,
-      "description": "What page one's table compares with the control. Null only where the snapshot compares no arm with a control."
+      "description": "What page one's table compares with the control, or with no control another arm. Null only where the snapshot compares no two arms."
     },
     "also_tested": {
       "anyOf": [

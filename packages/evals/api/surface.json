@@ -4916,6 +4916,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.analysis.ArmCases": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.analysis.ArmCostSources": {
       "kind": "model",
       "signature": "",
@@ -6427,6 +6432,11 @@
       "tier": "provisional"
     },
     "threetears.evals.analysis.SkippedJudgeProfile": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.analysis.StoppedRuns": {
       "kind": "model",
       "signature": "",
       "tier": "provisional"
