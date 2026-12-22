@@ -25,7 +25,7 @@ from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 from packages.evals.tests.run_facts_support import ASPECT, RAN_AT, result_of
 from threetears.evals.analysis import assemble_context_bundle
-from threetears.evals.analysis.analyst.facts import campaign_overview
+from threetears.evals.analysis.analyst.facts import SetOutToLearn, campaign_overview
 from threetears.evals.analysis.analyst.snapshot import analyst_input, frozen_input, report_snapshot
 from threetears.evals.analysis.arms import ELISION, elide_level
 from threetears.evals.analysis.campaign_bundle import CampaignBundle, build_campaign_bundle
@@ -264,6 +264,11 @@ def test_what_was_recorded_and_not_compared_sits_beside_what_the_campaign_was_ru
     aim = campaign_overview(_aimed(held), "s").set_out_to_learn
     assert aim.asked is not None and aim.asked.key in ("meta.question", "meta.behavior")
     assert aim.not_compared[0].names == {"not_compared.doubts_true": "Doubts that held up"}
+    # What the arms are compared on comes first, since one of those may be the question's own measure.
+    assert list(SetOutToLearn.model_fields) == ["asked", "compared", "not_compared"]
+    assert aim.compared["passed"] == "pass rate"
+    assert set(aim.compared) == {one.measure for one in (*held.contrasts, *held.exploratory)}
+    assert not campaign_overview(held, "s").set_out_to_learn.compared
 
 
 def test_the_editor_is_told_where_page_one_names_none_of_them_by_key(held: ReportInput) -> None:
@@ -273,6 +278,7 @@ def test_the_editor_is_told_where_page_one_names_none_of_them_by_key(held: Repor
         return [fact.fact for fact in editor_facts(_doc(**fields), aimed) if fact.kind == "aim_not_compared"]
 
     assert "Doubts that held up" in said()[0]
+    assert "Its table compares pass rate" in said()[0]
     # A key is what names one: the same words typed are not read.
     assert said(lede="Doubts that held up were not compared.")
     assert not said(lede="{not_compared.doubts_true} was not compared.")

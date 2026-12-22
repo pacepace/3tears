@@ -90,7 +90,8 @@ already hold:
   reason written there: whether the reason holds for a clear difference is the editor's.
 - ``aim_not_compared``: the runs recorded measures no arm is compared on (``ReportInput.caveats.not_compared``), and page
   one cites none of them by its key (``not_compared.<measure>``), the only way a document names one. The fact states what
-  the campaign set out to learn, its question else its behaviour, and names them. Whether one of them is the measure the
+  the campaign set out to learn, its question else its behaviour, and names them, with what page one's table does compare,
+  which may be the question's own measure. Whether one of them is the measure the
   campaign was run for, so that page one has to say its question can't be answered, is the editor's.
 - ``untagged_difference``: the luck of what the prose says, wherever the prose does not print it. The one fact states
   every row page one compares, each with what its luck makes of it, which is what the headline is read against; then each
@@ -151,7 +152,9 @@ from threetears.evals.analysis.report.keys.names import reader_name
 from threetears.evals.analysis.report.keys.resolve import cost_arms, format_figure, resolve
 from threetears.evals.analysis.report.keys.weakest import WEAKEST_PREFIX
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.doc_page.words import PASS_RATE_NAME
 from threetears.evals.analysis.report.luck_words import luck_band
+from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.doc_page.compare import compared_with
 from threetears.evals.analysis.report.keys.luck import read_against, read_from
 from threetears.evals.analysis.report.call import (
@@ -1096,6 +1099,13 @@ def _aim_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[EditorFact
         parts.append(_Key(f"not_compared.{one.measure}"))
     more = len(held) - _NOT_COMPARED_NAMED
     parts.append(f"; and {more} more." if more > 0 else ".")
+    shown = [
+        PASS_RATE_NAME if one == TRIAL_PASS_NAME else _measure_said(report_input, one) for one in _compared(doc)[1]
+    ]
+    if shown:
+        parts.append(
+            f" Its table compares {listed(shown)}: where one of those measures what was asked, none is missing."
+        )
     yield _fact("aim_not_compared", "", parts, report_input)
 
 

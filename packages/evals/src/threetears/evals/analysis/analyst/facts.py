@@ -50,10 +50,11 @@ from typing import ClassVar, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from threetears.evals.analysis.analyst.cited import CitedFigure, cite, cite_if, contrast_key
-from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE
+from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, TRIAL_PASS_NAME
 from threetears.evals.analysis.caveats import late_on
 from threetears.evals.analysis.cell_mean import NoCellMean, cell_mean_interval
 from threetears.evals.analysis.errors import UnstatedFigure
+from threetears.evals.analysis.report.doc_page.words import PASS_RATE_NAME
 from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES, cost_source_keys, set_rate_said
 from threetears.evals.analysis.report.keys.names import NamedKind, page_arm_names, reader_names
 from threetears.evals.analysis.report.level_words import is_unset
@@ -341,10 +342,18 @@ class SetOutToLearn(_Fact):
         description="Its question (`meta.question`), else the behaviour it was run on (`meta.behavior`); none where it "
         "states neither."
     )
+    # Listed only beside measures not compared: read alone, that list looks like all there is that bears on the question.
+    compared: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda held: not held,
+        description="Where `not_compared` holds any: every measure the arms are compared on, by the key `compare` takes, "
+        "with its reader name. Read these against `asked` first: one that measures what it asks about is the closest read "
+        "of the question, and page one answers with it.",
+    )
     not_compared: list[NotComparedRow] = Field(
         default_factory=list,
         exclude_if=lambda held: not held,
-        description="Measures recorded and not compared. Read these against `asked` before anything else: where what the "
+        description="Measures recorded and not compared. Read these against `asked` after `compared`: where what the "
         "campaign asks about is measured only here, page one's first job is to say the question can't be answered.",
     )
 
@@ -748,8 +757,12 @@ def _set_out_to_learn(report_input: ReportInput) -> SetOutToLearn:
     for held in report_input.caveats.not_compared:
         named = cite(f"not_compared.{held.measure}", report_input)
         alike.setdefault((tuple(held.aspects), held.why), {})[named.key] = named.reads
+    kinds = reader_names(report_input)
+    names = {**kinds.get("measure", {}), **kinds.get("judged", {}), TRIAL_PASS_NAME: PASS_RATE_NAME}
+    contrasts = [*report_input.contrasts, *report_input.exploratory] if alike else []
     return SetOutToLearn(
         asked=cite_if("meta.question", report_input) or cite_if("meta.behavior", report_input),
+        compared={one.measure: names.get(one.measure, one.measure) for one in contrasts},
         not_compared=[
             NotComparedRow(names=names, aspects=list(aspects), why=why) for (aspects, why), names in alike.items()
         ],

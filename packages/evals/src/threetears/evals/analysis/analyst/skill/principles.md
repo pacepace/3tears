@@ -17,7 +17,7 @@ A report is not a tour of the data. An arm nobody would pick gets one line (`als
 
 A campaign is run to learn something. Page one answers that, or says first and plainly that it can't.
 
-- **Find the measures that bear on it** before you look at who won. A pass rate that counts something else isn't the answer because it is the biggest number there.
+- **Find the measures that bear on it** before you look at who won. Look among the ones the arms are compared on first (the overview's `compared`): while one of them measures what was asked, it is the closest read of the question, and none of those not compared is. A pass rate that counts something else isn't the answer because it is the biggest number there.
 - **Where none of them can be read** (recorded but not compared, too few cases, never measured), the headline says the question is still open. The next sentence names what was recorded and not compared, by its key (`{not_compared.<measure>}`), and `next` says what would make it readable. What the run does show comes after, as what it is.
 - **Where some can be read,** answer with those, and say what is missing only if it could change the answer.
 

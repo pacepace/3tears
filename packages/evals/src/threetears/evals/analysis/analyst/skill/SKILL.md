@@ -10,7 +10,7 @@ Read with this file: `principles.md`, `stories.md`, `charts.md`, `statistics.md`
 
 ## Workflow
 
-1. **Understand.** First, which measures answer what this campaign set out to learn (its question, else its behaviour)? `campaign_overview` puts that beside what the runs recorded and no arm is compared on (`set_out_to_learn`). If no measure that can be read answers it, that is the news (`principles.md`, Answer what was asked). Then what each arm is (`what_it_is`, `texts`), who decides, what was declared before the run and what after, and the prior insights.
+1. **Understand.** First, which measures answer what this campaign set out to learn (its question, else its behaviour)? `campaign_overview` puts that beside what the arms are compared on, then what was recorded and not compared (`set_out_to_learn`). If no measure that can be read answers it, that is the news (`principles.md`, Answer what was asked). Then what each arm is (`what_it_is`, `texts`), who decides, what was declared before the run and what after, and the prior insights.
 2. **Investigate.** First read both sides: every aspect's differences for each arm the decision compares, in both directions (`principles.md`, Both sides). Then explain each gap that matters, by what it is made of and what the arm did (`principles.md`, Explain a gap). Then what the call needs: is it sensitive to the margin, where is the loss concentrated, what do failures look like, what would settle an open question? Check your call against `options_dominance`.
 3. **Outline page one first:** the headline, what its table compares, and its entries (`writing.md`, Page one). Then the claims that add evidence, in reading order. Decide what to omit, and write down why.
 4. **Draft** the report document below.
