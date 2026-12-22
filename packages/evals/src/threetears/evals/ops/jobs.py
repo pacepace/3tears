@@ -255,9 +255,9 @@ class JobStatus(EvalBaseModel):
         default_factory=list,
         exclude_if=lambda value: not value,
         description=(
-            "Why a generation's report was refused, each reason as the check that refused it worded it, in order: what "
-            "its writer left wrong in the report it submitted last. Not `faults`, which are the job's lease's. Left out "
-            "when there were none, and for every other kind of job."
+            "Why a generation's report was refused: each thing found wrong with what its writer submitted, in the words "
+            "of the check that refused it. Not `faults`, which are the job's lease's. Left out when there were none, once "
+            "a report was stored, and for every other kind of job."
         ),
     )
     cancel_requested_at: str | None = Field(
