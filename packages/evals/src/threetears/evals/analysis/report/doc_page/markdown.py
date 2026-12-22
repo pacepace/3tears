@@ -173,8 +173,8 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
         yield [inert(f"**{one_line(page.flag)}**")]
     if page.compare is not None:
         yield markdown_table(*compare_rows(page.compare))
-        if page.compare.notes:
-            yield [inert(f"_{' '.join(page.compare.notes)}_")]
+        for note in page.compare.notes:
+            yield [inert(f"_{note}_")]
     if page.also_tested:
         yield [inert(one_line(page.also_tested))]
     for entry in page.decision:

@@ -116,11 +116,15 @@ ENGINE_VERDICTS: Final[dict[str, str]] = {
 #: The rows of a long table that show no sign of a difference, in one line.
 NO_SIGN_ON: Final = "No sign of a difference on {places}."
 
-#: Under the table: what a trial has to do to pass, how many each rate is over, how far one version run twice read apart,
+#: Under the table: how many trials each rate is over and what one has to do to pass, how far one version run twice read apart,
 #: and the aspects a measure was not read on.
-PASS_SAID: Final = "A trial passes when it meets every check{where}."
-TRIALS_SAID: Final = "{count} trials per version{where}."
-SCALE_SAID: Final = "For scale: {version} run twice differed by {amounts}."
+PASS_SAID: Final = "A trial passes when it meets every check."
+TRIALS_SAID: Final[dict[str, str]] = {
+    "ruled": "Each rate is over {count} trials; one passes when it meets every check.",
+    "counted": "Each rate is over {count} trials.",
+}
+SCALE_SAID: Final = "For scale: {version} run twice differed by {amounts}{on}."
+SCALE_ON: Final = " on {measure}"
 ONE_VERSION: Final = "one version"
 NOT_READ_ON: Final = "{measure} was not read on {places}."
 

@@ -169,8 +169,8 @@ section>header .body{color:var(--ink-2)}
   .versus.stacks .tbl thead th:not(:first-child){display:none}
   .stacks tr{display:flex;flex-wrap:wrap;gap:.1rem .9rem;padding-block:.4rem;border-bottom:1px solid var(--line)}
   .versus.stacks .tbl tr>*{display:block;border:0;padding:0;min-width:0;max-width:none;text-align:left;white-space:normal}
-  .versus.stacks .tbl tr>th{flex:1 1 55%;width:auto}
-  .versus.stacks .tbl tr>.so{order:1;flex:0 1 auto;max-width:42%;text-align:right}
+  .versus.stacks .tbl tr>th{flex:1 1 36%;width:auto}
+  .versus.stacks .tbl tr>.so{order:1;flex:0 1 auto;max-width:58%;text-align:right;text-wrap:balance}
   .versus.stacks .tbl tr::after{content:"";order:2;flex-basis:100%}
   .versus.stacks .tbl tr>:is(.r,.luck){order:3;color:var(--ink-2);font-size:var(--t-xs)}
   .versus.stacks .tbl td.r::before{content:attr(data-of) " ";color:var(--muted)}

@@ -214,7 +214,7 @@ def _compare(compare: DocCompare) -> str:
         + "</tbody>"
         for group in compare.groups
     )
-    reading = f'<p class="how">{_said(" ".join(compare.notes))}</p>' if compare.notes else ""
+    reading = "".join(f'<p class="how">{_said(note)}</p>' for note in compare.notes)
     return (
         f'<div class="versus{" stacks" if _stacks(compare) else ""}" data-part="compare"><div class="tbl"><table><thead><tr>{"".join(heads)}</tr></thead>'
         f"{bodies}</table></div>{reading}</div>"

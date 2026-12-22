@@ -17,9 +17,9 @@ ways.
 one line per measure rather than given a row each, so what differs, the entries and the caveats stay near the first
 screen; the appendix holds every one.
 
-**Under the table, in one small paragraph**: how to read luck; what a trial has to do to pass, and how many there were,
-where the pass rate is compared; how far one version run twice read apart on the first measure, the scale a reader
-needs to weigh the gaps above by; and what was not read. Each is said only where the input holds it.
+**Under the table, a small line each**: how to read luck; then how far one version run twice read apart on the first
+measure, the scale a reader weighs the gaps above by, with how many trials each pass rate is over and what one has to do
+to pass; then what was not read. Each is said only where the input holds it.
 
 Each value is spelled by the page's forms, as every other table of the page spells it.
 """
@@ -41,6 +41,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     ONE_VERSION,
     PASS_RATE_NAME,
     PASS_SAID,
+    SCALE_ON,
     SCALE_SAID,
     TRIALS_SAID,
 )
@@ -188,10 +189,10 @@ def _each(places: Sequence[tuple[str | None, str]], arms: Sequence[str]) -> list
     return [name for _, name in places for _ in arms]
 
 
-def _measure_name(report_input: ReportInput, measure: str, look: PageLook) -> str:
+def _reader_name(report_input: ReportInput, measure: str, look: PageLook) -> str:
     if measure == TRIAL_PASS_NAME:
-        return label_case(PASS_RATE_NAME)
-    return label_case(look.reader("judged" if measure in report_input.judged else "measure", measure))
+        return PASS_RATE_NAME
+    return look.reader("judged" if measure in report_input.judged else "measure", measure)
 
 
 def _gathered(group: DocCompareGroup, *, several: bool) -> DocCompareGroup:
@@ -208,16 +209,31 @@ def _pass_said(report_input: ReportInput, arms: Sequence[str]) -> str:
     """What a trial has to do to pass, and how many each version ran: the pass rule in a sentence, and the counts the
     rates are over, a range where they differ."""
     rules = [aspect.pass_rule for aspect in report_input.aspects if aspect.pass_rule is not None]
-    several = len(report_input.aspects) > 1
     ruled = bool(rules) and all(rule.checks or rule.dimensions for rule in rules)
     boards = [aspect_board(report_input, aspect.id) for aspect in report_input.aspects] or [report_input.scoreboard]
     counts = [row.usable for board in boards for arm, row in board.items() if arm in arms and row.usable]
-    said = [PASS_SAID.format(where=" for its aspect" if several else "")] if ruled else []
-    if counts:
-        low, high = min(counts), max(counts)
-        count = f"{low:,}" if low == high else f"{low:,} to {high:,}"
-        said.append(TRIALS_SAID.format(count=count, where=" on each aspect" if several else ""))
-    return " ".join(said)
+    if not counts:
+        return PASS_SAID if ruled else ""
+    low, high = min(counts), max(counts)
+    count = f"{low:,}" if low == high else f"{low:,} to {high:,}"
+    return TRIALS_SAID["ruled" if ruled else "counted"].format(count=count)
+
+
+def _spread(sizes: Sequence[str]) -> str:
+    """Sizes as the range they span, the unit they share said once: ``3 to 7 points``, ``$0.10 to $0.44 per 1,000``. A
+    size is ranked by the number it prints."""
+    parts = [_UNIT_AFTER.match(size) for size in sizes]
+    units = {part["unit"] if part is not None else "" for part in parts}
+    unit = units.pop() if len(units) == 1 else ""
+    numbers = sorted({size.removesuffix(unit) for size in sizes}, key=lambda size: (_printed(size), size))
+    amounts = numbers[0] if len(numbers) == 1 else f"{numbers[0]} to {numbers[-1]}"
+    return amounts + ((" point" if amounts == "1" else " points") if unit == " pts" else unit)
+
+
+def _printed(size: str) -> float:
+    """The number a printed size opens on, its currency mark and separators left out."""
+    number = re.search(r"\d+(?:\.\d+)?", size.replace(",", ""))
+    return float(number.group()) if number is not None else 0.0
 
 
 def _scale_said(
@@ -227,9 +243,11 @@ def _scale_said(
     measure: str,
     look: PageLook,
     forms: PageForms,
+    *,
+    named: bool,
 ) -> str:
-    """How far one version run twice read apart on a measure, in the rows' order: sizes alone, since two copies have no
-    better side. It names the control where the checks show it was the one run twice (they speak for several candidates'
+    """How far one version run twice read apart on a measure, as the range over its aspects: sizes alone, since two copies
+    have no better side. It names the control where the checks show it was the one run twice (they speak for several candidates'
     contrasts at once, which only the control's copy does); empty where no such check is held."""
     held = []
     for aspect in aspects:
@@ -245,15 +263,12 @@ def _scale_said(
         kind = cast(Literal["trial", "measure", "judged"], contrast.kind or "measure")
         change = forms.change(measure, float(check.delta or 0.0), kind=kind)
         sizes.append(change.text.lstrip("+-\N{MINUS SIGN}"))
-    unit = " pts" if all(size.endswith(" pts") for size in sizes) else ""
-    amounts = listed([size.removesuffix(unit) for size in sizes])
-    if unit:
-        amounts += " point" if amounts == "1" else " points"
     control = look.control
     twice = (
         control.name if control is not None and any(len(check.covers_arms) > 1 for _, check in held) else ONE_VERSION
     )
-    return SCALE_SAID.format(version=twice, amounts=amounts)
+    on = SCALE_ON.format(measure=_reader_name(report_input, measure, look)) if named else ""
+    return SCALE_SAID.format(version=twice, amounts=_spread(sizes), on=on)
 
 
 def compare_table(
@@ -279,7 +294,7 @@ def compare_table(
     for measure in compare.measures:
         read = [_row(report_input, place, arm, measure, look, control.id, forms) for place in places for arm in arms]
         rows, unit = _unit_once([row for row in read if row is not None])
-        name = _measure_name(report_input, measure, look)
+        name = label_case(_reader_name(report_input, measure, look))
         if rows:
             groups.append(DocCompareGroup(measure=f"{name}, {unit}" if unit else name, rows=rows))
             absent = [place for place, row in zip(_each(places, arms), read, strict=True) if row is None]
@@ -288,10 +303,11 @@ def compare_table(
     if not groups:
         return None
     figured = any(row.luck not in ("", LUCK_UNKNOWN) for group in groups for row in group.rows)
-    notes = [HOW_TO_READ_LUCK if figured else ""]
-    if TRIAL_PASS_NAME in compare.measures:
-        notes.append(_pass_said(report_input, [control.id, *arms]))
-    notes.append(_scale_said(report_input, [place for place, _ in places], arms, compare.measures[0], look, forms))
+    first, aspects = compare.measures[0], [place for place, _ in places]
+    # A reader takes the points of a line that also says what a pass is for the pass rate's; any other measure is named.
+    scale = _scale_said(report_input, aspects, arms, first, look, forms, named=first != TRIAL_PASS_NAME)
+    passed = _pass_said(report_input, [control.id, *arms]) if TRIAL_PASS_NAME in compare.measures else ""
+    notes = [HOW_TO_READ_LUCK if figured else "", " ".join(said for said in (scale, passed) if said)]
     if sum(len(group.rows) for group in groups) > _MANY_ROWS:
         groups = [_gathered(group, several=len(arms) > 1) for group in groups]
     return DocCompare(
