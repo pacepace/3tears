@@ -610,6 +610,32 @@
      "type": ["number", "null"],
      "description": "How often two identical arms would differ by at least the delta, either way, 0 to 1: a figure for a reader, uncorrected, never the verdict's test. None where the test did not pair the arms."
     },
+    "luck_range": {
+     "anyOf": [
+      {
+       "type": "array",
+       "prefixItems": [{"type": "number"}, {"type": "number"}],
+       "minItems": 2,
+       "maxItems": 2
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "How big the change could be by the same reading luck takes, low then high, in the measure's units: it holds zero exactly where luck is over 10%. A range for a reader, never one a decision is read on. None where luck is, where every case moved alike, and under five paired cases."
+    },
+    "luck_withheld": {
+     "anyOf": [
+      {
+       "const": "repeats",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "Why luck is not given for arms compared case by case: repeats, the two arms' values average too different numbers of repeats of a case, which would make identical arms look different too often."
+    },
     "state": {
      "anyOf": [
       {
@@ -670,7 +696,7 @@
        "type": "null"
       }
      ],
-     "description": "Why the delta is not the difference of the two means printed beside it, where it is not."
+     "description": "Why the delta is not the difference of the two means the measure states, where it is not: over its paired cases, each counted once, where a measure's mean counts every trial of every case. There the pair to print beside the delta is baseline, and baseline plus the delta."
     },
     "corrected": {
      "anyOf": [
@@ -1006,6 +1032,10 @@
      "type": "object",
      "additionalProperties": {"type": "integer"},
      "description": "On a claim reading: the cells it lost, by arm, where any did: its criterion's, and on a groundedness reading (the grounded and unresolved shares) its ground step's alone too, which its mean leaves out, so it is a share over fewer cells than were graded. On a unit dimension's rate: the cells a unit's failed call lost, by arm, which its mean leaves out."
+    },
+    "higher_is_better": {
+     "type": ["boolean", "null"],
+     "description": "On a claim reading or a unit dimension's rate: which way is better, since a rate of false claims is better down. None on a rubric's score, where a higher one is always the better, and on a claim reading built before it was held, whose direction is then unknown."
     },
     "unit_dim": {
      "type": ["string", "null"],

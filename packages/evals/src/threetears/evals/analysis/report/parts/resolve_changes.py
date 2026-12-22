@@ -259,6 +259,7 @@ def _read_by_luck(
     *,
     strict: tuple[float, float] | None,
     ranged: bool,
+    factor: float | None = None,
 ) -> _Change:
     """The change read by its luck, where the input holds one: what it comes to, no weight of its own and its tooltip's
     last line; as it is where the input holds none, saying so where the figure was withheld (the ``contrast``'s own).
@@ -266,10 +267,12 @@ def _read_by_luck(
     :param strict: The interval its source is decided on, in display units: drawn where the chart draws those.
     :param ranged: Whether the chart draws likely ranges (:func:`_draws_ranges`), a row with none then drawing nothing:
         two kinds of line on one chart would read as one.
+    :param factor: What the luck's range is multiplied by to be drawn; None for ``drawn``'s own.
     """
     likely = None
     if ranged and luck is not None and luck.range is not None:
-        likely = (luck.range[0] * drawn.factor, luck.range[1] * drawn.factor)
+        by = drawn.factor if factor is None else factor
+        likely = (luck.range[0] * by, luck.range[1] * by)
     change = _with_interval(context, change, likely if ranged else strict, drawn)
     if luck is None:
         return dataclasses.replace(change, withheld=contrast is not None and contrast.luck_withheld is not None)
@@ -1148,7 +1151,10 @@ def _analysed_change(
         kind=kind,
         texts=_decided(context, drawn, measure, kind, printed.digits, None),
     )
-    return _read_by_luck(context, change, None, luck, drawn, strict=interval, ranged=ranged)
+    # The analysis states a rate's difference in points where the contrast's range is a share.
+    unit = figure_unit(context.report_input, measure, kind=kind)
+    factor = forms.chart_quantity(unit, change=True, measure=measure, kind=kind).factor
+    return _read_by_luck(context, change, None, luck, drawn, strict=interval, ranged=ranged, factor=factor)
 
 
 def _compare_changes(context: ChartContext) -> tuple[list[_Change], Quantity, tuple[str, ...]]:
