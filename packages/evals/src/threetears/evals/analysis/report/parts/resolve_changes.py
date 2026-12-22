@@ -69,7 +69,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -121,7 +121,6 @@ from threetears.evals.analysis.report.parts.words import (
     FROM_LEVEL_TEMPLATE,
     GROUP_LEVEL_TEMPLATE,
     HUMAN_PREF_NOTE,
-    INTERVAL_MARKS,
     LEVER_CROSS_GROUP,
     LEVER_CROSS_TEMPLATE,
     LEVER_EFFECT_GROUP,
@@ -141,8 +140,10 @@ from threetears.evals.analysis.report.parts.words import (
     OVERALL_WORD,
     PAIRED_BASIS_TEMPLATE,
     PAIRED_CASES,
-    STRICTER_TEST,
     STRICT_INTERVAL_NOTE,
+    STRICT_READ_ON,
+    LUCK_WITHHELD_NOTE,
+    NO_RANGE_NOTE,
     TRIALS_COUNT_TEMPLATE,
     UNCORRECTED_NOTE,
     ZERO_FIRST_LEVELS,
@@ -153,13 +154,14 @@ from threetears.evals.analysis.report.parts.words import (
     change_words,
 )
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
-from threetears.evals.analysis.report.luck_words import LUCK_TAGS, LUCK_UNKNOWN, luck_band, luck_beside, luck_said
+from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LIKELY_RANGE_LEVEL, LUCK_TAGS, LUCK_UNKNOWN, luck_band, luck_beside, luck_said
 from threetears.evals.analysis.report.keys.levers import arm_settings
 from threetears.evals.analysis.report.keys.luck import (
     ChangeLuck,
+    arms_contrast,
     change_luck,
+    contrast_levels,
     contrast_luck,
-    higher_is_better,
     reading_luck,
 )
 from threetears.evals.analysis.report.keys.resolve import figure_unit
@@ -174,11 +176,11 @@ from threetears.evals.analysis.report_input import (
     Stratum,
     Task,
 )
-from threetears.evals.analysis.report_margins import aspect_board, lead_aspect
+from threetears.evals.analysis.report_margins import aspect_board, higher_is_better, lead_aspect
 from threetears.evals.analysis.report.rows import OVERALL, lever_arms, lever_place, query_aspect, query_rows
 from threetears.evals.analysis.style import lever_reader_name
 
-__all__ = ["RESOLVERS", "corrects_several", "luck_notes"]
+__all__ = ["RESOLVERS"]
 
 #: The sources whose rows an analysis computes, unrounded: a values table spells them at their quantity's precision.
 _COMPUTED = frozenset({"compare", "levers"})
@@ -205,8 +207,10 @@ class _Change:
     (``texts``), which its row carries, so its values table and its labels read as every other surface of the page.
 
     What it comes to (``so``) is said after its ``note``, which is its value alone: by its ``luck`` where the input
-    holds one, whose band then decides the row's weight (``strong``: bold where clear, plain where likely, faded where
-    luck could easily give it), else in the strict test's direction."""
+    holds one, else in the strict test's direction. A row read by its luck carries no weight of its own (``strong``
+    None): its words and its range say how sure it is, and bold would pick out the arm with the largest gap, which is
+    often the one set aside. ``likely`` marks an ``interval`` that is the likely range, and ``withheld`` a luck not given
+    because the two arms ran different numbers of repeats."""
 
     id: str
     label: str
@@ -226,21 +230,66 @@ class _Change:
     texts: tuple[str, str | None, str | None] | None = None
     so: str = ""
     luck: ChangeLuck | None = None
+    likely: bool = False
+    withheld: bool = False
 
 
-def _lucky(change: _Change, luck: ChangeLuck | None) -> _Change:
-    """The change read by its luck, where the input holds one: what it comes to, its weight and its tooltip's last line;
-    as it is where the input holds none."""
-    if luck is None:
+def _with_interval(
+    context: ChartContext, change: _Change, interval: tuple[float, float] | None, drawn: Quantity
+) -> _Change:
+    """The change with an interval, in display units: drawn, printed at its value's precision, and said on its tooltip's
+    last line, which is its value's."""
+    if interval is None:
         return change
-    weight: dict[str, bool | None] = {"clear": True, "likely": None, "chance": False}
+    ends = context.forms.chart_interval(*interval, drawn, measure=change.measure, kind=change.kind)
+    return dataclasses.replace(
+        change,
+        interval=interval,
+        texts=None if change.texts is None else (change.texts[0], ends.low_digits, ends.high_digits),
+        tip=[*change.tip[:-1], f"{change.tip[-1]}, {ends.beside}"],
+    )
+
+
+def _read_by_luck(
+    context: ChartContext,
+    change: _Change,
+    contrast: Contrast | None,
+    luck: ChangeLuck | None,
+    drawn: Quantity,
+    *,
+    strict: tuple[float, float] | None,
+    ranged: bool,
+) -> _Change:
+    """The change read by its luck, where the input holds one: what it comes to, no weight of its own and its tooltip's
+    last line; as it is where the input holds none, saying so where the figure was withheld (the ``contrast``'s own).
+
+    :param strict: The interval its source is decided on, in display units: drawn where the chart draws those.
+    :param ranged: Whether the chart draws likely ranges (:func:`_draws_ranges`), a row with none then drawing nothing:
+        two kinds of line on one chart would read as one.
+    """
+    likely = None
+    if ranged and luck is not None and luck.range is not None:
+        likely = (luck.range[0] * drawn.factor, luck.range[1] * drawn.factor)
+    change = _with_interval(context, change, likely if ranged else strict, drawn)
+    if luck is None:
+        return dataclasses.replace(change, withheld=contrast is not None and contrast.luck_withheld is not None)
     return dataclasses.replace(
         change,
         luck=luck,
         so=luck.said,
-        strong=weight[luck_band(luck.luck)],
+        strong=None,
+        likely=likely is not None,
         tip=[*change.tip, LUCK_TIP.format(said=luck_said(luck.luck), so=luck.said)],
     )
+
+
+def _draws_ranges(context: ChartContext, lucks: Iterable[ChangeLuck | None], *, every: bool = False) -> bool:
+    """Whether a change chart's lines are its changes' likely ranges: wherever the input holds one for a change drawn
+    and the chart draws no line a decision is read on (a margin, a floor, a budget), which the strict interval alone is
+    read against. Where a source's rows are read several ways (two arms compared in slices too, lever effects beside
+    interactions), only where ``every`` one holds a range."""
+    held = [luck is not None and luck.range is not None for luck in lucks]
+    return not context.spec.reference and bool(held) and (all(held) if every else any(held))
 
 
 def _row_note(change: _Change) -> str:
@@ -268,33 +317,39 @@ def _table_read(change: _Change, lucky: bool) -> LuckRead | None:
     return LuckRead(said=said, so=change.so, note=change.note or None)
 
 
-def luck_notes(
-    rows: Sequence[tuple[str, ChangeLuck | None, tuple[float, float] | None]], *, every: bool, on: str
+def _luck_captions(
+    context: ChartContext, changes: Sequence[_Change], reference: ChartReference | None, *, drawn_level: bool
 ) -> tuple[str, ...]:
-    """What a chart or table of changes says under it about luck: which rows hold no luck figure, and, where a change
-    luck would rarely give sits beside an interval that reaches zero, what each of the two is read for
-    (:data:`STRICT_INTERVAL_NOTE`, which says why both are kept).
+    """What a change chart says under it of its changes' luck: which rows hold no luck figure, and why where it was
+    withheld; and, on a chart that draws the strict intervals beside it, what those are (:data:`STRICT_INTERVAL_NOTE`):
+    always where they are drawn for a line a decision is read on, else only where one reaches zero beside a change luck
+    would rarely give.
 
-    :param rows: Each change drawn: its row's name, its luck, and the interval drawn with it.
-    :param every: Whether the intervals' family corrects several comparisons, so its width allows for them all.
-    :param on: ``chart`` or ``table``: what holds the intervals.
-    :return: The captions; none where every change holds its luck and no interval seems to contradict it.
+    :param reference: The chart's reference line, if any.
+    :param drawn_level: Whether the chart draws its intervals.
+    :return: The captions; none for a chart of likely ranges whose every change holds its luck.
     """
     notes: list[str] = []
-    if any(
-        luck is not None
-        and luck_band(luck.luck) != "chance"
-        and interval is not None
-        and interval[0] <= 0 <= interval[1]
-        for _, luck, interval in rows
-    ):
+    strict = [change for change in changes if drawn_level and change.interval is not None and not change.likely]
+    beside = [change for change in strict if change.luck is not None]
+    crossing = any(
+        change.luck is not None and luck_band(change.luck.luck) != "chance" and low <= 0 <= high
+        for change in beside
+        for low, high in [change.interval or (0.0, 0.0)]
+    )
+    if beside and (reference is not None or crossing):
+        several = compared_together(_drawn_families(context))
         notes.append(
-            STRICT_INTERVAL_NOTE.format(marks=INTERVAL_MARKS[on], why=EVERY_COMPARISON if every else STRICTER_TEST)
+            STRICT_INTERVAL_NOTE.format(
+                gate=STRICT_READ_ON.format(line=reference.kind) if reference is not None else "",
+                every=EVERY_COMPARISON.format(n=context.forms.count_alone(several).text) if several else "",
+            )
         )
-    without = list(dict.fromkeys(name for name, luck, _ in rows if luck is None))
-    if without:
-        which = NO_LUCK_FOR_ANY if all(luck is None for _, luck, _ in rows) else "; ".join(without)
-        notes.append(NO_LUCK_NOTE.format(which=which))
+    for withheld, template in ((True, LUCK_WITHHELD_NOTE), (False, NO_LUCK_NOTE)):
+        without = [change for change in changes if change.luck is None and change.withheld is withheld]
+        if without:
+            names = dict.fromkeys(f"{one.label}, {one.group}" if one.group else one.label for one in without)
+            notes.append(template.format(which=NO_LUCK_FOR_ANY if len(without) == len(changes) else "; ".join(names)))
     return tuple(notes)
 
 
@@ -414,14 +469,13 @@ class _Panel:
     """One small multiple: its title (an arm's, with its chip, or a slice's) and its changes."""
 
     title: str
-    tag: str | None
     color: str | None
     rows: list[_Change]
 
 
 def _arm_panel(context: ChartContext, arm: str, rows: list[_Change]) -> _Panel:
     look = context.look.arm(arm)
-    return _Panel(title=look.name, tag=look.tag, color=look.token, rows=rows)
+    return _Panel(title=look.name, color=look.token, rows=rows)
 
 
 # --- what a change is compared with: its level, and which way is better -------------------------------------------
@@ -508,7 +562,7 @@ def _reference_arm(context: ChartContext) -> tuple[str, str] | None:
         second = context.query.arms[1]
         return _arm_label(context, second), _arm_name(context, second)
     control = context.look.control
-    return (control.label, control.name) if control is not None else None
+    return (control.name, control.name) if control is not None else None
 
 
 def _one_base(changes: Sequence[_Change]) -> tuple[str, str] | None:
@@ -579,39 +633,36 @@ def _reading_changes(context: ChartContext) -> tuple[list[_Change], Quantity]:
     for row in context.rows():
         assert isinstance(row.item, Reading)
         readings[row.arm] = row.item
+    lucks = {
+        arm: reading_luck(context.report_input, aspect.id, reading) if aspect is not None else None
+        for arm, reading in readings.items()
+    }
+    ranged = _draws_ranges(context, lucks.values())
     changes = []
     for arm in context.arm_order(readings):
         reading = readings[arm]
         look = context.look.arm(arm)
-        interval = reading.within_interval
-        low, high = (float(interval[0]), float(interval[1])) if interval is not None else (None, None)
-        direction = "worse" if high is not None and high < 0 else "better" if low is not None and low > 0 else ""
+        within = reading.within_interval
+        strict = (float(within[0]), float(within[1])) if within is not None else None
+        direction = "" if strict is None else "worse" if strict[1] < 0 else "better" if strict[0] > 0 else ""
         printed = forms.chart_note(float(reading.change), drawn, measure=rate, kind="trial")
-        tip = [look.name, printed.text]
-        ends = None
-        if low is not None and high is not None:
-            ends = forms.chart_interval(low, high, drawn, measure=rate, kind="trial")
-            tip[1] += f", {ends.beside}"
-        changes.append(
-            _Change(
-                id=arm,
-                label=look.label,
-                color=look.token,
-                value=float(reading.change),
-                interval=(low, high) if low is not None and high is not None else None,
-                strong=bool(direction),
-                note=printed.text,
-                so=change_words(direction),
-                tip=tip,
-                base=base,
-                count=count,
-                measure=rate,
-                kind="trial",
-                texts=_decided(context, drawn, rate, "trial", printed.digits, _end_digits(ends)),
-            )
+        change = _Change(
+            id=arm,
+            label=look.name,
+            color=look.token,
+            value=float(reading.change),
+            interval=None,
+            strong=bool(direction),
+            note=printed.text,
+            so=change_words(direction),
+            tip=[look.name, printed.text],
+            base=base,
+            count=count,
+            measure=rate,
+            kind="trial",
+            texts=_decided(context, drawn, rate, "trial", printed.digits, None),
         )
-        if aspect is not None:
-            changes[-1] = _lucky(changes[-1], reading_luck(context.report_input, aspect.id, reading))
+        changes.append(_read_by_luck(context, change, None, lucks[arm], drawn, strict=strict, ranged=ranged))
     return changes, drawn
 
 
@@ -630,6 +681,8 @@ def _contrast_changes(
     groups = contrast_groups(context, contrasts, context.query.measures)
     panelled = by_aspect and len({group.aspect for group in groups}) > 1
     grouped = len({group.key for group in groups}) > 1 if panelled else len(groups) > 1
+    ranged = _draws_ranges(context, [contrast_luck(report_input, contrast) for contrast in contrasts])
+    keys = [group.key for group in groups]
     drawn: Quantity | None = None
     changes: list[_Change] = []
     for group in groups:
@@ -638,58 +691,71 @@ def _contrast_changes(
             contrast = group.by_arm[arm]
             if contrast.delta is None:
                 continue
-            unit = figure_unit(report_input, group.key, kind=contrast.kind)
-            here = context.forms.chart_quantity(unit, change=True, measure=group.key, kind=contrast.kind)
+            here, change = _contrast_change(context, contrast, keys, ranged=ranged, named=named)
             drawn = drawn or here
-            look = context.look.arm(arm)
-            value = float(contrast.delta) * here.factor
-            interval = (
-                (float(contrast.interval[0]) * here.factor, float(contrast.interval[1]) * here.factor)
-                if contrast.interval is not None
-                else None
-            )
-            words = contrast_words(report_input, contrast, named)
-            direction = {"regressed": "worse", "improved": "better"}.get(contrast.verdict, "")
-            printed = context.forms.chart_note(value, here, measure=group.key, kind=contrast.kind)
-            said = printed.text
-            tip = [look.name, words, said]
-            ends = None
-            if interval is not None:
-                ends = context.forms.chart_interval(*interval, here, measure=group.key, kind=contrast.kind)
-                tip[2] += f", {ends.beside}"
-            shown = contrast_words(report_input, contrast, None) if panelled else words
-            if contrast.kind == "trial":
-                base, count = _passes(context, contrast.aspect)
-            else:
-                control = contrast.control or (context.look.control.id if context.look.control else "")
-                base, count = _figure_base(
-                    context, group.key, control, contrast.aspect or "", [one.key for one in groups]
-                )
+            words = contrast_words(report_input, contrast, None if panelled else named)
             changes.append(
-                _Change(
-                    id=arm,
-                    label=look.label,
-                    color=look.token,
-                    value=value,
-                    interval=interval,
-                    strong=contrast.verdict in _DIRECTED,
-                    note=said,
-                    so=change_words(direction),
-                    tip=tip,
-                    group=shown if grouped else None,
-                    panel=named if panelled else None,
-                    base=base,
-                    count=count,
-                    measure=group.key,
-                    kind=contrast.kind,
-                    texts=_decided(context, here, group.key, contrast.kind, printed.digits, _end_digits(ends)),
-                )
+                dataclasses.replace(change, group=words if grouped else None, panel=named if panelled else None)
             )
-            changes[-1] = _lucky(changes[-1], contrast_luck(report_input, contrast))
-    keys = [group.key for group in groups]
     # A chart that drew no contrast has an axis of no measure.
     drawn = drawn or context.forms.chart_quantity("points")
     return (*_in_one_form(context, keys, changes, drawn), _missing_contrasts(context, contrasts))
+
+
+def _contrast_change(
+    context: ChartContext, contrast: Contrast, keys: Sequence[str], *, ranged: bool, named: str | None = None
+) -> tuple[Quantity, _Change]:
+    """One contrast as a change, and the quantity it is drawn as: the one row every source draws a contrast's gap by.
+
+    What it is a change from is the control's level the page prints elsewhere, but where the delta is not the difference
+    of the two arms' printed means (:func:`contrast_levels`), the control's over the cases both ran: the level beside a
+    change is always one it starts at.
+
+    :param keys: The measures the chart draws, whose money shares one ruler.
+    :param ranged: Whether the chart draws likely ranges (:func:`_draws_ranges`).
+    :param named: The aspect the contrast was read on, where its row says it.
+    """
+    report_input, forms, key, kind = context.report_input, context.forms, contrast.measure, contrast.kind
+    here = forms.chart_quantity(figure_unit(report_input, key, kind=kind), change=True, measure=key, kind=kind)
+    look = context.look.arm(contrast.arm)
+    value = float(contrast.delta or 0.0) * here.factor
+    strict = (
+        (float(contrast.interval[0]) * here.factor, float(contrast.interval[1]) * here.factor)
+        if contrast.interval is not None
+        else None
+    )
+    direction = {"regressed": "worse", "improved": "better"}.get(contrast.verdict, "")
+    printed = forms.chart_note(value, here, measure=key, kind=kind)
+    levels = contrast_levels(contrast)
+    if levels is not None:
+        share = kind == "trial"
+        level = forms.chart_quantity("share", measure=key, kind=kind) if share else _level_quantity(context, key, keys)
+        base: str | None = forms.chart_level(levels[0] * level.factor, level, measure=key, kind=kind).text
+        cases = contrast.baseline_n_cases
+        count = CASES_MEAN_TEMPLATE.format(cases=forms.count_alone(cases).text) if cases else ""
+    elif kind == "trial":
+        base, count = _passes(context, contrast.aspect)
+    else:
+        control = contrast.control or (context.look.control.id if context.look.control else "")
+        base, count = _figure_base(context, key, control, contrast.aspect or "", keys)
+    change = _Change(
+        id=contrast.arm,
+        label=look.name,
+        color=look.token,
+        value=value,
+        interval=None,
+        strong=contrast.verdict in _DIRECTED,
+        note=printed.text,
+        so=change_words(direction),
+        tip=[look.name, contrast_words(report_input, contrast, named), printed.text],
+        base=base,
+        count=count,
+        measure=key,
+        kind=kind,
+        texts=_decided(context, here, key, kind, printed.digits, None),
+    )
+    luck = contrast_luck(report_input, contrast)
+    return here, _read_by_luck(context, change, contrast, luck, here, strict=strict, ranged=ranged)
 
 
 def _missing_contrasts(context: ChartContext, contrasts: Sequence[Contrast]) -> tuple[str, ...]:
@@ -747,7 +813,7 @@ def _descriptive(
         said = printed.text
         return _Change(
             id=arm,
-            label=look.label,
+            label=look.name,
             color=look.token,
             value=change,
             interval=None,
@@ -776,7 +842,7 @@ def _descriptive(
     tip = [*head, f"{control.name} {base} · {look.name} {mine_level}", said]
     return _Change(
         id=arm,
-        label=look.label,
+        label=look.name,
         color=look.token,
         value=change,
         interval=None,
@@ -829,37 +895,41 @@ def _figure_changes(context: ChartContext) -> tuple[list[_Change], Quantity, tup
     """measures or judged: each candidate's figure less the control's, per measure."""
     control = _control_or_refuse(context)
     report_input = context.report_input
+    aspect = context.query.aspect
     keys = list(dict.fromkeys(row.key for row in context.rows()))
     arms = list(dict.fromkeys(row.arm for row in context.rows() if row.arm != control))
     grouped = len(keys) > 1
+    # Where the input holds the contrast of the very gap a row draws, read case by case, the row is that contrast's.
+    held = {
+        (key, arm): contrast
+        for key in keys
+        for arm in arms
+        if (contrast := arms_contrast(report_input, arm, control, key, aspect=aspect, kind=figure_kind(context, key)))
+        is not None
+        and contrast.delta is not None
+        and (contrast.luck is not None or contrast.luck_withheld is not None)
+    }
+    ranged = _draws_ranges(context, [contrast_luck(report_input, contrast) for contrast in held.values()])
     changes: list[_Change] = []
     # A chart that selects no measure has an axis of none.
     drawn = context.forms.chart_quantity("points")
     for key in keys:
         unit = figure_unit(report_input, key)
         drawn = context.forms.chart_quantity(unit, change=True, measure=key, kind=figure_kind(context, key))
-        theirs = figure_stat(report_input, key, control, context.query.aspect)
+        theirs = figure_stat(report_input, key, control, aspect)
         for arm in context.arm_order(arms):
-            mine = figure_stat(report_input, key, arm, context.query.aspect)
-            change = _descriptive(context, key, arm, mine, theirs, drawn, keys=keys)
+            contrast = held.get((key, arm))
+            if contrast is not None:
+                change: _Change | None = _contrast_change(context, contrast, keys, ranged=ranged)[1]
+            else:
+                mine = figure_stat(report_input, key, arm, aspect)
+                change = _descriptive(context, key, arm, mine, theirs, drawn, keys=keys)
             if change is not None:
-                group = measure_words(report_input, key) if grouped else None
-                luck = change_luck(
-                    report_input,
-                    arm,
-                    control,
-                    key,
-                    change.value,
-                    aspect=context.query.aspect,
-                    kind=figure_kind(context, key),
-                )
-                changes.append(_lucky(_with_group(change, group), luck))
+                changes.append(_with_group(change, measure_words(report_input, key) if grouped else None))
     notes = (UNCORRECTED_NOTE,) if any(c.strong is not None for c in changes) else ()
     if any(change.luck is not None for change in changes):
-        # One rule weighs every row of a chart: luck's, where any holds it, never the descriptive one beside it.
-        changes = [
-            change if change.luck is not None else dataclasses.replace(change, strong=None) for change in changes
-        ]
+        # One rule reads every row of a chart: luck's, where any holds it, never the descriptive one beside it.
+        changes = [dataclasses.replace(change, strong=None) for change in changes]
         notes = (LUCK_LEADS_NOTE,)
     return (*_in_one_form(context, keys, changes, drawn), notes)
 
@@ -1009,7 +1079,7 @@ def _arm_name(context: ChartContext, arm: str) -> str:
 
 
 def _arm_label(context: ChartContext, arm: str) -> str:
-    return context.look.arm(arm).label if arm in context.look.arms else arm
+    return context.look.arm(arm).name if arm in context.look.arms else arm
 
 
 def _arm_tag(context: ChartContext, arm: str) -> str:
@@ -1048,9 +1118,10 @@ def _analysed_change(
     measure: str,
     row_id: str,
     label: str,
-    short: str,
     value: float,
     interval: tuple[float, float] | None,
+    luck: ChangeLuck | None,
+    ranged: bool,
     drawn: Quantity,
     head: Sequence[str],
     strong: bool | None,
@@ -1058,31 +1129,26 @@ def _analysed_change(
     base: str | None = None,
 ) -> _Change:
     """One row an analysis computed, as a change: bold where its interval clears zero, muted where it holds it; what
-    it is compared with (``base``) where the input states it; on ``measure``, the measure the analysis compared."""
+    it is compared with (``base``) where the input states it; on ``measure``, the measure the analysis compared; read by
+    its ``luck`` where the input holds the gap's."""
     forms, kind = context.forms, figure_kind(context, measure)
     printed = forms.chart_note(value, drawn, measure=measure, kind=kind)
-    said = printed.text
-    tip = [*head, said]
-    ends = None
-    if interval is not None:
-        ends = forms.chart_interval(*interval, drawn, measure=measure, kind=kind)
-        tip[-1] += f", {ends.beside}"
-    return _Change(
+    change = _Change(
         id=row_id,
         label=label,
         color=None,
         value=value,
-        interval=interval,
+        interval=None,
         strong=strong,
-        note=said,
-        tip=tip,
+        note=printed.text,
+        tip=[*head, printed.text],
         group=group,
-        short_label=short,
         base=base,
         measure=measure,
         kind=kind,
-        texts=_decided(context, drawn, measure, kind, printed.digits, _end_digits(ends)),
+        texts=_decided(context, drawn, measure, kind, printed.digits, None),
     )
+    return _read_by_luck(context, change, None, luck, drawn, strict=interval, ranged=ranged)
 
 
 def _compare_changes(context: ChartContext) -> tuple[list[_Change], Quantity, tuple[str, ...]]:
@@ -1093,6 +1159,14 @@ def _compare_changes(context: ChartContext) -> tuple[list[_Change], Quantity, tu
     key = rows[0].key
     first, second = context.query.arms
     drawn = _difference_quantity(context, key)
+    lucks = {
+        row.label: change_luck(context.report_input, first, second, key, float(row.item.difference.value))
+        for row in rows
+        if isinstance(row.item, ComparisonRow)
+        and row.item.where == OVERALL
+        and isinstance(row.item.difference.value, float)
+    }
+    ranged = _draws_ranges(context, [lucks.get(row.label) for row in rows], every=True)
     changes: list[_Change] = []
     bases: list[str] = []
     for row in rows:
@@ -1105,7 +1179,7 @@ def _compare_changes(context: ChartContext) -> tuple[list[_Change], Quantity, tu
         interval = _figure_ends(item.interval, drawn)
         level = _level_quantity(context, key, [key])
         theirs = _figure_value(item.second, level)
-        if item.basis is not None:
+        if item.basis is not None and not ranged:
             bases.append(compare_basis(context, item, key))
         changes.append(
             _analysed_change(
@@ -1113,9 +1187,10 @@ def _compare_changes(context: ChartContext) -> tuple[list[_Change], Quantity, tu
                 measure=key,
                 row_id=row.label,
                 label=place,
-                short=place,
                 value=value,
                 interval=interval,
+                luck=lucks.get(row.label),
+                ranged=ranged,
                 drawn=drawn,
                 head=[place],
                 strong=item.excludes_zero,
@@ -1126,8 +1201,6 @@ def _compare_changes(context: ChartContext) -> tuple[list[_Change], Quantity, tu
                 ),
             )
         )
-        if item.where == OVERALL:
-            changes[-1] = _lucky(changes[-1], change_luck(context.report_input, first, second, key, value))
     changes, drawn = _in_one_form(context, [key], changes, drawn)
     named = COMPARE_NOTE.format(
         first=_arm_name(context, first),
@@ -1243,40 +1316,34 @@ def setting_value(context: ChartContext, setting: str, arm: str) -> str | None:
     return spelled
 
 
-def lever_label(context: ChartContext, row: EffectRow | InteractionRow) -> tuple[str, str, str]:
-    """A lever row's label, short label and group: an effect by the arm it moves from and the value it moves to (as
+def lever_label(context: ChartContext, row: EffectRow | InteractionRow) -> tuple[str, str]:
+    """A lever row's label and group: an effect by the arm it moves from and the value it moves to (as
     :func:`setting_value` names it), under its setting; an interaction as its second move's effect less its first's,
     each move named as an effect is, under its setting and the other setting it crosses. Every row's label is its
     own: two effects differ in where they start or where they end, and two interactions in a move.
 
     :param context: The chart being resolved, over the levers source.
     :param row: One ``lever_effects`` row.
-    :return: ``(label, short label, group)``.
+    :return: ``(label, group)``.
     """
     arms = lever_arms(row, context.report_input)
     names = context.report_input.lever_names
 
-    def moved(start: str, end: str, *, short: bool) -> str:
+    def moved(start: str, end: str) -> str:
         value = setting_value(context, row.setting, end)
-        first = _arm_tag(context, start) if short else _arm_name(context, start)
-        return LEVER_MOVE_TEMPLATE.format(start=first, value=value if value is not None else _arm_name(context, end))
+        return LEVER_MOVE_TEMPLATE.format(
+            start=_arm_name(context, start), value=value if value is not None else _arm_name(context, end)
+        )
 
     if isinstance(row, EffectRow):
         start, end = arms
-        label = moved(start, end, short=False)
-        short = LEVER_MOVE_TEMPLATE.format(start=_arm_tag(context, start), value=_arm_tag(context, end))
-        return label, short, LEVER_EFFECT_GROUP.format(setting=lever_reader_name(row.setting, names))
+        return moved(start, end), LEVER_EFFECT_GROUP.format(setting=lever_reader_name(row.setting, names))
     first_from, first_to, second_from, second_to = (arms + ["", "", "", ""])[:4]
-    label = LEVER_CROSS_TEMPLATE.format(
-        second=moved(second_from, second_to, short=False), first=moved(first_from, first_to, short=False)
-    )
-    short = LEVER_CROSS_TEMPLATE.format(
-        second=moved(second_from, second_to, short=True), first=moved(first_from, first_to, short=True)
-    )
+    label = LEVER_CROSS_TEMPLATE.format(second=moved(second_from, second_to), first=moved(first_from, first_to))
     group = LEVER_CROSS_GROUP.format(
         setting=lever_reader_name(row.setting, names), across=lever_reader_name(row.across, names)
     )
-    return label, short, group
+    return label, group
 
 
 def _lever_rows(context: ChartContext) -> tuple[list[_Change], Quantity, tuple[str, ...]]:
@@ -1286,6 +1353,13 @@ def _lever_rows(context: ChartContext) -> tuple[list[_Change], Quantity, tuple[s
         raise context.refuse("it selects no lever effect: name one measure")
     key = rows[0].key
     drawn = _difference_quantity(context, key)
+    lucks: dict[str, ChangeLuck | None] = {}
+    if lever_place(context.query, context.report_input) is None:
+        for row in rows:
+            if isinstance(row.item, EffectRow) and isinstance(row.item.figures[0].value, float):
+                start, end = lever_arms(row.item, context.report_input)
+                lucks[row.label] = change_luck(context.report_input, end, start, key, row.item.figures[0].value)
+    ranged = _draws_ranges(context, [lucks.get(row.label) for row in rows], every=True)
     changes: list[_Change] = []
     for row in rows:
         item = row.item
@@ -1294,7 +1368,7 @@ def _lever_rows(context: ChartContext) -> tuple[list[_Change], Quantity, tuple[s
         if value is None:
             continue
         interval = _figure_ends(item.figures[1], drawn) if len(item.figures) > 1 else None
-        label, short, group = lever_label(context, item)
+        label, group = lever_label(context, item)
         if isinstance(item, InteractionRow):
             strong: bool | None = item.verdict in ("reverses", "differs") if item.verdict != "no_interval" else None
         else:
@@ -1305,18 +1379,16 @@ def _lever_rows(context: ChartContext) -> tuple[list[_Change], Quantity, tuple[s
                 measure=key,
                 row_id=row.label,
                 label=label,
-                short=short,
                 value=value,
                 interval=interval,
+                luck=lucks.get(row.label),
+                ranged=ranged,
                 drawn=drawn,
                 head=[group, label],
                 strong=strong,
                 group=group,
             )
         )
-        if isinstance(item, EffectRow) and lever_place(context.query, context.report_input) is None:
-            start, end = lever_arms(item, context.report_input)
-            changes[-1] = _lucky(changes[-1], change_luck(context.report_input, end, start, key, value))
     if len({change.group for change in changes}) == 1:
         changes = [_with_group(change, None) for change in changes]
     crossed = LEVERS_INTERACTION_NOTE if any(isinstance(row.item, InteractionRow) for row in rows) else ""
@@ -1329,19 +1401,18 @@ def _lever_rows(context: ChartContext) -> tuple[list[_Change], Quantity, tuple[s
 
 
 def _forest_row(change: _Change, context: ChartContext, lucky: bool) -> ForestRow:
-    if change.interval is None:
+    if change.interval is None and not lucky:
         raise context.refuse(f"row {change.label!r} carries no interval, and a forest draws intervals")
-    texts = _row_texts(change)
+    texts = _row_texts(change, with_interval=change.interval is not None)
     return ForestRow(
         id=change.id,
         label=change.label,
         short_label=change.short_label,
         value=change.value,
-        lo=change.interval[0],
-        hi=change.interval[1],
+        lo=change.interval[0] if change.interval is not None else None,
+        hi=change.interval[1] if change.interval is not None else None,
         color=change.color,
         strong=change.strong or None,
-        muted=True if change.luck is not None and change.strong is False else None,
         note=_row_note(change),
         short_note=_short_note(change),
         tip=change.tip,
@@ -1383,29 +1454,18 @@ def _drawn_families(context: ChartContext) -> list[ContrastFamily]:
     return [family for family in context.report_input.contrast_families if family.aspect in aspects]
 
 
-def corrects_several(families: Sequence[ContrastFamily]) -> bool:
-    """Whether some family corrects several comparisons together, so its intervals' width allows for them all.
+def compared_together(families: Sequence[ContrastFamily]) -> int:
+    """How many comparisons the widest of some families corrects together, which its intervals' width allows for.
 
     :param families: The families of the contrasts drawn.
-    :return: Whether one does.
+    :return: The count; 0 where none corrects more than one.
     """
-    return any(
-        (family.family_size or 0) > 1 and (family.correction or "none").strip().lower() != "none" for family in families
-    )
-
-
-def _luck_captions(context: ChartContext, changes: Sequence[_Change], *, drawn_level: bool) -> tuple[str, ...]:
-    """What a change chart says of its changes' luck (:func:`luck_notes`), an interval counted only where the chart
-    draws its intervals (``drawn_level``)."""
-    named = [
-        (
-            f"{change.label}, {change.group}" if change.group else change.label,
-            change.luck,
-            change.interval if drawn_level else None,
-        )
-        for change in changes
+    sizes = [
+        family.family_size or 0
+        for family in families
+        if (family.correction or "none").strip().lower() != "none" and (family.family_size or 0) > 1
     ]
-    return luck_notes(named, every=corrects_several(_drawn_families(context)), on="chart")
+    return max(sizes, default=0)
 
 
 def _family_level(context: ChartContext) -> str:
@@ -1471,14 +1531,20 @@ def _forest(context: ChartContext) -> Drawn:
     if reference is not None and reference.kind == "margin" and reference.label:
         # The band the margin shades is what "no worse than the margin" means; the line's label says so.
         reference = reference.model_copy(update={"label": MARGIN_BAND_TEMPLATE.format(line=reference.label)})
-    domain = context.spec.domain or centred_domain(_ends(changes, reference, intervals=True), drawn)
+    ranged = any(change.likely for change in changes)
+    # The stored axis was fitted to the strict intervals, which a chart of likely ranges does not draw.
+    stored = None if ranged else context.spec.domain
+    domain = stored or centred_domain(_ends(changes, reference, intervals=True), drawn)
     lucky = any(change.luck is not None for change in changes)
-    notes = (*notes, *_luck_captions(context, changes, drawn_level=True))
+    if any(change.interval is None for change in changes):
+        notes = (*notes, NO_RANGE_NOTE)
+    notes = (*notes, *_luck_captions(context, changes, reference, drawn_level=True))
     data = ForestChart(
         rows=[_forest_row(change, context, lucky) for change in changes],
         domain=(domain[0], domain[1]),
         fmt=drawn.fmt,
-        level=_family_level(context) if source == "contrasts" else context.level,
+        level=LIKELY_RANGE_LEVEL if ranged else _family_level(context) if source == "contrasts" else context.level,
+        range_name=LIKELY_RANGE if ranged else None,
         reference=reference,
         zero_label=zero,
         better=_better(context),
@@ -1491,8 +1557,8 @@ def _forest(context: ChartContext) -> Drawn:
 
 def _bar_row(change: _Change, level: str, lucky: bool, *, dots: bool = False) -> BarRow:
     """A change as a bar, or as a dot (``dots``): a dot's row with no interval is an open mark, faded where the
-    descriptive rule finds it could be zero; a dot with an interval is faded by its luck alone, its interval saying how
-    sure it is where it holds none, so no row reads surer than one whose interval holds zero."""
+    descriptive rule finds it could be zero; a dot with an interval is never faded, its interval saying how sure it is,
+    so no row reads surer than one whose interval holds zero."""
     interval = change.interval if level else None
     texts = _row_texts(change, with_interval=interval is not None)
     return BarRow(
@@ -1504,7 +1570,7 @@ def _bar_row(change: _Change, level: str, lucky: bool, *, dots: bool = False) ->
         hi=interval[1] if interval is not None else None,
         color=change.color,
         strong=True if change.strong else None,
-        muted=True if change.strong is False and (change.luck is not None or not dots or interval is None) else None,
+        muted=True if change.strong is False and (not dots or interval is None) else None,
         note=_row_note(change),
         short_note=_short_note(change),
         tip=change.tip,
@@ -1547,14 +1613,14 @@ def _diverging(context: ChartContext) -> Drawn:
         if by in ("task", "aspect") and len({change.label for change in changes}) > 1:
             by_slice: dict[str, list[_Change]] = {}
             for change in changes:
-                arm_label = context.look.arm(change.id).label
+                arm_label = context.look.arm(change.id).name
                 by_slice.setdefault(change.label, []).append(_with_group(change, None, label=arm_label))
-            panels = [_Panel(title=name, tag=None, color=None, rows=rows) for name, rows in by_slice.items()]
+            panels = [_Panel(title=name, color=None, rows=rows) for name, rows in by_slice.items()]
         elif by == "arm" and len(by_arm) > 1:
             panels = [_arm_panel(context, arm, rows) for arm, rows in by_arm.items()]
         elif len(by_arm) > 1:
             changes = [
-                _with_group(change, context.look.arm(arm).label, label=change.label)
+                _with_group(change, context.look.arm(arm).name, label=change.label)
                 for arm, rows in by_arm.items()
                 for change in rows
             ]
@@ -1584,12 +1650,20 @@ def _diverging(context: ChartContext) -> Drawn:
         by_aspect: dict[str, list[_Change]] = {}
         for change in changes:
             by_aspect.setdefault(change.panel or "", []).append(change)
-        panels = [_Panel(title=name, tag=None, color=None, rows=rows) for name, rows in by_aspect.items()]
+        panels = [_Panel(title=name, color=None, rows=rows) for name, rows in by_aspect.items()]
     # Contrasts corrected together print the family's level in the head, as a forest of them does.
-    level = _family_level(context) if source in ("contrasts", "compare") else context.level
+    ranged = any(change.likely for change in changes)
+    level = (
+        LIKELY_RANGE_LEVEL
+        if ranged
+        else _family_level(context)
+        if source in ("contrasts", "compare")
+        else context.level
+    )
+    if not any(change.interval is not None for change in changes):
+        # A level nothing on the chart is drawn at heads nothing.
+        level = ""
     if dots:
-        if not any(change.interval is not None for change in changes):
-            level = ""
         if any(change.interval is None or not level for change in changes):
             notes = (*notes, OPEN_MARKS_NOTE)
     if centre == _NO_PREFERENCE:
@@ -1599,9 +1673,9 @@ def _diverging(context: ChartContext) -> Drawn:
     lucky = any(change.luck is not None for change in changes)
     if source != "human_pref":
         # A preference is a share of raters about even, no change two identical arms would show.
-        notes = (*notes, *_luck_captions(context, changes, drawn_level=bool(level)))
+        notes = (*notes, *_luck_captions(context, changes, reference, drawn_level=bool(level)))
     ends = list(_ends(changes, reference, intervals=bool(level)))
-    domain = context.spec.domain or centred_domain(ends, drawn, centre=centre)
+    domain = (None if ranged else context.spec.domain) or centred_domain(ends, drawn, centre=centre)
     read_at = drawn.unit if source in _COMPUTED else ""
     better = _better(context)
     if panels is not None:
@@ -1609,6 +1683,7 @@ def _diverging(context: ChartContext) -> Drawn:
             domain=(domain[0], domain[1]),
             fmt=drawn.fmt,
             level=level or None,
+            range_name=LIKELY_RANGE if ranged else None,
             reference=reference,
             zero_label=zero,
             better=better,
@@ -1617,7 +1692,6 @@ def _diverging(context: ChartContext) -> Drawn:
             panels=[
                 BarsPanel(
                     title=panel.title,
-                    tag=panel.tag,
                     color=panel.color,
                     rows=[_bar_row(change, level, lucky, dots=dots) for change in panel.rows],
                 )
@@ -1630,6 +1704,7 @@ def _diverging(context: ChartContext) -> Drawn:
             domain=(domain[0], domain[1]),
             fmt=drawn.fmt,
             level=level or None,
+            range_name=LIKELY_RANGE if ranged else None,
             reference=reference,
             zero_label=zero,
             better=better,

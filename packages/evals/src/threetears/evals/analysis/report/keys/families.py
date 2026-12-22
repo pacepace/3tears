@@ -260,7 +260,9 @@ _FAMILIES: tuple[_Family, ...] = (
         _Ids("<measure>", _contrasted),
         _Statistic(_CONTRAST_STATISTICS),
         what="a corrected contrast of an arm against the control on a measure or judged dimension; `luck` is how often "
-        "two identical arms would differ this much, and `verdict` what the delta comes to by it (`likely worse`); "
+        "two identical arms would differ this much, `verdict` what the delta comes to by it (`likely worse`), and `range` how big "
+        "the delta could be by the same reading, holding zero exactly where luck is over 10% (`interval` is the stricter "
+        "test's, which gates and margins are read on); "
         "`aa_delta` and `aa_luck` are how far two copies of one arm read apart on it, where one was run twice",
         resolve=_contrast,
         compares=lambda ri, values: _means_of(ri, values[1]),

@@ -64,6 +64,7 @@ from threetears.evals.analysis.report.keys.luck import gap_contrast
 from threetears.evals.analysis.report.keys.separation import pairing_contrast
 from threetears.evals.analysis.report.keys.settle import ASSUMED_SHARE, assumable, separation_wheres
 from threetears.evals.analysis.report_input import Contrast, ReportInput
+from threetears.evals.analysis.report_margins import higher_is_better
 from threetears.evals.kernel.errors import RefusedInput
 
 __all__ = ["COMPARE_PAGE", "ArmsComparison", "arms_compare"]
@@ -140,13 +141,14 @@ def place_name(report_input: ReportInput, where: str) -> CitedFigure | None:
 
 
 def better_direction(report_input: ReportInput, key: str) -> Literal["higher_is_better", "lower_is_better", "unstated"]:
-    """Which way a measure or judged dimension is better: a judged dimension higher; a measure as it states.
+    """Which way a measure or judged dimension is better, as every surface reads it
+    (:func:`~threetears.evals.analysis.report_margins.higher_is_better`).
 
     :param report_input: The frozen report input.
     :param key: The measure or judged dimension, by key.
     :return: The direction, or ``unstated``.
     """
-    higher = True if key in report_input.judged else report_input.measures[key].higher_is_better
+    higher = higher_is_better(report_input, key)
     return "unstated" if higher is None else "higher_is_better" if higher else "lower_is_better"
 
 

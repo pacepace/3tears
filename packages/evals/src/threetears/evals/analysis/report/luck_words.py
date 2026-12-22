@@ -15,11 +15,17 @@ import math
 import re
 from typing import Final, Literal
 
+from threetears.evals.analysis.stats import LUCK_EDGE
+from threetears.evals.kernel.numbers import spell_multiple
+
 __all__ = [
     "HOW_TO_READ_LUCK",
+    "LIKELY_RANGE",
+    "LIKELY_RANGE_LEVEL",
     "LUCK_HEADER",
     "LUCK_TAGS",
     "LUCK_UNKNOWN",
+    "LUCK_WITHHELD",
     "RETIRED_UNDECIDED",
     "SO_HEADER",
     "UNDECIDED",
@@ -37,10 +43,20 @@ LuckBand = Literal["clear", "likely", "chance"]
 
 #: Below this a difference is clear; up to and including :data:`_LIKELY`, likely; past it, it could easily be chance.
 _CLEAR: Final = 0.01
-_LIKELY: Final = 0.10
+_LIKELY: Final = LUCK_EDGE
+
+#: What a page calls how big a change could be, by the reading luck takes: it holds zero exactly where luck is past
+#: :data:`_LIKELY`, so the picture and the words beside it never disagree. A gate's interval is never called this.
+LIKELY_RANGE: Final = "likely range"
+
+#: The share of such ranges that hold the true change, where the change is one shift: said once beside the name.
+LIKELY_RANGE_LEVEL: Final = f"{round(100 * (1 - LUCK_EDGE))}%"
 
 #: From here up, chance does as much at least as often as not, so a direction is not worth naming.
 _NO_SIGN: Final = 0.50
+
+#: From here up a cost is said as a multiple of the control's; under it, as a percentage more or less.
+_TIMES_FROM: Final = 1.5
 
 #: From here up the figure is said as "almost always".
 _ALWAYS: Final = 0.95
@@ -53,6 +69,10 @@ LUCK_HEADER: Final = "Luck alone would do this"
 
 #: What a cell prints where the arms were not paired case by case, so there is no figure.
 LUCK_UNKNOWN: Final = "not measured"
+
+#: The same where they were paired and the figure is withheld, since identical arms run unequal numbers of times look
+#: different too often: said in full, because it is the run's design and the reader can mend it.
+LUCK_WITHHELD: Final = "not measured: the two ran different numbers of repeats"
 
 #: The head of the column that says what the change comes to, by its luck.
 SO_HEADER: Final = "So"
@@ -92,10 +112,9 @@ def luck_band(luck: float) -> LuckBand:
 
 
 def luck_share(luck: float) -> str:
-    """The figure as a percentage that never reads as another band than its own.
-
-    A share just under a band's edge would round onto it ("1%", clear), so one under 1% is cut to a tenth of a percent,
-    and one past 10% is rounded up.
+    """The figure as a percentage that never reads as another band, or beside another verdict, than its own: rounded,
+    then held under the edge its luck is under (``0.996%`` is ``0.9%``, clear; ``49.6%`` is ``49%``, still leaning one
+    way), since a reader sees the rounded figure beside the words the unrounded one chose.
 
     :param luck: The share, 0 to 1.
     :return: ``under 0.1%``, ``0.4%``, ``6%``, ``17%``.
@@ -104,10 +123,14 @@ def luck_share(luck: float) -> str:
     if percent < 0.1:
         return "under 0.1%"
     if luck < _CLEAR:
-        return f"{math.floor(percent * 10 + 1e-9) / 10:.1f}%"
-    if luck <= _LIKELY:
-        return f"{round(percent)}%"
-    return f"{max(math.floor(percent + 0.5), math.floor(100 * _LIKELY) + 1)}%"
+        return f"{min(math.floor(percent * 10 + 0.5), 9) / 10:.1f}%"
+    whole = math.floor(percent + 0.5)
+    if luck > _LIKELY:
+        whole = max(whole, round(100 * _LIKELY) + 1)
+    for edge in (_NO_SIGN, _ALWAYS):
+        if luck < edge:
+            whole = min(whole, round(100 * edge) - 1)
+    return f"{whole}%"
 
 
 def luck_said(luck: float) -> str:
@@ -119,7 +142,9 @@ def luck_said(luck: float) -> str:
     return "almost always" if luck >= _ALWAYS else f"{luck_share(luck)} of the time"
 
 
-def luck_verdict(luck: float, arm: str, *, better: bool | None, up: bool, spend: bool = False) -> str:
+def luck_verdict(
+    luck: float, arm: str, *, better: bool | None, up: bool, spend: bool = False, multiple: float | None = None
+) -> str:
     """What a gap comes to for one arm, in a cell: its direction, as strongly as its luck supports.
 
     :param luck: The share, 0 to 1.
@@ -128,11 +153,16 @@ def luck_verdict(luck: float, arm: str, *, better: bool | None, up: bool, spend:
     :param up: Whether the arm reads higher than the control, which says the direction where ``better`` is None.
     :param spend: Whether the measure is money spent, whose direction is said as what it is, ``costs more``: "worse" on
         a row of dollars reads as a judgment of the arm.
+    :param multiple: For money spent, the arm's cost over the control's, where both are held: a cost's verdict is how
+        much more it is, which every row of one arm would otherwise say alike.
     :return: ``1214 clearly worse``, ``1214 likely worse``, ``1214 maybe better``, or ``no sign of a difference``;
-        ``likely worse`` with no arm; ``1214 clearly costs more`` for money spent.
+        ``likely worse`` with no arm. For money spent, ``costs 2.6× as much (clear)``, ``costs 27% more (likely)``,
+        ``no clear difference``, or, with no multiple held, ``1214 clearly costs more``.
     """
     if luck >= _NO_SIGN:
         return "no sign of a difference"
+    if spend and multiple is not None:
+        return _spend_verdict(luck, multiple)
     if spend:
         way = "costs more" if up else "costs less"
     else:
@@ -141,11 +171,27 @@ def luck_verdict(luck: float, arm: str, *, better: bool | None, up: bool, spend:
     return f"{arm} {strength[luck_band(luck)]} {way}".lstrip()
 
 
+def _spend_verdict(luck: float, multiple: float) -> str:
+    """A cost's verdict by how many times the control's it is; past the "likely" band no size is worth naming."""
+    band = luck_band(luck)
+    if band == "chance":
+        return "no clear difference"
+    if multiple >= _TIMES_FROM:
+        said = f"costs {spell_multiple(multiple)}× as much"
+    else:
+        # A gap that rounds to nothing is still the gap its luck was read for.
+        percent = max(1, round(abs(multiple - 1.0) * 100.0))
+        said = f"costs {percent}% {'more' if multiple > 1.0 else 'less'}"
+    return f"{said} ({LUCK_TAGS[band]})"
+
+
 def luck_beside(said: str, luck: float) -> str:
-    """A verdict with its figure after it, where there is no column for the figure: a chart's row, a line of reasons.
+    """A verdict with its figure after it, where there is no column for the figure: a chart's row, a line of reasons. The
+    figure takes the place of a band's tag the verdict ends on, so one bracket says how sure it is.
 
     :param said: The verdict (:func:`luck_verdict`).
     :param luck: The share, 0 to 1.
-    :return: ``likely worse (luck 6%)``.
+    :return: ``likely worse (luck 6%)``; ``costs 27% more (luck 6%)`` for ``costs 27% more (likely)``.
     """
-    return f"{said} (luck {luck_share(luck)})"
+    tag, figure = f" ({LUCK_TAGS[luck_band(luck)]})", f" (luck {luck_share(luck)})"
+    return said.replace(tag, figure) if tag in said else said + figure

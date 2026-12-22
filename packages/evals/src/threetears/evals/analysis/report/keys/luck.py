@@ -20,15 +20,16 @@ from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
 from threetears.evals.analysis.report.luck_words import UNDECIDED_NO_LUCK, WITHIN_MARGIN, luck_verdict
 from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput
-from threetears.evals.analysis.report_margins import lead_aspect
+from threetears.evals.analysis.report_margins import higher_is_better, lead_aspect
 
 __all__ = [
     "ChangeLuck",
+    "arms_contrast",
     "change_luck",
+    "contrast_levels",
     "contrast_luck",
     "contrast_said",
     "gap_contrast",
-    "higher_is_better",
     "reading_luck",
     "reading_said",
 ]
@@ -43,6 +44,9 @@ class ChangeLuck:
     :ivar up: Whether the first arm reads higher.
     :ivar within: Whether the strict test showed the change within the measure's margin.
     :ivar spend: Whether the measure is money spent, whose change is said as costing more or less.
+    :ivar multiple: For money spent, the first arm's cost over the second's, where both are held.
+    :ivar range: How big the change could be by the same reading, low then high, from the first arm's side, in the
+        contrast's units (a reading's in points); None where the contrast holds none.
     """
 
     luck: float
@@ -50,21 +54,24 @@ class ChangeLuck:
     up: bool
     within: bool = False
     spend: bool = False
+    range: tuple[float, float] | None = None
+    multiple: float | None = None
 
     @property
     def said(self) -> str:
         """What the change comes to, the arm left to the row or the sentence: ``likely worse``."""
-        words = self.verdict()
-        return f"{words}, {WITHIN_MARGIN}" if self.within else words
+        return self.verdict()
 
     def verdict(self, arm: str = "") -> str:
-        """What the change comes to by its luck alone, naming the arm where one is given: ``1214 clearly costs more``.
-        Every cell and sentence that says a change by its luck reads it here, so one gap has one wording.
+        """What the change comes to, naming the arm where one is given: ``1214 clearly worse``, and that it is within the
+        margin wherever the strict test showed so, since a clear loss shown too small to matter is another finding than
+        a clear loss. Every cell and sentence that says a change by its luck reads it here, so one gap has one wording.
 
         :param arm: The arm, as the reader knows it; empty where the row or the sentence names it.
         :return: The words.
         """
-        return luck_verdict(self.luck, arm, better=self.better, up=self.up, spend=self.spend)
+        words = luck_verdict(self.luck, arm, better=self.better, up=self.up, spend=self.spend, multiple=self.multiple)
+        return f"{words}, {WITHIN_MARGIN}" if self.within else words
 
 
 #: The units a measure of money states its figures in.
@@ -75,26 +82,6 @@ def _is_spend(report_input: ReportInput, key: str, higher: bool | None) -> bool:
     """Whether a measure is money spent: its unit is dollars, and nothing says more of it is better (a saving)."""
     measure = report_input.measures.get(key)
     return measure is not None and measure.unit in _DOLLARS and higher is not True
-
-
-def higher_is_better(report_input: ReportInput, key: str, *, kind: str | None = None) -> bool | None:
-    """Which way a measure or judged dimension is better: the pass rate (a contrast of kind ``trial``) and a judged
-    dimension up, a measure as it declares, else as the one direction its criteria give; None where nothing says.
-
-    :param report_input: The report input.
-    :param key: The measure or judged dimension, by key.
-    :param kind: A contrast's kind, where the key is a contrast's; None otherwise.
-    :return: True where higher is better, False where lower is, None where the input does not say.
-    """
-    if kind == "trial":
-        return True
-    measure = report_input.measures.get(key)
-    if measure is not None and kind != "judged" and measure.higher_is_better is not None:
-        return measure.higher_is_better
-    if key in report_input.judged and (measure is None or kind == "judged"):
-        return True
-    directions = {criterion.direction for criterion in report_input.criteria if criterion.measure == key}
-    return directions.pop() == "higher_is_better" if len(directions) == 1 else None
 
 
 def contrast_luck(report_input: ReportInput, contrast: Contrast) -> ChangeLuck | None:
@@ -112,13 +99,71 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
     if contrast.luck is None:
         return None
     higher = higher_is_better(report_input, contrast.measure, kind=contrast.kind)
+    ends = contrast.luck_range
+    if ends is not None and change * float(contrast.delta or 0.0) < 0:
+        # The change is the contrast's read from the control's side.
+        ends = (-float(ends[1]), -float(ends[0]))
     return ChangeLuck(
         luck=float(contrast.luck),
         better=None if higher is None else (change > 0) == higher,
         up=change > 0,
         within=contrast.verdict == "equivalent",
         spend=_is_spend(report_input, contrast.measure, higher),
+        range=None if ends is None else (float(ends[0]), float(ends[1])),
     )
+
+
+def contrast_levels(contrast: Contrast) -> tuple[float, float] | None:
+    """The two levels a contrast's delta is the difference of, where they are not the means the measure states: the
+    control's and the arm's over the cases both ran, each case counted once. A surface that prints a contrast's delta or
+    verdict beside two levels prints these, since the measure's own means weigh every trial of every case an arm ran and
+    can differ from the delta, even in direction where the two arms' cases do not match.
+
+    :param contrast: The contrast.
+    :return: ``(the control's level, the arm's)``, in the measure's units; None where the measure's own means already
+        differ by the delta, or the levels are not held.
+    """
+    if contrast.delta_note != "paired_cases" or contrast.baseline is None or contrast.delta is None:
+        return None
+    return float(contrast.baseline), float(contrast.baseline) + float(contrast.delta)
+
+
+def arms_contrast(
+    report_input: ReportInput,
+    first: str,
+    second: str,
+    measure: str,
+    *,
+    aspect: str | None = None,
+    kind: str | None = None,
+) -> Contrast | None:
+    """The one contrast the input holds of two arms on a measure and aspect, corrected or exploratory, where one of them
+    is the control.
+
+    :param report_input: The report input.
+    :param first: One arm.
+    :param second: The other.
+    :param measure: The measure or judged dimension, by key.
+    :param aspect: The aspect it is read on; None or empty for the lead one, whose figures an arm's overall ones are.
+    :param kind: The contrast's kind (``trial``, ``judged``, ``measure``) where the caller knows it.
+    :return: The contrast; None where the input holds none, or several.
+    """
+    control = _control(report_input)
+    if control is None or first == second or control.id not in (first, second):
+        return None
+    candidate = first if second == control.id else second
+    # A contrast naming no aspect is read on the lead one, as an arm's overall figures are.
+    read_on = aspect or lead_aspect(report_input)
+    lead = read_on == lead_aspect(report_input)
+    held = [
+        contrast
+        for contrast in (*report_input.contrasts, *report_input.exploratory)
+        if (contrast.arm, contrast.measure) == (candidate, measure)
+        and kind in (None, contrast.kind)
+        and contrast.control in (None, control.id)
+        and (contrast.aspect == read_on or (lead and on_lead_aspect(report_input, contrast)))
+    ]
+    return held[0] if len(held) == 1 else None
 
 
 def gap_contrast(
@@ -131,8 +176,8 @@ def gap_contrast(
     aspect: str | None = None,
     kind: str | None = None,
 ) -> Contrast | None:
-    """The contrast of the gap a surface prints as the first arm's change from the second on a measure: one of the two
-    is the control and the input holds their contrast there, corrected or exploratory.
+    """The contrast of the gap a surface prints as the first arm's change from the second on a measure
+    (:func:`arms_contrast`).
 
     A surface may print the difference of two means where the contrast's delta is a mean over its paired cases, so the
     two can differ in a digit: it is still that gap. It is not where the two run opposite ways, or where one of them is
@@ -147,25 +192,11 @@ def gap_contrast(
     :param kind: The contrast's kind (``trial``, ``judged``, ``measure``) where the surface knows it.
     :return: The contrast; None where the input holds none of the gap.
     """
-    control = _control(report_input)
-    if control is None or first == second or control.id not in (first, second):
+    contrast = arms_contrast(report_input, first, second, measure, aspect=aspect, kind=kind)
+    if contrast is None or contrast.delta is None:
         return None
-    candidate, turned = (first, 1.0) if second == control.id else (second, -1.0)
-    # A contrast naming no aspect is read on the lead one, as an arm's overall figures are.
-    read_on = aspect or lead_aspect(report_input)
-    lead = read_on == lead_aspect(report_input)
-    held = [
-        contrast
-        for contrast in (*report_input.contrasts, *report_input.exploratory)
-        if (contrast.arm, contrast.measure) == (candidate, measure)
-        and kind in (None, contrast.kind)
-        and contrast.control in (None, control.id)
-        and (contrast.aspect == read_on or (lead and on_lead_aspect(report_input, contrast)))
-    ]
-    if len(held) != 1 or held[0].delta is None:
-        return None
-    delta = float(held[0].delta) * turned
-    return held[0] if delta * change > 0 or delta == change == 0 else None
+    delta = float(contrast.delta) * (1.0 if contrast.arm == first else -1.0)
+    return contrast if delta * change > 0 or delta == change == 0 else None
 
 
 def change_luck(
@@ -216,7 +247,11 @@ def reading_luck(report_input: ReportInput, aspect: str, reading: Reading) -> Ch
     luck = change_luck(
         report_input, reading.arm, control.id, TRIAL_PASS_NAME, float(reading.change), aspect=aspect, kind="trial"
     )
-    return replace(luck, within=reading.reading == "within_margin") if luck is not None else None
+    if luck is None:
+        return None
+    # A reading is in points, where its contrast is a share.
+    points = None if luck.range is None else (luck.range[0] * 100.0, luck.range[1] * 100.0)
+    return replace(luck, within=reading.reading == "within_margin", range=points)
 
 
 def reading_said(report_input: ReportInput, aspect: str, reading: Reading) -> str:

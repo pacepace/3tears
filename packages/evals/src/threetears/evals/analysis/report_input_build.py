@@ -126,7 +126,7 @@ from threetears.evals.analysis.report_input import (
     Stratum,
     Unanswered,
 )
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, contrast_samples, luck_p
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, contrast_samples, luck_misled, luck_p, luck_range
 from threetears.evals.analysis.style import (
     check_held,
     declared_arm_names,
@@ -278,11 +278,14 @@ class _Builder:
         primary = self.primary_judged(judged)
         strata = self.strata()
         shown = self.examples(primary, strata, examples, per_slice=per_slice, excerpt=excerpt, inputs=counted)
+        measures = self.measures()
+        figures: dict[str, Mapping[str, Measure | Judged]] = {"measure": measures, "judged": judged}
+        contrasts = [_level_noted(contrast, figures) for contrast in self.contrasts(counted=counted)]
         tallies: dict[str, object] = (
             {
                 "failed_trials": self.failed_trials(),
                 "case_overlap": self.case_overlap(),
-                "exploratory": self.exploratory(),
+                "exploratory": [_level_noted(contrast, figures) for contrast in self.exploratory()],
                 "cost_sources": self.cost_sources(),
             }
             if counted
@@ -299,10 +302,10 @@ class _Builder:
                 "guardrails": self.guardrails(),
                 "criteria": self.criteria(),
                 "scoreboard": self.scoreboard(self.lead),
-                "measures": self.measures(),
+                "measures": measures,
                 "judged": judged,
                 "primary_judged": primary,
-                "contrasts": self.contrasts(counted=counted),
+                "contrasts": contrasts,
                 "contrast_families": self.families(),
                 "strata": strata,
                 "examples": shown,
@@ -1024,7 +1027,7 @@ class _Builder:
             # snapshot of unchanged evidence. A page rewords it.
             reason=comparison.untested_reason or comparison.not_separated_reason,
             **_analyst_only(ANALYST_CONTRAST_FIELDS, counted, partial(_test_counts, comparison)),
-            luck=_luck(aspect, comparison) if counted else None,
+            **(_luck(aspect, comparison) if counted else {}),
             aa=aa,
             state=_set_aside_by(aa, comparison),
         )
@@ -1291,27 +1294,58 @@ def _analyst_only(declared: frozenset[str], counted: bool, fields: Callable[[], 
     return filled
 
 
-def _luck(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
-    """How often luck alone would give the comparison's gap (:func:`luck_p`), from its per-case values.
+def _level_noted(contrast: Contrast, figures: Mapping[str, Mapping[str, Measure | Judged]]) -> Contrast:
+    """A contrast marked where its delta is not the difference of the two means its measure states (``delta_note``):
+    the delta is over the cases both arms ran, each counted once, and a mean over every trial of every case."""
+    table = figures.get(contrast.kind or "", {}).get(contrast.measure)
+    if table is None or contrast.baseline is None or contrast.delta is None or contrast.control is None:
+        return contrast
+    # An aspect with no figures of its own under `by_aspect` is the lead one, which `per_arm` holds.
+    held = table.by_aspect.get(contrast.aspect or "", table.per_arm)
+    arm, control = held.get(contrast.arm), held.get(contrast.control)
+    if arm is None or control is None or arm.mean is None or control.mean is None:
+        return contrast
+    apart = float(arm.mean) - float(control.mean) - float(contrast.delta)
+    if abs(apart) <= 1e-9 * max(abs(float(arm.mean)), abs(float(control.mean))):
+        return contrast
+    return contrast.model_copy(update={"delta_note": "paired_cases"})
+
+
+def _luck(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> dict[str, Any]:
+    """What a contrast holds of luck (:func:`_luck_read`), from its per-case values.
 
     A comparison carries them where its reading declares a range. Cost declares none, and its values are the floor
-    contrast's on the same arm: the one other place the bundle holds a comparison case by case.
+    contrast's on the same arm: the one other place the bundle holds a comparison case by case. How many trials each
+    value averages is the pass rate's own count of them, which every arm holds: every trial of the arm on the case.
     """
-    held, test = comparison.case_values, comparison.test
-    if held is None:
-        floor = next(
-            (
-                one
-                for one in aspect.floor_contrasts
-                if (one.reading, one.name) == (comparison.reading, comparison.name)
-                and one.contrast.variant_key == comparison.contrast.variant_key
-            ),
-            None,
-        )
-        if floor is None:
-            return None
-        held, test = floor.case_values, floor.test
-    return luck_p(*held, paired=test == "paired")
+    floors = [one for one in aspect.floor_contrasts if one.contrast.variant_key == comparison.contrast.variant_key]
+    trials = next((one.case_trials for one in floors if one.case_trials is not None and one.test == "paired"), None)
+    if comparison.case_values is not None:
+        return _luck_read(comparison.case_values if comparison.test == "paired" else None, trials)
+    same = (one for one in floors if (one.reading, one.name) == (comparison.reading, comparison.name))
+    floor = next(same, None)
+    return _luck_read(floor.case_values if floor is not None and floor.test == "paired" else None, trials)
+
+
+def _luck_read(
+    sample: tuple[Sequence[float], Sequence[float]] | None, observations: tuple[Sequence[int], Sequence[int]] | None
+) -> dict[str, Any]:
+    """How often luck alone would give a paired gap (:func:`luck_p`), how big the gap could be (:func:`luck_range`), and
+    the control's mean over the cases both read, as a contrast holds them; or why the first two are withheld.
+
+    :param sample: The control's and the arm's per-case values, aligned; None where the arms were not paired, or the
+        values are not held.
+    :param observations: How many trials each value averages, on each side; None where not recorded, which withholds
+        nothing.
+    :return: The contrast's fields, empty for no sample.
+    """
+    if sample is None or not sample[0]:
+        return {}
+    control, arm = sample
+    base = {"baseline": math.fsum(control) / len(control), "baseline_n_cases": len(control)}
+    if observations is not None and luck_misled(*observations):
+        return {**base, "luck_withheld": "repeats"}
+    return {**base, "luck": luck_p(control, arm, paired=True), "luck_range": luck_range(control, arm, paired=True)}
 
 
 def _cost_parts(arm: ArmCostSources, control: ArmCostSources | None) -> CostSources:
@@ -1404,6 +1438,7 @@ def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str
 
     return {
         "instrument": measure.instrument,
+        "higher_is_better": measure.higher_is_better,
         "lost": by_arm(lambda held: held.n_claim_lost),
         "resolved": {
             arm(held.variant_key): held.resolved_mean for held in measure.arms if held.resolved_mean is not None
@@ -1424,6 +1459,7 @@ def _unit_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str,
     each where any arm has one."""
     return {
         "unit_dim": measure.unit_dim,
+        "higher_is_better": measure.higher_is_better,
         "units": _counted_by_arm(measure, arm, lambda held: held.n_units),
         "lost": _counted_by_arm(measure, arm, lambda held: held.n_unit_lost),
     }

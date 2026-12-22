@@ -25,7 +25,13 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     on_lead_aspect,
 )
 from threetears.evals.analysis.report_input import Contrast, Criterion, ReportInput, Stat
-from threetears.evals.analysis.report_margins import aspect_board, aspect_of, criterion_figures, criterion_other_aspect
+from threetears.evals.analysis.report_margins import (
+    aspect_board,
+    aspect_of,
+    criterion_figures,
+    criterion_other_aspect,
+    higher_is_better,
+)
 from threetears.evals.analysis.separation import (
     POWER,
     NoSpread,
@@ -790,10 +796,8 @@ def _settle_criterion_figure(report_input: ReportInput, values: tuple[str, ...],
 
 
 def _directed(report_input: ReportInput, key: str) -> bool | None:
-    """Which way a measure or judged dimension is better: a judged dimension higher; None where a measure states none."""
-    if key in report_input.judged:
-        return True
-    return report_input.measures[key].higher_is_better
+    """Which way a measure or judged dimension is better; None where nothing says."""
+    return higher_is_better(report_input, key)
 
 
 def _settle_hypothetical_figure(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:

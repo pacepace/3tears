@@ -377,7 +377,6 @@ def _heatmap(context: ChartContext) -> Drawn:
                 HeatmapPanel(
                     title=matrix.title,
                     subtitle=matrix.subtitle,
-                    tag=context.look.arm(matrix.arm).tag if matrix.arm in context.look.arms else None,
                     color=context.look.arm(matrix.arm).token if matrix.arm in context.look.arms else None,
                     columns=[ChartColumn(label=label) for label in matrix.columns],
                     rows=_heat_rows(matrix),
@@ -590,7 +589,6 @@ def _confusion(context: ChartContext) -> Drawn:
             ConfusionPanel(
                 title=look.name if look is not None else _axis_name(context, axis),
                 subtitle=_axis_name(context, axis) if look is not None else None,
-                tag=look.tag if look is not None else None,
                 color=look.token if look is not None else None,
                 labels=_label_names(context, axis, table.labels),
                 matrix=matrix,

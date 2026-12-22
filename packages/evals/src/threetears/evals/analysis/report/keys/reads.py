@@ -310,6 +310,9 @@ _CONTRAST_STATISTICS = (
     "verdict",
     "p_adjusted",
     "luck",
+    "range",
+    "range_low",
+    "range_high",
     "level",
     "materiality",
     "reason",
@@ -349,6 +352,13 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
         if statistic == "aa_delta":
             return _number(path, contrast.aa.delta, apart, scale, unit=unit, change=True)
         return replace(_number(path, contrast.aa.luck, "how often luck alone would give that", "share"), luck=True)
+    if statistic == "range":
+        return _interval(path, contrast.luck_range, "how big the delta could be", scale, unit=unit, change=True)
+    if statistic in ("range_low", "range_high"):
+        end = _end(path, contrast.luck_range, statistic.removeprefix("range_"), "the likely range")
+        return _number(
+            path, end, f"the likely range's {statistic.removeprefix('range_')} end", scale, unit=unit, change=True
+        )
     if statistic == "level":
         return _text(path, contrast.level, "the interval's level")
     if statistic in ("n_cases", "control_n_cases"):
