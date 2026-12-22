@@ -619,14 +619,20 @@ def _apart(arm: str, measure: str, delta: float, luck: float | None, aspect: str
 
 
 def _unsaid(*contrasts: dict[str, Any], doc_change: Callable[[dict[str, Any]], None] | None = None) -> list[EditorFact]:
-    """The fact on Kairo's document recommending 1017, over the planted contrasts and a second aspect."""
+    """The fact on Kairo's document recommending and comparing 1017 alone, over the planted contrasts and a second
+    aspect."""
+
+    def compared(doc: dict[str, Any]) -> None:
+        doc["compare"]["arms"] = ["1017"]
+        if doc_change is not None:
+            doc_change(doc)
 
     def planted(data: dict[str, Any]) -> None:
         data["exploratory"] = list(contrasts)
         data["aspects"].append({"id": _OTHER, "asked": False, "readings": []})
 
     return _of(
-        _facts(_STORED_KAIRO, recommends=["1017"], doc_change=doc_change, input_change=planted),
+        _facts(_STORED_KAIRO, recommends=["1017"], doc_change=compared, input_change=planted),
         _UNSAID,
     )
 

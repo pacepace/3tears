@@ -180,7 +180,7 @@ def _draft(report_input: ReportInput, words: str = "") -> ReportDoc:
             "confidence": {
                 "form": "low",
                 "caveats": [
-                    {"id": caveat.id, "material_if": "It would move the call were one made."}
+                    {"id": caveat.id, "material_if": "it moves the call, were one made"}
                     for caveat in every_caveat(report_input)
                 ],
             },
@@ -236,7 +236,7 @@ def _doc_page_surfaces(page: DocPage) -> dict[str, list[str]]:
     assert drawn is not None
     return {
         "prose": [above_appendix_text(page)],
-        "options": _cells(page.options, "option"),
+        "options": _cells(page.full_results[0], "option"),
         "arms key": _cells(page.arms_key.table, "arm"),
         "chart": list(_labels(drawn[1])),
     }

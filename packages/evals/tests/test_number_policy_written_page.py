@@ -47,9 +47,7 @@ def _row(*cells: str) -> str:
 def test_the_options_table_s_pass_rate_reads_at_its_measure_s_precision_with_its_counts() -> None:
     """Options table, pass rate: ``85.3% (765 of 897)``: its narrowest interval is 7 points wide, which reads to two
     significant figures at a tenth (owner ruling, 2026-11-14; it read ``85%`` under the half-width's first figure)."""
-    assert _row(
-        "P · September", "Control (recommended)", "deepseek/deepseek-v4.1-flash", "85.3% (765 of 897)", "$1.89"
-    ) in (_lines())
+    assert _row("P · September", "Control (recommended)", "85.3% (765 of 897)", "$1.89") in _lines()
 
 
 def test_the_change_chart_s_head_reads_the_pass_rate_at_its_measure_s_precision() -> None:

@@ -682,7 +682,7 @@ def build(
         # The page's name is the campaign's: what it compares is the masthead's, so the name never stacks.
         title=report_input.meta.campaign,
         masthead=_masthead(reader),
-        headline=reader.written(doc.headline, "headline").removesuffix("."),
+        headline=reader.written(doc.headline, "headline"),
         lede=reader.written(doc.lede, "lede") if doc.lede is not None else "",
         flag=reader.written(doc.flag, "flag") if doc.flag is not None else "",
         compare=compare_table(report_input, doc.compare, look, forms=forms) if doc.compare is not None else None,

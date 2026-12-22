@@ -13,3 +13,5 @@ The fifth prototype: `write_report` run live through `analyst_cli.py write` on `
 | r3-without-its-configs | stored | $10 | $4.32 | 42 | 3/3 |
 
 The seven reports cost $29.80. 2 end `stored_with_findings`: a blocking finding was still open with both revisions used, so each is stored and served as a draft.
+
+**Shortened to page one's caps, 2026-12-22.** Report documents are held to a short page one (a headline of 90 characters as printed, at most four entries, one-clause conditions, `compare`). These documents were written before it, so each `doc.json`, the `doc` in each `record.json` and every submission in each `turns.jsonl` was cut by rule at its own sentence and clause ends, its cut sentences moved into the first claim's text, and `compare` and `also_tested` filled from the snapshot. The retired undecided phrases were replaced one for one. No figure, block, caveat, ending or cost moved, and a draft that was sent back for a fault still holds it. The words are no longer verbatim what a model wrote: read them for shape, not for style.

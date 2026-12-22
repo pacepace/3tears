@@ -519,7 +519,7 @@ def test_a_stored_two_arm_document_s_turned_table_heads_each_row_and_links_its_c
     # (scope="row"), so the check's links its Checks entry as a column header naming it does (0.94.0 linked none: the
     # label was a <td>, and the Checks list had no link to it on the stored page).
     body, page = _written("html")
-    assert page.doc_page is not None and len(page.doc_page.options.rows) == 2, "the control: two arms"
+    assert page.doc_page is not None and len(page.doc_page.full_results[0].rows) == 2, "the control: two arms"
     table = _laid_out_table(body, "arms_by_measure")
     assert '<th scope="col">Measure</th>' in table, "the control: the table is turned, a figure per row"
     rows = re.findall(r"<tr>(.*?)</tr>", table.split("<tbody>", 1)[1])

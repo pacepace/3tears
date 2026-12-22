@@ -34,6 +34,7 @@ from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.doc_page.store import doc_verdicts_and_page
 from threetears.evals.analysis.report.doc_page.text import doc_page_text
 from threetears.evals.analysis.report.doc_page.words import (
+    CAVEAT_LABELS,
     DEGRADED_BLOCK,
     DEGRADED_PAGE,
     DEGRADED_TABLE,
@@ -138,7 +139,7 @@ def test_a_block_that_draws_in_no_form_keeps_its_caption_alone() -> None:
 
 def test_a_caveat_checked_where_code_proves_nothing_prints_a_dash() -> None:
     page = _read(_checked_unproved)
-    (line,) = [line for line in page.confidence.caveats if line.label == "The judge is not calibrated"]
+    (line,) = [line for line in page.confidence.rest if line.label == CAVEAT_LABELS["judge_uncalibrated"]]
 
     assert (line.checked, line.text) == (True, UNRESOLVED)
     assert page.degraded == DEGRADED_PAGE
@@ -147,8 +148,8 @@ def test_a_caveat_checked_where_code_proves_nothing_prints_a_dash() -> None:
 def test_a_recommended_arm_the_input_lacks_marks_no_row_and_the_page_one_note() -> None:
     page = _read(_recommends_gone)
 
-    assert page.recommended_rows == []
-    assert all(row["role"].flag is None for row in page.options.rows)
+    options = page.full_results[0]
+    assert options.name == "options" and all(row["role"].flag is None for row in options.rows)
     assert page.degraded == DEGRADED_PAGE
 
 

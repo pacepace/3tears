@@ -57,7 +57,7 @@
   "claims": [
     {
       "id": "c1",
-      "text": "Only {arm:brisk-s.few} passes all {count.gates|words} gates; each of the other configurations fails at least one.",
+      "text": "Only {arm:brisk-s.few} passes all {count.gates|words} gates; each of the other configurations fails at least one. The pick clears overall accuracy by only {criteria.overall.brisk-s.few.gap|abs|pts} points, more than noise explains; if other traffic puts it under, no configuration is inside every gate. {arm:nano-xs.few} would cut cost sharply (the pick costs {cost.gap.brisk-s.few.nano-xs.few.multiple|int} as much) but misses the cell floor on complex news, and more cases won't move it: its interval sits wholly under the line. {arm:brisk-s.rubric} and every Atlas-M configuration run past the latency budget, the closest at {criteria.p95.atlas-m.zero.value}. Brisk-S and Nano-XS zero-shot, and Nano-XS with the rubric, miss overall accuracy. Neither sampling noise nor being picked as the best of {n_candidates|words} is likely to take that back; the open risk is fresh traffic that differs from this set. Complex news is the weakest cell for every configuration; the pick's clearance there is settled, since a two-sided read needs {settle.criteria.cell_floor.brisk-s.few.cells.complex.news.cases_needed_two_sided|int} cases and the cell holds {spread.brisk-s.few.accuracy.cells.complex.news.n|int}. Second, complex news examples for Nano-XS few-shot, re-run in full: if that cell clears the floor and overall accuracy holds, the cheaper and faster configuration takes the call.",
       "weight": "lead",
       "evidence": [
         {

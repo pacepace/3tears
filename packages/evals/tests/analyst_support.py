@@ -669,17 +669,21 @@ def _plain_draft(held: ReportInput) -> dict[str, Any] | None:
     if not blocks:
         return None
     first = blocks[0]
+    control = next((arm.id for arm in held.arms if arm.role == "control"), None)
+    contrast = next(iter([*held.contrasts, *held.exploratory]), None) if control is not None else None
+    left = [arm.id for arm in held.arms if contrast is not None and arm.id not in (control, contrast.arm)]
     return {
         "schema": "report-doc/1",
         "story": "status",
         "headline": "The evidence supports no call yet.",
         "lede": "Each block below shows what the campaign read.",
+        "compare": {"arms": [contrast.arm], "measures": [contrast.measure]} if contrast is not None else None,
+        "also_tested": "The other arms were also tested, and the tables below hold each." if left else None,
         "recommends": [],
         "confidence": {
             "form": "low",
             "caveats": [
-                {"id": caveat.id, "material_if": "It would move the call were one made."}
-                for caveat in every_caveat(held)
+                {"id": caveat.id, "material_if": "it moves the call, were one made"} for caveat in every_caveat(held)
             ],
         },
         "decision": [{"slot": "what_is_tangled", "text": "No arm stands apart on what was read."}],

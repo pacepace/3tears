@@ -83,7 +83,7 @@
   "claims": [
     {
       "id": "cost",
-      "text": "Both candidates cost more per reply than {arm:September}, and each gap is clear of zero.",
+      "text": "Both candidates cost more per reply than {arm:September}, and each gap is clear of zero. Only a candidate that cost no more than {arm:September} could change the call; cost is measured, so the late and uncalibrated character judge cannot reverse it. The prior finding that {arm:qwen3.8-flash} lowers production cost is contradicted here: it costs {cost.uplift.qwen3.8-flash} more. Its worst plausible drop, {weakest.value} points, is the figure nearest the margin. Find out why {arm:qwen3.8-flash} now costs more than the control before any further round on it; a candidate cheaper than {arm:September} is the only thing that would reopen the call.",
       "weight": "lead",
       "evidence": [
         {

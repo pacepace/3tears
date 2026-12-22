@@ -410,7 +410,7 @@ class ReportDoc(_Doc):
         min_length=1,
         max_length=240,
         description=f"The call and its one reason, at most {HEADLINE_CHARS} characters as printed: `Keep v1: v2 costs "
-        "twice as much for no clear gain`. Figures by key.",
+        "twice as much for no clear gain`, with no full stop. Figures by key.",
     )
     lede: ModelProse | None = Field(
         default=None,

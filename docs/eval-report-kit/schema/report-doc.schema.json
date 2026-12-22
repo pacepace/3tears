@@ -537,7 +537,7 @@
       "type": "string"
     },
     "headline": {
-      "description": "The call and its one reason, at most 90 characters as printed: `Keep v1: v2 costs twice as much for no clear gain`. Figures by key.",
+      "description": "The call and its one reason, at most 90 characters as printed: `Keep v1: v2 costs twice as much for no clear gain`, with no full stop. Figures by key.",
       "maxLength": 240,
       "minLength": 1,
       "title": "Headline",

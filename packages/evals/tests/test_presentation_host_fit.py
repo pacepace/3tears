@@ -912,7 +912,8 @@ def test_a_masthead_count_of_one_reads_singular() -> None:
         assert not re.search(r"\b1 (candidates|repeats|cases|tasks|arms|aspects)\b", _doc_page(each).masthead.counts)
 
 
-def test_the_card_grid_lets_its_last_row_fill_so_no_cell_is_left_empty() -> None:
+def test_a_reference_page_s_card_grid_lets_its_last_row_fill_and_a_written_page_draws_no_cards() -> None:
+    """The kit's cards are the hand-laid reference pages': a report document's entries are lines, one under another."""
     rules = _rules(_style(_served()["doc"]))
     (grid,) = [rule for rule in rules if rule.selector == ".decision"]
     (card,) = [rule for rule in rules if rule.selector == ".decision>div"]
@@ -920,7 +921,8 @@ def test_the_card_grid_lets_its_last_row_fill_so_no_cell_is_left_empty() -> None
     assert "grid-template-columns" not in grid.declarations(), "a grid leaves an empty cell beside a short last row"
     grow, _shrink, basis = card.declarations()["flex"].split()
     assert float(grow) > 0 and basis.endswith("rem"), "each card grows to fill its row"
-    assert '<div class="decision" data-part="decision">' in _served()["doc"]
+    assert '<div class="points" data-part="decision">' in _served()["doc"]
+    assert 'class="decision"' not in _served()["doc"]
 
 
 def test_a_written_report_s_evidence_record_lays_its_tables_out_as_the_campaign_page_does() -> None:

@@ -57,7 +57,7 @@
   "claims": [
     {
       "id": "c1",
-      "text": "Of {n_candidates|words} configurations, {count.passing.pass_rate|words} reach the gate. {arm:brisk-s.low.r1} is the cheapest of them at {cost_per_1k.brisk-s.low.r1|usd_per_1k}.",
+      "text": "Of {n_candidates|words} configurations, {count.passing.pass_rate|words} reach the gate. {arm:brisk-s.low.r1} is the cheapest of them at {cost_per_1k.brisk-s.low.r1|usd_per_1k}. {arm:brisk-s.high.r1} clears with room for {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap|abs|usd_whole} more a month. Atlas-M passes only with low or high reasoning, and its cheapest passing configuration, {arm:atlas-m.low.r1}, costs {cost_per_1k.atlas-m.low.r1|usd_per_1k}; where it passes, its pass rate is not clear from Brisk-S at the same settings. If the gate must hold beyond noise, ship {arm:brisk-s.high.r1} instead; it buys clearance of the line, not a measured gain over the pick. Multi-hop questions ({task.multihop.brisk-s.low.r1.pass_rate.mean}) and ambiguous entities ({task.disamb.brisk-s.low.r1.pass_rate.mean}) are the pick's weak tasks; the gate reads overall, so it does not see them. The gate's owner says whether the gate must hold beyond noise or on the point estimate: that alone chooses between the two Brisk-S configurations.",
       "weight": "lead",
       "evidence": [
         {

@@ -8,9 +8,19 @@
   "doc": {
     "schema": "report-doc/1",
     "story": "decision",
-    "headline": "Keep {arm:September}, the control: as served in this run, {arm:qwen3.8-flash} and {arm:1017} each cost more per reply, and neither holds Kairo in character any better.",
-    "lede": "As served in this run, with no provider recorded, production cost rises by {contrast.qwen3.8-flash.production_replicating_cost.delta|abs|usd_per_1k} and {contrast.1017.production_replicating_cost.delta|abs|usd_per_1k}, both clear of zero after correction. Only a candidate cheaper than the control on production routing would reopen the question.",
+    "headline": "Keep {arm:September}, the control: as served in this run",
+    "lede": "As served in this run, with no provider recorded, production cost rises by {contrast.qwen3.8-flash.production_replicating_cost.delta|abs|usd_per_1k} and {contrast.1017.production_replicating_cost.delta|abs|usd_per_1k}, both clear of zero after correction.",
     "flag": "Costs are as served in this run: no arm records the provider that served it, and an earlier finding says qwen3.8-flash costs less than the control.",
+    "compare": {
+      "arms": [
+        "qwen3.8-flash",
+        "1017"
+      ],
+      "measures": [
+        "passed"
+      ]
+    },
+    "also_tested": null,
     "recommends": [
       "September"
     ],
@@ -20,31 +30,31 @@
         {
           "id": "analyst:provider_routing",
           "label": "No arm records the provider that served it",
-          "material_if": "Only if, on the routing production would use, a candidate cost less than the control's {measure.production_replicating_cost.September.mean|usd_per_1k}. Until a re-pricing shows that, keeping the control holds; and even then the call would become a trade, not a switch, because after correction {arm:qwen3.8-flash} passes {contrast.qwen3.8-flash.passed.delta|abs|pts} points fewer trials and {arm:1017} holds character {contrast.1017.persona.holds_character.delta|abs|pts} points less often.",
+          "material_if": "Only if, on the routing production would use, a candidate cost less than the control's {measure.production_replicating_cost.September.mean|usd_per_1k}",
           "checked": null
         },
         {
           "id": "judge_uncalibrated",
           "label": null,
-          "material_if": "Only if a candidate also proved cheaper on production routing: then whether its character loss is real would decide the call. In this run the cost order, not the judge, decides it; a judge that misread a candidate's style could shrink or erase its character loss, but would not make it cheaper.",
+          "material_if": "a candidate also proved cheaper on production routing: then whether its character loss is real would decide the call",
           "checked": null
         },
         {
           "id": "late:aspect",
           "label": null,
-          "material_if": "Only if a different aspect should have been asked before the run. The cost order that decides the call holds whatever aspect is read.",
+          "material_if": "a different aspect should have been asked before the run",
           "checked": null
         },
         {
           "id": "late:control",
           "label": null,
-          "material_if": "Only if another arm should have been the control. {arm:September} is the least costly of the {count.arms|words} arms as served either way.",
+          "material_if": "another arm should have been the control",
           "checked": null
         },
         {
           "id": "confound:model",
           "label": null,
-          "material_if": "Only if something besides the served model moved between arms. Two things did or may have: {arm:1017}'s reasoning share, carried beside its claims, and the provider, unrecorded for every arm and carried above.",
+          "material_if": "something besides the served model moved between arms",
           "checked": null
         },
         {
@@ -64,25 +74,29 @@
     "decision": [
       {
         "slot": "recommendation",
-        "text": "Keep {arm:September} on all traffic. As served in this run it is the least costly arm, at {measure.production_replicating_cost.September.mean|usd_per_1k}, and neither candidate shows a gain in character to set against its higher cost."
+        "title": null,
+        "text": "Keep {arm:September} on all traffic."
       },
       {
         "slot": "why_not",
-        "text": "{arm:qwen3.8-flash} costs {contrast.qwen3.8-flash.production_replicating_cost.delta|abs|usd_per_1k} more as served and passes fewer trials, down {contrast.qwen3.8-flash.passed.delta|abs|pts} points ({contrast.qwen3.8-flash.passed.interval|interval} after correction). {arm:1017} costs {contrast.1017.production_replicating_cost.delta|abs|usd_per_1k} more as served and holds character less often, down {contrast.1017.persona.holds_character.delta|abs|pts} points after correction, though part of that may come from how much it reasoned; on pass rate the evidence cannot tell it and the control apart."
+        "title": null,
+        "text": "{arm:qwen3.8-flash} costs {contrast.qwen3.8-flash.production_replicating_cost.delta|abs|usd_per_1k} more as served and passes fewer trials, down {contrast.qwen3.8-flash.passed.delta|abs|pts} points ({contrast.qwen3.8-flash.passed.interval|interval} after correction)."
       },
       {
         "slot": "watch",
-        "text": "The weakest margin is {weakest.arm}'s on {weakest.criterion}: at the far end of {weakest.interval}, its pass-rate drop reaches {weakest.value|abs|pts} points, {weakest.margin|int} points inside the line. It bears on a rejected option, not on the call. A prior insight held that qwen3.8-flash lowers production costs; here, as served, it costs more. No arm names its provider, so whether that is the model or this run's routing is unknown: it is the risk the call carries."
+        "title": null,
+        "text": "The weakest margin is {weakest.arm}'s on {weakest.criterion}: at the far end of {weakest.interval}."
       },
       {
         "slot": "next",
-        "text": "Price both candidates on the provider routing production would use. If neither falls below the control's cost, the call stands; if one does, its character loss becomes a trade to price."
+        "title": null,
+        "text": "Price both candidates on the provider routing production would use."
       }
     ],
     "claims": [
       {
         "id": "c-cost",
-        "text": "As served in this run, both candidates cost more per reply than the control, and the paired intervals exclude zero for each: {contrast.qwen3.8-flash.production_replicating_cost.delta|abs|usd_per_1k} more for {arm:qwen3.8-flash}, {contrast.1017.production_replicating_cost.delta|abs|usd_per_1k} more for {arm:1017}. {arm:1017} spent a smaller share of its output reasoning ({reasoning_ratio.1017|pct} against the control's {reasoning_ratio.September|pct}), so its comparison is not at equal reasoning; matching the control's share would more likely widen its cost gap than close it.",
+        "text": "As served in this run, both candidates cost more per reply than the control. The paired intervals exclude zero for each: {contrast.qwen3.8-flash.production_replicating_cost.delta|abs|usd_per_1k} more for {arm:qwen3.8-flash}, {contrast.1017.production_replicating_cost.delta|abs|usd_per_1k} more for {arm:1017}. {arm:1017} spent a smaller share of its output reasoning ({reasoning_ratio.1017|pct} against the control's {reasoning_ratio.September|pct}), so its comparison is not at equal reasoning; matching the control's share would more likely widen its cost gap than close it. Only a candidate cheaper than the control on production routing would reopen the question. As served in this run it is the least costly arm, at {measure.production_replicating_cost.September.mean|usd_per_1k}, and neither candidate shows a gain in character to set against its higher cost. {arm:1017} costs {contrast.1017.production_replicating_cost.delta|abs|usd_per_1k} more as served and holds character less often, down {contrast.1017.persona.holds_character.delta|abs|pts} points after correction, though part of that may come from how much it reasoned; on pass rate no clear difference shows between it and the control. The weakest margin is {weakest.arm}'s on {weakest.criterion}: at the far end of {weakest.interval}, its pass-rate drop reaches {weakest.value|abs|pts} points, {weakest.margin|int} points inside the line. It bears on a rejected option, not on the call. A prior insight held that qwen3.8-flash lowers production costs; here, as served, it costs more. No arm names its provider, so whether that is the model or this run's routing is unknown: it is the risk the call carries. If neither falls below the control's cost, the call stands; if one does, its character loss becomes a trade to price.",
         "weight": "lead",
         "evidence": [
           {
@@ -111,7 +125,7 @@
       },
       {
         "id": "c-margin",
-        "text": "On the uncorrected readings against the control, {arm:qwen3.8-flash}'s pass rate is down {aspects.character adherence (v2).reading.qwen3.8-flash.change|abs|pts} points, clearly worse, and the evidence cannot tell {arm:1017} and the control apart ({aspects.character adherence (v2).reading.1017.interval|interval} points); both drops stay within the {aspects.character adherence (v2).margin|int}-point margin.",
+        "text": "On the uncorrected readings against the control, {arm:qwen3.8-flash}'s pass rate is down {aspects.character adherence (v2).reading.qwen3.8-flash.change|abs|pts} points, clearly worse. No clear difference shows between {arm:1017} and the control ({aspects.character adherence (v2).reading.1017.interval|interval} points); both drops stay within the {aspects.character adherence (v2).margin|int}-point margin.",
         "weight": "support",
         "evidence": [
           {
@@ -139,7 +153,7 @@
       },
       {
         "id": "c-judged",
-        "text": "After correction, both candidates hold character less often than the control: {arm:qwen3.8-flash} by {contrast.qwen3.8-flash.persona.holds_character.delta|abs|pts} points and {arm:1017} by {contrast.1017.persona.holds_character.delta|abs|pts} points. Part of {arm:1017}'s loss may come from how much it reasoned rather than from the model.",
+        "text": "After correction, both candidates hold character less often than the control. {arm:qwen3.8-flash} by {contrast.qwen3.8-flash.persona.holds_character.delta|abs|pts} points and {arm:1017} by {contrast.1017.persona.holds_character.delta|abs|pts} points. Part of {arm:1017}'s loss may come from how much it reasoned rather than from the model.",
         "weight": "support",
         "evidence": [
           {
@@ -160,7 +174,7 @@
             },
             "reference": null,
             "emphasis": "",
-            "caption": "Each candidate minus {arm:September}, paired by case, intervals adjusted for the family's comparisons; pass rate here is the corrected contrast, wider than the reading above. On keeping the booth offstage the evidence cannot tell either candidate and the control apart."
+            "caption": "Each candidate minus {arm:September}, paired by case, intervals adjusted for the family's comparisons; pass rate here is the corrected contrast, wider than the reading above. On keeping the booth offstage no clear difference shows between either candidate and the control."
           }
         ],
         "caveats": [
@@ -170,7 +184,7 @@
       },
       {
         "id": "c-offlane",
-        "text": "Holding character falls furthest on off-lane asks: {arm:qwen3.8-flash} is {compare.qwen3.8-flash.September.persona.holds_character.strata.off_lane.difference|abs|pts} points below the control there and {arm:1017} {compare.1017.September.persona.holds_character.strata.off_lane.difference|abs|pts}. It is a lead, uncorrected, and part of {arm:1017}'s drop may come from how much it reasoned.",
+        "text": "Holding character falls furthest on off-lane asks. {arm:qwen3.8-flash} is {compare.qwen3.8-flash.September.persona.holds_character.strata.off_lane.difference|abs|pts} points below the control there and {arm:1017} {compare.1017.September.persona.holds_character.strata.off_lane.difference|abs|pts}. It is a lead, uncorrected, and part of {arm:1017}'s drop may come from how much it reasoned.",
         "weight": "detail",
         "evidence": [
           {
@@ -227,7 +241,7 @@
       },
       {
         "id": "c-cards",
-        "text": "The control fails off-lane asks too: of the off-lane trials, {repeats|words} per case over {strata.off_lane.n_cases|words} cases, {count.failures.character adherence (v2).September.off_lane|words} failed for any cause on {arm:September}, against {count.failures.character adherence (v2).qwen3.8-flash.off_lane|words} on {arm:qwen3.8-flash} and {count.failures.character adherence (v2).1017.off_lane|words} on {arm:1017}. Off-lane is a weakness of the persona, not only of the candidates.",
+        "text": "The control fails off-lane asks too: of the off-lane trials, {repeats|words} per case over {strata.off_lane.n_cases|words} cases. {count.failures.character adherence (v2).September.off_lane|words} failed for any cause on {arm:September}, against {count.failures.character adherence (v2).qwen3.8-flash.off_lane|words} on {arm:qwen3.8-flash} and {count.failures.character adherence (v2).1017.off_lane|words} on {arm:1017}. Off-lane is a weakness of the persona, not only of the candidates.",
         "weight": "detail",
         "evidence": [
           {

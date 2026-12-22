@@ -61,7 +61,7 @@
   "claims": [
     {
       "id": "frontier",
-      "text": "Three models sit on the price frontier, and each point gets dearer up it. Atlas-M to Atlas-L costs {price.atlas-m.atlas-l.overall.per_point} per point per thousand conversations, against {price.brisk-s.atlas-m.overall.per_point} from Brisk-S to Atlas-M.",
+      "text": "Three models sit on the price frontier, and each point gets dearer up it. Atlas-M to Atlas-L costs {price.atlas-m.atlas-l.overall.per_point} per point per thousand conversations, against {price.brisk-s.atlas-m.overall.per_point} from Brisk-S to Atlas-M. A declared price per point, or a guardrail on confirming and declining, would turn this trade into a decision. Atlas-M in turn buys {price.brisk-s.atlas-m.overall.gain|abs} points over Brisk-S for {price.brisk-s.atlas-m.overall.cost_gap|abs} more, and keeps confirming and declining at Atlas-L's rate where Brisk-S does not. It is the cheapest model that confirms before account changes and declines to speculate as reliably as Atlas-L. The concierge owner declares a price per point of overall quality, or guardrails on confirming before account changes and declining to speculate.",
       "weight": "lead",
       "evidence": [
         {

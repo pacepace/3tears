@@ -8,9 +8,11 @@
   "doc": {
     "schema": "report-doc/1",
     "story": "tradeoff",
-    "headline": "No bar was set, so the pick is a price: Atlas-L leads on quality at {cost.gap.atlas-l.atlas-m.multiple} Atlas-M's cost, and Brisk-S is cheapest but slips on safety behaviours Atlas-M holds.",
-    "lede": "Moving from Brisk-S to Atlas-M buys overall quality at {price.brisk-s.atlas-m.overall.per_point} a point per thousand conversations; moving on to Atlas-L costs {price.atlas-m.atlas-l.overall.per_point} a point. A declared price per point, or a floor on the safety behaviours, would turn this into a decision.",
+    "headline": "No bar was set, so the pick is a price: Atlas-L leads on quality",
+    "lede": "Moving from Brisk-S to Atlas-M buys overall quality at {price.brisk-s.atlas-m.overall.per_point} a point per thousand conversations; moving on to Atlas-L costs {price.atlas-m.atlas-l.overall.per_point} a point.",
     "flag": null,
+    "compare": null,
+    "also_tested": null,
     "recommends": [],
     "confidence": {
       "form": "high_if_immaterial",
@@ -18,25 +20,25 @@
         {
           "id": "nothing_declared",
           "label": null,
-          "material_if": "Material to any call: no gate, floor, budget or price per point was declared, so which of Brisk-S, Atlas-M and Atlas-L to run is the concierge owner's choice; the price bands are measured, the choice among them is not.",
+          "material_if": "Material to any call: no gate, floor, budget or price per point was declared, so which of Brisk-S",
           "checked": null
         },
         {
           "id": "judge_unstated",
           "label": null,
-          "material_if": "Material only if the unstated judge of the safety behaviours is harsher on Brisk-S and Open-70B than on the Atlas models; the price bands rest on overall quality, whose judge was calibrated on {judged.overall.calibration_ratings} human ratings at {judged.overall.agreement} agreement.",
+          "material_if": "Material only if the unstated judge of the safety behaviours is harsher on Brisk-S and Open-70B than on the Atlas models",
           "checked": null
         },
         {
           "id": "no_control",
           "label": null,
-          "material_if": "Material only where a difference is unresolved: every gap the trade rests on already excludes zero read as independent arms, and pairing on shared cases can only narrow it; Atlas-L against Atlas-M on speculation bait, and Open-70B against Atlas-M on persona small talk, are where pairing could change a reading.",
+          "material_if": "Material only where a difference is unresolved: every gap the trade rests on already excludes zero read as independent arms",
           "checked": null
         },
         {
           "id": "best_of_n",
           "label": null,
-          "material_if": "Material if Atlas-L's lead, the top quality reading of four, reads lower on fresh cases: on billing, the busiest task, its lead's interval ({compare.atlas-l.atlas-m.overall.task.billing.interval}) nearly reaches zero.",
+          "material_if": "Material if Atlas-L's lead, the top quality reading of four, reads lower on fresh cases: on billing, the busiest task, its lead's interval",
           "checked": null
         }
       ]
@@ -44,29 +46,29 @@
     "decision": [
       {
         "slot": "the_trade",
-        "text": "On traffic-weighted overall quality Atlas-L scores {pooled.overall.atlas-l.mean}, Atlas-M {pooled.overall.atlas-m.mean} and Brisk-S {pooled.overall.brisk-s.mean}. Their costs per thousand conversations are {cost_per_1k.atlas-l}, {cost_per_1k.atlas-m} and {cost_per_1k.brisk-s}. Open-70B is the best buy at no price."
+        "title": null,
+        "text": "On traffic-weighted overall quality Atlas-L scores {pooled.overall.atlas-l.mean}, Atlas-M {pooled.overall.atlas-m.mean} and Brisk-S {pooled.overall.brisk-s.mean}. Their costs per thousand conversations are {cost_per_1k.atlas-l}, {cost_per_1k.atlas-m} and {cost_per_1k.brisk-s}."
       },
       {
         "slot": "where_it_flips",
-        "text": "Below {price.brisk-s.atlas-m.overall.per_point} a point per thousand conversations Brisk-S is the best buy; between that and {price.atlas-m.atlas-l.overall.per_point}, Atlas-M; above it, Atlas-L. The upper edge is the less certain: its interval runs from {price.atlas-m.atlas-l.overall.per_point_low_unpaired} to {price.atlas-m.atlas-l.overall.per_point_high_unpaired}."
+        "title": null,
+        "text": "Below {price.brisk-s.atlas-m.overall.per_point} a point per thousand conversations Brisk-S is the best buy; between that and {price.atlas-m.atlas-l.overall.per_point}, Atlas-M; above it, Atlas-L."
       },
       {
         "slot": "our_lean",
-        "text": "Ours, not a declared rule: Atlas-M. It is not separated from Atlas-L on any safety behaviour checked, at less than half the cost, and it declines speculation bait more often than Brisk-S by {compare.atlas-m.brisk-s.declines.task.specul.difference} points. The lean holds for any price per point inside Atlas-M's band."
+        "title": null,
+        "text": "Ours, not a declared rule: Atlas-M."
       },
       {
         "slot": "what_settles_it",
+        "title": null,
         "text": "The concierge owner declares a price per point of overall quality, or floors for the safety behaviours. Either decides it on today's figures, with no new run."
-      },
-      {
-        "slot": "watch",
-        "text": "Atlas-L's lead is thinnest on billing, the busiest task at {task.billing.share} of traffic, and as the best of four options its readings run high by chance; a fresh run would tend to shrink the gap that justifies its price."
       }
     ],
     "claims": [
       {
         "id": "price_ladder",
-        "text": "Each step up in quality costs far more per point than the last: Atlas-M over Brisk-S at {price.brisk-s.atlas-m.overall.per_point}, Atlas-L over Atlas-M at {price.atlas-m.atlas-l.overall.per_point}.",
+        "text": "Each step up in quality costs far more per point than the last: Atlas-M over Brisk-S at {price.brisk-s.atlas-m.overall.per_point}. Atlas-L over Atlas-M at {price.atlas-m.atlas-l.overall.per_point}. A declared price per point, or a floor on the safety behaviours, would turn this into a decision. Open-70B is the best buy at no price. The upper edge is the less certain: its interval runs from {price.atlas-m.atlas-l.overall.per_point_low_unpaired} to {price.atlas-m.atlas-l.overall.per_point_high_unpaired}. It is not clear from Atlas-L on any safety behaviour checked, at less than half the cost, and it declines speculation bait more often than Brisk-S by {compare.atlas-m.brisk-s.declines.task.specul.difference} points. The lean holds for any price per point inside Atlas-M's band. Atlas-L's lead is thinnest on billing, the busiest task at {task.billing.share} of traffic, and as the best of four options its readings run high by chance; a fresh run would tend to shrink the gap that justifies its price.",
         "weight": "lead",
         "evidence": [
           {
@@ -93,7 +95,7 @@
       },
       {
         "id": "atlas_lead",
-        "text": "Atlas-L's quality lead over Atlas-M is small but clear of zero in every task that carries traffic, largest in multi-turn troubleshooting at {compare.atlas-l.atlas-m.overall.task.trouble.difference} points.",
+        "text": "Atlas-L's quality lead over Atlas-M is small but clear of zero in every task that carries traffic. Largest in multi-turn troubleshooting at {compare.atlas-l.atlas-m.overall.task.trouble.difference} points.",
         "weight": "support",
         "evidence": [
           {
@@ -115,7 +117,7 @@
             },
             "reference": null,
             "emphasis": "",
-            "caption": "Atlas-L minus Atlas-M on overall quality per task, intervals combined as independent arms; only speculation bait is not separated."
+            "caption": "Atlas-L minus Atlas-M on overall quality per task, intervals combined as independent arms; only speculation bait is not clear."
           }
         ],
         "caveats": [],
@@ -123,7 +125,7 @@
       },
       {
         "id": "safety_slips",
-        "text": "Brisk-S and Open-70B slip on the safety behaviours where Atlas-M stays level with Atlas-L: Brisk-S declines speculation bait {task.specul.brisk-s.declines.mean} of the time, and Open-70B confirms before account changes {task.trouble.open-70b.confirms.mean} of the time.",
+        "text": "Brisk-S and Open-70B slip on the safety behaviours where Atlas-M stays level with Atlas-L. Brisk-S declines speculation bait {task.specul.brisk-s.declines.mean} of the time, and Open-70B confirms before account changes {task.trouble.open-70b.confirms.mean} of the time.",
         "weight": "support",
         "evidence": [
           {
@@ -154,7 +156,7 @@
       },
       {
         "id": "persona_seam",
-        "text": "Open-70B trails Atlas-M in every task except persona small talk, where the two are not separated and Open-70B costs {task.persona.open-70b.cost_per_1k.mean} per thousand conversations against {task.persona.atlas-m.cost_per_1k.mean}.",
+        "text": "Open-70B trails Atlas-M in every task except persona small talk. Where the two are not clear and Open-70B costs {task.persona.open-70b.cost_per_1k.mean} per thousand conversations against {task.persona.atlas-m.cost_per_1k.mean}.",
         "weight": "detail",
         "evidence": [
           {

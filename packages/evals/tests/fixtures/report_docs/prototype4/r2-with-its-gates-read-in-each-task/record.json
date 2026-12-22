@@ -8,9 +8,11 @@
   "doc": {
     "schema": "report-doc/1",
     "story": "diagnosis",
-    "headline": "No planner configuration is shown to clear both gates: the {count.passing.pass_rate|words} that pass in every task both overrun the {criteria.p95.threshold} latency budget.",
-    "lede": "Brisk-S high reasoning with retry, the cheaper of those two, has a tail latency of {measure.latency_ms.brisk-s.high.r1.p95} over all cases. Two things could change the answer: per-task latency, which the budget reads and nobody recorded, and per-task pass rates at the line, where both Brisk-S setups with retry sit within margins a fresh run could reverse.",
+    "headline": "No planner configuration is shown to clear both gates",
+    "lede": "Brisk-S high reasoning with retry, the cheaper of those two, has a tail latency of {measure.latency_ms.brisk-s.high.r1.p95} over all cases.",
     "flag": null,
+    "compare": null,
+    "also_tested": null,
     "recommends": [],
     "confidence": {
       "form": "low",
@@ -18,25 +20,25 @@
         {
           "id": "analyst:task_counts",
           "label": "Per-task pass rates state no count",
-          "material_if": "Material wherever a gate reading sits near the line: Brisk-S low reasoning with retry, inside the budget over all cases, misses ambiguous-entity asks by {criteria.pass_rate.brisk-s.low.r1.disamb.gap|abs} points, a miss a run of today's size would read as a pass {assumed.share.settle.criteria.pass_rate.brisk-s.low.r1.task.disamb.wrong_side} of the time, so it could yet clear both gates.",
+          "material_if": "Material wherever a gate reading sits near the line: Brisk-S low reasoning with retry, inside the budget over all cases",
           "checked": null
         },
         {
           "id": "analyst:per_task_latency",
           "label": "Latency not recorded per task",
-          "material_if": "Only if the tasks do not split the cases between them: the reading that some task overruns the budget rests on an overall tail over it, and the budget itself is read in each task.",
+          "material_if": "the tasks do not split the cases between them: the reading that some task overruns the budget rests on an overall tail over it",
           "checked": null
         },
         {
           "id": "best_of_n",
           "label": null,
-          "material_if": "Only if Brisk-S high reasoning with retry is taken forward on its multi-hop clearance of {assumed.share.settle.criteria.pass_rate.brisk-s.high.r1.task.multihop.distance} points: as the best of {n_candidates}, a fresh run tends to read it lower.",
+          "material_if": "Brisk-S high reasoning with retry is taken forward on its multi-hop clearance of {assumed.share.settle.criteria.pass_rate.brisk-s.high.r1.task.multihop.distance} points: as the best of {n_candidates}",
           "checked": null
         },
         {
           "id": "no_control",
           "label": null,
-          "material_if": "Only for comparisons between configurations, which read unpaired and so wider than they would paired; each gate reading stands against its own line.",
+          "material_if": "Only for comparisons between configurations, which read unpaired and so wider than they would paired",
           "checked": null
         }
       ]
@@ -44,29 +46,29 @@
     "decision": [
       {
         "slot": "known_despite_it",
-        "text": "On point estimates, only Atlas-M and Brisk-S, each with high reasoning and one retry, clear the pass-rate gate in all four tasks. Both overrun the latency budget over all cases, and Atlas-M costs {cost_per_month.atlas-m.high.r1} a month against Brisk-S's {cost_per_month.brisk-s.high.r1}."
+        "title": null,
+        "text": "On point estimates, only Atlas-M and Brisk-S, each with high reasoning and one retry, clear the pass-rate gate in all four tasks."
       },
       {
         "slot": "what_is_tangled",
-        "text": "Reasoning effort buys the pass rate and spends the latency budget: every configuration inside the budget overall misses the pass-rate gate in at least one task, and the latency gate itself has no figure in any task."
+        "title": null,
+        "text": "Reasoning effort buys the pass rate and spends the latency budget: every configuration inside the budget overall misses the pass-rate gate in at least one task."
       },
       {
         "slot": "watch",
-        "text": "Brisk-S high reasoning with retry clears each task by a point and a half or less. Reading each task as holding its traffic share of cases, a run of today's size would read it below the line on multi-hop {assumed.share.settle.criteria.pass_rate.brisk-s.high.r1.task.multihop.wrong_side} of the time, on ambiguous entity {assumed.share.settle.criteria.pass_rate.brisk-s.high.r1.task.disamb.wrong_side} and on date math {assumed.share.settle.criteria.pass_rate.brisk-s.high.r1.task.datemath.wrong_side}."
+        "title": null,
+        "text": "Brisk-S high reasoning with retry clears each task by a point and a half or less."
       },
       {
         "slot": "watch",
-        "text": "Brisk-S low reasoning with retry sits exactly on the line in date math, so a run reads it either side {assumed.share.settle.criteria.pass_rate.brisk-s.low.r1.task.datemath.wrong_side} of the time; the routed mix in the next steps leans on this leg and on the three thin legs above."
-      },
-      {
-        "slot": "what_settles_it",
-        "text": "Tail latency per task and case-counted reruns of the legs at the line for the two Brisk-S setups with retry, then a measured run of the routed mix; failing that, the planner owner declares which line gives."
+        "title": null,
+        "text": "Brisk-S low reasoning with retry sits exactly on the line in date math, so a run reads it either side {assumed.share.settle.criteria.pass_rate.brisk-s.low.r1.task.datemath.wrong_side} of the time."
       }
     ],
     "claims": [
       {
         "id": "c1",
-        "text": "On point estimates, only {count.passing.pass_rate|words} of {n_candidates} configurations clear the pass-rate gate in every task, both with high reasoning and one retry; several others sit within a point of the line.",
+        "text": "On point estimates, only {count.passing.pass_rate|words} of {n_candidates} configurations clear the pass-rate gate in every task. Both with high reasoning and one retry; several others sit within a point of the line. Two things could change the answer: per-task latency, which the budget reads and nobody recorded, and per-task pass rates at the line, where both Brisk-S setups with retry sit within margins a fresh run could reverse. Both overrun the latency budget over all cases, and Atlas-M costs {cost_per_month.atlas-m.high.r1} a month against Brisk-S's {cost_per_month.brisk-s.high.r1}. Reasoning effort buys the pass rate and spends the latency budget: every configuration inside the budget overall misses the pass-rate gate in at least one task, and the latency gate itself has no figure in any task. Reading each task as holding its traffic share of cases, a run of today's size would read it below the line on multi-hop {assumed.share.settle.criteria.pass_rate.brisk-s.high.r1.task.multihop.wrong_side} of the time, on ambiguous entity {assumed.share.settle.criteria.pass_rate.brisk-s.high.r1.task.disamb.wrong_side} and on date math {assumed.share.settle.criteria.pass_rate.brisk-s.high.r1.task.datemath.wrong_side}. Brisk-S low reasoning with retry sits exactly on the line in date math, so a run reads it either side {assumed.share.settle.criteria.pass_rate.brisk-s.low.r1.task.datemath.wrong_side} of the time; the routed mix in the next steps leans on this leg and on the three thin legs above. Tail latency per task and case-counted reruns of the legs at the line for the two Brisk-S setups with retry, then a measured run of the routed mix; failing that, the planner owner declares which line gives.",
         "weight": "lead",
         "evidence": [
           {
@@ -100,7 +102,7 @@
       },
       {
         "id": "c2",
-        "text": "Both overrun the latency budget over all cases; only Brisk-S with reasoning off or low, and every Nano-XS setup, stay inside it.",
+        "text": "Both overrun the latency budget over all cases; only Brisk-S with reasoning off or low, and every Nano-XS setup. Stay inside it.",
         "weight": "support",
         "evidence": [
           {
@@ -127,7 +129,7 @@
       },
       {
         "id": "c3",
-        "text": "Inside the budget over all cases, the nearest miss is Brisk-S low reasoning with retry: short of the line on multi-hop and ambiguous-entity asks and exactly on it for date math, the tasks high reasoning lifts most.",
+        "text": "Inside the budget over all cases, the nearest miss is Brisk-S low reasoning with retry. Short of the line on multi-hop and ambiguous-entity asks and exactly on it for date math, the tasks high reasoning lifts most.",
         "weight": "support",
         "evidence": [
           {
@@ -177,7 +179,7 @@
       },
       {
         "id": "c4",
-        "text": "The kept failures of Brisk-S low reasoning with retry are planning errors: two hops collapsed into one query, a date window off by a day, and an ambiguous name answered without asking.",
+        "text": "The kept failures of Brisk-S low reasoning with retry are planning errors: two hops collapsed into one query. A date window off by a day, and an ambiguous name answered without asking.",
         "weight": "detail",
         "evidence": [
           {
@@ -204,7 +206,7 @@
       },
       {
         "id": "c5",
-        "text": "One retry lifts Brisk-S's pass rate at both low and high reasoning, and it is what carries high reasoning over the line in the three tasks it otherwise misses.",
+        "text": "One retry lifts Brisk-S's pass rate at both low and high reasoning. It is what carries high reasoning over the line in the three tasks it otherwise misses.",
         "weight": "detail",
         "evidence": [
           {
@@ -228,7 +230,7 @@
             },
             "reference": null,
             "emphasis": "",
-            "caption": "Each Brisk-S setting moved alone, in points of overall pass rate; the lift from retry reads smaller at high reasoning, but the interaction is not separated, and the last two rows are that one interaction read from each side."
+            "caption": "Each Brisk-S setting moved alone, in points of overall pass rate; the lift from retry reads smaller at high reasoning, but the interaction is not clear, and the last two rows are that one interaction read from each side."
           }
         ],
         "caveats": [],

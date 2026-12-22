@@ -28,6 +28,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
+from threetears.evals.analysis.caveats import late_id, late_on
 from threetears.evals.analysis.report.call import (
     Caveat,
     CaveatTouch,
@@ -199,25 +200,25 @@ def _late_name(late: LateCriterion, report_input: ReportInput, look: PageLook) -
     return LATE_NAMED["both" if measure is not None else "aspect"].format(criterion=word, measure=named, aspect=place)
 
 
-def _late_aspects(late: LateCriterion, look: PageLook) -> str:
-    """The aspects a criterion was late on, as the page names them; empty where the input does not say which."""
-    return _and_list([look.reader("aspect", aspect) for aspect in getattr(late, "aspects", None) or ()])
+def _late_aspects(late: LateCriterion, report_input: ReportInput, look: PageLook) -> str:
+    """The aspects a criterion was late on, as the page names them; empty where it was late on every one, or the input
+    does not say which. A floor names its own aspect already (:func:`_late_name`)."""
+    if late.criterion == "floor":
+        return ""
+    return _and_list([look.reader("aspect", aspect) for aspect in late_on(report_input, late)])
 
 
 def _late_label(caveat_ids: Sequence[str], report_input: ReportInput, look: PageLook) -> str:
     """The criteria set late as one sentence, each with its aspects, said once at the end where they all share them."""
-    lates = [
-        late
-        for late in report_input.caveats.late_criteria
-        if (f"late:{late.criterion}" if late.name is None else f"late:{late.criterion}:{late.name}") in caveat_ids
-    ]
-    on = [_late_aspects(late, look) for late in lates]
+    lates = [late for late in report_input.caveats.late_criteria if late_id(late) in caveat_ids]
+    on = [_late_aspects(late, report_input, look) for late in lates]
     shared = on[0] if len(set(on)) == 1 else ""
     named = [
         _late_name(late, report_input, look) + (f" ({where})" if where and not shared else "")
         for late, where in zip(lates, on, strict=True)
     ]
-    said = LATE_SENTENCE.format(names=_and_list([f"the {name}" for name in dict.fromkeys(named)]))
+    names = [f"the {name}" for name in dict.fromkeys(named)]
+    said = LATE_SENTENCE["one" if len(names) == 1 else "many"].format(names=_and_list(names))
     return said + (LATE_ON.format(aspects=shared) if shared else "")
 
 

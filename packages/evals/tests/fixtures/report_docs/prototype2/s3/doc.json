@@ -55,7 +55,7 @@
   "claims": [
     {
       "id": "c1",
-      "text": "On the clarity cases, {arm:solo} is judged correct {aspects.clarity.bar.answer.correct.solo.value} of the time, and its whole interval sits below the {aspects.clarity.bar.answer.correct.solo.bar} bar.",
+      "text": "On the clarity cases, {arm:solo} is judged correct {aspects.clarity.bar.answer.correct.solo.value} of the time, and its whole interval sits below the {aspects.clarity.bar.answer.correct.solo.bar} bar. A calibration showing the judge marks right answers wrong on those cases would change the answer. Whether the cause is the model, the judge or the run setup stays open until the case check and the judge calibration come back. Settling it takes at least {settle.criteria.accuracy/bar/answer.correct.solo.overall.cases_needed_two_sided_80|int} trials drawn from new cases; that sizing treats trials as independent, so it is a lower bound.",
       "weight": "lead",
       "evidence": [
         {

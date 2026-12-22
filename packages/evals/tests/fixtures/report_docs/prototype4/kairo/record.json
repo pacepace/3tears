@@ -8,9 +8,19 @@
   "doc": {
     "schema": "report-doc/1",
     "story": "decision",
-    "headline": "Keep {arm:September}: both candidates cost about a quarter more per reply ({cost.uplift_range}) and neither keeps Kairo in character better.",
-    "lede": "{arm:qwen3.8-flash} passes the character check {reading.qwen3.8-flash.change|abs} points less often than {arm:September}, clearly worse, and {arm:1017} is not separated from it. Only a candidate that cost no more than {arm:September} could change the call; cost is measured, so the late and uncalibrated character judge cannot reverse it.",
+    "headline": "Keep {arm:September}: both candidates cost about a quarter more per reply",
+    "lede": "{arm:qwen3.8-flash} passes the character check {reading.qwen3.8-flash.change|abs} points less often than {arm:September}, clearly worse, and {arm:1017} is not clear from it.",
     "flag": null,
+    "compare": {
+      "arms": [
+        "qwen3.8-flash",
+        "1017"
+      ],
+      "measures": [
+        "passed"
+      ]
+    },
+    "also_tested": null,
     "recommends": [
       "September"
     ],
@@ -20,13 +30,13 @@
         {
           "id": "late:aspect",
           "label": null,
-          "material_if": "Only if a different character check, declared in advance, would have favoured a candidate; cost, the deciding finding, is measured and does not depend on the check.",
+          "material_if": "a different character check, declared in advance, would have favoured a candidate; cost, the deciding finding",
           "checked": null
         },
         {
           "id": "late:control",
           "label": null,
-          "material_if": "Only if {arm:September} is not the model in production; every cost uplift and character change is read against it.",
+          "material_if": "{arm:September} is not the model in production; every cost uplift and character change is read against it",
           "checked": null
         },
         {
@@ -44,13 +54,13 @@
         {
           "id": "judge_uncalibrated",
           "label": null,
-          "material_if": "Only if the judge reads {arm:September}'s replies as in character more often than equally good candidate replies; even then no candidate is shown better, and cost, the deciding finding, is measured.",
+          "material_if": "the judge reads {arm:September}'s replies as in character more often than equally good candidate replies",
           "checked": null
         },
         {
           "id": "confound:model",
           "label": null,
-          "material_if": "Only if a setting other than the served model also moved between arms and made the candidates cost more; cost, the deciding finding, would then belong partly to that setting.",
+          "material_if": "a setting other than the served model also moved between arms and made the candidates cost more; cost, the deciding finding",
           "checked": null
         }
       ]
@@ -58,29 +68,29 @@
     "decision": [
       {
         "slot": "recommendation",
+        "title": null,
         "text": "Keep {arm:September}, the control, for Kairo. It costs {cost_per_1k.September} per thousand replies, the least of the three, and no candidate holds character better."
       },
       {
         "slot": "why_not",
+        "title": null,
         "text": "{arm:qwen3.8-flash}: it costs {cost.uplift.qwen3.8-flash} more and passes the character check less often, a drop whose interval excludes zero."
       },
       {
         "slot": "why_not",
-        "text": "{arm:1017}: it costs {cost.uplift.1017} more for a pass rate not separated from the control's ({reading.1017.interval} points), and the judge marks it out of character more often."
+        "title": null,
+        "text": "{arm:1017}: it costs {cost.uplift.1017} more for a pass rate not clear from the control's ({reading.1017.interval} points), and the judge marks it out of character more often."
       },
       {
         "slot": "watch",
-        "text": "{arm:September} itself holds character in only {strata.off_lane.September.persona.holds_character.mean} of off-lane replies, its weakest place. The prior finding that {arm:qwen3.8-flash} lowers production cost is contradicted here: it costs {cost.uplift.qwen3.8-flash} more. Its worst plausible drop, {weakest.value} points, is the figure nearest the margin."
-      },
-      {
-        "slot": "next",
-        "text": "Find out why {arm:qwen3.8-flash} now costs more than the control before any further round on it; a candidate cheaper than {arm:September} is the only thing that would reopen the call."
+        "title": null,
+        "text": "{arm:September} itself holds character in only {strata.off_lane.September.persona.holds_character.mean} of off-lane replies, its weakest place."
       }
     ],
     "claims": [
       {
         "id": "cost",
-        "text": "Both candidates cost more per reply than {arm:September}, and each gap is clear of zero.",
+        "text": "Both candidates cost more per reply than {arm:September}, and each gap is clear of zero. Only a candidate that cost no more than {arm:September} could change the call; cost is measured, so the late and uncalibrated character judge cannot reverse it. The prior finding that {arm:qwen3.8-flash} lowers production cost is contradicted here: it costs {cost.uplift.qwen3.8-flash} more. Its worst plausible drop, {weakest.value} points, is the figure nearest the margin. Find out why {arm:qwen3.8-flash} now costs more than the control before any further round on it; a candidate cheaper than {arm:September} is the only thing that would reopen the call.",
         "weight": "lead",
         "evidence": [
           {
@@ -107,7 +117,7 @@
       },
       {
         "id": "character",
-        "text": "{arm:qwen3.8-flash} passes the character check {reading.qwen3.8-flash.change|abs} points less often than {arm:September}, clearly worse though within the {aspect.margin}-point margin; {arm:1017} is not separated from the control.",
+        "text": "{arm:qwen3.8-flash} passes the character check {reading.qwen3.8-flash.change|abs} points less often than {arm:September}. Clearly worse though within the {aspect.margin}-point margin; {arm:1017} is not clear from the control.",
         "weight": "lead",
         "evidence": [
           {
@@ -135,7 +145,7 @@
       },
       {
         "id": "judged",
-        "text": "On the judge's holds-character verdict, both candidates are worse than {arm:September} after correction; {arm:1017} by {contrast.1017.persona.holds_character.delta|abs} points.",
+        "text": "On the judge's holds-character verdict, both candidates are worse than {arm:September} after correction. {arm:1017} by {contrast.1017.persona.holds_character.delta|abs} points.",
         "weight": "support",
         "evidence": [
           {
@@ -166,7 +176,7 @@
       },
       {
         "id": "offlane",
-        "text": "Off-lane asks, where the user wants non-music help, carry about half of each candidate's holds-character loss ({strata.off_lane.loss_share.1017.persona.holds_character} for {arm:1017}).",
+        "text": "Off-lane asks, where the user wants non-music help, carry about half of each candidate's holds-character loss. {strata.off_lane.loss_share.1017.persona.holds_character} for {arm:1017}.",
         "weight": "support",
         "evidence": [
           {

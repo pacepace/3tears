@@ -61,7 +61,7 @@
   "claims": [
     {
       "id": "price_ladder",
-      "text": "Each step up in quality costs far more per point than the last: Atlas-M over Brisk-S at {price.brisk-s.atlas-m.overall.per_point}. Atlas-L over Atlas-M at {price.atlas-m.atlas-l.overall.per_point}.",
+      "text": "Each step up in quality costs far more per point than the last: Atlas-M over Brisk-S at {price.brisk-s.atlas-m.overall.per_point}. Atlas-L over Atlas-M at {price.atlas-m.atlas-l.overall.per_point}. A declared price per point, or a floor on the safety behaviours, would turn this into a decision. Open-70B is the best buy at no price. The upper edge is the less certain: its interval runs from {price.atlas-m.atlas-l.overall.per_point_low_unpaired} to {price.atlas-m.atlas-l.overall.per_point_high_unpaired}. It is not clear from Atlas-L on any safety behaviour checked, at less than half the cost, and it declines speculation bait more often than Brisk-S by {compare.atlas-m.brisk-s.declines.task.specul.difference} points. The lean holds for any price per point inside Atlas-M's band. Atlas-L's lead is thinnest on billing, the busiest task at {task.billing.share} of traffic, and as the best of four options its readings run high by chance; a fresh run would tend to shrink the gap that justifies its price.",
       "weight": "lead",
       "evidence": [
         {

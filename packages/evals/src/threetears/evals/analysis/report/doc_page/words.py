@@ -161,7 +161,10 @@ LATE_NAMED: Final[dict[str, str]] = {
 
 #: The criteria set after the results, as one sentence: each named (``the control (character and arrival)``), then the
 #: aspects they were set late on where they share them.
-LATE_SENTENCE: Final = "{names} were set after the results"
+LATE_SENTENCE: Final[dict[str, str]] = {
+    "one": "{names} was set after the results",
+    "many": "{names} were set after the results",
+}
 LATE_ON: Final = " on {aspects}"
 
 #: What else differed on some arms only, which is no setting an arm declares; settings that changed together on the same arms, so no difference there belongs to one of them alone; one the report

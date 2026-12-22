@@ -430,7 +430,8 @@ def test_an_id_with_no_reader_name_is_sent_to_words() -> None:
 def _r1_with_arm(old: str, new: str, words: str = "", **fields: str) -> list[DocVerdict]:
     """The third prototype's r1 document on its snapshot, the arm ``old`` renamed ``new`` throughout and named by its id
     as an input built from a run names it (its alias is its id), with ``fields`` set on it and ``words`` appended to
-    the lead claim; checked with the page it builds."""
+    the lead claim; checked with the page it builds. How long a part prints moves with an arm's name, so page one's
+    caps are left out."""
     held = json.loads(_input("prototype3/r1").model_dump_json(by_alias=True).replace(old, new))
     arm = next(arm for arm in held["arms"] if arm["id"] == new)
     arm.update({"name": new, **fields})
@@ -438,7 +439,8 @@ def _r1_with_arm(old: str, new: str, words: str = "", **fields: str) -> list[Doc
     raw = json.loads(json.dumps(converted_doc("prototype3/r1")).replace(old, new))
     _append(_BODY, words)(raw)
     doc = ReportDoc.model_validate(raw)
-    return check_report_doc(doc, report_input, above_appendix_text=_rendered_above_appendix_text(doc, report_input))
+    verdicts = check_report_doc(doc, report_input, above_appendix_text=_rendered_above_appendix_text(doc, report_input))
+    return [verdict for verdict in verdicts if verdict.invariant != 8]
 
 
 #: Lever arms' ids beside the names the page prints for them: Discodon's (a hyphen and a digit), one a hyphen alone
@@ -458,11 +460,10 @@ def test_a_lever_arms_id_the_page_prints_by_another_name_is_refused_though_a_hyp
     verdicts = _r1_with_arm("brisk-s", arm_id, f" Most {arm_id} answers still read well.", short_name=printed)
 
     said = f"types the arm id {arm_id!r}, which the page prints as {printed!r}"
-    opening = "## Atlas-M is the only model of four that passes every gate in every task: Atlas-L is too slow"[:80]
-    assert [(verdict.invariant, verdict.path, verdict.fault) for verdict in verdicts] == [
-        (5, "claims[0].text", f"{said} above the appendix"),
-        (5, "page", f"{said} on the page above the appendix, in the part that opens {opening!r}"),
-    ]
+    typed, page = verdicts
+    assert (typed.invariant, typed.path, typed.fault) == (5, "claims[0].text", f"{said} above the appendix")
+    assert (page.invariant, page.path) == (5, "page") and "code printed it" not in page.remedy, "prose typed it"
+    assert page.fault.startswith(f"{said} on the page above the appendix, in the part that opens '## ")
 
 
 def test_a_model_arms_id_that_is_its_served_model_is_the_readers_word() -> None:

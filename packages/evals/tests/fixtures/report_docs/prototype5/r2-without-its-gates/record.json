@@ -8,9 +8,11 @@
   "doc": {
     "schema": "report-doc/1",
     "story": "tradeoff",
-    "headline": "Turn on a retry whichever planner is chosen; beyond Brisk-S at low reasoning, each extra point of pass rate costs far more and this run can't tell it apart. Nobody declared what a point is worth.",
-    "lede": "A retry raised the pass-rate estimate in every model and reasoning pairing, clear of zero in all but Atlas-M at high reasoning, for cents per thousand calls. Below {price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point} a month per point a Nano-XS setup is the best buy; above {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point}, Brisk-S at high reasoning.",
+    "headline": "Turn on a retry whichever planner is chosen; beyond Brisk-S at low reasoning",
+    "lede": "A retry raised the pass-rate estimate in every model and reasoning pairing, clear of zero in all but Atlas-M at high reasoning, for cents per thousand calls.",
     "flag": null,
+    "compare": null,
+    "also_tested": null,
     "recommends": [],
     "confidence": {
       "form": "high_if_immaterial",
@@ -18,31 +20,31 @@
         {
           "id": "nothing_declared",
           "label": null,
-          "material_if": "It decides the pick. The high applies to the retry finding and to which configurations form the frontier; the lean is a low-confidence call that holds only for a price per point between {price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point} and {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point} a month, and a declared price outside that band moves it.",
+          "material_if": "it decides the pick",
           "checked": null
         },
         {
           "id": "no_control",
           "label": null,
-          "material_if": "Only if pairing would reorder close neighbours. Every interval here is read as independent, wider than a paired one; pairing could separate the two Brisk-S retry configurations. That would confirm the upper step's gain is real but not move the lean, which rests on the price band, not on whether a step clears zero.",
+          "material_if": "pairing would reorder close neighbours",
           "checked": null
         },
         {
           "id": "best_of_n",
           "label": null,
-          "material_if": "Where the lean leads its neighbour by little: the best of {n_candidates|words} configurations reads high by chance, so a fresh run would likely read the lean lower. Its lead over Nano-XS at high reasoning with a retry is {compare.brisk-s.low.r1.nano-xs.high.r1.pass_rate.overall.interval} points, so chance alone is unlikely to reverse it.",
+          "material_if": "Where the lean leads its neighbour by little: the best of {n_candidates|words} configurations reads high by chance",
           "checked": null
         },
         {
           "id": "analyst:routing_unknown",
           "label": "Cost routing unknown",
-          "material_if": "Only if another provider's prices would reorder the models. The input names no provider for any model, so every cost and price here belongs to this run's routing, not to the models.",
+          "material_if": "another provider's prices would reorder the models",
           "checked": null
         },
         {
           "id": "analyst:volume_unit",
           "label": "Volume unit unnamed",
-          "material_if": "Only for the monthly figures and the band edges. The declared {meta.volume_per_month} a month names no unit; if it counts tasks rather than calls, every monthly cost and price per point scales by calls per task ({measure.calls_per_task.nano-xs.high.r1.mean} for Nano-XS at high reasoning with a retry, {measure.calls_per_task.brisk-s.low.r1.mean} for the lean, {measure.calls_per_task.brisk-s.high.r1.mean} for Brisk-S at high reasoning), raising both edges of the lean's band. Costs per thousand calls and which configurations sit on the frontier do not change.",
+          "material_if": "Only for the monthly figures and the band edges",
           "checked": null
         }
       ]
@@ -50,29 +52,29 @@
     "decision": [
       {
         "slot": "the_trade",
-        "text": "{arm:nano-xs.high.r1} costs {cost_per_month.nano-xs.high.r1} a month; {arm:brisk-s.low.r1} costs {cost_per_month.brisk-s.low.r1} and passes {compare.brisk-s.low.r1.nano-xs.high.r1.pass_rate.overall.difference|abs} points more, a gap clear of zero. Every step above that buys gains this run cannot separate from zero."
+        "title": null,
+        "text": "{arm:nano-xs.high.r1} costs {cost_per_month.nano-xs.high.r1} a month; {arm:brisk-s.low.r1} costs {cost_per_month.brisk-s.low.r1} and passes {compare.brisk-s.low.r1.nano-xs.high.r1.pass_rate.overall.difference|abs} points more, a gap clear of zero."
       },
       {
         "slot": "where_it_flips",
-        "text": "On point prices with no interval: below {price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point} a month per point, a Nano-XS configuration; up to {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point}, {arm:brisk-s.low.r1}; above that, {arm:brisk-s.high.r1}; Atlas-M only above {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_per_point}."
+        "title": null,
+        "text": "On point prices with no interval: below {price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point} a month per point, a Nano-XS configuration; up to {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point}, {arm:brisk-s.low.r1}; above that."
       },
       {
         "slot": "our_lean",
-        "text": "Ours, not a declared rule, and low-confidence: {arm:brisk-s.low.r1}, the best buy while a point is worth between the two prices above. The step above it adds {compare.brisk-s.high.r1.brisk-s.low.r1.pass_rate.overall.difference|abs} points, interval {compare.brisk-s.high.r1.brisk-s.low.r1.pass_rate.overall.interval}, for {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap|abs} more a month; a rerun that separates the two would confirm that gain, and the price per point would still decide."
+        "title": null,
+        "text": "Ours, not a declared rule, and low-confidence: {arm:brisk-s.low.r1}, the best buy while a point is worth between the two prices above."
       },
       {
         "slot": "watch",
-        "text": "A retry lengthens the latency tail, not the median: on Brisk-S at low reasoning, p95 goes from {measure.latency_ms.brisk-s.low.r0.p95} to {measure.latency_ms.brisk-s.low.r1.p95} while p50 stays {measure.latency_ms.brisk-s.low.r1.p50}. No latency budget was declared, so this binds nothing yet."
-      },
-      {
-        "slot": "what_settles_it",
-        "text": "The planner owner declares a price per point of pass rate or a pass-rate floor. Telling the two Brisk-S configurations apart four times in five takes about {settle.brisk-s.high.r1.brisk-s.low.r1.pass_rate.overall.cases_needed_80} cases per arm; a run of today's size reads them the wrong way round {settle.brisk-s.high.r1.brisk-s.low.r1.pass_rate.overall.wrong_side} of the time."
+        "title": null,
+        "text": "A retry lengthens the latency tail, not the median: on Brisk-S at low reasoning, p95 goes from {measure.latency_ms.brisk-s.low.r0.p95} to {measure.latency_ms.brisk-s.low.r1.p95} while p50 stays {measure.latency_ms.brisk-s.low.r1.p50}."
       }
     ],
     "claims": [
       {
         "id": "frontier",
-        "text": "Brisk-S holds the middle of the frontier: every Atlas-M configuration but the most expensive is matched or beaten by a cheaper Brisk-S one.",
+        "text": "Brisk-S holds the middle of the frontier: every Atlas-M configuration. The most expensive is matched or beaten by a cheaper Brisk-S one. Below {price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point} a month per point a Nano-XS setup is the best buy; above {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point}, Brisk-S at high reasoning. Every step above that buys gains this run cannot separate from zero. On point prices with no interval: below {price.nano-xs.high.r1.brisk-s.low.r1.pass_rate.monthly_per_point} a month per point, a Nano-XS configuration; up to {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_per_point}, {arm:brisk-s.low.r1}; above that, {arm:brisk-s.high.r1}; Atlas-M only above {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_per_point}. The step above it adds {compare.brisk-s.high.r1.brisk-s.low.r1.pass_rate.overall.difference|abs} points, interval {compare.brisk-s.high.r1.brisk-s.low.r1.pass_rate.overall.interval}, for {price.brisk-s.low.r1.brisk-s.high.r1.pass_rate.monthly_cost_gap|abs} more a month; a rerun that separates the two would confirm that gain, and the price per point would still decide. No latency budget was declared, so this binds nothing yet. The planner owner declares a price per point of pass rate or a pass-rate floor. Telling the two Brisk-S configurations apart four times in five takes about {settle.brisk-s.high.r1.brisk-s.low.r1.pass_rate.overall.cases_needed_80} cases per arm; a run of today's size reads them the wrong way round {settle.brisk-s.high.r1.brisk-s.low.r1.pass_rate.overall.wrong_side} of the time.",
         "weight": "lead",
         "evidence": [
           {
@@ -100,7 +102,7 @@
       },
       {
         "id": "retry",
-        "text": "A retry buys more pass rate per dollar than more reasoning: on Brisk-S at low reasoning it adds {lever.retry.brisk-s.low.r0.brisk-s.low.r1.pass_rate.effect|abs} points, clear of zero, while cost per thousand calls moves only from {measure.cost_per_1k.brisk-s.low.r0.mean} to {measure.cost_per_1k.brisk-s.low.r1.mean}; moving on to high reasoning adds {lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.effect|abs}, not clear of zero, and raises it to {measure.cost_per_1k.brisk-s.high.r1.mean}.",
+        "text": "A retry buys more pass rate per dollar than more reasoning: on Brisk-S at low reasoning it adds {lever.retry.brisk-s.low.r0.brisk-s.low.r1.pass_rate.effect|abs} points, clear of zero. Cost per thousand calls moves only from {measure.cost_per_1k.brisk-s.low.r0.mean} to {measure.cost_per_1k.brisk-s.low.r1.mean}; moving on to high reasoning adds {lever.reasoning.brisk-s.low.r1.brisk-s.high.r1.pass_rate.effect|abs}, not clear of zero, and raises it to {measure.cost_per_1k.brisk-s.high.r1.mean}.",
         "weight": "lead",
         "evidence": [
           {
@@ -161,7 +163,7 @@
       },
       {
         "id": "retry_models",
-        "text": "The retry gain is largest on the smallest model: {lever.retry.nano-xs.off.r0.nano-xs.off.r1.pass_rate.effect|abs} points for Nano-XS with reasoning off against {lever.retry.atlas-m.off.r0.atlas-m.off.r1.pass_rate.effect|abs} for Atlas-M, a difference clear of zero. On Atlas-M at high reasoning the retry gain is not clear of zero ({compare.atlas-m.high.r1.atlas-m.high.r0.pass_rate.overall.interval}).",
+        "text": "The retry gain is largest on the smallest model: {lever.retry.nano-xs.off.r0.nano-xs.off.r1.pass_rate.effect|abs} points for Nano-XS with reasoning off against {lever.retry.atlas-m.off.r0.atlas-m.off.r1.pass_rate.effect|abs} for Atlas-M. A difference clear of zero. On Atlas-M at high reasoning the retry gain is not clear of zero ({compare.atlas-m.high.r1.atlas-m.high.r0.pass_rate.overall.interval}).",
         "weight": "support",
         "evidence": [
           {
@@ -216,7 +218,7 @@
       },
       {
         "id": "prices",
-        "text": "The price of a point climbs steeply along the frontier, from {price.nano-xs.off.r0.nano-xs.off.r1.pass_rate.monthly_per_point} a month for Nano-XS's retry to {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_per_point} for the last step to Atlas-M.",
+        "text": "The price of a point climbs steeply along the frontier. From {price.nano-xs.off.r0.nano-xs.off.r1.pass_rate.monthly_per_point} a month for Nano-XS's retry to {price.brisk-s.high.r1.atlas-m.high.r1.pass_rate.monthly_per_point} for the last step to Atlas-M.",
         "weight": "support",
         "evidence": [
           {
@@ -243,7 +245,7 @@
       },
       {
         "id": "atlas",
-        "text": "Atlas-M's best configuration is not told apart from Brisk-S's best on pass rate and costs {measure.cost_per_1k.atlas-m.high.r1.mean} per thousand calls against {measure.cost_per_1k.brisk-s.high.r1.mean}.",
+        "text": "Atlas-M's best configuration is not clear from Brisk-S's best on pass rate. Costs {measure.cost_per_1k.atlas-m.high.r1.mean} per thousand calls against {measure.cost_per_1k.brisk-s.high.r1.mean}.",
         "weight": "support",
         "evidence": [
           {
@@ -296,7 +298,7 @@
       },
       {
         "id": "multihop",
-        "text": "{task.multihop.name} is the weakest task for each configuration shown, and high reasoning's gain on Brisk-S is largest there: {compare.brisk-s.high.r1.brisk-s.low.r1.pass_rate.task.multihop.difference|abs} points against {compare.brisk-s.high.r1.brisk-s.low.r1.pass_rate.task.single.difference|abs} on single lookups.",
+        "text": "{task.multihop.name} is the weakest task for each configuration shown. High reasoning's gain on Brisk-S is largest there: {compare.brisk-s.high.r1.brisk-s.low.r1.pass_rate.task.multihop.difference|abs} points against {compare.brisk-s.high.r1.brisk-s.low.r1.pass_rate.task.single.difference|abs} on single lookups.",
         "weight": "detail",
         "evidence": [
           {
@@ -328,7 +330,7 @@
       },
       {
         "id": "latency",
-        "text": "Reasoning and model size move the whole latency range; a retry stretches only the tail, and every Atlas-M configuration is slower at p95 than any Brisk-S one.",
+        "text": "Reasoning and model size move the whole latency range; a retry stretches only the tail. Every Atlas-M configuration is slower at p95 than any Brisk-S one.",
         "weight": "detail",
         "evidence": [
           {
