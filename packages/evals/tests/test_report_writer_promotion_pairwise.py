@@ -523,7 +523,7 @@ def _read_editors(host: EvalHost, campaign_id: str, status: JobStatus, *, one_ed
 
 
 async def test_with_two_editors_a_keep_only_an_editors_own_reading_decides_names_the_primary_instead() -> None:
-    """Run 5's shape: the primary cannot tell the arms apart, and only must-fix findings open, which each arm's own
+    """Run 5's shape: the primary leaves the arms undecided, and only must-fix findings open, which each arm's own
     editor decides, regressed. The rule keeps the control; its sentence says what the primary came to and never names
     the reading the criterion's table reports not compared."""
     assert _computed(ties) == ("not_separated", "no_margin")

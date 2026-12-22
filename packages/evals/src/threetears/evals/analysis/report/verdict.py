@@ -1152,8 +1152,10 @@ def _undecided(
     if least is None:
         return _left_undecided(bundle, arm) + where
     if least.luck is not None and least.luck >= NO_SIGN_FROM:
-        named = " or ".join(arm(key) for key in _read_against_control(bundle))
-        return f"no sign of a difference between {named} and {arm(_control_of(bundle))}{where}"
+        named, control = [arm(key) for key in _read_against_control(bundle)], arm(_control_of(bundle))
+        if len(named) == 1:
+            return f"no sign of a difference between {named[0]} and {control}{where}"
+        return f"no sign of a difference from {control} for {' or '.join(named)}{where}"
     said = f"The least likely to be luck is {least.heading}: {least.words}"
     return f"the stricter test calls no difference{where}. {said}"
 
