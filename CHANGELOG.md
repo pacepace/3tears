@@ -123,11 +123,23 @@ or swapped after a model was made is the one that model runs.
   (`THREETEARS_LIVE_CLAUDE_CLI_THINKING_OFF_MODEL`), and fails unless every one answers in its schema. The subscription
   model sends no thinking as `--thinking disabled`, which that model refuses at every effort; the bundled CLI 2.1.354
   answers the refusal by sending the request again without the thinking field and sends no `disabled` to that model
-  again in the session, so the model then thinks, at the effort the call pins (`high` unless the caller set one).
+  again in the session, so the model then thinks, at the effort the call pins. The case also reads each pooled CLI's
+  own arguments and environment and fails unless it was launched with `--thinking=disabled`, `--effort=low` and
+  `CLAUDE_CODE_EFFORT_LEVEL=low`.
+- **Changed, the subscription model:** a call that asks for no thinking (`thinking={"type": "disabled"}`, or none
+  given) and names no effort is sent effort `low`, the lowest the CLI takes, in the flag and in
+  `CLAUDE_CODE_EFFORT_LEVEL`; it was `high`, the API's default. A model that cannot switch thinking off thinks once the
+  CLI drops the refused `disabled`, and it thinks least at `low`. On a model that can, effort still bounds the
+  reply's own spend, so its answers may be shorter than at `high`. It is
+  the HTTP negotiation's rule, the lowest effort when reasoning can't be switched off, and reads no per-model fact. A
+  call that asks for thinking and names no effort still gets `high`, and a named effort is sent as named.
 
 **Consumers:** a host on the `claude-cli` extra resolves claude-agent-sdk 0.2.201 or newer. A host with a 14-day
 `exclude-newer` cooldown (metallm's `api/pyproject.toml` has one) needs the same `claude-agent-sdk` exemption, or its
-lock cannot resolve 0.2.201 until 2027-01-04. The wheel grows from about 103 MB to 158 MB (linux x86_64).
+lock cannot resolve 0.2.201 until 2027-01-04. The wheel grows from about 103 MB to 158 MB (linux x86_64). A
+subscription call with no thinking and no effort named now runs at effort `low` where it ran at `high`; a caller that
+wants `high` there names it (`effort="high"`). Each pooled CLI is keyed on its effort, so calls at different efforts
+do not share one.
 
 ### core: the loop-stall guard counts no time a turn spends in a module's first import
 

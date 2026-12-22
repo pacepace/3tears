@@ -26,8 +26,8 @@ an object of several fields, one string field -- 20 calls, six at a time, stream
 
 Beside it, each shape once invoked and once streamed with thinking off (``thinking={"type": "disabled"}``) on the
 pool, on a model that refuses a disabled thinking parameter: ``THREETEARS_LIVE_CLAUDE_CLI_THINKING_OFF_MODEL``
-(default ``claude-sonnet-5-6``). The subscription model sends that as ``--thinking disabled``, and only the real CLI
-shows whether the call still answers.
+(default ``claude-sonnet-5-6``). The subscription model sends that as ``--thinking disabled``, at effort ``low``
+when the caller names none, and only the real CLI shows whether the call still answers.
 
 Run it with ``./scripts/test-live-claude-cli.sh``, which turns it on, cannot skip it, and records
 the result for the release PR (``docs/releasing.md``, "Cutting a release").
@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from pathlib import Path
 from typing import Any
 
 import jsonschema
@@ -226,7 +227,10 @@ async def test_structured_calls_with_thinking_off_on_a_model_that_refuses_it_ans
     which the subscription model sends as ``--thinking disabled``. The model under
     :data:`_THINKING_OFF_MODEL` (``claude-sonnet-5-6``) refuses a disabled thinking parameter at every effort; its
     bundled CLI (2.1.354) answers that refusal by sending the request again without the thinking field. This proves
-    it on the real CLI: every shape of the batch, invoked and streamed, on the pool, must answer in its schema.
+    it on the real CLI: every shape of the batch, invoked and streamed, on the pool, must answer in its schema. With
+    no effort named, the calls go at the lowest effort, ``low``: every CLI the pool holds after them must have been
+    launched with ``--thinking=disabled``, ``--effort=low`` and ``CLAUDE_CODE_EFFORT_LEVEL=low``, read from the
+    process itself (``/proc``).
     """
     if not _TOKEN:
         pytest.fail("THREETEARS_LIVE_CLAUDE_CLI=1 but CLAUDE_CODE_OAUTH_TOKEN is not set")
@@ -262,10 +266,27 @@ async def test_structured_calls_with_thinking_off_on_a_model_that_refuses_it_ans
                 jsonschema.validate(json.loads(content), schema)
             except Exception as exc:  # noqa: BLE001 -- every failure is collected and reported together
                 failures.append(f"{name} ({how}): {type(exc).__name__}: {exc}")
-    fallbacks, starts = _pool_events(caplog)
+    fallbacks, _starts = _pool_events(caplog)
     assert calls == 2 * len(_TASKS), "every shape ran invoked and streamed"
-    assert starts >= 1, "no pooled CLI started for these calls, so none of them ran on the pool"
     assert fallbacks == 0, f"{fallbacks} of {calls} calls ran on a CLI of their own, not the pool"
+    # The batch's calls share these CLIs when their launch options match (the model is switched per
+    # checkout, not keyed), so the CLIs that served this case need not be new. Every call so far asked
+    # for no thinking and named no effort, so every CLI the pool holds must have been launched that way.
+    held = _pool_pids()
+    assert held, "the pool holds no CLI, so none of these calls ran on one"
+    read = 0
+    for pid in sorted(held):
+        try:
+            argv, env = _launch_of(pid)
+        except FileNotFoundError:
+            continue  # a session the pool was already stopping exited between the listing and the read
+        read += 1
+        assert "--thinking=disabled" in argv, f"pooled CLI {pid} was not launched with thinking off: {argv}"
+        assert "--effort=low" in argv, f"pooled CLI {pid} was not launched at effort low: {argv}"
+        assert env.get("CLAUDE_CODE_EFFORT_LEVEL") == "low", (
+            f"pooled CLI {pid} has CLAUDE_CODE_EFFORT_LEVEL={env.get('CLAUDE_CODE_EFFORT_LEVEL')!r}, not 'low'"
+        )
+    assert read, "every CLI the pool held had exited before its launch could be read"
     assert failures == [], (
         f"{len(failures)} of {calls} structured calls with thinking off on {_THINKING_OFF_MODEL} failed:\n"
         + "\n".join(failures)
@@ -327,6 +348,37 @@ def _new_pool_pids(before: set[int]) -> set[int]:
     pool = claude_cli_pool.claude_cli_pool()
     assert pool is not None
     return set(pool.known_pids()) - before
+
+
+def _pool_pids() -> set[int]:
+    """the pids of every CLI the pool holds now.
+
+    :return: the pids
+    :rtype: set[int]
+    """
+    from threetears.models import claude_cli_pool  # noqa: PLC0415
+
+    pool = claude_cli_pool.claude_cli_pool()
+    assert pool is not None
+    return set(pool.known_pids())
+
+
+def _launch_of(pid: int) -> tuple[list[str], dict[str, str]]:
+    """the arguments and environment a running CLI was started with, read from ``/proc``.
+
+    :param pid: a pooled CLI's pid
+    :ptype pid: int
+    :return: ``(argv, environment)``
+    :rtype: tuple[list[str], dict[str, str]]
+    """
+    proc = Path("/proc") / str(pid)
+    argv = [part.decode("utf-8", "replace") for part in (proc / "cmdline").read_bytes().split(b"\0") if part]
+    env: dict[str, str] = {}
+    for entry in (proc / "environ").read_bytes().split(b"\0"):
+        name, sep, value = entry.decode("utf-8", "replace").partition("=")
+        if sep:
+            env[name] = value
+    return argv, env
 
 
 async def test_a_reused_pooled_cli_shows_the_next_call_nothing_of_the_last(caplog: pytest.LogCaptureFixture) -> None:

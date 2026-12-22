@@ -22,10 +22,20 @@ the string `claude-sonnet-5-6` is in its binary, and 0.2.200's (2.1.353) has non
   `thinking={"type": "disabled"}` on `claude-sonnet-5-6`, must answer in its schema. The subscription model sends
   that as `--thinking disabled` (the SDK's `ThinkingConfigDisabled`); the model refuses it at every effort, and CLI
   2.1.354 retries without the thinking field ("the API refused thinking:{type:'disabled'} for model ... Sending the
-  request again without the thinking field", read from the bundled binary). The release gate proves the retry.
+  request again without the thinking field", read from the bundled binary). The release gate proves the retry, and
+  reads each pooled CLI's arguments and environment from `/proc`: `--thinking=disabled`, `--effort=low`,
+  `CLAUDE_CODE_EFFORT_LEVEL=low`.
+- The subscription model sends effort `low` (`_NO_THINKING_EFFORT`, the lowest the CLI takes) to a call that asks for
+  no thinking, given or defaulted, and names no effort; it sent `high`. A model that cannot switch thinking off thinks
+  anyway, least at `low`. The HTTP negotiation's rule, with no per-model fact. Thinking on with no effort keeps
+  `high`; a named effort is kept. `CLAUDE_CODE_EFFORT_LEVEL` carries the same word. Tests in
+  `test_claude_cli_api_parity.py`, mutation-checked: the no-thinking default back to `high` fails 3, a named effort
+  ignored fails 4, `low` with thinking on fails 1.
 - Not run here: `scripts/test-live-claude-cli.sh` needs `CLAUDE_CODE_OAUTH_TOKEN`; the release workflow runs it on
   the tag.
 
 ## Consumer note
 A host on the `claude-cli` extra resolves claude-agent-sdk 0.2.201 or newer. A host with a 14-day `exclude-newer`
-cooldown needs the same `claude-agent-sdk` exemption, or its lock cannot resolve 0.2.201 until 2027-01-04.
+cooldown needs the same `claude-agent-sdk` exemption, or its lock cannot resolve 0.2.201 until 2027-01-04. A
+subscription call with no thinking and no effort named runs at effort `low`, where it ran at `high`; name
+`effort="high"` to keep the old one.
