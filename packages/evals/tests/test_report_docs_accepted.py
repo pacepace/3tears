@@ -101,9 +101,10 @@ _REPINNED: dict[str, str] = {
     # every figure, arm, aspect and id are unchanged, and the run's recording replays to the same document on it.
     "report-snapshot:7f4771294a60ba16d58f771e91533101": "report-snapshot:983c28aa6bfbed1f3e99c2753cae103d",
     # 2026-12-22: each contrast carries how often luck alone gives its gap, every other comparison on an aspect is listed
-    # beside them, and late criteria name their aspects. Each is read off evidence the input held, no figure it stated
+    # beside them, late criteria name their aspects, and each contrast carries its likely range and the control's mean
+    # over the cases it was read on. Each is read off evidence the input held, no figure it stated
     # moved, and the run's recording replays to the same document on it.
-    "report-snapshot:1fccb234cdb30e5f536fb902dd0b5954": "report-snapshot:408082244e9aefb802aa0468edd38fb1",
+    "report-snapshot:1fccb234cdb30e5f536fb902dd0b5954": "report-snapshot:2a659f03a26c5d1abc1627093714ad97",
 }
 
 
