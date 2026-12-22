@@ -127,6 +127,12 @@ _STORED_REASON_WORDS: dict[str, str] = {
     ),
 }
 
+#: The same reason in a written report, which says how likely luck is and never that two arms cannot be told apart.
+_UNIFORM_MOVE_WRITTEN = (
+    "every case moved by the same amount, and the measure declares no range, so the strict test cannot rule out a rare "
+    "large move the other way; declaring value_range on the measure lets it be tested"
+)
+
 
 #: A campaign reading's stored reason for a superiority row whose interval reaches zero
 #: (``its interval reaches zero, so v2 and v1 are not separated``), stored with an analysis's readings (its frame):
@@ -173,6 +179,21 @@ def reason_words(reason: str | None) -> str | None:
         reason = reason.replace(stored, said)
     reason = _STORED_CORRECTED_LEVEL.sub(r"clears zero at \g<nominal> on its own, not once corrected across ", reason)
     return _STORED_UNSEPARATED.sub(r"its interval reaches zero, so the evidence cannot tell \g<arms> apart", reason)
+
+
+def written_reason(reason: str | None) -> str | None:
+    """A reason a bundle stores, as a written report's figures say it: as :func:`reason_words`, but where the reason is
+    that a pass rate's interval reaches zero, that much alone, never that its two arms cannot be told apart: the report
+    says how likely luck is, and the interval is a stricter test's.
+
+    :param reason: The reason as the bundle stores it, or None where it stores none.
+    :return: The reason in the report's words, or None.
+    """
+    if reason is None:
+        return None
+    reason = _STORED_UNSEPARATED.sub("its interval, a stricter test's, reaches zero", reason)
+    reason = reason.replace(UNIFORM_MOVE_NEEDS_RANGE, _UNIFORM_MOVE_WRITTEN)
+    return reason_words(reason)
 
 
 def comparison_words(verdict: ComparisonVerdict, arm: str, control: str, *, higher_is_better: bool = True) -> str:
@@ -1011,5 +1032,6 @@ __all__ = [
     "reading_verb",
     "reading_name",
     "reason_words",
+    "written_reason",
     "worded",
 ]

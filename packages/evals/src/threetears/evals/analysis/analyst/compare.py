@@ -23,7 +23,8 @@ binomial spread to read, so no interval. Read as if each such slice held that ma
 distinct cases times the slice's traffic share (and, on a repeated design, its trials times the share); every figure read under it is keyed ``assumed.<cases>.compare.``, so it reads
 as an assumption wherever it is cited, and a place whose figures state their count is read as they state it.
 
-**What a row says.** The two means, the difference (in points for a rate), its interval and level, whether the
+**What a row says.** The two means, the difference (in points for a rate), its interval and level, how often luck alone
+would give the difference where a contrast of the two arms holds it, whether the
 interval excludes zero, and, where it does and the measure states which way is better, the arm ahead. A slice where
 either arm states no spread is listed with why, and no interval.
 
@@ -59,6 +60,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from threetears.evals.analysis.analyst.cited import CitedFigure, cite, contrast_key
 from threetears.evals.analysis.errors import UnstatedFigure
+from threetears.evals.analysis.report.keys.luck import gap_contrast
 from threetears.evals.analysis.report.keys.separation import pairing_contrast
 from threetears.evals.analysis.report.keys.settle import ASSUMED_SHARE, assumable, separation_wheres
 from threetears.evals.analysis.report_input import Contrast, ReportInput
@@ -221,10 +223,19 @@ class ComparisonRow(BaseModel):
         description="True where the interval may be too narrow: the arms in nested ran more trials than cases, and "
         "the interval counts trials, observations or an unstated unit (notes says why once).",
     )
-    excludes_zero: bool | None = Field(description="Whether the interval excludes zero; None with no interval.")
+    luck: CitedFigure | None = Field(
+        default=None,
+        description="How often luck alone would give the difference, by its contrast's `.luck` key: what says whether "
+        "the arms differ, where the interval says how big the difference could be. None where the input holds no "
+        "contrast of the two arms here, or one with no luck.",
+    )
+    excludes_zero: bool | None = Field(
+        description="Whether the interval excludes zero; None with no interval. False beside a low luck is no "
+        "contradiction: the interval is the stricter test."
+    )
     ahead: str | None = Field(
-        description="The arm ahead, as arm:<id>, where the interval excludes zero and the measure states which way "
-        "is better; None otherwise."
+        description="The arm ahead by the interval, as arm:<id>, where it excludes zero and the measure states which "
+        "way is better; None otherwise, which says nothing against a direction luck would rarely give."
     )
     unread: str = Field(description="Why no interval is read here; empty where one is.")
 
@@ -347,12 +358,13 @@ def _row(
         if excludes and direction != "unstated":
             first_ahead = (low > 0) == (direction == "higher_is_better")
             ahead = _arm(first if first_ahead else second)
+    difference = cite(f"{prefix}.difference", report_input)
     return ComparisonRow(
         where=where,
         name=place_name(report_input, where),
         first=cite(mean_key(report_input, first, key, where), report_input),
         second=cite(mean_key(report_input, second, key, where), report_input),
-        difference=cite(f"{prefix}.difference", report_input),
+        difference=difference,
         interval=interval,
         level=level,
         basis=cite(f"{prefix}.basis", report_input) if interval is not None else None,
@@ -362,10 +374,24 @@ def _row(
         nested=nested,
         counted_unstated=interval is not None and paired is not None and not cases,
         may_be_narrow=bool(nested),
+        luck=_luck(report_input, first, second, key, where, difference),
         excludes_zero=excludes,
         ahead=ahead,
         unread=why,
     )
+
+
+def _luck(
+    report_input: ReportInput, first: str, second: str, key: str, where: str, difference: CitedFigure
+) -> CitedFigure | None:
+    """How often luck alone would give a row's difference, cited by its contrast's key: held only overall, where one of
+    the two arms is the control; None elsewhere."""
+    if where != "overall" or not isinstance(difference.value, float):
+        return None
+    contrast = gap_contrast(report_input, first, second, key, difference.value)
+    if contrast is None or contrast.luck is None:
+        return None
+    return cite(f"{contrast_key(report_input, contrast)}.luck", report_input)
 
 
 def _spread_keys(report_input: ReportInput, first: str, second: str) -> list[str]:

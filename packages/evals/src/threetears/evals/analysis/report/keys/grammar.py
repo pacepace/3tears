@@ -191,6 +191,18 @@ def _example_input() -> ReportInput:
                     "interval": [-190, -140],
                 },
             ],
+            "exploratory": [
+                {
+                    "arm": "fast.v2",
+                    "measure": "latency_ms",
+                    "kind": "measure",
+                    "aspect": "answers",
+                    "verdict": "not_separated",
+                    "delta": 45,
+                    "interval": [-12, 102],
+                    "luck": 0.06,
+                }
+            ],
             "contrast_families": [
                 {"aspect": "answers", "correction": "holm", "alpha": 0.05, "family_size": 1},
                 {"correction": "none", "family_size": 1},
@@ -244,6 +256,8 @@ _FILTER_EXAMPLES: dict[str, str] = {
     "usd_per_1k": "scoreboard.base.reply_cost_usd|usd_per_1k",
     "usd_whole": "cost_per_month.base|usd_whole",
     "words": "count.arms|words",
+    "said": "aspects.answers.contrast.fast.v2.latency_ms.luck|said",
+    "tag": "aspects.answers.contrast.fast.v2.latency_ms.luck|tag",
 }
 
 
@@ -273,7 +287,7 @@ def _grammar_rules() -> list[str]:
         "figure keys differently, follow this section.",
         "Never type a number into prose. Where a sentence needs one, write a figure key: `{path|filter|filter}`, "
         "in single braces. (`{{…}}` is a different grammar and is refused here.) Write `{arm:<id>}` where a sentence "
-        "names an arm: it prints the arm's short name and letter tag.",
+        "names an arm: it prints the arm's short name.",
         "A path is matched against the ids this input holds, never split at dots: write an id exactly as the input "
         "spells it, dots and spaces included (`reading.fast.v2.change` is arm `fast.v2`). A path that reads two ways, "
         "or names nothing the input holds, is refused and sent back naming what could come next. Where the input "
@@ -293,6 +307,12 @@ def _grammar_filters(example: ReportInput, names: Mapping[str, str], forms: Page
         lines.append(f'- `{name}`: {means}. `{{{example_key}}}` reads "{shown}".')  # one line: module constants
     sentence = "{arm:fast.v2} is down {reading.fast.v2.change|abs|pts} points ({reading.fast.v2.interval|pts})."
     lines.append(f'For example, "{sentence}" reads "{render(sentence, names, forms=forms)}".')
+    luck = "aspects.answers.contrast.fast.v2.latency_ms.luck"
+    share, chance = f"{{{luck}}}", f"Luck alone would do this {{{luck}|said}}."
+    lines.append(
+        f'A luck figure without a filter reads as its share: `{share}` reads "{render(share, names, forms=forms)}", and '
+        f'"{chance}" reads "{render(chance, names, forms=forms)}".'
+    )
     per_reply = "scoreboard.base.reply_cost_usd"
     lines.append(
         "A key prints its own unit (`%`, `$`, `ms`, `s`, or per 1,000 of what the input's cost counts, such as "

@@ -584,7 +584,10 @@ _EVALS_BYTES = "538f6e57a849d0df313966208d23a451391b5f50a3c1a6a8d5125a13527b9334
 #: The editor's and the analyst's moved again when ``count.failures`` came to count the trials the pass rule failed, the
 #: scoreboard's ``failed``: the counts family's line reads "the examples kept and the trials the pass rule failed", and,
 #: in the editor's, the count and scoreboard keys say the two count the same trials.
-_EDITOR_BYTES = "16e8efd95dafa7510f5bfc8347c236b2c7e0b511aa8a6f4f477f10ac9a4da955"
+#: The editor's and the analyst's moved again when the grammar came to teach how likely luck is (a contrast's `luck` and
+#: `verdict`, the `said` and `tag` filters), an arm's key to print its name alone, and ``contrasts_list`` and
+#: ``arms_compare`` to say which question the luck answers and which the interval.
+_EDITOR_BYTES = "53f81bca2b9dfe500633d98590aa13a32f5d3062909d54872b9312f9a0019438"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -612,7 +615,8 @@ _ANALYST_ACTIONS_BEFORE = [
 #: only when a writer asks (``{criteria.p95.fast.v2.gap|signed}`` reads "+520 ms").
 #: Moved again when ``count.failures`` came to count the trials the pass rule failed: the counts family's line reads
 #: "the examples kept and the trials the pass rule failed".
-_ANALYST_BYTES = "11151f9914ade36847c126d994e5f5195196e00b2d490fd82a64b31e2902a39e"
+#: Moved again when the grammar and the two contrast actions came to say how likely luck is (see _EDITOR_BYTES).
+_ANALYST_BYTES = "c2c683f6cfee600ebd9bbf3bcb9796bf2535dfc6f2cd01c87413238def81170f"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

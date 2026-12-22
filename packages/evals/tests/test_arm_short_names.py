@@ -308,5 +308,4 @@ class TestTheReportInputCarriesIt:
             "{arm:v2} against {arm:v4}", {"v2": "computed v2", "v4": "computed v4"}, forms=PageForms.of(built)
         )
 
-        assert written.startswith("Second try (A)") and "computed v2" not in written
-        assert written.endswith("computed v4 (C)")
+        assert written == "Second try against computed v4"

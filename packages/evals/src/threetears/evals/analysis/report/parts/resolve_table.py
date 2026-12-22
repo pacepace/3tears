@@ -5,9 +5,11 @@ A row per selected row, in the input's order (the arms in the chart's order), co
 ==============  ===================================================================================================
 source          columns
 ==============  ===================================================================================================
-readings        the arm, its change in points with its interval, the pipeline's reading
+readings        the arm, its change in points with its interval, how often luck alone would do this, and what the
+                change comes to by it (the pipeline's reading where the input holds no luck)
 contrasts       the arm, the measure (naming the aspect where two aspects' contrasts share it), the change (a
-                rate's in points) with its interval, the verdict
+                rate's in points) with its interval, how often luck alone would do this, and what it comes to by it
+                (the strict test's verdict where the input holds no luck)
 measures,       wide: a row per arm, a column per measure holding its figure (its mean, else the statistic a
 judged,         criterion on it reads) with its interval; money stated per 1,000 of what it counts (per 1,000
                 replies for money per reply)
@@ -32,6 +34,11 @@ settle          the arm, the line (and place), the size at which four runs in fi
 levers          the setting (or the two an interaction crosses), the move, the effect (or difference), its interval,
                 level, and an interaction's verdict
 ==============  ===================================================================================================
+
+**A change is read by its luck.** Wherever the input holds how often luck alone would give the change a row prints
+(:mod:`~threetears.evals.analysis.report.keys.luck`), whatever source drew it, a compare row's and a setting's effect
+included, the row says that figure and what the change comes to by it, so its verdict never disagrees with its luck. A
+contrast or a reading with none says it was not measured and keeps the strict test's answer.
 
 **Wide, so paired figures sit side by side.** An arm's pass rate, cost and latency are one row, each in its
 measure's column headed by its reader name, rather than three rows a reader pairs by eye.
@@ -64,6 +71,7 @@ from threetears.evals.analysis.quantities import MONEY, is_money
 from threetears.evals.analysis.report.blocks import CellValue, TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import OPEN_ABOVE
 from threetears.evals.analysis.report.cost_unit import MoneyRuler
+from threetears.evals.analysis.report.luck_words import LUCK_UNKNOWN, UNDECIDED, UNDECIDED_NO_LUCK, luck_said
 from threetears.evals.analysis.report.number_forms.printed import ColumnMoney
 from threetears.evals.analysis.report.parts.charting import (
     ChartContext,
@@ -80,11 +88,25 @@ from threetears.evals.analysis.report.parts.charting import (
     stat_interval,
     stat_value,
 )
+from threetears.evals.analysis.report.keys.luck import (
+    ChangeLuck,
+    change_luck,
+    contrast_luck,
+    contrast_said,
+    reading_luck,
+    reading_said,
+)
 from threetears.evals.analysis.report.keys.reads import cost_basis, held_means
 from threetears.evals.analysis.report.keys.resolve import figure_unit
 from threetears.evals.analysis.report.parts.look import Quantity, in_change_form, quantity, quantity_of
 from threetears.evals.analysis.report.parts.model import WRITER_SECTION
-from threetears.evals.analysis.report.parts.resolve_changes import compare_basis, lever_label, narrow_notes
+from threetears.evals.analysis.report.parts.resolve_changes import (
+    compare_basis,
+    corrects_several,
+    lever_label,
+    luck_notes,
+    narrow_notes,
+)
 from threetears.evals.analysis.report.parts.resolve_magnitudes import price_notes, settle_label, settle_notes
 from threetears.evals.analysis.analyst.cited import CitedFigure
 from threetears.evals.analysis.analyst.compare import ComparisonRow
@@ -109,7 +131,7 @@ from threetears.evals.analysis.report_input import (
     Unanswered,
 )
 from threetears.evals.analysis.report.parts.tables import unanswered_calls_said
-from threetears.evals.analysis.report.rows import PriceStep, lever_arms, query_aspect
+from threetears.evals.analysis.report.rows import OVERALL, PriceStep, lever_arms, lever_place, query_aspect
 from threetears.evals.analysis.report.parts.words import (
     PRICE_STEP_TEMPLATE,
     CELL_TEMPLATE,
@@ -119,6 +141,7 @@ from threetears.evals.analysis.report.parts.words import (
     OVERALL_WORD,
     TABLE_HEADERS,
     TABLE_ORDER,
+    luck_status,
 )
 from threetears.evals.analysis.style import humanize, lever_reader_name
 
@@ -197,6 +220,20 @@ def _words(value: str | None) -> TableCell:
     return TableCell(value=value or None)
 
 
+def _luck_cells(luck: ChangeLuck | None, otherwise: str | None = None) -> _LaidRow:
+    """A change's two luck cells: how often luck alone would do it, and what it comes to, in a pill coloured by its band
+    and direction. Where the input holds no luck the first says it was not measured, and the second says ``otherwise``,
+    the strict test's own answer (an undecided one as :data:`~threetears.evals.analysis.report.luck_words.UNDECIDED`,
+    the cell before it saying what is missing); a row that says neither (``otherwise`` None) leaves both empty."""
+    if luck is not None:
+        status = luck_status(luck.luck, luck.better)
+        return {"luck": _words(luck_said(luck.luck)), "so": TableCell(value=luck.said, status=status)}
+    if otherwise is None:
+        return {"luck": TableCell(value=None), "so": TableCell(value=None)}
+    said = UNDECIDED if otherwise == UNDECIDED_NO_LUCK else humanize("dimension", otherwise)
+    return {"luck": _words(LUCK_UNKNOWN), "so": _words(said)}
+
+
 def _kept_arms(context: ChartContext, held: Iterator[str]) -> list[str]:
     allowed = set(context.query.arms) or set(context.look.arms)
     return context.arm_order(arm for arm in held if arm in allowed)
@@ -235,6 +272,9 @@ def _column_quantity(context: ChartContext, key: str, stats: Iterable[Stat | Non
 
 def _readings(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
     by_arm = {row.arm: row.item for row in context.rows() if isinstance(row.item, Reading)}
+    aspect = query_aspect(context.query.aspect, context.report_input)
+    if aspect is None:
+        return
     forms = context.forms
     for arm in context.arm_order(by_arm):
         reading = by_arm[arm]
@@ -249,7 +289,9 @@ def _readings(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
                 float(interval[0]), float(interval[1]), drawn, measure=TRIAL_PASS_NAME, kind="trial"
             )
             row[f"change{_INTERVAL_COLUMN}"] = TableCell(value=ends.text)
-        yield row | {"reading": _words(humanize("dimension", reading.reading))}
+        luck = reading_luck(context.report_input, aspect.id, reading)
+        row.update(_luck_cells(luck, reading_said(context.report_input, aspect.id, reading)))
+        yield row
 
 
 def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
@@ -266,6 +308,7 @@ def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
         }
         for arm in context.arm_order(group.by_arm):
             contrast = group.by_arm[arm]
+            came_to = _luck_cells(contrast_luck(report_input, contrast), contrast_said(report_input, contrast))
             drawn = drawn_as[units[arm]]
             interval = contrast.interval
             decided = (
@@ -287,7 +330,7 @@ def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
                     "measure": _words(contrast_words(report_input, contrast, group.aspect if group.split else None)),
                     "change": change,
                     **({f"change{_INTERVAL_COLUMN}": ends} if ends is not None else {}),
-                    "verdict": _words(humanize("dimension", contrast.verdict)),
+                    **came_to,
                 }
                 continue
             yield {
@@ -305,7 +348,7 @@ def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
                     if interval is not None and contrast.delta is not None
                     else None,
                 ),
-                "verdict": _words(humanize("dimension", contrast.verdict)),
+                **came_to,
             }
 
 
@@ -559,8 +602,27 @@ def _compare(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
             "difference": _read(item.difference),
             "interval": _read(item.interval),
             "level": _read(item.level),
+            **_luck_cells(_compared_luck(context, item, row.key)),
             "basis": _words(compare_basis(context, item, row.key) or None),
         }
+
+
+def _compared_luck(context: ChartContext, row: ComparisonRow, key: str) -> ChangeLuck | None:
+    """The luck of a compare row's difference: held only overall, where the row's two arms are a contrast's."""
+    if row.where != OVERALL or not isinstance(row.difference.value, float):
+        return None
+    first, second = context.query.arms
+    return change_luck(context.report_input, first, second, key, row.difference.value)
+
+
+def _effect_luck(context: ChartContext, row: EffectRow, key: str) -> ChangeLuck | None:
+    """The luck of a setting's effect: held only overall, where one of the two arms it is moved between is the
+    control."""
+    effect = row.figures[0].value
+    if lever_place(context.query, context.report_input) is not None or not isinstance(effect, float):
+        return None
+    start, end = lever_arms(row, context.report_input)
+    return change_luck(context.report_input, end, start, key, effect)
 
 
 def _settle(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
@@ -621,6 +683,7 @@ def _levers(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
             "difference": _read(item.figures[0]),
             "interval": _read(by_field.get("interval")),
             "level": _read(by_field.get("level")),
+            **_luck_cells(_effect_luck(context, item, row.key) if isinstance(item, EffectRow) else None),
             "verdict": _words(item.verdict if isinstance(item, InteractionRow) else None),
         }
 
@@ -671,8 +734,8 @@ def _prices(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
 #: Each source's rows, and its columns in order: its fixed ones, with the measure columns its reader lays out (a wide
 #: table's) where :data:`_MEASURE_COLUMN` stands.
 _SOURCES: dict[str, tuple[Callable[[ChartContext, _Laid], Iterator[_Row]], tuple[str, ...]]] = {
-    "readings": (_readings, ("arm", "change", "reading")),
-    "contrasts": (_contrasts, ("arm", "measure", "change", "verdict")),
+    "readings": (_readings, ("arm", "change", "luck", "so")),
+    "contrasts": (_contrasts, ("arm", "measure", "change", "luck", "so")),
     "measures": (_figures, ("arm", _MEASURE_COLUMN)),
     "judged": (_figures, ("arm", _MEASURE_COLUMN)),
     "configs": (_figures, ("arm", _MEASURE_COLUMN)),
@@ -686,9 +749,9 @@ _SOURCES: dict[str, tuple[Callable[[ChartContext, _Laid], Iterator[_Row]], tuple
     "human_pref": (_human_pref, ("slice", "prefers_control")),
     "prices": (_prices, ("step", "per_point")),
     "bar_reads": (_bar_reads, ("aspect", "measure", "arm", "value", "bar", "status")),
-    "compare": (_compare, ("place", "first", "second", "difference", "interval", "level", "basis")),
+    "compare": (_compare, ("place", "first", "second", "difference", "interval", "level", "luck", "so", "basis")),
     "settle": (_settle, ("arm", "against", "needed", "needed_one_sided")),
-    "levers": (_levers, ("setting", "move", "difference", "interval", "level", "verdict")),
+    "levers": (_levers, ("setting", "move", "difference", "interval", "level", "luck", "so", "verdict")),
 }
 
 
@@ -746,6 +809,28 @@ def _filled(
     return kept, [{column.key: row[column.key] for column in kept if column.key in row} for row in rows]
 
 
+def _luck_captions(context: ChartContext) -> tuple[str, ...]:
+    """What a table of the pipeline's own changes says under it of the intervals beside its luck, as a chart of them
+    does (:func:`~threetears.evals.analysis.report.parts.resolve_changes.luck_notes`). A change with no luck is told by
+    its own cell, so only the changes that hold one are read here."""
+    held: list[tuple[str, ChangeLuck | None, tuple[float, float] | None]] = []
+    aspects: set[str | None] = set()
+    read = query_aspect(context.query.aspect, context.report_input)
+    for row in context.rows():
+        item = row.item
+        if isinstance(item, Contrast):
+            luck, interval, aspect = contrast_luck(context.report_input, item), item.interval, item.aspect
+        elif isinstance(item, Reading) and read is not None:
+            luck, interval, aspect = reading_luck(context.report_input, read.id, item), item.within_interval, read.id
+        else:
+            continue
+        if luck is not None:
+            held.append((row.label, luck, (float(interval[0]), float(interval[1])) if interval is not None else None))
+            aspects.add(aspect)
+    families = [family for family in context.report_input.contrast_families if family.aspect in aspects]
+    return luck_notes(held, every=corrects_several(families), on="table")
+
+
 def _table(context: ChartContext) -> Drawn:
     reader, keys = _SOURCES[context.query.source]
     measured: _Laid = []
@@ -784,6 +869,7 @@ def _table(context: ChartContext) -> Drawn:
         if context.query.source == "compare"
         else computed_notes(context)
     )
+    notes = (*notes, *_luck_captions(context))
     table = TableBlock(
         section=WRITER_SECTION,
         name=context.query.source,

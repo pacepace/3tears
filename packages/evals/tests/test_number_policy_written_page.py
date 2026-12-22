@@ -64,11 +64,18 @@ def test_the_change_chart_s_head_reads_the_pass_rate_at_its_measure_s_precision(
 
 
 def test_the_change_chart_reads_qwen_s_change_its_interval_and_its_note_at_one_precision() -> None:
-    """Change chart, qwen3.8-flash: ``-7.6 pts · -12.9 to -1.8 pts · -7.6 pts worse``, at the pass rate's one
-    precision, its values table writing the unit its values are read in (rule 3: an interval alone ends on its
-    unit)."""
+    """Change chart, qwen3.8-flash: ``-7.6 pts · -12.9 to -1.8 pts``, at the pass rate's one precision, its
+    values table writing the unit its values are read in (rule 3: an interval alone ends on its unit), then its luck and
+    what it comes to by it; the note's figure is the value's, so it is not printed twice."""
     assert (
-        _row("Pass rate · September 85.3%", "A · qwen3.8-flash", "-7.6 pts", "-12.9 to -1.8 pts", "-7.6 pts worse")
+        _row(
+            "Pass rate · September 85.3%",
+            "A · qwen3.8-flash",
+            "-7.6 pts",
+            "-12.9 to -1.8 pts",
+            "under 0.1% of the time",
+            "clearly worse",
+        )
         in _lines()
     )
 
@@ -77,16 +84,18 @@ def test_1017_s_change_reads_as_its_prose_does() -> None:
     """Prose, 1017: its drop of ``3.0`` points sits beside ``-3.0 pts (-7.4 to +2.6 pts)``, one precision."""
     lines = _lines()
     assert (
-        _row("Pass rate · September 85.3%", "B · 1017", "-3.0 pts", "-7.4 to +2.6 pts", "-3.0 pts cannot tell apart")
+        _row(
+            "Pass rate · September 85.3%", "B · 1017", "-3.0 pts", "-7.4 to +2.6 pts", "5% of the time", "likely worse"
+        )
         in lines
     )
-    assert any("1017 (B)'s drop of 3.0 points" in line for line in lines)
+    assert any("1017's drop of 3.0 points" in line for line in lines)
 
 
 def test_the_margin_reads_as_declared_on_the_chart_and_in_the_prose() -> None:
     """Margin line: ``margin -15 pts``, its value ``-15 pts``, never ``-15.0``, as the prose's ``15-point margin``."""
     lines = _lines()
-    assert _row("margin -15 pts; shaded: no worse than the margin", "-15 pts", "", "") in lines
+    assert _row("margin -15 pts; shaded: no worse than the margin", "-15 pts", "", "", "") in lines
     assert any("the 15-point margin" in line for line in lines)
     assert not any("-15.0" in line for line in lines)
 
