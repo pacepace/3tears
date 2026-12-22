@@ -128,6 +128,11 @@ ANALYSTS_OWN = frozenset({"exploratory", "descriptive", "cost_sources"})
 CONTRASTS_LUCK = frozenset({"luck", "luck_range", "luck_withheld", "baseline", "baseline_n_cases"})
 
 
+#: What an input's caveats state since the move, a page's and an analyst's alike: the measures the runs recorded and no
+#: arm is compared on, read off the bundle's catalog. ``test_what_was_tested.py`` holds what it says.
+NOT_COMPARED = "not_compared"
+
+
 def _without_the_analysts_own(document: dict[str, Any]) -> dict[str, Any]:
     """An input's document with what only an analyst's states since the move set apart."""
     contrasts = [
@@ -157,6 +162,7 @@ def _rounded_digest(built: ReportInput) -> str:
     assert FILLED <= set(document), "the builder fills the caveat list and the first screen"
     document = _without_looks({key: value for key, value in document.items() if key not in FILLED})
     document = _without_the_analysts_own(document)
+    document["caveats"] = {key: value for key, value in document["caveats"].items() if key != NOT_COMPARED}
     return hashlib.sha256(identity_json(document).encode("utf-8")).hexdigest()
 
 
