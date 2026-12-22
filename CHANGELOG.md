@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### search: the SearXNG notice says why an engine was unresponsive (#1559)
+
+**Changed:** `SearxngAdapter` keeps the reason SearXNG gives for each entry of `unresponsive_engines` (an
+`[engine, error]` pair, or an object with `error`/`reason`) and carries it into the notice and the adapter's warning
+log: `braveapi (access denied)`; an entry with no reason names the engine alone. The notice reads "searxng reported
+engines unresponsive, so this result set is narrower than the query: ..." instead of "searxng engines did not answer,
+...". Hosts that match on the old wording must match on the new one; no code in this repo does.
+
 ## v0.100.1 -- 2026-12-20
 
 ### core: a recreate's key work runs on a thread
