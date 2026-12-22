@@ -301,7 +301,7 @@ def test_no_listing_line_holds_a_cut_of_a_prompt_or_of_the_question() -> None:
         assert "(none)" not in printed, printed
         assert not any(prompt[:20] in printed for prompt in _PROMPTS), printed
     assert line.title == (
-        "Changed extractor instructions (A) vs Changed extractor instructions (B) vs extractor instructions not changed · "
+        "Changed extractor instructions (A) vs Changed extractor instructions (B) vs Extractor instructions not changed · "
         "extract_invoice_fields (instructions)"
     )
     assert line.question == question, "the question prints whole, in its own field"
