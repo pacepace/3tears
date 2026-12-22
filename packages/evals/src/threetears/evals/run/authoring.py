@@ -60,6 +60,7 @@ from threetears.evals.kernel.host.eval_host import EvalHost, IgnoresTemplateFiel
 from threetears.evals.kernel.host.kinds import freeze
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.host.world import resolve_preconditions
+from threetears.evals.kernel.metrics import list_metrics
 from threetears.evals.kernel.template_content import UNMEASURED_TEMPLATE_FIELDS, measured_template_digest
 from threetears.evals.schema.models import (
     TEMPLATE_PRESENTATION_FIELDS,
@@ -69,6 +70,7 @@ from threetears.evals.schema.models import (
     RubricDim,
     RubricDimTombstone,
     JudgeConfigTombstone,
+    unit_dim_reading_names,
     utc_now_iso,
 )
 from threetears.evals.run.check_controls import refuse_non_discriminating_checks
@@ -145,6 +147,40 @@ def refuse_claim_names_a_measure_holds(template: EvalTemplate, *, profile: HostP
     if (clash := claim_names_a_measure_holds(template, profile.measures)) is not None:
         raise ValidationFailedError(
             f"template {template.name!r}: {clash}", remedy="rename the claim criterion, or the host's measure"
+        )
+
+
+def refuse_dimension_names_a_measure_holds(template: EvalTemplate, *, profile: HostProfile) -> None:
+    """Refuse a template whose rubric or unit dimension takes the name of a measure the host or the engine describes.
+
+    A bar, a reading and a report's figure name a dimension and a measure alike by name, and the name is resolved to
+    the measure first (:func:`~threetears.evals.kernel.declaration.resolve_bar_name`), so a bar meant for the judged
+    score would be cleared on the host's number with nothing said. A unit dimension takes two names, its own and that
+    of its count of units, and both are asked. Asked where a template is admitted, where an update writes its
+    dimensions, and again where it launches, since a host's measures may grow after a template is written.
+
+    :param template: The template.
+    :param profile: The host, whose measure registry is checked.
+    :raises ValidationFailedError: A dimension's name, or a name its readings take, is a described measure's; every one
+        is named.
+    """
+    described = {descriptor.name for descriptor in list_metrics(profile.measures)}
+    clashes = [("rubric", dim.name, dim.name) for dim in template.rubric if dim.name in described]
+    clashes += [
+        ("unit", dim.name, name)
+        for dim in template.unit_rubric
+        for name in unit_dim_reading_names(dim.name)
+        if name in described
+    ]
+    if clashes:
+        raise ValidationFailedError(
+            f"template {template.name!r}: "
+            + "; ".join(
+                f"{kind} dimension {dim!r} reads as {name!r}, and the host describes the measure {name!r}, so a bar on "
+                "that name would read the measure in place of the judged score"
+                for kind, dim, name in clashes
+            ),
+            remedy="rename the dimension, or the host's measure",
         )
 
 
@@ -248,7 +284,8 @@ def create_template(
     :return: The persisted :class:`~threetears.evals.schema.models.EvalTemplate`.
     :raises ValidationFailedError: ``definition`` fails template validation, its
         ``kind_spec`` is refused by the kind's spec model (naming the field),
-        its rubric carries a non-namespaced dim name, its ``tools_allowed``
+        its rubric carries a non-namespaced dim name, a dimension takes a described measure's name
+        (:func:`refuse_dimension_names_a_measure_holds`), its ``tools_allowed``
         names a tool type the catalog does not have, one of its
         expressions names world state this host cannot supply, a goal check
         carries no control or does not discriminate between its controls
@@ -339,6 +376,7 @@ def admit_template(
     checks.refuse_undeliverable_template(template)
     refuse_undeclared_judges(template, active_judge_config)
     refuse_claim_names_a_measure_holds(template, profile=profile)
+    refuse_dimension_names_a_measure_holds(template, profile=profile)
     return template
 
 
@@ -862,6 +900,9 @@ def update_template(
     # added since now shadows stays editable in its other fields, and its launch refuses it.
     if "claim_criteria" in fields:
         refuse_claim_names_a_measure_holds(template, profile=host.profile)
+    # And to an update that WRITES a dimension, for the same reason.
+    if {"rubric", "unit_rubric"} & fields.keys():
+        refuse_dimension_names_a_measure_holds(template, profile=host.profile)
     # Unscoped, unlike its neighbours above, and the asymmetry is the point: those check the
     # names an update WRITES so a stored template stays editable around a name the catalog has
     # since dropped, whereas this one is checked against the MERGED template because the
@@ -1282,6 +1323,7 @@ __all__ = [
     "list_rubric_dims",
     "list_templates",
     "refuse_claim_names_a_measure_holds",
+    "refuse_dimension_names_a_measure_holds",
     "refuse_unsound_claim_readers",
     "refuse_undeclared_judges",
     "refuse_unsupplied_world",
