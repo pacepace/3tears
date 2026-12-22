@@ -511,7 +511,8 @@ class OpLog:
             # replaying what is left would hand the consumer a log with its start missing.
             raise OpLogError(
                 f"op-log replay cannot start at {from_seq}: stream={self._stream} holds seqs "
-                f"{first_seq}..{last_seq}; {from_seq}..{first_seq - 1} were purged or trimmed"
+                f"{first_seq}..{last_seq}; {from_seq}..{first_seq - 1} were purged or trimmed. To recover, delete "
+                f"the stream so the next OpLog.open makes it again; the ops it still holds are lost"
             )
 
         consumer = random_consumer_name(_REPLAY_CONSUMER_PREFIX)

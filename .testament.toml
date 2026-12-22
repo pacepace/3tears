@@ -111,7 +111,7 @@ entropy = true
 #   made them expired, and a name-mismatch test passed for the wrong reason).
 live_sites = [
     "packages/core/src/threetears/core/backends/git/repo.py:GitRepo._commit_intent_local",
-    "packages/core/src/threetears/core/backends/git/repo.py:GitRepo._sweep",
+    "packages/core/src/threetears/core/backends/git/repo.py:GitRepo.sweep",
     "packages/search/tests/test_standalone.py:_issue_certificate",
 ]
 

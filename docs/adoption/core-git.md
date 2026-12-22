@@ -105,7 +105,12 @@ async with repo.change("aria: bank 3 keepers") as cs:   # ONE commit
   (`Op-Seq` alone) is stale when the stream stored the op at its number more than 60 seconds after
   that commit's committer time (`OpRecord.stored_at`, JetStream's own timestamp), so keep the broker's
   and the pods' clocks within that. Keep the op the newest trailer names in the log, with every op
-  after it: a purge that keeps the stream's numbering and removes it is refused.
+  after it. A trim of a folder's op-log must never pass the newest trailer's op: keep seq N and above
+  for `Op-Seq: N` (a JetStream purge with `keep`/`seq` up to N, so `first_seq` is N). A purge that
+  keeps the stream's numbering and removes that op is refused on every save, commit and sweep of the
+  folder (`OpLogError`, "purged or trimmed"; the sweep logs it and goes on to the other folders). To
+  recover, delete the stream: the next `OpLog.open` makes it again, the tail reads it as a log made
+  again, and the ops the purged stream still held (saved, never committed) are lost.
 
 Two things to get right when wiring it:
 

@@ -298,7 +298,9 @@ class OpLogTail(Generic[OpT]):
         if held and held[0].seq != in_git:
             raise GitStoreError(
                 f"{repo.config.key}: git's {self.trailer} trailer under {self.scope!r} names op {in_git}, which "
-                f"the op-log no longer holds (it starts at {held[0].seq}); what is committed cannot be told"
+                f"the op-log no longer holds (it starts at {held[0].seq}); what is committed cannot be told. To "
+                f"recover, make the log again (delete its stream; the ops it still holds, saved and never committed, "
+                f"are lost); a trim must keep op {in_git}"
             )
         if not held:
             why = "the log has not reached it"

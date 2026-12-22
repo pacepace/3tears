@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
@@ -28,6 +29,7 @@ from threetears.core.backends.git.wire import (
     encode_failure,
     encode_request,
 )
+from threetears.nats.errors import OpLogError
 from threetears.nats.oplog import AppendResult, OpRecord
 
 
@@ -335,7 +337,7 @@ async def test_commit_listeners_hear_every_commit(make_repo: Any, git_cli: Any) 
 async def test_a_listener_can_tell_the_sweeps_commits_from_an_intents(make_repo: Any, git_cli: Any) -> None:
     """Flips if a commit the sweep made reaches a listener looking like one a caller asked for: a host that meters
     its users' commits counts an intent once and must not count the sweep's commit of the same edits as another."""
-    repo = await seeded(make_repo, git_cli, safety_idle=timedelta(0), sweep_interval=timedelta(milliseconds=50))
+    repo = await seeded(make_repo, git_cli, safety_idle=timedelta(0), sweep_interval=timedelta(hours=1))
     one = tail(MemoryLog())
     await repo.add_tail(one)
     heard: list[CommitResult] = []
@@ -346,10 +348,7 @@ async def test_a_listener_can_tell_the_sweeps_commits_from_an_intents(make_repo:
     repo.on_committed(listen)
     await repo.commit_files({"stories/two/new.md": b"x\n"}, "create")
     await one.save(repo, payload=op("stories/one/scene.md", add="saved"), op_id="a")
-    for _ in range(100):  # listeners hear of a commit after its tail is cleared, so wait for the hearing
-        if len(heard) == 2:
-            break
-        await asyncio.sleep(0.05)
+    await repo.sweep()  # the loop's pass, run here: the loop itself sleeps an hour
     assert [(result.paths, result.swept) for result in heard] == [
         (("stories/two/new.md",), False),
         (("stories/one/scene.md",), True),
@@ -813,6 +812,83 @@ async def test_a_bare_trailer_counts_only_for_ops_the_log_stored_before_its_comm
     stamp = None if after_commit is None else when + after_commit
     log.records += [OpRecord(n, op("stories/one/scene.md", add=f"op {n}"), f"op{n}", stored_at=stamp) for n in (1, 2)]
     assert await tail(log).committed_through(repo) == counted
+
+
+@pytest.mark.parametrize(
+    ("one_ops", "two_ops", "refused"),
+    [(1, 1, True), (1, 2, True), (0, 0, False)],
+    ids=["same-number-other-ops", "other-numbers", "both-at-0"],
+)
+async def test_one_commit_across_two_pending_folders_needs_one_value_of_each_trailer(
+    make_repo: Any, git_cli: Any, one_ops: int, two_ops: int, refused: bool
+) -> None:
+    """Flips if a commit touching the folders of two pending tails is made when their trailers differ (at other
+    numbers, or at one number with other ops, whose digests differ), so one folder's trailer would name the other's
+    op; or is refused when both sit at 0 and carry the same bare ``Op-Seq: 0``. A refusal changes nothing."""
+    repo = await seeded(make_repo, git_cli)
+    root = repo.config.work_tree
+    logs = {"one": MemoryLog(), "two": MemoryLog()}
+    for name, count in (("one", one_ops), ("two", two_ops)):
+        folder = tail(logs[name], f"stories/{name}")
+        await repo.add_tail(folder)
+        for n in range(count):
+            await folder.save(repo, payload=op(f"stories/{name}/scene.md", add=f"{name} {n}"), op_id=f"{name}{n}")
+    head = repo.git.head()
+    scenes = {name: (root / f"stories/{name}/scene.md").read_bytes() for name in logs}
+    records = {name: list(log.records) for name, log in logs.items()}
+    pending = repo.pending_paths()
+    files = {"stories/one/new.md": b"x\n", "stories/two/new.md": b"y\n"}
+
+    if refused:
+        with pytest.raises(GitStoreError, match="commit them apart"):
+            await repo.commit_files(files, "across")
+        assert repo.git.head() == head
+        assert not (root / "stories/one/new.md").exists() and not (root / "stories/two/new.md").exists()
+        assert {name: (root / f"stories/{name}/scene.md").read_bytes() for name in logs} == scenes
+        assert {name: list(log.records) for name, log in logs.items()} == records
+        assert repo.pending_paths() == pending
+    else:
+        result = await repo.commit_files(files, "across")
+        assert result.sha is not None
+        assert committed_seq_from(last_message(repo)) == 0
+        assert "Op-Seq-Hash" not in last_message(repo)
+
+
+class PurgingLog(MemoryLog):
+    """a log that, once ``purged``, refuses every replay as a JetStream stream purged past its start does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.purged = False
+
+    async def replay(self, from_seq: int) -> AsyncIterator[OpRecord]:
+        if self.purged:
+            raise OpLogError(f"op-log replay cannot start at {from_seq}: purged or trimmed")
+        async for record in super().replay(from_seq):
+            yield record
+
+
+async def test_a_sweep_goes_on_past_a_folder_whose_op_log_refuses(
+    make_repo: Any, git_cli: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if one folder's op-log failing (a stream purged past its trailer's op) ends the sweep's pass: the
+    folders after it would never be committed, nor hand edits warned about, on any pass."""
+    repo = await seeded(make_repo, git_cli, safety_idle=timedelta(0), sweep_interval=timedelta(hours=1))
+    broken = PurgingLog()
+    one, two = tail(broken, "stories/one"), tail(MemoryLog(), "stories/two")
+    await repo.add_tail(one)  # first: the sweep reaches it before the healthy folder
+    await repo.add_tail(two)
+    await one.save(repo, payload=op("stories/one/scene.md", add="saved"), op_id="a")
+    await two.save(repo, payload=op("stories/two/scene.md", add="saved"), op_id="b")
+    broken.purged = True
+
+    with caplog.at_level(logging.WARNING, logger="threetears.core.backends.git.repo"):
+        made = await repo.sweep()
+
+    assert [result.paths for result in made] == [("stories/two/scene.md",)]
+    failed = [record for record in caplog.records if "git_store.safety_commit.failed" in record.getMessage()]
+    assert [record.extra_data["scope"] for record in failed] == ["stories/one"]  # type: ignore[attr-defined]
+    assert "OpLogError" in failed[0].extra_data["error"]  # type: ignore[attr-defined]
 
 
 async def test_a_log_missing_the_op_its_trailer_names_is_refused(make_repo: Any, git_cli: Any) -> None:

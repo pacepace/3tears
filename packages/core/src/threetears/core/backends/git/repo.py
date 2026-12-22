@@ -83,7 +83,7 @@ from threetears.core.backends.git.wire import (
     encode_rows,
 )
 from threetears.core.backends.git.writer import COMMIT_HANDLER, READ_HANDLER, WriterRole
-from threetears.nats.errors import NatsClientError
+from threetears.nats.errors import NatsClientError, OpLogError
 from threetears.nats.forward import ForwardedHandlerError, ForwardHandler, NoOwnerError
 from threetears.observe import PeriodicTask, contain, get_logger, retry_bounded
 
@@ -2607,7 +2607,8 @@ class GitRepo:
         uncommitted that long, on the writer; elsewhere nothing. What the sweep loop runs every
         ``sweep_interval``, run once now: for a host that opened a repository its last writer left with saved
         edits, so they are committed as the sweep commits them (``swept``, told to every commit listener)
-        without waiting for the loop. A folder whose commit fails is logged and left for the next pass.
+        without waiting for the loop. A folder whose commit fails (git, the store, or its op-log) is logged and
+        left for the next pass; the other folders and the hand-edit check still run.
 
         :return: the commits it made, each ``swept``
         :rtype: list[CommitResult]
@@ -2620,7 +2621,7 @@ class GitRepo:
                 result = await self._commit_intent_local(
                     scope, _SAFETY_MESSAGE, None, self.config.safety_idle, swept=True
                 )
-            except (GitStoreError, GitError) as exc:
+            except (GitStoreError, GitError, OpLogError) as exc:
                 log.warning(
                     "git_store.safety_commit.failed: saved edits could not be committed; the next sweep tries again",
                     extra={"extra_data": {**self._log, "scope": scope, "error": f"{type(exc).__name__}: {exc}"}},

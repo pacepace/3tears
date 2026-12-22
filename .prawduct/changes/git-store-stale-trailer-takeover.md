@@ -15,8 +15,11 @@ op `Op-Seq` names), and that trailer counts only while the log holds that op at 
 before the digest) is stale when the stream stored the op at its number more than 60 seconds after the commit's
 committer time, read from `OpRecord.stored_at`, which `threetears.nats.OpLog.replay` now sets from JetStream's
 message timestamp. A log made again reads as stale and is replayed whole; only a purge that kept the numbering past
-the named op raises. The sweep's hand-edit warning test now runs `GitRepo.sweep()` itself instead of polling the
-loop for two seconds, which failed on slow pool hosts.
+the named op raises, so a trim must keep the op the newest trailer names. `GitRepo.sweep()` catches that
+`OpLogError` per folder, logs it (`git_store.safety_commit.failed`, naming the folder) and goes on to the other
+folders and the hand-edit check. To recover, delete the stream: `OpLog.open` makes it again, it reads as a log made
+again, and the ops it still held (saved, never committed) are lost. The sweep's hand-edit warning test now runs
+`GitRepo.sweep()` itself instead of polling the loop for two seconds, which failed on slow pool hosts.
 
 Tests (`packages/core/tests/backends_git/test_tail.py`):
 `::test_a_takeover_keeps_an_edit_saved_at_the_stale_trailers_own_sequence`,
@@ -27,8 +30,10 @@ Tests (`packages/core/tests/backends_git/test_tail.py`):
 `::test_a_commit_with_nothing_saved_keeps_the_digest_of_the_op_it_names`,
 `::test_a_log_made_again_reads_the_trailer_as_stale_and_never_refuses`,
 `::test_ops_logged_after_the_commit_its_bare_trailer_is_on_are_pending_after_a_takeover`,
-`::test_a_bare_trailer_counts_only_for_ops_the_log_stored_before_its_commit` and
-`::test_a_log_missing_the_op_its_trailer_names_is_refused`; live, in
+`::test_a_bare_trailer_counts_only_for_ops_the_log_stored_before_its_commit`,
+`::test_a_log_missing_the_op_its_trailer_names_is_refused`,
+`::test_one_commit_across_two_pending_folders_needs_one_value_of_each_trailer` and
+`::test_a_sweep_goes_on_past_a_folder_whose_op_log_refuses`; live, in
 `packages/core/tests/integration/test_git_writer_live.py`:
 `::test_an_op_log_made_again_reads_the_trailer_as_stale_and_its_edits_survive_a_takeover`,
 `::test_an_op_log_purged_past_the_op_its_trailer_names_is_refused`,
@@ -42,5 +47,6 @@ Nothing to change. A commit gains an `Op-Seq-Hash` line; `Op-Seq` and `committed
 `OpRecord` gains `stored_at`, `None` by default. The bare-trailer time rule assumes the broker's clock runs no more
 than 60 seconds ahead of the committing process's. An op-log that does not stamp its records keeps the number rule
 for a bare trailer, and with it the restart window. Keep the op the newest trailer names in the op-log: a stream
-purged up to and including it, numbering kept, now raises where it used to replay. A commit touching the folders
-of two pending tails at the same number is now refused like one at different numbers.
+purged up to and including it, numbering kept, now raises where it used to replay: a trim must keep seq N and
+above, so `first_seq` is N (#1651). A commit touching the folders of two pending tails at the same number is now
+refused like one at different numbers.

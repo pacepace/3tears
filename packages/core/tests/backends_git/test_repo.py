@@ -279,8 +279,8 @@ async def test_status_lists_hand_edits_and_the_sweep_warns_about_old_ones(
     await store.upsert("keepers", keeper("2"))
     old = repo.config.work_tree / "aria/keepers/V3/1.json"
     old.write_text("{}\n")
-    an_hour_ago = (datetime.now(UTC) - timedelta(hours=1)).timestamp()
-    os.utime(old, (an_hour_ago, an_hour_ago))
+    an_hour_before = old.stat().st_mtime - 3600  # from the file's own clock, which the sweep compares on
+    os.utime(old, (an_hour_before, an_hour_before))
     (repo.config.work_tree / "aria/keepers/V3/2.json").write_text("{}\n")  # just now: inside the window
     status = await repo.status()
     assert [(item.path, item.status) for item in status.dirty] == [

@@ -36,7 +36,9 @@ number, until the first commit under the folder. The time rule assumes the broke
 seconds ahead of the committing process's; a skew past that reads a current bare trailer as stale and replays its
 ops onto the HEAD that holds them. Edits made again up to the trailer's number within 60 seconds of its commit fall
 back to the number rule. The log must keep the op the newest trailer names: a stream purged up to and including
-that op, its numbering kept, now raises where it used to replay. One commit touching the folders of two pending
+that op, its numbering kept, now raises where it used to replay; a trim must never pass it. The sweep logs such a
+folder (`git_store.safety_commit.failed`) and goes on to the others. To recover, delete the stream: `OpLog.open`
+makes it again, it reads as a log made again, and the ops it still held are lost. One commit touching the folders of two pending
 tails was already refused ("commit them apart") when their `Op-Seq` values differed; it is now refused also when
 the two numbers match, since their digests differ.
 
@@ -45,8 +47,10 @@ the two numbers match, since their digests differ.
 **Fixed (tests).** `test_status_lists_hand_edits_and_the_sweep_warns_about_old_ones` polled for the sweep loop's
 `git_store.dirty` warning for two seconds against a file written that instant with `safety_idle=0`, so the verdict
 turned on the host's speed and on the file clock against the process clock; it failed on slow pool hosts. It now
-runs `GitRepo.sweep()` once, with the old edit's time set an hour back and a fresh edit inside the window, and
-asserts which path is warned about. Nothing for a consumer to do.
+runs `GitRepo.sweep()` once, with the old edit's time set an hour before its own mtime and a fresh edit inside the
+window, and asserts which path is warned about; `test_a_listener_can_tell_the_sweeps_commits_from_an_intents` runs
+`GitRepo.sweep()` too. `.testament.toml` keeps the hand-edit cutoff's clock live at `GitRepo.sweep`, where it is
+now read. Nothing for a consumer to do.
 
 ### core: a commit listener can tell the sweep's commits from a caller's
 
