@@ -28,6 +28,7 @@ Part of the bundle assembler (:mod:`threetears.evals.analysis.bundle.assemble`).
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -49,8 +50,10 @@ from threetears.evals.analysis.bundle.caps import (
 from threetears.evals.analysis.depth import depth_of
 from threetears.evals.analysis.bundle.schema import (
     AnalysisContextBundle,
+    ArmCostSources,
     ArmPricing,
     ArmScoreboard,
+    CostSourceSpend,
     FailCause,
     JudgedMeasure,
     RoleUnanswered,
@@ -76,7 +79,11 @@ from threetears.evals.kernel.result_condition import (
 )
 from threetears.evals.kernel.scoring import capability_scores, failed_checks, has_pass_criterion
 from threetears.evals.kernel.usage_capture import (
+    PRODUCTION_COST_SOURCES,
+    ProductionCostSource,
+    SourceCost,
     count_substituted_deliveries,
+    production_cost_by_source,
     production_replicating_cost,
     production_rows,
 )
@@ -687,6 +694,53 @@ def _census(arm: str, results: Sequence[ResultView], readings: Mapping[str, Tria
         depth=depth_of(Counter(result.test_case_id for result in usable).values()),
         unanswered=_unanswered(results),
         pricing=_pricing(results),
+        cost_sources=_cost_sources(results),
+    )
+
+
+def _cost_sources(results: Sequence[ResultView]) -> ArmCostSources | None:
+    """What an arm's cost per reply is made of (:func:`~threetears.evals.kernel.usage_capture.production_cost_by_source`),
+    over the replies that cost is the mean over: every trial that took a turn and priced one.
+
+    :param results: The arm's trials.
+    :return: Each source's part; None where no reply was priced.
+    """
+    replies = [
+        (result.test_case_id, split)
+        for result in results
+        if delivered_a_turn(result)
+        and (
+            split := production_cost_by_source(
+                result.usage,
+                substituted_deliveries=count_substituted_deliveries(result),
+                candidate_kind=result.candidate_kind,
+            )
+        )
+        is not None
+    ]
+    return _made_of(replies) if replies else None
+
+
+def _made_of(replies: Sequence[tuple[str, Mapping[ProductionCostSource, SourceCost]]]) -> ArmCostSources:
+    """What the cost of some replies is made of, each reply by its case and its cost by source."""
+    return ArmCostSources(
+        replies=len(replies), **{source: _source_spend(source, replies) for source in PRODUCTION_COST_SOURCES}
+    )
+
+
+def _source_spend(
+    source: ProductionCostSource, replies: Sequence[tuple[str, Mapping[ProductionCostSource, SourceCost]]]
+) -> CostSourceSpend:
+    """One source's spend per reply, overall and in each case; not known where it made calls and none was priced."""
+    spent: dict[str, list[float]] = {}
+    for case, split in replies:
+        spent.setdefault(case, []).append(split[source].usd)
+    total = math.fsum(usd for per_case in spent.values() for usd in per_case)
+    unpriced = sum(split[source].unpriced for _, split in replies)
+    return CostSourceSpend(
+        usd=None if unpriced and not total else total / len(replies),
+        unpriced=unpriced,
+        by_case={case: math.fsum(per_case) / len(per_case) for case, per_case in sorted(spent.items())},
     )
 
 

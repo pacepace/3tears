@@ -52,6 +52,7 @@ says so.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
@@ -62,7 +63,9 @@ from threetears.evals.analysis.bundle.caps import capped_text
 from threetears.evals.analysis.bundle.schema import (
     SEPARATED_VERDICTS,
     AnalysisContextBundle,
+    ArmCostSources,
     ArmPricing,
+    CostSourceSpend,
     FamilyComparison,
     JudgedArm,
     JudgedMeasure,
@@ -95,6 +98,8 @@ from threetears.evals.analysis.report_input import (
     Caveats,
     Contrast,
     ContrastFamily,
+    CostSource,
+    CostSources,
     Criterion,
     Disclosure,
     Depth,
@@ -121,7 +126,7 @@ from threetears.evals.analysis.report_input import (
     Stratum,
     Unanswered,
 )
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, luck_p
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, contrast_samples, luck_p
 from threetears.evals.analysis.style import (
     check_held,
     declared_arm_names,
@@ -144,6 +149,7 @@ from threetears.evals.kernel.metrics import (
     reads_as_share,
 )
 from threetears.evals.kernel.surface import CellFacts
+from threetears.evals.kernel.usage_capture import PRODUCTION_COST_SOURCES, ProductionCostSource
 
 __all__ = ["report_input"]
 
@@ -277,6 +283,7 @@ class _Builder:
                 "failed_trials": self.failed_trials(),
                 "case_overlap": self.case_overlap(),
                 "exploratory": self.exploratory(),
+                "cost_sources": self.cost_sources(),
             }
             if counted
             else {}
@@ -973,6 +980,28 @@ class _Builder:
             found.extend(sorted(rows, key=lambda row: (row.luck is None, row.luck)))
         return found
 
+    def cost_sources(self) -> dict[str, dict[str, CostSources]]:
+        """What each arm's cost per reply is made of, by aspect and arm (:func:`_cost_parts`), against the control's.
+
+        An arm whose cost is withheld (:meth:`scoreboard`, split on the answering model) has no parts either, and an
+        aspect no arm of which holds them is left out: a bundle read before the split was is not one that spent nothing.
+        """
+        found: dict[str, dict[str, CostSources]] = {}
+        control = next((arm.id for arm in self.arms() if arm.role == "control"), None)
+        for aspect in self.bundle.aspects:
+            split = split_arms(aspect.cells)
+            held = {
+                self.arm(row.variant_key): row.cost_sources
+                for row in aspect.scoreboard
+                if row.cost_sources is not None and "served_model" not in split.get(row.variant_key, {})
+            }
+            against = held.get(control) if control is not None else None
+            if held:
+                found[aspect.aspect] = {
+                    arm: _cost_parts(sources, None if arm == control else against) for arm, sources in held.items()
+                }
+        return found
+
     def contrast(
         self, aspect: AnalysisContextBundle, comparison: FamilyComparison, level: str | None, *, counted: bool
     ) -> Contrast:
@@ -1151,7 +1180,7 @@ class _Builder:
 
     def caveats(self) -> Caveats:
         """Every disclosure the flag and the method section may need, each said once across the aspects."""
-        late: dict[tuple[str, str | None, str, str | None, str | None], None] = {}
+        late: dict[tuple[str, str | None, str, str | None, str | None], list[str]] = {}
         tiers: dict[str, str] = {}
         confounds: dict[str, str] = {}
         apparatus: dict[str, ApparatusConfound] = {}
@@ -1168,8 +1197,9 @@ class _Builder:
                         criterion.page_date() or "not recorded",
                         criterion.aspect,
                         criterion.reading,
-                    )
-                )
+                    ),
+                    [],
+                ).append(aspect.aspect)
             for tier in aspect.judge_evidence_tiers:
                 # Listed by dimension, so a dimension read both ways lists the tier its own row states.
                 of_units = _of_units(aspect, tier)
@@ -1213,8 +1243,8 @@ class _Builder:
         ]
         return Caveats(
             late_criteria=[
-                LateCriterion(criterion=criterion, name=name, set_at=set_at, aspect=aspect, reading=reading)
-                for criterion, name, set_at, aspect, reading in late
+                LateCriterion(criterion=criterion, name=name, set_at=set_at, aspect=aspect, reading=reading, aspects=on)
+                for (criterion, name, set_at, aspect, reading), on in late.items()
             ],
             judge_tiers=tiers,
             confounds=confounds,
@@ -1282,6 +1312,48 @@ def _luck(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> float 
             return None
         held, test = floor.case_values, floor.test
     return luck_p(*held, paired=test == "paired")
+
+
+def _cost_parts(arm: ArmCostSources, control: ArmCostSources | None) -> CostSources:
+    """An arm's cost per reply by source, each with its share of the gap against ``control`` and its luck (None for the
+    control itself)."""
+
+    def part(*sources: ProductionCostSource) -> CostSource:
+        spends = [getattr(arm, source) for source in sources]
+        unpriced = max(spend.unpriced for spend in spends)
+        usd = None if any(spend.usd is None for spend in spends) else math.fsum(spend.usd for spend in spends)
+        if control is None:
+            return CostSource(usd=usd, unpriced=unpriced)
+        theirs = [getattr(control, source) for source in sources]
+        gap = arm.total - control.total
+        # A call nobody priced leaves the gap unknown on every source, not on its own alone: it is part of the total.
+        known = not any(getattr(side, source).unpriced for side in (arm, control) for source in PRODUCTION_COST_SOURCES)
+        spent, control_spent = _by_case(spends), _by_case(theirs)
+        first, second, paired = contrast_samples(control_spent, spent)
+        whole = not any(spend.unpriced for spend in (*spends, *theirs))
+        return CostSource(
+            usd=usd,
+            unpriced=unpriced,
+            gap_share=(_dollars(spends) - _dollars(theirs)) / gap if known and gap else None,
+            luck=luck_p(first, second, paired=paired) if whole else None,
+        )
+
+    return CostSources(
+        replies=arm.replies,
+        candidate=part("candidate"),
+        inner_agent=part("inner_agent"),
+        external=part("external"),
+        tools=part("inner_agent", "external"),
+    )
+
+
+def _dollars(spends: Sequence[CostSourceSpend]) -> float:
+    return math.fsum(spend.usd or 0.0 for spend in spends)
+
+
+def _by_case(spends: Sequence[CostSourceSpend]) -> dict[str, float]:
+    """Several sources' dollars per reply in each case, summed: every source is held over the same replies."""
+    return {case: math.fsum(spend.by_case[case] for spend in spends) for case in spends[0].by_case}
 
 
 def _test_counts(comparison: FamilyComparison) -> dict[str, Any]:

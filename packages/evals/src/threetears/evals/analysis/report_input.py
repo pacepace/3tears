@@ -867,6 +867,44 @@ class FailedTrials(_Part):
     failed: int = Field(ge=0, description="The trials of the slice its pass rule failed, for any cause.")
 
 
+class CostSource(_Part):
+    """What one source of an arm's production cost spends per reply, and how much of the arm's cost gap it is."""
+
+    usd: Number | None = Field(
+        description="Its dollars per reply; none where it made calls and none was priced (not known, never zero)."
+    )
+    unpriced: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description="Replies in which it made a call nobody priced: above 0, usd is at least this much. On tools, the "
+        "larger of its two parts' counts.",
+    )
+    gap_share: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Its share of the arm's cost gap against the control, 1 for all of it: negative where it narrows "
+        "the gap, above 1 where another source narrows it. None on the control, where the costs are level, and where "
+        "either arm made a call nobody priced.",
+    )
+    luck: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How often two identical arms would differ on this source by at least this much, 0 to 1. None on the "
+        "control, where the arms share too few cases, and where either arm made a call nobody priced.",
+    )
+
+
+class CostSources(_Part):
+    """What one arm's production cost per reply is made of on one aspect: candidate, inner_agent and external sum to it."""
+
+    replies: int = Field(ge=1, description="The replies every part is a mean over, the same the arm's cost is.")
+    candidate: CostSource = Field(description="The arm's own model calls.")
+    inner_agent: CostSource = Field(description="The calls of the models its tools ran.")
+    external: CostSource = Field(description="The paid tools it called, such as a web search.")
+    tools: CostSource = Field(description="inner_agent and external together: everything but the arm's own calls.")
+
+
 class CaseOverlap(_Part):
     """Whether two aspects ran the same cases: the distinct cases each ran, by their stored ids, shared or not."""
 
@@ -890,6 +928,12 @@ class LateCriterion(_Part):
         default=None,
         exclude_if=lambda value: value is None,
         description="The reading a floor names; none for a floor on every pass rate.",
+    )
+    aspects: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="The aspects whose results came before it, by id: it is late on these alone. Empty where the input "
+        "does not say.",
     )
 
 
@@ -1586,6 +1630,12 @@ class ReportInput(_Part):
         exclude_if=lambda value: not value,
         description="Every other measure and judged dimension of each arm against the control, aspect by aspect, the "
         "least likely by luck first: leads for the analyst, never what the question is decided on.",
+    )
+    cost_sources: dict[str, dict[str, CostSources]] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="What each arm's production cost per reply is made of, by aspect, then arm; an aspect or an arm "
+        "absent here is not held, never one that spent nothing.",
     )
     contrast_families: list[ContrastFamily] = Field(default_factory=list)
     strata: list[Stratum] = Field(default_factory=list)
