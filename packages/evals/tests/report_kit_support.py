@@ -114,9 +114,9 @@ def _launch_failure() -> str | None:
 
 
 def render_checked(page: Path, shots: Path) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-    """``scripts/check.py`` run on ``page``, its screenshots in ``shots`` and its fonts from :data:`PLEX_FONTS`: the run,
-    and its line for each of the eight renders (1200, 1104, 688 and 390 px, light and dark)."""
-    checked = run_script("check.py", page, Path("--out"), shots, Path("--fonts"), PLEX_FONTS)
+    """``scripts/check.py`` run on ``page``, its fonts from :data:`PLEX_FONTS` and a failing render's picture in
+    ``shots``: the run, and its line for each of the eight renders (1200, 1104, 688 and 390 px, light and dark)."""
+    checked = run_script("check.py", page, Path("--failures"), shots, Path("--fonts"), PLEX_FONTS)
     runs = [line for line in checked.stdout.splitlines() if "px" in line and "scrollWidth=" in line]
     return checked, runs
 
