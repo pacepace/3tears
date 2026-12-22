@@ -4916,6 +4916,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.analysis.ArmCostSources": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.analysis.ArmExclusions": {
       "kind": "model",
       "signature": "",
@@ -5247,6 +5252,11 @@
       "tier": "provisional"
     },
     "threetears.evals.analysis.CostQualityPoint": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.analysis.CostSourceSpend": {
       "kind": "model",
       "signature": "",
       "tier": "provisional"

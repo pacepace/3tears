@@ -2062,6 +2062,11 @@ class IdenticalArmsReadings(NamedTuple):
 
     tested: tuple[_Tested, ...]
 
+    @property
+    def samples(self) -> list[tuple[list[float], list[float]]]:
+        """Each reading's per-case values, the first set-up's and the second's, in reading order."""
+        return [one.samples for one in self.tested]
+
 
 def identical_arms_readings(
     declared: AspectDeclaration | None,
