@@ -584,8 +584,8 @@ _EVALS_BYTES = "538f6e57a849d0df313966208d23a451391b5f50a3c1a6a8d5125a13527b9334
 #: The editor's and the analyst's moved again when ``count.failures`` came to count the trials the pass rule failed, the
 #: scoreboard's ``failed``: the counts family's line reads "the examples kept and the trials the pass rule failed", and,
 #: in the editor's, the count and scoreboard keys say the two count the same trials.
-#: The editor's and the analyst's moved again when the grammar came to teach how likely luck is (a contrast's `luck` and
-#: `verdict`, the `said` and `tag` filters), an arm's key to print its name alone, and ``contrasts_list`` and
+#: The editor's and the analyst's moved again when the grammar came to teach how likely luck is (a contrast's `luck`,
+#: `range` and `verdict`, the `said` and `tag` filters), an arm's key to print its name alone, and ``contrasts_list`` and
 #: ``arms_compare`` to say which question the luck answers and which the interval.
 #: The editor's and the analyst's moved again when the grammar came to teach what an arm's cost is made of, a cost as a
 #: multiple of the control's, a contrast's likely `range` and its A/A check, and ``contrasts_list`` to list the
