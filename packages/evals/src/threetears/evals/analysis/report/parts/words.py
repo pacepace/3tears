@@ -87,6 +87,7 @@ __all__ = [
     "NO_FIGURE",
     "NOT_RECORDED",
     "NOT_RUN",
+    "SHARED_CASES",
     "NO_REASON",
     "OVERALL",
     "PASSES_TEMPLATE",
@@ -157,6 +158,9 @@ __all__ = [
 
 #: What a cell says for an arm that ran no trial on its aspect: nothing of it is missing or unpriced there.
 NOT_RUN = "not run"
+
+#: Beside figures read over the cases both arms ran, in place of the arms' own.
+SHARED_CASES = "over the {cases} cases both ran"
 
 #: The mark beside an arm's role in the arms key where the document recommends it.
 RECOMMENDED_MARK = "recommended"

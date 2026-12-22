@@ -117,7 +117,7 @@ NO_SIGN_ON: Final = "No sign of a difference on {places}."
 #: and the aspects a measure was not read on, or luck was withheld on.
 PASS_SAID: Final = "A trial passes when it meets every check."
 TRIALS_SAID: Final[dict[str, str]] = {
-    "ruled": "Each rate is over {count} trials; a pass meets every check.",
+    "ruled": "A trial passes when it meets every check ({count} per rate).",
     "counted": "Each rate is over {count} trials.",
 }
 SCALE_SAID: Final = "For scale: {version} run twice differed by {amounts}{on}."

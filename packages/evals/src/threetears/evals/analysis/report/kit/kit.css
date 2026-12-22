@@ -124,6 +124,7 @@ code,.mono{font-family:var(--f-mono)}
 .versus thead th{font-size:var(--t-sm);color:var(--ink-2);vertical-align:bottom}
 .versus tbody th{color:var(--ink)}
 .versus tbody th span:not(.id){color:var(--muted);margin-left:.6rem}
+.versus tbody th .over{display:block;margin-left:0;font-size:var(--t-xs);font-weight:400}
 .versus .tbl tr.of th{font-size:var(--t-sm);font-weight:600;color:var(--ink-2);padding-top:.65rem;border-bottom:0;max-width:none}
 .versus .tbl tbody:first-of-type tr.of th{padding-top:.4rem}
 .versus tbody:not(:last-child) tr:last-child :is(th,td){border-bottom:0}

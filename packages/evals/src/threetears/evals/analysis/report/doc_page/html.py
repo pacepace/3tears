@@ -174,8 +174,9 @@ def _verdict(row: DocCompareRow) -> str:
 def _compare_row(row: DocCompareRow, compare: DocCompare) -> str:
     """A row, each figure naming whose it is for a phone, which stacks a wide row and has no head over its figures."""
     arm = f"<span>{_said(row.arm)}</span>" if compare.several else ""
+    over = f'<span class="over">{_said(row.over)}</span>' if row.over else ""
     return (
-        f'<tr data-luck="{row.strength}"><th scope="row">{_said(row.aspect)}{arm}</th>'
+        f'<tr data-luck="{row.strength}"><th scope="row">{_said(row.aspect)}{arm}{over}</th>'
         f'<td class="r" data-of="{escape(compare.control)}">{_said(row.control_value)}</td>'
         f'<td class="r" data-of="{escape(row.arm)}">{_said(row.value)}</td>'
         f'<td class="luck">{_luck(row.luck)}</td><td class="so">{_verdict(row)}</td></tr>'
