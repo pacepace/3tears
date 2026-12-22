@@ -273,6 +273,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "analysis/evidence_moved.py": {},
     "analysis/run_ending.py": {},
     "analysis/service.py": {},
+    "analysis/luck.py": {},
     "analysis/stats.py": {},
     "analysis/style.py": {},
     "kernel/__init__.py": {},

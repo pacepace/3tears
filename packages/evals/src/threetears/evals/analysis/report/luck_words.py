@@ -1,6 +1,6 @@
 """How a report says how likely luck is: the bands, the short tag, the figure in words, and the one line that explains them.
 
-The figure is :func:`~threetears.evals.analysis.stats.luck_p`: how often two identical arms would differ by at least
+The figure is :func:`~threetears.evals.analysis.luck.luck_p`: how often two identical arms would differ by at least
 what was observed. It is said as that and nothing more: "luck alone would do this 6% of the time", never "a 6% chance
 this is a coincidence", which is a different claim the figure does not measure. Every page, table, chart note and
 figure-key filter reads its words here, so one luck never reads as two bands.
@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Final, Literal
 
-from threetears.evals.analysis.stats import LUCK_EDGE
+from threetears.evals.analysis.luck import LUCK_EDGE
 
 if TYPE_CHECKING:
     from threetears.evals.analysis.report.forms import PageForms
