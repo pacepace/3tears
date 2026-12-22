@@ -11,6 +11,7 @@ from typing import Literal
 
 from threetears.evals.analysis.cell_mean import NoCellMean, cell_mean_interval
 from threetears.evals.analysis.report.keys.figure import Figure, Scale
+from threetears.evals.analysis.report.keys.luck import printed_change
 from threetears.evals.analysis.report.keys.prices import _apart
 from threetears.evals.analysis.report.keys.reads import _cell_spelling, _reading_arms, _scale_of
 from threetears.evals.analysis.report.keys.vocabulary import (
@@ -592,7 +593,7 @@ def _read_difference(report_input: ReportInput, arm_id: str, other: str, key: st
         sign = 1.0 if contrast.arm == arm_id else -1.0
         low, high = sorted((sign * float(contrast.interval[0]), sign * float(contrast.interval[1])))
         return _Difference(
-            difference=sign * float(contrast.delta),
+            difference=sign * (printed_change(report_input, contrast) or 0.0),
             low=low,
             high=high,
             level=_family_level(report_input, contrast),

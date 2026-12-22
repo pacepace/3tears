@@ -105,7 +105,7 @@ from threetears.evals.analysis.report.parts.model import (
     PageChart,
     PageMasthead,
 )
-from threetears.evals.analysis.report.parts.resolve import resolve_chart
+from threetears.evals.analysis.report.parts.resolve import as_drawn, resolve_chart
 from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.parts.words import REFERENCE_TEMPLATE, explains_strict_intervals
 from threetears.evals.analysis.report.call import (
@@ -471,14 +471,15 @@ def _evidence(evidence: Evidence, path: str, reader: _Reader, look: PageLook) ->
             degraded=degraded,
         )
     spec, chart = drawn
+    level, axis = as_drawn(chart.chart, spec)
     return DocEvidence(
         block=evidence.block,
         chart=chart,
         caption=caption,
-        level=spec.level,
+        level=level,
         unit=spec.unit,
         # The axis's ends are what the chart declares it drawn over, each as the page prints a declared value.
-        domain=interval_beside(*(reader.forms.declared(end).text for end in spec.domain)) if spec.domain else "",
+        domain=interval_beside(*(reader.forms.declared(end).text for end in axis)) if axis else "",
         reference=_reference(spec, reader.forms),
         degraded=degraded,
     )

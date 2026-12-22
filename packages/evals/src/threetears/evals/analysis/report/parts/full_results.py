@@ -73,7 +73,7 @@ from threetears.evals.analysis.report.keys.reads import (
     cost_in_measure_unit,
     cost_ruler,
 )
-from threetears.evals.analysis.report.keys.luck import contrast_luck
+from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change
 from threetears.evals.analysis.report.keys.names import input_check_name
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure, resolve
 from threetears.evals.analysis.report.keys.vocabulary import looks_of
@@ -618,12 +618,13 @@ def _beside_a_month(report_input: ReportInput) -> frozenset[str]:
 # --- the corrected comparisons ---------------------------------------------------------------------------------------
 
 
-def _change(forms: PageForms, contrast: Contrast) -> tuple[TableCell, TableCell]:
+def _change(report_input: ReportInput, forms: PageForms, contrast: Contrast) -> tuple[TableCell, TableCell]:
     """A comparison's change and its interval, in its measure's form (a rate's in points, money in its changes' one
     form), each end kept within how far the measure can move."""
+    moved = printed_change(report_input, contrast)
     change = (
-        TableCell(value=forms.change(contrast.measure, float(contrast.delta), kind=contrast.kind).text)
-        if contrast.delta is not None
+        TableCell(value=forms.change(contrast.measure, moved, kind=contrast.kind).text)
+        if moved is not None
         else TableCell(value=None)
     )
     if contrast.interval is None:
@@ -731,7 +732,7 @@ def _comparisons(
     ]
     rows = []
     for contrast in held:
-        change, interval = _change(forms, contrast)
+        change, interval = _change(report_input, forms, contrast)
         cells = {
             "arm": _chip(look, contrast.arm),
             "measure": TableCell(value=_named(report_input, forms, contrast.measure, kind=contrast.kind)),

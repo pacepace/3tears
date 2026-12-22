@@ -329,12 +329,14 @@ def test_two_arms_compared_draw_the_range_from_the_first_arms_side() -> None:
 
 def test_a_delta_over_shared_cases_is_drawn_from_their_own_level() -> None:
     plain = _rows_text(_drawn(_ranged(_LUCKS), "forest", source="contrasts", measures=[_CHARACTER]))
-    noted = {"delta_note": "paired_cases", "baseline": 0.7, "baseline_n_cases": 20}
+    # Each arm ran 299 cases, and the comparison holds 20 of them: two arms' own figures read different cases.
+    noted = {"baseline": 0.7, "baseline_n_cases": 20}
     shared = _rows_text(_drawn(_ranged(_LUCKS, **noted), "forest", source="contrasts", measures=[_CHARACTER]))
-    contrast = _ranged(_LUCKS, **noted).contrasts[4]
+    held = _ranged(_LUCKS, **noted)
+    contrast = held.contrasts[4]
 
-    assert "70.0%, mean of 20 cases" in shared and "70.0%" not in plain
-    assert contrast_levels(contrast) == pytest.approx((0.7, 0.7 + float(contrast.delta or 0.0)))
+    assert "70.0%, over the 20 cases both ran" in shared and "70.0%" not in plain
+    assert contrast_levels(held, contrast) == pytest.approx((0.7, 0.7 + float(contrast.delta or 0.0)))
 
 
 def _rows_text(drawn: PageChart) -> str:

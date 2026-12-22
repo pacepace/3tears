@@ -128,6 +128,7 @@ __all__ = [
     "NO_LUCK_NOTE",
     "STRICT_INTERVAL_NOTE",
     "STRICT_READ_ON",
+    "SHARED_CHANGES_NOTE",
     "LUCK_WITHHELD_NOTE",
     "NO_RANGE_NOTE",
     "explains_strict_intervals",
@@ -161,6 +162,9 @@ NOT_RUN = "not run"
 
 #: Beside figures read over the cases both arms ran, in place of the arms' own.
 SHARED_CASES = "over the {cases} cases both ran"
+
+#: The same as a change chart's caption, where its rows' levels differ, so its zero line can state none.
+SHARED_CHANGES_NOTE = "Each change is over the cases both arms ran."
 
 #: The mark beside an arm's role in the arms key where the document recommends it.
 RECOMMENDED_MARK = "recommended"

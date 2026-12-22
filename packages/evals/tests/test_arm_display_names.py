@@ -170,7 +170,9 @@ def _draft(report_input: ReportInput, words: str = "") -> ReportDoc:
     """A document recommending the first candidate, naming it by ``{arm:<id>}`` in its recommendation and its claim,
     the claim drawing every measure by arm; ``words`` appended to the recommendation."""
     first = _candidate(1)
-    contrast = next((held for held in (*report_input.contrasts, *report_input.exploratory) if held.arm == first), None)
+    # Page one compares what the question is decided on: the pass rate, where the input corrects its contrast.
+    held = [each for each in (*report_input.contrasts, *report_input.exploratory) if each.arm == first]
+    contrast = next(iter(sorted(held, key=lambda each: each.measure != "passed")), None)
     compared = {"arms": [first], "measures": [contrast.measure]} if contrast is not None else None
     return ReportDoc.model_validate(
         {

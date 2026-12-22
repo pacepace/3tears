@@ -30,7 +30,7 @@ from threetears.evals.analysis.report.figure_keys import render
 from threetears.evals.analysis.report.doc_page.checks import DocVerdict, check_report_doc
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report.fact_arms import fact_arms
-from threetears.evals.kernel.report_doc import CONDITION_CHARS, HEADLINE_CHARS, ReportDoc, Story
+from threetears.evals.kernel.report_doc import CONDITION_CHARS, HEADLINE_CHARS, NAME_CHARS, ReportDoc, Story
 
 #: The Kairo document of the third prototype, which most negatives are planted in.
 _KAIRO = "prototype3/kairo"
@@ -361,6 +361,22 @@ _NEGATIVES = [
         8,
         (_append(_BODY, " The evidence cannot tell {arm:September} and {arm:qwen3.8-flash} apart."),),
     ),
+    _Negative("a strength tag a writer typed", 8, (_append(_BODY, " It passes less often (Clear)."),)),
+    _Negative("a likely tag a writer typed", 8, (_append(_BODY, " It passes less often (likely)."),)),
+    _Negative("a chance tag a writer typed", 8, (_append(_BODY, " It passes less often (could be chance)."),)),
+    _Negative(
+        "a lead-in past its cap", 8, (_set(("decision", 0, "title"), "Why it costs more than anyone would like it to"),)
+    ),
+    _Negative(
+        "a condition that only says its caveat again",
+        8,
+        (_caveat("judge_uncalibrated", material_if="no person has checked the judge's scoring"),),
+    ),
+    _Negative(
+        "the measure the question is decided on left out",
+        8,
+        (_set(("compare", "measures"), ["production_replicating_cost"]),),
+    ),
     _Negative("nothing compared where an arm is", 8, (_set(("compare",), None),)),
     _Negative("the control compared with itself", 8, (_set(("compare", "arms"), ["September", "1017"]),)),
     _Negative("a measure nothing compares", 8, (_set(("compare", "measures"), ["passed", "nope"]),)),
@@ -545,6 +561,29 @@ def test_a_length_is_read_as_printed_at_its_edge_never_as_written() -> None:
     assert (
         f"is {HEADLINE_CHARS + 1} characters as the page prints it, and holds at most {HEADLINE_CHARS}" in refused.fault
     )
+
+
+def test_a_long_arm_name_costs_its_writer_no_more_than_a_short_one() -> None:
+    """How long a campaign's names are is not the writer's: a name counts NAME_CHARS at most, in every cap."""
+    held = _input(_KAIRO)
+    long = "claude-sonnet-5-6 with retrieval and reranker v2"
+    named = held.model_copy(
+        update={"arms": [arm.model_copy(update={"short_name": long}) if arm.id == "1017" else arm for arm in held.arms]}
+    )
+    doc = converted_doc(_KAIRO)
+    fits = "{arm:1017} " + "x" * (HEADLINE_CHARS - NAME_CHARS - 1)
+    for headline, verdicts in ((fits, 0), (fits + "x", 1)):
+        doc["headline"] = headline
+        found = check_report_doc(ReportDoc.model_validate(doc), named)
+        assert len([one for one in found if one.path == "headline"]) == verdicts
+    assert "name one arm and call the other `the current model` or `the candidate`" in next(
+        one.remedy for one in found if one.path == "headline"
+    )
+
+
+def test_arms_a_sweep_leaves_out_may_be_counted_in_words() -> None:
+    left_out = _set(("compare", "arms"), ["1017"])
+    assert _page_one(left_out, _set(("also_tested",), "Sixteen other configurations were also tested.")) == []
 
 
 def test_a_condition_may_open_on_if_and_is_counted_without_it() -> None:

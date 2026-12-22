@@ -140,6 +140,8 @@ from threetears.evals.analysis.report.parts.words import (
     OVERALL_WORD,
     PAIRED_BASIS_TEMPLATE,
     PAIRED_CASES,
+    SHARED_CASES,
+    SHARED_CHANGES_NOTE,
     STRICT_INTERVAL_NOTE,
     STRICT_READ_ON,
     LUCK_WITHHELD_NOTE,
@@ -162,6 +164,7 @@ from threetears.evals.analysis.report.keys.luck import (
     change_luck,
     contrast_levels,
     contrast_luck,
+    printed_change,
     reading_luck,
 )
 from threetears.evals.analysis.report.keys.resolve import figure_unit
@@ -209,7 +212,8 @@ class _Change:
     What it comes to (``so``) is said after its ``note``, which is its value alone: by its ``luck`` where the input
     holds one, else in the strict test's direction. A row read by its luck carries no weight of its own (``strong``
     None): its words and its range say how sure it is, and bold would pick out the arm with the largest gap, which is
-    often the one set aside. ``likely`` marks an ``interval`` that is the likely range, and ``withheld`` a luck not given
+    often the one set aside. ``likely`` marks an ``interval`` that is the likely range, ``shared`` a ``base``
+    over the cases both arms ran in place of the control's own figure, and ``withheld`` a luck not given
     because the two arms ran different numbers of repeats."""
 
     id: str
@@ -231,6 +235,7 @@ class _Change:
     so: str = ""
     luck: ChangeLuck | None = None
     likely: bool = False
+    shared: bool = False
     withheld: bool = False
 
 
@@ -348,6 +353,8 @@ def _luck_captions(
                 every=EVERY_COMPARISON.format(n=context.forms.count_alone(several).text) if several else "",
             )
         )
+    if any(change.shared for change in changes) and _one_base(changes) is None:
+        notes.append(SHARED_CHANGES_NOTE)
     for withheld, template in ((True, LUCK_WITHHELD_NOTE), (False, NO_LUCK_NOTE)):
         without = [change for change in changes if change.luck is None and change.withheld is withheld]
         if without:
@@ -607,6 +614,10 @@ def _baselined(context: ChartContext, changes: list[_Change]) -> list[_Change]:
     reference = _reference_arm(context)
     if reference is None or _one_base(changes) is not None or all(change.base is None for change in changes):
         return changes
+    if any(change.shared for change in changes):
+        # A level over some of the control's cases is no figure the page states elsewhere, and a row has no room to say
+        # which cases: the caption says what the changes are over (:data:`SHARED_CHANGES_NOTE`).
+        return [dataclasses.replace(change, base=None) if change.shared else change for change in changes]
     groups = list(dict.fromkeys(change.group for change in changes))
     if None not in groups and all(_one_base([c for c in changes if c.group == group]) for group in groups):
         return [
@@ -710,8 +721,9 @@ def _contrast_change(
 ) -> tuple[Quantity, _Change]:
     """One contrast as a change, and the quantity it is drawn as: the one row every source draws a contrast's gap by.
 
-    What it is a change from is the control's level the page prints elsewhere, but where the two arms' own
-    figures would mislead beside the change (:func:`contrast_levels`), the control's over the cases both ran.
+    It is drawn as the change the page's two figures make (:func:`printed_change`), from the control's own figure, or,
+    where the arms' own figures would mislead (:func:`contrast_levels`), from the control's level over the cases both
+    ran, which it then says.
 
     :param keys: The measures the chart draws, whose money shares one ruler.
     :param ranged: Whether the chart draws likely ranges (:func:`_draws_ranges`).
@@ -720,7 +732,7 @@ def _contrast_change(
     report_input, forms, key, kind = context.report_input, context.forms, contrast.measure, contrast.kind
     here = forms.chart_quantity(figure_unit(report_input, key, kind=kind), change=True, measure=key, kind=kind)
     look = context.look.arm(contrast.arm)
-    value = float(contrast.delta or 0.0) * here.factor
+    value = (printed_change(report_input, contrast) or 0.0) * here.factor
     strict = (
         (float(contrast.interval[0]) * here.factor, float(contrast.interval[1]) * here.factor)
         if contrast.interval is not None
@@ -734,7 +746,7 @@ def _contrast_change(
         level = forms.chart_quantity("share", measure=key, kind=kind) if share else _level_quantity(context, key, keys)
         base: str | None = forms.chart_level(levels[0] * level.factor, level, measure=key, kind=kind).text
         cases = contrast.baseline_n_cases
-        count = CASES_MEAN_TEMPLATE.format(cases=forms.count_alone(cases).text) if cases else ""
+        count = SHARED_CASES.format(cases=forms.count_alone(cases).text) if cases else ""
     elif kind == "trial":
         base, count = _passes(context, contrast.aspect)
     else:
@@ -752,6 +764,7 @@ def _contrast_change(
         tip=[look.name, contrast_words(report_input, contrast, named), printed.text],
         base=base,
         count=count,
+        shared=levels is not None,
         measure=key,
         kind=kind,
         texts=_decided(context, here, key, kind, printed.digits, None),
