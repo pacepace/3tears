@@ -50,7 +50,14 @@ from threetears.evals.ops.blind_reads import (
 )
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobsStarted, job_cancel
-from threetears.evals.schema import CalibrationRating, JudgedArtifact, JudgeEvidence, RubricDim, label_key_of
+from threetears.evals.schema import (
+    CalibrationRating,
+    DocumentStore,
+    JudgedArtifact,
+    JudgeEvidence,
+    RubricDim,
+    label_key_of,
+)
 from threetears.evals.schema.blind_read import (
     BlindAgreement,
     BlindAnswer,
@@ -63,6 +70,7 @@ from threetears.evals.schema.blind_read import (
     BlindVerdictTable,
 )
 from threetears.evals.quick.blind import blind_read_html
+from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.sheet_conformance_support import SheetConformanceFailure, check_sheet_renderer
 from packages.evals.tests.factories import make_eval_trace, make_rubric_dim
 from packages.evals.tests.fixtured_client import FixturedClient
@@ -101,13 +109,15 @@ def _with(host: OpsHost, **changes: Any) -> OpsHost:
     return replace(host, launch=replace(launch, eval_host=replace(launch.eval_host, **changes)))
 
 
-def _world(*, reviewer_reply: str | None = None) -> tuple[OpsHost, OpsFixture, list[FixturedClient]]:
+def _world(
+    *, reviewer_reply: str | None = None, store: DocumentStore | None = None
+) -> tuple[OpsHost, OpsFixture, list[FixturedClient]]:
     """The toy corpus campaign made readable blind: its results judged with label keys and stored evidence, its
     criterion catalogued, its first arm the control; a host attesting :data:`CALLER` for anyone.
 
     ``reviewer_reply`` is what every model call answers, where a test reads with a model.
     """
-    fixture = off_loop(ops_fixture)
+    fixture = off_loop(ops_fixture, store=store)
     eval_host = fixture.host.eval_host
     storage = eval_host.storage
     off_loop(storage.save_rubric_dim, make_rubric_dim(scope_id=TOYHOST_SCOPE, key=DIM.name, dim=DIM))
@@ -1392,6 +1402,67 @@ async def test_a_closed_read_says_how_many_of_its_ratings_are_stored_and_names_t
     own = next(each for each in listed if each["read_id"] == read.id)
     assert (own["ratings_stored"], own["ratings_missing"]) == (None, []), "a listing reads no rating, and claims none"
     assert (whole["ratings_stored"], whole["ratings_missing"]) == (2, [])
+
+
+async def _reviewed_and_closed(host: OpsHost, run_id: str, served: str) -> BlindRead:
+    """A read of one run's outputs, answered by its reviewer as ``served`` serves it, and closed."""
+    client = FixturedClient(_reply())
+    client.completion.served_model = served
+    host = _with(host, clients=lambda role, model, *, temperature=None: client)
+    created = await _call(host, "blind_read_create", run_ids=[run_id], reviewer=REVIEWER)
+    read_id = created.structured["read_id"]
+    started = await _call(host, "blind_read_review", read_id=read_id)
+    assert (await settled(host, started.structured["jobs"][0]["job_id"])).status == "completed"
+    closed = await _call(host, "blind_read_close", read_id=read_id)
+    assert not closed.is_error, closed.text
+    return _stored(host, read_id)[0]
+
+
+async def test_each_read_s_model_ratings_stand_and_name_their_read_and_the_model_that_served_them() -> None:
+    """One reviewer id asked in three reads of the same outputs, a second model serving it from the second on."""
+    host, fixture, _ = _world()
+    run_id = fixture.campaign.run_ids[0]
+
+    served_by = ("vendor/a-1", "vendor/b-2", "vendor/b-2")
+    reads = [await _reviewed_and_closed(host, run_id, served) for served in served_by]
+
+    # A draw takes one of a case's repeats, so two reads share the results both drew.
+    drew = [{output.result_id for item in read.items for output in item.outputs} for read in reads]
+    assert drew[0] & drew[1] and drew[1] & drew[2], "the control: reads that rate one result, by two models and by one"
+    stored = {rating.id: rating for read in reads for rating in _ratings(host, read)}.values()
+    assert {(r.rater, r.rater_kind, r.collected_by, r.labelled_by) for r in stored} == {
+        (REVIEWER, "agent", None, "agent")
+    }
+    assert sorted((r.result_id, r.source, r.served_model) for r in stored) == sorted(
+        (result_id, f"blind_read:{read.id}", served)
+        for read, results, served in zip(reads, drew, served_by, strict=True)
+        for result_id in results
+    )
+    got = [(await _call(host, "blind_read_get", read_id=read.id)).structured for read in reads]
+    assert [(line["ratings_stored"], line["ratings_missing"]) for line in got] == [(len(each), []) for each in drew]
+
+
+async def test_a_read_closed_before_a_model_s_rating_named_its_read_has_nothing_left_to_write() -> None:
+    store = InMemoryDocumentStore()
+    host, fixture, _ = _world(store=store)
+    read = await _reviewed_and_closed(host, fixture.campaign.run_ids[0], "vendor/a-1")
+    storage = host.eval_host.storage
+    named = _ratings(host, read)
+    for rating in named:
+        document = rating.to_dict()
+        for field in ("id", "source", "served_model"):
+            del document[field]
+        assert off_loop(store.delete, rating.id, TOYHOST_SCOPE)
+        off_loop(storage.save_calibration_rating, CalibrationRating.model_validate(document))
+    before = _ratings(host, read)
+    assert {(r.source, r.served_model) for r in before} == {(None, None)} and len(before) == len(named), "the control"
+
+    got = await _call(host, "blind_read_get", read_id=read.id)
+    again = await _call(host, "blind_read_close", read_id=read.id)
+
+    assert (got.structured["ratings_stored"], got.structured["ratings_missing"]) == (len(named), [])
+    assert again.is_error and again.refusal is not None and again.refusal.status == 409
+    assert _ratings(host, read) == before, "the older ratings stand as they were stored"
 
 
 async def test_an_early_close_reads_the_preference_by_the_anytime_test() -> None:

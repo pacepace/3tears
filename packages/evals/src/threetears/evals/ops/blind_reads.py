@@ -111,6 +111,7 @@ from threetears.evals.schema.models import (
     RubricDim,
     RubricScale,
     UnitRating,
+    rating_holder,
 )
 from threetears.evals.schema.reading_states import Maker, SampleKind, StateOf
 
@@ -1484,8 +1485,11 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
 
 def _unwritten(host: EvalHost, ratings: Sequence[_Rating], scope_id: str) -> list[_Rating]:
     """Those of a closed read's ``ratings`` the store does not hold: none is stored under the rating's id given at the
-    same time or later (a later one is the rater's own, which stands)."""
-    stored: dict[tuple[str, str], dict[str, _Rating]] = {}
+    same time or later (a later one is the rater's own, which stands).
+
+    A model's rating stored before ratings named their read is under the id its result, criterion and name alone give,
+    and counts as this one: a read closed then has nothing left to write."""
+    stored: dict[tuple[str, str], list[_Rating]] = {}
     pending: list[_Rating] = []
     for rating in ratings:
         place = (rating.doc_type, rating.result_id)
@@ -1495,8 +1499,10 @@ def _unwritten(host: EvalHost, ratings: Sequence[_Rating], scope_id: str) -> lis
                 if isinstance(rating, CalibrationRating)
                 else host.storage.query_unit_ratings
             )
-            stored[place] = {each.id: each for each in query(scope_id, result_id=rating.result_id)}
-        held = stored[place].get(rating.id)
+            stored[place] = list(query(scope_id, result_id=rating.result_id))
+        held = next((each for each in stored[place] if each.id == rating.id), None) or next(
+            (each for each in stored[place] if _before_reads_were_named(each, rating)), None
+        )
         if held is None:
             pending.append(rating)
             continue
@@ -1508,6 +1514,17 @@ def _unwritten(host: EvalHost, ratings: Sequence[_Rating], scope_id: str) -> lis
         if behind:
             pending.append(rating)
     return pending
+
+
+def _before_reads_were_named(stored: _Rating, rating: _Rating) -> bool:
+    """Whether ``stored`` is a model's rating of what ``rating`` rates, written before a rating named its read."""
+    unnamed = rating_holder(rating.rubric_dim, rating.rater, rating.rater_kind)
+    return (
+        rating.rater_kind == "agent"
+        and stored.holder == unnamed
+        and stored.confirmed_draft is None
+        and (isinstance(stored, CalibrationRating) or (isinstance(rating, UnitRating) and stored.unit == rating.unit))
+    )
 
 
 def _named(rating: _Rating) -> str:
@@ -1531,6 +1548,7 @@ def _write(host: EvalHost, rating: _Rating, scope_id: str) -> None:
         "score": rating.score,
         "reason": rating.reason,
         "source": rating.source,
+        "served_model": rating.served_model,
         "collected_by": rating.collected_by,
         "rated_at": rating.rated_at,
     }
@@ -1569,7 +1587,8 @@ def blind_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
     refuses it (ask again), and no rating is written for a read still open. Only then is each verdict written through
     :func:`~threetears.evals.run.rate_result` (of a unit, :func:`~threetears.evals.run.ratings.rate_unit`), which reads
     the result and binds the rating to what was rated: a
-    person's as the person's (naming the read and the caller that relayed it), a model's as an agent's. A rating not
+    person's as the person's (naming the read and the caller that relayed it), a model's as an agent's (naming the read
+    and the model that served the answer, so it stands beside the ratings of any other read). A rating not
     written (its result gone, or the person's own later rating stands) is listed with why, never dropped.
 
     A rating write that fails (the store) reaches the caller with the read closed. Closing it again writes the ratings

@@ -14,7 +14,9 @@ Read back through ``AnalysisContextBundle.judge_agreement``, which pairs each ra
 read time. A rater who rates the same dimension of the same result again, as the same kind of rater,
 replaces their earlier rating: the document's id is derived from the result, the dimension, the rater
 and the rater's kind — so an agent rating under a person's identity stands beside that person's rating
-rather than overwriting it.
+rather than overwriting it. A model's rating given on a blind read names the read and the model that served the answer,
+and its id takes both: a later read of the same outputs replaces none of an earlier one's, whichever model its alias is
+served by then.
 
 **A rating is also bound to what the rater read** (#628). The judge stamps each score with its label key —
 the fingerprint of the evidence it read and of the dimension's definition — and the write copies that key onto
@@ -77,6 +79,7 @@ from threetears.evals.schema.models import (
     RubricScore,
     UnitRating,
     label_key_of,
+    rating_holder,
     utc_now_iso,
 )
 from threetears.evals.schema.logs import contain, get_logger
@@ -144,6 +147,7 @@ def rate_result(
     collected_by: str | None = None,
     rated_at: str | None = None,
     confirmed_draft: ConfirmedDraft | None = None,
+    served_model: str | None = None,
 ) -> CalibrationRating:
     """Record one rater's score for one judged dimension of one result — a person's, or an agent's.
 
@@ -158,8 +162,9 @@ def rate_result(
         a person's rating is read as judge-versus-human agreement.
     :param score: The score, on the dimension's scale: 1-5, or 1 (pass) / 0 (fail).
     :param reason: The rater's own words for the score.
-    :param source: Where the person gave the rating, when someone else relays it for them (a blind read's id);
-        ``None`` for a rating its rater, or the host for its person, records directly. Set with ``collected_by``.
+    :param source: Where the person gave the rating, when someone else relays it for them (a blind read's id), set with
+        ``collected_by``; or, on an agent's rating, the blind read its model answered (``blind_read:<id>``). ``None`` for
+        a rating its rater, or the host for its person, records directly.
     :param collected_by: Who relayed the person's rating: the caller the host attested for that person. The caller
         vouches here, not this function: a host's own code is the host, and an action caller reaches this only through
         :func:`~threetears.evals.ops.result_rate_person`, which asks the host first. Set with ``source``.
@@ -170,9 +175,12 @@ def rate_result(
         the drafting model, and who relayed the confirmation and where. Only on an agent's rating (``rater_kind``
         ``agent``), which it stays, so it is never counted as a person's. The caller vouches for the person, as for
         ``collected_by``.
+    :param served_model: The model that served an agent's answer on the blind read ``source`` names, as the provider
+        named it; ``None`` elsewhere, and where the read recorded none.
     :return: The rating as written, carrying the judge score's label key (the fingerprints of the output read
         and of the criterion) when the score has one, and what was rated (``rated``) or why it could not be
-        rebuilt (``rated_withheld``). A rater holds one rating of one dimension of one result, of one kind. An
+        rebuilt (``rated_withheld``). A rater holds one rating of one dimension of one result, of one kind, and a
+        model's given on a blind read is one per read and served model (:func:`~threetears.evals.schema.models.rating_holder`). An
         undated write replaces the stored one. A dated write replaces a stored rating given at the same time or
         earlier, and is refused when the stored one was given later, which then stands unchanged.
     :raises ConflictError: ``rated_at`` is named, and the rater's stored rating of the same dimension of the same
@@ -182,7 +190,8 @@ def rate_result(
     :raises ValidationFailedError: The judge scored no such dimension on the result; or the score is
         not on its scale, the dimension name is not namespaced, the rater or reason is blank, ``rater_kind``
         is neither ``person`` nor ``agent``, or ``source`` and ``collected_by`` are not both set on a person's rating
-        or both ``None``, or ``rated_at`` is not an ISO-8601 time with an offset at or before now, or
+        or both ``None``, or ``collected_by`` is set on an agent's, or ``served_model`` on any but an agent's that names
+        its ``source``, or ``rated_at`` is not an ISO-8601 time with an offset at or before now, or
         ``confirmed_draft`` is set on a person's rating.
     :raises StorageError: The write failed.
     """
@@ -207,7 +216,9 @@ def rate_result(
         storage.query_calibration_ratings(result.scope_id, result_id=result.id)
         if _replaces_a_checked_rating(rater_kind, confirmed_draft, rated_at)
         else (),
-        (rubric_dim, rater, rater_kind),
+        rating_holder(rubric_dim, rater, rater_kind, source=source, served_model=served_model),
+        rater,
+        rater_kind,
         what,
         rated_at=rated_at,
         confirmed_draft=confirmed_draft,
@@ -226,6 +237,7 @@ def rate_result(
                 collected_by=collected_by,
                 rated_at=given_at,
                 confirmed_draft=confirmed_draft,
+                served_model=served_model,
             )
         )
     except ValidationError as e:
@@ -250,6 +262,7 @@ def rate_unit(
     collected_by: str | None = None,
     rated_at: str | None = None,
     confirmed_draft: ConfirmedDraft | None = None,
+    served_model: str | None = None,
 ) -> UnitRating:
     """Record one rater's score for a unit dimension's verdict on one unit of one result.
 
@@ -269,6 +282,7 @@ def rate_unit(
     :param collected_by: As :func:`rate_result`.
     :param rated_at: As :func:`rate_result`.
     :param confirmed_draft: As :func:`rate_result`.
+    :param served_model: As :func:`rate_result`.
     :return: The rating as written, bound to the label key of the judge's score of that unit, and carrying what the
         judge read of it (``rated``) or why that could not be rebuilt (``rated_withheld``).
     :raises ConflictError: As :func:`rate_result`, over the rater's stored rating of the same unit.
@@ -294,7 +308,9 @@ def rate_unit(
         [each for each in storage.query_unit_ratings(result.scope_id, result_id=result.id) if each.unit == unit]
         if _replaces_a_checked_rating(rater_kind, confirmed_draft, rated_at)
         else (),
-        (rubric_dim, rater, rater_kind),
+        rating_holder(rubric_dim, rater, rater_kind, source=source, served_model=served_model),
+        rater,
+        rater_kind,
         what,
         rated_at=rated_at,
         confirmed_draft=confirmed_draft,
@@ -314,6 +330,7 @@ def rate_unit(
                 collected_by=collected_by,
                 rated_at=given_at,
                 confirmed_draft=confirmed_draft,
+                served_model=served_model,
             ),
         )
     except ValidationError as e:
@@ -389,7 +406,9 @@ def _replaces_a_checked_rating(
 
 def _given_at(
     stored: Iterable[_Rating],
-    by: tuple[str, str, str],
+    holder: tuple[str, ...],
+    rater: str,
+    rater_kind: RaterKind,
     what: str,
     *,
     rated_at: str | None,
@@ -398,7 +417,10 @@ def _given_at(
     """When a rating is given, once the one it would replace is known to admit it.
 
     :param stored: The stored ratings of the thing rated.
-    :param by: The write's dimension, rater and rater kind, which name the one it would replace.
+    :param holder: Whose rating the write is (:func:`~threetears.evals.schema.models.rating_holder`), which names the
+        one it would replace.
+    :param rater: Who rated.
+    :param rater_kind: As what.
     :param what: What is rated, as a refusal says it.
     :param rated_at: When the rater says they rated; None for now.
     :param confirmed_draft: The write's confirmed draft, if it is one.
@@ -407,8 +429,7 @@ def _given_at(
         :func:`_refuse_an_older_than_the_stored`); nothing is written.
     :raises ValidationFailedError: ``rated_at`` is no time a rating can be given at.
     """
-    _, rater, rater_kind = by
-    held = next((each for each in stored if (each.rubric_dim, each.rater, each.rater_kind) == by), None)
+    held = next((each for each in stored if each.holder == holder), None)
     if rater_kind == "agent" and confirmed_draft is None:
         _refuse_replacing_a_confirmed_draft(held, what, rater)
     if rated_at is None:

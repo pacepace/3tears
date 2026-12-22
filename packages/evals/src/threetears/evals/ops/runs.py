@@ -28,6 +28,7 @@ from threetears.evals.schema.models import (
     SPEND_MODES,
     SecondJudge,
     SpendMode,
+    rating_holder,
 )
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import printed_aspect_name
@@ -1027,7 +1028,7 @@ def _prior(
         (
             rating
             for rating in host.storage.query_calibration_ratings(scope_id, result_id=result_id)
-            if (rating.rubric_dim, rating.rater, rating.rater_kind) == (rubric_dim, rater, rater_kind)
+            if rating.holder == rating_holder(rubric_dim, rater, rater_kind)
         ),
         None,
     )

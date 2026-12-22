@@ -104,6 +104,7 @@ from threetears.evals.schema.blind_read import (
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.reading_states import Maker, SampleKind, StateOf
 from threetears.evals.schema.models import (
+    BLIND_READ_SOURCE,
     SCALES,
     CalibrationRating,
     ClaimEvidence,
@@ -751,7 +752,8 @@ def _ratings_of(read: BlindRead) -> list[tuple[CalibrationRating | UnitRating, B
                 # The durable rating knows two kinds, and a model's answer is never the person's. That this agent's
                 # rating is a blind read's model reviewer's is held beside it (BlindClose.reviewed), not in its name.
                 "rater_kind": "person" if person else "agent",
-                "source": f"blind_read:{read.id}" if person else None,
+                "source": f"{BLIND_READ_SOURCE}{read.id}",
+                "served_model": answer.reviewer_served_model,
                 "collected_by": (answer.collected_by or answer.rater) if person else None,
                 "scale": scale,
                 "score": verdict.score,
