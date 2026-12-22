@@ -1965,7 +1965,13 @@ class WebBudget(EvalDocumentModel, CoreShapeModel):
         ge=1, description="The most nominated claims checked in one cell; the rest are recorded as skipped for it."
     )
     results_per_query: int = Field(ge=1, description="The most pages read of one search's results.")
-    page_chars: int = Field(ge=1, description="The most characters of one page read and stored, in windows.")
+    page_chars: int = Field(
+        ge=1,
+        description="The most characters of one page read and stored, in windows. Under a run's cost cap a cell is "
+        "priced before any page is fetched, at four bytes a character. A page in wider text (U+FDFA is one character, "
+        "and 33 bytes once normalised) can take the criterion past the hold that price set: the call that would is "
+        "not sent, the web step stops there, and the claims it leaves are skipped (`skipped_cap`), never lost.",
+    )
     window_chars: int = Field(ge=1, description="The length of one window cut from a page around what a claim names.")
     nominate: Literal["doubted", "uncited"] = Field(
         default="doubted",

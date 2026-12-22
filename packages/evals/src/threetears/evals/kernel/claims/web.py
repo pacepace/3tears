@@ -645,6 +645,12 @@ class WebChecker:
         the step ask again, each over the same windows. A claim's text is bounded by the echo allowance of the
         longest segment (:func:`~threetears.evals.kernel.claims.extraction.echo_chars`).
 
+        The pages are not fetched yet, so their text is priced at four bytes a character, the most UTF-8 takes. Text a
+        normalising tokenizer reads wider than that (U+FDFA is 33 bytes once normalised) can come to more than this
+        ceiling. It is never spent past: the call that would pass the hold set at it is refused (``hold_exceeded``),
+        which stops the step as a budget does, leaving the claim it struck and every later one ``skipped_cap``. Pricing
+        every page at the widest character there is would refuse ordinary pages' cells for room they never use.
+
         :param segments: The cell's segments.
         :param query_usd: What one search costs, at most; None when it cannot be said.
         :return: The ceiling in dollars, or None when a search or a call cannot be priced.
