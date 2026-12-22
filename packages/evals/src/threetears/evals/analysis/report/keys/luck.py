@@ -16,10 +16,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
+from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, AnalysisContextBundle, FamilyComparison
+from threetears.evals.analysis.comparison_luck import comparison_luck
 from threetears.evals.analysis.report.keys.multiples import cost_multiple
 from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
-from threetears.evals.analysis.report.luck_words import UNDECIDED_NO_LUCK, WITHIN_MARGIN, luck_verdict
+from threetears.evals.analysis.report.luck_words import UNDECIDED_NO_LUCK, WITHIN_MARGIN, luck_clause, luck_verdict
 from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board, higher_is_better, lead_aspect, on_aspect
 
@@ -27,10 +28,12 @@ __all__ = [
     "ChangeLuck",
     "arms_contrast",
     "change_luck",
+    "comparison_change",
     "contrast_levels",
     "contrast_luck",
     "contrast_said",
     "gap_contrast",
+    "pass_rate_change",
     "printed_change",
     "reading_luck",
     "reading_said",
@@ -74,6 +77,18 @@ class ChangeLuck:
         """
         words = luck_verdict(self.luck, arm, better=self.better, up=self.up, spend=self.spend, multiple=self.multiple)
         return f"{words}, {WITHIN_MARGIN}" if self.within else words
+
+    def clause(self, arm: str, control: str) -> str:
+        """What the change comes to, said of its two arms with the figure after it
+        (:func:`~threetears.evals.analysis.report.luck_words.luck_clause`).
+
+        :param arm: The first arm, as the reader knows it.
+        :param control: The second.
+        :return: The clause, with no closing stop.
+        """
+        return luck_clause(
+            self.luck, arm, control, better=self.better, up=self.up, spend=self.spend, multiple=self.multiple
+        )
 
 
 #: The units a measure of money states its figures in.
@@ -121,6 +136,70 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
         multiple=multiple,
         range=None if ends is None else (float(ends[0]), float(ends[1])),
     )
+
+
+def comparison_change(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> ChangeLuck | None:
+    """A comparison's luck read straight off the bundle that holds it, for a page built with no report input: the same
+    figure, by the same reader (:func:`~threetears.evals.analysis.comparison_luck.comparison_luck`), that
+    :func:`contrast_luck` gives the written page, and so the same words.
+
+    :param bundle: The aspect's evidence.
+    :param comparison: One of its comparisons against the control.
+    :return: The luck; None where the comparison holds no value case by case, or the figure is withheld.
+    """
+    held = comparison_luck(bundle, comparison)
+    if held.get("luck") is None or comparison.delta is None:
+        return None
+    described = bundle.measure_catalog.get(comparison.name) if comparison.reading == "measure" else None
+    spend = described is not None and described.unit in _DOLLARS and not comparison.higher_is_better
+    base, own = _cost_levels(bundle, comparison) if spend else (None, None)
+    return ChangeLuck(
+        luck=float(held["luck"]),
+        better=(comparison.delta > 0) == comparison.higher_is_better,
+        up=comparison.delta > 0,
+        within=comparison.verdict == "equivalent",
+        spend=spend,
+        multiple=own / base if spend and base is not None and own is not None and base > 0 and own > 0 else None,
+        range=held["luck_range"],
+    )
+
+
+def _cost_levels(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> tuple[float | None, float | None]:
+    """What a cost's multiple is read from: each arm's own figure, as every table of the page states it, where the
+    comparison read every case of both; else the two means over the cases both ran (:func:`contrast_levels`)."""
+    sides = (comparison.control, comparison.contrast)
+    if any(side.n_left_out for side in sides):
+        return comparison.control.mean, comparison.contrast.mean
+    own = {
+        (cell.variant_key, cell.apparatus_class_id): summary.mean
+        for cell in bundle.cell_measures
+        for summary in cell.measures.measures
+        if summary.name == comparison.name
+    }
+    base, arm = (own.get((side.variant_key, side.apparatus_class_id), side.mean) for side in sides)
+    return base, arm
+
+
+def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> ChangeLuck | None:
+    """The luck of an arm's change on the aspect's pass rate, in points as a campaign's reading states it: the pass
+    rate's comparison, whichever family of the bundle holds it (:func:`reading_luck`'s, for a page with no report input).
+
+    :param bundle: The aspect's evidence.
+    :param control: The control's variant key.
+    :param arm: The arm's.
+    :return: The luck; None where no comparison of the pass rate holds one, or two rigs each hold their own.
+    """
+    held = [
+        comparison
+        for family in bundle.multiple_comparisons.stated_families()
+        for comparison in family.comparisons
+        if comparison.reading == "trial"
+        and (comparison.control.variant_key, comparison.contrast.variant_key) == (control, arm)
+    ]
+    luck = comparison_change(bundle, held[0]) if len(held) == 1 else None
+    if luck is None or luck.range is None:
+        return luck
+    return replace(luck, range=(luck.range[0] * 100.0, luck.range[1] * 100.0))
 
 
 def _own_figure(report_input: ReportInput, contrast: Contrast, arm: str) -> tuple[float, int | None] | None:

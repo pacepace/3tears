@@ -68,7 +68,12 @@ from threetears.evals.analysis.report.aspect.scoreboard import _scoreboard_block
 from threetears.evals.analysis.report.aspect.trials import _case_blocks, _trial_blocks
 from threetears.evals.analysis.report.blocks import bare_columns
 from threetears.evals.analysis.report.campaign.names import AspectNames, aspect_name
-from threetears.evals.analysis.report.campaign.provenance import aspect_provenance_blocks, caveat_blocks, timing_caveats
+from threetears.evals.analysis.report.campaign.provenance import (
+    aspect_provenance_blocks,
+    caveat_blocks,
+    luck_blocks,
+    timing_caveats,
+)
 from threetears.evals.analysis.report.campaign.scorecard import campaign_verdict
 from threetears.evals.analysis.report.campaign.warnings import campaign_warnings
 from threetears.evals.analysis.report.figures import report_rulers
@@ -85,7 +90,7 @@ from threetears.evals.analysis.report.model import (
 )
 from threetears.evals.analysis.report.verdict import arms_tie_on_pass_rate, unfinished_line, verdict_line
 from threetears.evals.analysis.report.words import input_arm_tags, reader_arm_labels
-from threetears.evals.analysis.style import CANNOT_TELL_APART, EVIDENCE_TERM
+from threetears.evals.analysis.style import EVIDENCE_TERM, LUCK_TERM, UNDECIDED_TERM
 from threetears.evals.kernel.campaign import EvalAnalysis
 from threetears.evals.analysis.completeness import bundle_stopped_short
 
@@ -419,13 +424,16 @@ def _page(
                 "exploratory"
                 if verdict.rule == "exploratory" or (verdict.rule == "too_small" and not bundle.question_declared)
                 # Read off the verdicts the line states, never off its words.
-                else CANNOT_TELL_APART
+                else LUCK_TERM
+                if verdict.by_luck
+                else UNDECIDED_TERM
                 if verdict.undecided
                 else EVIDENCE_TERM
                 if verdict.graded
                 else None
             ),
         ),
+        *luck_blocks([bundle], section="header"),
         *_floor_warning_blocks(bundle, arm, printed, forms),
         *caveat_blocks(
             [bundle], section="header", names=AspectNames.of([bundle], campaign=source.campaign_name or None)

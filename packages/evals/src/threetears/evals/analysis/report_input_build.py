@@ -85,6 +85,7 @@ from threetears.evals.analysis.depth import Precision as BundlePrecision
 from threetears.evals.analysis.depth_reading import AspectDepth, aspect_depth
 from threetears.evals.kernel.numbers import format_number
 from threetears.evals.schema.reading_states import Coordinate, StateOf
+from threetears.evals.analysis.comparison_luck import comparison_luck, luck_read
 from threetears.evals.analysis.completeness import unfinished_opening
 from threetears.evals.analysis.caveats import evidence_of, gate_of, raise_caveats, screen
 from threetears.evals.analysis.report_input import (
@@ -129,7 +130,7 @@ from threetears.evals.analysis.report_input import (
     Stratum,
     Unanswered,
 )
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, LUCK_EDGE, contrast_samples, luck_misled, luck_p, luck_range
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, LUCK_EDGE, contrast_samples, luck_p
 from threetears.evals.analysis.style import (
     check_held,
     declared_arm_names,
@@ -830,7 +831,7 @@ class _Builder:
                     measured.measure,
                     {
                         "label": reading_name(aspect, measured.measure),
-                        "unit": _unit(described, grade) if described is not None else None,
+                        "unit": measure_unit(described, grade) if described is not None else None,
                         "higher_is_better": measured.higher_is_better,
                         "grade": grade,
                     },
@@ -861,7 +862,7 @@ class _Builder:
         grade = _grade(facts)
         return {
             "label": label if label is not None else measure_name(name, facts.reader_name),
-            "unit": _unit(facts, grade),
+            "unit": measure_unit(facts, grade),
             "higher_is_better": facts.higher_is_better,
             "merit_axis": facts.merit_axis,
             "means": capped_text(facts.reader_prose or facts.description or "", MEANING_CHARS) or None,
@@ -999,7 +1000,7 @@ class _Builder:
         """One descriptive contrast, from its per-case values."""
         paired = one.test == "paired"
         cases = one.contrast.n_cases
-        luck = _luck_read(one.case_values if paired and one.case_values is not None else None, one.case_observations)
+        luck = luck_read(one.case_values if paired and one.case_values is not None else None, one.case_observations)
         return Contrast(
             arm=self.arm(one.contrast.variant_key),
             control=self.arm(one.control.variant_key),
@@ -1087,7 +1088,7 @@ class _Builder:
             # snapshot of unchanged evidence. A page rewords it.
             reason=comparison.untested_reason or comparison.not_separated_reason,
             **_analyst_only(ANALYST_CONTRAST_FIELDS, counted, partial(_test_counts, comparison)),
-            **(_luck(aspect, comparison) if counted else {}),
+            **(comparison_luck(aspect, comparison) if counted else {}),
             aa=aa,
             state=_set_aside_by(aa, comparison),
         )
@@ -1329,7 +1330,7 @@ def _grade(facts: MetricDescriptor) -> Literal["pass_fail", "class_label"] | Non
     return None
 
 
-def _unit(facts: MetricDescriptor, grade: str | None) -> str | None:
+def measure_unit(facts: MetricDescriptor, grade: str | None) -> str | None:
     """A measure's unit as the input states it: a share on 0 to 1 that declares none (a host's fraction,
     ``value_range=(0, 1)``) is a share, which carries its "%" on every page (number rule 4), read by the one test the
     code and aspect pages read it by (:func:`~threetears.evals.kernel.metrics.reads_as_share`); a graded measure's
@@ -1352,46 +1353,6 @@ def _analyst_only(declared: frozenset[str], counted: bool, fields: Callable[[], 
             f"the analyst-only fields built {sorted(filled)} are not the ones declared {sorted(declared)}"
         )
     return filled
-
-
-def _luck(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> dict[str, Any]:
-    """What a contrast holds of luck (:func:`_luck_read`), from its per-case values.
-
-    A comparison carries them, and how many observations each averages. A bundle stored before every paired comparison
-    did holds them only where the reading declares a range: cost declares none, and its values are then the floor
-    contrast's on the same arm; and how many trials each value averages is then the pass rate's own count, every trial
-    of the arm on the case.
-    """
-    floors = [one for one in aspect.floor_contrasts if one.contrast.variant_key == comparison.contrast.variant_key]
-    every = next((one.case_trials for one in floors if one.case_trials is not None and one.test == "paired"), None)
-    if comparison.sample is not None:
-        return _luck_read(comparison.sample, comparison.case_observations or every)
-    same = (one for one in floors if (one.reading, one.name) == (comparison.reading, comparison.name))
-    floor = next(same, None)
-    if floor is None or floor.test != "paired":
-        return {}
-    return _luck_read(floor.case_values, floor.case_observations or every)
-
-
-def _luck_read(
-    sample: tuple[Sequence[float], Sequence[float]] | None, observations: tuple[Sequence[int], Sequence[int]] | None
-) -> dict[str, Any]:
-    """How often luck alone would give a paired gap (:func:`luck_p`), how big the gap could be (:func:`luck_range`), and
-    the control's mean over the cases both read, as a contrast holds them; or why the first two are withheld.
-
-    :param sample: The control's and the arm's per-case values, aligned; None where the arms were not paired, or the
-        values are not held.
-    :param observations: How many trials each value averages, on each side; None where not recorded, which withholds
-        nothing.
-    :return: The contrast's fields, empty for no sample.
-    """
-    if sample is None or not sample[0]:
-        return {}
-    control, arm = sample
-    base = {"baseline": math.fsum(control) / len(control), "baseline_n_cases": len(control)}
-    if observations is not None and luck_misled(*observations):
-        return {**base, "luck_withheld": "repeats"}
-    return {**base, "luck": luck_p(control, arm, paired=True), "luck_range": luck_range(control, arm, paired=True)}
 
 
 #: Why a contrast on a measure with no better direction carries no verdict.

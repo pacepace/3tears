@@ -28,12 +28,14 @@ __all__ = [
     "LUCK_WITHHELD",
     "RETIRED_UNDECIDED",
     "SO_HEADER",
+    "STRICT_AND_LUCK",
     "UNDECIDED",
     "UNDECIDED_NO_LUCK",
     "WITHIN_MARGIN",
     "LuckBand",
     "luck_band",
     "luck_beside",
+    "luck_clause",
     "luck_said",
     "luck_share",
     "luck_verdict",
@@ -84,6 +86,9 @@ UNDECIDED_NO_LUCK: Final = "undecided, no luck figure"
 
 #: What a change shown to lie within its measure's declared margin adds to its verdict, whatever its luck.
 WITHIN_MARGIN: Final = "within the margin"
+
+#: What a change the strict test decided says of both readings, where a sentence states it.
+STRICT_AND_LUCK: Final = "The stricter test calls it; luck alone would do this {luck}."
 
 #: The one line that explains the figure and its bands, near the top of a page, once.
 HOW_TO_READ_LUCK: Final = (
@@ -169,6 +174,39 @@ def luck_verdict(
         way = ("higher" if up else "lower") if better is None else ("better" if better else "worse")
     strength: dict[LuckBand, str] = {"clear": "clearly", "likely": "likely", "chance": "maybe"}
     return f"{arm} {strength[luck_band(luck)]} {way}".lstrip()
+
+
+def luck_clause(
+    luck: float,
+    arm: str,
+    control: str,
+    *,
+    better: bool | None,
+    up: bool,
+    spend: bool = False,
+    multiple: float | None = None,
+) -> str:
+    """What a gap comes to where a sentence says it of its two arms, with the figure it is read from: a line that opens a
+    page, a listing's or an exit line, where no column holds either.
+
+    :param luck: The share, 0 to 1.
+    :param arm: The arm compared, as the reader knows it.
+    :param control: The arm it is compared with.
+    :param better: As :func:`luck_verdict` reads it.
+    :param up: As :func:`luck_verdict` reads it.
+    :param spend: As :func:`luck_verdict` reads it.
+    :param multiple: As :func:`luck_verdict` reads it.
+    :return: ``v2 likely worse than v1 (luck alone would do this 6% of the time)``, ``no sign of a difference between v2
+        and v1 (luck alone would do this 72% of the time)``, ``v2 costs 2.6× as much as v1 (luck alone would do this
+        under 0.1% of the time)``; with no closing stop.
+    """
+    said = luck_verdict(luck, "", better=better, up=up, spend=spend, multiple=multiple)
+    said = said.removesuffix(f" ({LUCK_TAGS[luck_band(luck)]})")
+    if said.endswith(" difference"):
+        said = f"{said} between {arm} and {control}"
+    else:
+        said = f"{arm} {said} {'as' if said.endswith(' as much') else 'than'} {control}"
+    return f"{said} (luck alone would do this {luck_said(luck)})"
 
 
 def _spend_verdict(luck: float, multiple: float) -> str:

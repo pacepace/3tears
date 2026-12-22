@@ -46,7 +46,7 @@ from packages.evals.tests.writer_promotion_support import (
     WriterMeasures,
     promotion_campaign,
 )
-from threetears.evals.analysis.style import CANNOT_TELL_APART
+from threetears.evals.analysis.style import UNDECIDED_TERM
 from threetears.evals.actions import eval_catalogue, read_only_tools, standard_tools
 from threetears.evals.analysis.report.verdict import MIN_CASES
 from threetears.evals.analysis.stats import (
@@ -364,7 +364,7 @@ async def test_a_primary_reading_on_too_few_cases_is_undecided_and_named_by_its_
     detail = f"{len(_TOLD)} cases, under the {MIN_CASES} a rate needs"
     assert read.primary.reason_detail == detail
     assert f"too few cases to decide ({detail})" in read.why
-    reads = CANNOT_TELL_APART if outcome == "not_separated" else outcome.replace("_", " ")  # owner ruling
+    reads = UNDECIDED_TERM if outcome == "not_separated" else outcome.replace("_", " ")  # owner ruling
     assert f"| primary | {reads} (too few cases) |" in read.readout
 
 

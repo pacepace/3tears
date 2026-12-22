@@ -71,7 +71,7 @@ from threetears.evals.analysis.report.model import (
     TrialBlock,
 )
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.style import CANNOT_TELL_APART, CHECK_LINK_TITLE, EVIDENCE_TERM, GLOSSARY, lint_prose
+from threetears.evals.analysis.style import UNDECIDED_TERM, CHECK_LINK_TITLE, EVIDENCE_TERM, GLOSSARY, lint_prose
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import CampaignArm
 from threetears.evals.kernel.identity import IDENTITY_VERSION
@@ -278,7 +278,7 @@ def _first_uses(page: str) -> dict[str, str]:
             continue
         text = html.unescape(token)
         for term in [
-            term for term in defined if "verdict" not in opened or term == CANNOT_TELL_APART or term not in GLOSSARY
+            term for term in defined if "verdict" not in opened or term == UNDECIDED_TERM or term not in GLOSSARY
         ]:
             if term not in seen and re.search(rf"(?<![\w-]){re.escape(term)}(?![\w-])", text, re.IGNORECASE):
                 seen[term] = "bare"

@@ -7,7 +7,7 @@ reading for "the same". Held here on the ladder's replayed rungs, offline, and o
   the decision, what each arm passed, and what the interval allows the candidate to be, in points (rungs 3 and 4);
 - a lead on a row under a margin states the count its To settle row states, and no other lead counts cases to settle;
 - no surface code writes prints the retired phrase ("not separated", "nothing separated"); the undecided reading is
-  :data:`~threetears.evals.analysis.style.CANNOT_TELL_APART`, defined once in the glossary and linked at its first use;
+  :data:`~threetears.evals.analysis.style.UNDECIDED_TERM`, defined once in the glossary and linked at its first use;
 - each guardrail and measure reads one name on every surface, and the undecided guardrail's line says what it means
   for the decision before the count of cases that could fail it;
 - rung 4's page and print say one thing of a goal check a candidate that did nothing could pass.
@@ -44,10 +44,10 @@ from threetears.evals.analysis.report.model import DisclosureBlock, ReportBlock,
 from threetears.evals.analysis.report.luck_words import RETIRED_UNDECIDED
 from threetears.evals.analysis.report.parts.words import change_words, reading_words
 from threetears.evals.analysis.style import (
-    CANNOT_TELL_APART,
+    UNDECIDED_TERM,
     EVIDENCE_TERM,
-    cannot_tell_any_apart,
-    cannot_tell_apart,
+    all_left_undecided,
+    left_undecided,
     lint_prose,
 )
 from threetears.evals import Eval
@@ -336,7 +336,7 @@ async def test_no_shape_s_page_prints_the_retired_phrase() -> None:
 def test_the_undecided_phrase_is_one_glossary_entry_and_the_verdict_column_links_it(
     rungs: dict[str, _Surfaces],
 ) -> None:
-    assert CANNOT_TELL_APART in GLOSSARY and "same" in GLOSSARY[CANNOT_TELL_APART]
+    assert UNDECIDED_TERM in GLOSSARY and "same" in GLOSSARY[UNDECIDED_TERM]
     assert not any(_RETIRED.search(words) for words in GLOSSARY.values())
     assert "separated" not in GLOSSARY
     # A table cell the bet read says where the arm stands, never the short undecided form; its column holds every
@@ -351,21 +351,21 @@ def test_the_undecided_phrase_is_one_glossary_entry_and_the_verdict_column_links
     assert cells and all(cell.startswith("v2 ") for cell in cells.values()), cells
     assert cells.pop("Accuracy").endswith("proof pending"), cells
     assert cells and all("undecided" in cell and "proof pending" not in cell for cell in cells.values()), cells
-    assert CANNOT_TELL_APART in report.terms
+    assert UNDECIDED_TERM in report.terms
     html = report_html(report)
     assert html.count('<dt id="g-cannot-tell-apart">') == 1
 
 
 def test_the_sentence_form_names_every_arm_and_the_control_last() -> None:
-    assert cannot_tell_apart(["v2"], "v1") == "the evidence cannot tell v2 and v1 apart"
-    assert cannot_tell_apart(["v2", "v3"], "v1") == "the evidence cannot tell v2 or v3 apart from v1"
-    assert cannot_tell_apart(["b", "c", "d"], "a") == "the evidence cannot tell b, c or d apart from a"
+    assert left_undecided(["v2"], "v1") == "the evidence cannot tell v2 and v1 apart"
+    assert left_undecided(["v2", "v3"], "v1") == "the evidence cannot tell v2 or v3 apart from v1"
+    assert left_undecided(["b", "c", "d"], "a") == "the evidence cannot tell b, c or d apart from a"
 
 
 def test_the_form_with_no_control_names_every_arm_and_needs_two() -> None:
-    assert cannot_tell_any_apart(["C", "R-ground", "Bad"]) == "the evidence cannot tell C, R-ground and Bad apart"
+    assert all_left_undecided(["C", "R-ground", "Bad"]) == "the evidence cannot tell C, R-ground and Bad apart"
     with pytest.raises(ValueError, match="two or more"):
-        cannot_tell_any_apart(["C"])
+        all_left_undecided(["C"])
 
 
 # --- one name per guardrail and measure ------------------------------------------------------------------------------

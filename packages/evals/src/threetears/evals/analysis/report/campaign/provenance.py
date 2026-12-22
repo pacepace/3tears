@@ -48,6 +48,8 @@ from threetears.evals.analysis.report.campaign.names import AspectNames
 from threetears.evals.analysis.report.campaign.warnings import listed, where
 from threetears.evals.analysis.floors import floor_statement
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.keys.luck import comparison_change
+from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
     DisclosureSource,
@@ -138,6 +140,29 @@ _SETUP_NAMES: tuple[tuple[_SetupKind, str], ...] = (
 
 #: The tables stating the report-wide disclosures' detail, on a campaign's page and an aspect's own.
 _PROVENANCE_TABLES = frozenset({"criteria_set", "test_setup"})
+
+
+#: The mark of the line that explains luck, which a campaign's page or the written report it sits in says once.
+LUCK_ANCHOR = "how-to-read-luck"
+
+
+def luck_blocks(bundles: Sequence[AnalysisContextBundle], *, section: Literal["header", "answer"]) -> list[ReportBlock]:
+    """The one line that explains the luck figure and its bands, near the top of the page; nothing where no comparison
+    of the page's evidence holds one.
+
+    :param bundles: The evidence the page reads.
+    :param section: Where the page's lead is, which the line follows.
+    :return: The line, or nothing.
+    """
+    held = any(
+        comparison_change(bundle, comparison) is not None
+        for bundle in bundles
+        for family in bundle.multiple_comparisons.stated_families()
+        for comparison in family.comparisons
+    )
+    if not held:
+        return []
+    return [DisclosureBlock(section=section, source="comparisons", text=HOW_TO_READ_LUCK, anchor=LUCK_ANCHOR)]
 
 
 def question_blocks(campaign: EvalCampaign, *, compares: bool) -> list[ReportBlock]:
@@ -745,7 +770,9 @@ def for_the_campaign(report: Report, *, alone: bool = False) -> Report:
     :param alone: Whether the fold is laid out without the campaign's own blocks.
     :return: The page without them.
     """
-    marks = {*_CAVEAT_ANCHORS.values(), *_SETUP_ANCHORS.values()} - ({_SETUP_ANCHORS["judge"]} if alone else set())
+    marks = {LUCK_ANCHOR, *_CAVEAT_ANCHORS.values(), *_SETUP_ANCHORS.values()} - (
+        {_SETUP_ANCHORS["judge"]} if alone else set()
+    )
     kept = [
         block
         for block in report.blocks

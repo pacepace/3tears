@@ -32,7 +32,7 @@ from threetears.evals.analysis.stats import UNIFORM_MOVE_NEEDS_RANGE
 from threetears.evals.analysis.style import (
     named_arm_labels,
     printed_arm_labels,
-    cannot_tell_apart,
+    left_undecided,
     lever_reader_name,
     humanize,
     judged_name,
@@ -104,7 +104,7 @@ COMPARISON_VERDICT_WORDS = worded(
         "improved": "{arm} better than {control}{better_end}",
         "regressed": "{arm} worse than {control}{better_end}",
         "equivalent": "{arm} and {control} equivalent, within the measure's margin",
-        "not_separated": cannot_tell_apart(["{arm}"], "{control}"),
+        "not_separated": left_undecided(["{arm}"], "{control}"),
         "untested": "untested",
     },
     ComparisonVerdict,
@@ -123,7 +123,7 @@ _STORED_REASON_WORDS: dict[str, str] = {
         "declare value_range on this measure for a uniform move to be tested: every case moved by the same amount, "
         "and with no declared range no test of a mean can tell that from no move (the exact sign-flip test asks "
         "whether the move is symmetric about zero, not whether the mean moved, and an unbounded value can hide a rare "
-        "large move the other way), so the evidence cannot tell the two apart, and nothing here says they are alike"
+        "large move the other way), so this change is undecided, and nothing here says they are alike"
     ),
 }
 
@@ -136,7 +136,7 @@ _UNIFORM_MOVE_WRITTEN = (
 
 #: A campaign reading's stored reason for a superiority row whose interval reaches zero
 #: (``its interval reaches zero, so v2 and v1 are not separated``), stored with an analysis's readings (its frame):
-#: the arms it names, ``{arm} and {control}``, are kept and said in the glossary's sentence (:func:`cannot_tell_apart`).
+#: the arms it names, ``{arm} and {control}``, are kept and said in the glossary's sentence (:func:`left_undecided`).
 _STORED_UNSEPARATED = re.compile(r"its interval reaches zero, so (?P<arms>.+?) are not separated")
 
 #: A stored reason naming the level a corrected family read a row at (``clears zero at 95%, not at the 97.5% its gains
@@ -168,7 +168,7 @@ def disclosure_words(disclosure: str) -> str:
 def reason_words(reason: str | None) -> str | None:
     """A reason a bundle stores, as a page says it: each stored text :data:`_STORED_REASON_WORDS` rewords in the
     reader's words wherever it appears, a reading's stored "are not separated" sentence (:data:`_STORED_UNSEPARATED`)
-    says the evidence cannot tell its arms apart, and any other reason reads unchanged.
+    says the evidence leaves its arms undecided, and any other reason reads unchanged.
 
     :param reason: The reason as the bundle stores it, or None where it stores none.
     :return: The reason in the page's words, or None.
@@ -178,7 +178,7 @@ def reason_words(reason: str | None) -> str | None:
     for stored, said in _STORED_REASON_WORDS.items():
         reason = reason.replace(stored, said)
     reason = _STORED_CORRECTED_LEVEL.sub(r"clears zero at \g<nominal> on its own, not once corrected across ", reason)
-    return _STORED_UNSEPARATED.sub(r"its interval reaches zero, so the evidence cannot tell \g<arms> apart", reason)
+    return _STORED_UNSEPARATED.sub(r"its interval reaches zero, so the evidence leaves \g<arms> undecided", reason)
 
 
 def written_reason(reason: str | None) -> str | None:
@@ -198,7 +198,7 @@ def written_reason(reason: str | None) -> str | None:
 
 def comparison_words(verdict: ComparisonVerdict, arm: str, control: str, *, higher_is_better: bool = True) -> str:
     """A contrast's verdict in words, each arm by its label: ``v2 better than v1``, ``v2 worse than v1 (lower is
-    better)``, ``the evidence cannot tell v2 and v1 apart``.
+    better)``, ``the evidence leaves v2 and v1 undecided``.
 
     :param verdict: What the contrast's test came to.
     :param arm: The arm read against the control, as the page names it.
@@ -211,7 +211,7 @@ def comparison_words(verdict: ComparisonVerdict, arm: str, control: str, *, high
 
 
 #: Where an arm stands against the control on a reading the bet read and did not decide: the lead's direction, said
-#: before its estimate, its interval and its evidence, never "cannot tell apart", which a reader takes for "the same".
+#: before its estimate, its interval and its evidence, never a bare "undecided", which a reader takes for "the same".
 _StandingSide = Literal["ahead", "behind", "level"]
 
 #: Filled by :func:`standing_words`.

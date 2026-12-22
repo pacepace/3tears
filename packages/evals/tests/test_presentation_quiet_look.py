@@ -40,7 +40,7 @@ from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.html_parts import KIT_JS, check_header_links, escape, table_html
 from threetears.evals.analysis.report.model import TableCell, TableColumn
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.style import CANNOT_TELL_APART, CHECK_LINK_TITLE
+from threetears.evals.analysis.style import UNDECIDED_TERM, CHECK_LINK_TITLE
 from threetears.evals.kernel.report_doc import ReportDoc
 
 from packages.evals.tests.campaign_page_support import kairo_page
@@ -552,7 +552,7 @@ def test_the_undecided_reading_is_linked_once_inline_else_after_the_line() -> No
         _lead(
             "Pass rate: the evidence cannot tell v2 and production apart. Of 3.",
             ["Pass rate: the evidence cannot tell v2 and production apart"],
-            CANNOT_TELL_APART,
+            UNDECIDED_TERM,
         )
     )
     assert re.findall(r"<a\b[^>]*>(.*?)</a>", inline) == ["cannot tell v2 and production apart"], inline
@@ -560,10 +560,10 @@ def test_the_undecided_reading_is_linked_once_inline_else_after_the_line() -> No
         _lead(
             "Pass rate: the evidence cannot tell v2 and production apart. Of 3.",
             ["Pass rate: the evidence cannot tell v2"],
-            CANNOT_TELL_APART,
+            UNDECIDED_TERM,
         )
     )
-    long = _verdict_line(_lead(f"The evidence cannot tell {'v2, ' * 50}and production apart.", [], CANNOT_TELL_APART))
+    long = _verdict_line(_lead(f"The evidence cannot tell {'v2, ' * 50}and production apart.", [], UNDECIDED_TERM))
     for line in (cut, long):
         assert line.endswith(bracketed) and len(re.findall(r"<a\b", line)) == 1, line
 

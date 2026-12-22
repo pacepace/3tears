@@ -726,6 +726,7 @@ class PageForms:
         higher_is_better: bool = True,
         measure: str = "",
         kind: _MeasureKind = None,
+        named: str = "The interval",
     ) -> str:
         """What an interval on an arm's change from the control allows, as the verdict line's figures say it
         (:func:`~threetears.evals.analysis.report.verdict.interval_words`): each end's size unsigned, as the contrasts
@@ -743,6 +744,7 @@ class PageForms:
         :param higher_is_better: The reading's direction.
         :param measure: The measure or dimension it is a change of; empty for none.
         :param kind: Its reading.
+        :param named: What the sentence calls the interval.
         :return: The sentence, with its closing stop.
         """
         low, high = (end * ruler.factor for end in interval)
@@ -760,6 +762,7 @@ class PageForms:
             amount=size,
             unit=" points" if ruler.unit == PERCENT else "",
             higher_is_better=higher_is_better,
+            named=named,
         )
 
     def ruled_change_size(

@@ -36,7 +36,7 @@ from threetears.evals.analysis.campaign_readings import campaign_readings
 from threetears.evals.analysis.report.model import CampaignReport, DisclosureBlock, TableBlock, TableCell
 from threetears.evals.analysis.report.figures import SHARE
 from threetears.evals.analysis.report.forms import PageForms, Printed
-from threetears.evals.analysis.style import CANNOT_TELL_APART
+from threetears.evals.analysis.style import UNDECIDED_TERM
 from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals import Eval
 from threetears.evals.quick.files import load_evals
@@ -470,9 +470,7 @@ def test_a_verdict_links_the_undecided_reading_at_its_first_match_outside_a_code
         "Pass rate: the evidence cannot tell `v2 apart` and production apart. "
         "Tone: the evidence cannot tell v3 and production apart."
     )
-    line = DisclosureBlock(
-        section="answer", source="verdict", text=text, tone="open", term=CANNOT_TELL_APART, emphasis=[]
-    )
+    line = DisclosureBlock(section="answer", source="verdict", text=text, tone="open", term=UNDECIDED_TERM, emphasis=[])
     blocks = [
         line if isinstance(block, DisclosureBlock) and block.source == "verdict" else block for block in page.blocks
     ]
