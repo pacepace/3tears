@@ -88,7 +88,7 @@ from threetears.evals.analysis.depth import Precision as BundlePrecision
 from threetears.evals.analysis.depth_reading import AspectDepth, aspect_depth
 from threetears.evals.kernel.numbers import format_number
 from threetears.evals.schema.reading_states import Coordinate, StateOf
-from threetears.evals.analysis.completeness import unfinished_opening
+from threetears.evals.analysis.completeness import bundle_stopped_short, unfinished_opening
 from threetears.evals.analysis.caveats import evidence_of, gate_of, raise_caveats, screen
 from threetears.evals.analysis.report_input import (
     SHARE_UNIT,
@@ -112,6 +112,7 @@ from threetears.evals.analysis.report_input import (
     Example,
     FailedTrials,
     FloorRead,
+    GateRun,
     Judged,
     LateCriterion,
     Measure,
@@ -129,6 +130,7 @@ from threetears.evals.analysis.report_input import (
     ScoreboardRow,
     ShortRun,
     Stat,
+    StoppedRuns,
     Stratum,
     Unanswered,
 )
@@ -314,7 +316,7 @@ class _Builder:
                 "contrast_families": self.families(),
                 "strata": strata,
                 "examples": shown,
-                "caveats": self.caveats(),
+                "caveats": self.caveats(counted=counted),
                 "lever_names": bundle.lever_names,
                 "prior_insights": [
                     PriorInsight(statement=insight.statement, confidence=insight.confidence)
@@ -1325,7 +1327,7 @@ class _Builder:
 
     # ------------------------------------------------------------------ caveats
 
-    def caveats(self) -> Caveats:
+    def caveats(self, *, counted: bool) -> Caveats:
         """Every disclosure the flag and the method section may need, each said once across the aspects."""
         late: dict[tuple[str, str | None, str, str | None, str | None], list[str]] = {}
         tiers: dict[str, str] = {}
@@ -1400,7 +1402,29 @@ class _Builder:
             short_runs=list(short.values()),
             unreported=list(unreported),
             unfinished=unfinished,
+            stopped=self.stopped() if counted else [],
         )
+
+    def stopped(self) -> list[StoppedRuns]:
+        """Each aspect's runs that did not finish, with how many of the aspect's planned results are missing."""
+        found: list[StoppedRuns] = []
+        for aspect in self.ordered:
+            short = bundle_stopped_short(aspect)
+            if short is None:
+                continue
+            planned = [summary.n_planned for summary in aspect.run_summaries]
+            missing = [summary.n_missing for summary in aspect.run_summaries]
+            found.append(
+                StoppedRuns(
+                    aspect=aspect.aspect,
+                    runs=[
+                        GateRun(run=one.run_id, status=one.status, ended_because=one.reason) for one in short.endings
+                    ],
+                    planned=None if None in planned else sum(count or 0 for count in planned),
+                    missing=None if None in missing else sum(count or 0 for count in missing),
+                )
+            )
+        return found
 
 
 def _grade(facts: MetricDescriptor) -> Literal["pass_fail", "class_label"] | None:

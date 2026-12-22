@@ -40,6 +40,34 @@ _HOW: Final[dict[str, tuple[str, str]]] = {
 }
 
 
+#: How runs of each unfinished status read as a group in a report, where their ids and records' words would bury it.
+_THEY: Final[dict[str, str]] = {
+    "failed": "failed",
+    "exhausted": "stopped when their provider refused",
+    "cancelled": "were cancelled",
+    "budget_stopped": "stopped at their cost cap",
+    "running": "have not finished",
+    "pending": "have not started",
+}
+_IT: Final[dict[str, str]] = {
+    "exhausted": "stopped when its provider refused",
+    "cancelled": "was cancelled",
+    "budget_stopped": "stopped at its cost cap",
+    "running": "has not finished",
+    "pending": "has not started",
+}
+
+
+def runs_ended(status: str, *, one: bool) -> str:
+    """How runs of one unfinished status ended, as a sentence says it after their count.
+
+    :param status: Their stored status.
+    :param one: Whether there is one of them.
+    :return: ``stopped at their cost cap``, ``was cancelled``; a status this build has no words for by its name.
+    """
+    return (_IT.get(status) if one else None) or _THEY.get(status) or f"ended {status}"
+
+
 @dataclass(frozen=True)
 class RunEnding:
     """How one run stood when it was read.

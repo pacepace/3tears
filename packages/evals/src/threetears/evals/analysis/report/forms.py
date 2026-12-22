@@ -79,7 +79,7 @@ from threetears.evals.analysis.report.campaign.measure_kinds import money_rulers
 from threetears.evals.analysis.report.charts import KitChart
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
 from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, Rulers, report_rulers
-from threetears.evals.analysis.report.keys.figure import Figure
+from threetears.evals.analysis.report.keys.figure import _COUNT_WORDS, Figure
 from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT
 from threetears.evals.analysis.report.keys.reads import criterion_ruler, held_means
 from threetears.evals.analysis.report.keys.resolve import (
@@ -2082,6 +2082,14 @@ class PageForms:
         """
         text = _count_text(count)
         return self._issue("", "", "count", count, text, text, "")
+
+    def count_in_words(self, count: int) -> str:
+        """A small count as a sentence says it, as the ``words`` filter spells one (``four``); past twenty its digits.
+
+        :param count: The count.
+        :return: The word, or the digits.
+        """
+        return _COUNT_WORDS[count] if 0 <= count < len(_COUNT_WORDS) else self.count(count).text
 
     def count_alone(self, value: float | None) -> Printed:
         """A count as a chart's words print one today where they spell it by the lone figure rule, ungrouped

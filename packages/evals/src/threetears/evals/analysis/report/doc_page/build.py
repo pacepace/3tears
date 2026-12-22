@@ -7,7 +7,7 @@ the page has or their order.
 
 **Part by part:**
 
-- *Stopped*: where a run the document was written over did not finish, code's line saying what stopped it and that
+- *Stopped*: where a run the document was written over did not finish, code's line saying what stopped and what is
   there is no verdict (``ReportInput.caveats.unfinished``), first under the masthead, before a draft's line and the
   document's headline: the one decision every surface asks
   (:func:`~threetears.evals.analysis.run_ending.stopped_short`).
@@ -65,6 +65,7 @@ from threetears.evals.analysis.report.doc_page.caveats import (
     page_order,
 )
 from threetears.evals.analysis.report.doc_page.compare import compare_table
+from threetears.evals.analysis.report.doc_page.stopped import stopped_method, stopped_said
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
     DocCheck,
@@ -79,6 +80,7 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocTerm,
 )
 from threetears.evals.analysis.report.doc_page.words import (
+    RUNS_TERM,
     CLAIM_WORD,
     CONFIDENCE_SAID,
     DEGRADED_BLOCK,
@@ -700,6 +702,7 @@ def build(
         )
         for place, claim in enumerate(doc.claims, start=1)
     ]
+    method = stopped_method(report_input, look, forms)
     page = DocPage(
         # The page's name is the campaign's: what it compares is the masthead's, so the name never stacks.
         title=report_input.meta.campaign,
@@ -743,14 +746,14 @@ def build(
                 caveats=labels.landed(item.caveats, f"method[{index}].caveats", printed=item.text),
             )
             for index, item in enumerate(doc.method)
-        ],
+        ]
+        + ([DocTerm(term=RUNS_TERM, text=method, caveats=[])] if method else []),
         findings=_findings(findings, {claim.id: claim.place for claim in claims}, reader),
         made=made,
         draft=draft,
         checks=_checks(report_input),
-        # Code's, and first under the masthead: a run the document was written over did not finish, so its headline
-        # is no verdict to open with.
-        stopped=" ".join(report_input.caveats.unfinished),
+        # Code's, and first under the masthead: evidence the headline would rest on is missing.
+        stopped=stopped_said(report_input, look, forms),
     )
     if reader.degraded:
         return page.model_copy(update={"degraded": DEGRADED_PAGE})

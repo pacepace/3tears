@@ -1132,6 +1132,7 @@
 "threetears.evals.analysis.GateResult": "stable",
 "threetears.evals.analysis.GateRow": "provisional",
 "threetears.evals.analysis.GateRun": "provisional",
+"threetears.evals.analysis.StoppedRuns": "provisional",
 "threetears.evals.analysis.GateScatterChart": "provisional",
 "threetears.evals.analysis.GateScatterPanel": "provisional",
 "threetears.evals.analysis.GateToken": "provisional",

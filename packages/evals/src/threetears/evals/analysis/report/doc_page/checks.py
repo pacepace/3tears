@@ -705,6 +705,7 @@ def _compare_verdicts(doc: ReportDoc, report_input: ReportInput) -> Iterator[Doc
             invariant=8, path="compare.measures", fault=fault, remedy=_DECIDING_REMEDY.format(example=shown)
         )
     left = [arm for arm in compared if arm not in doc.compare.arms]
-    if left and doc.also_tested is None:
+    # With no control, code says under the table what each arm left out came to.
+    if controlled and left and doc.also_tested is None:
         fault = f"is null, and page one's table leaves out {left}, which a reader would not know was tested"
         yield DocVerdict(invariant=8, path="also_tested", fault=fault, remedy=_LEFT_OUT_REMEDY)

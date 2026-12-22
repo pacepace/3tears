@@ -97,6 +97,7 @@ from threetears.evals.analysis.checks import Check, Corrected, Looks, Rescore
 from threetears.evals.analysis.report_input import (
     Gate,
     GateRun,
+    StoppedRuns,
 )
 from threetears.evals.analysis.campaign_readings import (
     AggregateFigure,
@@ -422,6 +423,7 @@ __all__ = [
     # The one caveat list and the first screen read off it, which the campaign bundle holds.
     "Gate",
     "GateRun",
+    "StoppedRuns",
     # A campaign read one aspect at a time, and the shapes of what code reads off it across aspects.
     "AggregateFigure",
     "AggregateWeighting",

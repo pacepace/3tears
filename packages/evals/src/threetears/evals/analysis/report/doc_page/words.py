@@ -46,7 +46,21 @@ __all__ = [
     "NOT_READ",
     "LUCK_WITHHELD_ON",
     "MANY_ARMS",
+    "ALL_PASSED",
+    "NOTHING_MISSING",
+    "RESULTS_MISSING",
+    "RESULTS_UNKNOWN",
+    "RUNS_ENDED",
+    "RUNS_LISTED",
+    "RUNS_REMEDY",
+    "RUNS_TERM",
+    "RUN_ENDED",
     "BEST_OF",
+    "OTHERS_ALIKE",
+    "OTHERS_SAID",
+    "OVER_SHARED",
+    "OVER_SHARED_ARM",
+    "TOO_FEW_ON",
     "NOT_COMPARED",
     "NOT_READ_ON",
     "NO_SIGN_ON",
@@ -130,9 +144,35 @@ LUCK_WITHHELD_ON: Final = "Luck is not measured on {places}: the two ran differe
 NOT_READ_ON: Final = "{measure} was not read on {places}."
 
 #: Under the table of a campaign with no control, where nothing corrects for how many versions were tried.
-BEST_OF: Final = (
-    "Luck is read one comparison at a time. {others} versions were compared this way, so the best of them is partly the "
-    "luckiest."
+BEST_OF: Final = "{others} versions were compared with {base}, so the best is partly the luckiest."
+
+#: Under the table: what the versions it leaves out came to on its first measure, then one of them or a count of them.
+OTHERS_SAID: Final = "{measure} of the others against {base}: {others}."
+OTHERS_ALIKE: Final = "{arms}, {said}"
+
+#: Under the table: an aspect with too few cases to say anything, with what passed on it where that is one count.
+TOO_FEW_ON: Final = "{aspect}: {said}{passed}."
+ALL_PASSED: Final = " (every version passed {passed} of {usable})"
+
+#: Under the table: the arm and aspect whose figures leave out the one case the two did not both run.
+OVER_SHARED: Final = "On {places} the two are compared over the {cases} cases both ran."
+OVER_SHARED_ARM: Final = "On {places}, {arm} and {base} are compared over the {cases} cases both ran."
+
+#: What stopped, and what is missing because of it, by its count.
+RUN_ENDED: Final = "{count} {on}run {how}"
+RUNS_ENDED: Final = "{count} {on}runs {how}"
+RESULTS_MISSING: Final[dict[str, str]] = {
+    "one": "{missing} result of {planned} is missing",
+    "many": "{missing} results of {planned} are missing",
+}
+RESULTS_UNKNOWN: Final = "how many results are missing is not known"
+NOTHING_MISSING: Final = "all {planned} planned results were recorded, so nothing is missing"
+
+#: Method's entry on the same runs: its term, each run by id, and what to do.
+RUNS_TERM: Final = "Runs that stopped"
+RUNS_LISTED: Final = "By id: {runs}."
+RUNS_REMEDY: Final = (
+    "Until every run finishes the pipeline states no verdict: resume them, or leave them out of the campaign."
 )
 
 #: What page one's caveats open on.

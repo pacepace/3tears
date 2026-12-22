@@ -1009,6 +1009,32 @@ class ShortRun(_Part):
     note: str = Field(description="What it lost, and what that does to its rates.")
 
 
+class GateRun(_Part):
+    """One run a gate names."""
+
+    run: str = Field(description="The run's id.")
+    status: str = Field(description="Its stored status.")
+    ended_because: str | None = Field(
+        default=None, description="Why it ended, in its record's own words; never one of the shared reasons."
+    )
+
+
+class StoppedRuns(_Part):
+    """The runs of one aspect that did not finish, and what is missing because of it."""
+
+    aspect: str = Field(description="The aspect, by id.")
+    runs: list[GateRun] = Field(min_length=1, description="Each, with its status and why it ended.")
+    planned: int | None = Field(
+        default=None,
+        description="The results every run of the aspect was launched to produce, finished runs included; none where a "
+        "run's record does not say.",
+    )
+    missing: int | None = Field(
+        default=None,
+        description="How many of those left no usable measurement; none where a run's record does not say.",
+    )
+
+
 class Caveats(_Part):
     """Every disclosure the flag and the method section may need."""
 
@@ -1028,6 +1054,12 @@ class Caveats(_Part):
             "What stopped each run that did not finish, a sentence each in code's words, then what the readings "
             "cover: what a page opens with in place of a verdict. Empty where every run completed."
         ),
+    )
+    stopped: list[StoppedRuns] = Field(
+        default_factory=list,
+        exclude_if=lambda held: not held,
+        description="The same runs counted, by aspect: what a written report says of them. Empty where every run "
+        "completed, and on an input built before they were counted.",
     )
 
 
@@ -1347,16 +1379,6 @@ class CaveatEntry(_Part):
         if self.cls == "A" and self.state not in _CHANGES_THE_ANSWER:
             raise ValueError("a class A caveat is a reading set aside or withheld, and carries that state")
         return self
-
-
-class GateRun(_Part):
-    """One run a gate names."""
-
-    run: str = Field(description="The run's id.")
-    status: str = Field(description="Its stored status.")
-    ended_because: str | None = Field(
-        default=None, description="Why it ended, in its record's own words; never one of the shared reasons."
-    )
 
 
 class Gate(_Part):

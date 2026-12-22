@@ -1585,6 +1585,22 @@ class RunSummary(EvalDocumentModel):
             "bundle was assembled before the field existed."
         ),
     )
+    # Left out of the document when unset, so a bundle of runs that all finished reads as it did.
+    n_planned: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "On an aspect a run of which did not finish: how many results this run was launched to produce. None where "
+            "every run finished, or the run's record does not say."
+        ),
+    )
+    n_missing: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description="Beside `n_planned`: how many of those left no usable measurement, for any cause.",
+    )
 
 
 class DeclaredLevelCoverage(EvalDocumentModel):
@@ -4787,6 +4803,9 @@ _ADDED_SINCE_V2: Final[frozenset[str]] = frozenset(
     # with no better end (`multiple_comparisons.descriptive`) or of arms with no control to compare them with
     # (`multiple_comparisons.arm_cases`): held for a reader, and no statistic reads them.
     | {"paired_values", "case_observations", "descriptive", "arm_cases"}
+    # How many results each run of an aspect with an unfinished one was launched to produce, and how many are missing
+    # (`run_summaries[]`), which a page says of what stopped.
+    | {"n_planned", "n_missing"}
 )
 
 
