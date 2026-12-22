@@ -25,16 +25,16 @@ falls between two groups of one name and skips the second. With names unique the
 `GroupCollection.get_by_name` reads every live row the name names and raises `LookupError` when there are two, rather
 than answer whichever row the database read first; with names unique there is never more than one.
 
-**Changed:** the `groups` keys for keyset reads follow the setting. With it on they are as before, `(group_id,)`,
-`(customer_id, name)` and `(name,)`. With it off, `register` and `register_acl_tables` call the new
-`threetears.agent.acl.collections.group_names_are_labels()`, which takes the two name keys back
-(`threetears.interfaces.keyed.withdraw_table_keys`, new): a keyset read of `groups` ordered by its name alone is then
-refused, and one ending in `group_id` reads every row. `(customer_id, name, group_id)` and `(name, group_id)` are not
-registered: `(group_id,)` already holds any read they would.
+**Changed:** the `groups` keys for keyset reads follow the setting, declared by `register` and
+`register_acl_tables` from their own `group_names_unique` (`threetears.agent.acl.collections.declare_group_keys`,
+new). On, `(customer_id, name)` and `(name,)` as before; off, `(customer_id, name, group_id)` and `(name, group_id)`,
+so a page past a cursor of a read ordered by the name alone is refused rather than skip the second of two groups named
+alike. Importing `collections` now registers `(group_id,)` alone.
 
-**Consumers:** nothing to change: the default keeps the uniqueness. A label deployment resolves a group by
-`group_id`, never `get_by_name`, and a serving process of one that calls neither `register` nor `register_acl_tables`
-calls `group_names_are_labels()` at its start.
+**Consumers:** a label deployment resolves a group by `group_id`, never `get_by_name`. A process that keyset-reads
+`groups` ordered by name alone (not ending in `group_id`) must call `register` or `register_acl_tables` before it
+reads, with the default for names unique: the name keys are no longer registered on import, and without them that read
+is refused past its first page. agent-acl's own reads all end in `group_id`.
 
 ### conversations: a request recorded or answered inside the caller's transaction, and one pending request per key
 

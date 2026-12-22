@@ -106,7 +106,7 @@ from threetears.core.keyed import (
 from threetears.core.namespaces import NAMESPACE_NAME_SEPARATOR, namespace_contains
 from threetears.core.tenancy import no_tenant, tenant_column
 from threetears.core.utils.serialization_retry import retry_serialization_conflicts
-from threetears.interfaces.keyed.keys import TableKey, declared_columns, register_table_keys, withdraw_table_keys
+from threetears.interfaces.keyed.keys import TableKey, declared_columns, register_table_keys
 from threetears.observe import get_logger
 from threetears.core.eviction import Declared, Policy
 
@@ -183,7 +183,7 @@ __all__ = [
     "NamespaceRescopeRefused",
     "RoleAssignmentCollection",
     "RoleCollection",
-    "group_names_are_labels",
+    "declare_group_keys",
 ]
 
 
@@ -263,22 +263,29 @@ _GROUP_NAME_KEYS: Final[tuple[TableKey, ...]] = (
     TableKey(("customer_id", "name"), not_null=("customer_id",)),
     TableKey(("name",), null=("customer_id",)),
 )
-register_table_keys("groups", (TableKey(("group_id",)), *_GROUP_NAME_KEYS))
+#: the keys of ``groups`` where its names are labels (``group_names_unique=False``): a name holds no row alone, so a
+#: keyset read by name must end its order in ``group_id``
+_GROUP_LABEL_KEYS: Final[tuple[TableKey, ...]] = (
+    TableKey(("customer_id", "name", "group_id"), not_null=("customer_id",)),
+    TableKey(("name", "group_id"), null=("customer_id",)),
+)
+register_table_keys("groups", (TableKey(("group_id",)),))
 
 
-def group_names_are_labels() -> None:
-    """take back the ``groups`` name keys for this process: its deployment's group names are labels
-    (``register(runner, group_names_unique=False)``), so no keyset read of ``groups`` is let through on a name the table
-    does not hold unique. ``(group_id,)`` stays the one key; a read ending its order in ``group_id`` holds it, so
-    ``(customer_id, name, group_id)`` and ``(name, group_id)`` would add nothing and are not registered.
+def declare_group_keys(group_names_unique: bool) -> None:
+    """register the ``groups`` keys a keyset read may hold, by the setting the deployment's ``groups`` is declared
+    with: the name keys where names are unique (the default migrations' partial unique indexes), the name-and-id keys
+    where they are labels. :func:`~threetears.agent.acl.migrations.register` and
+    :func:`~threetears.agent.acl.l3_tables.register_acl_tables` call it with their own ``group_names_unique``; nothing
+    registers the name keys otherwise, so a keyset read of ``groups`` by name alone is refused in a process that has
+    not declared its names unique.
 
-    The migrations' and the SQLAlchemy tables' ``group_names_unique=False`` call it; a serving process that runs
-    neither calls it at its start.
-
+    :param group_names_unique: whether the deployment's group names are unique per scope
+    :ptype group_names_unique: bool
     :return: nothing
     :rtype: None
     """
-    withdraw_table_keys("groups", _GROUP_NAME_KEYS)
+    register_table_keys("groups", _GROUP_NAME_KEYS if group_names_unique else _GROUP_LABEL_KEYS)
 
 
 class GroupCollection(SchemaBackedCollection[GroupEntity]):

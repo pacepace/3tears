@@ -23,12 +23,15 @@ in its scope, and v008 swaps those indexes to live-only.
   `packages/agent/acl/tests/integration/test_acl_migrations.py` runs on a schema migrated each way, and each under the
   other setting; `test_sqlalchemy_table_parity.py` under both settings.
 
-- The `groups` keyset keys follow the setting: off, `group_names_are_labels()` (new, `collections`) withdraws
-  `(customer_id, name)` and `(name,)` through `threetears.interfaces.keyed.withdraw_table_keys` (new); `(group_id,)`
-  stays and holds every read ending in `group_id`, so no name-plus-id key is registered. Its integration test (a
-  read by name alone refused, one ending in `group_id` reading both) is not yet green under the test suite's
-  declaration-isolation plugin and is not in this branch yet.
+- The `groups` keyset keys follow the setting, declared by `register` and `register_acl_tables` from their own
+  `group_names_unique` (`collections.declare_group_keys`, new): on, `(customer_id, name)` and `(name,)` as before;
+  off, `(customer_id, name, group_id)` and `(name, group_id)`. Importing `collections` registers `(group_id,)` alone,
+  so nothing declares a name unique that the process has not been told is. A page past a cursor of a keyset read of a
+  label deployment's `groups` by name alone is refused rather than skip the second of two groups named alike.
+  `packages/agent/acl/tests/integration/test_group_label_keys.py` (new) proves it on Postgres, and fails with the name
+  keys registered at import as before.
 
 ## Consumer note
-Nothing to change; the default keeps the uniqueness. A label deployment resolves a group by `group_id`; a serving
-process of one that calls neither `register` nor `register_acl_tables` calls `group_names_are_labels()` at start.
+A label deployment resolves a group by `group_id`. A process that keyset-reads `groups` ordered by name alone must
+declare its setting first, through `register` or `register_acl_tables` (both with the default): those name keys are
+no longer registered on import, and without them such a read is refused past its first page.
