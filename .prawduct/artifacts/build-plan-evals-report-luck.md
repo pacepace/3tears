@@ -106,3 +106,14 @@ partition: chunks 02, 03, 04, 05 and 05b in parallel, one worktree each, off thi
   for values on no shared step (costs, times).
 - For chunk 02: a tiny luck must print as "under 0.1%", never "0.000145%", and a verdict cell still reads the engine's `not_separated`.
 - #1634 (`levers_effects` on a setting only a candidate states) is fixed on this branch, 6189ad024.
+- **Chunks 02, 03, 04, 05 and 05b built** side by side on 2026-12-22 and merged here; three reviewers read the specimen (a decider, a statistician, other
+  report shapes) and their findings went back to each chunk in one round.
+- **Chunk 06 done.** The one approved rewrite of round B's report cost $4.19 and ended stored with one should-fix open; all four faults of the first report were
+  fixed. Its files were lost with the devcontainer on 2026-12-23; Discodon's records hold the grade.
+- **Chunk 07 built.** The code-only campaign and aspect pages, the quick print and the exit line say the luck words.
+- **Work past the plan's chunks, on the same branch.** Two more approved reports on other campaigns showed gaps, each fixed here: a campaign with no control
+  gets a comparison and a page one; an arm is named by what it was set to and the campaign's own question leads the page; no check reads a document's words
+  (owner ruling 3tears#940). The second report was false on its first write and right on its second; the third was right against its key.
+- **2026-12-23.** The luck figure has 34 certified claims (`FOR_A_READER` beside `DECIDES`, together `COUNTED`). `evals/main` at 2f622813b is merged in. The
+  certification ran once on that tree: 257 of 257 claims hold. Open with the owner: withholding the figure at trials uneven by one and a half times, where it
+  is too eager; and the merge into `evals/main`.

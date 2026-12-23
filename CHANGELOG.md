@@ -6,6 +6,38 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a written report says how likely luck is, on a short page one
+
+**Changed.**
+
+- A report's evidence holds, for every comparison on each aspect, how often luck alone would give the gap between two
+  identical arms and the range the difference could have by the same reading. A page says it in three bands (under 1%
+  clear, 1% to 10% likely, over 10% could easily be chance), explained once. The figure is for a reader: no verdict,
+  gate, floor, margin or stopping rule reads it, and the stricter test's interval, adjusted p and call stay in a fold.
+- Page one is drawn by code from what the document names: one comparison table against the control, at most four
+  entries, the caveats code ranks, and a line for what stopped or is missing. It is refused past its caps, and a
+  headline past 90 characters is refused where it is written.
+- The appendix is a list of closed folds to look things up in: each comparison with its luck, what a cost is made of,
+  what favours each arm, what a pass is, and settings in words.
+- A campaign with no control compares its arms case by case, against the reference or in pairs, and gets a page one.
+- An arm is named by what it was set to: a setting a run left alone reads as not changed (a host says what that means
+  with `UnsetMeans`), an arm nobody labelled is named by what it changed, and the one setting an arm moved is the change
+  under test, never its confound.
+- The evidence says what each arm's cost is made of and which aspects a criterion was set late on; a cost gap reads as
+  a multiple of the control's, with a set rate said up front.
+- The analyst's and the editor's instructions ask first what the campaign was run to learn, say how sure a finding is
+  once, and sort a finding from a lead. No check or fact reads a document's words: the editor is given the luck of what
+  each field says, by the keys it cites.
+- Report documents move to `REPORT_DOC_SCHEMA_VERSION` 15 (`MIGRATIONS.toml`): a document stored at 14 is refused on
+  read and its campaign is served the code-only page until the report is generated again.
+- `threetears.evals.kernel.host.UnsetMeans` and `threetears.evals.schema.EvalBaseModel` are host contract.
+- The statistics certificate holds 34 claims for the luck figure (its rates between identical arms at 12 and 40 cases,
+  and its range), 257 in all. Costs are certified at 11% and 1.5%, the levels plus a stated tolerance. Not certified:
+  the rule that withholds the figure on uneven trials, and trials uneven by exactly one and a half times, where the
+  figure read 10% or less about 10.3% to 10.7% of the time on skewed costs.
+
+**Fixed.** `levers_effects` raised on a setting only a candidate states; it reads it as unstated on the control (#1634).
+
 ### evals: a page with no written report says how likely luck is
 
 **Changed.** Code's own campaign and aspect pages, the quick print and the exit line say a change by how often luck alone
