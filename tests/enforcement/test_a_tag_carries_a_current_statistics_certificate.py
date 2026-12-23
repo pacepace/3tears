@@ -1,7 +1,7 @@
 """Enforcement: a tag is pushed, and a release published, only on code whose statistics are certified.
 
-A tag is held to the files that decide the certified numbers (``stats_certificate.DECIDES``), as the unit suite holds
-every build, by ``scripts/check-stats-certificate.py``: run by the release workflow on the commit it publishes, and by
+A tag is held to the files the certified claims are counted over (``stats_certificate.COUNTED``, or ``DECIDES`` in a
+commit that names no more), as the unit suite holds every build, by ``scripts/check-stats-certificate.py``: run by the release workflow on the commit it publishes, and by
 the pre-push hook ``scripts/install-hooks.sh`` installs on every commit a tag is pushed for, since a tag that publishes
 nothing (a consumer's pin) starts no workflow and may be on a commit whose suite nobody ran.
 """
@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 import yaml
 
-from packages.evals.tests.stats_certificate import DECIDES
+from packages.evals.tests import stats_certificate
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPT = "scripts/check-stats-certificate.py"
@@ -142,7 +142,43 @@ class TestTheCheck:
         script = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(script)
         assert script.STATES == _STATES
-        assert script.deciding((_REPO_ROOT / _STATES).read_bytes()) == list(DECIDES)
+        held = getattr(stats_certificate, "COUNTED", stats_certificate.DECIDES)
+        assert script.counted((_REPO_ROOT / _STATES).read_bytes()) == list(held)
+
+    @pytest.mark.parametrize("counted", ["(*DECIDES, *FOR_A_READER)", "DECIDES + FOR_A_READER"])
+    def test_a_file_counted_that_decides_nothing_is_held_where_the_commit_names_it(
+        self, repo: Path, counted: str
+    ) -> None:
+        (repo / _STATES).write_text(
+            f'DECIDES = ("a.py", "deep/b.py", "{_STATES}")\nFOR_A_READER = ("report.py",)\nCOUNTED = {counted}\n'
+        )
+        _certify(repo)
+        _commit(repo)
+        done = _check(repo)
+        assert done.returncode == 0 and "2 claims, 4 files" in done.stdout, done.stderr
+        (repo / "report.py").write_text("other\n")
+        _commit(repo)
+        done = _check(repo)
+        assert done.returncode == 1 and "    report.py\n" in done.stderr and _COMMAND in done.stderr
+
+    @pytest.mark.parametrize(
+        ("source", "unread"),
+        [
+            ("COUNTED = DECIDES + ELSEWHERE\n", "ELSEWHERE"),
+            ("COUNTED = (*DECIDES, *found())\n", "COUNTED"),
+            ("if True:\n    COUNTED = DECIDES\n", "COUNTED"),
+            ("COUNTED = DECIDES\nCOUNTED += ('report.py',)\n", "COUNTED"),
+            ("from elsewhere import COUNTED\n", "COUNTED"),
+        ],
+    )
+    def test_a_list_of_counted_files_it_cannot_read_never_falls_back_to_the_shorter_one(
+        self, repo: Path, source: str, unread: str
+    ) -> None:
+        (repo / _STATES).write_text(f'DECIDES = ("a.py", "{_STATES}")\n{source}')
+        _certify(repo)
+        _commit(repo)
+        done = _check(repo)
+        assert done.returncode == 2 and unread in done.stderr
 
     def test_a_deciding_file_that_is_gone_is_named(self, repo: Path) -> None:
         (repo / "a.py").unlink()
