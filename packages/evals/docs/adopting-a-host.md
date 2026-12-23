@@ -293,6 +293,13 @@ model's calls at one temperature, under any number of settings (one model at two
 its own with `replay(path, settings=...)`; record a second model into a file of its own, since recording it onto
 the first is refused.
 
+**Recording only what is missing.** A release of the package, or a change to your own code, can ask something your
+recording does not hold. The refusal names the call, and says when it is one the package makes itself.
+`RecordedCompletions.record_missing(my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS)` serves every call
+the recording holds, and sends to your client and appends only the ones it lacks, so no recorded answer changes and only
+the new calls are paid for. A `Model`, and a world's tool recording, do the same when the eval runs with
+`RECORD=missing`, as `RECORD=1` records them whole.
+
 Recording onto a file that exists appends to it, and only `replace=True` starts afresh. A replayed price
 (`cost_usd`, `price_source`) is what the call cost when it was recorded, not a quote at today's rates. Every
 attribute your completion type declares beyond the ten and `sent_settings` is kept under the replayed completion's

@@ -80,6 +80,24 @@ packages (bumped in lock-step).
 - A comparison that cannot continue its earlier runs, and so runs every case afresh, keeps its `Claims` grader. The fresh
   launch had dropped it.
 
+### evals: a recording takes only the calls it lacks, and a replay miss always fails the run (#1227, #1222)
+
+**Added:** `RECORD=missing`, and `RecordedCompletions.record_missing` for a client a host wires itself, replay every call
+a recording holds and record only the ones it lacks. No recorded answer changes (#1227).
+
+**Changed:**
+
+- A replay miss fails its cell and the run even when the runner catches it, for recorded completions, tool turns and web
+  searches. Before, the runner's fallback was scored as the model's answer (#1227).
+- A miss names `RECORD=missing`, and says so when the missed call is one the package makes itself, such as a judge's
+  grading. Outside a run it exits 2, not 3 with a traceback (#1227).
+
+**For hosts:** a judged eval with `examples` whose recording was made before 0.95.0 lacks the calls that grade the
+examples. Run it once with `RECORD=missing` (#1227).
+
+**Maintainers only:** a stale list of what a host imports is caught before a release, given a checkout of the host;
+`docs/releasing.md` says how (#1222).
+
 ### evals: two processes changing one campaign keep both changes (#1485)
 
 **Fixed:** a campaign is saved only if nothing wrote it since it was read. Otherwise it is read again and the change is
@@ -12965,6 +12983,8 @@ failed at its browser install in about 30 seconds. The `unit` job in `ci.yml` an
 `ubuntu-24.04`. Every other job stays on `ubuntu-latest`. Hosts need do nothing.
 
 ## v0.95.0 -- 2026-11-29
+
+- evals, for hosts: a quick-path eval judged by a `Judge` with `examples` grades each example in its run, calls a recording made before this release lacks. On this release record the file again (`RECORD=1`); a later one with `RECORD=missing` records only the missing calls (#1227).
 
 - epoch: `RowFollower(key_reads=...)` hands a composite-key table's row read its WHOLE primary key (`tuple(message.ids)`, in the key's declared order), so a cache keyed by `(customer_id, id)` applies one row by its full key instead of re-reading its tenant; `reads` keep getting the key's first column, and a table takes one of the two.
 
