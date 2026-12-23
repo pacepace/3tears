@@ -130,12 +130,13 @@ def luck_p(control: Sequence[float], contrast: Sequence[float], *, paired: bool)
     return min(1.0, max(math.fsum(tails) / 2.0 / len(sums), 2.0 ** (1 - len(sizes))))
 
 
-#: How many times noisier one arm's per-case values may be than the other's, for being averaged over fewer trials, before
-#: :func:`luck_p` is withheld. By simulation, 20 cases and identical arms on a skewed cost (log-normal, sigma 1.5), 12,000
+#: How many times noisier one arm's per-case values are than the other's, for being averaged over fewer trials, at which
+#: :func:`luck_p` is withheld: at this many and past it. By simulation, 20 cases and identical arms on a skewed cost (log-normal, sigma 1.5), 12,000
 #: to 20,000 runs a row, "clear" (due 1%) and "likely" or clearer (due 10%) came up: 6 trials against 6, 1.1% and 10.3%;
 #: 6 against 4 (1.5), 1.2% and 10.8%; 3 against 2 (1.5), 1.3% and 10.7%; two cases of 20 cut to one trial (1.5), 1.0% and
 #: 10.3%; 6 against 3 (2), 1.7% and 11.4%; 6 against 2 (3), 2.7% and 13.8%; 6 against 1 (6), 5.7% and 18.3%. A stray
-#: missing trial, or a tenth of one arm's trials missing at random (1.14), moves nothing that shows.
+#: missing trial, or a tenth of one arm's trials missing at random (1.14), moves nothing that shows. The rows at 1.5 are
+#: withheld with those past it (owner ruling, 2026-12-23): two of the three read "likely" more often than they are due.
 _LUCK_UNEVEN: Final = 1.5
 
 
@@ -143,8 +144,8 @@ def luck_misled(control_trials: Sequence[int], contrast_trials: Sequence[int]) -
     """Whether two arms' per-case values average too different numbers of trials for :func:`luck_p` to be read.
 
     A mean over ``k`` trials is as noisy as one over ``k``, so an arm's values are as noisy as the mean of ``1 / k`` over
-    its cases: that ratio, whichever arm's is larger, is held to :data:`_LUCK_UNEVEN`, whose comment gives what it was
-    found by.
+    its cases: that ratio, whichever arm's is larger, is held under :data:`_LUCK_UNEVEN`, whose comment gives what it
+    was found by.
 
     :param control_trials: How many trials each of the control's values is the mean of, by case.
     :param contrast_trials: The compared arm's.
@@ -154,7 +155,7 @@ def luck_misled(control_trials: Sequence[int], contrast_trials: Sequence[int]) -
     if not control_trials or not contrast_trials or min(*control_trials, *contrast_trials) < 1:
         raise ValueError("each side needs a case, and each case a trial")
     noises = [math.fsum(1.0 / trials for trials in side) / len(side) for side in (control_trials, contrast_trials)]
-    return max(noises) > _LUCK_UNEVEN * min(noises) * (1 + 1e-9)
+    return max(noises) >= _LUCK_UNEVEN * min(noises) * (1 - 1e-9)
 
 
 def _low_mean_on_steps(whole: Sequence[int], shared: int) -> float:

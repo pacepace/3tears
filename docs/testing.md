@@ -560,13 +560,25 @@ are not run on every build. Instead:
   among them; a tag under `archive/` is not checked. The newcomers' seeds are fixed, so certifying again over unchanged
   deciding files tells nothing new, and a tag needs no certification of its own (owner ruling, 2026-12-23). **What this
   leaves unchecked:** a change to the runner, the engine or the stores that skewed a product claim makes no certificate
-  stale. After one that could drop, repeat or reorder cells, certify by choice.
+  stale. After one that could drop, repeat or reorder cells, check the claims counted through the product by choice
+  (`--jobs`, below).
 
 **Re-certify** from the repository's root when that test or the tag check says the certificate is stale, and commit the
 certificate it writes:
 
 ```bash
 uv run python packages/evals/scripts/certify_stats.py
+```
+
+**Check some claims by choice** after a change that makes nothing stale and could still move a count (the runner, the
+engine, the store): `--jobs` names the jobs whose shards run (`Shard.job` in `stats_certificate.py`), the claims they
+count are judged as the certificate would judge them, no certificate is written, and the command exits 1 if one does
+not hold. A name no shard runs is refused with the list of jobs.
+
+```bash
+# every claim counted through the product
+uv run python packages/evals/scripts/certify_stats.py \
+  --jobs engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read
 ```
 
 Every shard runs on the testament pool, in one request of the `simulation` suite: the restated shards (pure

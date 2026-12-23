@@ -55,7 +55,7 @@ from threetears.evals.analysis.report.model import (
     VerdictReason,
 )
 from threetears.evals.analysis.report.number_forms.fixed import Printed
-from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change
+from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change, comparison_withheld
 from threetears.evals.analysis.report.luck_words import (
     LUCK_HEADER,
     LUCK_UNKNOWN,
@@ -71,7 +71,11 @@ from threetears.evals.analysis.report.parts.appendix_words import (
     STRICT_CALLS,
     STRICTER_LEAD,
 )
-from threetears.evals.analysis.report.parts.words import FAMILY_LEVEL_TEMPLATE
+from threetears.evals.analysis.report.parts.words import (
+    FAMILY_LEVEL_TEMPLATE,
+    LUCK_WITHHELD_NOTE,
+    NO_LUCK_FOR_ANY,
+)
 from threetears.evals.analysis.report.verdict import (
     MIN_CASES,
     VerdictLine,
@@ -1057,6 +1061,9 @@ class _ContrastRows(NamedTuple):
     lucky: bool
     #: Whether a row holds a likely range, which the table then draws and gives a column.
     ranged: bool
+    #: The rows whose luck is withheld for their arms' uneven repeats, each by its reading and arm: a line under the
+    #: table says why, since no cell of it does.
+    withheld: list[str]
 
 
 def _contrast_table_rows(
@@ -1080,6 +1087,7 @@ def _contrast_table_rows(
     shown: list[dict[str, TableCell]] = []
     statistics: list[dict[str, TableCell]] = []
     under: list[int] = []
+    withheld: list[str] = []
     lucks = [
         comparison_change(bundle, one)
         for family in families
@@ -1124,6 +1132,8 @@ def _contrast_table_rows(
                 kind=comparison.reading,
             )
             luck = comparison_change(bundle, comparison)
+            if luck is None and comparison_withheld(bundle, comparison):
+                withheld.append(f"{heading}, {verdict.arm}")
             margin = _contrast_margin(bundle, comparison)
             # A row draws how big the change could be by its luck, which holds zero exactly where its luck is over 10%;
             # one whose margin is drawn draws the stricter interval, the one the margin is read on.
@@ -1231,7 +1241,16 @@ def _contrast_table_rows(
             if row["luck"].value == LUCK_UNKNOWN and row["interval"].value not in (None, row["range"].value):
                 said = str(row["verdict"].value).replace(UNDECIDED_NO_LUCK, UNDECIDED, 1)
                 row["verdict"] = TableCell(value=f"{said} ({row['interval'].value})")
-    return _ContrastRows(shown, statistics, under, bracketed, levels, lucky, ranged)
+    return _ContrastRows(shown, statistics, under, bracketed, levels, lucky, ranged, withheld)
+
+
+def _withheld_note(laid: _ContrastRows) -> list[ReportBlock]:
+    """The line under a contrasts table that says why some row, or every one, holds no luck figure where its arms ran
+    different numbers of repeats: the run's design, which a rerun can mend."""
+    if not laid.withheld:
+        return []
+    every = len(laid.withheld) == len(laid.shown)
+    return [_note(LUCK_WITHHELD_NOTE.format(which=NO_LUCK_FOR_ANY if every else "; ".join(laid.withheld)))]
 
 
 def _comparison_blocks(
@@ -1309,6 +1328,7 @@ def _comparison_blocks(
         )
     if shown:
         blocks += _contrasts_tables(bundle, comparisons.families, laid, arm, forms)
+        blocks += _withheld_note(laid)
         if laid.lucky:
             blocks.append(_note(STRICTER_LEAD))
             if any(
@@ -1329,6 +1349,7 @@ def _comparison_blocks(
         bracketed |= leads.bracketed
         if leads.shown:
             blocks += _contrasts_tables(bundle, [comparisons.exploratory], leads, arm, forms, exploratory=True)
+            blocks += _withheld_note(leads)
             # The leads' intervals hold at their own family's level, so an unkept plan is stated for them too.
             blocks.extend(_note(line) for line in _plan_lines(bundle, surface, forms, [comparisons.exploratory]))
         if leads.under:

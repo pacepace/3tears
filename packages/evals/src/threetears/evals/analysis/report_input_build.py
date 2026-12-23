@@ -95,8 +95,8 @@ from threetears.evals.analysis.comparison_luck import (
     cells_read,
     comparison_luck,
     cost_observations,
+    luck_over_rigs,
     luck_read,
-    paired_luck,
 )
 from threetears.evals.analysis.completeness import bundle_stopped_short, unfinished_opening
 from threetears.evals.analysis.caveats import evidence_of, gate_of, raise_caveats, screen
@@ -1622,12 +1622,11 @@ def _cost_luck(
 ) -> float | None:
     """How often luck alone would set two arms' spend on some sources this far apart; None where the arms are not paired,
     and where the luck of their cost is withheld under any rig, by the one rule that withholds it
-    (:func:`~threetears.evals.analysis.comparison_luck.paired_luck`)."""
+    (:func:`~threetears.evals.analysis.comparison_luck.luck_over_rigs`)."""
     first, second, paired = contrast_samples(_by_case(control, sources), _by_case(arm, sources))
     if not paired:
         return None
-    lucks = [paired_luck((first, second), counts) for counts in observations or [None]]
-    return None if None in lucks else lucks[0]
+    return luck_over_rigs((first, second), observations)
 
 
 def _by_case(arm: ArmCostSources, sources: Collection[ProductionCostSource]) -> dict[str, float]:

@@ -29,6 +29,12 @@ thread's stack at any time from the first line on, and ``py-spy dump --pid <pid>
 
     # Run every shard here instead, when the pool can't take them (an hour or more, and it loads this machine):
     uv run python packages/evals/scripts/certify_stats.py --local
+
+    # Check only the claims counted through the product, after a change to the runner, the engine or the store, none
+    # of which makes the certificate stale. It names the jobs whose shards run (``Shard.job``), judges the claims they
+    # count as the certificate would, writes no certificate, and exits 1 if one does not hold:
+    uv run python packages/evals/scripts/certify_stats.py \
+        --jobs engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read
 """
 
 from __future__ import annotations
@@ -525,15 +531,17 @@ def pool(
     every_s: float = PROGRESS_EVERY_S,
     stuck_s: float = STUCK_MINUTES * 60,
     retry_after_s: float = 60.0,
+    shards: Sequence[cert.Shard] | None = None,
 ) -> tuple[dict[str, dict[str, int]], str]:
-    """Run every shard on the pool as one request and read each one's counts back. Returns them by shard id, and the
-    request's id. ``shipped`` is called each time the pool accepts the request (:func:`_run_streaming`)."""
+    """Run every shard on the pool as one request, or ``shards`` alone where given, each named to the pool by its
+    test's id, and read each one's counts back. Returns them by shard id, and the request's id. ``shipped`` is called
+    each time the pool accepts the request (:func:`_run_streaming`)."""
     # testament tries again, once and alone, every shard that did not pass, so a runner too loaded to answer in time
     # does not cost the whole certification. It cannot be asked to spare the shards that failed, whose claim is broken
     # (a race that broke it once need not break it again), so their retry is refused below.
     command = [
         *testament, "run", "--no-fallback", "--no-cache", "--retry-failed", "--suite", "simulation", "--json=summary",
-        "--", SHARD_FILE, "-q",
+        "--", *([SHARD_FILE] if shards is None else [item_id(shard.id) for shard in shards]), "-q",
     ]  # fmt: skip
     with watchdog.phase("pool request"):
         for attempt in range(1, 5):
@@ -584,7 +592,7 @@ def pool(
             # Named, so a shard that keeps needing a retry is seen, never read as a clean pass.
             out.say(f"pool: {item.get('id')} passed on its retry, after {first.get('first_outcome')} on its first try")
     with watchdog.phase("metrics read-back"):
-        counts = counts_of(key, watchdog, out, testament=testament)
+        counts = counts_of(key, watchdog, out, testament=testament, shards=cert.SHARDS if shards is None else shards)
     return counts, request
 
 
@@ -640,11 +648,11 @@ def metrics(name: str, *, testament: Sequence[str] = TESTAMENT, timeout_s: float
     return series
 
 
-def wanted(key: str) -> dict[str, tuple[str, list[str]]]:
-    """Every metric the shards of the run keyed ``key`` record, by name: the field it counts, and the shards that
+def wanted(key: str, shards: Sequence[cert.Shard] = cert.SHARDS) -> dict[str, tuple[str, list[str]]]:
+    """Every metric ``shards`` record in the run keyed ``key``, by name: the field it counts, and the shards that
     record it."""
     by_name: dict[str, tuple[str, list[str]]] = {}
-    for shard in cert.SHARDS:
+    for shard in shards:
         for field in cert.recorded_fields(shard):
             name = cert.metric_name(key, cert.metric_bucket(shard), field)
             by_name.setdefault(name, (field, []))[1].append(shard.id)
@@ -664,11 +672,12 @@ def counts_of(
     testament: Sequence[str] = TESTAMENT,
     wait_s: float = _METRICS_WAIT_S,
     every_s: float = _METRICS_EVERY_S,
+    shards: Sequence[cert.Shard] = cert.SHARDS,
 ) -> dict[str, dict[str, int]]:
-    """Each shard's counts, read back from the metrics once every shard's every recorded field is there. The pool's
+    """Each of ``shards``' counts, read back from the metrics once every shard's every recorded field is there. The pool's
     request passes before its metrics are all taken in, so this asks again every ``every_s`` for the metrics still
     short, up to ``wait_s``; past that it fails naming each shard still missing a count."""
-    names = wanted(key)
+    names = wanted(key, shards)
     counts: dict[str, dict[str, int]] = {}
     short = dict(names)
     waited_from = time.monotonic()
@@ -693,21 +702,21 @@ def counts_of(
         }
         missing = {
             shard.id: [field for field in cert.recorded_fields(shard) if field not in counts.get(item_id(shard.id), {})]
-            for shard in cert.SHARDS
+            for shard in shards
         }
         missing = {shard_id: fields for shard_id, fields in missing.items() if fields}
         out.say(
-            f"metrics: asked {len(answers)} metrics; {len(cert.SHARDS) - len(missing)} of {len(cert.SHARDS)} shards "
+            f"metrics: asked {len(answers)} metrics; {len(shards) - len(missing)} of {len(shards)} shards "
             "have every count"
         )
         if not missing:
-            return {shard.id: counts[item_id(shard.id)] for shard in cert.SHARDS}
+            return {shard.id: counts[item_id(shard.id)] for shard in shards}
         waited = time.monotonic() - waited_from
         if waited >= wait_s:
             named = "\n".join(f"  {shard_id}: {', '.join(fields)}" for shard_id, fields in sorted(missing.items()))
             raise CertificationFailed(
                 f"pool: every shard passed, but after waiting {wait_s:.0f}s for the metrics {len(missing)} of "
-                f"{len(cert.SHARDS)} shards still have no count under key {key}:\n{named}"
+                f"{len(shards)} shards still have no count under key {key}:\n{named}"
             )
         out.say(f"metrics: {len(missing)} shards' counts not yet taken in; asking again ({waited:.0f}s waited)")
         time.sleep(every_s)
@@ -823,18 +832,39 @@ def main(
         help="stop the pool request after this long, time spent queueing included; raise it on a busy pool",
     )
     parser.add_argument("--shard", help="run one shard here and print its counts (what each --local worker runs)")
+    parser.add_argument(
+        "--jobs",
+        help="check only the claims these jobs count (Shard.job, comma-separated), such as "
+        "engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read after a runner, engine or "
+        "store change; writes no certificate",
+    )
     options = parser.parse_args(argv)
     if options.shard:
         print(json.dumps(cert.run_shard(cert.shard_by_id(options.shard))), flush=True)
         return 0
+    shards, claims = cert.SHARDS, cert.CLAIMS
+    if options.jobs is not None:
+        named = [job.strip() for job in options.jobs.split(",") if job.strip()]
+        if not named:
+            # It would choose no shard, and so end with no claim failing.
+            parser.error(f"no job is named; the jobs are {', '.join(sorted({shard.job for shard in cert.SHARDS}))}")
+        try:
+            shards, claims = cert.chosen(named)
+        except ValueError as error:
+            parser.error(str(error))
     out = Out(log or sys.stdout)
     started = time.monotonic()
     where = f"here, {options.workers} at a time" if options.local else "on the testament pool, as one request"
     out.say(
-        f"certify: started {datetime.now(UTC):%Y-%m-%d %H:%M:%S} UTC, pid {os.getpid()}: {len(cert.SHARDS)} shards "
-        f"of {len(cert.CLAIMS)} claims, {where}; on a stall: kill -USR1 {os.getpid()} or py-spy dump --pid "
+        f"certify: started {datetime.now(UTC):%Y-%m-%d %H:%M:%S} UTC, pid {os.getpid()}: {len(shards)} shards "
+        f"of {len(claims)} claims, {where}; on a stall: kill -USR1 {os.getpid()} or py-spy dump --pid "
         f"{os.getpid()}"
     )
+    if options.jobs is not None:
+        out.say(
+            f"certify: a check of the claims {options.jobs} count, {len(claims)} of the certificate's "
+            f"{len(cert.CLAIMS)}; it writes no certificate, which holds every claim counted on one tree"
+        )
     watchdog = Watchdog(options.stall_minutes * 60, out, stop=stop).start()
     watchdog.on_stall(lambda: key_file.unlink(missing_ok=True))
     key = secrets.token_hex(6)
@@ -849,7 +879,7 @@ def main(
         with watchdog.phase("sources"):
             sent = cert.current_files()
         if options.local:
-            results = here(cert.SHARDS, options.workers, watchdog, out, worker=worker)
+            results = here(shards, options.workers, watchdog, out, worker=worker)
             about["pool_request"] = None
         else:
             results, about["pool_request"] = pool(
@@ -858,6 +888,7 @@ def main(
                 out,
                 shipped=lambda: require_unmoved(sent, "while the tree was sent"),
                 testament=testament,
+                shards=None if options.jobs is None else shards,
                 **{"timeout_s": options.run_hours * 3600, **(pool_options or {})},
             )
         with watchdog.phase("sources again"):
@@ -878,20 +909,23 @@ def main(
             signal.signal(sig, previous)
         faulthandler.unregister(signal.SIGUSR1)
     about["wall_s"] = round(time.monotonic() - started)
-    document = cert.certificate(results, files=sent, **about)
-    cert.write(document, options.out)
-    failing = [claim for claim in document["claims"] if not claim["holds"]]
-    for claim in document["claims"]:
+    if options.jobs is None:
+        document = cert.certificate(results, files=sent, **about)
+        cert.write(document, options.out)
+        judged = document["claims"]
+        wrote = f"certificate {document['digest'][:16]} written to {options.out}"
+    else:
+        judged = cert.verdicts(results, claims)
+        wrote = f"no certificate written, checked {options.jobs}"
+    failing = [claim for claim in judged if not claim["holds"]]
+    for claim in judged:
         mark = "holds" if claim["holds"] else "FAILS"
         low, high = claim["bounds"]
         out.say(
             f"{mark}  {claim['id']}: {claim['count']}/{claim['replicates']} "
             f"(95% {low:.4f} to {high:.4f}; {claim['test']} {claim['target']:.5g})"
         )
-    out.say(
-        f"certificate {document['digest'][:16]} written to {options.out} in {about['wall_s']}s: "
-        f"{len(document['claims']) - len(failing)} of {len(document['claims'])} claims hold"
-    )
+    out.say(f"{wrote} in {about['wall_s']}s: {len(judged) - len(failing)} of {len(judged)} claims hold")
     return 1 if failing else 0
 
 

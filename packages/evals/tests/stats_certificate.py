@@ -1526,7 +1526,7 @@ def _luck_claims() -> list[Claim]:
                         + f", the luck figure reads {edge:.0%} or less at most {edge:.0%} of the time"
                         + (f", within a tolerance of {told}." if untied else ".")
                         + (
-                            " Every case at six trials against four, the most uneven still shown, is not claimed."
+                            " An arm run fewer times on every case and still shown, five trials against four say, is not claimed."
                             if lost
                             else ""
                         ),
@@ -1612,12 +1612,27 @@ def judge(claim: Claim, count: int, replicates: int) -> Verdict:
     return Verdict(interval, count / replicates, count == replicates)
 
 
-def tally(results: Mapping[str, Mapping[str, int]]) -> dict[str, tuple[int, int]]:
-    """Each claim's (count, replicates), summed over its group's shards' ``results`` (by shard id). A shard with no
-    result, or a result without the field a claim counts or without ``n``, is refused by name: a count read as 0 would
-    move the claim."""
+def chosen(jobs: Sequence[str]) -> tuple[tuple[Shard, ...], tuple[Claim, ...]]:
+    """The shards that run the ``jobs`` named (:attr:`Shard.job`) and the claims they count, each in the certificate's
+    order. A group's shards all run one job, so a claim is counted by the shards chosen in full or not at all.
+
+    :raises ValueError: A name that is no shard's job, which would otherwise choose nothing and read as nothing failing.
+    """
+    unknown = sorted(set(jobs) - {shard.job for shard in SHARDS})
+    if unknown:
+        known = ", ".join(sorted({shard.job for shard in SHARDS}))
+        raise ValueError(f"no shard runs {', '.join(unknown)}; the jobs are {known}")
+    shards = tuple(shard for shard in SHARDS if shard.job in jobs)
+    groups = {shard.group for shard in shards}
+    return shards, tuple(claim for claim in CLAIMS if claim.group in groups)
+
+
+def tally(results: Mapping[str, Mapping[str, int]], claims: Sequence[Claim] = CLAIMS) -> dict[str, tuple[int, int]]:
+    """Each of ``claims``' (count, replicates), summed over its group's shards' ``results`` (by shard id). A shard with
+    no result, or a result without the field a claim counts or without ``n``, is refused by name: a count read as 0
+    would move the claim."""
     out: dict[str, tuple[int, int]] = {}
-    for claim in CLAIMS:
+    for claim in claims:
         shards = [shard for shard in SHARDS if shard.group == claim.group]
         missing = [shard.id for shard in shards if shard.id not in results]
         if missing:
@@ -1637,16 +1652,15 @@ def tally(results: Mapping[str, Mapping[str, int]]) -> dict[str, tuple[int, int]
     return out
 
 
-def certificate(results: Mapping[str, Mapping[str, int]], *, files: Mapping[str, str], **about: Any) -> dict[str, Any]:
-    """The certificate of ``results``: every claim with its count, bounds, verdict and seeds, and ``files``, the
-    closure's files with their digests as the shards ran them (:func:`current_files`, read before they were sent), with
-    the digest over them. ``about`` adds what the run says of itself (its wall time, its pool request)."""
-    counted = tally(results)
-    claims = []
-    for claim in CLAIMS:
+def verdicts(results: Mapping[str, Mapping[str, int]], claims: Sequence[Claim] = CLAIMS) -> list[dict[str, Any]]:
+    """Each of ``claims`` as the certificate states it: its count over ``results``, its bounds, whether it holds, and
+    its seeds."""
+    counted = tally(results, claims)
+    entries = []
+    for claim in claims:
         count, replicates = counted[claim.id]
         verdict = judge(claim, count, replicates)
-        claims.append(
+        entries.append(
             {
                 "id": claim.id,
                 "says": claim.says,
@@ -1660,13 +1674,20 @@ def certificate(results: Mapping[str, Mapping[str, int]], *, files: Mapping[str,
                 "seeds": claim.seeds,
             }
         )
+    return entries
+
+
+def certificate(results: Mapping[str, Mapping[str, int]], *, files: Mapping[str, str], **about: Any) -> dict[str, Any]:
+    """The certificate of ``results``: every claim with its count, bounds, verdict and seeds, and ``files``, the
+    closure's files with their digests as the shards ran them (:func:`current_files`, read before they were sent), with
+    the digest over them. ``about`` adds what the run says of itself (its wall time, its pool request)."""
     return {
         "command": COMMAND,
         "digest": sources_digest(files),
         "entry_points": list(ENTRY_POINTS),
         "files": dict(files),
         **about,
-        "claims": claims,
+        "claims": verdicts(results),
     }
 
 

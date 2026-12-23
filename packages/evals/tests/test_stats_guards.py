@@ -310,9 +310,9 @@ def test_the_first_shards_of_the_planned_onramp_claim_count_as_restated() -> Non
         ("scores", 40, (60, 4, 0)),
         ("costs", 12, (400, 43, 2)),
         ("costs", 40, (60, 5, 1)),
-        ("shares-lost", 12, (233, 18, 1)),
+        ("shares-lost", 12, (231, 18, 1)),
         ("shares-lost", 40, (39, 5, 0)),
-        ("costs-lost", 12, (221, 22, 3)),
+        ("costs-lost", 12, (220, 22, 3)),
         ("costs-lost", 40, (35, 0, 0)),
     ],
 )
