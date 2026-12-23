@@ -11,6 +11,7 @@ import asyncio
 import functools
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -357,3 +358,31 @@ async def test_another_time_limit_continues_the_comparison_it_is_added_to() -> N
     assert any(said.startswith("Continues the comparison run before under this name") for said in second.disclosures)
     (row,) = second.contrasts("accuracy")
     assert row["cases"] == "8 paired"
+
+
+# --- how the tools' answers were come by ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("asked", ["1", None, "missing"])
+async def test_the_line_on_a_world_s_recording_claims_only_what_the_run_was_asked_to_do(
+    asked: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mode that may both replay and record names the file and says neither, since either could be false."""
+    recording = tmp_path / "tools.jsonl"
+
+    async def looks(case: Mapping[str, Any], tools: Any) -> str:
+        await tools["_look"](query=case["text"])
+        return _right(case)
+
+    ev = Eval(CASES, World(tools=[_look], recording=recording)(looks), ["label"], k=1)
+    monkeypatch.setenv("RECORD", "1")
+    await ev.run(store=":memory:")
+    if asked is None:
+        monkeypatch.delenv("RECORD")
+    else:
+        monkeypatch.setenv("RECORD", asked)
+    result = await ev.run(store=":memory:")
+
+    (said,) = [line for line in result.disclosures if str(recording) in line]
+    assert said.endswith("every arm faced the same answers")
+    assert ("recorded to" in said, "replayed from" in said) == (asked == "1", asked is None)

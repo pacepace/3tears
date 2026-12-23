@@ -796,11 +796,17 @@ class Eval:
         """What the result must say about how the runner's answers were come by, beside its readings."""
         said: list[str] = []
         if self.world is not None and self.world.recording is not None:
-            recorded = os.environ.get(RECORD_ENV) == "1" or not self.world.recording.is_file()
-            said.append(
-                f"tool answers {'recorded to' if recorded else 'replayed from'} {self.world.recording}: every arm "
-                "faced the same answers"
+            asked = os.environ.get(RECORD_ENV)
+            # Said before the run, so only what holds of every answer: a mode that replays the calls the file holds and
+            # records the rest does both, and which it did of each is not known here.
+            come_by = (
+                "recorded to"
+                if asked == "1" or not self.world.recording.is_file()
+                else "replayed from"
+                if not asked
+                else "held in"
             )
+            said.append(f"tool answers {come_by} {self.world.recording}: every arm faced the same answers")
         for given in self.arms.values():
             if not isinstance(given, Log):
                 continue
