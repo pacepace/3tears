@@ -187,6 +187,9 @@ def test_a_hundred_thousand_rows_are_built_with_no_python_call_a_row() -> None:
     ``json_safe_row`` made one a row)."""
     small = [_row(index) for index in range(1, 1_001)]
     large = [_row(index) for index in range(1, 100_001)]
+    # built once unmeasured: a process's first build also pays what it loads once (alone in a fresh process the first
+    # count read 282 against 154), which is no part of what a row costs
+    rows_table(_NAMES, small, _SCHEMA)
     few = _python_calls(lambda: rows_table(_NAMES, small, _SCHEMA))
     many = _python_calls(lambda: rows_table(_NAMES, large, _SCHEMA))
     # the same few hundred calls at a thousand rows and a hundred thousand (a call or two of the interpreter's own
