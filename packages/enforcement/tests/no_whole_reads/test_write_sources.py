@@ -16,7 +16,9 @@ _SCHEMA = """
     DDL = (
         "CREATE TABLE IF NOT EXISTS t (id UUID PRIMARY KEY, v TEXT NOT NULL);"
         "CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, owner TEXT NOT NULL);"
-        "CREATE TABLE IF NOT EXISTS role_assignments (id UUID PRIMARY KEY, role TEXT NOT NULL, subject TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS role_assignments (id UUID PRIMARY KEY, role TEXT NOT NULL, subject TEXT NOT NULL);"
+        "CREATE TABLE IF NOT EXISTS tickets (id UUID PRIMARY KEY, tid TEXT, v TEXT);"
+        "CREATE TABLE IF NOT EXISTS agents (aid TEXT PRIMARY KEY, owner TEXT)"
     )
 """
 
@@ -126,3 +128,47 @@ def test_a_whole_read_through_using_is_reported_and_takes_a_schema_change_exempt
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_dedupe.py").write_text(textwrap.dedent(_DEDUPE_PROOF), encoding="utf-8")
     assert no_whole_reads_findings(_config(tmp_path, body, ledger=_DEDUPE_LEDGER)) == []
+
+
+#: unqualified column-to-column conditions, each onto the finding it gives (None: it passes). Only a subquery with an
+#: outer row may compare a column with the outer row's; anywhere else the condition joins the level's own relations
+_UNQUALIFIED: dict[str, str | None] = {
+    # no outer row: a join of the two tables, neither keyed, both read whole
+    "DELETE FROM tickets USING agents WHERE tid = aid": "unbound-where agents",
+    "UPDATE tickets SET v = owner FROM agents WHERE tid = aid": "unbound-where agents",
+    "SELECT v FROM tickets, agents WHERE tid = aid": "unbound-where tickets",
+    "SELECT d.v FROM (SELECT tickets.v FROM tickets, agents WHERE id = aid) d": "unbound-where tickets",
+    "WITH x AS (SELECT tickets.v FROM tickets, agents WHERE id = aid) SELECT v FROM x": "unbound-where tickets",
+    "DELETE FROM tickets WHERE id = tid": "unbound-where tickets",
+    # a lone relation's columns compared, in a derived table or a CTE's body: no outer row, a filter of its own rows
+    "SELECT d.v FROM (SELECT v FROM tickets WHERE id = tid) d": "unbound-where tickets",
+    "WITH x AS (SELECT v FROM tickets WHERE id = tid) SELECT v FROM x": "unbound-where tickets",
+    # two relations in a subquery: the condition joins them (SQL resolves each column to the nearer relation)
+    "SELECT tickets.v FROM tickets WHERE tickets.id = $1 AND EXISTS (SELECT 1 FROM agents, tickets t2 WHERE aid = id)": (
+        "unbound-where agents"
+    ),
+    # a join on the other table's key, from the keyed target
+    "DELETE FROM tickets USING agents WHERE tickets.id = $1 AND tid = aid": None,
+    "UPDATE tickets SET v = owner FROM agents WHERE tickets.id = $1 AND tid = aid": None,
+    # a subquery with an outer row read by key: one value per outer row
+    "SELECT tickets.v FROM tickets WHERE tickets.id = $1 AND EXISTS (SELECT 1 FROM agents a WHERE a.aid = tickets.tid)": (
+        None
+    ),
+    "SELECT tickets.v FROM tickets WHERE tickets.id = $1 AND EXISTS (SELECT 1 FROM agents WHERE aid = tid)": None,
+    "SELECT tickets.v, (SELECT owner FROM agents WHERE aid = tid) FROM tickets WHERE tickets.id = $1": None,
+}
+
+
+@pytest.mark.parametrize(("statement", "symbol"), list(_UNQUALIFIED.items()))
+def test_an_unqualified_column_condition_binds_an_outer_row_only_in_a_subquery_that_has_one(
+    tmp_path: Path, statement: str, symbol: str | None
+) -> None:
+    """Flips if an unqualified column-to-column condition is read as narrowed by an outer row's key where there is
+    none (a write's ``USING`` / ``FROM``, a statement's top level, a derived table, a CTE's body), so both tables pass
+    though each is read whole; or if, in a subquery with an outer row read by key, it stops binding; or if a join on
+    the other table's key from a keyed target is reported."""
+    findings = no_whole_reads_findings(_config(tmp_path, _write(statement)))
+    if symbol is None:
+        assert findings == [], findings
+    else:
+        assert [finding for finding in findings if f"in write: {symbol} -- " in finding], findings

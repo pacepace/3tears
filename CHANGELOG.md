@@ -33,7 +33,10 @@ as a `SELECT`'s relations are (owner ruling 2026-12-23): one read by no key of i
 (`non-key-where`, `unbound-where`, `whole-select` with no `WHERE`, `unknown-predicate` beside a bare interpolation) is
 reported, whether the target is keyed or not; one joined by its key to a keyed relation passes, and bound arrays
 (`FROM unnest($1::uuid[]) AS u(id)`, several arrays alike) read no table. A `SET`'s `IS DISTINCT FROM` names no
-relation. A `CREATE VIRTUAL TABLE ... USING vec0(...)` (sqlite-vec) declares a table keyed by its `PRIMARY KEY`
+relation. An unqualified column-to-column condition (`WHERE tid = aid`) binds an outer row's column only in a
+subquery that has an outer row (a predicate's, a select list's or a `LATERAL` one), over one relation; in a write, at
+a statement's top level, in a derived table or in a CTE's body it joins that level's own relations, as an `ON` does,
+where before it counted every relation there as read by key. A `CREATE VIRTUAL TABLE ... USING vec0(...)` (sqlite-vec) declares a table keyed by its `PRIMARY KEY`
 column or its `rowid`; its reads were `unknown-schema`. A raw statement interpolating a loop name that
 `declared_parameters` declares (`for table in self._tables`, declared as `<function>.table`) is judged once per
 declared table, as that option's documentation says, not as written with its relation unknown.
@@ -52,7 +55,9 @@ longer replayed. A repo declaring a bound sees a join of the bounded table to an
 naming the other table. A repo may see new findings on an `UPDATE ... FROM` or a `DELETE ... USING` whose source
 table is read by no key: key it (join it on its key to the keyed target, or to bound rows such as
 `unnest($1::uuid[])`), or, for a whole read by nature (a schema change's dedup before a unique index), take the
-exemption or `whole_read` declaration the same read as a `SELECT` would take.
+exemption or `whole_read` declaration the same read as a `SELECT` would take. A statement whose only narrowing is an
+unqualified column-to-column condition outside a subquery (`DELETE FROM t USING a WHERE tid = aid`, `WHERE id =
+parent_id`) is now reported: qualify the columns and bind the key.
 
 ### core: a BigQuery dataset as an L3
 

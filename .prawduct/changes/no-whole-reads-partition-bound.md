@@ -22,6 +22,8 @@ rows (63 findings, all in that index).
 - The relations an `UPDATE ... FROM` or a `DELETE ... USING` names beside its target are judged as reads
   (`sql._source_reads`, owner ruling 2026-12-23): one read by no key and no join to a keyed relation is reported;
   bound arrays (`unnest($1::uuid[])`) read no table; a self-join dedup takes the exemption a read takes.
+- An unqualified column-to-column condition binds an outer row only in a subquery that has one (`sql._has_outer_row`),
+  over one relation; in a write, at the top level, in a derived table or a CTE's body it is a join, as an `ON` is.
 - A sqlite-vec `vec0` virtual table is a declared table keyed by its `PRIMARY KEY` column or `rowid`.
 - A declared loop name (`declared_parameters`, `<function>.<loop name>`) judges a raw statement interpolating it once
   per declared table, as the option's documentation already said.
@@ -40,4 +42,5 @@ Nothing changes for a repo that declares no bound. A repo with a module-level `D
 function's `CREATE INDEX` of the same index now sees it dropped, as the database does; a downgrade's `DROP` no longer
 drops what its upgrade creates. An `UPDATE ... FROM` or a `DELETE ... USING` whose source table is read by no key is
 now reported: key it (a join on its key to the keyed target, or to bound rows such as `unnest($1::uuid[])`), or take
-the exemption or `whole_read` declaration the same read as a `SELECT` would take.
+the exemption or `whole_read` declaration the same read as a `SELECT` would take. A statement narrowed only by an
+unqualified column-to-column condition outside a subquery (`WHERE tid = aid`) is now reported.

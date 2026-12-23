@@ -966,7 +966,10 @@ class _Level:
     :ivar order: the column it orders by first, ``(qualifier, name)``
     :ivar limited: whether a ``LIMIT`` bounds it
     :ivar outer: columns an outer ``WHERE`` binds, pushed into a derived table
-    :ivar correlated: whether it is a subquery, where a column of a relation it does not name is an outer row's
+    :ivar correlated: whether it is a subquery with an outer row (:func:`_has_outer_row`): in a predicate, a lone
+        relation's column compared with an unqualified column it may not hold may be compared with the outer row's.
+        Never a statement's top level, a derived table (``FROM (SELECT ...)``), a CTE's body, or a write: none has an
+        outer row, so an unqualified column-to-column condition there is a join of its own relations, as an ``ON`` is
     :ivar nearest: the column it orders by a distance from first (``ORDER BY embedding <=> $1``), ``(qualifier,
         name)``: with a LIMIT, the k nearest rows, which an approximate-nearest-neighbour index of that column serves
     :ivar enclosing: for a subquery, whether the relation an outer row's qualifier names is read by key at the level
@@ -1068,7 +1071,7 @@ def _outer_keyed(level: _Level, qualifier: str) -> bool:
     :return: whether it binds
     :rtype: bool
     """
-    if not level.correlated or level.enclosing is None:
+    if level.enclosing is None:
         return True
     keyed = level.enclosing(qualifier)
     return keyed is None or keyed
@@ -1213,7 +1216,10 @@ def _keyed(level: _Level, reader: Reader) -> tuple[list[bool], list[bool]]:
                         eq[i].add(name)
                     else:
                         other[i] += 1
-            elif not qualifier and not oq and level.correlated:
+            elif not qualifier and not oq and level.correlated and len(level.relations) == 1:
+                # a lone relation's column compared with an unqualified one it may not hold: the outer row's, by which
+                # the subquery reads one value per outer row. Anywhere else (two relations, or no outer row) the
+                # condition joins the level's own relations, judged as an ``ON`` is
                 for i in mine:
                     eq[i].add(name)
                     eq[i].add(oname)
@@ -1987,7 +1993,7 @@ def _level(
         where,
         _order(masked, text[start : start + len(masked)]),
         _LIMITED.search(masked) is not None,
-        correlated=depth > 0,
+        correlated=depth > 0 and _has_outer_row(text[:start]),
     )
     level.outer = _outer_columns(text, depths, start, depth)
     level.nearest = _nearest_order(masked, text[start : start + len(masked)])
@@ -1995,6 +2001,26 @@ def _level(
     if depth > 0:
         level.enclosing = lambda qualifier: _enclosing_keyed(text, depths, start, ctes, bound_ctes, reader, qualifier)
     return level
+
+
+#: what opens a parenthesised ``SELECT`` that has no outer row: a derived table (``FROM (``, ``JOIN (``, not
+#: ``LATERAL (``), a CTE's body (``AS (``, ``AS MATERIALIZED (``), a part of a set operation, or the statement itself
+_NO_OUTER_ROW: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|\b(?:FROM|JOIN|AS(?:\s+NOT)?(?:\s+MATERIALIZED)?|UNION(?:\s+ALL)?|INTERSECT|EXCEPT))\s*\(\s*$",
+    re.IGNORECASE,
+)
+
+
+def _has_outer_row(before: str) -> bool:
+    """whether a nested ``SELECT`` has an outer row: a subquery in a predicate, a select list or a ``LATERAL`` item,
+    never a derived table, a CTE's body or a part of a set operation (:data:`_NO_OUTER_ROW`).
+
+    :param before: the cleaned statement before the ``SELECT``
+    :ptype before: str
+    :return: whether it has
+    :rtype: bool
+    """
+    return _NO_OUTER_ROW.search(before) is None
 
 
 def _outer_columns(text: str, depths: list[int], start: int, depth: int) -> set[str]:
@@ -2316,8 +2342,9 @@ def _judge_write(
             unseen = unseen or any(atom.kind == "unseen" for atom in atoms)
             bare = any(atom.kind == "unseen" and atom.bare for atom in atoms)
             written = table.removesuffix("{}") or table if unseen else table
-            # a write narrowed by a column of a relation it does not name reads by an outer row's key
-            level = _Level([target, *others], atoms, where, None, False, correlated=True)
+            # a write has no outer row: an unqualified column-to-column condition joins its target and its sources (a
+            # qualified column of a relation it does not name is judged by :func:`_outer_keyed`)
+            level = _Level([target, *others], atoms, where, None, False)
             if where is None or bare:
                 # no predicate: the target is written whole; an interpolation written bare beside the predicates the
                 # walk sees: they key nothing (as a read's), so only bound rows key a relation, and nothing joins it to
