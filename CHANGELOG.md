@@ -36,7 +36,11 @@ packages (bumped in lock-step).
   the rule that withholds the figure on uneven trials.
 - The luck figure is withheld where one arm's values are one and a half times as noisy as the other's for being
   averaged over fewer trials (six a case against four, three against two), as it was only past that: there it read 10%
-  or less about 10.3% to 10.7% of the time on skewed costs.
+  or less about 10.3% to 10.7% of the time on skewed costs. The luck beside a control run twice is withheld by the same
+  rule.
+- Three exemplar notes of the analyst skill say why their page one has no table (the call compares no two arms), where
+  they said the campaign has no control. The skill's digest changes, so a recording keyed by the old one does not
+  replay against it.
 
 **Fixed.** `levers_effects` raised on a setting only a candidate states; it reads it as unstated on the control (#1634).
 

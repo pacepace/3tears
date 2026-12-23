@@ -33,7 +33,8 @@ thread's stack at any time from the first line on, and ``py-spy dump --pid <pid>
     # Check only the claims counted through the product, after a change to the runner, the engine or the store, none
     # of which makes the certificate stale. It names the jobs whose shards run (``Shard.job``), judges the claims they
     # count as the certificate would, writes no certificate, and exits 1 if one does not hold:
-    uv run python packages/evals/scripts/certify_stats.py --jobs engine-drained,engine-counted,equivalence,quick-watched
+    uv run python packages/evals/scripts/certify_stats.py \
+        --jobs engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read
 """
 
 from __future__ import annotations
@@ -834,8 +835,8 @@ def main(
     parser.add_argument(
         "--jobs",
         help="check only the claims these jobs count (Shard.job, comma-separated), such as "
-        "engine-drained,engine-counted,equivalence,quick-watched after a runner, engine or store change; "
-        "writes no certificate",
+        "engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read after a runner, engine or "
+        "store change; writes no certificate",
     )
     options = parser.parse_args(argv)
     if options.shard:
@@ -843,8 +844,12 @@ def main(
         return 0
     shards, claims = cert.SHARDS, cert.CLAIMS
     if options.jobs is not None:
+        named = [job.strip() for job in options.jobs.split(",") if job.strip()]
+        if not named:
+            # It would choose no shard, and so end with no claim failing.
+            parser.error(f"no job is named; the jobs are {', '.join(sorted({shard.job for shard in cert.SHARDS}))}")
         try:
-            shards, claims = cert.chosen([job.strip() for job in options.jobs.split(",") if job.strip()])
+            shards, claims = cert.chosen(named)
         except ValueError as error:
             parser.error(str(error))
     out = Out(log or sys.stdout)

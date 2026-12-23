@@ -811,11 +811,12 @@ def test_a_check_of_some_jobs_run_here_runs_only_their_shards(command: ModuleTyp
     assert f"of {len(claims)} claims hold" in log and code in (0, 1), log
 
 
-def test_a_job_no_shard_runs_is_refused_before_anything_runs(
-    command: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(("named", "said"), [("product", "no shard runs product"), (" , ", "no job is named")])
+def test_a_job_no_shard_runs_or_none_at_all_is_refused_before_anything_runs(
+    command: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], named: str, said: str
 ) -> None:
     testament, key_file = _stub(tmp_path)
     with pytest.raises(SystemExit) as refused:
-        _run(command, tmp_path, ["--jobs", "product"], testament=testament, worker=_NEVER_HERE, key_file=key_file)
-    assert refused.value.code == 2 and "no shard runs product; the jobs are " in capsys.readouterr().err
+        _run(command, tmp_path, ["--jobs", named], testament=testament, worker=_NEVER_HERE, key_file=key_file)
+    assert refused.value.code == 2 and f"{said}; the jobs are " in capsys.readouterr().err
     assert not (tmp_path / "runs.txt").exists()

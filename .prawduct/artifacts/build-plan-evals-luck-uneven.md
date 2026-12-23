@@ -38,8 +38,8 @@ Review: one cumulative over the three (`cumulative-final`).
 
 ### Chunk 01: Withheld at one and a half times, and said on code's page
 
-- `analysis/luck.py`: `luck_misled` withholds at `_LUCK_UNEVEN` and past it.
-- `report/aspect/contrasts.py`, `report/keys/luck.py`: a line under the contrasts table says why a row holds no figure.
+- `packages/evals/src/threetears/evals/analysis/luck.py`: `luck_misled` withholds at `_LUCK_UNEVEN` and past it.
+- `packages/evals/src/threetears/evals/analysis/report/aspect/contrasts.py`, `packages/evals/src/threetears/evals/analysis/report/keys/luck.py`: a line under the contrasts table says why a row holds no figure.
 - Tests: the boundary both ways; a bundle stored before a comparison carried its counts; code's page; a cost read
   under several rigs.
 - The certificate is written again: `luck.py` is a counted file.
@@ -48,18 +48,20 @@ Done when: each new test fails under the mutation it names in the change record,
 
 ### Chunk 02: The exemplar notes
 
-- `skill/exemplars/r1`, `r2`, `r3`: no table because the call compares no two arms, never because there is no control.
-- `PROMOTIONS.toml`: the new skill's entry, unmeasured.
+- The exemplar notes r1, r2 and r3 under `packages/evals/src/threetears/evals/analysis/analyst/skill/exemplars`: no table because the call compares no two arms, never because there is no control.
+- `packages/evals/src/threetears/evals/analysis/analyst/skill/PROMOTIONS.toml`: the new skill's entry, unmeasured.
 
 Done when: the skill ledger test passes.
 
 ### Chunk 03: A check of the claims some jobs count
 
-- `tests/stats_certificate.py`: `chosen`, `verdicts`; `scripts/certify_stats.py`: `--jobs`.
+- `packages/evals/tests/stats_certificate.py`: `chosen`, `verdicts`; `packages/evals/scripts/certify_stats.py`: `--jobs`.
 - `docs/testing.md`, `CHANGELOG.md`.
+- An empty `--jobs` is refused by the command: it would choose nothing and end with nothing failing.
 
 Done when: the command's tests pass and one small job has run on the pool.
 
 ## Status
 
-- 2026-12-23: all three built on `evals/luck-uneven`, off `evals/main` 425550287.
+- 2026-12-23: all three built on `evals/luck-uneven`, off `evals/main` 425550287. The certificate was written again (257 of 257) and the whole
+  suite recorded green. The cumulative review found no blocking defect in the code; its findings were this plan's paths, one test and the records.

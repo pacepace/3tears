@@ -251,3 +251,26 @@ def test_a_cost_read_under_several_rigs_states_no_luck_where_any_rig_withholds_i
     luck = luck_over_rigs(sample, observations)
 
     assert luck == (pytest.approx(2 / 2**CASES) if stated else None)
+
+
+@pytest.mark.parametrize(
+    ("second", "first_of", "stated"),
+    [(EVEN, True, True), (UNEVEN, False, False), (UNEVEN, True, False)],
+    ids=["a second rig as even", "a second rig uneven", "an uneven rig first"],
+)
+def test_the_parts_of_a_cost_the_bundle_compares_under_two_rigs_state_no_luck_where_either_withholds_it(
+    second: tuple[int, int], first_of: bool, stated: bool
+) -> None:
+    """The bundle holds one paired cost contrast of the arm per rig: every one is read, in whichever order."""
+    bundle = campaign_over(_trials(EVEN))
+    (aspect,) = bundle.aspects
+    (cost,) = [one for one in aspect.floor_contrasts if (one.reading, one.name) == ("measure", FLOOR_COST_MEASURE)]
+    other = cost.model_copy(update={"case_observations": ([second[0]] * CASES, [second[1]] * CASES)})
+    rest = [one for one in aspect.floor_contrasts if one is not cost]
+    floors = [*rest, other, cost] if first_of else [*rest, cost, other]
+    held = analyst_input(bundle.model_copy(update={"aspects": [aspect.model_copy(update={"floor_contrasts": floors})]}))
+
+    parts = _parts(held, FAST)
+
+    assert {part.luck is not None for part in parts} == {stated}
+    assert {part.gap_share is not None for part in parts} == {stated}

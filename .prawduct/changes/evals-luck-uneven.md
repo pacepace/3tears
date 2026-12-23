@@ -17,10 +17,10 @@ Three exemplar notes of the analyst skill (r1, r2, r3) said page one has no tabl
 
 The statistics certificate is written again, since `analysis/luck.py` is one of the files its claims are counted over.
 
-## Verification
+### Verification
 
-Each new test was seen to fail with its guard broken: the fallback to the pass rate's counts removed from `comparison_luck` (either path), the boundary put back to "past one and a half", the line under the table removed, and a cost under several rigs read by its first rig alone.
+Each new test was seen to fail with its guard broken: the fallback to the pass rate's counts removed from `comparison_luck` (either path), the boundary put back to "past one and a half", the line under the table removed, and a cost under several rigs read by its first rig alone, by the rule itself and through the bundle's own second cost contrast.
 
 ## Consumer note
 
-A report or page over a campaign whose arms ran six trials a case against four, or three against two, now prints no luck figure for those comparisons and says the repeats are why. No verdict, gate, floor, margin or stored value moves. The analyst skill's digest changes, so recordings keyed by the old digest do not replay against the new skill.
+A report or page over a campaign whose arms ran six trials a case against four, or three against two, now prints no luck figure for those comparisons and says the repeats are why. The luck beside a control run twice (the A/A check) is withheld by the same rule. No verdict, gate, floor, margin or stored value moves. The analyst skill's digest changes, so recordings keyed by the old digest do not replay against the new skill.
