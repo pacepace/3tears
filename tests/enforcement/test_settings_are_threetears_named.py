@@ -83,8 +83,6 @@ THIRD_PARTY: dict[str, str] = {
     # provider API keys, each named by its provider
     "ANTHROPIC_API_KEY": "Anthropic's API key, named by Anthropic",
     "TAVILY_API_KEY": "Tavily's API key, named by Tavily",
-    # renamed on another branch (fix/nats-key-watch-renewal-handover); the entry goes when that merges
-    "FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS": "renamed on fix/nats-key-watch-renewal-handover, not here",
 }
 
 #: functions in ``src`` that read a variable whose name they are handed, by ``(repo-relative file, function)``:
