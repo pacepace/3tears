@@ -11,6 +11,7 @@ the race) is pinned in ``tests/integration/test_requests_within.py``.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid7
@@ -32,6 +33,7 @@ from threetears.conversations.requests import (
     RequestStatus,
     SessionVerifier,
 )
+from threetears.conversations.requests.store import duplicate_pending
 from threetears.core.collections import CallerTransaction
 
 from .static_resolver import StaticAddressResolver
@@ -232,3 +234,102 @@ class TestDedupeKey:
         with pytest.raises(DuplicatePendingError) as raised:
             await store.insert(clash, ())
         assert raised.value.existing_request_id == first.request_id
+
+
+def _peer_proof() -> Answerer:
+    return Answerer(address=_PEER, proved_by="session")
+
+
+class _HolderSettledStore(MemoryRequestStore):
+    """refuses every insert as the production tier does when the pending holder settled before its read-back."""
+
+    async def insert(self, request: ConversationRequest, deliveries: Sequence[Delivery], *, conn: Any = None) -> None:
+        raise duplicate_pending(request.dedupe_key or "", None)
+
+
+class TestDedupeKeyOnReopen:
+    """a reopen moves a settled request back to pending: it may not take a key a newer pending request holds."""
+
+    async def _settled_then_retaken(self, store: MemoryRequestStore) -> tuple[RequestBroker, Any, Any]:
+        broker = _broker(store)
+        first = await broker.record(_question(dedupe_key="knock:a:b"))
+        await broker.answer(_CUSTOMER, first.request_id, _peer_proof(), text="no")
+        second = await broker.record(_question(dedupe_key="knock:a:b"))
+        return broker, first, second
+
+    @pytest.mark.asyncio
+    async def test_reopen_is_refused_naming_the_newer_holder(self) -> None:
+        store = MemoryRequestStore()
+        broker, first, second = await self._settled_then_retaken(store)
+        with pytest.raises(RequestRefused) as refused:
+            await broker.reopen(_CUSTOMER, first.request_id, _peer_proof())
+        assert refused.value.code == "duplicate_pending"
+        assert refused.value.existing_request_id == second.request_id
+        assert isinstance(refused.value.__cause__, DuplicatePendingError)
+        stored = await store.get(_CUSTOMER, first.request_id)
+        assert stored is not None and stored.status is RequestStatus.ANSWERED
+        pending = await store.addressed_to(_CUSTOMER, None, [RequestStatus.PENDING])
+        assert [request.request_id for request in pending] == [second.request_id]
+
+    @pytest.mark.asyncio
+    async def test_revise_is_refused_the_same(self) -> None:
+        store = MemoryRequestStore()
+        broker, first, second = await self._settled_then_retaken(store)
+        with pytest.raises(RequestRefused) as refused:
+            await broker.revise(_CUSTOMER, first.request_id, _peer_proof(), text="yes after all")
+        assert refused.value.code == "duplicate_pending"
+        assert refused.value.existing_request_id == second.request_id
+        assert len(await store.answers(_CUSTOMER, first.request_id)) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_store_refuses_a_replace_that_leaves_two_pending(self) -> None:
+        store = MemoryRequestStore()
+        _, first, second = await self._settled_then_retaken(store)
+        settled = await store.get(_CUSTOMER, first.request_id)
+        assert settled is not None
+        with pytest.raises(DuplicatePendingError) as raised:
+            await store.replace(
+                replace(settled, status=RequestStatus.PENDING, version=datetime.now(UTC)), expected=settled.version
+            )
+        assert raised.value.existing_request_id == second.request_id
+
+    @pytest.mark.asyncio
+    async def test_reopen_takes_the_key_back_when_nobody_holds_it(self) -> None:
+        store = MemoryRequestStore()
+        broker = _broker(store)
+        first = await broker.record(_question(dedupe_key="knock:a:b"))
+        await broker.answer(_CUSTOMER, first.request_id, _peer_proof(), text="no")
+        reopened = await broker.reopen(_CUSTOMER, first.request_id, _peer_proof())
+        assert reopened.request.status is RequestStatus.PENDING and reopened.request.dedupe_key == "knock:a:b"
+        with pytest.raises(RequestRefused) as refused:
+            await broker.record(_question(dedupe_key="knock:a:b"))
+        assert refused.value.existing_request_id == first.request_id
+
+    @pytest.mark.asyncio
+    async def test_a_pending_request_rewritten_keeps_its_own_key(self) -> None:
+        """the holder's own writes (its details, its settle) are never refused by the key it holds."""
+        store = MemoryRequestStore()
+        broker = _broker(store)
+        held = await broker.record(_question(dedupe_key="knock:a:b"))
+        changed = await broker.update_details(_CUSTOMER, held.request_id, {"note": "x"}, by=_AGENT)
+        assert changed.status is RequestStatus.PENDING and changed.details == {"note": "x"}
+        settled = await broker.answer(_CUSTOMER, held.request_id, _peer_proof(), text="yes")
+        assert settled.settled
+
+
+class TestDuplicatePendingWording:
+    """a refusal whose holder settled before it was read back says so, rather than naming ``None``."""
+
+    def test_the_store_error_names_the_holder_or_says_it_settled(self) -> None:
+        holder = uuid7()
+        assert str(holder) in str(duplicate_pending("k", holder))
+        unnamed = duplicate_pending("k", None)
+        assert unnamed.existing_request_id is None
+        assert "None" not in str(unnamed) and "settled before it could be read back" in str(unnamed)
+
+    @pytest.mark.asyncio
+    async def test_the_broker_refusal_says_it_settled(self) -> None:
+        with pytest.raises(RequestRefused) as refused:
+            await _broker(_HolderSettledStore()).record(_question(dedupe_key="k"))
+        assert refused.value.code == "duplicate_pending" and refused.value.existing_request_id is None
+        assert "None" not in str(refused.value) and "settled before it could be named" in str(refused.value)

@@ -16,8 +16,9 @@ transaction (``within``); without one the call is made exactly as before, with n
 written before the parameter existed keeps working for every caller that does not ask for one. a store that
 cannot join a transaction refuses a ``conn`` rather than ignoring it.
 
-**one pending request per key.** a request recorded with a ``dedupe_key`` is refused with
-:class:`DuplicatePendingError` while another request with the same key is pending in the tenant.
+**one pending request per key.** a write that would leave a request with a ``dedupe_key`` pending while another
+request with the same key is pending in the tenant is refused with :class:`DuplicatePendingError`: recording one, and
+moving a settled one back to pending (a reopen) alike.
 
 two stores implement it:
 
@@ -85,6 +86,25 @@ class DuplicatePendingError(StaleRequestError):
         super().__init__(what)
 
 
+def duplicate_pending(dedupe_key: str, holder: UUID | None) -> DuplicatePendingError:
+    """
+    the refusal of a write that would leave a second request pending under ``dedupe_key``.
+
+    :param dedupe_key: the key
+    :ptype dedupe_key: str
+    :param holder: the pending request holding it, or ``None`` when it settled before it could be read back
+    :ptype holder: UUID | None
+    :return: the error, naming the holder when there is one
+    :rtype: DuplicatePendingError
+    """
+    held = (
+        f"pending request {holder}"
+        if holder is not None
+        else "a pending request that settled before it could be read back"
+    )
+    return DuplicatePendingError(f"dedupe key {dedupe_key!r} is held by {held}", existing_request_id=holder)
+
+
 class RequestStore(Protocol):
     """the operations the broker needs, each one atomic on its own row.
 
@@ -138,6 +158,8 @@ class RequestStore(Protocol):
         :ptype conn: Any
         :return: the request as stored, with its new version
         :rtype: ConversationRequest
+        :raises DuplicatePendingError: when it leaves the request pending while another pending request holds its
+            ``dedupe_key``
         :raises StaleRequestError: when the stored version moved on
         """
         ...
@@ -366,17 +388,7 @@ class MemoryRequestStore:
         async with self._lock:
             if key in self._requests:
                 raise StaleRequestError(f"request {request.request_id} exists")
-            if request.dedupe_key is not None and request.status is RequestStatus.PENDING:
-                for (customer, _), held in self._requests.items():
-                    if (
-                        customer == request.customer_id
-                        and held.dedupe_key == request.dedupe_key
-                        and held.status is RequestStatus.PENDING
-                    ):
-                        raise DuplicatePendingError(
-                            f"dedupe key {request.dedupe_key!r} is held by pending request {held.request_id}",
-                            existing_request_id=held.request_id,
-                        )
+            self._refuse_a_held_key(request)
             self._requests = with_entry(self._requests, key, request)
             self._answers = with_entry(self._answers, key, ())
             self._deliveries = with_entry(
@@ -414,6 +426,8 @@ class MemoryRequestStore:
         :ptype conn: Any
         :return: the stored request
         :rtype: ConversationRequest
+        :raises DuplicatePendingError: when it leaves the request pending while another pending request holds its
+            ``dedupe_key``
         :raises StaleRequestError: when the stored version moved on
         :raises ValueError: when handed a ``conn``
         """
@@ -423,9 +437,34 @@ class MemoryRequestStore:
             current = self._requests.get(key)
             if current is None or current.version != expected:
                 raise StaleRequestError(f"request {request.request_id} changed")
+            self._refuse_a_held_key(request)
             stored = replace(request, version=next_version(current.version, request.version))
             self._requests = with_entry(self._requests, key, stored)
         return stored
+
+    def _refuse_a_held_key(self, request: ConversationRequest) -> None:
+        """
+        refuse writing ``request`` pending while another request pending in its tenant holds its ``dedupe_key``.
+
+        called under the lock by every write of a whole request, so the rule holds whichever write would break it,
+        as the database's partial unique index holds it for the production tier.
+
+        :param request: the request about to be written
+        :ptype request: ConversationRequest
+        :return: nothing
+        :rtype: None
+        :raises DuplicatePendingError: naming the pending request that holds the key
+        """
+        if request.dedupe_key is None or request.status is not RequestStatus.PENDING:
+            return
+        for (customer, request_id), held in self._requests.items():
+            if (
+                customer == request.customer_id
+                and request_id != request.request_id
+                and held.dedupe_key == request.dedupe_key
+                and held.status is RequestStatus.PENDING
+            ):
+                raise duplicate_pending(request.dedupe_key, held.request_id)
 
     async def add_answer(self, answer: Answer, *, conn: Any = None) -> bool:
         """

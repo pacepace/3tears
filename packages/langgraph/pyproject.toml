@@ -38,9 +38,9 @@ dependencies = [
 # threetears.langgraph.nats_l2: the checkpoint L2 cache over NATS KV. Optional because a saver
 # with no L2, or another L2, never needs a NATS client.
 nats = ["3tears-nats>=0.101.0,<0.102.0"]
-# threetears.langgraph.l3_tables: the checkpoint tables as SQLAlchemy Tables, for a consumer that holds its database
-# to SQLAlchemy metadata. Optional because the saver reads and writes them with SQL and never needs it.
-tables = ["sqlalchemy"]
+# empty: l3_tables needs only SQLAlchemy, which 3tears itself requires. It is kept because metallm's pyproject
+# asks for it, and without it that install would name an extra that does not exist. Nothing needs to ask for it.
+tables = []
 # threetears.langgraph.middleware_written_tool_calls: WrittenToolCallMiddleware reads written tool
 # calls with threetears.models.written_tool_calls. Optional because the saver never needs the model
 # providers' SDKs.

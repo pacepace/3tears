@@ -21,15 +21,15 @@ how the store's guarantees are met here:
   inserts with a plain ``INSERT``: the primary key refuses a second answer from
   the same answerer to the same revision, however close the two. a reopen bumps
   the revision, so the answerer answers again without rewriting the old answer.
-- **one pending request per key.** a request recorded with a ``dedupe_key`` is refused by the partial unique
-  index ``uq_conv_requests_pending_dedupe`` (v004) while another with the same key is pending in the tenant,
-  however close the two; the store reads the pending one back and raises
+- **one pending request per key.** a write that would leave a request with a ``dedupe_key`` pending (recording it,
+  or reopening it) is refused by the partial unique index ``uq_conv_requests_pending_dedupe`` (v004) while another
+  with the same key is pending in the tenant, however close the two; the store reads the pending one back and raises
   :class:`~threetears.conversations.requests.store.DuplicatePendingError` naming it.
 - **joining a caller's transaction.** handed ``conn``, ``insert``, ``replace`` and ``add_answer`` write on it
   through ``save_entity(conn=)``, and ``get`` and ``answers`` read on it, so the caller's transaction sees its
-  own uncommitted request and answer. the two inserts the database may refuse (a duplicate pending key, a
-  second answer) run in a savepoint (a nested ``CallerTransaction``), so the refusal rolls back that insert
-  and leaves the caller's transaction usable.
+  own uncommitted request and answer. the writes the database may refuse (a duplicate pending key, on an insert
+  or on a write that leaves a keyed request pending; a second answer) run in a savepoint (a nested
+  ``CallerTransaction``), so the refusal rolls back that write and leaves the caller's transaction usable.
 - **lists** (a conversation's open requests, due requests, a dead sender's
   claims) read L3 directly and are not cached, as every scan in the family does.
 - **fresh reads.** ``get`` reloads the row from L3: the broker decides on it, and
@@ -61,7 +61,7 @@ from threetears.conversations.requests.model import (
     RequestKind,
     RequestStatus,
 )
-from threetears.conversations.requests.store import DuplicatePendingError, StaleRequestError
+from threetears.conversations.requests.store import DuplicatePendingError, StaleRequestError, duplicate_pending
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.flush import WriteBuffer
 from threetears.core.collections.registry import CollectionRegistry
@@ -665,13 +665,28 @@ class CollectionRequestStore:
                 async with CallerTransaction(conn):
                     await self._write_new(request, deliveries, conn=conn)
         except asyncpg.UniqueViolationError as exc:
-            if not _refused_by(exc, PENDING_DEDUPE_INDEX) or request.dedupe_key is None:
-                raise
-            existing = await self.pending_with_key(request.customer_id, request.dedupe_key, conn=conn)
-            raise DuplicatePendingError(
-                f"dedupe key {request.dedupe_key!r} is held by pending request {existing}",
-                existing_request_id=existing,
-            ) from exc
+            raise await self._held_key(request, exc, conn=conn) from exc
+
+    async def _held_key(
+        self, request: ConversationRequest, exc: asyncpg.UniqueViolationError, *, conn: Any
+    ) -> DuplicatePendingError:
+        """
+        the refusal a write of ``request`` met in ``uq_conv_requests_pending_dedupe``, naming the pending request.
+
+        :param request: the request whose write was refused
+        :ptype request: ConversationRequest
+        :param exc: the violation
+        :ptype exc: asyncpg.UniqueViolationError
+        :param conn: the connection the write was made on (its savepoint rolled back), or ``None`` for the pool
+        :ptype conn: Any
+        :return: the error to raise
+        :rtype: DuplicatePendingError
+        :raises asyncpg.UniqueViolationError: ``exc`` itself, when another index refused the row
+        """
+        if not _refused_by(exc, PENDING_DEDUPE_INDEX) or request.dedupe_key is None:
+            raise exc
+        holder = await self.pending_with_key(request.customer_id, request.dedupe_key, conn=conn)
+        return duplicate_pending(request.dedupe_key, holder)
 
     async def _write_new(self, request: ConversationRequest, deliveries: Sequence[Delivery], *, conn: Any) -> None:
         """
@@ -752,6 +767,9 @@ class CollectionRequestStore:
         """
         compare-and-set one request on ``date_updated``.
 
+        a write that leaves a keyed request pending can be refused by the pending-key index; on ``conn`` it runs in
+        a savepoint, so the refusal rolls back that write alone and leaves the caller's transaction usable.
+
         :param request: the changed request
         :ptype request: ConversationRequest
         :param expected: the version it was read at
@@ -760,9 +778,20 @@ class CollectionRequestStore:
         :ptype conn: Any
         :return: the stored request
         :rtype: ConversationRequest
+        :raises DuplicatePendingError: when it leaves the request pending while another pending request holds its
+            ``dedupe_key``
         :raises StaleRequestError: when the stored version moved on
         """
-        version = await self._fenced_save(self._requests, _request_row(request), expected, conn=conn)
+        row = _request_row(request)
+        keyed = request.dedupe_key is not None and request.status is RequestStatus.PENDING
+        try:
+            if conn is None or not keyed:
+                version = await self._fenced_save(self._requests, row, expected, conn=conn)
+            else:
+                async with CallerTransaction(conn):
+                    version = await self._fenced_save(self._requests, row, expected, conn=conn)
+        except asyncpg.UniqueViolationError as exc:
+            raise await self._held_key(request, exc, conn=conn) from exc
         return replace(request, version=version)
 
     async def add_answer(self, answer: Answer, *, conn: Any = None) -> bool:

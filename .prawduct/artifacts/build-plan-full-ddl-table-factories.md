@@ -31,6 +31,9 @@ develop, and have metallm register the tables from it. A drift-guard filter in m
    `register_acl_tables(metadata)`; parity test.
 3. conversations `conversations_table`; langgraph `checkpoints_table`, `checkpoint_writes_table`; audit
    `audit_events_table`; core `tenant_moves_table`; parity tests.
+   Built instead of core `tenant_moves_table`: `TENANT_MOVES_SCHEMA.to_sqlalchemy_table`, which already says the whole
+   table (no length, CHECK or array a `TableSchema` cannot say), held to the table agent-acl's v007 creates by
+   `test_the_moves_table_declaration_builds_what_v007_builds` in agent-acl's parity test, on Postgres and YugabyteDB.
 4. CHANGELOG under Unreleased.
 
 No commits or pushes without the owner's word.

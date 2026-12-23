@@ -15,12 +15,15 @@ packages (bumped in lock-step).
 transaction's connection and commit or roll back with the caller's own rows; the audit events and the listeners'
 events wait for the commit (`after_commit`), so a rolled-back caller announces nothing. A second answer or a
 duplicate key the database refuses there rolls back a savepoint of its own and leaves the caller's transaction
-usable. A request found overdue is still expired on the store's own connection, and a held call is refused
-`held_in_transaction` (it runs once, and its effects could not roll back with the caller).
+usable. A request found overdue is expired on the caller's transaction too, so the expiry stands only if the caller
+commits (one that rolls back leaves it to `expire_due`), and a held call is refused `held_in_transaction` (it runs
+once, and its effects could not roll back with the caller).
 
 **Added:** `NewRequest.dedupe_key` (and `ConversationRequest.dedupe_key`). While a request with a key is pending in a
 tenant, recording another with the same key is refused `duplicate_pending`, with the pending one in the new
-`RequestRefused.existing_request_id`. The key is freed when the request settles, expires or is withdrawn. A message
+`RequestRefused.existing_request_id`. The key is freed when the request settles, expires or is withdrawn. Reopening a
+settled question (`RequestBroker.reopen`, or `revise` of a settled one) while a newer request holds its key is refused
+`duplicate_pending` the same way, naming the newer one, and changes nothing. A message
 is never pending, so a key on one is refused `dedupe_needs_answer`. `CollectionRequestStore.pending_with_key` finds
 the pending request for a key. The stores raise the new `DuplicatePendingError` (a `StaleRequestError`).
 
@@ -33,7 +36,8 @@ tables gets both on its next migration run and changes nothing else.
 **Consumers:** nothing to change. A store of your own: `RequestStore.insert`, `get`, `replace`, `add_answer` and
 `answers` gained a keyword `conn`, but the broker passes it only when its caller passes `within`; a store without the
 parameter keeps working for every call made without `within`. `MemoryRequestStore` refuses a `conn` with
-`ValueError`: it cannot roll back with a caller.
+`ValueError`: it cannot roll back with a caller. Your `replace` must raise `DuplicatePendingError` when it would leave a
+keyed request pending while another pending request holds the key, as both shipped stores do.
 
 ### enforcement: `index_purposes --write` keeps a generated plan test an index's DDL comment names
 
@@ -62,11 +66,12 @@ use it too).
   `CHECK`; `conversations` declares its lengths, `message_count`'s default, the folder foreign key and both pair
   checks, `folders` its two unique indexes;
 - `checkpoints` and `checkpoint_writes`: `threetears.langgraph.l3_tables.register_checkpoint_tables`;
-- `audit_events`: `threetears.agent.audit.l3_tables.audit_events_table`.
+- `audit_events`: `threetears.agent.audit.l3_tables.audit_events_table`;
+- `threetears_tenant_moves` (core's, created by agent-acl's v007): `TENANT_MOVES_SCHEMA.to_sqlalchemy_table`, now held
+  to v007's table by agent-acl's parity test. It needs no factory of its own: the schema already says the whole table.
 
-The last two take the consumer's `l1_eviction` (no 3tears collection caches their rows), and need the new `tables`
-extra of `3tears-langgraph` / `3tears-agent-audit` (SQLAlchemy). Each declaration is the table after its package's
-held contract step.
+The langgraph and audit factories take the consumer's `l1_eviction` (no 3tears collection caches their rows). Each
+declaration is the table after its package's held contract step.
 
 **Changed:** `conversations` writes a missing `message_count` as the column's default, 0, as the table always did; a
 `folders` read by owner ordered by name is now served by `uq_folders_agent_user_name`, so on YugabyteDB it carries

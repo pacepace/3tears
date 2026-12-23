@@ -34,9 +34,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# threetears.agent.audit.l3_tables: audit_events as a SQLAlchemy Table, for a consumer that holds its database to
-# SQLAlchemy metadata. Optional because the persister writes the table with SQL and never needs it.
-tables = ["sqlalchemy"]
+# empty: l3_tables needs only SQLAlchemy, which 3tears itself requires. It is kept because metallm's pyproject
+# asks for it, and without it that install would name an extra that does not exist. Nothing needs to ask for it.
+tables = []
 
 [project.urls]
 Repository = "https://github.com/pacepace/3tears"

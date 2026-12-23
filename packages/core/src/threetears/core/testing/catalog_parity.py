@@ -19,10 +19,10 @@ consumer's autogenerate reports, and so is one here.
 
 from __future__ import annotations
 
-from uuid_utils import uuid7
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid7
 
 import asyncpg
 import sqlalchemy as sa
