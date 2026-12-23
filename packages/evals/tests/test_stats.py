@@ -24,22 +24,28 @@ from threetears.evals.analysis.stats import (
     UNPAIRED_TEST_NAME,
     _certain_spread_floats,
     _no_spread_p_exact,
+    _sample_std,
     _separation_test_exact,
     _spread_is_certain,
     bounded_mean_interval,
     bounded_separation_p,
+    clustered_standard_error,
     composite_significance,
     difference_interval,
     exact_decimal,
     hedges_j,
     level_difference,
     no_spread_p,
+    paired_case_variance,
     paired_change,
+    pairing_correlation,
+    prediction_powered_mean,
     separation_p,
     SeparationTest,
     separation_test,
     standard_error_of_mean,
     t_critical_two_sided,
+    variance_components,
 )
 
 
@@ -689,17 +695,15 @@ class TestSpreadScreenAgreesWithTheExactRead:
         assert no_spread > 1000, "the samples must reach the no-spread side of the tolerance"
 
     def test_separation_test_reads_what_the_exact_read_reads(self) -> None:
-        """Raising included: the t-test overflows on values near 1e300 on both paths alike."""
+        """Every sample reads, none raises, values near 1e300 included: their squared deviations pass the float range,
+        and the t-test reads them scaled."""
         rng = random.Random(16680)
         fast = 0
         for _ in range(3000):
             a, b, paired = _float_samples(rng)
             value_range = rng.choice((None, (min(*a, *b) - 1.0, max(*a, *b) + 1.0)))
-            exact = _outcome(
-                partial(_separation_test_exact, a, b, paired=paired, value_range=value_range, mixture=False)
-            )
-            screened = _outcome(partial(separation_test, a, b, paired=paired, value_range=value_range))
-            assert screened == exact, (a, b, paired)
+            exact = _separation_test_exact(a, b, paired=paired, value_range=value_range, mixture=False)
+            assert separation_test(a, b, paired=paired, value_range=value_range) == exact, (a, b, paired)
             fast += _certain_spread_floats(a, b, paired=paired) is not None
         assert fast > 500, "the fast path must run often, or this reads only the exact path"
 
@@ -719,6 +723,119 @@ class TestSpreadScreenAgreesWithTheExactRead:
         for paired in (True, False):
             exact = _outcome(partial(_separation_test_exact, a, b, paired=paired, value_range=None, mixture=False))
             assert _outcome(partial(separation_test, a, b, paired=paired)) == exact, paired
+
+
+#: A power of two, so scaling by it is exact and every quantity read on the scaled values is that power times (or
+#: squared) the same quantity read on the plain ones: 2**1000 is about 1e301, where a squared deviation passes 1e308.
+_HUGE = 2.0**1000
+#: The scale at which a variance (about 2**1020) is representable while the sum of a few dozen squares is not.
+_SQUARE_EDGE = 2.0**510
+
+
+def _fraction_std(values: list[float]) -> float:
+    """The sample standard deviation in exact arithmetic, rounded once: the reference the scaled read is held to."""
+    exact = [Fraction(value) for value in values]
+    mean = sum(exact, Fraction(0)) / len(exact)
+    variance = sum(((value - mean) ** 2 for value in exact), Fraction(0)) / (len(exact) - 1)
+    scale = Fraction(2) ** 2000
+    return math.sqrt(float(variance / scale)) * 2.0**1000
+
+
+def _scaled_run(run: list[list[float]], scale: float) -> list[list[float]]:
+    """One run's repeats, each multiplied by ``scale``."""
+    return [[value * scale for value in case] for case in run]
+
+
+class TestSpreadPastTheSquareRange:
+    """Values whose squared deviations pass the float range read as the same quantities do on values in it; a quantity
+    that is itself past the range raises an error naming the values' range; every result in range is unchanged."""
+
+    def test_a_standard_deviation_near_1e300_matches_the_exact_one(self) -> None:
+        rng = random.Random(300)
+        for _ in range(300):
+            n = rng.choice((2, 3, 7, 40))
+            values = [rng.uniform(-1.0, 1.0) * rng.choice((1e300, 1e306, 3e307)) for _ in range(n)]
+            assert _sample_std(values) == pytest.approx(_fraction_std(values), rel=1e-12), values
+
+    def test_an_ordinary_standard_deviation_is_the_plain_formula_bit_for_bit(self) -> None:
+        rng = random.Random(301)
+        for _ in range(3000):
+            n = rng.choice((2, 3, 5, 12, 40))
+            scale = rng.choice((1e-300, 1e-6, 1.0, 37.0, 1e9, 1e150))
+            values = [rng.gauss(rng.uniform(-3.0, 3.0), rng.choice((1e-9, 1.0))) * scale for _ in range(n)]
+            mean = sum(values) / n
+            assert _sample_std(values) == math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1)), values
+
+    def test_the_t_test_reads_huge_values_as_it_reads_them_scaled_down(self) -> None:
+        rng = random.Random(302)
+        for _ in range(200):
+            paired = rng.random() < 0.5
+            a = [rng.gauss(0.0, 1.0) for _ in range(rng.choice((3, 8, 20)))]
+            b = [x + rng.gauss(0.3, 1.0) for x in a] if paired else [rng.gauss(0.3, 2.0) for _ in range(9)]
+            plain = composite_significance(a, b, paired=paired)
+            huge = composite_significance([x * _HUGE for x in a], [y * _HUGE for y in b], paired=paired)
+            assert huge.p_value == pytest.approx(plain.p_value, rel=1e-9)
+            assert huge.hedges_g == pytest.approx(plain.hedges_g, rel=1e-9)
+            assert huge.significant is plain.significant
+
+    def test_every_spread_read_on_huge_values_is_the_plain_one_scaled(self) -> None:
+        rng = random.Random(303)
+        for _ in range(100):
+            values = [rng.gauss(0.0, 1.0) for _ in range(12)]
+            cases = [index // 3 for index in range(12)]
+            other = [value + rng.gauss(0.0, 0.5) for value in values]
+            human = [value + 0.1 if index % 2 else None for index, value in enumerate(values)]
+            huge, huge_other = [v * _HUGE for v in values], [v * _HUGE for v in other]
+            huge_human = [None if v is None else v * _HUGE for v in human]
+
+            sem = standard_error_of_mean(values)
+            assert sem is not None
+            assert standard_error_of_mean(huge) == pytest.approx(sem * _HUGE, rel=1e-12)
+            clustered = clustered_standard_error(values, cases)
+            assert clustered is not None
+            assert clustered_standard_error(huge, cases) == pytest.approx(clustered * _HUGE, rel=1e-12)
+            assert pairing_correlation(huge, huge_other) == pytest.approx(pairing_correlation(values, other), rel=1e-12)
+            powered = prediction_powered_mean(values, cases, human)
+            huge_powered = prediction_powered_mean(huge, cases, huge_human)
+            assert powered is not None and powered.sem is not None
+            assert huge_powered is not None
+            assert huge_powered.sem == pytest.approx(powered.sem * _HUGE, rel=1e-12)
+
+    def test_variance_components_whose_sums_of_squares_overflow_are_the_plain_ones_scaled(self) -> None:
+        rng = random.Random(304)
+        for _ in range(50):
+            runs = [
+                [[level + rng.gauss(0.0, 1.0) for _ in range(5)] for level in [rng.gauss(0.0, 1.0) for _ in range(10)]]
+                for _ in range(2)
+            ]
+            plain = variance_components(runs)
+            huge_runs = [_scaled_run(run, _SQUARE_EDGE) for run in runs]
+            deviations = [v - math.fsum(case) / len(case) for run in huge_runs for case in run for v in case]
+            assert sum(d**2 for d in deviations) == math.inf, "the plain sum of squares must overflow here"
+            huge = variance_components(huge_runs)
+            assert plain is not None and huge is not None
+            squared = _SQUARE_EDGE**2
+            assert huge.within_case == pytest.approx(plain.within_case * squared, rel=1e-12)
+            assert huge.between_case == pytest.approx(plain.between_case * squared, rel=1e-9)
+            assert huge[1:2] + huge[3:] == plain[1:2] + plain[3:]
+            plain_paired = paired_case_variance([(runs[0], runs[1])], plain.within_case)
+            huge_paired = paired_case_variance([(huge_runs[0], huge_runs[1])], huge.within_case)
+            assert plain_paired is not None and huge_paired is not None
+            assert huge_paired[0] == pytest.approx(plain_paired[0] * squared, rel=1e-9)
+            assert huge_paired[1] == plain_paired[1]
+
+    def test_a_quantity_past_the_float_range_names_the_values_range(self) -> None:
+        with pytest.raises(ValueError, match=r"standard deviation of values from -1\.7e\+308 to 1\.7e\+308 is past"):
+            standard_error_of_mean([-1.7e308, 1.7e308])
+        runs = [_scaled_run([[1.0, -1.0, 2.0], [3.0, 0.0, 1.0]], 2.0**600)]
+        with pytest.raises(ValueError, match="within-case variance of values from .* is past the float range"):
+            variance_components(runs)
+
+    def test_values_not_finite_read_as_before(self) -> None:
+        """Untested, as a non-finite value always was: the fallback reads only finite values."""
+        sem = standard_error_of_mean([math.nan, 1.0, 2.0])
+        assert sem is not None and math.isnan(sem)
+        assert composite_significance([math.inf, 1.0, 2.0], [1.0, 2.0, 3.0], paired=False) == (None, None, None)
 
 
 class TestEquivalence:

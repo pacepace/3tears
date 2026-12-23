@@ -77,6 +77,18 @@ stalled slow pool runners, takes 40 s where it took 153 s.
 
 **Consumers:** nothing to change.
 
+### evals: spreads of values near 1e300 are read, not raised
+
+**Fixed:** a standard deviation, the t-test's pooled deviation and standard error, a clustered or prediction-powered
+standard error, a pairing correlation, and `variance_components` / `paired_case_variance` squared deviations past the
+float range on values near 1e300: they raised a bare `OverflowError`, or read infinity, and a pairing correlation
+read 0.0. Where the plain form overflows on finite values, each is now read on deviations divided by the largest one
+and multiplied back; every result the plain form reads is unchanged, bit for bit. A quantity itself past the float
+range (a variance of values near 1e160) raises a `ValueError` naming the values' range. Values that are not finite
+read as before.
+
+**Consumers:** nothing to change.
+
 ### agent-acl: a member's oldest live membership in a group, read by key
 
 **Added:** `GroupMemberCollection.find_live_membership(group_id, member_type, member_id)` returns the member's oldest
