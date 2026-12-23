@@ -12,7 +12,7 @@
 
 **Page one.**
 - Headline: "Use Brisk-S with the few-shot prompt: the cheapest here that holds every cell."
-- No table: there is no control, so no luck figure and no tags. Labels are human-adjudicated, so there is no judge caveat. Confidence is high.
+- No table: the call compares no two configurations, since each is read against its cells' targets, so no luck figure and no tags. Labels are human-adjudicated, so there is no judge caveat. Confidence is high.
 - *Why not the cheapest:* Nano-XS with few-shot gets complex news right 76.7% of the time against a floor of 80%.
 - *Why not the most accurate:* they miss the latency budget.
 - *Watch:* the nearest line isn't the weakest cell. The pick's balanced accuracy is 90.7% against a 90% floor; complex news clears its floor by about 2.9 points. Both are named, the overall first.

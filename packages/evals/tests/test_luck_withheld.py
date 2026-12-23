@@ -15,20 +15,34 @@ from __future__ import annotations
 import pytest
 
 from packages.evals.tests.no_control_support import DEAR, FIRST, no_control_bundle
-from packages.evals.tests.run_facts_support import ASPECT, CASES, CHECK, campaign_over, result_of, run_of
+from packages.evals.tests.run_facts_support import (
+    ASPECT,
+    CASES,
+    CHECK,
+    Trials,
+    aspect_bundle,
+    campaign_over,
+    result_of,
+    run_of,
+)
 from threetears.evals.analysis.analyst.blocks import block_render
 from threetears.evals.analysis.analyst.facts import campaign_overview
 from threetears.evals.analysis.analyst.snapshot import analyst_input
-from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE
+from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, AnalysisContextBundle
+from threetears.evals.analysis.comparison_luck import comparison_luck
 from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.block_spec import block_look
+from threetears.evals.analysis.report.build import build_code_only_report
 from threetears.evals.analysis.report.doc_page.compare import compare_table
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES
-from threetears.evals.analysis.report.luck_words import LUCK_UNKNOWN, LUCK_WITHHELD
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER, LUCK_UNKNOWN, LUCK_WITHHELD, UNDECIDED_NO_LUCK
+from threetears.evals.analysis.report.parts.words import LUCK_WITHHELD_NOTE, NO_LUCK_FOR_ANY
+from threetears.evals.analysis.report.serialize_md import report_markdown
 from threetears.evals.analysis.report_input import Contrast, CostSource, ReportInput
+from threetears.evals.analysis.report_input_build import _cost_parts
 from threetears.evals.kernel.chart_query import ChartQuery
 from threetears.evals.kernel.metrics import MeritAxis
 from threetears.evals.kernel.report_doc import PageCompare
@@ -44,7 +58,7 @@ CHECKED = f"goal_state:{CHECK}"
 EVEN, UNEVEN = (3, 3), (3, 1)
 
 
-def _input(repeats: tuple[int, int], *, merit_axes: tuple[MeritAxis, ...] = ()) -> ReportInput:
+def _trials(repeats: tuple[int, int]) -> Trials:
     """The control on its own calls alone, the candidate on a tool's model and a search besides, in every case."""
     trials = []
     for arm, times in zip((BASE, FAST), repeats, strict=True):
@@ -61,7 +75,11 @@ def _input(repeats: tuple[int, int], *, merit_axes: tuple[MeritAxis, ...] = ()) 
                 ],
             )
         )
-    return analyst_input(campaign_over(trials, merit_axes=merit_axes))
+    return trials
+
+
+def _input(repeats: tuple[int, int], *, merit_axes: tuple[MeritAxis, ...] = ()) -> ReportInput:
+    return analyst_input(campaign_over(_trials(repeats), merit_axes=merit_axes))
 
 
 def _contrast(held: ReportInput, arm: str, measure: str) -> Contrast:
@@ -173,3 +191,65 @@ def test_with_no_control_a_cost_s_parts_are_held_to_the_same_rule(times: int, st
     own = held.cost_sources[ASPECT][DEAR].candidate
     assert (own.luck is not None, own.gap_share is not None) == (stated, stated)
     assert own.luck == contrast.luck, "its own calls are the whole of its cost"
+
+
+def _aspect(repeats: tuple[int, int]) -> AnalysisContextBundle:
+    """The one aspect's evidence, with the arms run ``repeats`` times a case."""
+    return aspect_bundle(_trials(repeats))[1]
+
+
+@pytest.mark.parametrize(("repeats", "withheld"), [(UNEVEN, True), (EVEN, False)])
+def test_a_bundle_stored_before_a_comparison_carried_its_counts_is_held_to_the_same_rule(
+    repeats: tuple[int, int], withheld: bool
+) -> None:
+    """Such a bundle's comparisons carry no ``case_observations``: how many trials each value averages is then the pass
+    rate's own count, and a comparison stored without its values reads the floor contrast's."""
+    aspect = _aspect(repeats)
+    compared = [one for family in aspect.multiple_comparisons.families for one in family.comparisons]
+    assert {one.name for one in compared} == {CHECKED, FLOOR_COST_MEASURE}
+    assert any(floor.case_trials is not None for floor in aspect.floor_contrasts), "the pass rate counts its trials"
+    older = aspect.model_copy(
+        update={
+            "floor_contrasts": [
+                floor.model_copy(update={"case_observations": None}) for floor in aspect.floor_contrasts
+            ]
+        }
+    )
+    for comparison in compared:
+        for stored in (
+            comparison.model_copy(update={"case_observations": None}),
+            comparison.model_copy(update={"case_observations": None, "paired_values": None}),
+        ):
+            assert stored.case_observations is None
+            read = comparison_luck(older, stored)
+            if stored.sample is None and comparison.name == CHECKED:
+                assert read == {}, "a goal check has no floor contrast to read its values from"
+                continue
+            assert (read.get("luck_withheld") == "repeats", "luck" in read) == (withheld, not withheld), stored.name
+
+
+@pytest.mark.parametrize(("repeats", "said"), [(UNEVEN, True), (EVEN, False)])
+def test_code_s_own_page_says_why_a_change_holds_no_luck_figure(repeats: tuple[int, int], said: bool) -> None:
+    page = report_markdown(build_code_only_report(_aspect(repeats), assembled_at="2026-12-23T00:00:00+00:00"))
+    why = LUCK_WITHHELD_NOTE.format(which=NO_LUCK_FOR_ANY)
+
+    assert (why in page) is said
+    assert (LUCK_HEADER in page) is not said, "the column that holds the figure is drawn only where a row has one"
+    assert (UNDECIDED_NO_LUCK in page) is said
+
+
+@pytest.mark.parametrize(
+    ("rigs", "stated"),
+    [([EVEN], True), ([EVEN, EVEN], True), ([EVEN, UNEVEN], False), ([UNEVEN, EVEN], False), ([], True)],
+    ids=["one rig", "two even", "the second uneven", "the first uneven", "counts not recorded"],
+)
+def test_a_cost_read_under_several_rigs_states_no_luck_where_any_rig_withholds_it(
+    rigs: list[tuple[int, int]], stated: bool
+) -> None:
+    control, arm = (row.cost_sources for row in _aspect(EVEN).scoreboard)
+    assert control is not None and arm is not None
+    observations = [([ours] * CASES, [theirs] * CASES) for ours, theirs in rigs]
+
+    parts = _cost_parts(arm, control, observations)
+
+    assert (parts.external.luck is not None, parts.external.gap_share is not None) == (stated, stated)

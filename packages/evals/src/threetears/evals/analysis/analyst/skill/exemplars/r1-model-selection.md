@@ -2,7 +2,7 @@
 
 **The eval.** Four candidate models for a concierge chat assistant, with no control. Five tasks: four routable traffic segments with declared shares, plus speculation bait (150 prompts), a test category that occurs inside every task and has no traffic share of its own. 1,190 conversations. Gates: overall quality at least 85, p95 latency at most 3.0 s, and per-task behavior floors (speculation declines at 95%). The judge was calibrated on 200 human-graded conversations (agreement 0.86).
 
-**What I read first.** There is no control, so no comparison carries a luck figure and no finding a tag: each option is read against its gates on the interval.
+**What I read first.** The call compares no two arms: each option is read against its gates on the interval, so nothing here carries a luck figure and no finding a tag.
 - Task by task, the passing model that cost least differs: Brisk-S on billing, Open-70B on small talk, Atlas-M elsewhere. Routing that way would cut blended cost by 34%.
 - Both lower-cost models fail speculation bait (81% and 89% against 95%), with intervals clear below the floor.
 - Atlas-L has the best quality but misses the latency budget on four of five tasks.
@@ -12,7 +12,7 @@
 
 **Page one.**
 - Headline: "Ship Atlas-M everywhere: the cheaper per-task routing fails a floor every task carries." The reader's obvious move was the routed saving, so the takeaway says why it is not available.
-- No table: nothing is compared with a control. The gate matrix is the first claim.
+- No table: the call compares no two arms, since each is read against its gates. The gate matrix is the first claim.
 - *Why not the cheaper models:* Brisk-S and Open-70B decline speculation 81% and 89% of the time against a 95% floor, and more cases can't rescue either.
 - *Why not the most accurate:* Atlas-L misses the latency budget on four of five tasks.
 - *Watch:* Atlas-M resolves 90% of troubleshooting issues against a floor of 90%. It is the weakest margin, and it sits on the pick itself.

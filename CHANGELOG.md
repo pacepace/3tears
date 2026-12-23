@@ -33,8 +33,10 @@ packages (bumped in lock-step).
 - `threetears.evals.kernel.host.UnsetMeans` and `threetears.evals.schema.EvalBaseModel` are host contract.
 - The statistics certificate holds 34 claims for the luck figure (its rates between identical arms at 12 and 40 cases,
   and its range), 257 in all. Costs are certified at 11% and 1.5%, the levels plus a stated tolerance. Not certified:
-  the rule that withholds the figure on uneven trials, and trials uneven by exactly one and a half times, where the
-  figure read 10% or less about 10.3% to 10.7% of the time on skewed costs.
+  the rule that withholds the figure on uneven trials.
+- The luck figure is withheld where one arm's values are one and a half times as noisy as the other's for being
+  averaged over fewer trials (six a case against four, three against two), as it was only past that: there it read 10%
+  or less about 10.3% to 10.7% of the time on skewed costs.
 
 **Fixed.** `levers_effects` raised on a setting only a candidate states; it reads it as unstated on the control (#1634).
 
@@ -52,6 +54,17 @@ where it read `Cannot tell apart`.
 
 **Fixed.** The likely range of a cost under a billionth of a dollar ran backwards: its step was matched by a fixed amount,
 which took every such cost for none.
+
+An aspect's own page says why a change holds no luck figure where its arms ran different numbers of repeats, in a line
+under the contrasts table. It printed "no luck figure" and gave no reason.
+
+### evals: the statistics certification can check the claims some jobs count
+
+**Added.** `packages/evals/scripts/certify_stats.py --jobs <job>,<job>` runs only the shards of the jobs named
+(`Shard.job`), judges the claims they count as the certificate would, writes no certificate, and exits 1 if one does not
+hold. It is for a change to the runner, the engine or the store, which makes no certificate stale and can still move a
+count: `--jobs engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read` checks every claim counted
+through the product.
 
 ### evals: an estimate says what its launch will do (#1620, #1621, #1622, #1615, #1617, #1413, #1411)
 

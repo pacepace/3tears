@@ -11,7 +11,7 @@
 
 **Page one.**
 - Headline: "Use Brisk-S, low reasoning, one retry: it alone is inside both gates, by a sliver." The thin clearance is the size of the win, so it is in the headline as a size, not as a hedge after it.
-- No table: there is no control. The gate-space scatter is the first claim.
+- No table: the call compares no two configurations, since each is read against the two gates. The gate-space scatter is the first claim.
 - *Why not the near misses:* the same configuration without retry passes 95.3%; high-reasoning Brisk-S passes 98.0% but takes 870 ms.
 - *What a retry buys:* about two points of pass rate for about 5% more cost, on every model.
 - *Watch:* multi-hop questions pass at 95.6%. The gate is overall, so it doesn't bind, but it is where the margin will come from.

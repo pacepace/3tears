@@ -38,6 +38,7 @@ __all__ = [
     "arms_contrast",
     "change_luck",
     "comparison_change",
+    "comparison_withheld",
     "contrast_levels",
     "contrast_luck",
     "contrast_said",
@@ -171,6 +172,17 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
         range=None if ends is None else (float(ends[0]), float(ends[1])),
         cases=contrast.baseline_n_cases if contrast.baseline_n_cases is not None else contrast.n_cases,
     )
+
+
+def comparison_withheld(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> bool:
+    """Whether a comparison's luck is withheld for its arms' uneven repeats, by the reader :func:`comparison_change`
+    reads: a page that prints no figure for it then says why, as it does not for arms never paired.
+
+    :param bundle: The aspect's evidence.
+    :param comparison: One of its comparisons against the control.
+    :return: Whether the figure is withheld.
+    """
+    return comparison_luck(bundle, comparison).get("luck_withheld") is not None
 
 
 def comparison_change(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> ChangeLuck | None:

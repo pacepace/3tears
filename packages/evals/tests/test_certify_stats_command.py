@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import os
 import signal
 import subprocess
@@ -723,3 +724,98 @@ def test_the_tally_refuses_a_missing_count_and_reads_a_present_one_as_it_is() ->
     del results[shard.id][claim.field]
     with pytest.raises(KeyError, match=rf"claim {claim.id} has no count for {shard.id} \({claim.field}\)"):
         cert.tally(results)
+
+
+#: Two jobs a subset check names: one restated, one through the product.
+_JOBS = ("small-cover", "engine-counted")
+
+
+def test_the_jobs_named_choose_their_shards_and_exactly_the_claims_those_count() -> None:
+    """A group's shards all run one job, so no claim is counted half by the shards chosen; the jobs together choose
+    every shard and every claim once, and a name no shard runs is refused rather than choosing nothing."""
+    by_group: dict[str, set[str]] = {}
+    for shard in cert.SHARDS:
+        by_group.setdefault(shard.group, set()).add(shard.job)
+    assert all(len(jobs) == 1 for jobs in by_group.values())
+
+    shards, claims = cert.chosen(_JOBS)
+
+    assert shards and {shard.job for shard in shards} == set(_JOBS)
+    assert [shard.id for shard in shards] == [shard.id for shard in cert.SHARDS if shard.job in _JOBS]
+    assert claims and [claim.id for claim in claims] == [
+        claim.id for claim in cert.CLAIMS if by_group[claim.group] <= set(_JOBS)
+    ]
+    assert len(shards) < len(cert.SHARDS) and len(claims) < len(cert.CLAIMS)
+    every = [cert.chosen([job]) for job in sorted({shard.job for shard in cert.SHARDS})]
+    assert sorted(shard.id for shards, _ in every for shard in shards) == sorted(shard.id for shard in cert.SHARDS)
+    assert sorted(claim.id for _, claims in every for claim in claims) == sorted(claim.id for claim in cert.CLAIMS)
+    with pytest.raises(ValueError, match="no shard runs engine; the jobs are advice, "):
+        cert.chosen(["engine", "small-cover"])
+
+
+def test_a_check_of_some_jobs_sends_only_their_shards_and_writes_no_certificate(
+    command: ModuleType, tmp_path: Path
+) -> None:
+    """``--jobs`` names each chosen shard to the pool by its test's id, reads only those shards' counts back, judges
+    the claims they count, and leaves the certificate alone: it holds every claim counted on one tree."""
+    shards, claims = cert.chosen(_JOBS)
+    answers: dict[str, list[str]] = {}
+    for name, (_, shard_ids) in command.wanted("k", shards).items():
+        answers[name.split("_", 2)[2]] = [command.item_id(shard_id) for shard_id in shard_ids]
+    testament, key_file = _stub(tmp_path, metrics=answers, items=len(shards))
+
+    code, log, stops = _run(
+        command,
+        tmp_path,
+        ["--jobs", ", ".join(_JOBS)],
+        testament=testament,
+        worker=_NEVER_HERE,
+        key_file=key_file,
+        pool_options={"every_s": 0.2},
+    )
+
+    sent = json.loads((tmp_path / "seen.json").read_text())["args"]
+    assert sent[sent.index("--") + 1 :] == [*(command.item_id(shard.id) for shard in shards), "-q"]
+    assert command.SHARD_FILE not in sent
+    assert not (tmp_path / "certificate.json").exists()
+    assert f"{len(shards)} shards of {len(claims)} claims" in log
+    assert f"{len(claims)} of the certificate's {len(cert.CLAIMS)}; it writes no certificate" in log
+    judged = re.findall(r"(?:holds|FAILS)  (\S+): \d+/\d+ ", log)
+    assert judged == [claim.id for claim in claims]
+    assert f"no certificate written, checked {', '.join(_JOBS)}" in log
+    assert code == (1 if "FAILS  " in log else 0) and not stops, log
+
+
+def test_a_check_of_some_jobs_run_here_runs_only_their_shards(command: ModuleType, tmp_path: Path) -> None:
+    shards, claims = cert.chosen(["small-cover"])
+    ran = tmp_path / "ran.txt"
+    counts = json.dumps(dict.fromkeys(cert.FIELDS, 1))
+    worker = (
+        sys.executable,
+        "-c",
+        f"import sys; open({str(ran)!r}, 'a').write(sys.argv[1] + '\\n'); print({counts!r})",
+    )
+    testament, key_file = _stub(tmp_path)
+
+    code, log, _ = _run(
+        command,
+        tmp_path,
+        ["--local", "--workers", "2", "--jobs", "small-cover"],
+        testament=testament,
+        worker=worker,
+        key_file=key_file,
+    )
+
+    assert sorted(ran.read_text().split()) == sorted(shard.id for shard in shards)
+    assert not (tmp_path / "certificate.json").exists() and not (tmp_path / "runs.txt").exists()
+    assert f"of {len(claims)} claims hold" in log and code in (0, 1), log
+
+
+def test_a_job_no_shard_runs_is_refused_before_anything_runs(
+    command: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    testament, key_file = _stub(tmp_path)
+    with pytest.raises(SystemExit) as refused:
+        _run(command, tmp_path, ["--jobs", "product"], testament=testament, worker=_NEVER_HERE, key_file=key_file)
+    assert refused.value.code == 2 and "no shard runs product; the jobs are " in capsys.readouterr().err
+    assert not (tmp_path / "runs.txt").exists()

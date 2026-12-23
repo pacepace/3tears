@@ -1224,3 +1224,11 @@ refuses a client at another temperature (#1659); (5) the devcontainer gets `libz
 `.testament.toml` lines 446-451, now false, is corrected (that comment only); (7) the merged branches are tidied and
 the two branches the advisories named (`fix/reply-arrow-first-build-unmeasured`, `fix/keyset-postgres-page-plan`) are
 decided by this session. Nothing here grants a merge into develop or main, or a tag.
+
+**2026-12-23 (three follow-ups to the luck work, asked in the Discodon session).** That session put seven asks with
+its recommendations; three are this repository's: correct the three exemplar notes of the analyst skill (r1, r2, r3
+give "no control" as the reason for no table), with a new skill digest and an unmeasured `PROMOTIONS.toml` entry;
+withhold the luck figure at exactly one and a half times uneven trials (6 against 4, 3 against 2), a second
+certification; and a subset option in `certify_stats.py` so the product claims can be rerun when runner, engine or
+store files move. The owner: "Yes to all, including flaky test". Landed on `evals/luck-uneven`
+(`build-plan-evals-luck-uneven.md`). Nothing here grants a merge, a pin move or a tag.

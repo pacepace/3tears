@@ -139,9 +139,14 @@ def test_an_approximated_luck_is_never_rarer_than_every_case_falling_one_way() -
     [
         ([6] * 20, [6] * 20, False),
         ([6] * 20, [6] * 18 + [5, 4], False),
-        ([6] * 20, [6] * 18 + [1, 1], False),
-        ([6] * 20, [4] * 20, False),
-        ([4] * 20, [6] * 20, False),
+        ([6] * 20, [6] * 18 + [2, 1], False),
+        ([5] * 20, [4] * 20, False),
+        ([4] * 20, [5] * 20, False),
+        # Exactly one and a half times as noisy is withheld, as anything past it is.
+        ([6] * 20, [6] * 18 + [1, 1], True),
+        ([6] * 20, [4] * 20, True),
+        ([4] * 20, [6] * 20, True),
+        ([3] * 20, [2] * 20, True),
         ([6] * 20, [3] * 20, True),
         ([1] * 20, [6] * 20, True),
         ([6] * 20, [2] * 10 + [6] * 10, True),
