@@ -251,6 +251,24 @@ class JobStatus(EvalBaseModel):
             "job read lost still says why its holder stopped. Empty when there were none."
         ),
     )
+    refusals: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Why a generation's report was refused: each thing found wrong with what its writer submitted, in the words "
+            "of the check that refused it. Not `faults`, which are the job's lease's. Left out when there were none, once "
+            "a report was stored, and for every other kind of job."
+        ),
+    )
+    cancel_requested_at: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "When a cancel of the job was last asked for, in the store's time; left out when none has been since it last "
+            "started. While `state` is `running` it says the job is stopping: the process running it hears the request "
+            "within one lease renewal interval, and a run, launch or sweep then lets its cells in flight finish."
+        ),
+    )
     refusal: JobRefusal | None = Field(
         default=None,
         description=(
@@ -332,6 +350,7 @@ def _sweep_status(sweep: EvalSweep, runs: dict[str, EvalRun]) -> JobStatus:
         # A completed sweep's detail names each arm that measured nothing, which failed alone while the sweep went on.
         detail=detail,
         faults=list(sweep.faults),
+        cancel_requested_at=sweep.cancel_requested_at,
         refusal=sweep.refusal,
     )
 
@@ -407,6 +426,7 @@ def _run_status(run: EvalRun) -> JobStatus:
         run_id=run.id,
         detail=detail if state != "completed" else None,
         faults=list(run.faults),
+        cancel_requested_at=run.cancel_requested_at,
     )
 
 
@@ -433,6 +453,9 @@ def _attempt_status(job_id: str, attempt: EvalAnalysisAttempt) -> JobStatus:
         analysis_id=attempt.analysis_id,
         detail=attempt.lost.cause if attempt.lost is not None else (attempt.error if state != "running" else None),
         faults=list(attempt.faults),
+        # A stored report's attempt may keep refusals its writer went on to mend; they are not why it ended.
+        refusals=list(attempt.refusals) if state != "completed" else [],
+        cancel_requested_at=attempt.cancel_requested_at,
         refusal=attempt.refusal,
     )
 
@@ -482,6 +505,7 @@ def _record_status(
         run_ids=run_ids or [],
         detail=detail if state != "completed" else None,
         faults=list(record.faults),
+        cancel_requested_at=record.cancel_requested_at,
         result=result if state == "completed" else None,
         refusal=record.refusal,
     )
@@ -634,11 +658,15 @@ async def job_cancel(host: OpsHost, job_id: str, scope_id: str, *, reason: str |
     **A first cancel drains, a further one cuts** (:meth:`~threetears.evals.run.jobs.EvalJobManager.cancel_job`): a
     run, or every run of a launch or a sweep, starts no further cell, and the cells it is running finish and are
     recorded, each within its own deadline; a second ``job_cancel``, from this process or another, cuts them, and a
-    take-up runs the cut cells again. A drained run whose cells had all started when the cancel landed completes. Each
-    request is one cancel however it arrives (here, and through the job's lease, which finds the request this wrote on
-    the record). Two cancels count as one, erring toward draining, where they land too close together to be told apart:
-    two of a launch or a sweep before its job has heard the first, or two written from other processes before the
-    holder's lease reads either.
+    take-up runs the cut cells again. A drained run whose cells had all started when the cancel landed completes. Every
+    other job runs no cells and stops on the first cancel, abandoning the call it is making; a further one changes
+    nothing. The status says a cancel was asked (:attr:`JobStatus.cancel_requested_at`).
+
+    Each request is one cancel however it arrives (here, and through the job's lease, which finds the request this wrote
+    on the record). Two cancels count as one, erring toward draining, where they land too close together to be told
+    apart: two of a launch or a sweep before its job has heard the first; two written from other processes before the
+    holder's lease reads either; or two written at one store time, which a request is known by, so a store clock that
+    ticks coarsely (:class:`~threetears.evals.schema.StoreClock`) merges two asked for within one tick.
 
     :param host: The host whose store holds the job's record and whose job manager may run it.
     :param job_id: The id the start returned.

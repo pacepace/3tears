@@ -67,7 +67,7 @@ from threetears.evals.run.authoring import update_template
 from threetears.evals.run.definition_digests import measured_template_digest, template_digest
 from threetears.evals.run.rejudge import judged_template
 from threetears.evals.schema.hashing import identity_json
-from threetears.evals.schema.models import EvalTemplate, GoalStateOutcome, RoleUsage
+from threetears.evals.schema.models import EvalTemplate, GoalStateOutcome, RoleUsage, utc_now_iso
 from threetears.evals.schema.versioning import DURABLE_SCHEMA_MINOR, DURABLE_SCHEMA_VERSION
 from threetears.evals.analysis.style import measure_name_of
 from packages.evals.tests.campaign_support import ASKED_AT, ASSEMBLED_AT, QUESTION
@@ -371,10 +371,10 @@ PINNED: dict[str, str] = {
     # rating's confirmed draft 17.11, the schedule 17.12, its per-measure thresholds 17.13, its bars 17.14, an
     # exploratory campaign's reference arm 17.15, a campaign's arm dispositions 17.16, a design's primary readings
     # 17.17, a template's unit dimensions 17.18, a person's label of a unit 17.19, a blind read's unit 17.20, a judge
-    # case of one unit 17.21.
+    # case of one unit 17.21, a web budget's nomination rule 17.22, a model rating's read and served model 17.23.
     # It is no part of what a run, cell, pool, pairing, analysis or
     # reporter case keys on.
-    "durable version": "17.21",
+    "durable version": "17.23",
     "measured_template_digest": "16e80e0cbd36ae4d39ca180c5f08bcb9d165afaab0e7e014ff42464f11e4f3df",
     "readings": "29f0e8ce68005f27cfc8ff7c76ef3623a174125af4a46b8e587bb7af7d88ebc9",
     "run-0-candidate case_set_fingerprint": "89df90840e5dc430494c9d36ab9ae0dff05c199d54ddf7027f3f339c44bcfe56",
@@ -851,7 +851,10 @@ class TestNamingAStoredTemplateCutsNoRunOff:
         fixture, template, runs = self._stored()
         before = self._readings(fixture, template.id, runs)
 
-        update_template(fixture.host.eval_host, template.id, TOYHOST_SCOPE, {"intent": f"{template.intent} Twice."})
+        # Straight to the store, as a build that edited a run template in place left one: `update_template` refuses it.
+        fixture.host.eval_host.storage.save_template(
+            template.model_copy(update={"intent": f"{template.intent} Twice.", "updated_at": utc_now_iso()})
+        )
 
         after = self._readings(fixture, template.id, runs)
         assert after["updated_at"] > before["updated_at"]

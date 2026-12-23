@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import math
 import operator
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
@@ -64,6 +65,7 @@ from threetears.core.backends.read_bounds import answers_directly, bounded_call,
 from threetears.core.backends.protocol import (
     L3_RAIL_ROW_CAP,
     ArrowWritePlan,
+    Distance,
     L3AnswerCutError,
     L3Page,
     FileLoad,
@@ -72,6 +74,15 @@ from threetears.core.backends.protocol import (
     LoadResult,
     TruncatingStore,
     parse_rowcount,
+)
+from threetears.core.backends.row_filter import (
+    PostgresSpelling,
+    RowFilter,
+    conditions,
+    filters_to_delete,
+    nearest_checked,
+    projected,
+    read_where,
 )
 from threetears.core.declared import whole_read
 from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, emptied_in_turns, stepped
@@ -91,10 +102,11 @@ from threetears.core.ddl.run_markers import record_table_reset, run_markers_inse
 from threetears.core.ddl.tenant_moves import moves_returned, note_moves
 from threetears.core.ddl.session import ConnectionSession
 from threetears.core.keyed._filters import binds_native_arrays
-from threetears.core.keyed.point import read_row
+from threetears.core.keyed.point import read_nearest, read_row
 from threetears.core.keyed.rows import KeyBatch
 from threetears.core.keyed.writes import delete_keyed, update_keyed
-from threetears.interfaces.keyed.filters import Fragment
+from threetears.interfaces.keyed.filters import Fragment, Selected
+from threetears.interfaces.keyed.point import Nearest
 from threetears.core.keyset import read_keyset_pages
 from threetears.core.sql_fragments import as_written, quote_identifier
 
@@ -484,6 +496,27 @@ def _stamped_table(schema: Any) -> bool:
     :rtype: bool
     """
     return _stamps(schema) and not getattr(schema, "versioned", False)
+
+
+#: pgvector's operator for each distance a nearest read orders by
+_NEAREST_OPERATORS: Final[Mapping[str, str]] = MappingProxyType({"cosine": "<=>", "euclidean": "<->"})
+#: the name a nearest read's rows carry one less their distance under, until the store answers the distance itself
+_NEAREST_SIMILARITY: Final = "_tt3_nearness"
+#: the column types asyncpg holds no codec for, read as their text
+_READ_AS_TEXT: Final[frozenset[str]] = frozenset({"vector", "tsvector"})
+
+
+def _as_read(column: Column) -> str | Selected:
+    """a column as a nearest read selects it: by name, or as its text where asyncpg holds no codec for its type.
+
+    :param column: the column
+    :ptype column: Column
+    :return: the column's name, or the expression reading its text under its name
+    :rtype: str | Selected
+    """
+    if column.column_type in _READ_AS_TEXT:
+        return Selected(f"t.{quote_identifier(column.name)}::text", column.name)
+    return column.name
 
 
 def _refuse_versioned_delete(schema: Any, table: str) -> None:
@@ -3628,6 +3661,211 @@ class SqlL3Backend:
                 },
             )
         return [schema_sql.coerce_row(schema, row) for row in rows]
+
+    async def fetch_where(
+        self,
+        table: str,
+        where: RowFilter,
+        *,
+        columns: Sequence[str] | None = None,
+        newest_by: str | None = None,
+        limit: int | None = None,
+        conn: Any = None,
+    ) -> list[dict[str, Any]]:
+        """the rows of ``table`` that ``where`` names, read-coerced
+        (:class:`~threetears.core.backends.protocol.FilteredReadingStore`).
+
+        In key order the read is paged as :meth:`scan` is, by the declared index the filter's equality conditions
+        lead (:meth:`TableSchema.keyset_order`), under the transport's row cap (:attr:`rows_per_statement`). With ``newest_by`` it is one statement, newest first,
+        a row holding no value last.
+
+        :param table: the table; its schema must be registered (:meth:`register_schema`)
+        :ptype table: str
+        :param where: the rows to read
+        :ptype where: RowFilter
+        :param columns: the columns each row answers; every declared column when None
+        :ptype columns: Sequence[str] | None
+        :param newest_by: the column to order by, newest first; key order when None
+        :ptype newest_by: str | None
+        :param limit: the most rows to answer; required with ``newest_by``
+        :ptype limit: int | None
+        :param conn: the caller's connection the read runs on; ``None`` uses the pool
+        :ptype conn: Any
+        :return: the rows, in the order read
+        :rtype: list[dict[str, Any]]
+        :raises ValueError: when the table is not registered, the filter or ``columns`` names what the store does
+            not hold, ``limit`` is under one, or ``newest_by`` is given without a limit or with one past a page
+        """
+        schema = self._schemas.get(table)
+        if schema is None:
+            raise ValueError(f"fetch_where needs the schema of {table!r} registered")
+        cap = self.rows_per_statement
+        return await read_where(
+            self if conn is None else conn,
+            schema,
+            self._schemas.get,
+            where,
+            spelling=PostgresSpelling,
+            columns=columns,
+            newest_by=newest_by,
+            limit=limit,
+            # a page asks one row past its size to see the next page (keyset.py), so it stays under the cap
+            page_size=max((L3_RAIL_ROW_CAP if cap is None else cap) - 1, 1),
+            table=table,
+        )
+
+    async def fetch_nearest(
+        self,
+        table: str,
+        column: str,
+        vector: Sequence[float],
+        where: RowFilter,
+        *,
+        limit: int,
+        distance: Distance = "cosine",
+        columns: Sequence[str] | None = None,
+        conn: Any = None,
+    ) -> list[tuple[dict[str, Any], float]]:
+        """the ``limit`` rows ``where`` names whose ``column`` is nearest ``vector``, each with its distance, nearest
+        first (:class:`~threetears.core.backends.protocol.NearestReadingStore`).
+
+        The read is :func:`~threetears.core.keyed.point.read_nearest`'s: the filter's equality conditions are its
+        pins, the rest its guards, and the order is pgvector's distance alone under the limit, so an
+        approximate-nearest-neighbour index of the column answers it. pgvector answers no distance (NaN) for a row
+        of zeros under cosine; such a row is left out of the rows ranked.
+
+        :param table: the table; its schema must be registered (:meth:`register_schema`)
+        :ptype table: str
+        :param column: the vector column the rows are ranked by
+        :ptype column: str
+        :param vector: the vector the rows are nearest to, as wide as the column
+        :ptype vector: Sequence[float]
+        :param where: the rows to rank; it pins at least one column by a value in ``equals``
+        :ptype where: RowFilter
+        :param limit: the most rows to answer, at least one and at most a page of the transport
+        :ptype limit: int
+        :param distance: ``cosine`` or ``euclidean``
+        :ptype distance: Distance
+        :param columns: the columns each row answers; every declared column when None
+        :ptype columns: Sequence[str] | None
+        :param conn: the caller's connection whose transaction the read binds to; ``None`` uses the pool
+        :ptype conn: Any
+        :return: each row, read-coerced, and its distance from ``vector``
+        :rtype: list[tuple[dict[str, Any], float]]
+        :raises ValueError: when the table is not registered or the read is refused
+            (:func:`~threetears.core.backends.row_filter.nearest_checked`)
+        """
+        schema = self._schemas.get(table)
+        if schema is None:
+            raise ValueError(f"fetch_nearest needs the schema of {table!r} registered")
+        cap = self.rows_per_statement
+        query = nearest_checked(
+            schema,
+            self._schemas.get,
+            column,
+            vector,
+            where,
+            limit=limit,
+            distance=distance,
+            most=max((L3_RAIL_ROW_CAP if cap is None else cap) - 1, 1),
+        )
+        names = projected(schema, columns)
+        pinned = {
+            name: schema_sql.normalize_write_value(schema.column(name), value)
+            for name, value in where.equals.items()
+            if value is not None
+        }
+        rest = PostgresSpelling()
+        written = [f"{rest.name(name)} IS NULL" for name, value in where.equals.items() if value is None]
+        written += conditions(where, schema, self._schemas.get, rest, with_equals=False)
+        written.append(f"{rest.name(column)} IS NOT NULL")
+        if distance == "cosine":
+            # a row of zeros has no cosine distance: left out before the limit, so it never takes a nearer row's place
+            written.append(f"public.vector_norm({rest.name(column)}) > 0")
+        rows = await read_nearest(
+            self if conn is None else conn,
+            table,
+            by=pinned,
+            nearest=Nearest(
+                column,
+                schema_sql.encode_vector(query),
+                operator=_NEAREST_OPERATORS[distance],
+                similarity=_NEAREST_SIMILARITY,
+            ),
+            limit=limit,
+            columns=[_as_read(schema.column(name)) for name in names],
+            where=[Fragment(sql="(" + " AND ".join(written) + ")", params=rest.params)],
+        )
+        near: list[tuple[dict[str, Any], float]] = []
+        for row in rows:
+            # the helper answers one less the distance under the name asked; the distance is that again
+            away = 1.0 - float(row[_NEAREST_SIMILARITY])
+            if not math.isnan(away):
+                near.append((schema_sql.coerce_row(schema, {name: row[name] for name in names}), away))
+        return near
+
+    async def delete_where(self, table: str, where: RowFilter | Sequence[RowFilter], *, conn: Any = None) -> int:
+        """delete every row of ``table`` that ``where`` names; the rows deleted
+        (:class:`~threetears.core.backends.protocol.FilterDeletingStore`).
+
+        A page of the named rows' keys is read and those rows deleted by key, until none is left, so every
+        statement is led by the key and bounded by a page. All of it runs in one transaction: the caller's, or one
+        opened here.
+
+        :param table: the table; its schema must be registered (:meth:`register_schema`)
+        :ptype table: str
+        :param where: the rows to delete: one filter, or several whose rows all go
+        :ptype where: RowFilter | Sequence[RowFilter]
+        :param conn: the caller's connection whose transaction the delete binds to; ``None`` uses one of the store's
+        :ptype conn: Any
+        :return: the rows deleted
+        :rtype: int
+        :raises ValueError: when the table is not registered, a filter is refused, or a filter holds no condition
+        :raises AppendOnlyWriteError: for a versioned or stamped table, which is never deleted from
+        """
+        schema = self._schemas.get(table)
+        if schema is None:
+            raise ValueError(f"delete_where needs the schema of {table!r} registered")
+        _refuse_versioned_delete(schema, table)
+        filters = filters_to_delete(where, schema, self._schemas.get)
+        if not filters:
+            return 0
+        if conn is not None:
+            return await self._delete_named(table, schema, filters, conn)
+        async with self.transaction() as own:
+            return await self._delete_named(table, schema, filters, own)
+
+    async def _delete_named(self, table: str, schema: TableSchema, filters: Sequence[RowFilter], conn: Any) -> int:
+        """delete the rows ``filters`` name on ``conn``: a page of their keys read, those rows deleted by key, again
+        until a filter names none.
+
+        :param table: the table
+        :ptype table: str
+        :param schema: its schema
+        :ptype schema: TableSchema
+        :param filters: the filters, each checked and holding a condition
+        :ptype filters: Sequence[RowFilter]
+        :param conn: the connection whose transaction holds the delete
+        :ptype conn: Any
+        :return: the rows deleted
+        :rtype: int
+        """
+        key = list(schema.pk_columns)
+        cap = self.rows_per_statement
+        page = max((L3_RAIL_ROW_CAP if cap is None else cap) - 1, 1)
+        deleted = 0
+        for one in filters:
+            while True:
+                named = await self.fetch_where(table, one, columns=key, limit=page, conn=conn)
+                if not named:
+                    break
+                keys = [[row[column] for column in key] for row in named]
+                _, _, statements = await self._planned_delete(table, keys, max_rows=page)
+                for sql, args in statements:
+                    deleted += parse_rowcount(await self._execute(sql, *args, conn=conn))
+                if len(named) < page:
+                    break
+        return deleted
 
     async def _update_fenced(
         self,

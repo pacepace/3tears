@@ -7,8 +7,10 @@ family's error at α. Those are properties of a procedure over many draws, so th
 drawing, from a generator whose truth is known, at the sample sizes the engine sees: 2–15 cases and
 1–5 repeats (the engine's default ``k`` is 3; a classifier bank runs 8–20 cases).
 
-Three parts, each usable on its own:
+Four parts, each usable on its own:
 
+- **A seeded stream read in bulk** (:class:`SeededDraws`): a :class:`random.Random`'s own draws, the same floats in the
+  same order, fetched from the generator thousands at a time.
 - **Generators** (:func:`draw_clustered`, :func:`draw_paired_arms`, :func:`draw_binary_paired_arms`,
   :func:`draw_confusion`, :func:`draw_rater_pairs`). Every one takes a :class:`random.Random`, so a
   test owns its seed, and every one documents the truth it was drawn around.
@@ -25,9 +27,11 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Sequence
+import struct
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from statistics import NormalDist
+from typing import Protocol
 
 from threetears.evals.analysis.stats import (
     SIGNIFICANCE_ALPHA,
@@ -47,7 +51,9 @@ from threetears.evals.kernel.metrics import confusion_cell
 __all__ = [
     "TOLERANCE_Z",
     "ClusteredDesign",
+    "Draws",
     "FamilyVerdict",
+    "SeededDraws",
     "at_least",
     "at_most",
     "case_means",
@@ -65,6 +71,89 @@ __all__ = [
     "student_t_two_sided_mass",
     "within",
 ]
+
+# ---------------------------------------------------------------------------------------------------
+# A seeded stream read in bulk
+# ---------------------------------------------------------------------------------------------------
+
+
+class Draws(Protocol):
+    """What a simulation draws from: :class:`random.Random` or :class:`SeededDraws`, the same stream for one seed."""
+
+    def random(self) -> float: ...
+
+    def gauss(self, mu: float = 0.0, sigma: float = 1.0) -> float: ...
+
+
+class SeededDraws:
+    """``random.Random(seed)``'s own stream, read in bulk: :meth:`random` and :meth:`gauss` return exactly the floats
+    that generator's would, in the same order, however the two are interleaved.
+
+    **Why.** On the testament pool every call into the generator is recorded (a read of entropy, which decides whether
+    a result can be cached), and the recording costs about a microsecond a call: a simulation of millions of draws
+    spent more on it than on its own arithmetic. Here the generator is called once per :data:`_BULK` draws.
+
+    **How it stays the same stream.** CPython's ``random()`` is ``(a >> 5) * 2**26 + (b >> 6)`` over ``2**53`` for the
+    generator's next two 32-bit words ``a`` and ``b``, and ``getrandbits(k)`` returns the next ``k / 32`` words with the
+    first least significant; every step of the rebuild is exact in floating point (the sum is below ``2**53``). And
+    ``gauss`` is ``random.gauss``'s Box-Muller, the second value of each pair kept for the next call. Each stream checks
+    both against a fresh ``random.Random(seed)`` when it is made, so an interpreter that draws otherwise fails loudly
+    rather than measuring another stream. Only :meth:`random` and :meth:`gauss` are served: a simulation that asks the
+    generator anything else (``choice``, ``shuffle``) draws from :class:`random.Random` itself.
+    """
+
+    #: Draws fetched from the generator at a time.
+    _BULK = 4096
+
+    def __init__(self, seed: int | str) -> None:
+        self._generator = random.Random(seed)
+        self._values: Iterator[float] = iter(())
+        self._next_normal: float | None = None
+        probe = random.Random(seed)
+        expected = [probe.random() for _ in range(4)]
+        first = self._fetch()
+        if first[:4] != expected:
+            raise RuntimeError(f"this interpreter's generator does not draw as SeededDraws rebuilds it: seed {seed!r}")
+        probe = random.Random(seed)
+        if self._box_muller(first[0], first[1]) != (probe.gauss(), probe.gauss()):
+            raise RuntimeError(f"this interpreter's gauss is not the Box-Muller SeededDraws reads: seed {seed!r}")
+        self._values = iter(first)
+
+    def _fetch(self) -> list[float]:
+        words = struct.unpack(
+            f"<{2 * self._BULK}I", self._generator.getrandbits(64 * self._BULK).to_bytes(8 * self._BULK, "little")
+        )
+        return [
+            ((a >> 5) * 67108864.0 + (b >> 6)) * (1.0 / 9007199254740992.0) for a, b in zip(words[0::2], words[1::2])
+        ]
+
+    @staticmethod
+    def _box_muller(first: float, second: float) -> tuple[float, float]:
+        """``random.gauss``'s pair from two uniforms, in the order it returns them."""
+        x2pi = first * _TWO_PI
+        g2rad = math.sqrt(-2.0 * math.log(1.0 - second))
+        return math.cos(x2pi) * g2rad, math.sin(x2pi) * g2rad
+
+    def random(self) -> float:
+        """The stream's next draw on ``[0, 1)``, as ``random.Random.random``."""
+        value = next(self._values, None)
+        if value is None:
+            self._values = iter(self._fetch())
+            value = next(self._values)
+        return value
+
+    def gauss(self, mu: float = 0.0, sigma: float = 1.0) -> float:
+        """The stream's next normal draw, as ``random.Random.gauss``."""
+        z = self._next_normal
+        self._next_normal = None
+        if z is None:
+            z, self._next_normal = self._box_muller(self.random(), self.random())
+        return mu + z * sigma
+
+
+#: ``random``'s own constant for the Box-Muller angle.
+_TWO_PI = 2.0 * math.pi
+
 
 # ---------------------------------------------------------------------------------------------------
 # Monte-Carlo bounds
@@ -394,6 +483,20 @@ def engine_separation(
     reading p 1; otherwise
     :func:`~threetears.evals.analysis.stats.separation_test`, the t-test where the values have spread."""
     tested = separation_test(a, b, paired=paired, value_range=value_range)
+    return _engine_separation_of(tested, a, b, paired=paired, value_range=value_range, alpha=alpha)
+
+
+def _engine_separation_of(
+    tested: SeparationTest,
+    a: Sequence[float],
+    b: Sequence[float],
+    *,
+    paired: bool,
+    value_range: tuple[float, float] | None,
+    alpha: float,
+) -> SeparationTest:
+    """:func:`engine_separation` given the comparison's :func:`separation_test`, which does not depend on ``alpha``:
+    read once, it serves every level a family reads the comparison at."""
     if (
         value_range is None
         or tuple(value_range) != (0.0, 1.0)
@@ -476,6 +579,10 @@ def family_verdicts(
     tested: list[
         tuple[float | None, float | None, float | None, list[float], list[float], bool, tuple[float, float] | None]
     ] = []
+    # Each comparison's separation test, run once (it does not depend on the level), and what engine_separation makes
+    # of it at α; the family's level reads it again only where the bet's stakes depend on the level.
+    separation_tests: list[SeparationTest] = []
+    separations: list[SeparationTest] = []
     for index, (control, contrast, _) in enumerate(comparisons):
         shared = sorted(set(control) & set(contrast))
         paired = len(shared) >= 2
@@ -483,7 +590,13 @@ def family_verdicts(
         b = [contrast[case] for case in shared] if paired else list(contrast.values())
         delta = sum(b) / len(b) - sum(a) / len(a) if a and b else None
         value_range = value_ranges[index] if value_ranges is not None else None
-        p_raw = engine_separation(a, b, paired=paired, value_range=value_range).p
+        separation_tests.append(separation_test(a, b, paired=paired, value_range=value_range))
+        separations.append(
+            _engine_separation_of(
+                separation_tests[-1], a, b, paired=paired, value_range=value_range, alpha=SIGNIFICANCE_ALPHA
+            )
+        )
+        p_raw = separations[-1].p
         margin = margins[index] if margins is not None else None
         equivalence_p = None
         if paired and margin and p_raw is not None:
@@ -494,7 +607,7 @@ def family_verdicts(
     # A reading on 0 to 1 is read again with its bet's stakes tuned to the level each interval is read at, α/m.
     tested = [
         (
-            engine_separation(a, b, paired=paired, value_range=value_range, alpha=alpha / m).p
+            _engine_separation_of(tested_once, a, b, paired=paired, value_range=value_range, alpha=alpha / m).p
             if p_raw is not None
             else None,
             equivalence_p,
@@ -504,15 +617,16 @@ def family_verdicts(
             paired,
             value_range,
         )
-        for p_raw, equivalence_p, delta, a, b, paired, value_range in tested
+        for (p_raw, equivalence_p, delta, a, b, paired, value_range), tested_once in zip(
+            tested, separation_tests, strict=True
+        )
     ]
     raw = [p for p_raw, equivalence_p, *_ in tested for p in (p_raw, equivalence_p) if p is not None]
     adjusted = iter(holm_adjust(raw, max_true=m) if raw else [])
     verdicts = []
-    for (p_raw, equivalence_p, delta, a, b, paired, value_range), (_, _, higher_is_better) in zip(
-        tested, comparisons, strict=True
+    for (p_raw, equivalence_p, delta, a, b, paired, value_range), (_, _, higher_is_better), separation in zip(
+        tested, comparisons, separations, strict=True
     ):
-        separation = engine_separation(a, b, paired=paired, value_range=value_range)
         if p_raw is None:
             # No spread on a reading with no range is not separated (no test of the mean ran); else untested.
             verdicts.append(FamilyVerdict(None, None, "not_separated" if separation.refusal else "untested"))

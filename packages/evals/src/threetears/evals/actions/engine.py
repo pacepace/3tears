@@ -29,7 +29,7 @@ from threetears.evals.actions.blind_reads import blind_read_actions
 from threetears.evals.actions.label_queue import label_queue_actions
 from threetears.evals.actions.claim_reads import claim_read_actions
 from threetears.evals.actions.catalogue import Action, ActionCatalogue, Caller, ConformanceStage
-from threetears.evals.actions.params import AnalysisId, CampaignId, Limit, Offset
+from threetears.evals.actions.params import AnalysisId, CampaignId, Limit, NullIsAValue, Offset, PageCursor
 from threetears.evals.actions.report_writing import campaign_report_writer
 from threetears.evals.kernel.analyst_gap import GapDigest
 from threetears.evals.kernel.list_pages import LIST_PAGE_SIZE
@@ -199,6 +199,7 @@ from threetears.evals.schema.models import (
 )
 from threetears.evals.schema import Segment
 from threetears.evals.kernel.claims.cuts import cut_of
+from threetears.evals.kernel.template_content import measured_template_digest, template_as_graded
 from threetears.evals.ops.jobs import AdmittedJob, start_job
 from threetears.evals.run.ceilings import CeilingRaisedError, refuse_raised_ceiling
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
@@ -238,9 +239,6 @@ JobId = Annotated[
 ]
 RunStatus = Annotated[EvalRunStatus | None, Field(description="List only runs with this stored status.")]
 IncludeArchived = Annotated[bool, Field(description="List archived records too; they are left out by default.")]
-PageCursor = Annotated[
-    str | None, Field(description="The next of the page before, to read the page after it; unset reads the first page.")
-]
 Archived = Annotated[bool, Field(description="The state to set: true retires the record, false restores it.")]
 Reason = Annotated[str | None, Field(description="Why, recorded on a cancelled run.")]
 Confirm = Annotated[str, Field(description="Must echo the id of what is destroyed, exactly.")]
@@ -586,7 +584,9 @@ class CampaignUpdateParams(EvalBaseModel):
     arm_short_names: Annotated[dict[str, str | None] | None, CampaignChanges.model_fields["arm_short_names"]] = None
     campaign_arms: Annotated[list[dict[str, Any]] | None, CampaignChanges.model_fields["arms"]] = None
     exploratory: Annotated[bool, CampaignChanges.model_fields["exploratory"]] = False
-    control_from_run_id: Annotated[str | None, CampaignChanges.model_fields["control_from_run_id"]] = None
+    control_from_run_id: Annotated[str | None, CampaignChanges.model_fields["control_from_run_id"], NullIsAValue()] = (
+        None
+    )
 
 
 class CampaignRunsParams(EvalBaseModel):
@@ -1099,6 +1099,8 @@ class ResultRegradeParams(EvalBaseModel):
             "fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd), and every criterion the cell "
             "lost under today's definition, with what it lost and the loss (claims_lost), graded again under the same "
             "definition; each with its web step priced on the web checks the cell stored, since it searches nothing. "
+            "`current` reads the criterion from the run's own template revision, so a change that landed as a later "
+            "revision is never applied. "
             "Reading today's fingerprints and prices makes no model "
             "call; grading them again spends, and is applied through result_regrade_claims under a "
             "max_regrade_cost_usd cap."
@@ -2216,7 +2218,13 @@ def _lost_under_an_earlier_definition(eval_host: EvalHost, run_id: str, scope_id
         update={"id": str(uuid.uuid7()), "claim_criteria": [*template.claim_criteria, _REGRADE_CRITERION]}
     )
     storage.save_template(copied)
-    copy = run.model_copy(update={"id": str(uuid.uuid7()), "template_id": copied.id})
+    copy = run.model_copy(
+        update={
+            "id": str(uuid.uuid7()),
+            "template_id": copied.id,
+            "template_digest": measured_template_digest(template_as_graded(copied, run.refused_goal_checks)),
+        }
+    )
     storage.save_eval_run(copy)
     evidence = ClaimEvidence(
         segmentation="conformance", segments=(Segment(text="The reading room opened in 1921.", unit=0),), documents=()

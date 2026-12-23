@@ -104,6 +104,7 @@ from threetears.evals.schema.blind_read import (
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.reading_states import Maker, SampleKind, StateOf
 from threetears.evals.schema.models import (
+    BLIND_READ_SOURCE,
     SCALES,
     CalibrationRating,
     ClaimEvidence,
@@ -751,7 +752,8 @@ def _ratings_of(read: BlindRead) -> list[tuple[CalibrationRating | UnitRating, B
                 # The durable rating knows two kinds, and a model's answer is never the person's. That this agent's
                 # rating is a blind read's model reviewer's is held beside it (BlindClose.reviewed), not in its name.
                 "rater_kind": "person" if person else "agent",
-                "source": f"blind_read:{read.id}" if person else None,
+                "source": f"{BLIND_READ_SOURCE}{read.id}",
+                "served_model": answer.reviewer_served_model,
                 "collected_by": (answer.collected_by or answer.rater) if person else None,
                 "scale": scale,
                 "score": verdict.score,
@@ -764,6 +766,17 @@ def _ratings_of(read: BlindRead) -> list[tuple[CalibrationRating | UnitRating, B
             rating = CalibrationRating(**given) if output.unit is None else UnitRating(unit=output.unit, **given)
             ratings[rating.id] = (rating, answer)
     return list(ratings.values())
+
+
+def blind_ratings(read: BlindRead) -> list[CalibrationRating | UnitRating]:
+    """The ratings ``read``'s answers are closed as, read off the read alone: what a close writes, so what a closed
+    read's store should hold.
+
+    :param read: The read, with its answers.
+    :return: One rating per verdict given, each rater's last on an output and criterion.
+    :raises ValueError: An answer the read does not ask.
+    """
+    return [rating for rating, _ in _ratings_of(read)]
 
 
 def shares_family(reviewer: str, judge_model: str | None) -> bool:
@@ -1458,6 +1471,7 @@ __all__ = [
     "BlindAgreementReading",
     "BlindClose",
     "agreed_pairs",
+    "blind_ratings",
     "blind_sheet",
     "blind_sitting",
     "check_answer",

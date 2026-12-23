@@ -15,11 +15,13 @@ from pydantic import Field
 from threetears.evals.actions import eval_catalogue, standard_tools
 from threetears.evals.kernel import ProviderRefusedError, StorageError
 from threetears.evals.kernel.campaign import EvalAnalysisAttempt
+from threetears.evals.ops.jobs import analysis_job_id
 from threetears.evals.run import EvalActionJob
 from threetears.evals.run.job_work import action_job_work
 from threetears.evals.run.job_work import start_job_work
 from threetears.evals.schema import JobRefusal
 from threetears.evals.schema.base import EvalBaseModel
+from packages.evals.tests.factories import make_analysis_attempt
 from packages.evals.tests.ops_support import CALLER, TOYHOST_SCOPE, generate, ops_fixture, OpsFixture, settled
 from packages.evals.tests.off_loop import off_loop
 
@@ -89,3 +91,28 @@ async def test_a_generation_its_provider_refused_keeps_the_refusal_on_its_attemp
     stored, _ = off_loop(fixture.host.eval_host.storage.load_job_record, EvalAnalysisAttempt, attempt_id, TOYHOST_SCOPE)
     assert stored is not None and stored.refusal == status.refusal
     assert "acct-123" not in (stored.error or ""), "the provider's payload stays withheld from the record"
+
+
+async def test_a_refused_report_s_poll_lists_why_it_was_refused() -> None:
+    """The report's faults were stored on its attempt and read by no action, so a poll said only that there were some."""
+    fixture = off_loop(ops_fixture)
+    refusals = ["pivots[0] names no arm of the campaign", "the summary quotes no figure"]
+    attempt = make_analysis_attempt(
+        scope_id=TOYHOST_SCOPE,
+        campaign_id=fixture.campaign.id,
+        outcome="refused",
+        analysis_id=None,
+        error="the report writer ended refused: the submission still had faults after the round's 3 bounces",
+        refusals=refusals,
+    )
+    off_loop(fixture.host.eval_host.storage.save_job_record, attempt.to_dict(), if_match=None, create_only=True)
+
+    evals, _admin = eval_catalogue().mount_all(standard_tools())
+    job_id = analysis_job_id(fixture.campaign.id, attempt.id)
+    polled = await evals.call({"action": "job_poll", "job_id": job_id}, host=fixture.host, caller=CALLER)
+
+    assert polled.structured is not None and polled.structured["refusals"] == refusals
+    assert polled.structured["faults"] == [], "a fault is the lease's; what the report was refused for is not one"
+    assert [line for line in polled.text.splitlines() if line.startswith("refused: ")] == [
+        f"refused: {why}" for why in refusals
+    ]

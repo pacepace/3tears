@@ -113,6 +113,30 @@ async def test_record_set_to_one_records_the_file_again_live(tmp_path: Path, mon
     assert dice.calls == 6 and replay.summary.measures[0].mean == again.summary.measures[0].mean
 
 
+async def test_record_set_to_missing_serves_what_is_held_and_records_only_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dice = Dice()
+    path = tmp_path / "rolls.jsonl"
+    world = World(tools=[dice.roll], recording=path)
+    await Eval(CASES[:2], world(adds_a_roll), [total], k=1).run(store=":memory:")
+    held = path.read_bytes()
+
+    refused = (await Eval(CASES, world(adds_a_roll), [total], k=1).run(store=":memory:")).summary
+    assert refused.status == "failed" and "RECORD=missing" in refused.errors[-1]
+    assert dice.calls == 2 and path.read_bytes() == held
+
+    monkeypatch.setenv("RECORD", "missing")
+    filled = (await Eval(CASES, world(adds_a_roll), [total], k=1).run(store=":memory:")).summary
+    assert (filled.status, filled.n_scored) == ("completed", 3)
+    assert dice.calls == 3, "only the third case's roll was made"
+    assert path.read_bytes().startswith(held) and len(path.read_text(encoding="utf-8").splitlines()) == 3
+
+    monkeypatch.delenv("RECORD")
+    replay = (await Eval(CASES, world(adds_a_roll), [total], k=1).run(store=":memory:")).summary
+    assert dice.calls == 3 and replay.measures[0].mean == filled.measures[0].mean
+
+
 async def test_an_ask_the_recording_does_not_hold_on_one_case_fails_the_run_naming_the_call_and_stays_offline(
     tmp_path: Path,
 ) -> None:

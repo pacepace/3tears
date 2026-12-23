@@ -75,7 +75,13 @@ triage_eval = Eval("emails.jsonl", runner=triage, grader=["category", "urgent", 
 - **A function is a grader.** `escalates` fails only an email a person must see that the triage left alone. That
   rule is asymmetric, which a field name cannot say. Its name names the reading and its docstring describes it.
 - **Reserved keys.** A case's `id` names it, its `stratum` (here `plain` or `lookalike`) splits every reading in the
-  report, and neither is handed to the runner.
+  report, and its `world` is where its world starts ([rung 4a](#rung-4a-an-agent-graded-on-the-world-it-leaves)). None of the
+  three reaches the runner or a grader: they say what the case is, never what the product is asked. If your function
+  needs one, copy its value into the case under another key.
+- **An answer that is not there.** A graded field no answer carries is refused, naming what the answers do carry. Where
+  only functions grade and every answer is `None`, the first line says so: check the runner for a missing `return`.
+- **A slow cell.** Each cell (one case, once, answered and graded) may take 600 seconds. `cell_timeout_s=` on the `Eval`
+  sets another limit for every arm, for a runner that is a long agent run.
 
 What it printed:
 
@@ -381,7 +387,9 @@ Where its runs are kept in a store that outlives the run (a file, or a host's), 
   it recorded counts, and running it again (with the cap raised) runs only what it never recorded, a case's missing
   arms and repeats as well as the cases it never reached, and the comparison finishes. Interrupt it once (Ctrl+C) and
   it starts no further case, lets the cells in flight finish, and keeps them; interrupt it again to stop at once, and
-  the cells it cut run again next time, which the print counts.
+  the cells it cut run again next time, which the print counts. Either way it is filed before the process ends. If it
+  could not be, stderr says `the comparison was not filed`, and the next run may run cells you have already seen.
+- **What may change.** `cell_timeout_s=` is no part of the comparison: running it again under another limit continues it.
 - **Why a stop keeps the error.** The order the cases are read in is fixed before any answer: each run's new cases are
   shuffled once and appended. Each run plays its cases one at a time in that order, every arm and repeat of a case
   together, and the bet reads the longest run of cases from the start of the order that are complete on every arm and

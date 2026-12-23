@@ -45,7 +45,8 @@ and in the bundle: a cut cell drawn again can lean the bet where a slow answer i
 In a terminal the second interrupt arrives as ``KeyboardInterrupt``, raised wherever the loop's thread is: in the
 comparison's own task, where it cuts as a second cancel does and is raised itself once the comparison is filed; or in
 the loop's wait or another task, whence it leaves the loop and ``asyncio.run`` cancels every task, which cuts, and the
-comparison is filed before that interrupt is reported.
+comparison is filed before that interrupt is reported. One that lands once every cell has run, while the judge's
+examples are graded, ends that grading and files the comparison too.
 
 Anything else starts a NEW comparison, which runs every case and says so in one sentence naming what changed
 (:func:`new_comparison_sentence`). A comparison continued says so too (:func:`continued_sentence`), and says how to start

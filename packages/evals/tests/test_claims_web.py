@@ -17,6 +17,7 @@ both hold is read once. The text is invented: a reading room's almanac.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from dataclasses import dataclass, field
 from functools import partial
@@ -36,6 +37,7 @@ from threetears.evals.kernel.candidate_kind import (
     CellSpanWindow,
     VariantConfig,
 )
+from threetears.evals.kernel.capped_completion import prompt_token_bound
 from threetears.evals.kernel.cassettes import CellCassettes
 from threetears.evals.kernel.claims.grading import (
     claim_payload_bytes,
@@ -46,9 +48,16 @@ from threetears.evals.kernel.claims.grading import (
 )
 from threetears.evals.kernel.claims.readings import claim_readings
 from threetears.evals.kernel.claims.extraction import ExtractedClaim
-from threetears.evals.kernel.claims.verification import WebGraded
+from threetears.evals.kernel.claims.verification import WebGraded, truth_verdict
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
-from threetears.evals.kernel.claims.web import StoredCheck, WebCheck, WebChecker, stored_checks, web_order
+from threetears.evals.kernel.claims.web import (
+    StoredCheck,
+    WebCheck,
+    WebChecker,
+    stored_checks,
+    web_definition,
+    web_order,
+)
 from threetears.evals.kernel.scoring import claim_cuts, claim_definitions, claims_mixed, pass_hat_k_cell
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.kernel.host import ReplayMiss
@@ -73,6 +82,7 @@ from threetears.evals.run.witnessed import WitnessedJudging, record_witnessed_ce
 from threetears.evals.schema.completion import BoundCompletionClient, CompletionClient, CompletionProtocolDefect
 from threetears.evals.schema.job_lease import JobLease
 from threetears.evals.schema import (
+    QUERY_UNIT,
     TEXT_MAP_PIECES,
     ClaimUnitWeb,
     Segment,
@@ -84,6 +94,7 @@ from threetears.evals.schema import (
 from threetears.evals.schema.models import (
     CLAIM_TRACE_BYTES,
     ClaimCall,
+    ClaimCitation,
     ClaimCriterion,
     ClaimEvidence,
     ClaimGrade,
@@ -211,18 +222,21 @@ class _FakeWebJudge:
 
     ``"hang"`` never answers; ``"cut"`` answers cut short at the output cap; ``"defective"`` answers with its
     ``sent_settings`` the wrong type, the host's protocol defect. ``reply_usd`` prices one schema's replies otherwise
-    than the rest. Records each call's schema name and the prompt it was sent.
+    than the rest. ``usd_per_token`` prices each call by the tokens its prompt could be, as the shipped client does,
+    and bills it that: a tokenizer that reads the prompt as the bound allows. Records each call's schema name and the prompt it was sent.
     """
 
     script: dict[str, list[Any]] = field(default_factory=dict)
     usd_per_call: float | None = None
+    usd_per_token: float | None = None
     reply_usd: dict[str, float] = field(default_factory=dict)
     model_name: str = _JUDGE
     asked: list[str] = field(default_factory=list)
     prompts: list[str] = field(default_factory=list)
 
     def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
-        del system, user, response_format
+        if self.usd_per_token is not None:
+            return self.usd_per_token * prompt_token_bound(system, user, response_format)
         return self.usd_per_call
 
     async def generate(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> _Reply:
@@ -236,6 +250,8 @@ class _FakeWebJudge:
         if isinstance(answer, BaseException):
             raise answer
         cost = self.reply_usd.get(name, _Reply.cost_usd)
+        if self.usd_per_token is not None:
+            cost = self.usd_per_token * prompt_token_bound(system, user, response_format)
         if answer == "cut":
             return _Reply(content='{"outcome": "tr', stop_reason="max_tokens", cost_usd=cost)
         if answer == "defective":
@@ -503,6 +519,14 @@ async def test_searches_are_billed_to_the_judge_role_in_a_row_of_their_own_per_q
     assert not [row for row in result.usage if row.role == "external"], "a search is judging, never production spend"
     (calls,) = [row for row in result.usage if row.role == "judge" and row.provider is None]
     assert calls.call_count == 4
+
+
+async def test_a_host_counts_a_ports_searches_by_the_unit_the_schema_names() -> None:
+    result, _ = await _cell(_FakeWebJudge(), _FakeWebSearch())
+
+    searched = [row for row in result.usage if row.role == "judge" and row.provider_unit == QUERY_UNIT]
+    assert [(row.provider, row.provider_units) for row in searched] == [(_PORT, 1)]
+    assert QUERY_UNIT == "query", "stored rows name it, so a rename leaves every search already counted behind"
 
 
 async def test_a_cache_hit_beside_a_live_search_at_a_rate_of_nothing_is_a_call_of_no_query_unit() -> None:
@@ -791,6 +815,45 @@ async def test_recording_a_query_the_file_holds_answers_from_the_file(tmp_path: 
     assert first.searched and not again.searched and not later.searched, "only the live answer searched"
 
 
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85"], ids=["line", "paragraph", "next-line"])
+async def test_a_page_whose_text_holds_a_unicode_line_separator_replays_as_it_was_recorded(
+    tmp_path: Path, separator: str
+) -> None:
+    page = dataclasses.replace(_PAGE, text=f"before{separator}after")
+    recording = tmp_path / "search.jsonl"
+    await RecordedWebSearch.record(_FakeWebSearch(pages=(page,)), recording).search("q")
+
+    assert (await RecordedWebSearch.replay(recording).search("q")).pages == (page,)
+
+
+async def test_two_searches_of_one_query_at_once_are_both_answered_what_the_replay_serves(tmp_path: Path) -> None:
+    """Both miss the recording and both search live, and the engine answers them differently."""
+    both_asked = asyncio.Barrier(2)
+
+    @dataclass
+    class _FakeMovingWeb(_FakeWebSearch):
+        """A live search whose results change between two calls, which overlap."""
+
+        async def search(self, query: str) -> WebSearchResult:
+            self.queries.append(query)
+            nth = len(self.queries)
+            await both_asked.wait()
+            return WebSearchResult(pages=(dataclasses.replace(_PAGE, text=f"answer {nth}"),), usd=0.01 * nth)
+
+    live = _FakeMovingWeb()
+    recording = tmp_path / "search.jsonl"
+    recorder = RecordedWebSearch.record(live, recording)
+
+    async with asyncio.timeout(10):
+        answers = await asyncio.gather(recorder.search("q"), recorder.search("q"))
+    served = await RecordedWebSearch.replay(recording).search("q")
+
+    assert live.queries == ["q", "q"], "the control: both were sent"
+    assert [answer.pages for answer in answers] == [served.pages, served.pages]
+    assert sorted(answer.usd or 0.0 for answer in answers) == [0.01, 0.02], "each search says what it cost itself"
+    assert all(answer.searched and not answer.replayed for answer in answers), "each sent a search"
+
+
 async def test_a_recording_run_that_repeats_a_query_never_marks_its_own_grades_replayed(tmp_path: Path) -> None:
     # Two claims whose checks write the same search: the second is answered from the recording this run just made.
     listing = _listing(_listed(0, _FIRST), _listed(1, _SECOND))
@@ -826,10 +889,16 @@ async def test_a_criterion_with_a_web_budget_and_no_port_is_refused_before_any_c
 
 
 async def _run(
-    port: Any, *, rates: ExternalRateTable | None, cap_usd: float | None, judge: _FakeWebJudge | None = None
+    port: Any,
+    *,
+    rates: ExternalRateTable | None,
+    cap_usd: float | None,
+    judge: _FakeWebJudge | None = None,
+    template: EvalTemplate | None = None,
+    evidence: ClaimEvidence = _EVIDENCE,
 ) -> Any:
     judge = judge or _FakeWebJudge()
-    template = _template()
+    template = template or _template()
     host = toyhost_host()
     case = EvalTestCase(template_id=template.id, scope_id="u")
     run = make_eval_run(
@@ -837,7 +906,7 @@ async def _run(
     )
     off_loop(host.storage.save_eval_run, run)
     cap = EvalRunCostCap(run.id, cap_usd, enabled=True) if cap_usd is not None else None
-    kind = _FakeWebKind()
+    kind = _FakeWebKind(evidence)
     try:
         await execute_run(
             host,
@@ -1444,6 +1513,29 @@ async def test_a_cell_lost_beside_cells_regraded_over_stored_searches_does_not_s
     assert claim_definitions([lost]) == {_CRITERION: frozenset({today})}, "alone it reads the definition it records"
 
 
+async def test_a_web_step_lost_under_todays_definition_is_reported_lost_as_the_web_with_its_own_loss() -> None:
+    """The next re-grade takes a criterion again whose web step alone an earlier one lost: the report names the web
+    step and what lost it, never the criterion or its ground step, and never calls it redefined."""
+    again = _FakeWebJudge(script={"claim_web_verdict": [ConnectionError("the provider is unavailable"), _verdict()]})
+    host, earlier, _, _, today = await _checked_earlier(again)
+    await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+    lost = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    lost_trace = off_loop(host.storage.load_eval_trace, earlier.id, "u")
+    assert lost is not None and lost_trace is not None
+    assert lost.claim_failures == {} and lost.claim_tallies[_CRITERION].web_loss == "provider_error"
+    (claim,) = lost_trace.claim_grades[_CRITERION].claims
+    assert (claim.web, claim.web_cut) == ("lost", False), "a step that failed is no cut"
+
+    report = await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+
+    assert report.claims_redefined == []
+    assert [(line.criterion, line.fingerprint, line.lost, line.loss) for line in report.claims_lost] == [
+        (_CRITERION, today, "web", "provider_error")
+    ]
+    graded = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert graded is not None and graded.claim_tallies[_CRITERION].web_loss is None, "graded again by the same route"
+
+
 async def test_a_claim_todays_grade_nominates_with_no_stored_check_reads_unchecked_and_is_counted_as_skipped() -> None:
     both = json.dumps(
         {
@@ -1730,6 +1822,50 @@ _WIDE = WebBudget(
 
 #: A page that states the first claim, then runs on past the wide budget's window.
 _LONG_PAGE = WebPage(url=_PAGE.url, title="", text=_PAGE.text + " " + "The reading room opens at nine. " * 7000)
+
+
+@pytest.mark.parametrize(
+    ("character", "asked", "checked"),
+    [
+        # Four bytes a character, the width a page's text is priced at before any page is fetched.
+        pytest.param("\N{GRINNING FACE}", 2, 1, id="four-bytes-fits"),
+        # Three bytes as written, and 33 once a tokenizer normalises it.
+        pytest.param("\N{ARABIC LIGATURE SALLALLAHOU ALAYHE WASALLAM}", 1, 0, id="wider-stops-at-the-hold"),
+    ],
+)
+async def test_a_page_wider_than_four_bytes_a_character_stops_the_web_step_at_its_hold_as_a_budget_does(
+    character: str, asked: int, checked: int
+) -> None:
+    # The page's first reading will not parse, so it is asked again: within the hold at the width it was priced at, and
+    # past it where the text is wider.
+    judge = _FakeWebJudge(script={**_MIXED, "claim_web_verdict": ["not json", _verdict()]}, usd_per_token=1e-6)
+    budget = _WIDE.model_copy(update={"page_chars": 31_000, "window_chars": 31_000})
+    criterion = _criterion(web=budget, repairs=RepairBudget(rounds=1, max_items_per_cell=1))
+    page = WebPage(url=_PAGE.url, title=_PAGE.title, text=_PAGE.text + " " + character * 30_000)
+    evidence = ClaimEvidence(segmentation="sentences-v1", segments=_SEGMENTS, documents=(_BINDING,))
+
+    judge, (result,) = await _run(
+        _FakeWebSearch(pages=(page,), usd_per_query=0.0),
+        rates=None,
+        cap_usd=1000.0,
+        judge=judge,
+        template=_template(criterion),
+        evidence=evidence,
+    )
+
+    assert judge.asked.count("claim_web_verdict") == asked, "a call the hold has no room for is never sent"
+    tally = result.claim_tallies[_CRITERION]
+    assert result.claim_failures == {} and tally.web_loss is None, "a budget's stop, no loss"
+    (counts,) = tally.by_judge
+    assert (counts.web_checked, counts.web_skipped) == (checked, 1 - checked)
+    assert (counts.claims, counts.unverifiable, counts.true_ungrounded) == (2, 1 - checked, checked), (
+        "the verdict case evidence gave the other claim stands"
+    )
+    held = criterion_ceiling(
+        criterion, evidence, key=None, client=cast(CompletionClient, _FakeWebJudge(usd_per_token=1e-6)), query_usd=0.0
+    )
+    billed = sum(row.cost_usd or 0.0 for row in result.usage if row.role == "judge")
+    assert held is not None and billed <= held, "nothing is spent past the hold"
 
 
 def _filled(chars: int) -> ClaimEvidence:
@@ -2171,7 +2307,7 @@ async def _recheck(
         cast(CompletionClient, judge), budget=budget, repairs=RepairBudget(rounds=2, max_items_per_cell=4)
     )
     web = await checker.recheck(
-        claims, list(range(len(claims))), stored, ledger=RoleUsageLedger(role="judge"), calls_before=0
+        claims, dict.fromkeys(range(len(claims)), "judge"), stored, ledger=RoleUsageLedger(role="judge"), calls_before=0
     )
     return web, judge
 
@@ -2422,7 +2558,7 @@ async def test_a_cap_stopping_the_web_step_partway_leaves_the_checks_it_made_spr
     )
 
     web = await checker.check(
-        claims, list(range(6)), search=capped, ledger=RoleUsageLedger(role="judge"), calls_before=0
+        claims, dict.fromkeys(range(6), "judge"), search=capped, ledger=RoleUsageLedger(role="judge"), calls_before=0
     )
 
     assert web.loss is None, "a budget's stop is no loss"
@@ -2430,6 +2566,37 @@ async def test_a_cap_stopping_the_web_step_partway_leaves_the_checks_it_made_spr
     assert len(made) == 2 and len({claims[p].unit for p in made}) == 2, "one check in each of two units"
     assert list(web.made[:2]) == sorted(made, key=web.made.index), "made in the spread order"
     assert {web.outcomes[p].outcome for p in range(6) if p not in made} == {"skipped_cap"}
+
+
+async def test_a_web_step_failing_partway_loses_only_the_budgeted_claims_and_leaves_the_rest_past_its_budget() -> None:
+    """Three units of two doubted claims each and room for three checks, the port failing the second search: the one
+    check made stands, the two budgeted claims it had not decided read lost, and the three past the budget, which it
+    would never have reached, read skipped, as they would had it not failed."""
+    port = _FakeWebSearch()
+
+    async def failing(query: str) -> WebSearchResult:
+        if len(port.queries) == 1:
+            raise ClaimGradingFailed("the search port failed", loss="port_error")
+        return await port.search(query)
+
+    claims = _spread_claims((0, 0, 1, 1, 2, 2))
+    checker = WebChecker(
+        cast(CompletionClient, _FakeWebJudge()),
+        budget=_WEB.model_copy(update={"max_checked_per_cell": 3}),
+        repairs=RepairBudget(rounds=1, max_items_per_cell=2),
+    )
+
+    web = await checker.check(
+        claims, dict.fromkeys(range(6), "judge"), search=failing, ledger=RoleUsageLedger(role="judge"), calls_before=0
+    )
+
+    assert web.loss == "port_error"
+    made, budgeted = [record.claim for record in web.records], list(web.made)
+    assert len(made) == 1 and len(budgeted) == 3 and made[0] == budgeted[0]
+    assert {position: web.outcomes[position].outcome for position in budgeted[1:]} == dict.fromkeys(
+        budgeted[1:], "lost"
+    )
+    assert {web.outcomes[position].outcome for position in range(6) if position not in budgeted} == {"skipped_cap"}
 
 
 def test_a_step_dropping_checks_for_the_trace_drops_its_last_made_and_stores_the_rest_in_claim_order() -> None:
@@ -2459,3 +2626,365 @@ def test_a_step_dropping_checks_for_the_trace_drops_its_last_made_and_stores_the
     assert (outcomes[1], outcomes[4], outcomes[0], outcomes[3]) == ("lost", "lost", "false", "false")
     assert loss == "evidence_over_cap" and failure is not None and "claims [1, 4]" in failure
     assert built[0][0] == [0, 1, 2, 3, 4], "every grade built stores its checks in claim order"
+
+
+# =============================================================================
+# A criterion that opts in to nominating every claim no case evidence cites (WebBudget.nominate "uncited")
+# =============================================================================
+
+#: The web budget that nominates every claim no case evidence cites, the judge's doubt or not.
+_UNCITED = _WEB.model_copy(update={"nominate": "uncited"})
+
+#: Pinned from the tree before ``WebBudget.nominate`` existed (93eb2ea0b), never recomputed: the default criterion's
+#: fingerprint, and its web step's definition. A criterion that does not opt in grades under exactly these.
+_FINGERPRINT_BEFORE_NOMINATE = "f05d92d9fe395488a3c8927a5149119112a4a6005f44e0a0305fa7eea6402408"
+_WEB_DEFINITION_BEFORE_NOMINATE = "01d5bc6b773324c5bc17de7dc65e25a61fd721bef7ead97a41ba6fdf786cdaa3"
+
+#: The opted-in criterion's web step's definition, pinned from the build that added the opt-in: the budget with
+#: ``nominate`` ``uncited`` and the order's second tier. A change to either moves it.
+_WEB_DEFINITION_UNCITED = "7b8c7c255a101bd08801b28832a995891d5124afdb11315eaae1f503d0e41f7e"
+
+
+def _doubts(*claims: tuple[int, bool]) -> str:
+    """One truth reply citing nothing for each claim, doubting those marked True."""
+    return json.dumps({"claims": [{"claim": claim, "citations": [], "suspect": doubt} for claim, doubt in claims]})
+
+
+def _fingerprint(criterion: ClaimCriterion) -> str:
+    return criterion_fingerprint(criterion, *criterion_steps(criterion, cast(CompletionClient, _FakeWebJudge())))
+
+
+def test_a_criterion_that_does_not_opt_in_keeps_the_fingerprint_it_had_and_one_that_does_takes_its_own() -> None:
+    default = _criterion()
+    assert "nominate" not in default.model_dump(mode="json")["web"], "left out of the document at its default"
+    assert _fingerprint(default) == _FINGERPRINT_BEFORE_NOMINATE
+    assert web_definition(_WEB, default.repairs, default.guidance) == _WEB_DEFINITION_BEFORE_NOMINATE
+    assert _fingerprint(_criterion(web=_WEB.model_copy(update={"nominate": "doubted"}))) == _FINGERPRINT_BEFORE_NOMINATE
+    opted = _criterion(web=_UNCITED)
+    assert _fingerprint(opted) != _FINGERPRINT_BEFORE_NOMINATE, "its cells never pool with the default's"
+    # Pinned when the opt-in was built: its definition states the two-tier order as well as the budget's field.
+    assert web_definition(_UNCITED, opted.repairs, opted.guidance) == _WEB_DEFINITION_UNCITED
+    judge = cast(CompletionClient, _FakeWebJudge())
+    assert criterion_steps(opted, judge)[1].definition != criterion_steps(default, judge)[1].definition, (
+        "its verifier asks every claim citing nothing again, so a key fact can decide it before the web does"
+    )
+
+
+def test_opting_in_reserves_the_same_worst_case_for_a_cell() -> None:
+    """The web step's prompts say nothing of who nominated a claim, and the cap bounds the checks either way."""
+    judge = cast(CompletionClient, _FakeWebJudge(usd_per_call=1.0))
+    default = criterion_ceiling(_criterion(), _EVIDENCE, key=None, client=judge, query_usd=0.5)
+    opted = criterion_ceiling(_criterion(web=_UNCITED), _EVIDENCE, key=None, client=judge, query_usd=0.5)
+    assert default is not None and opted == default
+
+
+@pytest.mark.parametrize("web", ["default", "uncited"])
+async def test_an_uncited_claim_the_judge_does_not_doubt_is_searched_only_where_the_criterion_opts_in(web: str) -> None:
+    judge = _FakeWebJudge(script={"claim_truth": [_truth(0, suspect=False)]})
+    port = _FakeWebSearch()
+    template = _template(_criterion(web=_UNCITED if web == "uncited" else _WEB))
+
+    result, trace = await _cell(judge, port, template=template)
+
+    (claim,) = trace.claim_grades[_CRITERION].claims
+    (counts,) = result.claim_tallies[_CRITERION].by_judge
+    if web == "default":
+        assert (claim.verdict, claim.graded_against, claim.nominated_by, claim.web) == (
+            "unverifiable",
+            None,
+            None,
+            "none",
+        )
+        assert port.queries == [] and counts.web_checked == 0
+    else:
+        assert (claim.verdict, claim.graded_against, claim.nominated_by, claim.web) == (
+            "true_ungrounded",
+            "web",
+            "criterion",
+            "checked",
+        )
+        assert not claim.suspect and port.queries == ["Lantern Almanac first printed"]
+        assert (counts.true_ungrounded, counts.web_checked) == (1, 1), "counted as a doubted claim's check is"
+
+
+@pytest.mark.parametrize("stance", ["supports", "contradicts"])
+async def test_a_claim_case_evidence_cites_is_never_searched_when_the_criterion_opts_in(stance: str) -> None:
+    case = EvidenceDocument(id="catalogue", provenance="case", title="Catalogue", text=_FIRST)
+    evidence = ClaimEvidence(segmentation="sentences-v1", segments=_SEGMENTS, documents=(case,))
+    cited = {"ids": ["S1.1"], "stance": stance, "subject": "The Lantern Almanac", "value": "1921"}
+    judge = _FakeWebJudge(script={"claim_truth": [_truth(0, suspect=False, cited=[cited])]})
+    port = _FakeWebSearch()
+
+    _, trace = await _cell(judge, port, template=_template(_criterion(web=_UNCITED)), evidence=evidence)
+
+    (claim,) = trace.claim_grades[_CRITERION].claims
+    assert claim.graded_against == "case" and claim.web == "none" and claim.nominated_by is None
+    assert port.queries == [] and "claim_web_queries" not in judge.asked, "the web never overrules case evidence"
+
+
+#: Three units of two claims: the judge doubts one claim in each of the first two units (1 and 3), and none in the last.
+_TIERED = [_doubts((0, False), (1, True)), _doubts((2, False), (3, True)), _doubts((4, False), (5, False))]
+
+
+async def test_the_claims_the_judge_doubts_take_the_cap_first_and_the_criterions_come_after_them() -> None:
+    template = _template(_criterion(web=_UNCITED.model_copy(update={"max_checked_per_cell": 2})))
+
+    _, trace = await _cell(
+        _spread_judge(_TIERED), _FakeWebSearch(), template=template, evidence=_spread_evidence((0, 0, 1, 1, 2, 2))
+    )
+
+    grade = trace.claim_grades[_CRITERION]
+    assert [claim.nominated_by for claim in grade.claims] == ["criterion", "judge"] * 2 + ["criterion"] * 2
+    assert [p for p, claim in enumerate(grade.claims) if claim.web == "checked"] == [1, 3], "doubted first"
+    assert {claim.web for claim in grade.claims if claim.nominated_by == "criterion"} == {"skipped_cap"}
+
+
+async def test_the_criterions_nominations_go_first_to_the_units_the_doubted_checks_reached_least() -> None:
+    """Room for four: the two doubted claims, then unit 2, which no doubted check reached, then one more."""
+    template = _template(_criterion(web=_UNCITED.model_copy(update={"max_checked_per_cell": 4})))
+
+    result, trace = await _cell(
+        _spread_judge(_TIERED), _FakeWebSearch(), template=template, evidence=_spread_evidence((0, 0, 1, 1, 2, 2))
+    )
+
+    grade = trace.claim_grades[_CRITERION]
+    checked = {p for p, claim in enumerate(grade.claims) if claim.web == "checked"}
+    assert len(checked) == 4 and {1, 3, 4} <= checked, "unit 2's first claim before a second check of units 0 or 1"
+    assert [(entry.unit, entry.nominated) for entry in result.claim_tallies[_CRITERION].web_units] == [
+        (0, 2),
+        (1, 2),
+        (2, 2),
+    ], "every nominated claim is counted, whoever nominated it"
+
+
+async def test_a_criterion_that_does_not_opt_in_checks_only_the_doubted_claims_of_the_same_cell() -> None:
+    template = _template(_criterion(web=_WEB.model_copy(update={"max_checked_per_cell": 4})))
+
+    _, trace = await _cell(
+        _spread_judge(_TIERED), _FakeWebSearch(), template=template, evidence=_spread_evidence((0, 0, 1, 1, 2, 2))
+    )
+
+    grade = trace.claim_grades[_CRITERION]
+    assert [p for p, claim in enumerate(grade.claims) if claim.web == "checked"] == [1, 3]
+    assert [claim.nominated_by for claim in grade.claims] == [None, "judge"] * 2 + [None] * 2
+
+
+def test_the_second_tier_is_spread_with_the_first_counted_as_its_units_turns() -> None:
+    claims = _spread_claims((0, 0, 1, 1, 2, 2))
+
+    order = web_order(claims, [1, 3], later=[0, 2, 4, 5])
+
+    assert sorted(order[:2]) == [1, 3] and order[2] == 4 and sorted(order) == list(range(6))
+    assert web_order(claims, [1, 3]) == order[:2], "the first tier is spread as it was alone"
+
+
+def test_a_web_outcome_for_a_claim_neither_rule_nominates_is_refused() -> None:
+    cited = (ClaimCitation(ref="S1", stance="supports"),)
+    with pytest.raises(ValueError, match="nobody nominated"):
+        truth_verdict((), suspect=False, web="true")
+    with pytest.raises(ValueError, match="nobody nominated"):
+        truth_verdict(cited, suspect=False, web="true", nominate="uncited")
+    with pytest.raises(ValueError, match="nobody nominated"):
+        truth_verdict(cited, suspect=True, web="false", nominate="uncited")
+    assert truth_verdict((), suspect=True, web="true", nominate="uncited").nominated_by == "judge"
+    assert truth_verdict((), suspect=False, nominate="uncited").nominated_by == "criterion"
+
+
+async def test_a_criterions_nominations_under_a_budget_that_nominates_only_doubted_claims_are_refused() -> None:
+    checker = WebChecker(cast(CompletionClient, _FakeWebJudge()), budget=_WEB, repairs=_criterion().repairs)
+    with pytest.raises(ValueError, match="only claims the judge doubts"):
+        await checker.check(
+            _spread_claims((0, 0, 1, 1, 2, 2)),
+            {0: "criterion", 1: "judge"},
+            search=_FakeWebSearch().search,
+            ledger=RoleUsageLedger(role="judge"),
+            calls_before=0,
+        )
+
+
+@pytest.mark.parametrize("criterions", [0, 1])
+async def test_a_regrade_over_stored_checks_reads_the_judges_nominations_before_the_criterions(criterions: int) -> None:
+    """Two claims in two units, each with a stored check, and room for one: whichever the judge nominated is read."""
+    checker = WebChecker(
+        cast(CompletionClient, _FakeWebJudge()),
+        budget=_UNCITED.model_copy(update={"max_checked_per_cell": 1}),
+        repairs=_criterion().repairs,
+    )
+
+    web = await checker.recheck(
+        [_extracted(0, _FIRST), _extracted(1, _SECOND)],
+        {criterions: "criterion", 1 - criterions: "judge"},
+        [_stored(0, _FIRST), _stored(1, _SECOND)],
+        ledger=RoleUsageLedger(role="judge"),
+        calls_before=0,
+    )
+
+    assert web.outcomes[criterions] == WebGraded("skipped_cap")
+    assert [record.claim for record in web.records] == [1 - criterions]
+
+
+async def test_a_finished_lost_step_checks_the_judges_lost_nominations_before_the_criterions() -> None:
+    """Claim 0 undoubted, claims 1 and 2 doubted, no units, room for two. The first grade checked claim 1, then the
+    port failed claim 2's search, leaving 2 lost and 0, past the budget, skipped; finished with room for one more,
+    claim 2 is checked, never claim 0, though it comes first in claim order."""
+    first = _FakeWebJudge(
+        script={
+            **_THREE,
+            "claim_truth": [_doubts((0, False), (1, True), (2, True))],
+            "claim_web_queries": [_queries("first"), _queries("second")],
+        }
+    )
+    again = _FakeWebJudge(script={"claim_web_queries": [_queries("again")]})
+    host, result = await _stored_web_cell(
+        first,
+        again,
+        _FailingSearch(failing=frozenset({"second"})),
+        template=_template(_criterion(web=_UNCITED)),
+        evidence=_UNITLESS,
+    )
+    assert result.claim_tallies[_CRITERION].web_loss == "port_error"
+    stored = off_loop(host.storage.load_eval_trace, result.id, "u")
+    assert stored is not None
+    assert [claim.web for claim in stored.claim_grades[_CRITERION].claims] == ["skipped_cap", "checked", "lost"]
+    first_readings = claim_readings(_CRITERION, result.claim_tallies[_CRITERION], grounded=False)
+    assert (
+        first_readings[f"{_CRITERION}_undetermined_lost"],
+        first_readings[f"{_CRITERION}_undetermined_skipped"],
+    ) == (
+        1.0,
+        1.0,
+    ), "the budgeted claim the failure struck is lost; the one past the budget is skipped"
+    assert [entry.web_skipped_criterion for entry in result.claim_tallies[_CRITERION].by_judge] == [1], (
+        "the skipped claim is the criterion's nomination, counted apart for the caveat"
+    )
+    port = _FakeWebSearch()
+
+    rejudged = await rejudge_result(host, result.id, "u", web_search=port)
+
+    assert port.queries == ["again"] and rejudged.claim_failures == {}
+    finished = off_loop(host.storage.load_eval_trace, result.id, "u")
+    assert finished is not None
+    grade = finished.claim_grades[_CRITERION]
+    assert [(claim.nominated_by, claim.web) for claim in grade.claims] == [
+        ("criterion", "skipped_cap"),
+        ("judge", "checked"),
+        ("judge", "checked"),
+    ]
+    assert grade.web_loss is None and grade.claims[2].verdict == "true_ungrounded"
+
+
+async def test_a_regrade_of_an_opted_in_cell_over_its_cap_reads_the_doubted_claims_stored_check_first() -> None:
+    """No units, room for one, a stored check of each claim: the judge doubts claim 1 and not claim 0, so a re-grade
+    over the stored checks reads claim 1's, though claim order alone would reach claim 0 first."""
+    judge = _FakeWebJudge(
+        script={
+            "claim_listing": [_listing(_listed(0, _FIRST), _listed(1, _SECOND))],
+            "claim_truth": [_doubts((0, False), (1, True))],
+        }
+    )
+
+    graded = await grading_module.grade_criterion(
+        _criterion(web=_UNCITED.model_copy(update={"max_checked_per_cell": 1})),
+        _UNITLESS,
+        key=None,
+        client=cast(CompletionClient, judge),
+        graded={},
+        derivation=None,
+        cut=None,
+        stored_web=[_stored(0, _FIRST), _stored(1, _SECOND)],
+    )
+
+    claims = graded.grade.claims
+    assert [(claim.nominated_by, claim.web) for claim in claims] == [("criterion", "skipped_cap"), ("judge", "checked")]
+    assert [record.claim for record in graded.grade.web] == [1] and "claim_web_queries" not in judge.asked
+
+
+#: Three claims in no unit, the first doubted, so under ``uncited`` the judge nominates one and the criterion two.
+_ONE_DOUBTED = {
+    "claim_listing": [_listing(_listed(0, _FIRST), _listed(1, _SECOND), _listed(2, _FIRST))],
+    "claim_truth": [_doubts((0, True), (1, False), (2, False))],
+}
+
+
+@pytest.mark.parametrize("stop", ["cost_cap", "hold_exceeded"])
+async def test_a_criterions_nomination_the_cap_cut_is_counted_apart_from_one_past_the_cells_budget(stop: str) -> None:
+    """Room for two checks and the third past it: the judge's claim is checked, and the cap refuses the next search. The
+    criterion's claim it struck was within the budget, so a resume reaches it, and it is stored as cut and left for the
+    caveat to count; the one past the budget a rerun skips again."""
+
+    async def search(query: str) -> WebSearchResult:
+        if query == "second":
+            raise ClaimGradingFailed("the cap refused the search", loss=cast(Any, stop))
+        return WebSearchResult(pages=(_PAGE,), usd=0.0)
+
+    judge = _FakeWebJudge(
+        script={**_ONE_DOUBTED, "claim_web_queries": [_queries("first"), _queries("second")]},
+    )
+    graded = await grading_module.grade_criterion(
+        _criterion(web=_UNCITED),
+        _UNITLESS,
+        key=None,
+        client=cast(CompletionClient, judge),
+        graded={},
+        derivation=None,
+        cut=None,
+        search=search,
+    )
+
+    assert [(claim.nominated_by, claim.web, claim.web_cut) for claim in graded.grade.claims] == [
+        ("judge", "checked", False),
+        ("criterion", "skipped_cap", True),
+        ("criterion", "skipped_cap", False),
+    ]
+    (counts,) = graded.tally.by_judge
+    assert (counts.web_checked, counts.web_skipped, counts.web_skipped_criterion) == (1, 2, 1)
+    assert graded.grade.web_loss is None
+
+
+async def test_a_run_whose_cost_cap_cuts_an_uncited_claim_stores_it_as_cut() -> None:
+    """Through the run's own cap, as the default criterion's is: the call writing the searches is refused."""
+    judge = _FakeWebJudge(script={"claim_truth": [_truth(0, suspect=False)]})
+    judge, (result,) = await _run(
+        _FakeWebSearch(usd_per_query=0.0),
+        rates=None,
+        cap_usd=0.003,
+        judge=judge,
+        template=_template(_criterion(web=_UNCITED)),
+    )
+
+    assert judge.asked == ["claim_listing", "claim_truth"]
+    (counts,) = result.claim_tallies[_CRITERION].by_judge
+    assert (counts.web_skipped, counts.web_skipped_criterion) == (1, 0)
+
+
+async def test_a_deadline_before_the_web_step_cuts_the_claims_within_the_budget_and_no_other() -> None:
+    """What a cell keeps when its deadline strikes in the web step: the judge's claim and the first of the criterion's
+    were within the budget of two, so they are cut; the last was past it."""
+    kept: list[Any] = []
+
+    async def search(query: str) -> WebSearchResult:
+        raise AssertionError(f"the deadline struck before the search {query!r}")
+
+    judge = _FakeWebJudge(script={**_ONE_DOUBTED, "claim_web_queries": ["hang"]})
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.2):
+            await grading_module.grade_criterion(
+                _criterion(web=_UNCITED),
+                _UNITLESS,
+                key=None,
+                client=cast(CompletionClient, judge),
+                graded={},
+                derivation=None,
+                cut=None,
+                truth_kept=kept.append,
+                search=search,
+            )
+
+    claims = kept[-1].grade.claims
+    assert [(claim.web, claim.web_cut) for claim in claims] == [
+        ("skipped_cap", True),
+        ("skipped_cap", True),
+        ("skipped_cap", False),
+    ]
+    (counts,) = kept[-1].tally.by_judge
+    assert (counts.web_skipped, counts.web_skipped_criterion) == (3, 1)

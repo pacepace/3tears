@@ -103,12 +103,13 @@ from packages.evals.tests.null_newcomers import (
     watched,
 )
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.simulation_support import Draws, SeededDraws
 
 #: The pass rate's range, which the per-case shares and their differences are read on.
 _RATE = (0.0, 1.0)
 
 
-def _pair(rng: random.Random, k: int, control: float, arm: float) -> tuple[float, float]:
+def _pair(rng: Draws, k: int, control: float, arm: float) -> tuple[float, float]:
     """One case's pass share on each arm: ``k`` trials each, every trial passing at its arm's rate."""
     return (
         sum(rng.random() < control for _ in range(k)) / k,
@@ -216,7 +217,7 @@ def test_the_mixture_reads_paired_and_for_no_declared_count() -> None:
 # --- error under re-reads --------------------------------------------------------------------------------------------
 
 
-def _reread_until_separated(rng: random.Random, k: int, rate: float, arms: int) -> bool:
+def _reread_until_separated(rng: Draws, k: int, rate: float, arms: int) -> bool:
     """One newcomer under the null (every arm passing at ``rate``): launch 20 cases, read every arm against the
     control, and while nothing separates add cases and read again, at most five reads in all. Each add is sized from
     the reading: ten cases, plus up to ninety more the closer the smallest p came to α. Several arms are read under
@@ -251,7 +252,7 @@ def test_re_reading_as_cases_are_added_separates_under_the_null_at_most_alpha(
     cases, so they separate more often than an even weighting did under the null, still within α: the count is read
     at 5,000 so its bound clears α. The counts are pinned to two either side, so a change to the bet that moves them is
     seen; the bound is the claim."""
-    rng = random.Random(f"rereadable-null-{k}-{rate}-{arms}")
+    rng = SeededDraws(f"rereadable-null-{k}-{rate}-{arms}")
     replicates = 5000
     separated = sum(_reread_until_separated(rng, k, rate, arms) for _ in range(replicates))
     bounds = exact_rate_interval(separated, replicates)
@@ -267,7 +268,7 @@ def test_a_single_read_gives_up_some_power_against_the_reading_it_replaces() -> 
     mixture separates on 805 (40.3%), where the reading it replaces (the paired t test's p below α and the bounded
     test's 95% interval, fixed for those 60 cases, excluding zero) separates on 872 (43.6%). That is the price of
     reading again freely: three and a half points of power at this alternative, held to no more than fifteen."""
-    rng = random.Random("rereadable-power")
+    rng = SeededDraws("rereadable-power")
     mixture = one_shot = 0
     replicates = 2000
     for _ in range(replicates):

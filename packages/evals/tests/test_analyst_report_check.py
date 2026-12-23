@@ -569,7 +569,15 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when an estimate came to carry the launch's spend mode and what its kind disclosed (#1618):
 #: launch_estimate's help page lists ``spend_mode`` and ``notices`` among what it returns. Diffed against the text served
 #: before: nothing else moved.
-_EVALS_BYTES = "538f6e57a849d0df313966208d23a451391b5f50a3c1a6a8d5125a13527b9334"
+#: The evals tool moved again when blind_reads_list came to page (#1233) and a closed blind read's line to name the
+#: ratings it lacks (#1234): blind_reads_list's help gains ``cursor`` and ``limit``, a paging line and ``next`` in what it
+#: returns, blind_read_get's gains a sentence, and each action returning a read's line lists ``ratings_stored`` and
+#: ``ratings_missing``; and when result_regrade's ``claims_definition`` came to say it reads the run's own template
+#: revision (#1627; its help page and the input schema); and when a job's status came to say why a report was refused
+#: and when a cancel was asked (``refusals``, ``cancel_requested_at``, in what each action returning one lists; #1633,
+#: #1274); and when the input schema came to say ``control_from_run_id`` accepts null (#1256). Diffed against the text
+#: served before: nothing else moved.
+_EVALS_BYTES = "1917a5a7ad63bd88c62dc92b2c8aed05caf211798a6ed1d7069e8756d5cc1051"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

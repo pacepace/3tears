@@ -744,6 +744,10 @@ class RunStore(JobStore, Protocol):
         """See :meth:`EvalStorage.set_eval_run_archived`."""
         ...
 
+    def clear_eval_run_results_priced(self, run_id: str, scope_id: str, /) -> bool:
+        """See :meth:`EvalStorage.clear_eval_run_results_priced`."""
+        ...
+
     def query_non_terminal_eval_runs(self, scope_id: str, /) -> NonTerminalRunScan:
         """See :meth:`EvalStorage.query_non_terminal_eval_runs`."""
         ...
@@ -1590,7 +1594,7 @@ class EvalStorage:
     # EvalCampaign — the analysis hub
     # =========================================================================
 
-    def save_campaign(self, campaign: EvalCampaign) -> None:
+    def save_campaign(self, campaign: EvalCampaign, *, if_match: str | None = None) -> None:
         """Persist a campaign in the scope it names, once the document it writes is shown to read back.
 
         Every scope's campaign listing reads every campaign, so one campaign that could not be read back would
@@ -1598,8 +1602,11 @@ class EvalStorage:
         instance can hold what its stored read refuses; the write is held to the stored read before it is made.
 
         :param campaign: The campaign.
+        :param if_match: The etag the campaign was loaded with (:meth:`load_campaign_with_etag`): the write lands only
+            if nothing wrote since. None writes whatever is stored, which only a create may ask for.
         :raises ValidationFailedError: The document would not read back; nothing was written.
-        :raises StorageError: The write failed.
+        :raises ConflictError: ``if_match`` was given and the stored campaign has moved on, or is gone.
+        :raises StorageError: Any other write failure.
         """
         document = campaign.to_dict()
         try:
@@ -1610,11 +1617,24 @@ class EvalStorage:
                 f"written: {unreadable}",
                 remedy=SCHEMA_REMEDY,
             ) from unreadable
-        self._save(document)
+        self._save(document, if_match=if_match)
 
     def load_campaign(self, campaign_id: str, scope_id: str) -> EvalCampaign | None:
         """Load a campaign by id within a scope."""
         return self._load(EvalCampaign, campaign_id, scope_id)
+
+    def load_campaign_with_etag(self, campaign_id: str, scope_id: str) -> tuple[EvalCampaign | None, str | None]:
+        """Load a campaign plus the token a conditional write of it must present (:meth:`save_campaign`).
+
+        :param campaign_id: The campaign's id.
+        :param scope_id: The scope it lives in.
+        :return: ``(campaign, etag)``, or ``(None, None)`` when no campaign resolves there.
+        """
+        data, etag = self._store.get_with_etag(campaign_id, scope_id)
+        data = self._of_type(EvalCampaign, data)
+        if data is None:
+            return None, None
+        return self._hydrate(EvalCampaign, data), etag
 
     def list_campaigns(
         self,
@@ -2267,6 +2287,44 @@ class EvalStorage:
         items = self._store.by_doc_type("blind_read", scope_id, order_by="created_at", descending=False, **field_eq)
         return self._hydrate_all(BlindRead, items)
 
+    def query_blind_reads_page(
+        self,
+        scope_id: str,
+        *,
+        limit: int,
+        after: tuple[Any, str] | None = None,
+        campaign_id: str | None = None,
+    ) -> tuple[list[BlindRead], tuple[Any, str] | None]:
+        """One page of the scope's blind reads, oldest first by ``(created_at, id)``, the campaign filter in the read.
+
+        A read carries the evidence of every output it shows, so a listing reads the page it serves and no more;
+        :meth:`query_blind_reads` reads them all. Read through
+        :func:`~threetears.evals.schema.store_port.page_by_doc_type`, so a store that declares ``after`` pages in its
+        backend. One row past the page is asked for, so the next page's ``after`` is ``None`` exactly when no read
+        remains.
+
+        :param scope_id: The scope.
+        :param limit: The page's size, at least 1.
+        :param after: Where the page starts: the ``after`` of the page before, or ``None`` for the first.
+        :param campaign_id: Only the reads drawn over this campaign; ``None`` for every read.
+        :return: The page's reads, and the last one's ``(created_at, id)``: the next page's ``after``, or ``None`` when
+            no read remains past it.
+        :raises UnreadableRecordError: A read on the page does not validate under this build's model.
+        """
+        field_eq: dict[str, Any] = {} if campaign_id is None else {"campaign_id": campaign_id}
+        rows = page_by_doc_type(
+            self._store,
+            "blind_read",
+            scope_id,
+            order_by="created_at",
+            descending=False,
+            limit=limit + 1,
+            after=after,
+            **field_eq,
+        )
+        page, after_page = _cut_page(rows, limit)
+        return self._hydrate_all(BlindRead, page), after_page
+
     # =========================================================================
     # ClaimRead — a stratified draw of one claim criterion's graded claims and the answers given to it (durable v17.10)
     # =========================================================================
@@ -2913,6 +2971,24 @@ class EvalStorage:
         # prawduct:ok-broad-except — DB write boundary; re-raised as a typed eval error
         except Exception as e:
             log.error("Failed to set archived on eval run %s (scope %s) — %s", run_id, scope_id, e)
+            raise StorageError(f"failed to write eval_run '{run_id}': {e}") from e
+
+    def clear_eval_run_results_priced(self, run_id: str, scope_id: str, /) -> bool:
+        """Leave unrecorded, in place, whether a run's results are priced (``EvalRun.results_priced``).
+
+        For a caller about to change which results the run holds: unrecorded, a launch pricer counts them instead of
+        trusting what the run said of others. The one field is written, as :meth:`set_eval_run_archived` writes its own.
+
+        :param run_id: The run whose results are about to change.
+        :param scope_id: The scope it lives in.
+        :return: ``True`` when the run was written; ``False`` when there is no such run.
+        :raises StorageError: The write failed.
+        """
+        try:
+            return self._store.merge_fields(run_id, scope_id, {"results_priced": None})
+        # prawduct:ok-broad-except — DB write boundary; re-raised as a typed eval error
+        except Exception as e:
+            log.error("Failed to clear results_priced on eval run %s (scope %s) — %s", run_id, scope_id, e)
             raise StorageError(f"failed to write eval_run '{run_id}': {e}") from e
 
     def _hydrate_runs(self, items: list[dict[str, Any]], elide_payload: frozenset[str], scope_id: str) -> list[EvalRun]:

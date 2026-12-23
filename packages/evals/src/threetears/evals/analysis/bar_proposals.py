@@ -23,6 +23,7 @@ a person writes it into a host's registrations, because the registry has no muta
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast, get_args
@@ -31,7 +32,7 @@ from threetears.evals.analysis.bundle.assemble import assemble_context_bundle
 from threetears.evals.analysis.bundle.cell_reads import judged_rows_with_nulls
 from threetears.evals.analysis.bundle.measures import measure_collection
 from threetears.evals.analysis.frozen_cases import FrozenCaseReading
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, SKEWED_INTERVAL_WITHHELD, bar_seed
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, SKEWED_INTERVAL_WITHHELD, bar_seed, mean_interval
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.host.bars import Bar, BarProposal, BarRegistrationError, BarRegistry, no_better_end
 from threetears.evals.kernel.numbers import format_number, spell_share
@@ -46,6 +47,9 @@ if TYPE_CHECKING:
     from threetears.evals.kernel.host.eval_host import EvalHost
 
 log = get_logger(__name__)
+
+#: How a rationale says what moving the seed by its own error buys, on an interval the move is calibrated for.
+_NOMINAL_MISS_RATE = ", so its own measurement error misses an unchanged incumbent only at the interval's nominal rate"
 
 
 @dataclass(frozen=True)
@@ -102,9 +106,13 @@ def propose_bars(
     and at the interval's permissive end the bar sat so low that at three cases a candidate 1.6σ worse
     was shown to clear it about a fifth of the time.
 
-    The interval is the one the cell's summary states, over the cell's non-faulted observations — the
+    The interval is over the cell's non-faulted observations — the
     same population every bar is later adjudicated over, so a proposed bar and the verdict that will read
-    it describe one set of observations. A cost or latency measure is over the turns the incumbent took
+    it describe one set of observations. For a measure with a declared range it is the one the cell's summary
+    states. For a measure with none it is the clustered t interval, which is what the summary states except on a
+    spend or a time: those state a wider one, read on the log scale as well, whose upper end on a few skewed cases
+    is many times the mean, so a bar moved toward it is one no regression breaks. The bar is still read on the wider
+    interval, and no miss rate is claimed for an unchanged incumbent at such a seed. A cost or latency measure is over the turns the incumbent took
     (population ``delivered``), as its bar will be read; an incumbent none of whose calls took a turn has
     no such interval, and nothing is proposed on it. Nor is anything proposed on a measure observed fewer
     than two times: one value has no interval to account for its own error; nor on a spend or a time with under
@@ -211,7 +219,25 @@ def _propose_on_measures(
             )
             continue
         higher_is_better = bool(descriptor.higher_is_better)
-        seed = bar_seed(summary.mean, (summary.ci_low, summary.ci_high), higher_is_better=higher_is_better)
+        stated = (summary.ci_low, summary.ci_high)
+        interval, end_note, claim = stated, f"{spell_share(INTERVAL_LEVEL)} interval", _NOMINAL_MISS_RATE
+        # A measure with no declared range is seeded from the clustered t interval, never from the interval a spend or
+        # a time states: that one is widened for skew and on few cases reaches many times the mean, so a bar moved
+        # toward its end is one no regression breaks. A measure that is neither states the t interval already.
+        if descriptor.value_range is None:
+            assert summary.sem is not None, "a summary with an interval states the standard error it was built on"
+            t_interval = mean_interval(
+                summary.mean, summary.sem, summary.n_independent, floor=descriptor.interval_floor
+            )
+            assert t_interval is not None, "a summary with an interval has two cases or more"
+            interval, end_note = t_interval, f"{spell_share(INTERVAL_LEVEL)} clustered t interval over the cases"
+            end, stated_end = (interval[0], stated[0]) if higher_is_better else (interval[1], stated[1])
+            if not math.isclose(end, stated_end, rel_tol=1e-9, abs_tol=1e-12):
+                claim = (
+                    f"; the interval a bar on it is read on is widened for skew, to {format_number(stated_end)} at that "
+                    "end, and no miss rate is claimed for an unchanged incumbent at this seed"
+                )
+        seed = bar_seed(summary.mean, interval, higher_is_better=higher_is_better)
         proposals.append(
             host.profile.bars.propose(
                 behavior=behavior,
@@ -227,10 +253,8 @@ def _propose_on_measures(
                         else f"{frozen_cases} frozen cases, each read as its own case"
                     )
                     + f", moved √2 − 1 of the way to the {'low' if higher_is_better else 'high'} end of its "
-                    f"{spell_share(INTERVAL_LEVEL)} interval "
-                    f"({format_number(summary.ci_low if higher_is_better else summary.ci_high)}) "
-                    f"to {format_number(seed)}, so its own measurement error misses an unchanged incumbent only at "
-                    "the interval's nominal rate"
+                    f"{end_note} ({format_number(interval[0] if higher_is_better else interval[1])}) "
+                    f"to {format_number(seed)}{claim}"
                 ),
             )
         )

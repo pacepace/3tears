@@ -301,11 +301,17 @@ def typed_ids(text: str, ids: Mapping[str, object], shown: Iterable[str], *, exa
     :return: The ids typed, in the order they first appear.
     """
     masked = list(_KEY_SPAN.sub(lambda match: "_" * len(match.group()), text))
+    # The masked text as one string, joined again only after a name masked some of it: most names match nowhere.
+    scanned = "".join(masked)
     candidates = {name: False for name in shown} | dict.fromkeys(ids, True)
     found: dict[str, int] = {}
     for name in sorted(candidates, key=len, reverse=True):
-        for match in _bounded(name, exact=name in exact).finditer("".join(masked)):
+        matched = False
+        for match in _bounded(name, exact=name in exact).finditer(scanned):
+            matched = True
             masked[match.start() : match.end()] = "_" * (match.end() - match.start())
             if candidates[name]:
                 found.setdefault(name, match.start())
+        if matched:
+            scanned = "".join(masked)
     return sorted(found, key=found.__getitem__)

@@ -121,6 +121,7 @@ from threetears.evals.analysis.bundle.trials import read_trial
 from threetears.evals.analysis.style import check_held
 from threetears.evals.kernel.scoring import FailedCheck, capability_scores, failed_checks
 from threetears.evals.kernel.surface import STRATUM_MIN_CASES
+from threetears.evals.kernel.template_content import template_edited_since
 from threetears.evals.kernel.text_block import one_line
 from threetears.evals.kernel.unit_rubric import UNIT_LOST_OUTCOME, projected_unit_dim_readings
 from threetears.evals.analysis.report.words import judged_heading, stratum_name, stratum_names
@@ -556,6 +557,9 @@ class CaseResult(BaseModel):
         of the rig — a scorer that raised, a judge that failed — counted for nothing).
     :ivar answer: The candidate's answer as returned (its ``repr`` when JSON could not hold it); ``None`` when it
         gave none.
+    :ivar fields_present: Whether the answer held each field the graders read off it, by field, as its grading found it
+        (an answer stored as its ``repr`` no longer shows which it held); ``None``, and left out, where no field was
+        graded or the result was recorded before gradings kept it.
     :ivar scores: Each grade the result carries, by measure: every scorer's value, and a classifier's ``match``
         and ``confusion_cell``.
     :ivar judged: Each rubric dimension the judge scored, with its reason, then each unit a unit dimension's judge
@@ -592,6 +596,7 @@ class CaseResult(BaseModel):
     repeat: int
     outcome: CaseOutcome
     answer: JsonValue = None
+    fields_present: dict[str, bool] | None = Field(default=None, exclude_if=lambda held: held is None)
     scores: dict[str, bool | float | str] = {}
     judged: list[JudgeGrade] = []
     judge_cannot_tell: dict[str, str] = {}
@@ -623,6 +628,7 @@ class CaseResult(BaseModel):
         stratum: str | None = None,
         catalog: Mapping[str, MetricDescriptor] | None = None,
         rubric_threshold: int = DEFAULT_PASS_THRESHOLD,
+        fields_present: dict[str, bool] | None = None,
     ) -> CaseResult:
         """One stored result, read as a case result.
 
@@ -635,6 +641,7 @@ class CaseResult(BaseModel):
         :param catalog: Each measure the result carries, described as the host declares it, which says which are checks;
             the state and the misses are read through it exactly as the page reads its trials.
         :param rubric_threshold: The 1–5 level a judged dimension must reach, as the page's trials read it.
+        :param fields_present: Whether the answer held each graded field, as its kind recorded it, or ``None``.
         :return: The case result, its state and its miss reasons by the page's own reading of a trial
             (:attr:`missed_because`).
         """
@@ -694,6 +701,7 @@ class CaseResult(BaseModel):
             repeat=result.k_iteration,
             outcome=outcome,
             answer=answer,
+            fields_present=fields_present,
             scores=dict(result.host_measures),
             judged=[*judged, *unit_grades],
             judge_cannot_tell=dict(result.judge_cannot_tell),
@@ -1433,8 +1441,34 @@ class EvalSummary(BaseModel):
         lines += [f"  {one_line(line)}" for line in self.goal_check_lines]
         if (omitted := self.uncarried_text) is not None:
             lines.append(f"  {omitted}")
-        lines += [f"  error: {one_line(error)}" for error in self.errors]
+        lines += [f"  error: {one_line(error)}" for error in self.error_lines]
         return "\n".join(lines)
+
+    @property
+    def error_lines(self) -> list[str]:
+        """:attr:`errors` as the printed summary lists them: a reason that results of several cases were excluded for
+        alike (a grader that raises on every answer) is one line with its count, ``6 x the grader right raised
+        KeyError: 'x'``, where its first stood; every other error is a line naming its case, printed once however many
+        of the case's repeats met it. Without the summary's case results (:attr:`case_results`) nothing says which are
+        alike, and each error is its own line."""
+        # Each excluded result's errors by the words :attr:`errors` lists them in, so no line is taken apart to group it.
+        alike = {
+            f"case {result.case}: {error}": error
+            for result in self.case_results or ()
+            if result.outcome == "excluded"
+            for error in result.errors
+        }
+        cases = Counter(alike.values())
+        counted = Counter(alike[line] for line in self.errors if line in alike)
+        lines: list[str] = []
+        for line in self.errors:
+            said = line
+            if (reason := alike.get(line)) is not None:
+                said = f"{counted[reason]} x {reason}" if cases[reason] > 1 else line
+                if said in lines:
+                    continue
+            lines.append(said)
+        return lines
 
     @property
     def uncarried_text(self) -> str | None:
@@ -1719,8 +1753,8 @@ def _summary(
             else None
         ),
         goal_checks=tally.goal_checks(run),
-        # Templates are edited in place: one edited since the launch no longer holds what the judge read.
-        intent=template.intent if template is not None and template.updated_at <= run.created_at else None,
+        # A template edited since the launch no longer holds what the judge read.
+        intent=template.intent if template is not None and not template_edited_since(template, run) else None,
         errors=errors,
         stopped_because=run.cancellation_reason or (budget_stop_line(stops) if stops else run.budget_stop_reason),
         arm_schedule=run.arm_schedule,

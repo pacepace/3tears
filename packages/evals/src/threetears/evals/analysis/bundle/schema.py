@@ -1022,8 +1022,10 @@ class JudgedArm(EvalDocumentModel):
         ge=0,
         exclude_if=lambda value: not value,
         description=(
-            "On a claim reading: cells where the web check skipped a claim past its budget. Each claim skipped reads "
-            "unverifiable, never false, so a cell's truth readings count fewer claims checked than its suspicion asked."
+            "On a claim reading: cells where the web check skipped a claim the judge doubted past its budget. Each "
+            "claim skipped reads unverifiable, never false, so a cell's truth readings count fewer claims checked than "
+            "its suspicion asked. A claim only a criterion's opt-in to uncited claims nominated is not counted here: "
+            "skipping it past the budget is the opt-in's designed reach, read in the undetermined_skipped reading."
         ),
     )
     n_web_unstored: int = Field(

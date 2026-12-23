@@ -8,6 +8,7 @@ metrics), never the pool itself, and a stub of the ``--local`` worker.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -26,8 +27,10 @@ from packages.evals.tests import stats_certificate as cert
 from packages.evals.tests.script_loader import load_script
 from packages.evals.tests.test_certified_simulations import PARAMS
 
-#: Plays ``testament`` from a JSON plan: ``run`` writes the plan's stderr lines (``stderr_every`` apart), records the
-#: key file it saw and its arguments, sleeps, then prints the envelope; ``status`` reports the request as the plan's
+#: Plays ``testament`` from a JSON plan: ``run`` counts itself, writes the texts of ``edit_before`` to their files (an
+#: edit made while the tree ships), then the plan's stderr lines (``stderr_every`` apart), then the texts of
+#: ``edit_after`` (an edit made once the request is accepted), records the key file it saw and its arguments, sleeps,
+#: then prints the envelope; ``status`` reports the request as the plan's
 #: ``status`` says: ``advance`` (a test further each call), ``queued`` (waiting behind others, nothing running),
 #: ``stuck`` (a batch running, nothing finishing), ``gone`` (not listed) or ``silent`` (the coordinator not answering);
 #: ``metrics`` answers every name whose bucket and field the plan lists, after an optional sleep.
@@ -39,9 +42,15 @@ plan = json.loads(plan_path.read_text())
 command, args = sys.argv[2], sys.argv[3:]
 if command == "run":
     Path(plan["seen"]).write_text(json.dumps({"args": args, "key": Path(plan["key_file"]).read_text().strip()}))
+    with Path(plan["runs"]).open("a") as runs:
+        runs.write("run\n")
+    for path, text in plan.get("edit_before", {}).items():
+        Path(path).write_text(text)
     for line in plan.get("stderr", []):
         print(line, file=sys.stderr, flush=True)
         time.sleep(plan.get("stderr_every", 0))
+    for path, text in plan.get("edit_after", {}).items():
+        Path(path).write_text(text)
     time.sleep(plan.get("run_sleep", 0))
     print(json.dumps(plan["envelope"]), flush=True)
 elif command == "status":
@@ -76,6 +85,16 @@ def command() -> ModuleType:
     return load_script("certify_stats.py")
 
 
+@pytest.fixture(autouse=True)
+def source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A closure of one file, which a test may edit while the certification runs. The real one is some 500 files, which
+    each run digests three times (``test_stats_certificate.py`` holds what it reaches)."""
+    held = tmp_path / "reading.py"
+    held.write_text("ALPHA = 0.05\n")
+    monkeypatch.setattr(cert, "current_files", lambda: {"reading.py": hashlib.sha256(held.read_bytes()).hexdigest()})
+    return held
+
+
 def _every_metric(command: ModuleType) -> dict[str, list[str]]:
     """Every (bucket, field) the shards record, as the stub's names end, with the pool test ids recording it."""
     answers: dict[str, list[str]] = {}
@@ -91,6 +110,7 @@ def _stub(tmp_path: Path, **plan: Any) -> tuple[tuple[str, ...], Path]:
     full = {
         "seen": str(tmp_path / "seen.json"),
         "ticks": str(tmp_path / "ticks.txt"),
+        "runs": str(tmp_path / "runs.txt"),
         "key_file": str(tmp_path / "run_key.txt"),
         "request": _REQUEST,
         "items": len(cert.SHARDS),
@@ -187,15 +207,162 @@ def test_the_run_says_what_it_does_as_it_goes(command: ModuleType, tmp_path: Pat
     assert code in (0, 1)
 
 
-def test_a_shard_that_passed_on_its_retry_is_named(command: ModuleType, tmp_path: Path) -> None:
-    """A shard testament retried and passed counts, and the log names it, so one that keeps needing a retry is seen."""
-    flaky = {"id": "shard-x", "outcome": "passed", "flaky": {"outcome": "error", "runner": "slow-runner"}}
-    envelope = {"verdict": "passed", "request_id": _REQUEST, "report": {"items": [flaky]}}
+def _passed_on_its_retry(first_outcome: str, message: str) -> dict[str, Any]:
+    """The pool's envelope of a run it calls passed, one of whose shards ended ``first_outcome`` at first, saying
+    ``message``, and passed when testament tried it again."""
+    flaky = {"first_outcome": first_outcome, "runner": "slow-runner", "message": message}
+    items = [{"id": "shard-x", "outcome": "passed", "message": "", "flaky": flaky}]
+    return {
+        "verdict": "passed",
+        "verdict_reason": "passed_flaky",
+        "request_id": _REQUEST,
+        "report": {"items": items},
+    }
+
+
+#: What testament keeps of a failed test: its phase, then pytest's report of it, the ``E`` lines last.
+_BROKE = """[call] shard = Shard(id='shard-x')
+
+>       assert broke is None, f"{shard.id} comparison {index}: {broke}"
+E       AssertionError: shard-x comparison 7: cells drew more than once: [('b', 3)]
+E       assert "cells drew more than once: [('b', 3)]" is None
+
+packages/evals/tests/stats_certificate.py:815: AssertionError"""
+
+_TIMED_OUT = """[call] shard = Shard(id='shard-x')
+
+>       counts = await run(shard)
+E       Failed: Timeout (>1500.0s) from pytest-timeout.
+
+packages/evals/tests/test_certified_simulations.py:52: Failed"""
+
+
+@pytest.mark.parametrize(
+    ("first_outcome", "message"),
+    [
+        pytest.param("error", "[setup] the runner lost its container", id="error"),
+        pytest.param("failed", _TIMED_OUT, id="timeout"),
+        pytest.param("failed", "[call] E   TimeoutError\nE   TimeoutError", id="timeout-raised"),
+    ],
+)
+def test_a_shard_that_errored_or_timed_out_and_passed_on_its_retry_counts_and_is_named(
+    command: ModuleType, tmp_path: Path, first_outcome: str, message: str
+) -> None:
+    """The machine's trouble, not the claim's: the shard's retry counts, and the log names it, so one that keeps
+    needing a retry is seen."""
+    envelope = _passed_on_its_retry(first_outcome, message)
     testament, key_file = _stub(tmp_path, metrics=_every_metric(command), envelope=envelope)
     code, log, _ = _run(command, tmp_path, [], testament=testament, worker=_NEVER_HERE, key_file=key_file)
     assert f"pool: request {_REQUEST} passed" in log, log
     assert "pool: shard-x passed on its retry" in log, log
+    assert code in (0, 1) and (tmp_path / "certificate.json").exists()
+
+
+def test_a_shard_killed_at_its_memory_cap_that_passed_on_its_retry_counts_and_is_named(
+    command: ModuleType, tmp_path: Path
+) -> None:
+    killed = {"first_outcome": "error", "runner": "small-runner", "message": "", "killed": {"signal": "SIGKILL"}}
+    items = [{"id": "shard-x", "outcome": "passed", "memory_kill": killed}]
+    envelope = {"verdict": "passed", "request_id": _REQUEST, "report": {"items": items}}
+    testament, key_file = _stub(tmp_path, metrics=_every_metric(command), envelope=envelope)
+    code, log, _ = _run(command, tmp_path, [], testament=testament, worker=_NEVER_HERE, key_file=key_file)
+    assert "pool: shard-x passed on its retry" in log, log
     assert code in (0, 1)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param(_BROKE, id="assertion"),
+        pytest.param("[call] >   draws[0]\nE   KeyError: ('b', 3)", id="raised"),
+        pytest.param(_TIMED_OUT + "\nE   AssertionError: a cell drew twice", id="assertion-after-a-timeout"),
+        pytest.param("", id="said-nothing"),
+    ],
+)
+def test_a_shard_that_failed_and_passed_on_its_retry_certifies_nothing(
+    command: ModuleType, tmp_path: Path, message: str
+) -> None:
+    """A shard's failure is a broken claim, and a race that broke it once need not break it again: the pool calls the
+    run passed, and the certification refuses it, naming the shard and what it said first, and writes nothing."""
+    testament, key_file = _stub(
+        tmp_path, metrics=_every_metric(command), envelope=_passed_on_its_retry("failed", message)
+    )
+    code, log, _ = _run(command, tmp_path, [], testament=testament, worker=_NEVER_HERE, key_file=key_file)
+    assert code == command.FAILED, log
+    assert "certification failed after " in log and "failed, and passed only when tried again" in log, log
+    assert "shard-x" in log and all(line in log for line in message.splitlines()), log
+    assert not (tmp_path / "certificate.json").exists()
+
+
+def test_a_shard_that_failed_before_the_connection_dropped_is_not_sent_again(
+    command: ModuleType, tmp_path: Path
+) -> None:
+    """A dropped connection sends the whole request again, which would run a broken claim until it passes: where a
+    shard had already failed, the certification stops there."""
+    envelope = {
+        "verdict": "failed",
+        "verdict_reason": "tests_failed",
+        "error": {"code": "connection_lost", "message": "the coordinator closed the connection"},
+        "report": {"items": [{"id": "shard-x", "outcome": "failed", "message": _BROKE}]},
+    }
+    testament, key_file = _stub(tmp_path, stderr=["testament: connection_lost"], envelope=envelope)
+    code, log, _ = _run(
+        command,
+        tmp_path,
+        [],
+        testament=testament,
+        worker=_NEVER_HERE,
+        key_file=key_file,
+        pool_options={"retry_after_s": 0.0},
+    )
+    assert code == command.FAILED and "shard-x: failed" in log, log
+    assert (tmp_path / "runs.txt").read_text().splitlines() == ["run"], log
+
+
+def test_the_certificate_names_the_files_as_they_were_sent(command: ModuleType, tmp_path: Path, source: Path) -> None:
+    sent = cert.current_files()
+    testament, key_file = _stub(tmp_path, metrics=_every_metric(command))
+    code, log, _ = _run(command, tmp_path, [], testament=testament, worker=_NEVER_HERE, key_file=key_file)
+    written = json.loads((tmp_path / "certificate.json").read_text())
+    assert code in (0, 1), log
+    assert written["files"] == sent and written["digest"] == cert.sources_digest(sent)
+
+
+def test_an_edit_made_during_the_run_is_never_certified(command: ModuleType, tmp_path: Path, source: Path) -> None:
+    """The pool counted the code as it was sent; a file edited since is code no shard ran, so the certification
+    refuses, names it and writes nothing."""
+    testament, key_file = _stub(
+        tmp_path, metrics=_every_metric(command), edit_after={str(source): "ALPHA = 0.5\n"}, run_sleep=0.5
+    )
+    code, log, _ = _run(command, tmp_path, [], testament=testament, worker=_NEVER_HERE, key_file=key_file)
+    assert code == command.FAILED, log
+    assert "reading.py" in log.splitlines()[-1] and "certify again" in log, log
+    assert not (tmp_path / "certificate.json").exists()
+
+
+def test_an_edit_made_while_the_tree_ships_stops_the_run_at_once(
+    command: ModuleType, tmp_path: Path, source: Path
+) -> None:
+    """Between the digest and the request's acceptance the tree ships, and an edit then may or may not have gone: the
+    run is stopped once accepted, not after its hours."""
+    testament, key_file = _stub(tmp_path, edit_before={str(source): "ALPHA = 0.5\n"}, run_sleep=120)
+    started = time.monotonic()
+    code, log, _ = _run(command, tmp_path, [], testament=testament, worker=_NEVER_HERE, key_file=key_file)
+    assert code == command.FAILED and "reading.py" in log, log
+    assert time.monotonic() - started < 60 and not key_file.exists()
+
+
+def test_an_edit_made_during_a_local_run_is_never_certified(
+    command: ModuleType, tmp_path: Path, source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cert, "SHARDS", cert.SHARDS[:1])
+    edits = (sys.executable, "-c", f"open({str(source)!r}, 'w').write('ALPHA = 0.5'); print('{{\"n\": 1}}')")
+    testament, key_file = _stub(tmp_path)
+    code, log, _ = _run(
+        command, tmp_path, ["--local", "--workers", "1"], testament=testament, worker=edits, key_file=key_file
+    )
+    assert code == command.FAILED and "reading.py" in log, log
+    assert not (tmp_path / "certificate.json").exists()
 
 
 def test_the_watchdog_fires_on_a_pool_request_that_blocks(command: ModuleType, tmp_path: Path) -> None:
@@ -251,6 +418,22 @@ def test_a_testament_run_past_its_limit_is_stopped_and_named(command: ModuleType
     assert code == command.FAILED and not stops
     assert "certification failed after " in log
     assert "testament run ran 1s, past its limit of 1s, and was stopped" in log, log
+
+
+def test_run_hours_sets_the_limit_a_testament_run_is_stopped_at(command: ModuleType, tmp_path: Path) -> None:
+    """The option is in hours and reaches the pool request: a run asked to stop in about a second is stopped then."""
+    testament, key_file = _stub(tmp_path, run_sleep=120)
+    code, log, stops = _run(
+        command,
+        tmp_path,
+        ["--run-hours", str(1 / 3600)],
+        testament=testament,
+        worker=_NEVER_HERE,
+        key_file=key_file,
+        pool_options={"every_s": 0.2},
+    )
+    assert code == command.FAILED and not stops
+    assert "past its limit of 1s, and was stopped" in log, log
 
 
 def test_a_testament_metrics_past_its_limit_raises_naming_it(command: ModuleType, tmp_path: Path) -> None:

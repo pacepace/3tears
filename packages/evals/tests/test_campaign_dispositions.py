@@ -379,22 +379,20 @@ async def test_a_called_arm_whose_runs_left_is_named_by_its_recorded_label() -> 
 def test_a_campaign_changed_while_its_readings_were_read_refuses_the_disposition(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The second read, under the write lock, finds the question changed since the first: the disposition was read
+    """The read the write is made from finds the question changed since the readings were read: the disposition was read
     against another campaign, so it is refused and nothing is written."""
     fixture = off_loop(ops_fixture)
     host = _host(fixture)
     campaign_id = fixture.campaign.id
     arm = _arm_labels(host, campaign_id)[0]
     storage = host.eval_host.storage
-    read = storage.load_campaign
-    reads: list[str] = []
+    read = storage.load_campaign_with_etag
 
-    def changing(wanted: str, scope_id: str) -> EvalCampaign | None:
-        reads.append(wanted)
-        found = read(wanted, scope_id)
-        return found if found is None or len(reads) == 1 else found.model_copy(update={"question": "Another?"})
+    def changed(wanted: str, scope_id: str) -> tuple[EvalCampaign | None, str | None]:
+        found, etag = read(wanted, scope_id)
+        return found if found is None else found.model_copy(update={"question": "Another?"}), etag
 
-    monkeypatch.setattr(storage, "load_campaign", changing)
+    monkeypatch.setattr(storage, "load_campaign_with_etag", changed)
     with pytest.raises(ConflictError, match="the disposition was read against another campaign"):
         off_loop(
             campaign_disposition,
