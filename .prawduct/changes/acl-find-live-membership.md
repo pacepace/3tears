@@ -13,3 +13,10 @@ membership idempotently has a keyed look-up rather than its own SQL. A unique in
 weighed and left for later: it would be a new constraint on rows that may already hold duplicates, a migration that
 can fail on a populated database. `packages/agent/acl/tests/integration/test_find_live_membership.py` (new) proves
 it on Postgres; each of its filters (the group, live rows only, the date order) was removed in turn and a test failed.
+
+## Consumer note
+
+A host that makes a group membership idempotently (scriob's `ensure_group_membership`) can call
+`find_live_membership` instead of its own SQL over `group_members`, and drop that SQL's no-whole-reads exemption.
+Without an L3 pool it answers `None`, as the sibling readers do, so a caller on such a collection must not read `None`
+as "no membership". Nothing changes for a host that does not call it.
