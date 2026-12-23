@@ -78,8 +78,8 @@ A product mounting the commands may add its own beside them — ``run_cli(..., c
 and handed the host the factory built. A name the engine already uses is refused.
 
 A refusal — a host that cannot be loaded, a template or campaign that is not there, a launch the
-engine refuses — prints its reason to stderr and exits 2, which is also argparse's code for a
-malformed command line.
+engine refuses, a recording that cannot serve a call made outside any run — prints its reason to stderr and exits 2,
+which is also argparse's code for a malformed command line.
 
 Any other exception — a host factory, a kind's launcher or a host command's handler raising something
 the engine did not anticipate, or the engine failing itself — prints its traceback to stderr and exits
@@ -137,7 +137,7 @@ from threetears.evals.kernel import (
     RefusedInput,
     ValidationFailedError,
 )
-from threetears.evals.kernel.host import EvalHost
+from threetears.evals.kernel.host import EvalHost, ReplayMiss
 from threetears.evals.analysis.summary import summarize_run
 from threetears.evals.run import (
     LaunchHost,
@@ -560,7 +560,7 @@ def run_cli(
         else:
             _say(inspect_campaign_bundle(eval_host, args.campaign, args.scope).model_dump_json(indent=2))
         return EXIT_OK
-    except (_Refused, EvalServiceError, RefusedInput) as refused:
+    except (_Refused, EvalServiceError, RefusedInput, ReplayMiss) as refused:
         sys.stderr.write(f"{prog} {args.command}: {refused}\n")
         return EXIT_REFUSED
     except Exception as unanticipated:
