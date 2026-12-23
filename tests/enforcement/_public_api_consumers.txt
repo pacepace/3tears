@@ -818,7 +818,6 @@ packages/agent/acl/src/threetears/agent/acl/l3_tables.py:register_acl_tables  # 
 packages/agent/audit/src/threetears/agent/audit/l3_tables.py:audit_events_table  # pacepace/metallm: api/src/data/models.py registers audit_events on the metadata its alembic schema check holds the database to
 packages/agent/tools/src/threetears/agent/tools/namespace_columns.py:add_tool_columns  # pacepace/metallm: api/src/data/models.py adds the tools platform columns to the namespaces table register_acl_tables gave it
 packages/langgraph/src/threetears/langgraph/l3_tables.py:register_checkpoint_tables  # pacepace/metallm: api/src/data/models.py registers checkpoints and checkpoint_writes on the metadata its alembic schema check holds the database to
-
 packages/models/src/threetears/models/provider_facts.py:load_published_request_facts  # pacepace/metallm: the API's startup and its daily job read Anthropic's Models API and OpenRouter's model list through it, in the adoption of the request negotiation
 packages/models/src/threetears/models/__init__.py:load_published_request_facts  # pacepace/metallm: re-exported from threetears.models for the API's startup and its daily job
 packages/interfaces/src/threetears/interfaces/negotiation/loop.py:Negotiated  # the return type of negotiate, which a host's own completion client reads; threetears.evals.negotiation.loop subclasses it under the same name, which the scan does not count
