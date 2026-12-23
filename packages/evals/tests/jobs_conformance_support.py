@@ -154,6 +154,7 @@ def conformance_host(
     *,
     store: DocumentStore | None = None,
     web_search: WebSearchFactory | None | Literal["scripted"] = _SCRIPTED,
+    fills_world: Mapping[str, Any] | None = None,
 ) -> JobsConformanceHost:
     """A fresh judged host for one conformance case, its client factory wrapped by ``guard``.
 
@@ -165,6 +166,8 @@ def conformance_host(
     :ptype store: DocumentStore | None
     :param web_search: What builds the host's search port: a scripted one at a cent a search by default; ``None``
         for a host that offers none.
+    :param fills_world: World state the host's launch fills in on the template it hands the engine, as a host does
+        whose world has defaults its stored templates never state; ``None`` launches the template as stored.
     :return: The host, the caller and the sample launch every engine happy path builds on.
     :rtype: JobsConformanceHost
     """
@@ -209,6 +212,10 @@ def conformance_host(
             judged_artifact=JudgedArtifact.DOCUMENT,
         )
         subject = SubjectSnapshot(subject_id=request.subject_id, subject_label=request.subject_id, state={})
+        if fills_world is not None:
+            seed = request.template.world_seed
+            filled = seed.model_copy(update={"namespaces": {**seed.namespaces, **fills_world}})
+            request = replace(request, template=request.template.model_copy(update={"world_seed": filled}))
         return await launch_run(
             launching,
             request,
