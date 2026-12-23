@@ -2926,9 +2926,9 @@ class _ModuleWalk(ast.NodeVisitor):
                 isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and _TEMPLATE.format(statement.name) in own
             ):
-                judged = _judged_locals(statement, self._envs[0])
-                builders = {name: text for name, text in (imported or {}).items() if name.endswith("()")}
-                template = _function_template(statement, {**builders, **own}, judged)
+                judged_locals = _judged_locals(statement, self._envs[0])
+                imported_builders = {name: text for name, text in (imported or {}).items() if name.endswith("()")}
+                template = _function_template(statement, {**imported_builders, **own}, judged_locals)
                 if template is not None:
                     self._envs[0][_TEMPLATE.format(statement.name)] = template
         self._envs[0].update(_method_templates(tree, self._envs[0]))
@@ -10411,10 +10411,12 @@ def _caller_texts(function: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str,
             continue
         target = node.targets[0]
         # ``inner, params = statement.filtered()``: each name the unpacking binds is built from the value
-        names = [target] if isinstance(target, ast.Name) else list(target.elts) if isinstance(target, ast.Tuple) else []
-        for name in names:
-            if isinstance(name, ast.Name):
-                values.setdefault(name.id, []).append(node.value)
+        bound_names = (
+            [target] if isinstance(target, ast.Name) else list(target.elts) if isinstance(target, ast.Tuple) else []
+        )
+        for bound_name in bound_names:
+            if isinstance(bound_name, ast.Name):
+                values.setdefault(bound_name.id, []).append(node.value)
     marked = set(parameters)
     # to a fixed point: a local built from another the caller's text reaches (``shape = self._shape``, then
     # ``statement = shape.statement(...)``) is the caller's text too
