@@ -57,7 +57,9 @@ writer runs replay, so neither carries presentation. Page assembly is the first 
 both page kinds already pass one object through every part, so a page's forms ride beside it.
 
 The parts :class:`PageForms` decides with live in :mod:`threetears.evals.analysis.report.number_forms`, one module
-per part; this module holds the class, the contrasts an aspect page's sets read, and names what hosts import.
+per part. The forms that belong to no measure (a count, a p-value, a share, a multiple) are its base,
+:class:`~threetears.evals.analysis.report.number_forms.fixed.FixedForms`, which the modules these forms are built from
+can read. This module holds the class, the contrasts an aspect page's sets read, and names what hosts import.
 """
 
 from __future__ import annotations
@@ -103,6 +105,7 @@ from threetears.evals.analysis.report.number_forms.code_page import (
     _said_held,
     _scorecard_form,
 )
+from threetears.evals.analysis.report.number_forms.fixed import FixedForms, Printed, _Issued
 from threetears.evals.analysis.report.number_forms.intervals import (
     _PLAIN_END,
     _count_text,
@@ -118,12 +121,10 @@ from threetears.evals.analysis.report.number_forms.policy import (
     _ZERO_BOUND,
     policy_bounded_places,
     policy_declared,
-    policy_effect,
     policy_figure,
     policy_interval,
     policy_level,
     policy_lone_interval,
-    policy_p,
     policy_places,
     policy_rate,
 )
@@ -131,8 +132,6 @@ from threetears.evals.analysis.report.number_forms.printed import (
     ColumnMoney,
     MeasureForm,
     PreferenceShares,
-    Printed,
-    _Issued,
     _PrintedInterval,
 )
 from threetears.evals.analysis.report.number_forms.sets import (
@@ -194,7 +193,6 @@ from threetears.evals.kernel.numbers import (
     spell_dollars,
     spell_ledger_dollars,
     spell_multiple,
-    spell_share,
     spell_stored_counts,
 )
 from threetears.evals.kernel.surface import DecisionSurface
@@ -215,7 +213,7 @@ if TYPE_CHECKING:
     from threetears.evals.analysis.report.model import Report
 
 
-class PageForms:
+class PageForms(FixedForms):
     """Every form one page prints, decided once before the page is assembled, and the ledger of every text handed out.
 
     :param page: Which page the forms are for.
@@ -230,9 +228,9 @@ class PageForms:
         measures: Mapping[tuple[str, _MeasureKind], MeasureForm],
         report_input: ReportInput | None = None,
     ) -> None:
+        super().__init__()
         self.page = page
         self._measures = dict(measures)
-        self._issued: list[_Issued] = []
         self._input = report_input
         # An aspect page's contrasts' and guardrails' decisions, one per reading (:meth:`of_bundle`).
         self._bundle: AnalysisContextBundle | None = None
@@ -1202,45 +1200,7 @@ class PageForms:
         """
         return _code_held(self.measure(key, kind=kind), value)
 
-    def told_apart(self, level: float) -> float:
-        """An interval's level, held as a share, to the precision :meth:`confidence_share` prints it at, for a decision
-        that compares levels (whether two read alike, or one reads as the nominal level) and prints nothing, so nothing
-        is issued. It belongs to no measure, as :meth:`confidence_share`'s level does not.
-
-        :param level: The level, as a share.
-        :return: The level as its text states it (:func:`policy_level`), as a share.
-        """
-        return float(policy_level(100 * level).removesuffix(PERCENT)) / 100
-
     # --- figures that are no measurement -----------------------------------------------------------------------------
-
-    def count(self, count: int) -> Printed:
-        """A count: whole, its thousands grouped (``2,969``).
-
-        :param count: The count.
-        :return: The count.
-        """
-        text = spell_count(count)
-        return self._issue("", "", "count", float(count), text, text, "")
-
-    def p(self, value: float | None) -> Printed:
-        """A p-value as APA writes it (:func:`policy_p`): ``< 0.001`` under a thousandth, three decimals below 0.1, two
-        from it up (``0.50``, ``1.00``). It is no measurement, so no measure's decimals reach it.
-
-        :param value: The p-value; None for none.
-        :return: The p-value.
-        """
-        text = policy_p(value)
-        return self._issue("", "", "p", value, text, text, "")
-
-    def effect(self, value: float | None) -> Printed:
-        """An effect size or a correlation at two decimals, its sign kept (:func:`policy_effect`): ``0.08``, ``0.12``.
-
-        :param value: The effect; None for none.
-        :return: The effect.
-        """
-        text = policy_effect(value)
-        return self._issue("", "", "effect", value, text, text, "")
 
     def confidence(self, level: str, family: ContrastFamily | None = None, looks: Looks | None = None) -> Printed:
         """An interval's level, as every heading prints it (:func:`interval_level`): the joint guarantee where its
@@ -1254,33 +1214,6 @@ class PageForms:
         """
         text = interval_level(level, family, looks)
         return self._issue("", "", "confidence", None, text, text, "")
-
-    def drawn_confidence(self, level: float) -> Printed:
-        """An interval's level as a written page's chart states it in its head (``95%``, ``99.7% computed``): a share
-        (``0.95``) or a percent (``95``) alike, in percent by the lone figure rule. It belongs to no measure, as
-        :meth:`confidence`'s does not.
-
-        :param level: The level, as a share (at most 1) or in percent.
-        :return: The level.
-        """
-        text = policy_level(level * 100 if level <= 1 else level)
-        return self._issue("", "", "confidence", level, text, text.removesuffix(PERCENT), PERCENT)
-
-    def confidence_share(self, level: float) -> Printed:
-        """An interval's level held as a share (``0.95``, ``0.99688``), as a code page states it: in percent, its distance
-        from 100% to two significant figures (:func:`policy_level`: ``99.69%``). Its ``held`` is the level to that
-        precision, as a share,
-        which is how the page tells whether two levels read alike or one is the nominal level. It belongs to no
-        measure: a level is how a family's intervals were read, the same for every measure the family holds, as
-        :meth:`confidence`'s is.
-
-        :param level: The level, as a share.
-        :return: The level.
-        """
-        text = policy_level(100 * level)
-        return self._issue(
-            "", "", "confidence", level, text, text.removesuffix(PERCENT), PERCENT, held=self.told_apart(level)
-        )
 
     def declared(self, value: float | None, unit: str = "", *, signed: bool = False) -> Printed:
         """A value the input declares (a margin, a floor, a setting) exactly as declared, in its unit
@@ -1298,38 +1231,6 @@ class PageForms:
             digits = plus_signed(digits, value)
         text = unit_spaced(digits, unit) if value is not None and math.isfinite(value) else digits
         return self._issue("", "", "declared", value, text, digits, unit if text != digits else "")
-
-    def share(self, value: float | None) -> Printed:
-        """A share of a whole (0 to 1) in whole percent (``37%``): a different sentence from a measured rate, "37% of
-        it", at its own fixed precision.
-
-        :param value: The share; None for none.
-        :return: The share.
-        """
-        if value is None or not math.isfinite(value):
-            return self._issue("", "", "share", value, _ABSENT_TEXT, _ABSENT_TEXT, "")
-        text = spell_share(value)
-        return self._issue("", "", "share", value, text, text.removesuffix(PERCENT), PERCENT, held=round(100 * value))
-
-    def banded_share(self, share: float, *, under: Collection[float], over: Collection[float]) -> Printed:
-        """A share in whole percent, in tenths below 1% (``0.4%``) and ``under 0.1%`` below those, held on its own side
-        of each edge a band beside it turns on: ``0.996%`` is ``0.9%`` where the band is "under 1%", since a reader sees
-        the rounded figure beside the word the unrounded one chose.
-
-        :param share: The share, 0 to 1.
-        :param under: The edges a share below prints below, as shares.
-        :param over: The edges a share above prints above.
-        :return: The share.
-        """
-        if share < 0.001:
-            return self._issue("", "", "share", share, "under 0.1%", "under 0.1", PERCENT)
-        places = 1 if share < 0.01 else 0
-        steps = 100 * 10**places
-        size = math.floor(share * steps + 0.5)
-        size = max([size, *(round(edge * steps) + 1 for edge in over if share > edge)])
-        size = min([size, *(round(edge * steps) - 1 for edge in under if share < edge)])
-        digits = spell_at(size / 10**places, places)
-        return self._issue("", "", "share", share, digits + PERCENT, digits, PERCENT)
 
     def pass_k(self, key: str, value: float | None, *, kind: _MeasureKind = "measure") -> Printed:
         """A pass^k of a measure (the chance a case passes every one of k runs, 0 to 1), in percent: on a code page that
@@ -1373,16 +1274,6 @@ class PageForms:
             return self.change(key, value, kind=kind)
         text = unit_spaced(format_signed(round(100 * value, POINT_PLACES)), POINTS)
         return self._issue(key, measure, "change", value, text, _digits_of(text, POINTS), POINTS)
-
-    def multiple(self, ratio: float) -> Printed:
-        """A ratio read as a multiple (:func:`~threetears.evals.kernel.numbers.spell_multiple`); the unit word is the
-        caller's.
-
-        :param ratio: The multiple.
-        :return: The multiple.
-        """
-        text = spell_multiple(ratio)
-        return self._issue("", "", "multiple", ratio, text, text, "")
 
     def money_total(self, amount: float) -> Printed:
         """An amount of money alone, a total (:func:`~threetears.evals.kernel.numbers.spell_dollars`).
@@ -2839,21 +2730,6 @@ class PageForms:
             for entry in self._issued
             if (entry.measure, entry.kind) == (key, _measure_kind(kind)) and (role is None or entry.role == role)
         )
-
-    def _issue(
-        self,
-        key: str,
-        kind: _MeasureKind,
-        role: Role,
-        value: float | None,
-        text: str,
-        digits: str,
-        unit: str,
-        *,
-        held: float | None = None,
-    ) -> Printed:
-        self._issued.append(_Issued(key, kind, role, value, text))
-        return Printed(value=value, text=text, digits=digits, unit=unit, held=held)
 
     def _code_issue(self, form: MeasureForm, role: Role, value: float, scaled: float) -> Printed:
         """A code page's level, from its value scaled into the unit it is printed in: the number its cell holds, the

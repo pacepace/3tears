@@ -263,6 +263,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "analysis/report/number_forms/__init__.py": {},
     "analysis/report/number_forms/kinds.py": {},
     "analysis/report/number_forms/policy.py": {},
+    "analysis/report/number_forms/fixed.py": {},
     "analysis/report/number_forms/intervals.py": {},
     "analysis/report/number_forms/sets.py": {},
     "analysis/report/number_forms/printed.py": {},

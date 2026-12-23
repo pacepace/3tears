@@ -29,6 +29,7 @@ from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import Arm, ReportInput, SettingValue
 from threetears.evals.analysis.report.keys.names import page_arm_names
 from threetears.evals.analysis.report.level_words import EMPTY, is_empty, is_unset, unset_said
+from threetears.evals.analysis.report.number_forms.fixed import FixedForms
 from threetears.evals.analysis.style import lever_reader_name
 
 __all__ = [
@@ -228,10 +229,8 @@ def _sentences(text: str) -> list[str]:
 
 
 def _size(text: str) -> str:
-    from threetears.evals.analysis.report.forms import PageForms  # loads the figure keys, which say a setting's words
-
     entries = _entries(text)
-    characters = f"{PageForms.off_page().count(sum(len(entry) for entry in entries)).text} characters"
+    characters = f"{FixedForms().count(sum(len(entry) for entry in entries)).text} characters"
     return f"{len(entries)} entries, {characters}" if len(entries) > 1 else characters
 
 

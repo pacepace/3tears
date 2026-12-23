@@ -54,7 +54,7 @@ from threetears.evals.analysis.report.model import (
     Verdict,
     VerdictReason,
 )
-from threetears.evals.analysis.report.number_forms.printed import Printed
+from threetears.evals.analysis.report.number_forms.fixed import Printed
 from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change
 from threetears.evals.analysis.report.luck_words import (
     LUCK_HEADER,

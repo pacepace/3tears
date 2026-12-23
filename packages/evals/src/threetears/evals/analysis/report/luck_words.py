@@ -11,12 +11,10 @@ luck is never "the same": the evidence shows no sign of a difference, which is n
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final, Literal
+from typing import Final, Literal
 
 from threetears.evals.analysis.luck import LUCK_EDGE
-
-if TYPE_CHECKING:
-    from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.number_forms.fixed import FixedForms
 
 __all__ = [
     "HOW_TO_READ_LUCK",
@@ -112,21 +110,13 @@ def too_few_cases(cases: int) -> bool:
     return 2.0 ** (1 - cases) >= _CLEAR
 
 
-def _forms() -> PageForms:
-    """The forms every number here is spelled by, on a page or off one. They are read when a figure is said: what the
-    forms are built from (the charts, the figure keys) says luck in these words, so it loads this module first."""
-    from threetears.evals.analysis.report.forms import PageForms
-
-    return PageForms.off_page()
-
-
 def likely_range_level() -> str:
     """The share of likely ranges (:data:`LIKELY_RANGE`) that hold the true change, where the change is one shift: said
     once beside the name.
 
     :return: ``90%``.
     """
-    return _forms().confidence_share(1 - LUCK_EDGE).text
+    return FixedForms().confidence_share(1 - LUCK_EDGE).text
 
 
 def luck_band(luck: float) -> LuckBand:
@@ -148,7 +138,7 @@ def luck_share(luck: float) -> str:
     :param luck: The share, 0 to 1.
     :return: ``under 0.1%``, ``0.4%``, ``6%``, ``17%``.
     """
-    return _forms().banded_share(luck, under=(_CLEAR, NO_SIGN_FROM, _ALWAYS), over=(_LIKELY,)).text
+    return FixedForms().banded_share(luck, under=(_CLEAR, NO_SIGN_FROM, _ALWAYS), over=(_LIKELY,)).text
 
 
 def luck_said(luck: float) -> str:
@@ -244,10 +234,10 @@ def _spend_verdict(luck: float, multiple: float) -> str:
     if band == "chance":
         return "no clear difference"
     if multiple >= _TIMES_FROM:
-        said = f"costs {_forms().multiple(multiple).text}× as much"
+        said = f"costs {FixedForms().multiple(multiple).text}× as much"
     else:
         # A gap that rounds to nothing is still the gap its luck was read for.
-        size = _forms().share(max(0.01, abs(multiple - 1.0))).text
+        size = FixedForms().share(max(0.01, abs(multiple - 1.0))).text
         said = f"costs {size} {'more' if multiple > 1.0 else 'less'}"
     return f"{said} ({LUCK_TAGS[band]})"
 

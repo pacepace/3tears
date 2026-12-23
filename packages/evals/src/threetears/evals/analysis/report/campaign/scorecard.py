@@ -67,7 +67,7 @@ from threetears.evals.analysis.report.campaign.measure_kinds import (
 )
 from threetears.evals.analysis.report.figures import MeasureRuler, Rulers, report_rulers
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.number_forms.printed import Printed
+from threetears.evals.analysis.report.number_forms.fixed import Printed
 from threetears.evals.kernel.surface import DecisionSurface
 from threetears.evals.analysis.report.campaign.common import (
     ANSWERED_WORDS,
