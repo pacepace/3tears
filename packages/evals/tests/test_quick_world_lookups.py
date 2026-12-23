@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from threetears.evals import Eval, World
-from threetears.evals.providers.wire import RECORD_ENV
+from threetears.evals.testing import RECORD_ENV
 from threetears.evals.quick.tools import ToolRecordingMiss
 from packages.evals.tests.unchecked import unchecked
 

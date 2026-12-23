@@ -29,7 +29,7 @@ from typing import Any, cast
 import pytest
 
 from threetears.evals import Example, Judge
-from threetears.evals.providers.wire import RECORD_ENV
+from threetears.evals.testing import RECORD_ENV
 from threetears.evals.quick.files import main
 from threetears.evals.quick.result import read_blind
 from packages.evals.tests.off_loop import off_loop

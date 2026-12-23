@@ -21,7 +21,7 @@ import pytest
 from pydantic import BaseModel
 
 from threetears.evals import Eval
-from threetears.evals.providers.wire import RECORD_ENV
+from threetears.evals.testing import RECORD_ENV
 from threetears.evals.quick.files import main
 from threetears.evals.quick.toml_file import load_toml
 from threetears.evals.testing import RecordingRefused

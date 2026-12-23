@@ -1,12 +1,14 @@
 """The recording switch and the fallback-list names are spelled in one place, and every reader imports them.
 
-``THREETEARS_EVALS_RECORD`` is :data:`threetears.evals.providers.wire.RECORD_ENV` (re-exported by
-``threetears.evals.quick.tools``), and ``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` is
-:func:`threetears.evals.providers.wire.fallback_list_variable`. A reader that spells either name itself goes inert at
+``THREETEARS_EVALS_RECORD`` is :data:`threetears.evals.testing.RECORD_ENV`, read by
+:func:`threetears.evals.testing.rerecording` (``testing/record_switch.py``, below both the engine and the client, which
+may not import each other; ``threetears.evals.quick.tools`` re-exports it), and
+``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` is :func:`threetears.evals.providers.wire.fallback_list_variable`, which
+only the client and the tools outside it read. A reader that spells either name itself goes inert at
 the next rename and nothing says so: the on-ramp's fallback guard did, and let a live run be billed on a second key
 past its cap.
 
-**What is held.** Every file under ``packages/evals`` except the home, ``wire.py``, and this file's samples:
+**What is held.** Every file under ``packages/evals`` except the two homes and this file's samples:
 
 - a Python file: every string literal that is not prose, an f-string read with each placeholder as ``{}``.
   A docstring, or any other string standing alone as a statement, is prose, and so is a comment;
@@ -28,15 +30,19 @@ from typing import Final
 
 import pytest
 
-from threetears.evals.providers.wire import RECORD_ENV, fallback_list_variable
+from threetears.evals.providers.wire import fallback_list_variable
+from threetears.evals.testing import RECORD_ENV
 
 PACKAGE: Final = Path(__file__).resolve().parents[1]
 
-#: Where both names are spelled: the one file allowed to.
-HOME: Final = PACKAGE / "src" / "threetears" / "evals" / "providers" / "wire.py"
+#: Where each name is spelled: the only files allowed to, the switch's and the fallback lists'.
+HOMES: Final = (
+    PACKAGE / "src" / "threetears" / "evals" / "testing" / "record_switch.py",
+    PACKAGE / "src" / "threetears" / "evals" / "providers" / "wire.py",
+)
 
-#: The files not held: the home, and this file, whose samples spell each shape the walk reads.
-_UNHELD: Final = frozenset({HOME, Path(__file__).resolve()})
+#: The files not held: the homes, and this file, whose samples spell each shape the walk reads.
+_UNHELD: Final = frozenset({*HOMES, Path(__file__).resolve()})
 
 #: A spelling of either name. A placeholder an f-string fills reads as ``{}``, so the fallback template is caught too.
 SPELLED: Final = re.compile(r"\bTHREETEARS_EVALS_RECORD\b|\bTHREETEARS_EVALS_(?:\w|\{\})*_FALLBACKS\b")
@@ -111,16 +117,19 @@ def test_no_file_spells_the_recording_switch_or_a_fallback_list_name_outside_its
     spelled = [site for path in _walked() for site in _spellings(path)]
 
     assert spelled == [], (
-        "import RECORD_ENV or fallback_list_variable from threetears.evals.providers.wire instead:\n"
-        + "\n".join(spelled)
+        "import RECORD_ENV (or rerecording) from threetears.evals.testing, or fallback_list_variable from "
+        "threetears.evals.providers.wire, instead:\n" + "\n".join(spelled)
     )
 
 
-def test_the_home_holds_both_names() -> None:
-    """The names the walk looks for are the ones the home spells, so a rename there moves the walk's pattern too."""
+def test_each_home_holds_its_name() -> None:
+    """The names the walk looks for are the ones the homes spell, so a rename there moves the walk's pattern too."""
     assert SPELLED.fullmatch(RECORD_ENV)
     assert SPELLED.fullmatch(fallback_list_variable("ANTHROPIC_API_KEY"))
-    assert _python_spellings(HOME.read_text(encoding="utf-8")), "the home spells neither name: the walk reads nothing"
+    switch, lists = (home.read_text(encoding="utf-8") for home in HOMES)
+    assert _python_spellings(switch), "the switch's home spells no name: the walk reads nothing"
+    # the fallback lists' name is built from its prefix there, so the home holds both of its pieces
+    assert '_FALLBACKS_ENV_PREFIX: Final = "THREETEARS_EVALS_"' in lists and '_FALLBACKS"' in lists
 
 
 @pytest.mark.parametrize(

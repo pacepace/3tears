@@ -25,7 +25,8 @@ import pytest
 from threetears.evals import Eval, Model
 from threetears.evals.negotiation import MAX_RESENDS
 from threetears.evals.providers import Catalogue, DeclinedRetry, ProviderError
-from threetears.evals.providers.wire import RECORD_ENV, fallback_list_variable
+from threetears.evals.providers.wire import fallback_list_variable
+from threetears.evals.testing import RECORD_ENV
 from threetears.evals.run.runner import DEFAULT_CELL_TIMEOUT_S
 from packages.evals.onramp.agent import (
     BILLED_SENDS_AT_MOST,

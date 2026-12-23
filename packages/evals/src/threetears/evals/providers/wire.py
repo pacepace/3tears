@@ -56,7 +56,6 @@ __all__ = [
     "PriceSource",
     "FAMILIES",
     "KEY_VARIABLES",
-    "RECORD_ENV",
     "Directive",
     "Reply",
     "TurnRead",
@@ -107,10 +106,6 @@ KEY_VARIABLES: Final[Mapping[Provider, str]] = {
     "openai": "OPENAI_API_KEY",
 }
 
-
-#: The environment variable that asks for a recording to be made again rather than replayed, set to ``1``. Every reader
-#: imports it from here (``threetears.evals.quick.tools`` re-exports it); none spells it.
-RECORD_ENV: Final = "THREETEARS_EVALS_RECORD"
 
 #: What every key's fallback-list variable starts with: :func:`fallback_list_variable` spells the rest.
 _FALLBACKS_ENV_PREFIX: Final = "THREETEARS_EVALS_"

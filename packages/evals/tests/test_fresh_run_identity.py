@@ -26,7 +26,7 @@ from threetears.evals.kernel import EvalStorage
 from threetears.evals.kernel.metrics import holds_host_measure
 from threetears.evals.kernel.scoring import claim_cuts, claim_definitions, definitions_unrecorded
 from threetears.evals.ops import LaunchArguments, OpsHost, run_launch
-from threetears.evals.providers.wire import RECORD_ENV
+from threetears.evals.testing import RECORD_ENV
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.schema import TurnMessage
 from threetears.evals.testing import RecordedTurns

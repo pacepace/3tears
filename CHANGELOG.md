@@ -32,9 +32,11 @@ handing a helper a whole-reading fragment is now reported there.
 
 ### evals: the record switch and the fallback-list names have one home
 
-**Changed:** `threetears.evals.providers.wire.RECORD_ENV` (`THREETEARS_EVALS_RECORD`) and
-`wire.fallback_list_variable(variable)` (`THREETEARS_EVALS_<variable>_FALLBACKS`) are where both names are spelled;
-`threetears.evals.quick.tools.RECORD_ENV` re-exports the first, unchanged.
+**Changed:** `threetears.evals.testing.RECORD_ENV` (`THREETEARS_EVALS_RECORD`, provisional) and
+`threetears.evals.testing.rerecording()`, the switch's one reading, are new; `threetears.evals.quick.tools.RECORD_ENV`
+re-exports the first, unchanged. A key's fallback-list name is `threetears.evals.providers.wire.fallback_list_variable`,
+and the failover warning names the list that moved the key (`listed=`). The completion client, the quick path's tool
+recordings and the on-ramp ask `rerecording()`; no reader spells either name.
 
 **Consumers:** nothing to change. A script that spells either name can import it instead.
 

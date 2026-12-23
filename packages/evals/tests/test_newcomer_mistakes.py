@@ -23,7 +23,7 @@ import pytest
 from threetears.evals import Eval, Model, World
 from threetears.evals.kernel import MATCH_MEASURE
 from threetears.evals.ops import scope_frontier, scope_history
-from threetears.evals.providers.wire import RECORD_ENV
+from threetears.evals.testing import RECORD_ENV
 from threetears.evals.quick import EXIT_OK, EXIT_REFUSED, as_host
 from threetears.evals.run import list_runs
 from threetears.evals.quick.files import main

@@ -31,7 +31,8 @@ from pathlib import Path
 from typing import Any, cast
 
 from threetears.evals import Eval, Model, Result
-from threetears.evals.providers.wire import RECORD_ENV, fallback_list_variable
+from threetears.evals.providers.wire import fallback_list_variable
+from threetears.evals.testing import rerecording
 
 from .agent import (
     AGENT,
@@ -588,7 +589,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     # A replay serves only calls it holds and refuses any other by name: it never sends one, so it spends nothing.
     # THREETEARS_EVALS_RECORD=1 records the files again, live, so it is no replay.
-    replay = os.environ.get(RECORD_ENV) != "1" and all(
+    replay = not rerecording() and all(
         (recordings[name] / f"{slug(arm)}.jsonl").is_file() for name in tiers for arm in wheels
     )
     if replay:
