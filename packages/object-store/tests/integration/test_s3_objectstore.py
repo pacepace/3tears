@@ -172,17 +172,19 @@ async def _put(url: str, body: bytes, headers: dict[str, str]) -> httpx.Response
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tagging", [None, "kind=upload"])
 async def test_presigned_upload_accepts_the_exact_upload_and_reads_back(
     s3_container: tuple[str, str],
     s3_credentials: tuple[str, str],
+    tagging: str | None,
 ) -> None:
-    """An upload with the signed size and type lands, and streams back byte for byte."""
+    """An upload sending exactly the headers the store returned lands, and streams back byte for byte."""
     endpoint, bucket = s3_container
     store = _store(endpoint, bucket, s3_credentials)
     key = "itest/upload/exact.csv"
 
-    url = await store.presigned_put_url(key, content_type="text/csv", size_bytes=len(_UPLOAD))
-    response = await _put(url, _UPLOAD, {"Content-Type": "text/csv", "Content-Length": str(len(_UPLOAD))})
+    signed = await store.presigned_put_url(key, content_type="text/csv", size_bytes=len(_UPLOAD), tagging=tagging)
+    response = await _put(signed.url, _UPLOAD, dict(signed.headers))
 
     assert response.status_code == 200, response.text
     assert await _collect(store.open_read(key)) == _UPLOAD

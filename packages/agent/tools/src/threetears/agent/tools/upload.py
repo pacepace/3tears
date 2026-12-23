@@ -8,7 +8,8 @@ The object store and the VERIFIED caller identity both ride on the per-call
 :class:`~threetears.agent.tools.call_scope.ToolCallScope`. This helper reads them through
 :func:`~threetears.agent.tools.call_scope.current_scope` and builds the key itself, under the verified
 ``customer_id`` and :data:`~threetears.interfaces.media.PENDING_UPLOADS_CATEGORY`: a caller never supplies, and so never forges, a key.
-The URL signs the size, the content type and (when given) the tags, so the store refuses an upload that differs.
+The URL signs the size, the content type and (when given) the tags, so the store refuses an upload that differs. The
+ticket carries the headers the store says its signature binds, unchanged: header names differ between backends.
 
 :func:`require_own_upload` is the other half: given a key a client hands back ("I uploaded this"), it holds that
 the key is one of THIS customer's pending uploads, not an export, not another customer's, not a crafted path.
@@ -22,9 +23,9 @@ that keeps the uploaded key instead loses the file where an orphan sweep covers 
 tool accepted is the host's: an orphan sweep, or a bucket lifecycle rule on the tag ``tagging`` signs.
 
 **What the host sets up.** Signing is local, so a missing grant or rule shows only as the client's upload being
-refused, never in the pod. An upload from a browser needs a CORS rule on the bucket that allows ``PUT`` from the
-page's origin with the ``Content-Type`` header, and ``x-amz-tagging`` when ``tagging`` is given. On AWS, a tagged
-upload needs ``s3:PutObjectTagging`` as well as ``s3:PutObject`` on the credentials that sign.
+refused, never in the pod. With an S3 store, an upload from a browser needs a CORS rule on the bucket that allows
+``PUT`` from the page's origin with the ``Content-Type`` header, and ``x-amz-tagging`` when ``tagging`` is given. On
+AWS, a tagged upload needs ``s3:PutObjectTagging`` as well as ``s3:PutObject`` on the credentials that sign.
 
 Fail-closed -- raising :class:`UploadError` -- when invoked outside a call scope, when the pod was wired with no
 object store, when that store cannot sign an upload (an encrypted or filesystem store: an upload straight to the
@@ -46,7 +47,7 @@ from threetears.interfaces.media import (
 )
 from threetears.observe import get_logger
 
-from threetears.agent.tools.call_scope import current_scope, no_call_scope_message, owning_scope_label
+from threetears.agent.tools.call_scope import ToolCallScope, current_scope, no_call_scope_message, owning_scope_label
 
 __all__ = [
     "UploadError",
@@ -77,8 +78,9 @@ class UploadTicket:
     :ptype object_key: str
     :param url: the presigned PUT URL (a credential until it expires: do not log it; left out of the repr)
     :ptype url: str
-    :param headers: the headers the client must send, exactly; the store refuses an upload that differs
-        (a browser sets ``Content-Length`` itself from the body and lets no script set it, so it sends the others)
+    :param headers: the headers the client must send, exactly as the store that signed the URL named them; the store
+        refuses an upload that differs (a browser sets ``Content-Length`` itself from the body and lets no script set
+        it, so it sends the others)
     :ptype headers: dict[str, str]
     :param expires_at: when the URL stops taking new uploads (timezone-aware UTC). An upload begun before then can
         still land after it, so this is never when the object becomes safe to trust: copy it first. A store signing
@@ -113,11 +115,13 @@ def _refusal_reason(key: str, customer_id: UUID) -> str | None:
     return None if category == PENDING_UPLOADS_CATEGORY else "not_an_upload"
 
 
-def _verified_customer() -> UUID:
-    """The verified customer of the current call, or refuse.
+def _verified_customer() -> tuple[ToolCallScope, UUID]:
+    """The current call's scope and its verified customer, or refuse.
 
-    :return: the customer id
-    :rtype: UUID
+    Both halves of an upload (signing one, accepting one) refuse here, so they refuse the same way.
+
+    :return: the call scope and its customer id
+    :rtype: tuple[ToolCallScope, UUID]
     :raises UploadError: no call scope, or no verified customer
     """
     scope = current_scope()
@@ -125,7 +129,7 @@ def _verified_customer() -> UUID:
         raise UploadError(no_call_scope_message("upload helper"))
     if scope.context.customer_id is None:
         raise UploadError("the call context carries no verified customer_id; refusing to handle an untenanted upload")
-    return scope.context.customer_id
+    return scope, scope.context.customer_id
 
 
 def require_own_upload(key: str) -> None:
@@ -137,7 +141,7 @@ def require_own_upload(key: str) -> None:
     :rtype: None
     :raises UploadError: no call scope / no verified customer, or the key is not one of this customer's uploads
     """
-    customer_id = _verified_customer()
+    _, customer_id = _verified_customer()
     reason = _refusal_reason(key, customer_id)
     if reason is not None:
         # the caller answers one refusal for every cause, so the cause is logged here, as consume does for a read.
@@ -174,9 +178,7 @@ async def presign_upload(
     :raises UploadError: no call scope / no object store / a store that cannot sign uploads / no verified customer
     :raises ValueError: ``size_bytes`` or ``expires_in`` outside what the store accepts
     """
-    scope = current_scope()
-    if scope is None:
-        raise UploadError(no_call_scope_message("presign_upload"))
+    scope, customer_id = _verified_customer()
     store = scope.object_store
     if store is None:
         raise UploadError(
@@ -185,9 +187,6 @@ async def presign_upload(
         )
     if not isinstance(store, PresignedUploadStore):
         raise UploadError("the pod's object store cannot sign uploads; refusing to hand out an upload")
-    customer_id = scope.context.customer_id
-    if customer_id is None:
-        raise UploadError("the call context carries no verified customer_id; refusing to sign an untenanted upload")
     label = owning_scope_label(scope.context)
     if label is None:
         raise UploadError(
@@ -203,12 +202,11 @@ async def presign_upload(
         created=now,
         filename=filename,
     )
-    url = await store.presigned_put_url(
+    # the store names the headers its signature binds; adding or rebuilding one here would send one backend's
+    # headers to another backend, which refuses the upload
+    signed = await store.presigned_put_url(
         key, content_type=content_type, size_bytes=size_bytes, expires_in=expires_in, tagging=tagging
     )
-    headers = {"Content-Type": content_type, "Content-Length": str(size_bytes)}
-    if tagging is not None:
-        headers["x-amz-tagging"] = tagging
     _log.info(
         "signed client upload",
         extra={
@@ -220,4 +218,9 @@ async def presign_upload(
             }
         },
     )
-    return UploadTicket(object_key=key, url=url, headers=headers, expires_at=now + timedelta(seconds=expires_in))
+    return UploadTicket(
+        object_key=key,
+        url=signed.url,
+        headers=dict(signed.headers),
+        expires_at=now + timedelta(seconds=expires_in),
+    )

@@ -503,18 +503,23 @@ with saved edits. Nothing for a consumer to do.
 ### interfaces, object-store, agent-tools: a signed URL a client uploads a file to
 
 **Added:** `threetears.interfaces.media.PresignedUploadStore`, a runtime-checkable Protocol for a store that can sign an
-upload: `presigned_put_url(key, *, content_type, size_bytes, expires_in=300, tagging=None)`. It is separate from
-`ObjectStore`, so no existing implementer or fake changes. `S3ObjectStore` implements it, signing `ContentType`,
-`ContentLength` and (when given) `Tagging`, so S3 refuses an upload of another size or type, or one that leaves the tag
-out. It signs on the same worker thread and kept client as `presigned_get_url`, and raises `ValueError` outside S3's own
+upload: `presigned_put_url(key, *, content_type, size_bytes, expires_in=300, tagging=None) -> PresignedUpload`. It is
+separate from `ObjectStore`, so no existing implementer or fake changes. `threetears.interfaces.media.PresignedUpload` is
+a frozen dataclass of the signed `url` (left out of its repr) and `headers: Mapping[str, str]`, the headers the
+signature binds, named as the store's backend names them. The store builds them because only it knows what it signed:
+an Azure or GCS store returns its own (`x-ms-blob-type`, `x-goog-*`), and no caller adds S3's. `S3ObjectStore`
+implements it, signing `ContentType`, `ContentLength` and (when given) `Tagging` and returning `Content-Type`,
+`Content-Length` and `x-amz-tagging`, so S3 refuses an upload of another size or type, or one that leaves the tag out.
+It signs on the same worker thread and kept client as `presigned_get_url`, and raises `ValueError` outside S3's own
 limits (1 byte to 5 GiB, 1 second to 7 days). `EncryptedObjectStore` and `FilesystemObjectStore` do not implement it (an
 upload straight to the backend would skip the encryption; a filesystem has nothing to sign).
 
 `threetears.agent.tools.upload`: `presign_upload(filename=, content_type=, size_bytes=, expires_in=, tagging=)` reads
 the store and the verified customer off the call scope, builds the key under the new
 `threetears.interfaces.media.PENDING_UPLOADS_CATEGORY` (`pending-uploads`) and returns a frozen `UploadTicket`
-(`object_key`, `url`, the exact `headers` the client sends, an aware-UTC `expires_at`). `require_own_upload(key)` refuses
-any key that is not one of that customer's pending uploads, and logs why without the key. Both fail closed with
+(`object_key`, `url`, the store's `PresignedUpload.headers` copied unchanged as the exact headers the client sends, an
+aware-UTC `expires_at`). `require_own_upload(key)` refuses any key that is not one of that customer's pending uploads,
+and logs why without the key. Both fail closed with
 `UploadError`, which never carries the URL. `threetears.agent.tools.call_scope` gains `owning_scope_label(context)`, the
 scope label `produce` already used, now shared.
 
@@ -524,8 +529,9 @@ one it could not have made, so one module owns the key layout.
 **Changed:** `stream_result_to_object_store` raises `ProduceObjectError` for the category `pending-uploads`, so a
 produced object can't pass as a client's upload. Nothing in the Hub, the SDK or the survey product uses that name.
 
-**Consumers:** nothing to change. To take uploads, wire an `S3ObjectStore` (not an `EncryptedObjectStore`) into the tool
-pod. An upload is temporary: it is in no catalog, and its URL can replace it, even just after it expires. The tool that accepts one
+**Consumers:** nothing to change; neither metallm nor scriob calls `presigned_put_url`. A host implementing
+`PresignedUploadStore` for another backend returns a `PresignedUpload` carrying that backend's headers. To take
+uploads, wire an `S3ObjectStore` (not an `EncryptedObjectStore`) into the tool pod. An upload is temporary: it is in no catalog, and its URL can replace it, even just after it expires. The tool that accepts one
 copies it through `stream_result_to_object_store`, returns that handle and deletes the upload. Uploads nobody accepts are
 the host's to remove, by its orphan sweep or a bucket lifecycle rule on the signed tag. An upload from a browser needs a
 CORS rule on the bucket allowing `PUT` from the page's origin with `Content-Type` (and `x-amz-tagging` when a tag is
