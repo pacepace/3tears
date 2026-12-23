@@ -26,6 +26,7 @@ __all__ = [
     "GENERATION_SIZE",
     "GENERATION_SOURCE_USED",
     "OBJECT_HANDLE_METADATA_KEY",
+    "ClosableObjectStore",
     "GeneratedImage",
     "ImageGenerationBackend",
     "MediaInfo",
@@ -664,5 +665,24 @@ class PresignedUploadStore(Protocol):
         :return: presigned URL
         :rtype: str
         :raises ValueError: when ``size_bytes`` or ``expires_in`` is outside what the backend accepts
+        """
+        ...
+
+
+@runtime_checkable
+class ClosableObjectStore(Protocol):
+    """An object store that holds a connection open between requests, which :meth:`aclose` lets go of.
+
+    Separate from :class:`ObjectStore` for the reason :class:`PresignedUploadStore` is: a method added there would
+    break every implementer and test fake, and most hold nothing to close (a filesystem store opens a file per
+    request). A wrapper over another store, or a class handed one, checks ``isinstance(store, ClosableObjectStore)``
+    before closing it.
+    """
+
+    async def aclose(self) -> None:
+        """Close what the store holds open; harmless when nothing is open.
+
+        :return: nothing
+        :rtype: None
         """
         ...

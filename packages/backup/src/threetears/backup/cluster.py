@@ -216,6 +216,8 @@ class ClusterBackup:
         plaintext.
     :param connect: an ``asyncpg.connect``-shaped callable used for enumeration and inventory.
     :param env: environment for the dump/restore subprocesses (e.g. ``PGPASSWORD``).
+    :param owns_store: whether :meth:`aclose` closes ``store``, as
+        :class:`~threetears.backup.engine.BackupEngine` takes it: ``False`` (the default) leaves it to the caller.
     """
 
     def __init__(
@@ -225,13 +227,28 @@ class ClusterBackup:
         connect: Connect,
         *,
         env: Mapping[str, str] | None = None,
+        owns_store: bool = False,
     ) -> None:
         self._config = config
         self._connect = connect
         self._env = env
-        self._store: ObjectStore = EncryptedObjectStore(
-            store, config.passphrase, scrypt_n=config.encryption_work_factor
-        )
+        encrypted = EncryptedObjectStore(store, config.passphrase, scrypt_n=config.encryption_work_factor)
+        self._store: ObjectStore = encrypted
+        #: what :meth:`aclose` closes: the wrapper, which closes ``store``, when this owns it; ``None`` once closed
+        self._owned_store: EncryptedObjectStore | None = encrypted if owns_store else None
+
+    async def aclose(self) -> None:
+        """Close the store, when this owns it (``owns_store=True``); a second call closes nothing.
+
+        The sets are not read or written after it is closed: a request would open a client again, and nothing would
+        close it.
+
+        :return: nothing
+        :rtype: None
+        """
+        owned, self._owned_store = self._owned_store, None
+        if owned is not None:
+            await owned.aclose()
 
     # ------------------------------------------------------------------ create
 

@@ -34,7 +34,7 @@ import botocore.session  # type: ignore[import-untyped]
 from aiobotocore.session import get_session  # type: ignore[import-untyped]
 from botocore.config import Config as BotoConfig  # type: ignore[import-untyped]
 from botocore.exceptions import ClientError  # type: ignore[import-untyped]
-from threetears.interfaces.media import ObjectListing, ObjectStore, PresignedUploadStore
+from threetears.interfaces.media import ClosableObjectStore, ObjectListing, ObjectStore, PresignedUploadStore
 from threetears.observe import get_logger
 
 __all__ = ["S3ObjectStore"]
@@ -633,3 +633,4 @@ class S3ObjectStore:
 #: match here; a missing or mismatched method fails type-checking.
 _OBJECTSTORE_IMPL: type[ObjectStore] = S3ObjectStore
 _PRESIGNED_UPLOAD_IMPL: type[PresignedUploadStore] = S3ObjectStore
+_CLOSABLE_IMPL: type[ClosableObjectStore] = S3ObjectStore

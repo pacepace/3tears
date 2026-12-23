@@ -4292,6 +4292,26 @@ where the cgroup is not the limit; testament's runners set it to 4, so no test r
 **Consumers:** none unless the variable is set. A set value that is not a whole number of at least 1 (an empty one
 included) raises `ValueError` where the count is first read, at a tool pod's boot or a pool's first sizing.
 
+### backup, object-store, interfaces: a backup engine closes the store it owns
+
+**Fixed:** `BackupEngine` and `ClusterBackup` had no `aclose()` and kept their store private, inside an
+`EncryptedObjectStore` that had no `aclose()` either, so an app that built an engine over an `S3ObjectStore` could not
+close its aiobotocore client through the engine, and each build left an aiohttp session open ("Unclosed client
+session") unless the app kept the store's handle itself.
+
+**Added:** `BackupEngine(..., owns_store=False)` and `ClusterBackup(..., owns_store=False)`, with `aclose()`. With
+`owns_store=True` the engine closes the store once; a second `aclose()` closes nothing. With the default it closes
+nothing and the store stays the caller's, as every resource handed to a 3tears class does (`BigQueryL3Backend`'s
+`owns_client`). An engine is not used after it is closed. `EncryptedObjectStore.aclose()` closes the inner store when
+it has an `aclose`, and does nothing over one that does not (a `FilesystemObjectStore`).
+`threetears.interfaces.media.ClosableObjectStore`: a runtime-checkable Protocol for a store with `aclose()`, which
+`S3ObjectStore` and `EncryptedObjectStore` satisfy. It is separate from `ObjectStore`, as `PresignedUploadStore` is, so
+no existing implementer or fake changes. Proven over a real `S3ObjectStore` and aiohttp session against a local S3
+listing: the session is closed after an owning engine's `aclose()`, and open after a non-owning one's.
+
+**Consumers:** nothing to change. scriob closes its own `S3ObjectStore` handle at shutdown today; on 0.101.0 it can
+build the engine with `owns_store=True` and call `engine.aclose()` instead.
+
 ### backup: the globals dump connects to the dsn's own database
 
 **Fixed:** `PostgresDriver.dump_globals_argv` and `YugabyteDriver.dump_globals_argv` pass `--database=<the dsn's
