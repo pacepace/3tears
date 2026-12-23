@@ -114,7 +114,7 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`ConversationStopCause`** · enum · Why a conversation trial's turn loop stopped — one structural signal, never a reading of prose.
   <br>values: `'max_turns'`, `'user_done'`, `'participants_ended'`, `'simulator_error'`, `'apparatus_error'`, `'candidate_error'`, `'budget_stopped'`
 - **`DocumentStore`** · *host contract* · protocol · A narrow document store over one `(scope_id, doc_type, id)`-keyed collection.
-- **`EvalBaseModel`** · model · Base model for the eval engine's own Pydantic models.
+- **`EvalBaseModel`** · *host contract* · model · Base model for the eval engine's own Pydantic models.
 - **`EvalResult`** · *host contract* · model · One test case x one model x one k-iteration.
 - **`EvalRun`** · *host contract* · model · One execution of a template (or explicit test case set) against one candidate model.
 - **`EvalSchedule`** · *host contract* · model · One schedule, as stored: its declaration at its current version, and whether it may launch.
@@ -433,7 +433,7 @@ The host contract — what a consuming product declares, and what the engine nev
 - **`TemplateCaseFields`** · *host contract* · protocol · What a host's check over a template case reads of it: the fields of a seed corpus's `threetears.evals.run.SeedTemplateCase`, which is what the check is handed.
 - **`TemplateChecks`** · *host contract* · dataclass · The questions about a template, and about one of its own cases, that only the host can answer, and the kinds it launches, read wherever a template or a template case is admitted.
 - **`Triggered`** · dataclass · State that arrives on a condition rather than at t=0.
-- **`UnsetMeans`** · dataclass · Say what applies where a launch leaves an overlay knob unset (`None`) — its lever's `unset_means`.
+- **`UnsetMeans`** · *host contract* · dataclass · Say what applies where a launch leaves an overlay knob unset (`None`) — its lever's `unset_means`.
 - **`UnsupportedSchemaError`** · exception · A schema uses a construct outside `HONOURED_KEYWORDS` — a gap to extend, never a value to pass.
 - **`WorldConformanceError`** · exception · An ENGINE gap: a check the kit cannot run, or a record its own vocabulary forbids.
 - **`WorldConformanceReport`** · dataclass · Every verdict from one run of the kit over one registry.

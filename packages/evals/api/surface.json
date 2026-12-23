@@ -789,7 +789,7 @@
     "threetears.evals.schema.EvalBaseModel": {
       "kind": "model",
       "signature": "EvalBaseModel()",
-      "tier": "stable"
+      "tier": "host-contract"
     },
     "threetears.evals.schema.EvalCaseStratum": {
       "kind": "model",
@@ -3884,7 +3884,7 @@
     "threetears.evals.kernel.host.UnsetMeans": {
       "kind": "dataclass",
       "signature": "UnsetMeans(words: str)",
-      "tier": "stable"
+      "tier": "host-contract"
     },
     "threetears.evals.kernel.host.UnsupportedSchemaError": {
       "kind": "exception",
