@@ -22,7 +22,7 @@ One module per domain:
 | Module | Holds |
 |---|---|
 | `threetears.interfaces.access` | `ImpersonationCategory`, the fixed set of six sensitive actions agent-acl deny-lists under impersonation and iam's `stepup` requires a recent sign-in for |
-| `threetears.interfaces.media` | The media capability Protocols (`VisionProvider`, `ReferenceVisionProvider`, `TextProvider`, `TranscriptionProvider`, `ImageGenerationBackend`, `MediaStorage`, `ObjectStore`, and `PresignedUploadStore` for a store that can also sign an upload), the value types that cross them (`MediaInfo`, `GeneratedImage`, `ObjectHandle`, `ObjectListing`, `MediaSizeLimitExceeded`, `MediaFacets`), the extraction-status and generation-metadata constants, and the object-key builder `build_object_key` with its reader `object_key_category` |
+| `threetears.interfaces.media` | The media capability Protocols (`VisionProvider`, `ReferenceVisionProvider`, `TextProvider`, `TranscriptionProvider`, `ImageGenerationBackend`, `MediaStorage`, `ObjectStore`, `PresignedUploadStore` for a store that can also sign an upload, and `ClosableObjectStore` for one with a connection to close), the value types that cross them (`MediaInfo`, `GeneratedImage`, `ObjectHandle`, `ObjectListing`, `MediaSizeLimitExceeded`, `MediaFacets`), the extraction-status and generation-metadata constants, and the object-key builder `build_object_key` with its reader `object_key_category` |
 
 ```python
 from threetears.interfaces.access import ImpersonationCategory

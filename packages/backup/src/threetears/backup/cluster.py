@@ -52,7 +52,6 @@ from uuid import UUID, uuid7
 
 from threetears.core.declared import whole_read
 from threetears.interfaces.media import ObjectStore
-from threetears.object_store import EncryptedObjectStore
 from threetears.observe import contain, get_logger
 
 from threetears.backup.config import BackupConfig
@@ -61,6 +60,7 @@ from threetears.backup.gzip import gunzip_stream, gzip_stream
 from threetears.backup.manifest import BackupManifest, DatabaseDump, DatabaseFailure, TableCount, manifest_key
 from threetears.backup.process import BackupToolError, feed_stdin, stream_stdout
 from threetears.backup.retention import BackupRecord, GfsRetention, RetentionDecision
+from threetears.backup.store import EngineClosedError, EngineStore
 
 __all__ = [
     "ClusterBackup",
@@ -216,6 +216,8 @@ class ClusterBackup:
         plaintext.
     :param connect: an ``asyncpg.connect``-shaped callable used for enumeration and inventory.
     :param env: environment for the dump/restore subprocesses (e.g. ``PGPASSWORD``).
+    :param owns_store: whether :meth:`aclose` closes ``store``, as
+        :class:`~threetears.backup.engine.BackupEngine` takes it: ``False`` (the default) leaves it to the caller.
     """
 
     def __init__(
@@ -225,13 +227,23 @@ class ClusterBackup:
         connect: Connect,
         *,
         env: Mapping[str, str] | None = None,
+        owns_store: bool = False,
     ) -> None:
         self._config = config
         self._connect = connect
         self._env = env
-        self._store: ObjectStore = EncryptedObjectStore(
-            store, config.passphrase, scrypt_n=config.encryption_work_factor
-        )
+        self._store = EngineStore(store, config, owns_store=owns_store, engine="ClusterBackup")
+
+    async def aclose(self) -> None:
+        """Close this: every later call that reads or writes a set raises
+        :class:`~threetears.backup.store.EngineClosedError`.
+
+        The store is closed too when this owns it (``owns_store=True``), once; a second call closes nothing.
+
+        :return: nothing
+        :rtype: None
+        """
+        await self._store.aclose()
 
     # ------------------------------------------------------------------ create
 
@@ -440,6 +452,8 @@ class ClusterBackup:
         key = manifest_key(self._config.prefix, backup_id)
         try:
             return await self._read_manifest(key)
+        except EngineClosedError:
+            raise  # closed is not missing: the set may be there
         except Exception as exc:
             raise ManifestNotFoundError(f"no manifest for backup {backup_id}") from exc
 

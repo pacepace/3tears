@@ -142,6 +142,13 @@ _VIOLATIONS: dict[str, list[str]] = {
         "class WidgetCollection:\n    async def purge(self, conn):\n        await self.delete_prefixes([{'a': 1}], conn=conn)\n",
         "class PrefixStore:\n    async def delete_prefixes(self, table, prefixes, *, conn):\n        return 0\n\n"
         "    async def purge(self, conn):\n        await self.delete_prefixes('t', [{'a': 1}], conn=conn)\n",
+        # an L3 backend's bulk delete names its table and max_rows, whatever its receiver is called
+        "async def purge(backend, keys):\n    await backend.delete_many('t', keys, max_rows=500)\n",
+        "async def purge(store, keys, conn):\n    await store.delete_many('t', keys, max_rows=500, conn=conn)\n",
+        "async def purge(store, keys):\n    await store.delete_many(keys, max_rows=500)\n",
+        "async def purge(store, args):\n    await store.delete_many(*args)\n",
+        # delete_many returning the rows it deleted is the same row write
+        "async def purge(store, keys, conn):\n    await store.delete_many_returning('t', keys, max_rows=500, conn=conn)\n",
     ],
     RULE_WHOLE_REREAD: [
         "async def all_roles(pool):\n    return await pool.fetch('SELECT id, name FROM roles')\n",
@@ -197,6 +204,9 @@ _COMPLIANT: dict[str, list[str]] = {
         # the collection calling its own delete_prefixes is the epoch-advancing primitive the advice names
         "class WidgetCollection:\n    async def delete_prefixes(self, prefixes, *, conn):\n        return 0\n\n"
         "    async def _delete_replaced(self, replaces, conn):\n        await self.delete_prefixes(replaces, conn=conn)\n",
+        # an object store's delete_many(keys) removes objects, not rows: no collection caches them
+        "async def prune(store, keys):\n    await store.delete_many(keys)\n",
+        "class EncryptedObjectStore:\n    async def delete_many(self, keys):\n        await self._inner.delete_many(keys)\n",
     ],
     RULE_WHOLE_REREAD: [
         "async def one(pool, key):\n    return await pool.fetchrow('SELECT * FROM roles WHERE id = $1', key)\n",

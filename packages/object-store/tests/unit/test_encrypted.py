@@ -8,13 +8,15 @@ pass-through of the non-body operations.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 from cryptography.exceptions import InvalidTag
 from pydantic import SecretStr
 
-from threetears.interfaces.media import ObjectListing, ObjectStore, PresignedUploadStore
+from threetears.interfaces.media import ClosableObjectStore, ObjectListing, ObjectStore, PresignedUploadStore
 from threetears.object_store.encrypted import EncryptedObjectStore
+from threetears.object_store.filesystem import FilesystemObjectStore
 from threetears.object_store.s3 import S3ObjectStore
 
 
@@ -231,6 +233,44 @@ async def test_presigned_url_passes_through() -> None:
     url = await store.presigned_get_url("k", expires_in=60)
     assert url == "https://example.test/k?exp=60"
     assert inner.presign_calls == [("k", 60)]
+
+
+class _ClosingMemStore(_MemStore):
+    """an in-memory store that holds something to close, and counts its closes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.closes = 0
+
+    async def aclose(self) -> None:
+        self.closes += 1
+
+
+async def test_aclose_passes_through_to_the_inner_store() -> None:
+    inner = _ClosingMemStore()
+    store = _store(inner)
+    assert isinstance(store, ClosableObjectStore)
+
+    await store.aclose()
+    assert inner.closes == 1
+    await store.aclose()
+    assert inner.closes == 2  # each close is the inner store's, which says what a second one does
+
+
+async def test_aclose_over_a_store_with_nothing_to_close_is_harmless() -> None:
+    inner = _MemStore()
+    assert not isinstance(inner, ClosableObjectStore)
+    store = _store(inner)
+
+    await store.aclose()
+    await store.put("k", _emit(b"data"), content_type="text/plain")
+    assert await _collect(store.open_read("k")) == b"data"
+
+
+def test_which_stores_hold_something_to_close(tmp_path: Path) -> None:
+    s3 = S3ObjectStore(endpoint_url="http://minio:9000", access_key="k", secret_key="s", bucket="b")
+    assert isinstance(s3, ClosableObjectStore)
+    assert not isinstance(FilesystemObjectStore(tmp_path), ClosableObjectStore)
 
 
 @pytest.mark.asyncio
