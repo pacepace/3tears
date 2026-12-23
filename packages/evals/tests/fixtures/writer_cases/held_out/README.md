@@ -10,7 +10,7 @@ These are held-out acceptance cases: never dev, and never rung-5 replays.
 | r2 | reference input r2 | reference | r2 | 4,577 | r2-config-sweep.md |
 | r3 | reference input r3 | reference | r3 | 3,495 | r3-classifier.md |
 | r4 | reference input r4 | reference | r4 | 2,943 | r4-tradeoff.md |
-| s1 | shape s1, three aspects | shape | s1 | 44,401 | none |
+| s1 | shape s1, three aspects | shape | s1 | 47,445 | none |
 | s2 | shape s2, a choice | shape | s2 | 17,882 | none |
 | s3 | shape s3, a measurement | shape | s3 | 19,887 | none |
 | s4 | shape s4, a change | shape | s4 | 13,489 | none |

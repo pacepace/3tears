@@ -60,7 +60,7 @@ Names every chunk builds against; the agent's design unless marked. A chunk that
 ## Chunks
 
 ### Chunk 01: The luck figure, and every comparison on each aspect
-- `luck_p` in `analysis/stats.py`, exact where it can be. `Contrast.luck` on the report input for corrected contrasts, and `ReportInput.exploratory`: every other
+- `luck_p` in `packages/evals/src/threetears/evals/analysis/luck.py` (built in the statistics module, moved out so that module stays as certified), exact where it can be. `Contrast.luck` on the report input for corrected contrasts, and `ReportInput.exploratory`: every other
   measure and judged dimension against the control, aspect by aspect, with its delta, interval and luck. Figure keys and `contrasts_list` read both.
 - Done when: on round B's stored bundle the figures equal the hand computation (Haiku under 0.1% on arrival and queue; 1214 5.5% and 16%; the transcript lean
   on each aspect), and simulated identical arms fall under 5% no more than 5% of the time.
@@ -93,7 +93,7 @@ Names every chunk builds against; the agent's design unless marked. A chunk that
 - Discodon's owner approved one, at a $10 cap. Graded against the specimen.
 
 ### Chunk 07: The code-only campaign page says it too
-- `report/campaign/` and `report/aspect/` print the luck words where a comparison holds its per-case values.
+- `packages/evals/src/threetears/evals/analysis/report/campaign/` and `packages/evals/src/threetears/evals/analysis/report/aspect/` print the luck words where a comparison holds its per-case values.
 - Done when: a campaign with no written report prints neither retired phrase where a luck is held.
 
 partition: chunks 02, 03, 04, 05 and 05b in parallel, one worktree each, off this commit; the main session integrates here; 06 waits on all, 07 follows it.

@@ -2,7 +2,7 @@
 
 Dev tooling for ``3tears-evals``: it lives beside the package, not in it, and is not installed. Run it from the
 repository's root whenever ``test_stats_certificate.py`` says the certificate is stale, so before a tag only where a
-file that decides the numbers changed (``stats_certificate.DECIDES``; owner ruling, 2026-12-23; ``docs/testing.md``):
+file the claims are counted over changed (``stats_certificate.COUNTED``; owner ruling, 2026-12-23; ``docs/testing.md``):
 
     uv run python packages/evals/scripts/certify_stats.py
 

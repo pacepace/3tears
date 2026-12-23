@@ -600,7 +600,10 @@ _EVALS_BYTES = "1917a5a7ad63bd88c62dc92b2c8aed05caf211798a6ed1d7069e8756d5cc1051
 #: exploratory comparisons beside the corrected ones.
 #: The editor's and the analyst's moved again when the grammar came to name a measure recorded and compared on no arm
 #: (``not_compared.<measure>``).
-_EDITOR_BYTES = "270e53962d2dc4e112882a9a99ac1ed0ced47202c4273f92513e5f784b9742b8"
+#: The editor's alone moved again when a cost source's luck and share of the gap came to be withheld with the luck of the
+#: whole cost: the grammar's line on them says a share is stated only where luck "is measured and" would not easily give
+#: the gap. Diffed against the text served before: nothing else moved.
+_EDITOR_BYTES = "41ef543aa9d3d8368f4962f2a168034cb5e7f3686abd80701849863b4469e3a6"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.

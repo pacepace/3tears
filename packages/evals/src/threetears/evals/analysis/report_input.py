@@ -941,7 +941,7 @@ class CostSource(_Part):
         exclude_if=lambda value: value is None,
         description="Its share of the arm's cost gap against the control (with none, the reference arm), 1 for all of it: a source that moved the other way "
         "by no more than a twentieth of the gap counts 0, and the shares are of what the rest moved. None on the control, "
-        "where luck could easily give the whole gap, where a source moved the other way by more, and where either arm made "
+        "where luck could easily give the whole gap or is withheld on the cost, where a source moved the other way by more, and where either arm made "
         "a call nobody priced.",
     )
     change: Number | None = Field(
@@ -953,7 +953,8 @@ class CostSource(_Part):
         default=None,
         exclude_if=lambda value: value is None,
         description="How often two identical arms would differ on this source by at least this much, 0 to 1. None on the "
-        "control, where the arms share too few cases, and where either arm made a call nobody priced.",
+        "control, where the arms share too few cases, where either arm made a call nobody priced, and where the luck of "
+        "the arm's whole cost is withheld, the two arms having run too different numbers of repeats.",
     )
 
 

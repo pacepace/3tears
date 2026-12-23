@@ -19,21 +19,15 @@ from typing import Any
 
 import pytest
 
-from packages.evals.tests.campaign_support import ASKED_AT
-from packages.evals.tests.factories import fixture_variant_key, make_aspect_campaign
-from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
+from packages.evals.tests.factories import fixture_variant_key
 from packages.evals.tests.fixtures.toyhost.kind import FIELD_COUNT_ERROR
-from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
-from packages.evals.tests.run_facts_support import ASPECT, CHECK, RAN_AT, campaign_over, result_of
+from packages.evals.tests.no_control_support import DEAR, FIRST, LIKE, no_control_bundle
+from packages.evals.tests.run_facts_support import ASPECT, campaign_over, result_of
 from packages.evals.tests.run_facts_support import run_of as control_run_of
-from packages.evals.tests.factories import make_eval_run
-from threetears.evals.analysis import assemble_context_bundle
 from threetears.evals.analysis.analyst.cited import contrast_key
 from threetears.evals.analysis.analyst.facts import contrasts_list
 from threetears.evals.analysis.analyst.snapshot import analyst_input
 from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, TRIAL_PASS_NAME, evidence_digest
-from threetears.evals.analysis.campaign_bundle import CampaignBundle, build_campaign_bundle
-from threetears.evals.analysis.campaign_readings import campaign_readings
 from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.doc_page.compare import compare_table
 from threetears.evals.analysis.report.doc_page.store import doc_verdicts
@@ -46,65 +40,7 @@ from threetears.evals.analysis.report.keys.luck import read_from
 from threetears.evals.analysis.report.luck_words import luck_verdict, too_few_cases
 from threetears.evals.analysis.report_input import Contrast, ReportInput, StoppedRuns
 from threetears.evals.analysis.report_input_build import report_input
-from threetears.evals.kernel.identity import IDENTITY_VERSION
-from threetears.evals.kernel.declaration import CampaignArm
 from threetears.evals.kernel.report_doc import PageCompare, ReportDoc
-from threetears.evals.schema.models import GoalStateOutcome, RoleUsage
-
-#: The three arms: the reference passes every case, the second half of them at twice the cost, the third all of them.
-FIRST, DEAR, LIKE = "first", "dear", "like"
-
-
-def _bundle(arms: tuple[str, ...] = (FIRST, DEAR, LIKE), *, reference: bool = True, cases: int = 12) -> CampaignBundle:
-    """An exploratory campaign of the arms over one aspect; ``dear`` fails its even cases and costs twice as much."""
-    runs = [
-        make_eval_run(
-            id=f"run-{arm}",
-            status="completed",
-            candidate_model=arm,
-            test_case_ids=[f"tc-{index}" for index in range(cases)],
-            created_at=RAN_AT,
-        )
-        for arm in arms
-    ]
-
-    def result(run: Any, index: int) -> Any:
-        dear = run.candidate_model == DEAR
-        spent = (0.04 + index * 0.0002) if dear else 0.02 + index * 0.0001
-        return result_of(
-            run,
-            index,
-            usage=[RoleUsage(role="candidate", model=run.candidate_model, cost_usd=spent, call_count=1)],
-            goal_state_outcomes=[GoalStateOutcome(expression=CHECK, passed=not (dear and index % 2 == 0))],
-            host_measures={FIELD_COUNT_ERROR: 3.0 if dear else 1.0},
-        )
-
-    listed = [
-        CampaignArm(
-            identity_version=IDENTITY_VERSION,
-            label=arm,
-            role="candidate",
-            variant_key=fixture_variant_key(arm),
-            reference=reference and place == 0,
-        )
-        for place, arm in enumerate(arms)
-    ]
-    campaign = make_aspect_campaign(
-        id="campaign-no-control",
-        label=ASPECT,
-        run_ids=[run.id for run in runs],
-        design=None,
-        arms=listed,
-        scope_id=runs[0].scope_id,
-        name="no control",
-        subject_id=runs[0].subject_snapshot.subject_id,
-        subject_kind="s",
-        created_at=ASKED_AT,
-    )
-    results = {run.id: [result(run, index) for index in range(cases)] for run in runs}
-    bundle = assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=toyhost_profile())
-    readings = campaign_readings(campaign, {ASPECT: bundle}, arms=listed)
-    return build_campaign_bundle(campaign, [bundle], arms=listed, readings=readings)
 
 
 def _held(arm: str, measure: str, held: ReportInput) -> Contrast:
@@ -121,7 +57,7 @@ def _table(held: ReportInput, **compare: Any) -> DocCompare | None:
 
 
 def test_the_bundle_holds_each_arm_s_cases_and_decides_nothing_by_them() -> None:
-    (aspect,) = _bundle().aspects
+    (aspect,) = no_control_bundle().aspects
     comparisons = aspect.multiple_comparisons
     assert comparisons.families == [] and comparisons.exploratory is None and comparisons.withheld
     assert len(comparisons.arm_cases) == 3
@@ -146,7 +82,7 @@ def test_a_campaign_with_a_control_holds_no_arm_s_cases_and_compares_with_the_co
 
 
 def test_each_arm_is_read_against_the_reference_untested_with_its_luck_and_range() -> None:
-    held = analyst_input(_bundle())
+    held = analyst_input(no_control_bundle())
     assert held.contrasts == [] and held.contrast_families == []
     assert {(one.arm, one.control) for one in held.every_contrast} == {(DEAR, FIRST), (LIKE, FIRST)}
     passed = _held(DEAR, TRIAL_PASS_NAME, held)
@@ -162,12 +98,12 @@ def test_each_arm_is_read_against_the_reference_untested_with_its_luck_and_range
 
 
 def test_the_comparisons_are_the_analyst_s_alone() -> None:
-    bare = report_input(_bundle())
+    bare = report_input(no_control_bundle())
     assert bare.every_contrast == [] and bare.caveats.stopped == []
 
 
 def test_with_no_reference_every_pair_is_read_on_the_opening_measures() -> None:
-    held = analyst_input(_bundle(reference=False))
+    held = analyst_input(no_control_bundle(reference=False))
     assert held.base_arm is None
     assert {(one.arm, one.control) for one in held.every_contrast} == {(DEAR, FIRST), (LIKE, FIRST), (LIKE, DEAR)}
     assert {one.measure for one in held.every_contrast} == {TRIAL_PASS_NAME, FLOOR_COST_MEASURE}
@@ -177,7 +113,7 @@ def test_with_no_reference_every_pair_is_read_on_the_opening_measures() -> None:
 
 @pytest.mark.parametrize(("arms", "pairs"), [(8, 28), (9, 8)])
 def test_past_eight_arms_each_is_read_against_the_first_listed(arms: int, pairs: int) -> None:
-    held = analyst_input(_bundle(tuple(f"arm-{place}" for place in range(arms)), reference=False, cases=2))
+    held = analyst_input(no_control_bundle(tuple(f"arm-{place}" for place in range(arms)), reference=False, cases=2))
     read = {(one.arm, one.control) for one in held.every_contrast}
     assert len(read) == pairs
     if pairs < arms:
@@ -188,14 +124,14 @@ def test_past_eight_arms_each_is_read_against_the_first_listed(arms: int, pairs:
 
 
 def test_a_key_reads_an_arm_against_the_reference_and_a_pair_names_both() -> None:
-    held = analyst_input(_bundle())
+    held = analyst_input(no_control_bundle())
     key = contrast_key(held, _held(DEAR, TRIAL_PASS_NAME, held))
     assert key == f"aspects.{ASPECT}.contrast.{DEAR}.{TRIAL_PASS_NAME}"
     assert (
         render(f"{{{key}.delta|abs}} points ({{{key}.luck|tag}})", {}, forms=PageForms.of(held)) == "50 points (likely)"
     )
     assert resolve(f"multiples.{DEAR}.{FLOOR_COST_MEASURE}", held).value == pytest.approx(2.0, abs=0.05)
-    pairs = analyst_input(_bundle(reference=False))
+    pairs = analyst_input(no_control_bundle(reference=False))
     (one,) = [c for c in pairs.exploratory if (c.arm, c.control, c.measure) == (LIKE, DEAR, TRIAL_PASS_NAME)]
     named = contrast_key(pairs, one)
     assert named == f"aspects.{ASPECT}.contrast.{LIKE}.from.{DEAR}.{TRIAL_PASS_NAME}"
@@ -203,7 +139,7 @@ def test_a_key_reads_an_arm_against_the_reference_and_a_pair_names_both() -> Non
 
 
 def test_the_listing_names_the_arm_each_is_read_against() -> None:
-    listing = contrasts_list(analyst_input(_bundle()), arm_filter=DEAR)
+    listing = contrasts_list(analyst_input(no_control_bundle()), arm_filter=DEAR)
     assert listing.contrasts and {row.standing for row in listing.contrasts} == {"exploratory", "descriptive"}
     assert {row.against.value for row in listing.contrasts if row.against is not None} == {FIRST}
     assert all(row.against is not None and row.figures for row in listing.contrasts)
@@ -213,7 +149,7 @@ def test_the_listing_names_the_arm_each_is_read_against() -> None:
 
 
 def test_the_table_reads_against_the_reference_and_says_what_the_rest_came_to() -> None:
-    held = analyst_input(_bundle())
+    held = analyst_input(no_control_bundle())
     table = _table(held, arms=[DEAR], measures=[TRIAL_PASS_NAME, FLOOR_COST_MEASURE])
     assert table is not None and (table.control, table.arm) == (FIRST, DEAR)
     passed, cost = table.groups
@@ -226,7 +162,7 @@ def test_the_table_reads_against_the_reference_and_says_what_the_rest_came_to() 
 
 
 def test_a_document_names_the_arm_its_table_reads_against_where_no_reference_is_marked() -> None:
-    held = analyst_input(_bundle(reference=False))
+    held = analyst_input(no_control_bundle(reference=False))
     assert _table(held, arms=[LIKE], measures=[TRIAL_PASS_NAME]) is None
     # The pair is held the other way round: read from the named arm's side, its sign and values turn together.
     table = _table(held, arms=[FIRST], measures=[TRIAL_PASS_NAME], against=DEAR)
@@ -236,7 +172,7 @@ def test_a_document_names_the_arm_its_table_reads_against_where_no_reference_is_
 
 
 def test_a_comparison_turned_twice_is_itself() -> None:
-    held = analyst_input(_bundle())
+    held = analyst_input(no_control_bundle())
     one = _held(DEAR, FLOOR_COST_MEASURE, held)
     (turned,) = read_from(held, [one], DEAR)
     assert (turned.arm, turned.control) == (FIRST, DEAR)
@@ -292,7 +228,7 @@ def _faults(held: ReportInput, compare: dict[str, Any] | None) -> list[tuple[str
 
 
 def test_the_check_asks_for_the_table_the_pass_rate_and_an_arm_to_read_against() -> None:
-    held, pairs = analyst_input(_bundle()), analyst_input(_bundle(reference=False))
+    held, pairs = analyst_input(no_control_bundle()), analyst_input(no_control_bundle(reference=False))
     ((path, fault),) = _faults(held, None)
     assert path == "compare" and "no table" in fault
     assert _faults(held, {"arms": [DEAR], "measures": [TRIAL_PASS_NAME]}) == []
@@ -327,7 +263,7 @@ def test_eight_cases_are_the_fewest_whose_luck_can_be_clear() -> None:
 
 
 def test_an_aspect_with_too_few_cases_is_one_line_under_the_table_unless_the_table_is_its() -> None:
-    held = analyst_input(_bundle())
+    held = analyst_input(no_control_bundle())
     document = held.model_dump(mode="json", by_alias=True)
     small = dict(document["aspects"][0], id="small", name="small", scoreboard=None)
     row = {"ran": 5, "usable": 5, "passed": 0, "cases": 5}
@@ -343,7 +279,7 @@ def test_an_aspect_with_too_few_cases_is_one_line_under_the_table_unless_the_tab
     table = _table(ReportInput.model_validate(document), arms=[DEAR], measures=[TRIAL_PASS_NAME])
     assert table is not None and [row.aspect for row in table.groups[0].rows] == [ASPECT.capitalize()]
     assert "Small: only 5 cases, too few to tell (every version passed 0 of 5)." in table.notes
-    alone = analyst_input(_bundle(cases=5))
+    alone = analyst_input(no_control_bundle(cases=5))
     rows = _table(alone, arms=[LIKE], measures=[TRIAL_PASS_NAME])
     assert rows is not None and [row.so for row in rows.groups[0].rows] == ["only 5 cases, too few to tell"]
 
@@ -352,7 +288,7 @@ def test_an_aspect_with_too_few_cases_is_one_line_under_the_table_unless_the_tab
 def test_a_measure_every_arm_reads_at_one_end_of_on_few_cases_is_a_line_not_the_first_row(
     level: float, delta: float, gathered: bool
 ) -> None:
-    held = analyst_input(_bundle(cases=5))
+    held = analyst_input(no_control_bundle(cases=5))
     document = held.model_dump(mode="json", by_alias=True)
     for part in ("contrasts", "exploratory"):
         for contrast in document[part]:
@@ -376,7 +312,7 @@ def test_a_measure_every_arm_reads_at_one_end_of_on_few_cases_is_a_line_not_the_
 
 
 def _stopped(*held: dict[str, Any]) -> tuple[str, str]:
-    given = analyst_input(_bundle())
+    given = analyst_input(no_control_bundle())
     caveats = given.caveats.model_copy(update={"stopped": [StoppedRuns.model_validate(one) for one in held]})
     read = given.model_copy(update={"caveats": caveats})
     look, forms = block_look(read, fact_arms(read)), PageForms.of(read)

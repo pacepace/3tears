@@ -466,7 +466,7 @@ class AspectRow(_Fact):
         description="What each candidate's cost gap against the control is made of "
         "(`aspects.<aspect>.cost_source.<arm>.<source>.gap_share`: candidate its own calls, inner_agent models its tools "
         "call, external paid tools, tools the last two together); an arm is absent where its gap has no such shares (luck "
-        "could easily give it, or its sources moved opposite ways). Read it before naming a cause for a cost gap; "
+        "could easily give it or is not measured, or its sources moved opposite ways). Read it before naming a cause for a cost gap; "
         f"measure_read on {FLOOR_COST_MEASURE} holds each source's dollars and luck. Where cost_at_set_rate says a price was set, "
         "`external.times_without` is here too: the arm's cost over the control's with paid tools left out of both.",
     )

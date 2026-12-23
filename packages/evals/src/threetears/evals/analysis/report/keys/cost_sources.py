@@ -164,8 +164,8 @@ COST_SOURCE_FAMILY: Final[_Family] = _family_of(
     ),
     what="what an arm's production cost is made of on one aspect, so a cost gap is explained by what spent it: each "
     f"source's dollars ({_SOURCES_SAID}), the first three summing to the arm's cost, then beside each its `change` from "
-    "the control's, that change's `luck`, its `gap_share`, the share of the whole gap it is (stated only where luck would "
-    "not easily give the gap and no source moved far the other way: where it is refused, say each source's change), and "
+    "the control's, that change's `luck`, its `gap_share`, the share of the whole gap it is (stated only where luck is "
+    "measured and would not easily give the gap and no source moved far the other way: where it is refused, say each source's change), and "
     "`unpriced`, the replies with a call nobody priced (its dollars are then at least what is stated, and no share is); "
     "`external.times_without` is the arm's cost over the control's with paid tools left out of both",
     resolve=_cost_source,

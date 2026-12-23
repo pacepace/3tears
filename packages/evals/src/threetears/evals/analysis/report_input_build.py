@@ -90,7 +90,14 @@ from threetears.evals.analysis.depth import Precision as BundlePrecision
 from threetears.evals.analysis.depth_reading import AspectDepth, aspect_depth
 from threetears.evals.kernel.numbers import format_number
 from threetears.evals.schema.reading_states import Coordinate, StateOf
-from threetears.evals.analysis.comparison_luck import comparison_luck, luck_read
+from threetears.evals.analysis.comparison_luck import (
+    Observations,
+    cells_read,
+    comparison_luck,
+    cost_observations,
+    luck_read,
+    paired_luck,
+)
 from threetears.evals.analysis.completeness import bundle_stopped_short, unfinished_opening
 from threetears.evals.analysis.caveats import evidence_of, gate_of, raise_caveats, screen
 from threetears.evals.analysis.report_input import (
@@ -138,8 +145,8 @@ from threetears.evals.analysis.report_input import (
     Stratum,
     Unanswered,
 )
-from threetears.evals.analysis.luck import LUCK_EDGE, luck_p
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, contrast_cases, contrast_samples
+from threetears.evals.analysis.luck import LUCK_EDGE
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, contrast_samples
 from threetears.evals.analysis.style import (
     check_held,
     declared_arm_names,
@@ -1077,14 +1084,7 @@ class _Builder:
         cells: tuple[ArmCases, ArmCases],
     ) -> Contrast:
         """One arm against another on one reading, from what each scored case by case."""
-        theirs, ours = (
-            {case: read for case, read in zip(cell.cases, cell.values[kind][name], strict=True) if read is not None}
-            for cell in cells
-        )
-        values = [{case: value for case, (value, _) in side.items()} for side in (theirs, ours)]
-        before, after, paired = contrast_samples(*values)
-        cases = contrast_cases(*values)
-        counts = [theirs[case][1] for case in cases[0]], [ours[case][1] for case in cases[1]]
+        (before, after), counts, paired = cells_read(cells, kind, name)
         base, arm = cells
         return Contrast(
             arm=self.arm(arm.variant_key),
@@ -1162,14 +1162,17 @@ class _Builder:
         for aspect in self.bundle.aspects:
             split = split_arms(aspect.cells)
             held = {
-                self.arm(row.variant_key): row.cost_sources
+                self.arm(row.variant_key): (row.variant_key, row.cost_sources)
                 for row in aspect.scoreboard
                 if row.cost_sources is not None and "served_model" not in split.get(row.variant_key, {})
             }
             against = held.get(base) if base is not None else None
             if held:
                 found[aspect.aspect] = {
-                    arm: _cost_parts(sources, None if arm == base else against) for arm, sources in held.items()
+                    arm: _cost_parts(sources, None, [])
+                    if against is None or arm == base
+                    else _cost_parts(sources, against[1], cost_observations(aspect, against[0], key))
+                    for arm, (key, sources) in held.items()
                 }
         return found
 
@@ -1548,10 +1551,13 @@ _STATED_SOURCES: Mapping[str, tuple[ProductionCostSource, ...]] = MappingProxyTy
 )
 
 
-def _cost_parts(arm: ArmCostSources, control: ArmCostSources | None) -> CostSources:
+def _cost_parts(
+    arm: ArmCostSources, control: ArmCostSources | None, observations: Sequence[Observations]
+) -> CostSources:
     """An arm's cost per reply by source; beside each, against ``control`` (None for the control itself), its change,
-    that change's luck, and its share of the gap where the gap has shares (:func:`_gap_shares`)."""
-    shares = _gap_shares(arm, control) if control is not None else {}
+    that change's luck, and its share of the gap where the gap has shares (:func:`_gap_shares`). ``observations`` is how
+    many replies each case's cost averages (:func:`~threetears.evals.analysis.comparison_luck.cost_observations`)."""
+    shares = _gap_shares(arm, control, observations) if control is not None else {}
 
     def part(sources: tuple[ProductionCostSource, ...]) -> CostSource:
         usd, unpriced = _spent(arm, sources), max(_of(arm, source).unpriced for source in sources)
@@ -1564,22 +1570,25 @@ def _cost_parts(arm: ArmCostSources, control: ArmCostSources | None) -> CostSour
             unpriced=unpriced,
             gap_share=min(1.0, math.fsum(shares[source] for source in sources)) if shares else None,
             change=None if usd is None or theirs is None else usd - theirs,
-            luck=_cost_luck(control, arm, sources) if priced else None,
+            luck=_cost_luck(control, arm, sources, observations) if priced else None,
         )
 
     return CostSources(replies=arm.replies, **{name: part(sources) for name, sources in _STATED_SOURCES.items()})
 
 
-def _gap_shares(arm: ArmCostSources, control: ArmCostSources) -> dict[ProductionCostSource, float]:
+def _gap_shares(
+    arm: ArmCostSources, control: ArmCostSources, observations: Sequence[Observations]
+) -> dict[ProductionCostSource, float]:
     """Each source's share of the gap between two arms' costs, summing to 1; none where the gap has no such shares.
 
-    A gap luck could easily give is not made of anything. Nor is one left over after sources cancelled: with one arm's
-    own calls dearer and its tools cheaper by more, the tools would read as 135% of the gap. A small move the other way
-    (:data:`_AGAINST_THE_GAP`) is let through as no part of it, so "its tools are all of it" can still be said.
+    A gap luck could easily give is not made of anything, and one whose luck is withheld is not shown to be more. Nor is
+    one left over after sources cancelled: with one arm's own calls dearer and its tools cheaper by more, the tools
+    would read as 135% of the gap. A small move the other way (:data:`_AGAINST_THE_GAP`) is let through as no part of
+    it, so "its tools are all of it" can still be said.
     """
     if any(_of(side, source).unpriced for side in (arm, control) for source in PRODUCTION_COST_SOURCES):
         return {}
-    luck = _cost_luck(control, arm, PRODUCTION_COST_SOURCES)
+    luck = _cost_luck(control, arm, PRODUCTION_COST_SOURCES, observations)
     gap = arm.total - control.total
     if luck is None or luck > LUCK_EDGE or not gap:
         return {}
@@ -1605,10 +1614,20 @@ def _spent(arm: ArmCostSources, sources: Collection[ProductionCostSource]) -> fl
     return math.fsum(known) if len(known) == len(dollars) else None
 
 
-def _cost_luck(control: ArmCostSources, arm: ArmCostSources, sources: Collection[ProductionCostSource]) -> float | None:
-    """How often luck alone would set two arms' spend on some sources this far apart."""
+def _cost_luck(
+    control: ArmCostSources,
+    arm: ArmCostSources,
+    sources: Collection[ProductionCostSource],
+    observations: Sequence[Observations],
+) -> float | None:
+    """How often luck alone would set two arms' spend on some sources this far apart; None where the arms are not paired,
+    and where the luck of their cost is withheld under any rig, by the one rule that withholds it
+    (:func:`~threetears.evals.analysis.comparison_luck.paired_luck`)."""
     first, second, paired = contrast_samples(_by_case(control, sources), _by_case(arm, sources))
-    return luck_p(first, second, paired=paired)
+    if not paired:
+        return None
+    lucks = [paired_luck((first, second), counts) for counts in observations or [None]]
+    return None if None in lucks else lucks[0]
 
 
 def _by_case(arm: ArmCostSources, sources: Collection[ProductionCostSource]) -> dict[str, float]:

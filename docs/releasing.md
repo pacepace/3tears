@@ -99,7 +99,7 @@ An intra-family API addition ships in a MINOR bump
      `test_the_released_table_is_the_one_the_release_shipped` fails while the table differs from the
      tag's.
    - **The evals statistics are certified on the files that decide them.** `release.yml` refuses a commit where one of
-     those files (`stats_certificate.DECIDES`) is not the one certified, and the pre-push hook refuses the tag. Run
+     those files (`stats_certificate.COUNTED`: the files that decide the numbers, and the luck figure's) is not the one certified, and the pre-push hook refuses the tag. Run
      `uv run python packages/evals/scripts/certify_stats.py` and commit the certificate when one has changed, not before
      every tag (`docs/testing.md`, "Statistical simulations").
 2. PR into `develop`.

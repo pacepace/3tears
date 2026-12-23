@@ -181,7 +181,7 @@ This list is fixed. It doesn't grow with new eval types.
 4. The confidence form matches: no plain `high` while caveats are open.
 5. No internal id, hash or measure key appears above the appendix.
 6. The full-results appendix and Method are present.
-8. Page one is short and compares what was compared: each part within its cap as printed (§5), no undecided phrase the luck figure replaces ("cannot tell apart", "not separated"), and `compare` set wherever the snapshot compares an arm with a control.
+8. Page one is short and compares what was compared: each part within its cap as printed (§5), and `compare` set wherever the snapshot compares an arm with a control.
 7. `check.py` passes at 1200, 1104, 688 and 390 px, in light and dark. Held by the package's browser tests, not at storage: no browser runs when a report is stored.
 
 ### Editor rubric (each item scored 0–2 with a reason)

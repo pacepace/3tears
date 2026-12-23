@@ -1,13 +1,13 @@
 ---
 schema: 1
-type: feat
+type: feature
 scope: evals-report-luck
 date: 2026-12-22
 title: A report says how often luck alone would give each gap, on a short page one that names what could overturn it
 closes: []
 ---
 
-A written report opens on a short page one: a headline, a table of the one or two candidates against the control, what explains the result, what favours each side, and the caveats that could change the call, the rest folded behind their count. Each gap is said with how often two identical versions would differ this much ("6% of the time"), in three bands: clear, likely, could be chance. "The evidence cannot tell them apart" is no longer written, and the report check refuses it. Charts of changes draw a likely range that agrees with that figure. The stricter corrected test still decides every verdict, gate, floor and stopping rule, and has a fold of its own in the appendix.
+A written report opens on a short page one: a headline, a table of the one or two candidates against the control, what explains the result, what favours each side, and the caveats that could change the call, the rest folded behind their count. Each gap is said with how often two identical versions would differ this much ("6% of the time"), in three bands: clear, likely, could be chance. "The evidence cannot tell them apart" is no longer written by code; no check reads a document's words, so the editor judges a writer's. Charts of changes draw a likely range that agrees with that figure. The stricter corrected test still decides every verdict, gate, floor and stopping rule, and has a fold of its own in the appendix.
 
 The appendix lists every other comparison an arm at a time, says in words what a pass is, and says what each arm's cost is made of. An arm is named by its name alone, with no letter tag.
 

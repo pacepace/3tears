@@ -16,16 +16,17 @@ from dataclasses import dataclass
 from typing import Final
 
 from threetears.evals.analysis.analyst.cited import cite_if
+from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE
 from threetears.evals.analysis.report.charts import BarRow, BarsChart, BarsPanel, LuckRead
 from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES, set_rate_tools
 from threetears.evals.analysis.report.keys.names import reader_name
-from threetears.evals.analysis.report.luck_words import LUCK_UNKNOWN, luck_said
+from threetears.evals.analysis.report.luck_words import LUCK_UNKNOWN, LUCK_WITHHELD, luck_said
 from threetears.evals.analysis.report.parts.charting import ChartContext, Drawn, figure_kind, money_drawn
 from threetears.evals.analysis.report.parts.look import Quantity, magnitude_domain
 from threetears.evals.analysis.report.parts.words import GAP_SHARE_TEMPLATE, SET_RATE_NOTE, UNPRICED_SOURCES_NOTE
 from threetears.evals.analysis.report.rows import CostSplit
 from threetears.evals.analysis.report.words import label_case
-from threetears.evals.analysis.report_input import CostSource, Number
+from threetears.evals.analysis.report_input import CostSource, Number, ReportInput
 
 __all__ = ["cost_parts", "cost_source_bars", "cost_source_notes"]
 
@@ -47,7 +48,8 @@ class CostPart:
     :ivar said: Those dollars as printed.
     :ivar change: Its change from the control's as printed; empty where none is held.
     :ivar share: Its share of the cost gap as printed; empty where none is stated.
-    :ivar luck: How often luck alone would give the change, in words; empty where no change is held.
+    :ivar luck: How often luck alone would give the change, in words, or that it is not measured, and why where the cost's
+        own is withheld; empty where no change is held.
     """
 
     source: str
@@ -91,6 +93,19 @@ def _drawn(context: ChartContext, splits: list[CostSplit]) -> tuple[Quantity, Qu
     return drawn, context.forms.chart_changes(drawn, changes, measure=_COST, kind=kind)
 
 
+def _luck_words(report_input: ReportInput, split: CostSplit, part: CostSource) -> str:
+    """How often luck alone would give a source's change, in words; where it is not measured, for the reason the arm's
+    whole cost gives in its own contrast."""
+    if part.luck is not None:
+        return luck_said(float(part.luck))
+    withheld = any(
+        one.luck_withheld is not None
+        for one in report_input.every_contrast
+        if (one.aspect, one.arm, one.measure) == (split.aspect, split.arm, FLOOR_COST_MEASURE)
+    )
+    return LUCK_WITHHELD if withheld else LUCK_UNKNOWN
+
+
 def cost_parts(context: ChartContext) -> list[CostPart]:
     """Every source of every arm's cost the chart reads: by source, then aspect, then arm in the chart's order.
 
@@ -115,7 +130,7 @@ def cost_parts(context: ChartContext) -> list[CostPart]:
                     key = f"aspects.{aspect}.cost_source.{split.arm}.{source}.gap_share"
                     held = cite_if(key, report_input, forms=forms)
                     share = held.reads if held is not None else ""
-                    luck = luck_said(float(part.luck)) if part.luck is not None else LUCK_UNKNOWN
+                    luck = _luck_words(report_input, split, part)
                 said = forms.chart_note(value, drawn, measure=_COST, kind=kind).text
                 parts.append(
                     CostPart(

@@ -38,6 +38,9 @@ packages (bumped in lock-step).
 
 **Fixed.** `levers_effects` raised on a setting only a candidate states; it reads it as unstated on the control (#1634).
 
+The luck beside each part of a cost, and each part's share of the gap, are withheld wherever the luck of the whole cost is:
+where the two arms ran too different numbers of repeats. A page printed them while it withheld the cost's own.
+
 ### evals: a page with no written report says how likely luck is
 
 **Changed.** Code's own campaign and aspect pages, the quick print and the exit line say a change by how often luck alone
@@ -224,10 +227,10 @@ can stop the web check at the criterion's hold: the claims left are skipped, nev
 
 ### evals: a tag is held to the files that decide the certified statistics
 
-**Changed:** a tag or consumer pin is held to the files that decide the certified statistics
-(`stats_certificate.DECIDES`), no longer to every file the certification imports. `scripts/check-stats-certificate.py`
+**Changed:** a tag or consumer pin is held to the files the certified claims are counted over
+(`stats_certificate.COUNTED`: the files that decide the statistics, and the luck figure's), no longer to every file the certification imports. `scripts/check-stats-certificate.py`
 refuses a commit only when one of those files is not the one certified, the certificate's record of files was altered,
-or a claim does not hold. Certify again when a deciding file changes, not before every tag.
+or a claim does not hold. Certify again when one of those files changes, not before every tag.
 
 ### evals: a web step cut short says so, and the statistics certificate can be trusted (#1604, #1576, #1561)
 
