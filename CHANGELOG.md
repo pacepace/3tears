@@ -154,6 +154,11 @@ engines unresponsive, so this result set is narrower than the query: ..." instea
   attempt read 50.1-50.7 ms in 22 of 2,000 runs, missing the message's `50.0 ms`. The scripted host in
   `test_loop_lateness.py` now ticks end to end across the block, each tick exactly as late as the script says, for
   every test that scripts it.
+- core: the tests in `test_loop_lateness.py` whose host is scripted still read the process's real major page faults,
+  so a real fault during a scripted block marked the window untrusted: with the real reading made to report 5 faults
+  a block, 15 of them failed. The scripted host now has its own disk-wait reading, scripted like its ticks
+  (`_ScriptedHost.disk_waits`, none unless a test scripts faults), and the `scripted` fixture fails a test that scripts
+  the host without reading it; the tests that time the real host keep the real reading.
 
 ## v0.100.1 -- 2026-12-20
 

@@ -18,9 +18,9 @@ import sys
 import threading
 import time
 import inspect
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import Any, Final, Protocol, cast
 
 import pytest
 
@@ -140,7 +140,10 @@ async def test_a_quiet_host_is_measured_once_and_its_measurement_judged() -> Non
         taken.append(1)
         return [(0.05, 0.052)], _quiet_host(0.0, 0.2)
 
-    assert await trusted(measure, _window, host_may_be_late=_BUDGET) == ([(0.05, 0.052)], _quiet_host(0.0, 0.2))
+    assert await trusted(measure, _window, host_may_be_late=_BUDGET, disk_waits=_no_disk_waits) == (
+        [(0.05, 0.052)],
+        _quiet_host(0.0, 0.2),
+    )
     assert len(taken) == 1
 
 
@@ -151,7 +154,7 @@ async def test_a_busy_host_is_retaken_and_a_quiet_retake_is_judged() -> None:
     async def measure() -> tuple[list[Tick], list[Tick]]:
         return [(0.05, 0.15)], next(hosts)
 
-    _, host = await trusted(measure, _window, host_may_be_late=_BUDGET)
+    _, host = await trusted(measure, _window, host_may_be_late=_BUDGET, disk_waits=_no_disk_waits)
     assert host == _quiet_host(0.0, 0.2)
 
 
@@ -165,15 +168,26 @@ async def test_a_host_busy_in_every_attempt_could_not_measure_never_a_pass_or_a_
         return [(0.05, 0.15)], _busy_host(0.0, 0.2, 0.05)
 
     with pytest.raises(CouldNotMeasure, match=r"^could not measure: the host's idle loop ran 50\.0 ms late"):
-        await trusted(measure, _window, host_may_be_late=_BUDGET)
+        await trusted(measure, _window, host_may_be_late=_BUDGET, disk_waits=_no_disk_waits)
     assert len(taken) == inspect.signature(trusted).parameters["attempts"].default
 
 
+def _fault_counts(per_window: Sequence[int]) -> Iterator[int]:
+    """the counts a scripted ``disk_waits=`` answers in turn: each window reads the count before and after its
+    measurement, so a window's faults are the step between them."""
+    return itertools.chain.from_iterable((0, faults) for faults in per_window)
+
+
 def _disk(per_window: list[int]) -> Callable[[], int]:
-    """scripted major page faults for ``disk_waits=``: each window reads the count before and after its measurement,
-    so a window's faults are the step between them."""
-    counts = iter(itertools.chain.from_iterable((0, faults) for faults in per_window))
+    """scripted major page faults for ``disk_waits=``, window by window (:func:`_fault_counts`)."""
+    counts = _fault_counts(per_window)
     return lambda: next(counts)
+
+
+def _no_disk_waits() -> int:
+    """the disk-wait reading of a test whose host's ticks are scripted: its process never waits on the disk. A test
+    whose host is scripted reads nothing of the real host, whose page faults would mark a window untrusted."""
+    return 0
 
 
 async def test_a_window_the_process_waited_on_the_disk_in_is_retaken_and_a_clean_retake_judged() -> None:
@@ -205,12 +219,29 @@ class _ScriptedHost:
     Its ticks run end to end from the block's start past its end, each asking the host loop's 1 ms and waking ``late``
     past it, so whatever window inside the block is judged, every tick it meets is ``late`` late and no more. Never
     one tick spanning the block: its lateness would then carry the block's own wall time, which a busy host stretches
-    (beside 24 CPU burners a scripted 50 ms read 50.1-50.7 ms in 22 of 2,000 runs, 2026-12-23)."""
+    (beside 24 CPU burners a scripted 50 ms read 50.1-50.7 ms in 22 of 2,000 runs, 2026-12-23).
+
+    Its process's page faults are scripted too (:meth:`disk_waits`), none unless a test says otherwise: a real fault
+    taken while a scripted block runs would mark the window untrusted, a verdict the real host made."""
 
     script: Iterator[float] = iter(())
+    #: the major page fault counts :meth:`disk_waits` answers in turn, then 0 for ever
+    faults: Iterator[int] = itertools.repeat(0)
+    #: how many times :meth:`disk_waits` was read since the host was scripted
+    disk_reads = 0
 
     def __init__(self) -> None:
         self.ticks: list[Tick] = []
+
+    @staticmethod
+    def disk_waits() -> int:
+        """the scripted host's process's major page faults so far, for ``disk_waits=``.
+
+        :return: the count
+        :rtype: int
+        """
+        _ScriptedHost.disk_reads += 1
+        return next(_ScriptedHost.faults)
 
     def __enter__(self) -> _ScriptedHost:
         self._began = time.perf_counter()
@@ -228,15 +259,30 @@ class _ScriptedHost:
         self.ticks = ticks
 
 
+class _Script(Protocol):
+    """what the ``scripted`` fixture hands a test: the host's lateness block by block, and its page faults window by
+    window (none unless given)."""
+
+    def __call__(self, lates: list[float], faults: Sequence[int] = ()) -> None: ...
+
+
 @pytest.fixture
-def scripted(monkeypatch: pytest.MonkeyPatch) -> Callable[[list[float]], None]:
-    """script the host's idle loop's lateness over each CPU probe's first take (a session's reference)."""
+def scripted(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Script]:
+    """script the host's idle loop's lateness over each CPU probe's first take (a session's reference), and its
+    process's page faults (:meth:`_ScriptedHost.disk_waits`). Fails a test that scripts the host and never reads its
+    page faults: that test's verdicts would then rest on the real host's."""
 
-    def script(lates: list[float]) -> None:
+    def script(lates: list[float], faults: Sequence[int] = ()) -> None:
         _ScriptedHost.script = iter(lates)
+        _ScriptedHost.faults = itertools.chain(_fault_counts(faults), itertools.repeat(0))
 
+    _ScriptedHost.faults = itertools.repeat(0)
+    _ScriptedHost.disk_reads = 0
     monkeypatch.setattr(loop_lateness, "HostTicker", _ScriptedHost)
-    return script
+    yield script
+    assert _ScriptedHost.disk_reads, (
+        "a test that scripts the host reads its page faults from it too: pass disk_waits=_ScriptedHost.disk_waits"
+    )
 
 
 def test_a_duration_on_a_quiet_host_is_taken_once(scripted: Callable[[list[float]], None]) -> None:
@@ -248,7 +294,7 @@ def test_a_duration_on_a_quiet_host_is_taken_once(scripted: Callable[[list[float
         taken.append(1)
         return 0.25
 
-    assert quietly(measure, host_may_be_late=_BUDGET) == 0.25
+    assert quietly(measure, host_may_be_late=_BUDGET, disk_waits=_ScriptedHost.disk_waits) == 0.25
     assert len(taken) == 1
 
 
@@ -260,7 +306,7 @@ def test_a_duration_on_a_busy_host_is_retaken_and_the_quiet_retake_kept(
     scripted([0.05, 0.0])
     durations = iter([9.0, 0.25])
 
-    assert quietly(lambda: next(durations), host_may_be_late=_BUDGET) == 0.25
+    assert quietly(lambda: next(durations), host_may_be_late=_BUDGET, disk_waits=_ScriptedHost.disk_waits) == 0.25
 
 
 def test_a_duration_the_host_was_busy_for_every_time_could_not_measure(scripted: Callable[[list[float]], None]) -> None:
@@ -269,7 +315,7 @@ def test_a_duration_the_host_was_busy_for_every_time_could_not_measure(scripted:
     taken: list[int] = []
 
     with pytest.raises(CouldNotMeasure, match=r"^could not measure: the host's idle loop ran 50\.0 ms late"):
-        quietly(lambda: taken.append(1), host_may_be_late=_BUDGET)
+        quietly(lambda: taken.append(1), host_may_be_late=_BUDGET, disk_waits=_ScriptedHost.disk_waits)
     assert len(taken) == MEASURE_ATTEMPTS
 
 
@@ -283,18 +329,25 @@ def test_a_duration_on_crowded_cores_is_retaken(
     probe, _ = spin([0.010, 0.010, 0.024, 0.010, 0.011])
     durations = iter([9.0, 0.25])
 
-    assert quietly(lambda: next(durations), host_may_be_late=_BUDGET, threads=2, probe=probe) == 0.25
+    assert (
+        quietly(
+            lambda: next(durations),
+            host_may_be_late=_BUDGET,
+            disk_waits=_ScriptedHost.disk_waits,
+            threads=2,
+            probe=probe,
+        )
+        == 0.25
+    )
 
 
-def test_a_duration_the_process_waited_on_the_disk_for_is_retaken(
-    scripted: Callable[[list[float]], None],
-) -> None:
+def test_a_duration_the_process_waited_on_the_disk_for_is_retaken(scripted: _Script) -> None:
     """Flips if :func:`quietly` keeps a duration over which the process took major page faults (one side of a ratio
     stretched by the host's memory, not the code), or does not keep the clean retake."""
-    scripted([0.0, 0.0])
+    scripted([0.0, 0.0], faults=[12, 0])
     durations = iter([9.0, 0.25])
 
-    assert quietly(lambda: next(durations), host_may_be_late=_BUDGET, disk_waits=_disk([12, 0])) == 0.25
+    assert quietly(lambda: next(durations), host_may_be_late=_BUDGET, disk_waits=_ScriptedHost.disk_waits) == 0.25
 
 
 @pytest.mark.loop_timing
@@ -368,7 +421,14 @@ async def test_a_window_on_crowded_cores_is_retaken_though_the_idle_loop_was_on_
     scripted([0.0])
     probe, asked = spin([0.010, 0.010, 0.024, 0.010, 0.011])
 
-    ticks, _ = await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=2, probe=probe)
+    ticks, _ = await trusted(
+        _on_time(_WINDOWS),
+        _window,
+        host_may_be_late=_BUDGET,
+        disk_waits=_ScriptedHost.disk_waits,
+        threads=2,
+        probe=probe,
+    )
     assert ticks == [(0.25, 0.35)]
     assert asked == [min(2, _performance_cores())] * 5, "the session's first take, then before and after each attempt"
 
@@ -388,7 +448,15 @@ async def test_crowded_cores_in_every_attempt_could_not_measure(
         return _WINDOWS[0]
 
     with pytest.raises(CouldNotMeasure, match=r"^could not measure: the path's threads waited for cores"):
-        await trusted(measure, _window, host_may_be_late=_BUDGET, threads=4, attempts=3, probe=probe)
+        await trusted(
+            measure,
+            _window,
+            host_may_be_late=_BUDGET,
+            disk_waits=_ScriptedHost.disk_waits,
+            threads=4,
+            attempts=3,
+            probe=probe,
+        )
     assert len(taken) == 3
 
 
@@ -401,9 +469,18 @@ async def test_a_measurement_naming_no_threads_spins_nothing_and_one_thread_spin
     scripted([0.0])
     probe, asked = spin([0.010] * 3)
 
-    await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, probe=probe)
+    await trusted(
+        _on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, disk_waits=_ScriptedHost.disk_waits, probe=probe
+    )
     assert asked == []
-    await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=probe)
+    await trusted(
+        _on_time(_WINDOWS),
+        _window,
+        host_may_be_late=_BUDGET,
+        disk_waits=_ScriptedHost.disk_waits,
+        threads=1,
+        probe=probe,
+    )
     assert asked == [1, 1, 1]
 
 
@@ -422,7 +499,14 @@ async def test_the_cores_are_probed_on_a_thread_while_the_test_s_loop_waits(
         probed_on.append(threading.get_ident())
         return probe(threads)
 
-    await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=where)
+    await trusted(
+        _on_time(_WINDOWS),
+        _window,
+        host_may_be_late=_BUDGET,
+        disk_waits=_ScriptedHost.disk_waits,
+        threads=1,
+        probe=where,
+    )
     assert asked == [1, 1, 1]
     assert loop_thread not in probed_on, "the spin was taken on the test's loop"
 
@@ -442,6 +526,7 @@ async def test_the_reference_is_the_host_s_fastest_spin_and_a_faster_take_lowers
             _on_time(_WINDOWS),
             _window,
             host_may_be_late=_BUDGET,
+            disk_waits=_ScriptedHost.disk_waits,
             threads=4,
             attempts=2,
             cpu_may_be_crowded=0.0,
@@ -457,12 +542,27 @@ async def test_a_session_busy_from_its_start_judges_against_the_host_s_record(
     host's record, so its slow windows read crowded."""
     scripted([0.0])
     quiet, _ = spin([0.010] * 3)
-    await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=4, probe=quiet)
+    await trusted(
+        _on_time(_WINDOWS),
+        _window,
+        host_may_be_late=_BUDGET,
+        disk_waits=_ScriptedHost.disk_waits,
+        threads=4,
+        probe=quiet,
+    )
     scripted([0.0])
     busy, _ = spin([0.030] * 3)
 
     with pytest.raises(CouldNotMeasure, match=r"took 3\.00x"):
-        await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=4, attempts=1, probe=busy)
+        await trusted(
+            _on_time(_WINDOWS),
+            _window,
+            host_may_be_late=_BUDGET,
+            disk_waits=_ScriptedHost.disk_waits,
+            threads=4,
+            attempts=1,
+            probe=busy,
+        )
 
 
 async def test_a_host_with_no_record_and_a_busy_start_trusts_nothing(
@@ -481,7 +581,15 @@ async def test_a_host_with_no_record_and_a_busy_start_trusts_nothing(
         return _WINDOWS[0]
 
     with pytest.raises(CouldNotMeasure, match=r"^could not measure: no quiet reference"):
-        await trusted(measure, _window, host_may_be_late=_BUDGET, threads=4, attempts=1, probe=probe)
+        await trusted(
+            measure,
+            _window,
+            host_may_be_late=_BUDGET,
+            disk_waits=_ScriptedHost.disk_waits,
+            threads=4,
+            attempts=1,
+            probe=probe,
+        )
     assert taken == [1]
     assert not list(tmp_path.rglob("*.json")), "a busy session's take must never become the host's record"
 
@@ -496,7 +604,14 @@ async def test_a_spin_runs_on_the_performance_cores_at_most(
     for path in (1, 2, cores, cores + 1, 64):
         scripted([0.0])
         probe, asked = spin([0.010] * 3)
-        await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=path, probe=probe)
+        await trusted(
+            _on_time(_WINDOWS),
+            _window,
+            host_may_be_late=_BUDGET,
+            disk_waits=_ScriptedHost.disk_waits,
+            threads=path,
+            probe=probe,
+        )
         assert asked == [min(path, cores)] * 3, f"a path on {path} threads"
 
 
@@ -541,13 +656,19 @@ async def test_cores_slow_only_as_a_probe_starts_are_not_crowded_and_cores_slow_
     scripted([0.0, 0.0, 0.0])
     # the host's record: a probe on warm cores (one right after a window's work)
     await trusted(
-        _on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=_cores_probe(cold=False, crowded=False)
+        _on_time(_WINDOWS),
+        _window,
+        host_may_be_late=_BUDGET,
+        disk_waits=_ScriptedHost.disk_waits,
+        threads=1,
+        probe=_cores_probe(cold=False, crowded=False),
     )
 
     ticks, _ = await trusted(
         _on_time(_WINDOWS),
         _window,
         host_may_be_late=_BUDGET,
+        disk_waits=_ScriptedHost.disk_waits,
         threads=1,
         attempts=1,
         probe=_cores_probe(cold=True, crowded=False),
@@ -559,6 +680,7 @@ async def test_cores_slow_only_as_a_probe_starts_are_not_crowded_and_cores_slow_
             _on_time(_WINDOWS),
             _window,
             host_may_be_late=_BUDGET,
+            disk_waits=_ScriptedHost.disk_waits,
             threads=1,
             attempts=1,
             probe=_cores_probe(cold=False, crowded=True),
@@ -581,14 +703,30 @@ async def test_crowding_says_which_side_of_the_window_was_slow_with_both_numbers
             r"before the window and 1\.00x after it \(past 1\.50x\)"
         ),
     ):
-        await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, attempts=1, probe=slow_before)
+        await trusted(
+            _on_time(_WINDOWS),
+            _window,
+            host_may_be_late=_BUDGET,
+            disk_waits=_ScriptedHost.disk_waits,
+            threads=1,
+            attempts=1,
+            probe=slow_before,
+        )
 
     slow_after, _ = spin([0.010, 0.010, 0.020])
     with pytest.raises(
         CouldNotMeasure,
         match=r"waited for cores after it: a spin on them took 1\.00x the host's fastest before the window and 2\.00x",
     ):
-        await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, attempts=1, probe=slow_after)
+        await trusted(
+            _on_time(_WINDOWS),
+            _window,
+            host_may_be_late=_BUDGET,
+            disk_waits=_ScriptedHost.disk_waits,
+            threads=1,
+            attempts=1,
+            probe=slow_after,
+        )
 
 
 async def test_a_record_of_another_spin_shape_is_never_read(
@@ -606,7 +744,12 @@ async def test_a_record_of_another_spin_shape_is_never_read(
     scripted([0.0, 0.0])
     learning, _ = spin([0.010] * 3)
     await trusted(
-        _on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=learning, disk_waits=lambda: 0
+        _on_time(_WINDOWS),
+        _window,
+        host_may_be_late=_BUDGET,
+        threads=1,
+        probe=learning,
+        disk_waits=_ScriptedHost.disk_waits,
     )
     (new_key,) = json.loads((learned / "threetears" / "cpu-spin-reference.json").read_text(encoding="utf-8"))
     host, model, threads, shape = new_key.split("|")
@@ -618,7 +761,14 @@ async def test_a_record_of_another_spin_shape_is_never_read(
     records.write_text(json.dumps({old_key: 0.001}), encoding="utf-8")
     probe, _ = spin([0.010] * 3)
 
-    await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=probe, disk_waits=lambda: 0)
+    await trusted(
+        _on_time(_WINDOWS),
+        _window,
+        host_may_be_late=_BUDGET,
+        threads=1,
+        probe=probe,
+        disk_waits=_ScriptedHost.disk_waits,
+    )
 
     held = json.loads(records.read_text(encoding="utf-8"))
     assert held[old_key] == 0.001
@@ -712,7 +862,14 @@ async def test_the_performance_cores_read_through_the_c_library_are_the_sysctl_p
     scripted([0.0])
     probe, asked = spin([0.010] * 3)
 
-    await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=64, probe=probe, disk_waits=lambda: 0)
+    await trusted(
+        _on_time(_WINDOWS),
+        _window,
+        host_may_be_late=_BUDGET,
+        threads=64,
+        probe=probe,
+        disk_waits=_ScriptedHost.disk_waits,
+    )
 
     assert asked == [int(answered)] * 3
     assert _recorded(tmp_path)[1] == int(answered)
@@ -731,7 +888,14 @@ async def test_the_cpu_model_read_through_the_c_library_is_the_sysctl_program_s(
     scripted([0.0])
     probe, _ = spin([0.010] * 3)
 
-    await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=probe, disk_waits=lambda: 0)
+    await trusted(
+        _on_time(_WINDOWS),
+        _window,
+        host_may_be_late=_BUDGET,
+        threads=1,
+        probe=probe,
+        disk_waits=_ScriptedHost.disk_waits,
+    )
 
     model = _recorded(tmp_path)[0]
     assert "\0" not in model

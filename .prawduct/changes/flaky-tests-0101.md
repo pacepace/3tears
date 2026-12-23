@@ -27,6 +27,11 @@ before the fix; all four causes were the test's, none was a race in production c
   attempt read 50.1-50.7 ms in 22 of 2,000 runs and missed the expected `50.0 ms` (0 of 2,000 with no burners). The
   scripted host now ticks end to end across the block, each tick exactly as late as the script says. After: 0 of
   6,000 runs beside the burners, and the whole file 20 times over (580 passed).
+- The same file's scripted-host tests still read the process's real major page faults, so a real fault during a
+  scripted block marked the window untrusted. With the real reading patched in a scratch run to report 5 faults a
+  block, 15 of the file's 29 unit tests failed; with the fix, 0. The scripted host has its own disk-wait reading,
+  scripted like its ticks, and the `scripted` fixture fails a test that scripts the host without reading it (tried:
+  one call with the reading dropped errors at teardown). The tests that time the real host keep the real reading.
 
 ## Consumer note
 
