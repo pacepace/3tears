@@ -5,6 +5,13 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-23 (a no-thinking call on the Claude CLI route goes at low effort).** Asked whether metallm's cheap stages
+should run at `low` effort on the Claude CLI subscription route when they ask for no thinking (a call that passes
+`thinking={"type": "disabled"}` and names no effort), where the API route sends `high`: "yes". On a model that refuses
+disabled thinking (Sonnet 5.6), the CLI drops the parameter and the model would otherwise think at `high`; the
+cheapest effort stands in. Every other call keeps the API route's default. Lands in
+`packages/models/src/threetears/models/providers/claude_cli.py` (`_default_effort`, `_EXPLICIT_NO_THINKING_EFFORT`).
+
 **2026-12-22 (the unit suite's retry goes back).** Asked whether to restore the retry in #1558 and #1447: "Yes retry
 back in both, after confirming it does not in fact hide flaky tests. I think the opposite is true: without the retry,
 nothing logs the fact failed once and passed the second time, because models or scripts will just retry themselves or
