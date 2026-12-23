@@ -37,6 +37,7 @@ _AWAITING_A_CALLER: dict[ModuleType, frozenset[str]] = {
         {
             "ANALYST_CAVEAT_PREFIX",
             "REPORT_DOC_SCHEMA",
+            "AspectTest",
             "ClaimWeight",
             "DocConfidence",
             "ExploreRow",

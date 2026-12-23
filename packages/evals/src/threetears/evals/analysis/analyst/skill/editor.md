@@ -56,7 +56,7 @@ Each finding is one thing the analyst should change: what is wrong, where, and w
   - an overclaim: a likely difference stated as a fact, one that could be chance stated as a difference, a lead stated as a finding, sameness, however it is put ("the same", "level", "as good as", "matches", "no loss"), with no equivalence reading behind it, or a finding called immune to a caveat attached to its own evidence;
   - an underclaim: a finding that bears on the call hidden, flattened into "no difference", or left in `omitted` as "exploratory", whichever option it favours;
   - a page one that answers another question than the campaign asked without saying so, where the measures that would answer it were not compared or can't be read;
-  - a line on what an aspect tests that its `definition` in `campaign_overview` does not bear out: a situation it does not set up, or an ask it does not make;
+  - a line on what an aspect tests that neither its `definition` in `campaign_overview` nor its cases bear out: a situation it does not set up, or an ask it does not make;
   - an arm said to have run without something it only left as it was (`campaign_overview`: "not changed" is not "empty"), or one described as something its settings don't show;
   - a page one that shows one side: its table without what the question is decided on, or only the measure one option won;
   - a tag, typed or printed, or a strength word in any language, that disagrees with its luck figure, or a gate, floor or margin called cleared or missed on the luck figure;

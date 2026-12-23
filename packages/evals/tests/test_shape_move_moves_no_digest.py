@@ -118,6 +118,10 @@ FILLED = frozenset({"caveat_list", "first_screen"})
 FILLED_LOOKS = "looks"
 
 
+#: What each aspect states since the move: what its eval says it tests, its template's own words, which no digest of the
+#: input reads. ``test_aspect_tests.py`` holds both.
+DEFINITION = "definition"
+
 #: What an analyst's input states since the move and a page's own never does: how often luck alone would give each
 #: contrast's gap, every contrast beside the deciding ones, tested or only described, and what each arm's cost is made of. Set apart so the pins
 #: still hold that nothing else moved; ``test_luck.py`` and ``test_cost_sources.py`` hold what they say.
@@ -142,10 +146,11 @@ def _without_the_analysts_own(document: dict[str, Any]) -> dict[str, Any]:
 
 
 def _without_looks(document: dict[str, Any]) -> dict[str, Any]:
-    """An input's or a bundle's document with each aspect's filled looks set apart."""
+    """An input's or a bundle's document with each aspect's filled looks, and an input's aspects' definitions, set apart."""
     if "aspects" in document:
         aspects = [
-            {key: value for key, value in aspect.items() if key != FILLED_LOOKS} for aspect in document["aspects"]
+            {key: value for key, value in aspect.items() if key not in (FILLED_LOOKS, DEFINITION)}
+            for aspect in document["aspects"]
         ]
         return {**document, "aspects": aspects}
     if "reading_scope" in document:

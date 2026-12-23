@@ -58,6 +58,7 @@ from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.analysis.report_input import Cell, Contrast, ReportInput, Stratum, Task
 from threetears.evals.analysis.report.rows import SourceRow, query_rows
+from threetears.evals.analysis.report.words import label_case
 from threetears.evals.kernel.errors import RefusedInput
 from threetears.evals.kernel.chart_query import ChartQuery, ChartReference, ChartSpec, PlannedChart
 
@@ -464,7 +465,8 @@ def test_a_contrasts_block_keeps_each_aspects_contrast_and_names_the_aspect_wher
     """A contrasts query naming no aspect selects every aspect's contrasts. Where two aspects hold a contrast of one
     arm on one measure key, the table and the change charts keep both, each under the measure's words naming its
     aspect, never one in place of the other; a measure whose contrasts sit on one aspect keeps its plain words. Bars
-    asked for in panels by aspect draw a panel per aspect the measure's contrasts sit on, each titled by its name; a
+    asked for in panels by aspect draw a panel per aspect the measure's contrasts sit on, each titled by its name as the
+    tables print it; a
     dot strip asked for them draws a strip per aspect, each naming it. A change chart's group head (a strip's title)
     also carries the
     level each of its rows is compared with, the control's figure on that aspect, where the aspects' levels differ:
@@ -538,7 +540,7 @@ def test_a_contrasts_block_keeps_each_aspects_contrast_and_names_the_aspect_wher
         if len({c.aspect for c in stated}) > 1:
             titled = panelled.columns.index("Panel")
             assert Counter(row.cells[titled] for row in panelled.rows) == Counter(
-                names[c.aspect] for c in stated if c.aspect is not None
+                label_case(names[c.aspect]) for c in stated if c.aspect is not None
             ), key
         strips = block_render(held, block_kind="dot_interval", query=query, limit=200)
         assert strips.total == len(stated), key
