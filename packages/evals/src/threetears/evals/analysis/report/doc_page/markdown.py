@@ -163,10 +163,11 @@ def _laid(laid: LaidTable, *, lead: str = "") -> list[str]:
 def _pass_rule_lines(rules: TableBlock) -> list[str]:
     """What a pass is, an item of Method: one line, or a line per aspect under it."""
     said = [f"{PASS_RULE_HEADER} {row['rule'].text}" for row in rules.rows]
+    title = f"- **{PASS_RULE_TITLE}**"  # one line: the title is a constant of code's
     if len(said) == 1:
-        return [f"- **{PASS_RULE_TITLE}** {escaped(one_line(said[0]))}"]
+        return [f"{title} {escaped(one_line(said[0]))}"]
     return [
-        f"- **{PASS_RULE_TITLE}**",
+        title,
         *(
             f"  - {escaped(one_line(row['aspect'].text))}: {escaped(one_line(line))}"
             for row, line in zip(rules.rows, said, strict=True)

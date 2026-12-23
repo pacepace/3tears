@@ -133,7 +133,7 @@ def _caveats(labels: list[str]) -> str:
 
 def _caveat(line: DocCaveatLine) -> str:
     """One caveat's line, a checked one marked as code's."""
-    return f"- {CHECKED_MARK + ' ' if line.checked else ''}{''.join(caveat_parts(line))}"
+    return f"- {CHECKED_MARK + ' ' if line.checked else ''}{one_line(''.join(caveat_parts(line)))}"
 
 
 def _evidence(evidence: DocEvidence, *, editor: bool) -> list[str]:
