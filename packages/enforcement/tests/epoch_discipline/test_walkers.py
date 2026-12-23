@@ -8,10 +8,15 @@ its site was fixed, a waiver without a reason, a primitive that names nothing.
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 import pytest
 
+from threetears.core.backends.git.repos import RoutedGitStore
+from threetears.core.backends.git.store import GitDurableStore
+from threetears.core.backends.protocol import BulkDeletingStore
+from threetears.core.backends.sql import SqlL3Backend
 from threetears.enforcement.epoch_discipline import (
     RULE_EPOCH_BYPASS,
     RULE_L2_SWALLOW,
@@ -548,3 +553,21 @@ def test_a_block_declaration_lets_its_body_through_and_nothing_after_it(tmp_path
     assert "with whole_read_block(" in source and "SELECT * FROM others" in source, source
     findings = _declared_findings(tmp_path, source)
     assert len(findings) == 1 and "in fill: SELECT others" in findings[0], findings
+
+
+#: the protocol and the L3 backends whose row ``delete_many`` the object-store exemption tells apart by its shape
+_ROW_DELETE_MANY_OWNERS: list[type] = [BulkDeletingStore, SqlL3Backend, GitDurableStore, RoutedGitStore]
+
+
+@pytest.mark.parametrize("owner", _ROW_DELETE_MANY_OWNERS, ids=lambda owner: owner.__name__)
+def test_a_row_delete_many_names_its_table_first_and_requires_max_rows(owner: type) -> None:
+    """Flips if an L3 ``delete_many`` stops naming its table first or lets ``max_rows`` default: the epoch-bypass gate
+    exempts ``delete_many(<one argument>)`` with no keyword as an object store's (``_object_store_delete``), which is
+    sound only while every row delete needs a table and a ``max_rows`` keyword, so a default added later would hide a
+    row delete from the gate."""
+    # the class's own definition: each one writes its delete_many itself, so an inherited one would be a new shape
+    parameters = list(inspect.signature(vars(owner)["delete_many"]).parameters.values())
+    assert [each.name for each in parameters[:3]] == ["self", "table", "keys"], parameters
+    max_rows = next(each for each in parameters if each.name == "max_rows")
+    assert max_rows.kind is inspect.Parameter.KEYWORD_ONLY, max_rows
+    assert max_rows.default is inspect.Parameter.empty, max_rows

@@ -492,3 +492,122 @@ def test_a_builder_writing_an_aliased_group_is_read_as_a_from_item(tmp_path: Pat
     findings = no_whole_reads_findings(_gate(tmp_path, module))
     assert [finding for finding in findings if "reads.py:16 in read: unknown-predicate t -- " in finding], findings
     assert not [finding for finding in findings if "reads.py:17 " in finding], findings
+
+
+@pytest.mark.parametrize("field", ["sub", "pk", "judged", "caller"])
+@pytest.mark.parametrize(
+    ("module", "symbol"),
+    [
+        pytest.param(
+            """
+            TEMPLATE = "SELECT v FROM ({%s}) AS d"
+
+
+            def read(conn, parts):
+                return conn.execute(TEMPLATE.format(**parts)).fetchall()
+            """,
+            "unknown-predicate d",
+            id="a-constant-template-filled-by-a-mapping",
+        ),
+        pytest.param(
+            """
+            def read(conn, parts):
+                return conn.execute("WITH x AS ({%s}) SELECT v FROM x".format(**parts)).fetchall()
+            """,
+            "unknown-predicate x",
+            id="a-cte-template-filled-by-a-mapping",
+        ),
+        pytest.param(
+            """
+            def read(conn, parts):
+                template = f"SELECT v FROM ({{%s}}) AS d"
+                return conn.execute(template.format(**parts)).fetchall()
+            """,
+            "unknown-predicate d",
+            id="an-f-string-spelling-the-field-as-a-literal",
+        ),
+    ],
+)
+def test_a_template_spelling_a_walk_token_is_still_unknown(
+    tmp_path: Path, field: str, module: str, symbol: str
+) -> None:
+    """Flips if a ``str.format`` template whose body field the call leaves to a mapping passes when the field is
+    named after one of the walk's own tokens (``{pk}``, ``{judged}``, ``{caller}``): the walk writes those to mark a
+    placeholder it resolved, so source text spelling one would decide the judgement by a field's name. The same
+    template with any other field name (``{sub}``) is reported, and so is this one."""
+    findings = no_whole_reads_findings(_gate(tmp_path, module % field))
+    assert [finding for finding in findings if f": {symbol} -- " in finding], findings
+
+
+@pytest.mark.parametrize("field", ["sub", "pk", "judged", "caller"])
+def test_a_template_field_named_after_a_walk_token_is_still_filled(tmp_path: Path, field: str) -> None:
+    """Flips if escaping the walk's tokens in source text stops a keyword the call hands from filling the field it
+    names (``.format(caller=TABLE)``): the statement run through the name is then read over an unknown table, never
+    over the one the call fills in."""
+    module = f"""
+    TABLE = "tickets"
+
+
+    def read(conn):
+        sql = "((SELECT v FROM {{{field}}} WHERE v = $1))".format({field}=TABLE)
+        return conn.execute(sql).fetchall()
+    """
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    assert [finding.split(" -- ")[0] for finding in findings] == ["src/reads.py:7 in read: non-key-where tickets"], (
+        findings
+    )
+
+
+@pytest.mark.parametrize(
+    ("run", "symbol"),
+    [
+        ('text("(SELECT count(*) FROM tickets)")', "whole-aggregate tickets"),
+        ('text("SELECT v FROM tickets")', "whole-select tickets"),
+        ("text(sub)", "whole-aggregate tickets"),
+        ("text(counted())", "whole-aggregate tickets"),
+        ('text(dedent("(SELECT count(*) FROM tickets)"))', "whole-aggregate tickets"),
+        ('dedent("(SELECT count(*) FROM tickets)")', "whole-aggregate tickets"),
+        ('statement=text("(SELECT count(*) FROM tickets)")', "whole-aggregate tickets"),
+        ('sql="(SELECT count(*) FROM tickets)"', "whole-aggregate tickets"),
+        ('text("(SELECT count(*) FROM tickets WHERE id = $1)")', None),
+    ],
+)
+def test_a_statement_a_wrapper_carries_to_the_call_running_it_is_judged(
+    tmp_path: Path, run: str, symbol: str | None
+) -> None:
+    """Flips if a statement handed to a call running it through a wrapper that only carries its text (SQLAlchemy's
+    ``text``, ``dedent``), or as the call's statement keyword, passes unjudged: the wrapper is not the call, and a lone
+    parenthesised fragment or a bare head run that way reads the rows it names. Keyed, it passes."""
+    module = f"""
+    from textwrap import dedent
+
+    from sqlalchemy import text
+
+
+    def counted():
+        return "(SELECT count(*) FROM tickets)"
+
+
+    def read(conn):
+        sub = "(SELECT count(*) FROM tickets)"
+        return conn.execute({run}).fetchall()
+    """
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    if symbol is None:
+        assert findings == [], findings
+    else:
+        assert [finding.split(" -- ")[0] for finding in findings] == [f"src/reads.py:13 in read: {symbol}"], findings
+
+
+def test_a_statement_a_wrapper_builds_and_no_call_runs_is_a_fragment(tmp_path: Path) -> None:
+    """Flips if a lone parenthesised fragment wrapped in ``text`` and kept, run by no call where it is written, is
+    judged on its own rather than where a statement splices it in."""
+    module = """
+    from sqlalchemy import text
+
+
+    def counted():
+        return text("(SELECT count(*) FROM tickets)")
+    """
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    assert findings == [], findings

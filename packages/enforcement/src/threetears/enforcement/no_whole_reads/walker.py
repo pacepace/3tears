@@ -145,6 +145,7 @@ from threetears.enforcement.no_whole_reads.sql import (
     JUDGED_STATEMENT,
     KEYED_COUNT,
     PK_TOKEN,
+    WALK_TOKENS,
     Reader,
     condition_shape,
     holds_bare_interpolation,
@@ -1314,13 +1315,19 @@ class WholeReadScan:
 #: ``'"' + name + '"'`` is one too, and its template (``"{}"``) would hide the name it quotes
 _QUOTERS: Final[frozenset[str]] = frozenset({"quote_identifier", "_quote_ident", "quote_ident", "_quoted", "quoted"})
 
+#: the calls that only carry a statement's text, unchanged, to whatever takes it (SQLAlchemy's ``text``, psycopg's
+#: ``sql.SQL``, ``textwrap.dedent``): their first argument reads as the text, and is run where the wrapper is run
+#: (``conn.execute(text("(SELECT ...)"))``), so a wrapper never hides a statement from the call running it
+_SQL_WRAPPING_CALLS: Final[frozenset[str]] = frozenset({"dedent", "SQL", "text"})
+
 #: the calls a piece of a statement is handed to while the statement is built (a list of pieces, a template filled, a
 #: text trimmed): never a call that runs or splices it, so a lone parenthesised fragment handed to one is judged
 #: where the statement it builds is
 _BUILDING_CALLS: Final[frozenset[str]] = frozenset(
-    {"append", "extend", "insert", "join", "format", "replace", "add", "strip", "lstrip", "rstrip", "dedent", "SQL"}
-    | {"text", "startswith", "endswith", "split", "lower", "upper", "count", "find", "index", "sub", "search", "match"}
+    {"append", "extend", "insert", "join", "format", "replace", "add", "strip", "lstrip", "rstrip"}
+    | {"startswith", "endswith", "split", "lower", "upper", "count", "find", "index", "sub", "search", "match"}
     | {"fullmatch", "len", "str", "repr", "print", "isinstance"}
+    | _SQL_WRAPPING_CALLS
     | _QUOTERS
 )
 
@@ -1641,7 +1648,7 @@ def _string_text(node: ast.expr, env: dict[str, str], produced: Produced = None,
     if named is not None:
         text = named
     elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-        text = _unspelled_key(node.value)
+        text = _unspelled_tokens(node.value)
     elif isinstance(node, ast.JoinedStr):
         text = "".join(_piece(node.values, index, env, produced, keyed) for index in range(len(node.values)))
     elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
@@ -1651,7 +1658,7 @@ def _string_text(node: ast.expr, env: dict[str, str], produced: Produced = None,
             text = (left if left is not None else "{}") + (right if right is not None else "{}")
     elif isinstance(node, ast.Name):
         text = env.get(node.id)
-        text = None if text is None else _unspelled_key(text)
+        text = None if text is None else _unspelled_tokens(text)
     elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
         template = _string_text(node.func.value, env, produced, keyed)
         text = None if template is None else _formatted(template, node, env, produced, keyed)
@@ -1665,7 +1672,7 @@ def _string_text(node: ast.expr, env: dict[str, str], produced: Produced = None,
         text = _constant_text(node, env)
     elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "strip":
         text = _string_text(node.func.value, env, produced, keyed)
-    elif isinstance(node, ast.Call) and node.args and _final(node) in {"dedent", "SQL", "text"}:
+    elif isinstance(node, ast.Call) and node.args and _final(node) in _SQL_WRAPPING_CALLS:
         text = _string_text(node.args[0], env, produced, keyed)
     return text
 
@@ -1690,7 +1697,7 @@ def _piece(parts: list[ast.expr], index: int, env: dict[str, str], produced: Pro
     """
     part = parts[index]
     if isinstance(part, ast.Constant):
-        return _unspelled_key(str(part.value))
+        return _unspelled_tokens(str(part.value))
     if not isinstance(part, ast.FormattedValue):
         return "{}"
     text = _placeholder(part.value, env, produced, keyed)
@@ -1791,23 +1798,29 @@ def _caller_judged(value: ast.expr, env: dict[str, str]) -> bool:
     return isinstance(root, ast.Name) and _PARAMETER_KEY.format(root.id) in env
 
 
-#: a template's literal ``{pk}`` (the token the walk writes for a declared key's interpolation) as the code spells it:
-#: marked, so a template is never keyed by spelling its field ``pk`` (the walk's own token is only written by
-#: :func:`_placeholder`)
-_SPELLED_KEY: Final[str] = "{spelled_pk}"
+#: each of the walk's own tokens (:data:`WALK_TOKENS`: ``{pk}``, ``{judged}``, ``{caller}``) onto the field it is when
+#: the code spells it: marked, so a template is never keyed, nor its body judged elsewhere, by naming its field after
+#: a token (the walk writes its tokens only in :func:`_placeholder` and :func:`_piece`)
+_SPELLED_TOKENS: Final[dict[str, str]] = {token: "{spelled_" + token[1:] for token in WALK_TOKENS}
+
+#: a spelled token's field name onto the name the code wrote, so ``.format(caller=...)`` still fills ``{caller}``
+_SPELLED_FIELDS: Final[dict[str, str]] = {spelled[1:-1]: token[1:-1] for token, spelled in _SPELLED_TOKENS.items()}
 
 _FIELD: Final[re.Pattern[str]] = re.compile(r"\{([^{}]*)\}")
 
 
-def _unspelled_key(text: str) -> str:
-    """``text`` with each literal ``{pk}`` the code spells marked as a field like any other.
+def _unspelled_tokens(text: str) -> str:
+    """``text`` with each of the walk's own tokens the code spells (``{pk}``, ``{judged}``, ``{caller}``) marked as a
+    field like any other.
 
     :param text: the text as written
     :ptype text: str
     :return: the text
     :rtype: str
     """
-    return text.replace(PK_TOKEN, _SPELLED_KEY)
+    for token, spelled in _SPELLED_TOKENS.items():
+        text = text.replace(token, spelled)
+    return text
 
 
 def _formatted(template: str, call: ast.Call, env: dict[str, str], produced: Produced, keyed: Keyed) -> str:
@@ -1834,7 +1847,7 @@ def _formatted(template: str, call: ast.Call, env: dict[str, str], produced: Pro
     def fill(match: re.Match[str]) -> str:
         nonlocal position
         field = match.group(1).split("!")[0].split(":")[0].strip()
-        field = "pk" if field == _SPELLED_KEY[1:-1] else field
+        field = _SPELLED_FIELDS.get(field, field)
         value: ast.expr | None
         if field == "":
             value = call.args[position] if position < len(call.args) else None
@@ -3543,13 +3556,12 @@ class _ModuleWalk(ast.NodeVisitor):
             judged.add((finding.kind, finding.table))
             if self._transient_table(finding.table):
                 continue
-            parent = self._parents.get(node)
             if finding.kind == KEYED_COUNT:
                 # a count bound by a key prefix or a bound id set reads its key's rows: no verification scan
                 continue
             if finding.kind != HEAD:
                 self._hit(node, f"{finding.kind} {finding.table}", text or "")
-            elif (isinstance(parent, ast.Call) and self._runs(parent, node)) or (handed and not is_sql(text or "")):
+            elif self._run_as_written(node) or (handed and not is_sql(text or "")):
                 # a head is judged where it runs; a fragment handed off reads every row wherever it is spliced
                 self._hit(node, f"whole-select {finding.table}", text or "")
 
@@ -3733,7 +3745,9 @@ class _ModuleWalk(ast.NodeVisitor):
         )
 
     def _run_as_written(self, node: ast.expr) -> bool:
-        """whether a string expression is handed straight to a call running it as SQL (:meth:`_runs`).
+        """whether a string expression is handed straight to a call running it as SQL (:meth:`_runs`), as an argument
+        or a keyword's value, or through a wrapper that only carries its text (:data:`_SQL_WRAPPING_CALLS`:
+        ``conn.execute(text("(SELECT ...)"))``).
 
         :param node: the expression
         :ptype node: ast.expr
@@ -3741,6 +3755,15 @@ class _ModuleWalk(ast.NodeVisitor):
         :rtype: bool
         """
         parent = self._parents.get(node)
+        if isinstance(parent, ast.keyword):
+            parent = self._parents.get(parent)
+        if (
+            isinstance(parent, ast.Call)
+            and _final(parent) in _SQL_WRAPPING_CALLS
+            and parent.args
+            and parent.args[0] is node
+        ):
+            return self._run_as_written(parent)
         return isinstance(parent, ast.Call) and self._runs(parent, node)
 
     def _handed_off(self, node: ast.expr) -> bool:
@@ -6992,6 +7015,9 @@ class _ModuleWalk(ast.NodeVisitor):
         :rtype: None
         """
         argument = node.args[0] if node.args else None
+        while isinstance(argument, ast.Call) and _final(argument) in _SQL_WRAPPING_CALLS and argument.args:
+            # ``conn.execute(text(sql))``: the wrapper only carries the text it is given to this call
+            argument = argument.args[0]
         text: str | None = None
         if isinstance(argument, ast.Name) and argument.id in self._envs[-1]:
             text = self._envs[-1][argument.id]

@@ -134,6 +134,18 @@ _STATEMENT: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+#: a data-modifying ``WITH`` that ends in a write and reads nothing at its top level (``WITH x AS (DELETE FROM t
+#: RETURNING id) DELETE FROM u USING x ...``): read on the masked text, so the CTE bodies' own verbs are blanked, its
+#: CTE list then an ``INSERT``, ``UPDATE`` or ``DELETE`` in the shape :data:`_STATEMENT` gives each. The write's
+#: words are upper case, as a statement's verb is (``with care (some) delete from the list`` is prose). A ``WITH``
+#: ending in a ``SELECT`` is :data:`_STATEMENT`'s
+_WITH_WRITE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?i:WITH)\b.*\)\s*(?:"
+    r"(?:INSERT\s+(?:OR\s+\w+\s+)?INTO\s)|(?:UPDATE\s+[\w.\"{}]+(?:\s+(?:AS\s+)?\w+)?\s+SET\s)|(?:DELETE\s+FROM\s)"
+    r")",
+    re.DOTALL,
+)
+
 _NAME: Final[str] = r"((?:\"[^\"]+\"|[\w{}]+)(?:\.(?:\"[^\"]+\"|[\w{}]+))*)"
 _SELECT: Final[re.Pattern[str]] = re.compile(r"\bSELECT\b", re.IGNORECASE)
 _SET_OPERATOR: Final[re.Pattern[str]] = re.compile(r"\b(UNION|INTERSECT|EXCEPT)\b", re.IGNORECASE)
@@ -178,6 +190,11 @@ JUDGED_STATEMENT: Final[str] = "{judged}"
 #: attribute of one, a ``str.join`` of pieces): a statement judged where the caller writes it, and a lone fragment
 #: judged where it is handed to the call. Cleaned, an interpolation like any other; never unseen
 CALLER_JUDGED: Final[str] = "{caller}"
+
+#: every token the walk writes into a statement's text to mark how it read a placeholder. Source text arrives on the
+#: same channel, so the walk escapes each one the code spells (``walker._unspelled_tokens``): a template's field name
+#: never decides how its read is judged
+WALK_TOKENS: Final[tuple[str, ...]] = (PK_TOKEN, JUDGED_STATEMENT, CALLER_JUDGED)
 
 #: a parenthesised body holding only an interpolation, cleaned: a FROM item's or a CTE's whose text the walk never saw
 _ONLY_INTERPOLATED: Final[re.Pattern[str]] = re.compile(r"\(\s*\{(?:pk)?\}\s*\)")
@@ -372,7 +389,7 @@ def is_sql(text: str, *, run: bool = False) -> bool:
     cased = verb.isupper() or (verb.islower() and verb in {"select", "with"})
     # only a query may be written in parentheses
     query = opened is cleaned or (verb.upper() in {"SELECT", "WITH"} and (run or not _one_group(cleaned)))
-    return cased and query and _STATEMENT.match(opened) is not None
+    return cased and query and (_STATEMENT.match(opened) is not None or _WITH_WRITE.match(_mask(opened)) is not None)
 
 
 def _one_group(text: str) -> bool:
@@ -1301,6 +1318,13 @@ def _keyed(level: _Level, reader: Reader) -> tuple[list[bool], list[bool]]:
                 for i in mine:
                     eq[i].add(name)
                     eq[i].add(oname)
+            elif not qualifier and not oq and name == oname == PK_TOKEN and count > 1:
+                # one declared key compared with another (``({_key_row(t, key)}) = ({_key_row(k, key)})``): each side
+                # is a key list the code qualifies inside its own interpolation, which the walk reads as ``{pk}``, so
+                # it cannot tell which relation each names. A relation's key equal to itself is no condition anyone
+                # writes, so the two sides are two relations' keys: each relation's key joins every other's, and a
+                # bound or keyed one (a stage's rows, bound keys) keys the rest
+                joins.extend((a, name, b, oname) for a in range(count) for b in range(count) if a != b)
             else:
                 joins.extend((a, name, b, oname) for a in mine for b in theirs if a != b)
         elif atom.kind in {"eq", "range"} and _known(level, qualifier):

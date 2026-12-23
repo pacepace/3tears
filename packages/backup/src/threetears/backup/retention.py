@@ -162,7 +162,9 @@ def _split_eligible(
 ) -> tuple[list[BackupRecord], tuple[BackupRecord, ...]]:
     """Split ``ordered`` into the records the policy judges and the ones it must leave alone.
 
-    The order of ``ordered`` is kept in both parts.
+    The order of ``ordered`` is kept in both parts. A non-empty ``eligible`` that matches none of the listed records
+    logs a WARNING with both counts and a sample key of each, since a key in the wrong form judges nothing on every
+    night.
 
     :param ordered: every listed record, newest first
     :ptype ordered: list[BackupRecord]
@@ -188,4 +190,19 @@ def _split_eligible(
         )
     judged = [record for record in ordered if record.key in allowed]
     not_judged = tuple(record for record in ordered if record.key not in allowed)
+    if allowed and ordered and not judged:
+        # keys in the wrong form (object keys handed to ClusterBackup, run ids to BackupEngine) match nothing: nothing
+        # is ever pruned and the bucket grows without bound, so say so on the first night. One key naming no listed
+        # backup stays silent: that backup may already be gone
+        log.warning(
+            "retention eligible matched no listed backup; nothing is judged or pruned",
+            extra={
+                "extra_data": {
+                    "listed": len(ordered),
+                    "eligible": len(allowed),
+                    "sample_listed_key": ordered[0].key,
+                    "sample_eligible_key": min(allowed),
+                }
+            },
+        )
     return judged, not_judged

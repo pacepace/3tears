@@ -18,17 +18,43 @@ judged where it is spliced into a statement the walk resolves, where a call runs
   to one, a builder returning one) is judged at the literal or the call handing it, since the helper splices it
   from a parameter;
 - a builder returning a local it binds once (`sql = "(SELECT ...)"; return sql`), a statement in every branch, or
-  another builder's statement has a template, so its splice is judged.
+  another builder's statement has a template, so its splice is judged;
+- one run through a call that only carries its text (`conn.execute(text("(SELECT ...)"))`, `text(sub)`,
+  `text(counted())`, `dedent(...)`), or handed as the running call's `sql=` / `query=` / `statement=` keyword, is
+  judged at the call. A bare head run that way (`conn.execute(text("SELECT v FROM t"))`) passed unjudged before, and
+  is now reported as the same head run without the wrapper is.
 
 A FROM item or CTE body that is only an interpolation (`FROM ({sub}) AS d`, `x AS ({helper()})`) was read as bound
 rows, so the read inside it passed in both places. It is now `unknown-predicate` unless the walk reads it as its
 caller's (a parameter, an attribute of one, a `str.join` of pieces, a local built from those, a constant that is
-one format field the running call fills) or as a builder's statement judged where it is written.
+one format field the running call fills) or as a builder's statement judged where it is written. The walk marks
+those two readings with tokens in the statement's text (`{judged}`, `{caller}`, beside the key's `{pk}`); a template
+whose own field is spelled like one (`"... FROM ({caller}) AS d".format(**parts)`) is read as any other field, so a
+field's name never decides whether its body is judged.
 
-**Consumers:** a repo may see new `unknown-predicate` findings on interpolated subqueries: a FROM item or CTE body
-spliced from a local bound to a call, or from a builder whose template the walk cannot read. Key it, or bind the
-text so the walk reads it. A statement spliced from a parameter is judged at the caller's literal, so a caller
-handing a helper a whole-reading fragment is now reported there.
+**Consumers:** two repos run this gate in their own `tests/enforcement/test_no_whole_reads.py`. Each was walked at
+its develop head (the heads the other v0.101.0 entries cite; a fresh fetch on 2026-12-23 was refused by the org's
+SSO), with that test's own config, by the walker before this change (`c32f63402^`) and after it; what is new:
+
+- `14-eng-ai-bot` develop `09cf82546`: three new findings, one cause.
+  `src/aibots/hub/datasources/sql_safety.py:602` in `aggregate_over_sql`: `unknown-predicate ({})`, the FROM body of
+  `SELECT ... FROM (\n{body}\n) AS "__whole_result"` spliced from a local bound to a call the walk cannot read
+  (`body = _statement_body(query)`). It carries to its callers as `calls-whole-read aggregate_over_sql` at
+  `src/aibots/hub/datasources/capped_read.py:436` (`summarize_whole_result`) and `whole-call summarize_whole_result`
+  at `src/aibots/hub/datasources/tools.py:944` (`execute_read_query`). The body is the caller's validated warehouse
+  read: splice it from a name the walk reads as the caller's, or declare the read in the repo's ledger. The cited
+  `src/aibots/hub/datasources/datasource_removal.py:134` (`_LIST_WITHOUT_DATASOURCE`) is not reported: it is judged
+  where it is handed to `Fragment(...)` (line 462) and reads no table, only `jsonb_array_elements` over the row being
+  updated; the same site handing a fragment that counts a table is reported. These three are all the gate reports
+  there at 0.101.0, so the relock goes red on them alone.
+- `14-eng-ai-bot-agents` develop `df08319b7`: no new findings (none before, none after). The cited
+  `src/aibots_agents/cluster/yb_ops.py:635` (`SELECT count(*) FROM ({near}) q`) passes: `near` is a local the
+  function binds once to an f-string the walk reads (`SELECT 1 FROM {rel} ORDER BY ... LIMIT {SEARCH_LIMIT}`), so
+  the body is that statement, not an unseen interpolation, and `self.yb.ysql` is not a call the walk runs. The same
+  splice from a local bound to a call the walk cannot read is reported `unknown-predicate q`.
+
+Elsewhere, key a new finding, or bind the text so the walk reads it. A statement spliced from a parameter is judged
+at the caller's literal, so a caller handing a helper a whole-reading fragment is reported there.
 
 ### evals: the record switch and the fallback-list names have one home
 
@@ -512,7 +538,14 @@ relation. In a write, a derived table or a CTE's body, an unqualified column-to-
 aid`) now joins that level's own relations, as it already did at a statement's top level and as an `ON` does; before,
 it counted every relation there as read by key, as if compared with an outer row. It binds an outer row's column only
 in a subquery that has one (in a predicate, a select list, an expression such as `IS DISTINCT FROM (SELECT ...)`, or
-a `LATERAL` item), over one relation. A query written in parentheses with more after them (`(SELECT ...) UNION
+a `LATERAL` item), over one relation. One declared key compared with another (`({_key_row(t, key)}) =
+({_key_row(k, key)})`, each side a key list the code qualifies inside its own interpolation, so the walk reads both as
+`{pk}`) joins the level's relations by their keys: a relation's key equal to itself is no condition, so the two sides
+are two relations', and a staged change set or bound rows on one side key the other. A `WITH` whose CTEs are followed by an
+`INSERT INTO`, `UPDATE ... SET` or `DELETE FROM` and no `SELECT` (`WITH gone AS (DELETE FROM t WHERE id = $1
+RETURNING tid) DELETE FROM u WHERE owner = $2`) is SQL, judged as any write is, its CTE's write included; before,
+only a `WITH` holding a `SELECT ... FROM` was taken for SQL, so neither write was judged. The write's words must be
+upper case, as a statement's verb is, so prose stays prose. A query written in parentheses with more after them (`(SELECT ...) UNION
 (SELECT ...)`, `(SELECT ...) ORDER BY k LIMIT 9`), or handed straight to a call running it (`execute("((SELECT
 ...))")`), is SQL the gate judges and the use-the-helper rule shapes; before, it was taken for text and nothing in it
 was judged. One parenthesised group alone, not run where it is written, stays a fragment (a scalar subquery, a derived
@@ -529,7 +562,17 @@ what the upgrade creates does not drop it from the schema the gate judges agains
 `REFERENCES` is a foreign key, named `<table>_<column>_fkey` (or by its `CONSTRAINT` name), so an `fk:` purpose
 naming one is no longer `index-fk-unknown`.
 
-**Consumers:** nothing to change. A repo whose tables each hold one partition's derived rows (scriob's engine index)
+**Consumers:** nothing to change in the two repos that run this gate: `14-eng-ai-bot` develop `09cf82546` and
+`14-eng-ai-bot-agents` develop `df08319b7`, walked with their own test configs, report nothing from this entry. Before
+the declared-key join above, `14-eng-ai-bot` reported its staged Arrow delete, `src/aibots/hub/broker/proxy.py:3694`
+(`_stage_rows`, `unknown-schema {}`: `DELETE FROM {table} USING (SELECT DISTINCT ... FROM "L3Rows") AS "L3Keys"
+WHERE ({_key_row(request.table, key)}) = ({_key_row(_KEYS_ALIAS, key)})`, the CTE emptying its declared transient
+stage), and its caller `:3918` (`_copy_rows`, `calls-whole-read _stage_rows`); the unqualified-condition change read
+that key match as a condition on the target alone. The delete reads the target by its key, so the repo changes
+nothing. The `WITH` ending in a write changes nothing there either: no source module in 3tears, `14-eng-ai-bot` or
+`14-eng-ai-bot-agents` writes one, and each gate's findings are the same with it (3tears 0, `14-eng-ai-bot` 3, all
+from the no-lone-fragment entry, `14-eng-ai-bot-agents` 0). A repo whose tables each hold one partition's derived
+rows (scriob's engine index)
 declares them in `partition_bounds` with the reason; an index declared on a table only through a module-level
 `DROP INDEX` after a function's `CREATE INDEX` is now dropped, as the database drops it; a downgrade's DDL is no
 longer replayed. A repo declaring a bound sees a join of the bounded table to another table read by no key reported,
@@ -4420,7 +4463,9 @@ nothing and the store stays the caller's, as every resource handed to a 3tears c
 `owns_client`). Either way a closed engine refuses: every later call that reads or writes the store raises
 `threetears.backup.EngineClosedError` (a `RuntimeError` naming the engine), since an `S3ObjectStore` opens a new client
 on its next request after `aclose()` and nothing would close that one; `ClusterBackup.get_manifest` raises it rather
-than `ManifestNotFoundError`. Both engines share the store and its close (`threetears.backup.store.EngineStore`).
+than `ManifestNotFoundError`, and a close that lands while `ClusterBackup.create_backup` is dumping raises it once,
+from the database the run reached, rather than logging each remaining database at ERROR as "FAILED to dump" and
+recording it as a `DatabaseFailure`. Both engines share the store and its close (`threetears.backup.store.EngineStore`).
 `EncryptedObjectStore.aclose()` closes the inner store when it has an `aclose`, and does nothing over one that does
 not (a `FilesystemObjectStore`).
 `threetears.interfaces.media.ClosableObjectStore`: a runtime-checkable Protocol for a store with `aclose()`, which
@@ -4461,11 +4506,22 @@ nothing silently. A `BackupEngine` backup's key is its object key; a `ClusterBac
 key its decision records already carry. `RetentionDecision.not_judged` (a tuple of `BackupRecord`, default empty, so
 every existing construction still works) lists the backups retention was told not to judge, newest first; `keep` and
 `delete` hold judged backups only. The `gfs retention evaluated`, `retention pruned` and `set retention pruned` log
-lines carry its count as `not_judged`.
+lines carry its count as `not_judged`. A non-empty `eligible` that matches none of the listed backups logs `retention
+eligible matched no listed backup` at WARNING, with the listed and eligible counts and one sample key of each: keys in
+the wrong form (run ids for object keys, object keys for `str(backup_id)`) would otherwise prune nothing on every
+night while the bucket grows, with `keep=0 delete=0` at INFO the only sign.
 
-**Consumers:** with `eligible` unset nothing changes. scriob passes the keys of the runs its `backup_runs` catalogue
-records as verified. Retention never prunes an unverified backup, so a caller that passes `eligible` deletes its failed
-backups itself, with `BackupEngine.delete_backup(key)` or `ClusterBackup.delete_set(backup_id)`.
+**Consumers:** with `eligible` unset nothing changes, and the defect stays: unverified backups still push restorable
+ones out. scriob changes at its 0.101.0 relock. In its pushed code (develop `f992ef2`, chore/3tears-0.101 `d88e511`),
+`BackupRunner._prune_best_effort` (`server/src/scriob_server/backup/runner.py:120`) calls
+`self._engine.apply_retention()` with no argument, and its engine Protocol `BackupCapable` declares
+`apply_retention(self)` (line 41), so nothing in scriob passes `eligible` yet. At the relock: widen `BackupCapable` to
+`apply_retention(self, *, eligible: Collection[str] | None = None)`, pass `eligible=` the object keys (`s3_key`) of its
+`backup_runs` rows whose verification passed, and delete the runs whose verification failed itself with
+`BackupEngine.delete_backup(key)`, since retention never prunes a backup it was not told to judge. Its runner prunes
+before it verifies the new backup (`_prune_best_effort` runs before `_verify_best_effort`, lines 110-111), so the
+newest backup is always `not_judged` when that prune runs and is judged from the next night's. A `ClusterBackup`
+caller deletes a failed set with `ClusterBackup.delete_set(backup_id)`.
 
 ### backup: the globals dump connects to the dsn's own database
 
