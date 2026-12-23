@@ -132,7 +132,7 @@ def _provider(sent: list[float | None]) -> httpx.MockTransport:
     return httpx.MockTransport(respond)
 
 
-async def test_a_model_at_another_temperature_than_its_recording_s_is_refused_as_it_is_built(
+async def test_a_model_at_another_temperature_than_its_recording_s_is_refused_before_it_sends(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sent: list[float | None] = []
@@ -151,7 +151,7 @@ async def test_a_model_at_another_temperature_than_its_recording_s_is_refused_as
         await model(0.7).text("held")
         monkeypatch.setenv("RECORD", "missing")
         with pytest.raises(RecordingRefused, match="at temperature 0.7, and this client asks for temperature 0.2"):
-            model(0.2)
+            await model(0.2).text("new")
         assert await model(0.7).text("new") == "said"
 
     assert sent == [0.7, 0.7]
@@ -179,7 +179,7 @@ async def test_a_role_s_model_completes_the_recording_its_factory_made_at_the_en
         assert Path("judge.jsonl").read_bytes().startswith(held)
 
         with pytest.raises(RecordingRefused, match="at temperature 0.0, and this client asks for temperature 0.7"):
-            await judged("held", temperature=0.7)
+            await judged("another", temperature=0.7)
         assert sent == [0.0, 0.0]
 
         monkeypatch.delenv("RECORD")
