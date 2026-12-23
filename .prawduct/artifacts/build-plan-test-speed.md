@@ -138,6 +138,18 @@ test-speed PR review).
     on most runners), so a setup runs to testament's stall bound (300 s, or 3x the usual time). testament #1484 scales
     that bound by runner.
   - Refuted: a thread limit (861 of 4096 at most), and `--num_cpus`.
+  - Built 2026-12-22 and measured 2026-12-23: in a run naming YugabyteDB the tests taking `applied_schema` carry an
+    `xdist_group` (their test directory and one of four, picked by the file's path), the suite runs under
+    `--dist loadgroup`, and the per-package group is left off there (`tests/require_services.py`, `conftest.py`,
+    `.testament.toml`). The mark is added `tryfirst`: testament reads the groups in the same hook, and a mark added
+    after it groups nothing (the first measurement was void for that; its test fails without `tryfirst`).
+    Whole suite, 2,145 tests, against the same day's ungrouped nightly run of develop: 34,062 s of test time against
+    64,891 s, 353 batches against 492, and 33 minutes of wall time with the pool to itself (71 minutes ungrouped and
+    alone on 2026-12-17). 244 batches still hold one test: tests that migrate a schema of their own, and the `conn`
+    fixtures of `agent/acl` and `agent/wake`, which are the next lever.
+    Two tests failed in that run, both on monad-1 and neither from the grouping: one ran to the 600 s limit (monad-1's
+    slowness, above; it passed alone in 384 s), the other is #1577 (it fails alone, and from a develop tree, only on
+    monad-1).
   - Do not retry `--never_fsync=true`. It took monad-1's ordinary tests from a median of 242 s to 183 s, but a `DROP
     SCHEMA ... CASCADE` then sometimes hung in its commit (`TransactionCommit`, `FinishTransaction` in flight for over
     200 s, its timeout 720 s) on brooks-14th-mbp and brooks-5950x; the same two tests had 54 passes and no hang without it.
