@@ -16,4 +16,9 @@ drops into any 3tears app.
 
 Configuration is an injected, frozen `BackupConfig` — construct it however you
 like (a `from_env` factory reads `THREETEARS_BACKUP_*` with defaults; most apps
-will build it from control-plane settings instead).
+will build it from control-plane settings instead). `from_env` takes the passphrase
+as `THREETEARS_BACKUP_PASSPHRASE`, or as a secret reference in
+`THREETEARS_BACKUP_PASSPHRASE_REF` (`k8s://backup/passphrase`, resolved by
+`threetears.core.security.secret_refs.resolve_secret`), never both. The dump and
+restore tools inherit the process environment, so a raw passphrase there reaches
+each of them; a `k8s://` reference keeps it out.

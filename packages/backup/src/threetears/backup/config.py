@@ -18,9 +18,15 @@ from dataclasses import dataclass
 
 from pydantic import SecretStr
 
+from threetears.core.security.secret_refs import SecretResolutionError, resolve_secret
+
 __all__ = ["BackupConfig"]
 
 _ENV_PREFIX = "THREETEARS_BACKUP_"
+#: the passphrase itself
+_PASSPHRASE_ENV = f"{_ENV_PREFIX}PASSPHRASE"
+#: a secret reference naming the passphrase (``k8s://backup/passphrase``), resolved by ``resolve_secret``
+_PASSPHRASE_REF_ENV = f"{_ENV_PREFIX}PASSPHRASE_REF"
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,15 +133,21 @@ class BackupConfig:
     def from_env(cls, env: Mapping[str, str] | None = None) -> BackupConfig:
         """Build a config from ``THREETEARS_BACKUP_*`` variables (defaults fill the rest).
 
-        :param env: environment mapping to read (defaults to ``os.environ``).
-        :raises ValueError: when ``THREETEARS_BACKUP_PASSPHRASE`` is unset, or a value is invalid.
+        The passphrase is given one of two ways, never both: ``THREETEARS_BACKUP_PASSPHRASE`` holds it,
+        or ``THREETEARS_BACKUP_PASSPHRASE_REF`` names it as a secret reference (``k8s://backup/passphrase``),
+        resolved here by :func:`threetears.core.security.secret_refs.resolve_secret`. Every dump and restore
+        tool the engine starts inherits the process environment unless the engine is given ``env``, so a
+        raw passphrase in the environment reaches each of them; a ``k8s://`` reference (or an app's own
+        scheme) keeps it out. An ``env://NAME`` reference only moves it to ``NAME``, which they inherit too.
+
+        :param env: environment mapping to read (defaults to ``os.environ``). An ``env://`` reference
+            resolves from the process environment, as every reference does.
+        :raises ValueError: when neither passphrase variable is set, when both are, when the reference
+            does not resolve (the message names the reference, never the value), or a value is invalid.
         """
         source = os.environ if env is None else env
-        passphrase = source.get(f"{_ENV_PREFIX}PASSPHRASE")
-        if not passphrase:
-            raise ValueError(f"{_ENV_PREFIX}PASSPHRASE is required")
         return cls(
-            passphrase=SecretStr(passphrase),
+            passphrase=_passphrase(source),
             prefix=source.get(f"{_ENV_PREFIX}PREFIX", "backups"),
             retention_daily=_int(source, "RETENTION_DAILY", 7),
             retention_weekly=_int(source, "RETENTION_WEEKLY", 4),
@@ -146,6 +158,30 @@ class BackupConfig:
             dump_concurrent_ddl_retries=_int(source, "DUMP_CONCURRENT_DDL_RETRIES", 3),
             dump_concurrent_ddl_retry_delay_seconds=_float(source, "DUMP_CONCURRENT_DDL_RETRY_DELAY_SECONDS", 5.0),
         )
+
+
+def _passphrase(source: Mapping[str, str]) -> SecretStr:
+    """The passphrase ``source`` gives: its raw value, or the secret its reference names.
+
+    :param source: the environment mapping to read
+    :ptype source: Mapping[str, str]
+    :return: the passphrase
+    :rtype: SecretStr
+    :raises ValueError: when neither variable is set, both are, or the reference does not resolve
+    """
+    raw = source.get(_PASSPHRASE_ENV)
+    ref = source.get(_PASSPHRASE_REF_ENV)
+    if raw and ref:
+        raise ValueError(f"set {_PASSPHRASE_ENV} or {_PASSPHRASE_REF_ENV}, not both")
+    if ref:
+        try:
+            return resolve_secret(ref)
+        except SecretResolutionError as exc:
+            # the reference error names the reference, never what it resolves to
+            raise ValueError(f"{_PASSPHRASE_REF_ENV} did not resolve: {exc}") from exc
+    if not raw:
+        raise ValueError(f"{_PASSPHRASE_ENV} is required, or {_PASSPHRASE_REF_ENV} naming it")
+    return SecretStr(raw)
 
 
 def _int(source: Mapping[str, str], suffix: str, default: int) -> int:
