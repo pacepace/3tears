@@ -130,7 +130,9 @@ _STATEMENT: Final[re.Pattern[str]] = re.compile(
 _NAME: Final[str] = r"((?:\"[^\"]+\"|[\w{}]+)(?:\.(?:\"[^\"]+\"|[\w{}]+))*)"
 _SELECT: Final[re.Pattern[str]] = re.compile(r"\bSELECT\b", re.IGNORECASE)
 _SET_OPERATOR: Final[re.Pattern[str]] = re.compile(r"\b(UNION|INTERSECT|EXCEPT)\b", re.IGNORECASE)
-_FROM: Final[re.Pattern[str]] = re.compile(r"\bFROM\b", re.IGNORECASE)
+#: a clause's ``FROM``, never the comparison ``IS [NOT] DISTINCT FROM`` (an expression's ``EXTRACT(x FROM y)`` sits in
+#: parentheses, which a level's masked text blanks)
+_FROM: Final[re.Pattern[str]] = re.compile(r"(?<!DISTINCT )\bFROM\b", re.IGNORECASE)
 _WHERE: Final[re.Pattern[str]] = re.compile(r"\bWHERE\b", re.IGNORECASE)
 _AFTER_WHERE: Final[re.Pattern[str]] = re.compile(
     r"\b(GROUP\s+BY|ORDER\s+BY|LIMIT|OFFSET|HAVING|WINDOW|RETURNING|FOR\s+(?:UPDATE|SHARE|NO\s+KEY)|ON\s+CONFLICT|"
@@ -326,19 +328,72 @@ def _clean(sql: str) -> str:
     return " ".join(_BRACED.sub(_interpolation, text).split())
 
 
-def is_sql(text: str) -> bool:
+def is_sql(text: str, *, run: bool = False) -> bool:
     """whether ``text`` starts as a SQL statement this rule judges: its verb upper case (``select`` and ``with`` may be
-    lower case; ``Select ...`` and ``delete from ...`` are prose) and the shape that verb has in SQL.
+    lower case; ``Select ...`` and ``delete from ...`` are prose) and the shape that verb has in SQL. A query written
+    in parentheses is a statement when more follows its parentheses (``(SELECT ...) UNION (SELECT ...)``, ``(SELECT
+    ...) ORDER BY k LIMIT 9``), or when ``run`` says the text is run as written (``conn.execute("((SELECT ...))")``);
+    one group alone, or with an alias, is otherwise a fragment another statement splices in (a scalar subquery, a
+    derived table's body), judged where that statement is.
 
     :param text: the text
     :ptype text: str
+    :param run: whether the text is run as written, by the call it is handed to
+    :ptype run: bool
     :return: whether it does
     :rtype: bool
     """
     cleaned = _clean(text)
-    verb = cleaned.split(" ", 1)[0] if cleaned else ""
+    opened = _first_query(cleaned)
+    verb = opened.split(" ", 1)[0] if opened else ""
     cased = verb.isupper() or (verb.islower() and verb in {"select", "with"})
-    return cased and _STATEMENT.match(cleaned) is not None
+    # only a query may be written in parentheses
+    query = opened is cleaned or (verb.upper() in {"SELECT", "WITH"} and (run or not _one_group(cleaned)))
+    return cased and query and _STATEMENT.match(opened) is not None
+
+
+def _one_group(text: str) -> bool:
+    """whether text opening with a parenthesis is that one group alone, or with an alias: an expression (a scalar
+    subquery, a derived table's body), not a statement.
+
+    :param text: cleaned SQL opening with ``(``
+    :ptype text: str
+    :return: whether it is
+    :rtype: bool
+    """
+    body = text.lstrip()
+    depth = 0
+    close = len(body)
+    for index, char in enumerate(body):
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth == 0:
+            close = index
+            break
+    return re.fullmatch(r"(?:(?:AS\s+)?(?:\"[^\"]+\"|\w+))?\s*;?", body[close + 1 :].strip(), re.IGNORECASE) is not None
+
+
+def _first_query(text: str) -> str:
+    """the statement's first query with every parenthesis wrapping it taken off: ``(SELECT a FROM t) UNION (...)`` is
+    judged as ``SELECT a FROM t`` is classified, ``((SELECT ...))`` as its ``SELECT``. The text itself when it opens
+    with no parenthesis.
+
+    :param text: cleaned SQL
+    :ptype text: str
+    :return: the first query, or ``text``
+    :rtype: str
+    """
+    opened = text
+    while opened.lstrip().startswith("("):
+        body = opened.lstrip()
+        depth = 0
+        close = len(body)
+        for index, char in enumerate(body):
+            depth += {"(": 1, ")": -1}.get(char, 0)
+            if depth == 0:
+                close = index
+                break
+        opened = body[1:close].strip()
+    return opened
 
 
 def _statement_start(text: str) -> int:
@@ -1970,15 +2025,14 @@ def _level(
     :return: the level, or None when it reads from nothing
     :rtype: _Level | None
     """
-    opening = _FROM.search(masked)
-    if opening is None:
+    span = _from_span(masked)
+    if span is None:
         return None
-    closing = _FROM_END.search(masked, opening.end())
-    list_end = closing.start() if closing else len(masked)
+    list_start, list_end = span
     relations = _relations(
-        text[start + opening.end() : start + list_end], masked[opening.end() : list_end], ctes, bound_ctes, reader
+        text[start + list_start : start + list_end], masked[list_start:list_end], ctes, bound_ctes, reader
     )
-    where_match = _WHERE.search(masked, opening.end())
+    where_match = _WHERE.search(masked, list_start)
     where: str | None = None
     if where_match is not None:
         after = _AFTER_WHERE.search(masked, where_match.end())
@@ -1993,7 +2047,7 @@ def _level(
         where,
         _order(masked, text[start : start + len(masked)]),
         _LIMITED.search(masked) is not None,
-        correlated=depth > 0 and _has_outer_row(text[:start]),
+        correlated=_has_outer_row(text, depths, start),
     )
     level.outer = _outer_columns(text, depths, start, depth)
     level.nearest = _nearest_order(masked, text[start : start + len(masked)])
@@ -2003,24 +2057,88 @@ def _level(
     return level
 
 
-#: what opens a parenthesised ``SELECT`` that has no outer row: a derived table (``FROM (``, ``JOIN (``, not
-#: ``LATERAL (``), a CTE's body (``AS (``, ``AS MATERIALIZED (``), a part of a set operation, or the statement itself
-_NO_OUTER_ROW: Final[re.Pattern[str]] = re.compile(
-    r"(?:^|\b(?:FROM|JOIN|AS(?:\s+NOT)?(?:\s+MATERIALIZED)?|UNION(?:\s+ALL)?|INTERSECT|EXCEPT))\s*\(\s*$",
-    re.IGNORECASE,
-)
+#: what a parenthesised ``SELECT`` follows when its parentheses only group it: a part of a set operation, another
+#: parenthesis, or the statement's start
+_GROUPED: Final[re.Pattern[str]] = re.compile(r"(?:^|\(|\b(?:UNION(?:\s+ALL)?|INTERSECT|EXCEPT))\s*$", re.IGNORECASE)
+#: what a CTE's body (``AS (``, ``AS [NOT] MATERIALIZED (``) or a ``CREATE ... AS (`` follows: never an expression
+_DEFINED_AS: Final[re.Pattern[str]] = re.compile(r"\bAS(?:\s+NOT)?(?:\s+MATERIALIZED)?\s*$", re.IGNORECASE)
+#: what a parenthesised FROM item follows: ``JOIN``, or, inside a FROM list, ``FROM`` or a comma (never ``LATERAL``)
+_JOIN_ITEM: Final[re.Pattern[str]] = re.compile(r"\bJOIN\s*$", re.IGNORECASE)
+_LISTED: Final[re.Pattern[str]] = re.compile(r"(?:\bFROM|,)\s*$", re.IGNORECASE)
+#: the statements whose level may hold a FROM list: a ``SELECT``, a ``DELETE``'s ``USING``, an ``UPDATE``'s ``FROM``
+_LEVEL_HEAD: Final[re.Pattern[str]] = re.compile(r"\bSELECT\b|\bDELETE\s+FROM\b|\bUPDATE\b", re.IGNORECASE)
 
 
-def _has_outer_row(before: str) -> bool:
-    """whether a nested ``SELECT`` has an outer row: a subquery in a predicate, a select list or a ``LATERAL`` item,
-    never a derived table, a CTE's body or a part of a set operation (:data:`_NO_OUTER_ROW`).
+def _from_span(masked: str) -> tuple[int, int] | None:
+    """where a level's FROM list runs, from after its clause ``FROM`` to its ``WHERE``, later clause or end.
 
-    :param before: the cleaned statement before the ``SELECT``
-    :ptype before: str
+    :param masked: the level with deeper text blanked
+    :ptype masked: str
+    :return: ``(start, end)`` in ``masked``; None when it has no ``FROM``
+    :rtype: tuple[int, int] | None
+    """
+    opening = _FROM.search(masked)
+    if opening is None:
+        return None
+    closing = _FROM_END.search(masked, opening.end())
+    return opening.end(), closing.start() if closing else len(masked)
+
+
+def _in_from_list(text: str, depths: list[int], at: int) -> bool:
+    """whether a position is in the FROM list of the statement level holding it: a ``SELECT``'s (:func:`_from_span`,
+    as :func:`_level` reads it), a ``DELETE``'s ``USING`` or an ``UPDATE``'s ``FROM`` (:data:`_WRITE_SOURCES`, as
+    :func:`_judge_write` reads it). A ``FROM`` anywhere else (``IS DISTINCT FROM``, ``EXTRACT(x FROM ...)``) is an
+    expression's.
+
+    :param text: cleaned SQL
+    :ptype text: str
+    :param depths: :func:`_depths` of it
+    :ptype depths: list[int]
+    :param at: the position
+    :ptype at: int
+    :return: whether it is
+    :rtype: bool
+    """
+    depth = depths[at]
+    for head in reversed([found for found in _LEVEL_HEAD.finditer(text, 0, at) if depths[found.start()] == depth]):
+        end, masked = _own_level(text, depths, head.start(), depth)
+        if end <= at:
+            continue
+        if head.group(0).upper() == "SELECT":
+            span = _from_span(masked)
+        else:
+            sources = _WRITE_SOURCES.search(masked, head.end() - head.start())
+            span = sources.span(1) if sources is not None else None
+        return span is not None and span[0] <= at - head.start() < span[1]
+    return False
+
+
+def _has_outer_row(text: str, depths: list[int], start: int) -> bool:
+    """whether a ``SELECT`` is a subquery with an outer row: one in a predicate, a select list, an expression
+    (``IS DISTINCT FROM (SELECT ...)``, ``EXTRACT(x FROM (SELECT ...))``) or a ``LATERAL`` item. Never a statement's top
+    level, a derived table (a FROM item: after ``JOIN``, or after the clause ``FROM`` or a comma of a FROM list), a
+    CTE's body, or a part of a set operation where the group has none.
+
+    :param text: cleaned SQL
+    :ptype text: str
+    :param depths: :func:`_depths` of it
+    :ptype depths: list[int]
+    :param start: where the ``SELECT`` (or a parenthesised group of it) starts
+    :ptype start: int
     :return: whether it has
     :rtype: bool
     """
-    return _NO_OUTER_ROW.search(before) is None
+    depth = depths[start]
+    opening = next((i for i in range(start - 1, -1, -1) if text[i] == "(" and depths[i] == depth - 1), None)
+    if depth == 0 or opening is None:
+        return False
+    before = text[:opening]
+    if _GROUPED.search(before):
+        # only grouped (a set operation's part, a doubled parenthesis): as the group is placed
+        return _has_outer_row(text, depths, opening)
+    if _DEFINED_AS.search(before) or _JOIN_ITEM.search(before):
+        return False
+    return not (_LISTED.search(before) and _in_from_list(text, depths, opening))
 
 
 def _outer_columns(text: str, depths: list[int], start: int, depth: int) -> set[str]:
@@ -2680,7 +2798,8 @@ def statement_shape(sql: str) -> str | None:
     :return: the shape, or None
     :rtype: str | None
     """
-    text = _clean(sql)
+    # a parenthesised query (``(SELECT ...) UNION (SELECT ...)``) is shaped as its first query is
+    text = _first_query(_clean(sql))
     masked = _mask(text)
     head = text.lstrip()[:16].upper()
     shape: str | None = None
@@ -2713,8 +2832,5 @@ def _from_list(masked: str) -> str:
     :return: the list, empty when the statement has no outer ``FROM``
     :rtype: str
     """
-    opening = _FROM.search(masked)
-    if opening is None:
-        return ""
-    end = _FROM_END.search(masked, opening.end())
-    return masked[opening.end() : end.start() if end is not None else len(masked)]
+    span = _from_span(masked)
+    return masked[span[0] : span[1]] if span is not None else ""

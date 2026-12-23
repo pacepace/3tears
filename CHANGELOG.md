@@ -33,13 +33,19 @@ as a `SELECT`'s relations are (owner ruling 2026-12-23): one read by no key of i
 (`non-key-where`, `unbound-where`, `whole-select` with no `WHERE`, `unknown-predicate` beside a bare interpolation) is
 reported, whether the target is keyed or not; one joined by its key to a keyed relation passes, and bound arrays
 (`FROM unnest($1::uuid[]) AS u(id)`, several arrays alike) read no table. A `SET`'s `IS DISTINCT FROM` names no
-relation. An unqualified column-to-column condition (`WHERE tid = aid`) binds an outer row's column only in a
-subquery that has an outer row (a predicate's, a select list's or a `LATERAL` one), over one relation; in a write, at
-a statement's top level, in a derived table or in a CTE's body it joins that level's own relations, as an `ON` does,
-where before it counted every relation there as read by key. A `CREATE VIRTUAL TABLE ... USING vec0(...)` (sqlite-vec) declares a table keyed by its `PRIMARY KEY`
-column or its `rowid`; its reads were `unknown-schema`. A raw statement interpolating a loop name that
-`declared_parameters` declares (`for table in self._tables`, declared as `<function>.table`) is judged once per
-declared table, as that option's documentation says, not as written with its relation unknown.
+relation. In a write, a derived table or a CTE's body, an unqualified column-to-column condition (`WHERE tid =
+aid`) now joins that level's own relations, as it already did at a statement's top level and as an `ON` does; before,
+it counted every relation there as read by key, as if compared with an outer row. It binds an outer row's column only
+in a subquery that has one (in a predicate, a select list, an expression such as `IS DISTINCT FROM (SELECT ...)`, or
+a `LATERAL` item), over one relation. A query written in parentheses with more after them (`(SELECT ...) UNION
+(SELECT ...)`, `(SELECT ...) ORDER BY k LIMIT 9`), or handed straight to a call running it (`execute("((SELECT
+...))")`), is SQL the gate judges and the use-the-helper rule shapes; before, it was taken for text and nothing in it
+was judged. One parenthesised group alone, not run where it is written, stays a fragment (a scalar subquery, a derived
+table's body) judged in the statement that splices it in. 3tears' own `ScopeEpochs._read_changed` writes its legs'
+columns as named (`"pending"`, `"epoch"`, `"scope"`), the same statement, so the gate reads each leg's key and index. A `CREATE VIRTUAL TABLE ... USING vec0(...)` (sqlite-vec) declares a table
+keyed by its `PRIMARY KEY` column or its `rowid`; its reads were `unknown-schema`. A raw statement interpolating a
+loop name that `declared_parameters` declares (`for table in self._tables`, declared as `<function>.table`) is
+judged once per declared table, as that option's documentation says, not as written with its relation unknown.
 
 **Fixed (#1653):** a Python module's DDL strings are replayed in source order, whatever their nesting, so a
 module-level `DROP INDEX` written after a migration function's `CREATE INDEX` drops it. A migration's downgrade (a
@@ -55,9 +61,11 @@ longer replayed. A repo declaring a bound sees a join of the bounded table to an
 naming the other table. A repo may see new findings on an `UPDATE ... FROM` or a `DELETE ... USING` whose source
 table is read by no key: key it (join it on its key to the keyed target, or to bound rows such as
 `unnest($1::uuid[])`), or, for a whole read by nature (a schema change's dedup before a unique index), take the
-exemption or `whole_read` declaration the same read as a `SELECT` would take. A statement whose only narrowing is an
-unqualified column-to-column condition outside a subquery (`DELETE FROM t USING a WHERE tid = aid`, `WHERE id =
-parent_id`) is now reported: qualify the columns and bind the key.
+exemption or `whole_read` declaration the same read as a `SELECT` would take. A write, derived table or CTE body whose only
+narrowing is an unqualified column-to-column condition (`DELETE FROM t USING a WHERE tid = aid`, `DELETE FROM t WHERE
+id = parent_id`) is now reported: qualify the columns and bind the key. A statement opening with a parenthesised
+query and more after it, or run as written, is judged for the first time, and its whole reads are reported as any
+statement's are.
 
 ### core: a BigQuery dataset as an L3
 

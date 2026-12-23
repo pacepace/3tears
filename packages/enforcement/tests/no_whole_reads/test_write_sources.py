@@ -147,6 +147,33 @@ _UNQUALIFIED: dict[str, str | None] = {
     "SELECT tickets.v FROM tickets WHERE tickets.id = $1 AND EXISTS (SELECT 1 FROM agents, tickets t2 WHERE aid = id)": (
         "unbound-where agents"
     ),
+    # a derived table is a FROM item, after JOIN or the clause FROM or a FROM list's comma, in a read or a write: no
+    # outer row, its lone relation's columns compared a filter of its own rows
+    "SELECT tickets.v FROM tickets, (SELECT owner FROM agents WHERE aid = owner) d WHERE tickets.id = $1": (
+        "unbound-where agents"
+    ),
+    "SELECT tickets.v FROM tickets JOIN (SELECT owner FROM agents WHERE aid = owner) d ON true WHERE tickets.id = $1": (
+        "unbound-where agents"
+    ),
+    "UPDATE tickets SET v = d.owner FROM (SELECT owner, aid FROM agents WHERE aid = owner) d "
+    "WHERE tickets.id = $1 AND d.aid = tickets.tid": "unbound-where agents",
+    "SELECT u.v FROM ((SELECT v FROM tickets WHERE id = tid) UNION (SELECT owner FROM agents WHERE aid = owner)) u": (
+        "unbound-where tickets"
+    ),
+    # an expression's FROM (IS DISTINCT FROM, EXTRACT) opens no derived table: its subquery keeps the outer row
+    "SELECT tickets.v FROM tickets WHERE tickets.id = $1 "
+    "AND tickets.v IS DISTINCT FROM (SELECT owner FROM agents WHERE aid = tid)": None,
+    "SELECT tickets.v IS DISTINCT FROM (SELECT owner FROM agents WHERE aid = tid) FROM tickets WHERE tickets.id = $1": (
+        None
+    ),
+    "SELECT EXTRACT(epoch FROM (SELECT max(owner) FROM agents WHERE aid = tid)) FROM tickets WHERE tickets.id = $1": (
+        None
+    ),
+    # a LATERAL item, a set operation grouped inside a predicate, and a write's predicate all have an outer row
+    "SELECT tickets.v FROM tickets, LATERAL (SELECT owner FROM agents WHERE aid = tid) d WHERE tickets.id = $1": None,
+    "SELECT tickets.v FROM tickets WHERE tickets.id = $1 AND tickets.tid IN "
+    "((SELECT aid FROM agents WHERE aid = tid) UNION (SELECT aid FROM agents WHERE aid = v))": None,
+    "DELETE FROM tickets WHERE tickets.id = $1 AND EXISTS (SELECT 1 FROM agents WHERE aid = tid)": None,
     # a join on the other table's key, from the keyed target
     "DELETE FROM tickets USING agents WHERE tickets.id = $1 AND tid = aid": None,
     "UPDATE tickets SET v = owner FROM agents WHERE tickets.id = $1 AND tid = aid": None,

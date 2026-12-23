@@ -3304,7 +3304,7 @@ class _ModuleWalk(ast.NodeVisitor):
             return
         scope = (self._branch_scopes[-1] or [self._envs[-1]])[0]
         text = _string_text(node, scope, self._produced_by, self._key_expression)
-        if text is not None and is_sql(text):
+        if text is not None and is_sql(text, run=self._run_as_written(node)):
             self.statements.append(
                 WrittenStatement(self.path, getattr(node, "lineno", 0), self._function, text, self._reader(node))
             )
@@ -3329,7 +3329,9 @@ class _ModuleWalk(ast.NodeVisitor):
         reader = self._reader(node)
         if template is not None:
             reader = replace(reader, template=self._schema.templates[template])
-        for finding in judge_sql(text, reader) if text is not None and is_sql(text) else []:
+        for finding in (
+            judge_sql(text, reader) if text is not None and is_sql(text, run=self._run_as_written(node)) else []
+        ):
             if (finding.kind, finding.table) in judged:
                 continue
             judged.add((finding.kind, finding.table))
@@ -3522,6 +3524,17 @@ class _ModuleWalk(ast.NodeVisitor):
             or bare in self._registered
             or (self._transient is not None and self._transient.search(bare) is not None)
         )
+
+    def _run_as_written(self, node: ast.expr) -> bool:
+        """whether a string expression is handed straight to a call running it as SQL (:meth:`_runs`).
+
+        :param node: the expression
+        :ptype node: ast.expr
+        :return: whether it is
+        :rtype: bool
+        """
+        parent = self._parents.get(node)
+        return isinstance(parent, ast.Call) and self._runs(parent, node)
 
     def _runs(self, call: ast.Call, argument: ast.expr) -> bool:
         """whether ``call`` runs ``argument`` as SQL, as written.
@@ -6711,7 +6724,8 @@ class _ModuleWalk(ast.NodeVisitor):
             self._hit(node, *found)
 
     def _judge_named_sql(self, node: ast.Call) -> None:
-        """a head run through a name bound to it: ``sql = f"SELECT ... FROM {t}"; conn.fetch(sql)``.
+        """a head run through a name bound to it: ``sql = f"SELECT ... FROM {t}"; conn.fetch(sql)``; and a parenthesised
+        query so run (``sql = "((SELECT ...))"``), SQL only where it is run (:func:`is_sql`), so judged here in full.
 
         :param node: an executing call
         :ptype node: ast.Call
@@ -6721,10 +6735,16 @@ class _ModuleWalk(ast.NodeVisitor):
         argument = node.args[0] if node.args else None
         if isinstance(argument, ast.Name) and argument.id in self._envs[-1]:
             text = self._envs[-1][argument.id]
-            if is_sql(text):
+            if is_sql(text, run=True):
+                # where it is written it was a fragment, judged nowhere: every finding of it is this call's
+                unjudged = not is_sql(text)
                 for finding in judge_sql(text, self._reader(node)):
-                    if finding.kind == HEAD and not self._transient_table(finding.table):
+                    if self._transient_table(finding.table):
+                        continue
+                    if finding.kind == HEAD:
                         self._hit(node, f"whole-select {finding.table}", text)
+                    elif unjudged and finding.kind != KEYED_COUNT:
+                        self._hit(node, f"{finding.kind} {finding.table}", text)
 
     def _call(
         self,

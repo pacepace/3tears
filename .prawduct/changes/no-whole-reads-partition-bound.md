@@ -22,8 +22,14 @@ rows (63 findings, all in that index).
 - The relations an `UPDATE ... FROM` or a `DELETE ... USING` names beside its target are judged as reads
   (`sql._source_reads`, owner ruling 2026-12-23): one read by no key and no join to a keyed relation is reported;
   bound arrays (`unnest($1::uuid[])`) read no table; a self-join dedup takes the exemption a read takes.
-- An unqualified column-to-column condition binds an outer row only in a subquery that has one (`sql._has_outer_row`),
-  over one relation; in a write, at the top level, in a derived table or a CTE's body it is a join, as an `ON` is.
+- In a write, a derived table or a CTE's body, an unqualified column-to-column condition is now a join of that
+  level's relations, as it already was at the top level and as an `ON` is; before, it counted them as read by key. It
+  binds an outer row only in a subquery that has one (`sql._has_outer_row`, placing a derived table by the enclosing
+  level's FROM list), over one relation.
+- A query written in parentheses with more after them (`(SELECT ...) UNION (SELECT ...)`), or run as written
+  (`is_sql(run=True)` at an executing call), is SQL (`sql.is_sql`, `statement_shape`, through `_first_query`); before,
+  it was never judged. One group alone, not run there, stays a fragment. `ScopeEpochs._read_changed` writes its legs'
+  columns literally, so the gate reads their keys.
 - A sqlite-vec `vec0` virtual table is a declared table keyed by its `PRIMARY KEY` column or `rowid`.
 - A declared loop name (`declared_parameters`, `<function>.<loop name>`) judges a raw statement interpolating it once
   per declared table, as the option's documentation already said.
@@ -34,13 +40,14 @@ rows (63 findings, all in that index).
   one in the `JOIN` and comma forms, beside a bare interpolation, and through a whole-call; a table keyed through a
   bounded one by a join, a write's `USING` and a CTE; a whole-call reaching a bounded and an unbounded function; two
   bounded tables; an exempt bounded read not printed; a `vec0` table keyed by `rowid`), `test_inline_references.py`,
-  the source-order and downgrade cases in `test_migration_order.py`, and `test_write_sources.py` (a write's
-  `USING` / `FROM` reads); each guard mutation-checked.
+  the source-order and downgrade cases in `test_migration_order.py`, `test_write_sources.py` (a write's
+  `USING` / `FROM` reads) and `test_parenthesised_query.py`; each guard mutation-checked.
 
 ## Consumer note
 Nothing changes for a repo that declares no bound. A repo with a module-level `DROP INDEX` written after a migration
 function's `CREATE INDEX` of the same index now sees it dropped, as the database does; a downgrade's `DROP` no longer
 drops what its upgrade creates. An `UPDATE ... FROM` or a `DELETE ... USING` whose source table is read by no key is
 now reported: key it (a join on its key to the keyed target, or to bound rows such as `unnest($1::uuid[])`), or take
-the exemption or `whole_read` declaration the same read as a `SELECT` would take. A statement narrowed only by an
-unqualified column-to-column condition outside a subquery (`WHERE tid = aid`) is now reported.
+the exemption or `whole_read` declaration the same read as a `SELECT` would take. A write, derived table or CTE body
+narrowed only by an unqualified column-to-column condition (`WHERE tid = aid`) is now reported, and a statement opening
+with a parenthesised query and more after it, or run as written, is judged for the first time.
