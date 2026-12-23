@@ -14,8 +14,7 @@ Evals for LLM features, from a classifier to a tool-using agent: it runs each ve
 A FIRST EVAL NEEDS AT MOST 2 NAMES
   Eval: What is evaluated: the cases, the runner under test, and what counts as right.
   Model: One model, as the engine's completion client and as three helpers for a runner of your own.
-  An app that calls no model needs Eval alone: its runner is the app's own function.
-  A cell slower than 600 seconds needs Eval's cell_timeout_s= (seconds per cell, default 600).
+  An app with no model needs Eval alone. cell_timeout_s= sets the seconds per cell (default 600).
 
 YOUR APP'S CASES
 Start from the cases the app already has: the data files its tests read, the tables of inputs and
