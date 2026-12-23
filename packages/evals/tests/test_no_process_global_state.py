@@ -140,6 +140,11 @@ ALLOWED: dict[tuple[str, str], str] = {
         "completions: two sessions recording onto one file never interleave a line. It holds no value and "
         "nothing a host reads; a file is process-wide, so a per-host lock would let two hosts corrupt it"
     ),
+    ("threetears/evals/quick/blind.py", "_FIELD_LIMIT_LOCK"): (
+        "serialises reading a labels file under a raised csv field limit, which the csv module keeps once for the "
+        "whole process. It holds no value and nothing a host reads; a per-host lock would let one host's read put the "
+        "limit back while another's is still reading a long answer"
+    ),
     ("threetears/evals/testing/recorded_web_search.py", "_APPEND_LOCK"): (
         "serialises appends to web search recording files in the process, as recorded_completions' lock does for "
         "completions: two recorders on one file never interleave a line. It holds no value and nothing a host "
