@@ -6,8 +6,8 @@ set -euo pipefail
 # - a commit-msg hook that refuses a message crediting an agent (CLAUDE.md, "No agent attribution"),
 #   by running ./scripts/check-attribution.sh --message on it -- the same check CI's `check` job runs
 #   over a pull request's commits, applied before the commit exists instead of after it is pushed.
-# - a pre-push hook that refuses a tag on a commit whose statistics certificate is not of its own
-#   code, by running that commit's scripts/check-stats-certificate.py on it -- the check the release
+# - a pre-push hook that refuses a tag on a commit whose statistics certificate is not of the files
+#   that decide its numbers there, by running that commit's scripts/check-stats-certificate.py on it -- the check the release
 #   workflow makes, applied to every tag, since one that publishes nothing starts no workflow. A tag
 #   under archive/ keeps old work and is not checked.
 #
@@ -102,7 +102,7 @@ chained="\$(dirname "\$0")/pre-push.chained"
 if [ -x "\$chained" ]; then
     printf '%s\n' "\$pushed" | "\$chained" "\$@" || exit \$?
 fi
-# refuse a tag on a commit whose statistics certificate is not of its own code (docs/testing.md)
+# refuse a tag on a commit whose certified statistics are not of its own deciding files (docs/testing.md)
 check=scripts/check-stats-certificate.py
 refused=0
 while read -r _local_ref local_sha remote_ref _remote_sha; do

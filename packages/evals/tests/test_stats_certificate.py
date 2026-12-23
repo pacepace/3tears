@@ -6,7 +6,8 @@ than simulated on every build: the certification command counts each claim and w
 of every repository file the certification imports, derived from the code. Here, in seconds,
 the certificate is held to the files that decide its claims: when any has changed since it was certified its claims are stale, and this
 fails naming the files, the claims and the command that certifies again. Those are the files that compute a reading or state a claim
-(``DECIDES``); the rest of what the certification imports is held at a tag (``tests/enforcement/test_a_tag_carries_a_current_statistics_certificate.py``). Every claim's count is
+(``DECIDES``), here and at a tag alike (``tests/enforcement/test_a_tag_carries_a_current_statistics_certificate.py``); the
+rest of what the certification imports may change without a re-certification. Every claim's count is
 read again against its target, so a certificate written with a claim that fails cannot pass either.
 """
 
@@ -144,8 +145,8 @@ def test_every_file_that_decides_a_claim_is_imported_by_the_certification() -> N
 
 def test_every_simulation_module_is_one_that_decides() -> None:
     """A test module the certification imports to draw or count a claim decides it, beyond the hosts and runners the
-    shards run on, which a tag holds."""
-    held_at_a_tag = {
+    shards run on, whose change asks for no re-certification."""
+    runs_the_shards = {
         "packages/evals/tests/test_certified_simulations.py",  # runs the shards
         "packages/evals/tests/factories.py",  # builds stored documents, of no figure of its own
         "packages/evals/tests/v15_shapes.py",  # the old shapes factories writes
@@ -154,16 +155,16 @@ def test_every_simulation_module_is_one_that_decides() -> None:
     support = {
         path
         for path in closure()
-        if path.startswith("packages/evals/tests/") and "/fixtures/" not in path and path not in held_at_a_tag
+        if path.startswith("packages/evals/tests/") and "/fixtures/" not in path and path not in runs_the_shards
     }
     assert sorted(support - set(DECIDES)) == []
 
 
 _SRC = "packages/evals/src/threetears/evals/"
 
-#: The package modules a deciding file imports that are held at a tag rather than making the certificate stale, under why.
-#: A module that computes or selects a figure a claim counts belongs in ``DECIDES`` instead.
-HELD_AT_A_TAG = {
+#: The package modules a deciding file imports whose change makes no certificate stale, here or at a tag, under why.
+#: A module that computes, draws or selects what a claim counts belongs in ``DECIDES`` instead.
+NOT_RECERTIFIED = {
     "a package's front door: names re-exported, no figure computed": (
         "__init__.py",
         "actions/__init__.py",
@@ -178,25 +179,31 @@ HELD_AT_A_TAG = {
         "schema/__init__.py",
         "storage/__init__.py",
     ),
-    "what the product claims run through: the catalogue, the operations, the quick path, the stores": (
+    # Owner ruling, 2026-12-23: a fault here, such as a cell dropped, could move a product claim's count.
+    "what the product claims run through, which could move their counts; by ruling, not certified again on a change": (
         "actions/catalogue.py",
         "analysis/campaigns.py",
         "ops/jobs.py",
         "quick/one_call.py",
     ),
-    "what a claim's tags count as, the two predicates the readings share; the listing itself computes no figure": (
+    # Named one by one, so none passes for a shape or a wording: DECIDES is where each belongs.
+    "a value or rule here reaches a certified count, and no certification is asked for when it changes": (
+        "analysis/bundle/schema.py",  # whether an aspect asks a question, and on time, which the bet's lean follows
+        "kernel/candidate_kind.py",  # the kinds read by the bet over the committed order
+        "kernel/claims/grading.py",  # the evidence digest that seeds a claim read's draw
+        "kernel/declaration.py",  # which measures a question's family holds
+        "schema/claim_read.py",  # the most claims a draw takes from one cell, and the strata
+        "schema/models.py",  # the evidence dump that digest is taken over
+    ),
+    "what a claim's tags count as, read only in tallying a grade, which no certified claim does": (
         "kernel/claims/extraction.py",
     ),
     "a stored or reported shape, its validation and its values": (
-        "analysis/bundle/schema.py",
         "kernel/campaign.py",
-        "kernel/declaration.py",
         "kernel/result_reading.py",
         "kernel/surface.py",
         "schema/base.py",
         "schema/campaign_upgrade.py",
-        "schema/claim_read.py",
-        "schema/models.py",
         "schema/reading_states.py",
         "schema/values.py",
     ),
@@ -211,10 +218,10 @@ HELD_AT_A_TAG = {
         "analysis/arms.py",
         "analysis/bundle/config.py",
         "analysis/bundle/observations.py",
-        "kernel/candidate_kind.py",
-        "kernel/claims/grading.py",
-        "kernel/claims/repeat.py",
         "kernel/identity.py",
+    ),
+    "whether a grade's web results were replayed from a recording, which no certified grade's were": (
+        "kernel/claims/repeat.py",
     ),
     "a disclosure, a limit on what is shown, or a wording beside a figure": (
         "analysis/aspects.py",
@@ -242,15 +249,17 @@ HELD_AT_A_TAG = {
 
 
 def test_every_package_module_a_deciding_file_imports_is_placed() -> None:
-    """Each decides, or is held at a tag for a stated reason; a module newly imported, or no longer, fails here."""
+    """Each decides, or is listed under why its change asks for no re-certification; a module newly imported, or no
+    longer, fails here."""
     imported = imported_files(DECIDES)
     package = {path for path in imported if path.startswith(_SRC)}
-    held = [_SRC + path for paths in HELD_AT_A_TAG.values() for path in paths]
-    assert len(held) == len(set(held)), "a module is held for two reasons"
-    unplaced = sorted(package - set(DECIDES) - set(held))
-    assert unplaced == [], f"imported by a file that decides, neither in DECIDES nor held at a tag: {unplaced}"
-    no_longer = sorted(set(held) - package)
-    assert no_longer == [], f"held at a tag but imported by no file that decides: {no_longer}"
+    listed = [_SRC + path for paths in NOT_RECERTIFIED.values() for path in paths]
+    assert len(listed) == len(set(listed)), "a module is listed for two reasons"
+    unplaced = sorted(package - set(DECIDES) - set(listed))
+    assert unplaced == [], f"imported by a file that decides, neither in DECIDES nor NOT_RECERTIFIED: {unplaced}"
+    no_longer = sorted(set(listed) - package)
+    assert no_longer == [], f"in NOT_RECERTIFIED but imported by no file that decides: {no_longer}"
+    assert sorted(set(listed) & set(DECIDES)) == [], "a module that decides is listed as one that does not"
 
 
 @pytest.mark.parametrize("path", DECIDES)
