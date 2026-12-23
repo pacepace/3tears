@@ -94,9 +94,6 @@ a recording holds and record only the ones it lacks. No recorded answer changes 
   searches. Before, the runner's fallback was scored as the model's answer (#1227).
 - A miss names `RECORD=missing`, and says so when the missed call is one the package makes itself, such as a judge's
   grading. Outside a run it exits 2, not 3 with a traceback (#1227).
-- `RECORD=missing` refuses a client that states another temperature than the recording's as it is built, naming both.
-  One that states none is refused before it sends a call the recording lacks, if that recording was made at a set
-  temperature. A plain replay still serves a recording to a client that states another temperature.
 
 **For hosts:** a judged eval with `examples` whose recording was made before 0.95.0 lacks the calls that grade the
 examples. Run it once with `RECORD=missing` (#1227).
