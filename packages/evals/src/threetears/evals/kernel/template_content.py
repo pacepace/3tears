@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from threetears.evals.schema.hashing import canonical_digest
-from threetears.evals.schema.models import TEMPLATE_PRESENTATION_FIELDS, EvalRun, EvalTemplate
+from threetears.evals.schema.models import TEMPLATE_PRESENTATION_FIELDS, EvalRun, EvalTemplate, WorldSeed
 
 #: The fields that say which record a definition is and how it was written, never what it says: left out of every
 #: definition digest.
@@ -93,7 +93,11 @@ def template_edited_since(template: EvalTemplate, run: EvalRun) -> bool:
     A run that froze its template's measured content at launch (``EvalRun.template_digest``) is compared with it, so
     an archive, a new name or a revision a reset superseded is no edit, whatever moved its ``updated_at``, and a
     changed intent is one, whatever left it. The digest was taken of the template as the run graded it, so the goal
-    checks its launch refused are left out here too: one still stored, or removed since, is no edit. A run
+    checks its launch refused are left out here too: one still stored, or removed since, is no edit. The world is
+    read off the run and never off the template: the run froze the world it launched in
+    (``EvalRun.resolved_world_seed``, ``resolved_ambient_perturbation_turns``), a host may fill that world's defaults
+    in as it launches, which the stored template never states, and none of this question's readers hands a
+    candidate a world. A take-up, which does, compares the run with a fresh launch instead. A run
     that froze none (stored before the field existed, or assembled without a launch) has only the stamp: its template
     counts as edited once ``updated_at`` is after the run was created, since what an edit then changed cannot be told.
 
@@ -102,7 +106,15 @@ def template_edited_since(template: EvalTemplate, run: EvalRun) -> bool:
     :return: True when what the run's judge read cannot be taken from the template.
     """
     if run.template_digest is not None:
-        return run.template_digest != measured_template_digest(template_as_graded(template, run.refused_goal_checks))
+        launched = template_as_graded(template, run.refused_goal_checks).model_copy(
+            update={
+                "world_seed": WorldSeed(
+                    namespaces=dict(run.resolved_world_seed),
+                    ambient_perturbation_turns=list(run.resolved_ambient_perturbation_turns),
+                )
+            }
+        )
+        return run.template_digest != measured_template_digest(launched)
     return template.updated_at > run.created_at
 
 

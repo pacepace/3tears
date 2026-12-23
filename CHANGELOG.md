@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a run launched in a world its host filled in can be judged again
+
+**Fixed.** A host may hand a launch its template with the world's defaults filled in, which the stored template never
+states. The run froze that world and digested the filled-in template, so every later reader took the stored template
+for edited: `rejudge_result`, a second judge, a judge repeat, the judge drift and temperature checks were refused
+("was edited in what run ... measured"), and a run summary dropped its intent. Whether a template was edited since a
+run is now asked with the world read off the run's own frozen copy (`resolved_world_seed`,
+`resolved_ambient_perturbation_turns`), never off the template.
+
+**Changed.** An edit to a stored template's world seed alone no longer refuses a re-judge of a run launched before
+it: no re-judge seeds a candidate, and the run holds the world it ran in. A take-up of an unfinished run still refuses
+it, since it compares the run with a fresh launch.
+
 ### evals: a written report says how likely luck is, on a short page one
 
 **Changed.**
