@@ -37,6 +37,8 @@ packages (bumped in lock-step).
 - A run can still be re-judged, second-judged and judge-repeated after its template is reset. A reset stamped the
   revision it archived as edited, and every earlier run was then refused. Revisions an earlier reset stamped read as
   unedited again, for every run that froze its template's digest (#1627).
+- A run whose template holds a goal check the current grammar refuses can be re-judged, second-judged and have its
+  claims re-graded. It read as edited, since the launch froze the template without that check.
 - A case set over template cases the host's own older seed stored reads `current`, not `customized` (#1359).
 - The seed mints no case set over a case an operator archived. It names the set under `archived` on every boot, and
   leaves a set already stored as it is (#1358).
@@ -52,7 +54,8 @@ packages (bumped in lock-step).
 - A rubric or unit dimension may not take the name of a measure the host or the engine describes. The clash is refused,
   by name, where the template is written and again where it launches: rename one of the two (#1299).
 - Every host measure must declare a `family`. A registry holding one that does not is refused at startup, by name.
-  Declare `family="mechanical"` for a number code computes (#1298).
+  Declare `family="mechanical"` for a number code computes. The engine's own answer for a name nobody describes is
+  not a declaration and still registers (#1298).
 - `primary_readings` refuses a claim, unit or derived reading with no better end, since no contrast on it could decide.
   Campaigns already stored still read (#1551).
 
@@ -91,6 +94,8 @@ a recording holds and record only the ones it lacks. No recorded answer changes 
   searches. Before, the runner's fallback was scored as the model's answer (#1227).
 - A miss names `RECORD=missing`, and says so when the missed call is one the package makes itself, such as a judge's
   grading. Outside a run it exits 2, not 3 with a traceback (#1227).
+- `RECORD=missing` refuses a client whose stated temperature is not the recording's before sending anything, naming
+  both. A client that states no temperature is still refused only after its first call.
 
 **For hosts:** a judged eval with `examples` whose recording was made before 0.95.0 lacks the calls that grade the
 examples. Run it once with `RECORD=missing` (#1227).
@@ -121,6 +126,8 @@ are untouched (#1235).
 - A cancelled or timed-out `blind_read_review` keeps every answer it paid for: each is stored as it arrives (#1590).
 - A blind read or a claim read whose job record is gone, as after a core reset, can be reviewed or repeated again
   (#1590).
+- Two `blind_read_review` or `claim_read_repeat` calls made at once on one read start one paid job. The other is
+  refused, having spent nothing, and leaves a failed job record.
 - Recorded web searches replay the pages they were graded on: two cells that search one query at once are both judged on
   the pages recorded first, and a page holding a Unicode line separator can be read back (#1590).
 - A labels file Excel saved as "CSV UTF-8" keeps its place in the draw. A file with no `item` column is refused, naming

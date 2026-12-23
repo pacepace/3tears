@@ -39,8 +39,7 @@ last_validated: 2026-12-22
   found that the issue does not say.
 - **Must hold:** no claim or rubric fingerprint moves for a criterion that opts into nothing. No evidence cut or stamp
   moves. No file in Discodon's report-branch diff is edited, except `quick/blind.py`, which Discodon agreed to (chunk 07).
-- **Inferred, not ruled:** #1447 is left alone once the maintainer has moved it (888066a37); this work reaches develop in a
-  later pull request. #1485 part 2 raises `ConflictError` where a write was silently lost.
+- **Ruled 2026-12-23:** the wave merges into evals/main and #1447 is brought up to it; nothing here merges into develop. #1485 part 2 raises `ConflictError` where a write was silently lost.
 - **Level:** High for chunks 04 to 14, each of which has an issue with a stated end. Medium for chunk 15 (#1522): exact
   floats differ between machines, so its first step is a short design note, reviewed before it is built.
 
@@ -130,7 +129,10 @@ level is displayed (`kernel/host/kinds.py`), so read it again after that merges,
 render or on request, and a render that raises names itself. Test files in Discodon's diff are left alone.
 Delegate: Sonnet. Batch A.
 
-### Chunk 15: certify only when a number moves
+### Chunk 15: a tag is held to the files its claims are counted over
+Built under the owner's ruling of 2026-12-23, which replaced the scope below: the tag check reads `COUNTED`, or `DECIDES`
+where a commit names no `COUNTED`. #1522's behaviour fingerprint is not built and stays open; whether the engine and
+product claims re-certify when a file on their path changes (ruled 2026-12-18) is with the owner again. As first planned:
 #1522. A design note first: which platform or rounding makes a stored output comparable, and what a tag check can read
 with no checkout. The owner ruled on 2026-12-18 that the 22 engine drain and cut claims re-certify when a file on their path
 changes, since their counts differed on every run; #1561 (chunk 03) may remove that cause, so read them again first. Then build. Files: `packages/evals/tests/stats_certificate.py`, `packages/evals/scripts/certify_stats.py`,

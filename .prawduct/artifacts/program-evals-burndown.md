@@ -29,7 +29,7 @@ would notice (#1440, #1189: runs stop splitting when an unrelated measure is dec
   one core minor and one durable minor at most, however many issues add a stored field.
 - The heavy runs happen once per wave, on the merged branch, on the pool. The coordinator runs the Critic, then merges
   the wave into evals/main (owner's standing rule: we merge short of develop, the maintainer merges into develop).
-- #1447 is not moved again by this work. Later waves reach develop in a later pull request.
+- #1447 is brought up to evals/main when wave 1 lands (owner, 2026-12-23). Later waves reach develop in a later pull request.
 
 ## Working with Discodon
 
