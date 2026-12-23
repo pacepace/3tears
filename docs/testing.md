@@ -795,7 +795,7 @@ YugabyteDB alone does (a plan, a budget) is marked `yugabyte_only`, and a run th
 
 This is not hypothetical: `test_a_real_display_is_driven_through_the_pipe` was unpassable on
 every machine for three weeks after the 2026-08-18 change that defaulted the sidecar's
-`BIND_HOST` to loopback (correct for the shipping Kubernetes shape, wrong for a testcontainer with
+`THREETEARS_SCRAPE_SIDECAR_BIND_HOST` to loopback (correct for the shipping Kubernetes shape, wrong for a testcontainer with
 its own network namespace). Nobody saw it, because the test skips when the sidecar image is absent
 and CI never runs the suite at all -- the skip that hid the breakage was also the reason nobody
 noticed. It surfaced only when a release stopped to ask why 35 tests were skipping.

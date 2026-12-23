@@ -233,7 +233,11 @@ async def test_default_table_count_assertion_and_subprocess_hook(backup_database
 
     hook_output = tmp_path / "hook-count.txt"
     hook = make_subprocess_hook(
-        ["sh", "-c", f'psql "$RESTORED_DATABASE_URL" -tAc "SELECT count(*) FROM widgets" > {hook_output}']
+        [
+            "sh",
+            "-c",
+            f'psql "$THREETEARS_BACKUP_RESTORED_DATABASE_URL" -tAc "SELECT count(*) FROM widgets" > {hook_output}',
+        ]
     )
     verifier = RestoreVerifier(
         engine,

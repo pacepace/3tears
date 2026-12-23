@@ -246,12 +246,14 @@ def count_tables(*, connect: Callable[[str], Awaitable[Any]]) -> Assertions:
     return assertion
 
 
-def make_subprocess_hook(argv: list[str], *, dsn_env: str = "RESTORED_DATABASE_URL") -> PostRestoreHook:
+def make_subprocess_hook(
+    argv: list[str], *, dsn_env: str = "THREETEARS_BACKUP_RESTORED_DATABASE_URL"
+) -> PostRestoreHook:
     """Build a hook that runs ``argv`` with the restored dsn exported in the environment.
 
     The stubbed extension point for "start a test stack against the restored database": off unless a
     caller wires it in. The restored dsn is passed to the child via ``dsn_env`` (default
-    ``RESTORED_DATABASE_URL``).
+    ``THREETEARS_BACKUP_RESTORED_DATABASE_URL``).
 
     :param argv: the command to run after a successful restore.
     :param dsn_env: environment variable the restored dsn is exported under.

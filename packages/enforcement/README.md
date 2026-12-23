@@ -81,7 +81,7 @@ _CONFIG = CacheEnforcementConfig(
     },
     migration_table_allowlist=frozenset({"_schema_migrations"}),
     exemptions_path=Path(__file__).parent / "_cache_exemptions.txt",
-    enforcement_mode_env_var="THREETEARS_CACHE_ENFORCEMENT_MODE",
+    mode_env_var="MYAPP_CACHE_ENFORCEMENT_MODE",
 )
 
 class TestCachePrimitiveUsage:

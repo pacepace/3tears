@@ -122,9 +122,28 @@ class TestPassphraseByReference:
             BackupConfig.from_env({"THREETEARS_BACKUP_PASSPHRASE_REF": "env://THREETEARS_TEST_BACKUP_PASSPHRASE_UNSET"})
         assert isinstance(refused.value.__cause__, SecretResolutionError)
 
-    def test_a_malformed_reference_is_refused(self) -> None:
-        with pytest.raises(ValueError, match="THREETEARS_BACKUP_PASSPHRASE_REF did not resolve"):
-            BackupConfig.from_env({"THREETEARS_BACKUP_PASSPHRASE_REF": "the-passphrase-pasted-by-mistake"})
+    @pytest.mark.parametrize(
+        "pasted",
+        [
+            "the-passphrase-pasted-by-mistake",
+            "Upper://the-passphrase",
+            "nosuchscheme://the-passphrase",
+            "env://not a name",
+        ],
+    )
+    def test_a_passphrase_pasted_as_the_reference_is_refused_and_never_shown(
+        self, pasted: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """a string in the ``_REF`` variable that is no usable reference may be the passphrase itself: the refusal
+        and its WARNING line describe its shape, and neither quotes it."""
+        with caplog.at_level("WARNING"), pytest.raises(ValueError, match="did not resolve") as refused:
+            BackupConfig.from_env({"THREETEARS_BACKUP_PASSPHRASE_REF": pasted})
+        assert "the-passphrase" not in str(refused.value) and "not a name" not in str(refused.value)
+        assert f"{len(pasted)} characters" in str(refused.value)
+        warned = [record for record in caplog.records if record.levelname == "WARNING"]
+        assert warned, "the refusal is logged"
+        for record in warned:
+            assert "the-passphrase" not in repr(record.__dict__) and "not a name" not in repr(record.__dict__)
 
     def test_a_reference_to_an_empty_secret_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("THREETEARS_TEST_BACKUP_PASSPHRASE_HELD", "")

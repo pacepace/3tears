@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -153,6 +154,27 @@ def test_the_key_file_is_read_trimmed(tmp_path: Path) -> None:
     (tmp_path / "e").write_text("\n")
     with pytest.raises(ValueError):
         read_key(tmp_path / "e")
+
+
+def test_the_key_file_is_utf8_whatever_the_locale_says(tmp_path: Path) -> None:
+    """a key holding non-ASCII UTF-8 reads back exactly, in a process whose locale encoding is ASCII: the file is
+    decoded as UTF-8, never by the locale."""
+    key = "clé-ключ-鍵"
+    (tmp_path / "k").write_bytes(f"{key}\n".encode("utf-8"))
+    read = subprocess.run(  # noqa: S603 - this interpreter, a fixed program
+        [
+            sys.executable,
+            "-c",
+            "import sys; from threetears.mcp.channel import read_key; "
+            "sys.stdout.buffer.write(read_key(sys.argv[1]).encode('utf-8'))",
+            str(tmp_path / "k"),
+        ],
+        capture_output=True,
+        env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0", "PYTHONIOENCODING": "ascii"},
+        check=False,
+    )
+    assert read.returncode == 0, read.stderr.decode("utf-8", "replace")
+    assert read.stdout.decode("utf-8") == key
 
 
 async def _stream_server(events: list[dict[str, Any]], seen: list[str]) -> tuple[asyncio.Server, int]:

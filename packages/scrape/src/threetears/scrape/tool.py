@@ -475,7 +475,7 @@ class ScrapeTool(TearsTool):
                 "scrape tool: this tool's robots.txt reads leave by a configured exit but driver(s) "
                 "%s do not, so the page fetch itself goes out on the container's own address -- the "
                 "request the exit was configured for. (A backend that defers to the sidecar leaves "
-                "by the container's own EGRESS_PROXY instead; either way, not your exit.) Give those "
+                "by the container's own THREETEARS_SCRAPE_SIDECAR_EGRESS_PROXY instead; either way, not your exit.) Give those "
                 "drivers the same egress driver unless that is intended.",
                 ", ".join(unproxied),
                 extra={"extra_data": {"unproxied_drivers": unproxied, "gate_proxied": True}},

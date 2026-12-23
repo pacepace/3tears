@@ -135,7 +135,10 @@ class BackupConfig:
 
         The passphrase is given one of two ways, never both: ``THREETEARS_BACKUP_PASSPHRASE`` holds it,
         or ``THREETEARS_BACKUP_PASSPHRASE_REF`` names it as a secret reference (``k8s://backup/passphrase``),
-        resolved here by :func:`threetears.core.security.secret_refs.resolve_secret`. Every dump and restore
+        resolved once, here, by :func:`threetears.core.security.secret_refs.resolve_secret`: the config holds
+        the resolved value (in a ``SecretStr``) from its construction on, so a rotated secret takes a new
+        config. A ``k8s://`` reference reads the mount under ``THREETEARS_DATASOURCE_SECRETS_DIR``
+        (``/var/run/secrets/3tears`` by default). Every dump and restore
         tool the engine starts inherits the process environment unless the engine is given ``env``, so a
         raw passphrase in the environment reaches each of them; a ``k8s://`` reference (or an app's own
         scheme) keeps it out. An ``env://NAME`` reference only moves it to ``NAME``, which they inherit too.
@@ -143,7 +146,10 @@ class BackupConfig:
         :param env: environment mapping to read (defaults to ``os.environ``). An ``env://`` reference
             resolves from the process environment, as every reference does.
         :raises ValueError: when neither passphrase variable is set, when both are, when the reference
-            does not resolve (the message names the reference, never the value), or a value is invalid.
+            does not resolve, or a value is invalid. A reference that does not resolve is named in the message
+            only once it has parsed as ``scheme://locator`` with a known scheme; a string of another shape is
+            described by its length and form, never quoted, since it may be the passphrase itself, pasted into the
+            ``_REF`` variable. The passphrase is never in a message.
         """
         source = os.environ if env is None else env
         return cls(
@@ -177,7 +183,7 @@ def _passphrase(source: Mapping[str, str]) -> SecretStr:
         try:
             return resolve_secret(ref)
         except SecretResolutionError as exc:
-            # the reference error names the reference, never what it resolves to
+            # secret_refs names a parsed reference and only the shape of an unparsed one, never a value
             raise ValueError(f"{_PASSPHRASE_REF_ENV} did not resolve: {exc}") from exc
     if not raw:
         raise ValueError(f"{_PASSPHRASE_ENV} is required, or {_PASSPHRASE_REF_ENV} naming it")
