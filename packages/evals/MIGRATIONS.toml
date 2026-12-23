@@ -58,6 +58,16 @@
 # callers.
 
 [[release]]
+version = "0.101.0"
+since = "v0.100.1"
+summary = """
+Core's new stores and column types only: a BigQuery dataset as an L3, the read, delete and nearest-vector contracts
+that take a row filter, and a calendar date, a float and a list of strings as column types. No public name of
+3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
 version = "0.100.1"
 since = "v0.100.0"
 summary = """

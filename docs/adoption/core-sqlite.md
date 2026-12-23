@@ -10,20 +10,62 @@ YugabyteDB, directly or through the NATS proxy) and the [git store](core-git.md)
 |---|---|---|
 | `SqlL3Backend` (Postgres / YugabyteDB) | many pods, many writers, data a platform shares; migrations, indexes, SQL | `SchemaBackedCollection`, `DataStore`, `DurableStoreCollection`; every feature (change notes, scope epochs, delta files, Arrow copies, partition loads) |
 | `SqliteL3Backend` (a file) | one process on one machine, no database server and no NATS: a local tool's state (queues, ledgers, watches) that must survive a restart | `SchemaBackedCollection` and `DurableStoreCollection`: save, read, compare-and-swap, delete, scans, many-row writes, a caller's transaction |
+| `BigQueryL3Backend` (a dataset; [the BigQuery L3](core-bigquery.md)) | the durable data is in BigQuery already; every statement is a job of seconds and a table has one writer at a time, so not as a row store | `SchemaBackedCollection` and `DurableStoreCollection`: the same operations as the SQLite store, across many processes |
 | `GitDurableStore` (a working tree) | authored data that wants git's history, diffs, reverts and hand edits | `DurableStoreCollection`; one commit per change set, one writer per repository |
 
 The same collections run on SQLite and on Postgres: moving a deployment from one to the other is the L3 URL in its
 configuration (`l3_store`, below) and, on many machines, an L2. What both stores owe a collection, and what all
 three owe, is one contract suite (`packages/core/tests/l3_contract.py`) each store runs unchanged:
 
-- every L3 (Postgres, SQLite, git): a row written whole and read back, the conflict mode a write asks for, the
+- every L3 (Postgres, SQLite, BigQuery, git): a row written whole and read back, the conflict mode a write asks for, the
   compare-and-swap on `date_updated`, deletes, composite keys, equality scans, many rows at once, a transaction
   committing whole or not at all, and a `DurableStoreCollection` over it with L2 and without;
-- the schema stores (Postgres, SQLite): typed values from the registered `TableSchema` (UUID, `NUMERIC` as
-  `Decimal`, bytes, a naive instant read as UTC), an update rewriting the columns it names and keeping the rest,
+- the schema stores (Postgres, SQLite, BigQuery): typed values from the registered `TableSchema` (UUID, `NUMERIC` as
+  `Decimal`, bytes, a calendar date, a float, a list of strings, a naive instant read as UTC), an update rewriting the columns it names and keeping the rest,
   immutable columns, the schema's conflict mode, the NULL-safe and the ordered compare-and-swap, the unique indexes
-  and constraints and the `NOT NULL` columns the schema declares (refused as the same `asyncpg` exceptions on both),
+  and constraints and the `NOT NULL` columns the schema declares (refused as the same `asyncpg` exceptions on each),
   truncate and raw SQL.
+
+## Rows by a filter
+
+`DurableStore.scan` reads by equality. For the rest a store takes a
+`threetears.core.backends.row_filter.RowFilter`: the rows of one table that meet every condition given. No method
+takes SQL, and the Postgres, SQLite and BigQuery stores give the same answers (one contract suite,
+`packages/core/tests/filtered_contract.py`, each store runs unchanged).
+
+```python
+from threetears.core.backends.row_filter import Membership, RowFilter
+
+stale = RowFilter(
+    equals={"region": "north"},                    # None matches a null
+    among={"kind": ["draft", "held"]},             # not_among: none of these, and never a null
+    not_null=["owner_id"],
+    like_any={"title": ["Re:%", "Fwd:%"]},
+    older_than={"date_seen": cutoff},              # null or before the instant
+    within=[Membership("owner_id", "owners", "id", equals={"active": False})],
+)
+rows = await store.fetch_where("notes", stale, columns=["id", "title"])
+newest = await store.fetch_where("notes", stale, newest_by="date_updated", limit=20)
+gone = await store.delete_where("notes", stale)    # or a sequence of filters: a row any of them names
+```
+
+| | Postgres / YugabyteDB | SQLite | BigQuery |
+|---|---|---|---|
+| `fetch_where` (`FilteredReadingStore`) | paged by the declared index the filter's equality leads | the same | one job a page |
+| `delete_where` (`FilterDeletingStore`) | a page of keys read, those rows deleted by key, until none is named | the same | one `DELETE` job for as many filters as its 8,000 parameters hold |
+| `fetch_nearest` (`NearestReadingStore`) | pgvector, by the column's declared index | not offered | `VECTOR_SEARCH` |
+
+- **A delete is one transaction**, the caller's (`conn=`) or the call's own. A filter with no condition is refused
+  (`ValueError`): that is `truncate`. On Postgres a versioned table is refused, as every delete of one is.
+- **Declare the index the filter needs.** On Postgres and SQLite a read or delete is as fast as the declared index
+  its equality conditions lead. BigQuery has no index: a filter scans what the table's clustering does not bound.
+- **The nearest rows.** `await store.fetch_nearest("chunks", "embedding", vector, RowFilter(equals={"state":
+  "CA"}), limit=10)` answers `(row, distance)` pairs, nearest first, by `"cosine"` (the default) or `"euclidean"`
+  distance; rows at one distance come in no promised order. The read is refused (`ValueError`) unless the filter
+  pins a column to a value (`equals`, not `None`), the table declares a vector index of the column (`hnsw`,
+  `ivfflat` or `ybhnsw`), the vector is as wide as the column and finite, and `limit` is within the store's page. A
+  row holding no vector is never answered, nor under cosine distance a row holding all zeros. pgvector keeps single
+  precision, so the two stores agree on a distance to about seven digits.
 
 ## Use
 
@@ -103,4 +145,11 @@ file, so no eviction loses one.
   copies, partition loads, `bypassing_write` over raw SQL -- are Postgres features.
 - A `NUMERIC` is kept as its decimal text: equality filters match the text, so `1.50` and `1.5` are different values
   to a scan's filter.
+- A list of strings (`STRING_LIST_TYPE`) is kept as the JSON text of the list, under its own declared type. It
+  is a value column only: no filter, key or index reads into it. A row with no list reads back `[]`, as on every
+  store.
+- A calendar date (`DATE_TYPE`) is kept as its ISO text, which sorts and compares as the date. It is written from a
+  `date` or its ISO text and never from an instant. A float (`FLOAT_TYPE`) is kept as `REAL`. On every store a float
+  is a value column only: a `RowFilter` refuses it, because a float compares inexactly and differently on each
+  engine. Keep money and counts in a `NUMERIC` or an integer.
 - One machine. On many machines use Postgres (and L2); a deployment moves by configuration.
