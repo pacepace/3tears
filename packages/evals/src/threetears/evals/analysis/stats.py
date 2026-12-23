@@ -1486,6 +1486,13 @@ def no_spread_p(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -
     :param paired: Whether the two are one-to-one.
     :return: The exact p, or ``None`` when the values have spread and a t-test reads them.
     """
+    if _spread_is_certain([float(x) for x in a], [float(y) for y in b], paired=paired):
+        return None
+    return _no_spread_p_exact(a, b, paired=paired)
+
+
+def _no_spread_p_exact(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -> float | None:
+    """:func:`no_spread_p` decided on exact values alone, with no float screen: what the screen must agree with."""
     tolerance = _rounding_tolerance(a, b)
     if paired:
         diffs = [y - x for x, y in zip(a, b)]
@@ -1495,6 +1502,50 @@ def no_spread_p(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -
     if not (_all_equal(a, tolerance=tolerance) and _all_equal(b, tolerance=tolerance)):
         return None
     return 1.0 if abs(a[0] - b[0]) <= tolerance else _constant_split_p(len(a), len(b))
+
+
+#: How many units in the last place of the largest operand :func:`_spread_is_certain` adds to the rounding tolerance
+#: before a float spread is certain: the float reading of a spread is off the exact one by at most six (paired), and
+#: this is twice that, so an exact spread the screen calls is more than six units past the tolerance.
+_SPREAD_SCREEN_ULPS: Final = 12
+#: The largest magnitude :func:`_spread_is_certain` screens below: four times it, the most a difference of two
+#: per-case differences can reach, stays finite.
+_SPREAD_SCREEN_LIMIT: Final = 2.0**1020
+
+
+def _spread_is_certain(a: Sequence[float], b: Sequence[float], *, paired: bool) -> bool:
+    """Whether floats standing for two exact samples show a spread no rounding can explain, so that
+    :func:`_no_spread_p_exact` reads ``None`` for the exact values; False whenever that is not certain.
+
+    The exact read is slow (a :class:`~fractions.Fraction` per value and per difference), and nearly every sample a
+    read meets has a spread millions of units in the last place wide, which floats show at once. **Each float must be
+    the nearest to its exact value** (``float`` of a Fraction, or the float :func:`exact_decimal` parsed the shortest
+    decimal of), so it is off by at most half a unit in its own last place. With ``u`` one unit in the last place of
+    the largest magnitude (the unit :func:`_rounding_tolerance` scales by), a float difference read here is off the
+    exact one by at most: unpaired, ``u`` for the two operands and ``u`` for the subtraction; paired, ``2u`` for each
+    of the two per-case differences compared and ``2u`` for the subtraction comparing them, ``6u``. A float spread
+    past the tolerance plus :data:`_SPREAD_SCREEN_ULPS` is therefore an exact spread past the tolerance. Non-finite
+    values, and a largest magnitude of ``2**1020`` or more, whose differences could overflow, are never screened.
+    """
+    values = (*a, *b)
+    if not all(map(math.isfinite, values)):
+        return False
+    largest = max(map(abs, values), default=0.0)
+    if largest >= _SPREAD_SCREEN_LIMIT:
+        return False
+    margin = (_ROUNDING_ULPS + _SPREAD_SCREEN_ULPS) * math.ulp(largest)
+    if paired:
+        return _float_spread_exceeds([y - x for x, y in zip(a, b)], margin)
+    return _float_spread_exceeds(a, margin) or _float_spread_exceeds(b, margin)
+
+
+def _float_spread_exceeds(values: Sequence[float], margin: float) -> bool:
+    """Whether some value differs from the first by more than ``margin``, in float arithmetic: rounding is monotone,
+    so the largest and smallest values give the largest differences from the first."""
+    if not values:
+        return False
+    first = values[0]
+    return max(values) - first > margin or first - min(values) > margin
 
 
 def contrast_samples(
@@ -1853,6 +1904,45 @@ def separation_test(
     :return: The :class:`SeparationTest`.
     :raises ValueError: ``mixture`` unpaired, or with no declared range.
     """
+    if not mixture:
+        spread = _certain_spread_floats(sample_a, sample_b, paired=paired)
+        if spread is not None:
+            t_p = composite_significance(spread[0], spread[1], paired=paired).p_value
+            return SeparationTest(t_p, None if t_p is None else "t")
+    return _separation_test_exact(sample_a, sample_b, paired=paired, value_range=value_range, mixture=mixture)
+
+
+def _certain_spread_floats(
+    sample_a: Sequence[float | Fraction], sample_b: Sequence[float | Fraction], *, paired: bool
+) -> tuple[list[float], list[float]] | None:
+    """The floats :func:`separation_test`'s t-test reads, where the two samples certainly have spread
+    (:func:`_spread_is_certain`); else None, and the exact read decides.
+
+    Only samples of plain floats, of lengths a test reads: the exact read parses each as :func:`exact_decimal`, the
+    float nearest that decimal is the float itself (the shortest decimal round-trips), and the one float the parse
+    changes is ``-0.0``, which ``+ 0.0`` makes ``0.0`` as the parse does. A non-finite float is never screened
+    (:func:`_spread_is_certain`), so the exact read meets it and raises as before; any other type goes to the exact
+    read too.
+    """
+    if len(sample_a) < 2 or len(sample_b) < 2 or (paired and len(sample_a) != len(sample_b)):
+        return None
+    if {*map(type, sample_a), *map(type, sample_b)} != {float}:
+        return None
+    a = [float(x) + 0.0 for x in sample_a]
+    b = [float(y) + 0.0 for y in sample_b]
+    return (a, b) if _spread_is_certain(a, b, paired=paired) else None
+
+
+def _separation_test_exact(
+    sample_a: Sequence[float | Fraction],
+    sample_b: Sequence[float | Fraction],
+    *,
+    paired: bool,
+    value_range: tuple[float, float] | None,
+    mixture: bool,
+) -> SeparationTest:
+    """:func:`separation_test` read on exact values throughout, with no float screen: what the screen must agree
+    with."""
     _check_mixture(mixture, paired=paired)
     if mixture and value_range is None:
         raise ValueError("a mixture bet reads a declared range: give value_range with mixture")

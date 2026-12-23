@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import math
 import random
+from collections.abc import Callable
 from fractions import Fraction
+from functools import partial
 from typing import Any
 
 import pytest
@@ -20,12 +22,18 @@ from threetears.evals.analysis.stats import (
     SIGNIFICANCE_ALPHA,
     UNIFORM_MOVE_NEEDS_RANGE,
     UNPAIRED_TEST_NAME,
+    _certain_spread_floats,
+    _no_spread_p_exact,
+    _separation_test_exact,
+    _spread_is_certain,
     bounded_mean_interval,
     bounded_separation_p,
     composite_significance,
     difference_interval,
+    exact_decimal,
     hedges_j,
     level_difference,
+    no_spread_p,
     paired_change,
     separation_p,
     SeparationTest,
@@ -597,6 +605,120 @@ class TestPairedChange:
         assert verdict.delta == pytest.approx(-0.40)
         assert verdict.relative_delta == pytest.approx(-0.50)
         assert verdict.n_pairs == 4
+
+
+#: Magnitudes the screen's agreement is drawn at: subnormal, tiny, everyday, huge, and one past the screen's limit.
+_SCREEN_MAGNITUDES = (3e-323, 1e-310, 1e-300, 1e-6, 0.01, 1.0, 3.7, 1e9, 1e300, 2.0**1019)
+
+
+def _float_samples(rng: random.Random) -> tuple[list[float], list[float], bool]:
+    """Two float samples of a seeded shape: wide spread, a constant shift, a shift nudged a few units in the last place
+    per case, per-case means of shifted repeats, or zeros of both signs; paired or not, at a seeded magnitude."""
+    paired = rng.random() < 0.5
+    n_a = rng.choice((2, 3, 5, 12, 40))
+    n_b = n_a if paired else rng.choice((2, 4, 12))
+    scale = rng.choice(_SCREEN_MAGNITUDES)
+    shift = rng.choice((0.0, rng.uniform(-1.0, 1.0) * scale))
+    kind = rng.choice(("spread", "shift", "nudged", "means", "zeros"))
+    if kind == "spread":
+        return (
+            [rng.gauss(0.0, 1.0) * scale for _ in range(n_a)],
+            [rng.gauss(0.0, 1.0) * scale for _ in range(n_b)],
+            paired,
+        )
+    if kind == "zeros":
+        return (
+            [rng.choice((0.0, -0.0)) for _ in range(n_a)],
+            [rng.choice((0.0, -0.0, shift)) for _ in range(n_b)],
+            paired,
+        )
+    if kind == "means":
+        repeats = rng.choice((3, 5, 8))
+        before = [[rng.uniform(0.001, 2.0) * scale for _ in range(repeats)] for _ in range(n_a)]
+        a = [math.fsum(case) / repeats for case in before]
+        b = [math.fsum(value + shift for value in case) / repeats for case in before]
+        return (a, b, True) if paired else (a[:1] * n_a, b[:1] * n_b, False)
+    reach = 0 if kind == "shift" else 12
+    if paired:
+        a = [rng.uniform(-1.0, 1.0) * scale for _ in range(n_a)]
+        b = [math.nextafter(x + shift, math.inf, steps=rng.randint(0, reach)) for x in a]
+        return a, b, True
+    level = rng.uniform(-1.0, 1.0) * scale
+    a = [math.nextafter(level, math.inf, steps=rng.randint(0, reach)) for _ in range(n_a)]
+    b = [math.nextafter(level + shift, -math.inf, steps=rng.randint(0, reach)) for _ in range(n_b)]
+    return a, b, False
+
+
+def _exact_samples(rng: random.Random) -> tuple[list[Fraction], list[Fraction], bool]:
+    """Two exact samples: a float shape's shortest decimals, or its binary values each moved by a seeded number of
+    quarter units in the last place, up to twelve units either way, so the exact spread straddles both the rounding
+    tolerance and the screen's margin."""
+    a, b, paired = _float_samples(rng)
+    if rng.random() < 0.5:
+        return [exact_decimal(x) for x in a], [exact_decimal(y) for y in b], paired
+    unit = Fraction(math.ulp(max(map(abs, (*a, *b)))))
+
+    def moved(values: list[float]) -> list[Fraction]:
+        return [Fraction(value) + Fraction(rng.randint(-48, 48), 4) * unit for value in values]
+
+    return moved(a), moved(b), paired
+
+
+def _outcome(read: Callable[[], SeparationTest]) -> tuple[str, Any]:
+    """What a read gives: its result, or the type and text of what it raised."""
+    try:
+        return ("read", read())
+    except (ArithmeticError, ValueError) as error:
+        return ("raised", (type(error), str(error)))
+
+
+class TestSpreadScreenAgreesWithTheExactRead:
+    """The float screen in front of the exact spread read (#1668) changes no result: wherever it answers, the exact
+    read answers the same, over seeded samples that straddle the rounding tolerance as well as samples with spread."""
+
+    def test_no_spread_p_reads_what_the_exact_read_reads(self) -> None:
+        rng = random.Random(1668)
+        screened = no_spread = 0
+        for _ in range(4000):
+            a, b, paired = _exact_samples(rng)
+            exact = _no_spread_p_exact(a, b, paired=paired)
+            assert no_spread_p(a, b, paired=paired) == exact, (a, b, paired)
+            screened += _spread_is_certain([float(x) for x in a], [float(y) for y in b], paired=paired)
+            no_spread += exact is not None
+        assert screened > 1000, "the screen must answer often, or this reads only the exact path"
+        assert no_spread > 1000, "the samples must reach the no-spread side of the tolerance"
+
+    def test_separation_test_reads_what_the_exact_read_reads(self) -> None:
+        """Raising included: the t-test overflows on values near 1e300 on both paths alike."""
+        rng = random.Random(16680)
+        fast = 0
+        for _ in range(3000):
+            a, b, paired = _float_samples(rng)
+            value_range = rng.choice((None, (min(*a, *b) - 1.0, max(*a, *b) + 1.0)))
+            exact = _outcome(
+                partial(_separation_test_exact, a, b, paired=paired, value_range=value_range, mixture=False)
+            )
+            screened = _outcome(partial(separation_test, a, b, paired=paired, value_range=value_range))
+            assert screened == exact, (a, b, paired)
+            fast += _certain_spread_floats(a, b, paired=paired) is not None
+        assert fast > 500, "the fast path must run often, or this reads only the exact path"
+
+    @pytest.mark.parametrize(
+        ("a", "b"),
+        [
+            ([0.1, math.nan, 0.3], [0.2, 0.4, 0.9]),
+            ([0.1, 0.5, 0.3], [0.2, math.inf, 0.9]),
+            ([-0.0, 0.5, 0.3], [0.0, 0.25, 0.9]),
+            ([1, 5, 3], [2, 4, 9]),
+            ([Fraction(1, 3), 0.5, 0.3], [0.2, 0.4, 0.9]),
+            ([0.1], [0.2]),
+        ],
+    )
+    def test_values_the_screen_does_not_read_meet_the_exact_read(self, a: list[Any], b: list[Any]) -> None:
+        """Non-finite values raise as the exact read raises; ints, Fractions and too few values read as it reads."""
+        for paired in (True, False):
+            exact = _outcome(partial(_separation_test_exact, a, b, paired=paired, value_range=None, mixture=False))
+            assert _outcome(partial(separation_test, a, b, paired=paired)) == exact, paired
 
 
 class TestEquivalence:
