@@ -17,9 +17,9 @@ newcomers to bound. Running them through ``Eval.run`` on every build took hours,
 Running the certification (:data:`COMMAND`, ``packages/evals/scripts/certify_stats.py``) writes
 :data:`CERTIFICATE`: each claim, its count, its Clopper-Pearson 95% bounds, its seeds, and the digest of the files it
 was certified on (:func:`closure`: every repository file the certification imports, derived from the code). ``test_stats_certificate.py`` fails, naming each stale claim and this command, when any of
-those that compute a reading or state a claim (:data:`DECIDES`) has changed since; and fails on any claim whose count
-does not clear its target. The rest of the closure (the runner, the engine, what they import) is held at a tag, all of
-it, by ``scripts/check-stats-certificate.py``.
+those that compute a reading or state a claim (:data:`COUNTED`) has changed since; and fails on any claim whose count
+does not clear its target. A tag is held to those same files (owner ruling, 2026-12-23), by
+``scripts/check-stats-certificate.py``, and not to the rest of the closure (the runner, the engine, what they import).
 
 Every shard, restated or through the product, runs on the testament pool as one request
 (``test_certified_simulations.py``, the ``simulation`` suite), each recording its counts as metrics named by the run's
@@ -45,6 +45,7 @@ from packages.evals.tests import advice_nulls as advice
 from packages.evals.tests import claim_loss_nulls as claim_loss
 from packages.evals.tests import claim_read_nulls as claim_read
 from packages.evals.tests import engine_take_up as engine
+from packages.evals.tests import luck_nulls as luck
 from packages.evals.tests import null_newcomers as quick
 
 #: The one command that certifies, run from the repository's root.
@@ -67,6 +68,7 @@ ENTRY_POINTS = (
     "packages/evals/tests/advice_nulls.py",
     "packages/evals/tests/claim_loss_nulls.py",
     "packages/evals/tests/claim_read_nulls.py",
+    "packages/evals/tests/luck_nulls.py",
     "packages/evals/tests/null_newcomers.py",
     "packages/evals/tests/engine_take_up.py",
     "packages/evals/tests/stats_certificate.py",
@@ -77,10 +79,11 @@ ENTRY_POINTS = (
 
 _EVALS = "packages/evals/src/threetears/evals/"
 
-#: What makes the certificate stale between tags: the modules that compute a reading, and those that state the claims and
-#: draw what they are counted on. Every other file of the closure is held at a tag, so a change that could move a count
-#: only through one of those (a runner that drops a cell, say) is found there. Every package module one of these imports is
-#: listed here or given its reason to be held at a tag (``test_stats_certificate.py``), so a new one has to be placed.
+#: What makes the certificate stale, with :data:`FOR_A_READER`: the modules that compute a reading a decision is made on,
+#: and those that state the claims and draw what they are counted on. A tag is held to these, the files that decide the
+#: numbers, and not to every other file of the closure (owner ruling, 2026-12-23), so a change that could move a count
+#: only through one of those (a runner that drops a cell, say) makes nothing stale. Every package module one of these
+#: imports is listed here or given its reason not to be (``test_stats_certificate.py``), so a new one has to be placed.
 DECIDES = (
     # every reading's arithmetic, the bets and the intervals
     _EVALS + "analysis/stats.py",
@@ -95,6 +98,10 @@ DECIDES = (
     _EVALS + "analysis/bundle/trials.py",
     _EVALS + "analysis/cells.py",
     _EVALS + "schema/hashing.py",
+    # which measures a question's family holds (family_measure)
+    _EVALS + "kernel/declaration.py",
+    # which runs the bet reads as one comparison (QUICK_PATH_KINDS)
+    _EVALS + "kernel/candidate_kind.py",
     # which results count, and what a cell's figure is
     _EVALS + "kernel/result_condition.py",
     _EVALS + "kernel/metrics.py",
@@ -105,6 +112,10 @@ DECIDES = (
     _EVALS + "analysis/confusion.py",
     # a claim read's draw, interval and lean test
     _EVALS + "analysis/claim_read.py",
+    # the strata it draws over and the most claims it takes of one cell (STRATA_OF, CLAIMS_PER_CELL)
+    _EVALS + "schema/claim_read.py",
+    # the digest of a cell's evidence, which seeds its draw (claim_evidence_digest)
+    _EVALS + "kernel/claims/grading.py",
     # the claims, and what they are counted on
     "packages/evals/tests/advice_nulls.py",
     "packages/evals/tests/claim_loss_nulls.py",
@@ -115,6 +126,17 @@ DECIDES = (
     "packages/evals/tests/simulation_support.py",
     "packages/evals/tests/stats_certificate.py",
 )
+
+#: The luck figure and what its claims are counted on. Its error rate is certified, so a change to it makes the
+#: certificate stale as a change to :data:`DECIDES` does; but it is a figure for a reader that no decision reads, so it
+#: is no part of that list, which ``test_luck_decides_nothing.py`` holds to import neither it nor what reads it.
+FOR_A_READER = (
+    _EVALS + "analysis/luck.py",
+    "packages/evals/tests/luck_nulls.py",
+)
+
+#: Every file whose change makes the certificate stale.
+COUNTED = (*DECIDES, *FOR_A_READER)
 
 
 def _source_roots() -> list[Path]:
@@ -262,7 +284,8 @@ def current_files() -> dict[str, str]:
 #: engine's operator path (:func:`run_product`). Both run on the pool.
 Through = Literal["restated", "product"]
 
-#: The counts a shard returns (an advice shard counts fields of its own, ``advice_nulls.advised``), of which it records
+#: The counts a shard returns (an advice shard and a luck shard count fields of their own, ``advice_nulls.advised`` and
+#: ``luck_nulls``), of which it records
 #: as metrics those its claims read (:func:`recorded_fields`): ``n`` newcomers or comparisons read; ``hits`` the
 #: claim's event (separated, missed, crossed); ``better`` and ``worse`` the strong evidence each way; ``held`` how many
 #: held what an exact claim asserts of each; ``low`` and ``high`` the intervals whose lower end passed the true
@@ -462,6 +485,48 @@ def _shards() -> list[Shard]:
                 {"start": block.start, "count": len(block)},
             )
         )
+    # The luck figure on identical arms: 40,000 comparisons a row, 64,000 where trials are lost and some are withheld. Past
+    # sixteen cases a cost takes some 25 ms, so those rows are in smaller shards. Then the range beside it, 4,000 a row,
+    # and the range on arms a known shift apart, 40,000.
+    for luck_family in luck.FAMILIES:
+        for cases in luck.CASES:
+            slow = luck_family in luck.UNTIED and cases > 16
+            lost = luck_family in luck.LOST
+            total = 64_000 if lost else 40_000
+            for block in _blocks(total, (8_000 if lost else 4_000) if slow else total):
+                shards.append(
+                    Shard(
+                        f"luck-{luck_family}-{cases}-{block.start}",
+                        f"luck-{luck_family}-{cases}",
+                        "restated",
+                        "luck",
+                        {"family": luck_family, "cases": cases, "start": block.start, "count": len(block)},
+                    )
+                )
+    for luck_family in luck.RANGED:
+        for cases in luck.CASES:
+            slow = luck_family in luck.UNTIED and cases > 16
+            for block in _blocks(4_000, 1_000 if slow else 4_000):
+                shards.append(
+                    Shard(
+                        f"luck-range-{luck_family}-{cases}-{block.start}",
+                        f"luck-range-{luck_family}-{cases}",
+                        "restated",
+                        "luck-range",
+                        {"family": luck_family, "cases": cases, "start": block.start, "count": len(block)},
+                    )
+                )
+    for luck_family in luck.SHIFTS:
+        for block in _blocks(40_000, 20_000):
+            shards.append(
+                Shard(
+                    f"luck-shift-{luck_family}-{luck.CASES[0]}-{block.start}",
+                    f"luck-shift-{luck_family}-{luck.CASES[0]}",
+                    "restated",
+                    "luck-shift",
+                    {"family": luck_family, "cases": luck.CASES[0], "start": block.start, "count": len(block)},
+                )
+            )
     # Through the product, on the pool: the restatement held to it, read for read, on the certified claims' own seeds.
     for null in nulls:
         shards.append(
@@ -664,6 +729,14 @@ CLAIM_READ_POWER_FLOOR = 0.6
 #: this margin and a true 7% does not.
 CLAIM_LOSS_TOLERANCE = 0.01
 
+#: How far above the level it states (10%, then 1%) the luck figure's 95% upper bound may sit where the values never tie,
+#: as :data:`CLAIM_LOSS_TOLERANCE` for the same reason: a sign-flip's size is its level by construction and is reached
+#: where nothing ties, so no draw count could put the bound under it. At 40,000 draws a true 10% clears 11% and a true 1%
+#: clears 1.5% almost surely; a true 12%, or 2%, almost never. Where the values tie (a share, a score) the rate falls
+#: short of the level, and is held to the level itself.
+LUCK_TOLERANCE = 0.01
+LUCK_CLEAR_TOLERANCE = 0.005
+
 
 #: Every shard of every claim group.
 SHARDS: tuple[Shard, ...] = tuple(_shards())
@@ -732,6 +805,9 @@ def run_restated(shard: Shard) -> dict[str, int]:
             args["family"],
             range(args["start"], args["start"] + args["count"]),
         )
+    if shard.job in ("luck", "luck-range", "luck-shift"):
+        counted = {"luck": luck.count, "luck-range": luck.count_ranges, "luck-shift": luck.count_shifted}[shard.job]
+        return counted(args["family"], args["cases"], range(args["start"], args["start"] + args["count"]))
     if shard.job == "small-cover":
         sides = [
             quick.missed_side(quick.small_covers(f"cover-{s}-{i}")) for s in args["shards"] for i in range(args["per"])
@@ -1147,6 +1223,7 @@ def _claims() -> list[Claim]:
                 "advice-mixed-<index>, 0-3999, on stats.advice_path and the question's bet",
             )
         )
+    claims.extend(_luck_claims())
     for flow, said in (
         ("small-once", "a question's single read at twelve cases, under each null"),
         ("small-continued", "a question's comparison continued to five reads, under each null"),
@@ -1421,6 +1498,75 @@ def _claims() -> list[Claim]:
     return claims
 
 
+def _luck_claims() -> list[Claim]:
+    """The luck figure's claims: its rate at each of a page's two edges, the range beside it, and the range's cover."""
+    claims: list[Claim] = []
+    for family, data in luck.FAMILIES.items():
+        untied, lost = family in luck.UNTIED, family in luck.LOST
+        for cases in luck.CASES:
+            for field_name, edge, tolerance, told in (
+                ("likely", luck.LIKELY_EDGE, LUCK_TOLERANCE, "one point"),
+                ("clear", luck.CLEAR_EDGE, LUCK_CLEAR_TOLERANCE, "half a point"),
+            ):
+                claims.append(
+                    Claim(
+                        f"luck.{family}.{cases}.{field_name}",
+                        f"Between two identical arms paired over {cases} cases ({data})"
+                        + (
+                            ", counted only where the arms' trials are near enough in number for the figure to be shown"
+                            if lost
+                            else ""
+                        )
+                        + f", the luck figure reads {edge:.0%} or less at most {edge:.0%} of the time"
+                        + (f", within a tolerance of {told}." if untied else ".")
+                        + (
+                            " Every case at six trials against four, the most uneven still shown, is not claimed."
+                            if lost
+                            else ""
+                        ),
+                        f"luck-{family}-{cases}",
+                        field_name,
+                        "at_most",
+                        edge + tolerance if untied else edge,
+                        f"luck-{family}-{cases}-<index>, 0-{63_999 if lost else 39_999}, on luck.luck_p"
+                        + (", those luck.luck_misled withholds left out" if lost else ""),
+                    )
+                )
+    for family in luck.RANGED:
+        for cases in luck.CASES:
+            claims.append(
+                Claim(
+                    f"luck.range.{family}.{cases}.agrees",
+                    f"Between two identical arms paired over {cases} cases ({luck.FAMILIES[family]}), the likely range "
+                    f"holds zero exactly where the luck beside it is over {luck.LIKELY_EDGE:.0%}, and is left out only where "
+                    "every case moved alike. Each comparison held exactly.",
+                    f"luck-range-{family}-{cases}",
+                    "held",
+                    "every",
+                    1.0,
+                    f"luck-{family}-{cases}-<index>, 0-3999, on luck.luck_p and luck.luck_range",
+                )
+            )
+    for family, shift in luck.SHIFTS.items():
+        cases, untied = luck.CASES[0], family in luck.UNTIED
+        claims.append(
+            Claim(
+                f"luck.range.{family}.{cases}.misses-a-shift",
+                f"Where two arms paired over {cases} cases ({luck.FAMILIES[family]}) are identical but for one amount "
+                f"added to every case's value ({shift:.3g}), the likely range leaves that amount out at most "
+                f"{luck.LIKELY_EDGE:.0%} of the time"
+                + (", within a tolerance of one point." if untied else ".")
+                + " A change that differs by case is not claimed.",
+                f"luck-shift-{family}-{cases}",
+                "missed",
+                "at_most",
+                luck.LIKELY_EDGE + LUCK_TOLERANCE if untied else luck.LIKELY_EDGE,
+                f"luck-{family}-{cases}-<index>, 0-39999, on luck.luck_range",
+            )
+        )
+    return claims
+
+
 def _claim_loss_words(row: str) -> str:
     """How a claim-loss row's equal loss reads in its claim: its name, or, for a row that loses many cells, its share
     and how many cells a draw loses."""
@@ -1528,10 +1674,10 @@ def read(path: Path = CERTIFICATE) -> dict[str, Any]:
 
 
 def moved_statistics(document: Mapping[str, Any]) -> list[str]:
-    """The files of :data:`DECIDES` whose digest is not the certificate's, each gone or never certified said so."""
+    """The files of :data:`COUNTED` whose digest is not the certificate's, each gone or never certified said so."""
     then = document.get("files", {})
     moved = []
-    for path in DECIDES:
+    for path in COUNTED:
         if path not in then:
             moved.append(f"{path} (not certified)")
         elif not (ROOT / path).is_file():
@@ -1542,7 +1688,7 @@ def moved_statistics(document: Mapping[str, Any]) -> list[str]:
 
 
 def stale(document: Mapping[str, Any]) -> list[str]:
-    """The certificate's claims, by id, if a file of :data:`DECIDES` moved since it was written, or if its record of the
+    """The certificate's claims, by id, if a file of :data:`COUNTED` moved since it was written, or if its record of the
     files it counted is not the one it was written with. Empty where the certificate is current."""
     if not moved_statistics(document) and document.get("digest") == sources_digest(document.get("files", {})):
         return []
@@ -1601,7 +1747,9 @@ __all__ = [
     "FIELDS",
     "SHARDS",
     "ENTRY_POINTS",
+    "COUNTED",
     "DECIDES",
+    "FOR_A_READER",
     "closure",
     "moved_statistics",
     "Claim",
