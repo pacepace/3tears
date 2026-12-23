@@ -1,0 +1,99 @@
+name: YugabyteDB on merge
+
+# The integration suite and its speed tests on YugabyteDB, the database the platform runs on, on every merge into
+# develop or main (a merge is a push to the branch), on the testament pool. Every push to a pull request into either
+# used to start a whole run, and four at once held the shared pool for four hours on 2026-12-23 (owner ruling that
+# day). What this leaves: a break on YugabyteDB is found after the merge, on the branch's own run; before the merge
+# only `./scripts/check-all.sh --boundary` finds it. A release merge into main runs the tree develop's run already
+# ran, and runs it whole again, since these suites are declared uncacheable. A merge that changed only documentation
+# runs neither suite and cancels no run. Reported, never a required status, as
+# the nightly is (yugabyte-nightly.yml).
+
+on:
+  push:
+    branches: [develop, main]
+
+# Read-only token, stated rather than inherited (tests/enforcement/test_workflow_hardening.py).
+permissions:
+  contents: read
+
+jobs:
+  # A merge that changed only documentation runs neither suite: no integration test reads a documentation file, and
+  # nothing reads this run's result as a gate. The classifier every ci.yml job uses, fed the branch's head before the
+  # push. A job of its own, outside the suites' concurrency group: a documentation-only merge must never cancel the
+  # run of the code merge before it, since it runs nothing in that run's place.
+  scope:
+    name: does this merge need the suites
+    runs-on: ubuntu-latest
+    outputs:
+      needed: ${{ steps.scope.outputs.needed }}
+    steps:
+      # fetch-depth 0: the classifier diffs the pushed head against the branch's head before the push
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether this merge needs the suites
+        id: scope
+        env:
+          EVENT_NAME: merge
+          BASE_SHA: ${{ github.event.before }}
+        run: ./scripts/ci-scope.sh
+
+  yugabyte:
+    name: integration on YugabyteDB (testament pool)
+    needs: scope
+    # TESTAMENT_CI "off" keeps CI off the pool on purpose; with nothing to fall back to, this does not run
+    if: needs.scope.outputs.needed == 'true' && vars.TESTAMENT_CI != 'off'
+    runs-on: ubuntu-latest
+    # Two code merges minutes apart leave one run, of the newer head, which contains the older commit (ci.yml's
+    # concurrency comment). The group is per ref, so a run on main never cancels develop's, and it holds only merges
+    # that run the suites: the group's name carries the classifier's answer, so a skipped merge is never in it.
+    concurrency:
+      group: yugabyte-on-merge-${{ github.ref }}-${{ needs.scope.outputs.needed }}
+      cancel-in-progress: true
+    steps:
+      # fetch-depth 0: the client sends the worktree as a commit whose objects it walks, with the release tags the
+      # manifest asks for
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "latest"
+
+      # The key only for a push, this file's one trigger, which runs in this repository and never for a fork: stated
+      # per event, as yugabyte-nightly.yml states it, so a trigger added here later does not inherit the key unexamined.
+      - name: Test integration on YugabyteDB (testament pool)
+        id: yugabyte
+        env:
+          TESTAMENT_KEY: ${{ github.event_name == 'push' && secrets.TESTAMENT_KEY || '' }}
+          TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
+          TESTAMENT_CONSOLE: ${{ vars.TESTAMENT_CONSOLE || 'https://testament.rodeo.illuminati.org/' }}
+          TESTAMENT_BRANCH: ${{ github.ref_name }}
+          OUT: ${{ runner.temp }}/testament
+        run: ./scripts/ci-unit-pool.sh run integration_yugabyte
+
+      # whatever the suite above ended, so one failure does not hide the other
+      - name: Test integration speed tests on YugabyteDB (testament pool, each batch alone on a quiet runner)
+        id: yugabyte_timing
+        if: "!cancelled()"
+        env:
+          TESTAMENT_KEY: ${{ github.event_name == 'push' && secrets.TESTAMENT_KEY || '' }}
+          TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
+          TESTAMENT_CONSOLE: ${{ vars.TESTAMENT_CONSOLE || 'https://testament.rodeo.illuminati.org/' }}
+          TESTAMENT_BRANCH: ${{ github.ref_name }}
+          OUT: ${{ runner.temp }}/testament
+        run: ./scripts/ci-unit-pool.sh run integration_yugabyte_timing
+
+      # the envelopes and JUnit reports, for reading a run after the fact; never the verdict
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: testament-yugabyte-${{ github.ref_name }}
+          path: ${{ runner.temp }}/testament
+          if-no-files-found: ignore

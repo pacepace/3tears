@@ -7,6 +7,13 @@
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
 
+**2026-12-23 (YugabyteDB runs on a merge, not on every push to a pull request).** Every push to a non-draft pull
+request into develop or main started a whole YugabyteDB run on the shared pool, and four were competing for it for four
+hours. Asked (the session's wording) whether to stop pull-request pushes from starting a YugabyteDB run, the owner:
+"Yes please draft a pr to do that"; then: "Can we move the trigger to be on merge to develop or main rather than push to
+the PR?" This amends the 2026-12-15 test-speed ruling, which put the run on every pull request into develop or main: it
+now runs on a merge into either (`yugabyte-on-merge.yml`), nightly, and through `check-all.sh --boundary`.
+
 **2026-12-23 (every 3tears setting is named `THREETEARS_`; relayed).** Relayed by the scriob session, not heard
 directly in the session that recorded it: 3tears defines its settings and reads them only under `THREETEARS_` names.
 A setting with a foreign or missing prefix is a 3tears setting with the wrong name, and it gets a clean rename, with

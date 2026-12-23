@@ -49,8 +49,8 @@ jobs:
   # A job's `if:` cannot read a secret, so `route` turns everything it decided into outputs.
   # Beside the unit route run `loop-timing` (the pool's loop_timing suite, on the pool route) and
   # `static` (lint, typecheck, the CHANGELOG check, the dependency floors), which waits for nothing;
-  # `check`, the one required status, reads all of them. `yugabyte` (a pull request into develop or
-  # main) and `integration` report beside it and are not read by it.
+  # `check`, the one required status, reads all of them. `integration` reports beside it and is not
+  # read by it. The YugabyteDB suites are not run here: yugabyte-on-merge.yml and yugabyte-nightly.yml.
   # docs/testing.md, "CI on the testament pool".
   #
   # A draft pull request runs no suite (owner ruling 2026-12-04): drafts are pushed to often, and one
@@ -317,7 +317,7 @@ jobs:
   check:
     # the required status: it reports whatever the unit route and `static` did, so it never waits on
     # a check that cannot arrive, and it is red unless the route that ran to a verdict passed and
-    # `static` passed. The YugabyteDB job below is not read here: it is reported, not required.
+    # `static` passed.
     needs: [route, unit, unit-pool, loop-timing, static]
     if: always()
     runs-on: ubuntu-latest
@@ -506,70 +506,6 @@ jobs:
       - name: Test the MCP packages at their declared SDK floors
         if: steps.scope.outputs.needed == 'true'
         run: ./scripts/test-mcp-floor.sh -q
-
-  # The integration suite and its speed tests again on YugabyteDB, the database the platform runs on, on a pull
-  # request into develop or main: the boundary, where `scripts/check-all.sh --boundary` runs them too. The per-merge
-  # gate leaves them out (owner ruling 2026-12-15, test speed): a full run costs about three times the unit suite.
-  # yugabyte-nightly.yml runs the same over develop and evals/main every night.
-  # Reported, not part of `check`'s verdict: GitHub's runners have no YugabyteDB, so nothing can stand in when the
-  # pool cannot take the run, and a required status would hold a merge to the pool's health. On the pool route only
-  # (`route` withholds it from a fork's pull request, as it does the key); a doc-only PR skips its steps.
-  # Each suite is red unless it passed on the pool, no verdict included (scripts/ci-unit-pool.sh, THE YUGABYTEDB RUNS).
-  yugabyte:
-    name: integration on YugabyteDB (testament pool; reported, not required)
-    needs: route
-    if: github.event_name == 'pull_request' && (github.base_ref == 'develop' || github.base_ref == 'main') && needs.route.outputs.pool == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      # fetch-depth 0: as unit-pool's (the scope step's diff, and the commit the client sends)
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Decide whether this change needs the suite
-        id: scope
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: ./scripts/ci-scope.sh
-
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        if: steps.scope.outputs.needed == 'true'
-        with:
-          version: "latest"
-
-      - name: Test integration on YugabyteDB (testament pool)
-        id: yugabyte
-        if: steps.scope.outputs.needed == 'true'
-        env:
-          TESTAMENT_KEY: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.TESTAMENT_KEY || '' }}
-          TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
-          TESTAMENT_CONSOLE: ${{ vars.TESTAMENT_CONSOLE || 'https://testament.rodeo.illuminati.org/' }}
-          TESTAMENT_BRANCH: ${{ github.head_ref || github.ref_name }}
-          OUT: ${{ runner.temp }}/testament
-        run: ./scripts/ci-unit-pool.sh run integration_yugabyte
-
-      # whatever the suite above ended, so one failure does not hide the other
-      - name: Test integration speed tests on YugabyteDB (testament pool, each batch alone on a quiet runner)
-        id: yugabyte_timing
-        if: "!cancelled() && steps.scope.outputs.needed == 'true'"
-        env:
-          TESTAMENT_KEY: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.TESTAMENT_KEY || '' }}
-          TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
-          TESTAMENT_CONSOLE: ${{ vars.TESTAMENT_CONSOLE || 'https://testament.rodeo.illuminati.org/' }}
-          TESTAMENT_BRANCH: ${{ github.head_ref || github.ref_name }}
-          OUT: ${{ runner.temp }}/testament
-        run: ./scripts/ci-unit-pool.sh run integration_yugabyte_timing
-
-      # the envelopes and JUnit reports, for reading a run after the fact; never the verdict
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && steps.scope.outputs.needed == 'true'
-        continue-on-error: true
-        with:
-          name: testament-yugabyte
-          path: ${{ runner.temp }}/testament
-          if-no-files-found: ignore
 
   # The `integration` marker, which nothing ran until 2026-08-18.
   #

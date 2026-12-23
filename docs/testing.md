@@ -38,7 +38,7 @@ package run stays a path, which also works locally.
 Run everything at the gates: before you open a PR (`./scripts/check-all.sh`, which runs
 `./scripts/test.sh` and the suites below that it does not), and on the integration branch before it
 merges into `develop` (`./scripts/check-all.sh --boundary`, which adds the YugabyteDB suites whatever
-changed). CI runs everything on every PR as well, except a draft: a draft PR runs no suite, so push to it
+changed). CI runs on every PR as well, except a draft (the YugabyteDB suites run on the merge instead): a draft PR runs no suite, so push to it
 freely, and marking it ready for review runs CI once. On a draft the required `check` is red, saying so
 (never skipped, which would read as a pass), until that run. check-all sends the unit and integration
 suites to the pool first and runs lint, typecheck and the local suites while they run: they wait on the
@@ -230,7 +230,6 @@ The jobs, and what `check` (the one required status) reads:
 | `unit` (the shards) | `route` and `unit-pool` | the whole suite, when route chose the shards or the pool was lost | reads its verdict then |
 | `static` | nothing | lint, typecheck, the CHANGELOG check, the OpenTelemetry and MCP floors | red unless it succeeded |
 | `check` | all of the above | the verdicts, then the attribution check on a pull request | |
-| `yugabyte` | `route`, on the pool route, a pull request into develop or main | the integration suite and its speed tests on YugabyteDB | not read: reported only |
 | `integration` | nothing | the integration tests against service containers | not read: reported only |
 
 `static` and the unit route start together, so a lint or type error reaches a pull request in
@@ -365,21 +364,31 @@ lint, typecheck, the MCP-floor and OpenTelemetry-floor suites and the attributio
 GitHub either way.
 
 **YugabyteDB at the boundary.** The per-merge gate leaves the YugabyteDB suites out (owner ruling
-2026-12-15, test speed). CI runs them in two places, both on the pool and neither part of `check`'s
-verdict, since GitHub's runners have no YugabyteDB to stand in when the pool cannot take the run:
+2026-12-15, test speed), and no push to a pull request starts them in CI (owner ruling 2026-12-23:
+every push to a pull request used to start a whole run, and four at once held the pool for hours).
+They run in three places, all on the pool:
 
-- ci.yml's `yugabyte` job, on a pull request into `develop` or `main` (on the pool route only, and
-  skipping its steps for a doc-only change).
-  Merging or closing the pull request cancels it, with the rest of that pull request's CI (`cancel-closed.yml`).
+- `./scripts/check-all.sh --boundary`, run by a change's author before a pull request into `develop`
+  or `main`;
+- `.github/workflows/yugabyte-on-merge.yml`, on a merge into `develop` or `main` (a push to either).
+  A newer merge into the same branch cancels the run still going, and contains its commit. A merge
+  that changed only documentation runs neither suite (`scripts/ci-scope.sh`) and cancels nothing: it
+  is decided in a job outside the suites' concurrency group, so the run of the code merge before it
+  goes on. A release
+  merge into `main` runs the tree `develop`'s run already ran, whole again: the suites are declared
+  uncacheable;
 - `.github/workflows/yugabyte-nightly.yml`, every night over `develop` and `evals/main`, one matrix
   entry a ref, each checked out by name (a schedule runs against the default branch, and runs the
-  workflow file as the default branch holds it). `TESTAMENT_CI=off` keeps it off the pool, and with
-  nothing to fall back to it does not run. GitHub reads a schedule only from the default branch, so
-  the nightly does not run until this file reaches `develop`. Until then, a change outside the
-  database paths reaches YugabyteDB only through `check-all.sh --boundary` or a pull request into
-  `develop` or `main`.
+  workflow file as the default branch holds it). GitHub reads a schedule only from the default branch,
+  so the nightly does not run until this file reaches `develop`.
 
-Each runs `./scripts/ci-unit-pool.sh run integration_yugabyte` and then
+So a break on YugabyteDB is found after the merge, on the branch's own run. Before the merge only
+`./scripts/check-all.sh --boundary` finds it (`test-integration.sh` also sends the suites for a change
+on a database path). Neither workflow is part of `check`'s verdict, since GitHub's runners have no
+YugabyteDB to stand in when the pool cannot take the run. `TESTAMENT_CI=off` keeps both off the pool,
+and with nothing to fall back to they do not run.
+
+Each workflow runs `./scripts/ci-unit-pool.sh run integration_yugabyte` and then
 `run integration_yugabyte_timing` whatever the first ended: `testament run --suite <suite> --fresh
 --no-cache --no-fallback`, the suite's own expression over `packages/` and `tests/`, which selects what
 `test-integration.sh`'s paths do, every area of it (no `--changed-since`). Each run is the suites'
@@ -821,8 +830,8 @@ module, the database test harness, an integration test or a test helper one impo
 package: asyncpg, SQLAlchemy, pgvector or testcontainers; `scripts/gate_scope.py` holds the list and reads the branch
 against the nearest of `origin/develop`, `origin/evals/main` and `origin/main`), when asked (`--yugabyte`), and at the
 boundary (`check-all.sh --boundary`, before a PR into develop or main). It says which, and why, on every run. SQL
-composed inside a package's collection or store modules outside those paths is not seen; the boundary and CI's nightly
-YugabyteDB run over develop and evals/main take it. They set `THREETEARS_TEST_ENGINE=yugabyte`, and each test
+composed inside a package's collection or store modules outside those paths is not seen; the boundary and CI's YugabyteDB
+runs (on a merge into develop or main, and nightly) take it. They set `THREETEARS_TEST_ENGINE=yugabyte`, and each test
 process's `db_container` is then a one-node YugabyteDB cluster of its own, started as child processes by
 `threetears.core.testing.services.running_yugabyte`:
 

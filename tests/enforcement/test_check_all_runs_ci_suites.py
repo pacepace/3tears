@@ -10,9 +10,7 @@ The gate jobs:
 
 - ``check``, the required status;
 - ``static``, which runs lint, typecheck, the CHANGELOG check and the dependency-floor suites beside
-  the unit route, and whose result ``check`` requires;
-- ``yugabyte``, the YugabyteDB suites at the boundary (a pull request into develop or main). Reported
-  rather than required, but a suite step added there is a boundary suite check-all must run too.
+  the unit route, and whose result ``check`` requires.
 
 The unit route's jobs (``unit``, ``unit-pool``, ``loop-timing``) are not read: they run the unit
 suite through CI's own runners for it (``ci-unit-tests.sh``, ``ci-unit-pool.sh``), which check-all
@@ -24,9 +22,6 @@ CI-only plumbing, excluded on purpose (``_CI_ONLY``):
   PR has; locally it runs as the commit-msg hook ``scripts/install-hooks.sh`` installs.
 - ``ci-scope.sh``: decides whether a PR needs lint, typecheck and the suites at all; check-all
   always runs them.
-- ``ci-unit-pool.sh``: sends CI's runs to the testament pool and turns their endings into a job's
-  outcome. check-all runs the same YugabyteDB suites at the boundary through
-  ``test-integration.sh``, which sends them to the pool through ``test.sh``.
 
 The ``static`` job's Lint step runs ruff inline rather than through a script; check-all runs
 ``lint.sh``, which runs the same two ruff commands, and the last test pins that.
@@ -44,10 +39,10 @@ _WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
 _CHECK_ALL = _REPO_ROOT / "scripts" / "check-all.sh"
 
 #: the ci.yml jobs whose suites check-all must run; see the module docstring
-_GATE_JOBS = ("check", "static", "yugabyte")
+_GATE_JOBS = ("check", "static")
 
 #: scripts the gate jobs run that are CI plumbing rather than a suite; see the module docstring
-_CI_ONLY = frozenset({"check-attribution.sh", "ci-scope.sh", "ci-unit-pool.sh"})
+_CI_ONLY = frozenset({"check-attribution.sh", "ci-scope.sh"})
 
 
 def _gate_job_runs() -> list[str]:
