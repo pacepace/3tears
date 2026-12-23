@@ -1316,24 +1316,27 @@ async def test_record_missing_refuses_a_client_of_another_model_before_anything_
     assert inner.asked == []
 
 
-@pytest.mark.parametrize(
-    ("held", "asked", "said"),
-    [
-        (0.7, 0.2, "holds calls at temperature 0.7, and this client asks for temperature 0.2"),
-        (0.7, None, "holds calls at temperature 0.7, and this client asks for no temperature"),
-    ],
-)
-async def test_record_missing_refuses_a_client_of_another_temperature_before_anything_is_sent(
-    tmp_path: Path, held: float, asked: float | None, said: str
-) -> None:
+async def test_record_missing_refuses_a_client_stating_another_temperature_as_it_is_built(tmp_path: Path) -> None:
+    """Held calls or not: answers given at the file's temperature would be read as the client's own."""
     path = tmp_path / "rec.jsonl"
-    await _record(path, ("Held.", _Reply(content="a", temperature=held)))
-    inner = _FakeBoundInner(temperature=asked)
-    client = RecordedCompletions.record_missing(inner, path, settings=BUDGETED)
-    assert (await client.generate(system=SYSTEM, user="Held.")).content == "a", "a held call sends nothing"
+    await _record(path, ("Held.", _Reply(content="a", temperature=0.7)))
+    inner = _FakeBoundInner(temperature=0.2)
+    said = "holds calls at temperature 0.7, and this client asks for temperature 0.2"
     with pytest.raises(RecordingRefused, match=re.escape(said)) as refused:
-        await client.generate(system=SYSTEM, user="New.")
+        RecordedCompletions.record_missing(inner, path, settings=BUDGETED)
     assert "into a file of its own" in str(refused.value)
+    assert inner.asked == []
+
+
+async def test_record_missing_refuses_a_client_asking_for_no_temperature_only_as_it_would_send(tmp_path: Path) -> None:
+    """Such a client may be built only to build others from, so it is refused no sooner."""
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held.", _Reply(content="a", temperature=0.7)))
+    inner = _FakeBoundInner(temperature=None)
+    client = RecordedCompletions.record_missing(inner, path, settings=BUDGETED)
+    assert (await client.generate(system=SYSTEM, user="Held.")).content == "a"
+    with pytest.raises(RecordingRefused, match="at temperature 0.7, and this client asks for no temperature"):
+        await client.generate(system=SYSTEM, user="New.")
     assert inner.asked == []
 
 
