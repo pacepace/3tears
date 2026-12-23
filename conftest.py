@@ -288,7 +288,11 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             f"test ids longer than {_MAX_TEST_ID_LENGTH} characters; give the parametrize `ids=`:\n  "
             + "\n  ".join(too_long)
         )
+    # a run on YugabyteDB groups by what a test shares, not by package: a package there is an hour in one process, most
+    # of it schema migrations (tests/require_services.py marks the tests that share one)
+    by_package = os.environ.get("THREETEARS_TEST_ENGINE") != "yugabyte"
     for item in items:
-        item.add_marker(pytest.mark.xdist_group(_package_of(item.nodeid)))
+        if by_package:
+            item.add_marker(pytest.mark.xdist_group(_package_of(item.nodeid)))
         if isinstance(item, pytest.Function) and is_hypothesis_test(item.obj):
             item.add_marker(pytest.mark.uncacheable(_HYPOTHESIS_UNCACHEABLE))
