@@ -119,10 +119,10 @@ from threetears.evals.run.runner import (
     RunnerOptions,
     StoredCells,
     execute_run,
-    template_as_graded,
 )
 from threetears.evals.run.simulator import SIMULATOR_REQUEST_SETTINGS, simulator_prompt_digest
 from threetears.evals.schema.logs import contain, get_logger
+from threetears.evals.kernel.template_content import template_as_graded
 from threetears.evals.kernel.remedies import FIND_JUDGE_CONFIG, FIND_RUN, FIND_TEMPLATE
 
 if TYPE_CHECKING:
@@ -1247,7 +1247,7 @@ class LaunchRequest:
         at once, and their latency is stamped read under concurrency.
     :ivar refused_goal_checks: Each of the stored template's goal checks the current grammar refuses, with why
         (:func:`~threetears.evals.schema.models.refused_goal_checks`). ``template`` already leaves them
-        out (:func:`~threetears.evals.run.runner.template_as_graded`), so every launcher and every cell
+        out (:func:`~threetears.evals.kernel.template_content.template_as_graded`), so every launcher and every cell
         grades the rest, and the run records these (``EvalRun.refused_goal_checks``).
     :ivar cell_timeout_s: The per-cell deadline the launch named, in seconds, already checked positive and within
         the host's declared ceiling (:attr:`LaunchSettings.max_cell_timeout_s`); ``None`` runs every cell under

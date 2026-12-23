@@ -26,6 +26,7 @@ from threetears.evals.schema.models import (
     stored_variation,
 )
 from threetears.evals.kernel.storage import EvalStorage
+from threetears.evals.kernel.template_content import measured_template_digest, template_edited_since
 from threetears.evals.analysis.summary import GoalCheckSummary, summarize_run
 from threetears.evals.run import start_run
 from threetears.evals.run.check_controls import (
@@ -35,6 +36,7 @@ from threetears.evals.run.check_controls import (
     refuse_non_discriminating_checks,
 )
 from threetears.evals.run.launch import LaunchHost
+from threetears.evals.run.rejudge import judged_template
 from threetears.evals.run.runner import grade_goal_checks
 from threetears.evals.storage.memory import InMemoryDocumentStore
 from packages.evals.tests.factories import make_eval_result, make_eval_run
@@ -363,3 +365,30 @@ class TestACheckTheCurrentGrammarRefusesIsExcludedAndNamed:
 
         (reading,) = [r for r in goal_check_proofs_of([stored], results) if r.refused is not None]
         assert (reading.check, reading.proof, reading.runs) == (_REFUSED, "refuted", 1)
+
+    async def test_the_run_is_judged_again_until_what_it_graded_is_edited(self) -> None:
+        template = _uncontrolled()
+        checks = template.goal_state_checks
+        template = template.model_copy(update={"goal_state_checks": [*checks, _REFUSED]})
+        storage = EvalStorage(InMemoryDocumentStore())
+        off_loop(storage.save_template, template)
+        host, _client = toyhost_launch_host(storage=storage)
+        (launched,) = await _launch(host)
+        run = off_loop(storage.load_eval_run, launched.id, TOYHOST_SCOPE)
+        assert run is not None and list(run.refused_goal_checks or {}) == [_REFUSED]
+
+        assert off_loop(judged_template, storage, run, TOYHOST_SCOPE).intent == template.intent
+
+        for edit in ({"intent": "Another question."}, {"goal_state_checks": [_REFUSED]}):
+            off_loop(storage.save_template, template.model_copy(update=edit))
+            with pytest.raises(ValidationFailedError, match="was edited in what run"):
+                off_loop(judged_template, storage, run, TOYHOST_SCOPE)
+
+    @pytest.mark.parametrize("refused", [None, {}], ids=["recorded-none", "refused-none"])
+    def test_a_run_whose_template_had_no_refused_check_matches_the_digest_it_stored(
+        self, refused: dict[str, str] | None
+    ) -> None:
+        template = toyhost_template()
+        run = make_eval_run(template_digest=measured_template_digest(template), refused_goal_checks=refused)
+        assert not template_edited_since(template, run)
+        assert template_edited_since(template.model_copy(update={"goal_state_checks": []}), run)

@@ -11,6 +11,8 @@ and resumes, and the analysis package summarises.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.models import TEMPLATE_PRESENTATION_FIELDS, EvalRun, EvalTemplate
 
@@ -65,21 +67,42 @@ def measured_template_digest(template: EvalTemplate) -> str:
     )
 
 
+def template_as_graded(template: EvalTemplate, refused: Mapping[str, str] | None) -> EvalTemplate:
+    """The template a run's cells are graded on: its goal checks less the ones the grammar refused at launch.
+
+    A template stored before a grammar rule can carry a check the rule now refuses, and grading it raises in
+    every cell — each then a rig fault, with the check's reason buried in a generic apparatus error and every
+    other measure of the cell lost with it. The launch freezes the refused checks on the run
+    (:func:`~threetears.evals.schema.models.refused_goal_checks`); the cells grade the rest, and every surface
+    counts the refused check as excluded, with its reason.
+
+    :param template: The template as stored.
+    :param refused: The run's refused checks, or None when it recorded none.
+    :return: ``template`` itself when nothing was refused, else a copy without the refused checks.
+    """
+    if not refused:
+        return template
+    return template.model_copy(
+        update={"goal_state_checks": [check for check in template.goal_state_checks if check not in refused]}
+    )
+
+
 def template_edited_since(template: EvalTemplate, run: EvalRun) -> bool:
     """Whether ``template`` may no longer say what ``run`` measured: the one rule every reader of the two asks.
 
     A run that froze its template's measured content at launch (``EvalRun.template_digest``) is compared with it, so
     an archive, a new name or a revision a reset superseded is no edit, whatever moved its ``updated_at``, and a
-    changed intent is one, whatever left it. A run that froze none (stored before the field existed, or assembled
-    without a launch) has only the stamp: its template counts as edited once ``updated_at`` is after the run was
-    created, since what an edit then changed cannot be told.
+    changed intent is one, whatever left it. The digest was taken of the template as the run graded it, so the goal
+    checks its launch refused are left out here too: one still stored, or removed since, is no edit. A run
+    that froze none (stored before the field existed, or assembled without a launch) has only the stamp: its template
+    counts as edited once ``updated_at`` is after the run was created, since what an edit then changed cannot be told.
 
     :param template: The run's template, as stored now.
     :param run: The run.
     :return: True when what the run's judge read cannot be taken from the template.
     """
     if run.template_digest is not None:
-        return run.template_digest != measured_template_digest(template)
+        return run.template_digest != measured_template_digest(template_as_graded(template, run.refused_goal_checks))
     return template.updated_at > run.created_at
 
 
@@ -87,5 +110,6 @@ __all__ = [
     "RECORD_FIELDS",
     "UNMEASURED_TEMPLATE_FIELDS",
     "measured_template_digest",
+    "template_as_graded",
     "template_edited_since",
 ]
