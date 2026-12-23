@@ -64,6 +64,22 @@ packages (bumped in lock-step).
   `SetGrade.declined_names` and credits nothing for them. It is off by default; on, the extractor's identity differs, so
   its sets never pool with sets listed without it (#1316).
 
+### evals: a quick eval refuses what it cannot grade, and files an interrupted comparison once (#1216, #1215, #1230, #1266, #1281)
+
+**Added:** `Eval` takes `cell_timeout_s=`, how many seconds one cell may take, 600 unless stated (#1230).
+
+**Fixed:**
+
+- A graded field no answer carried is refused even when the answers are stored as their `repr`, and the first line says
+  when every answer was `None` (#1215).
+- A runner with no name is refused when the eval is built (#1216).
+- A grader's repeated error is printed once, with its count (#1216).
+- `contrasts()` gives no advice where the print gives none (#1281).
+- An interrupted comparison is filed once, or stderr says it was not. One interrupted while its judge's examples were
+  being graded was left unfiled without a word (#1266).
+- A comparison that cannot continue its earlier runs, and so runs every case afresh, keeps its `Claims` grader. The fresh
+  launch had dropped it.
+
 ### evals: two processes changing one campaign keep both changes (#1485)
 
 **Fixed:** a campaign is saved only if nothing wrote it since it was read. Otherwise it is read again and the change is

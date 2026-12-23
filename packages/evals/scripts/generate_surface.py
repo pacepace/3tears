@@ -548,6 +548,9 @@ def _agent_lines(surface: Surface) -> Iterator[str]:
     for name in first:
         yield from _wrapped(_plain(f"{short(name)}: {summary(name, surface.objects[name])}"), "  ")
     yield from _wrapped("An app that calls no model needs Eval alone: its runner is the app's own function.", "  ")
+    yield from _wrapped(
+        "A cell slower than 600 seconds needs Eval's cell_timeout_s= (seconds per cell, default 600).", "  "
+    )
     yield ""
     yield "YOUR APP'S CASES"
     yield from _wrapped(

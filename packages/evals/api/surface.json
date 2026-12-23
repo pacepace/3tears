@@ -18,7 +18,7 @@
     },
     "threetears.evals.Eval": {
       "kind": "class",
-      "signature": "Eval(cases: Sequence[Mapping[str, Any]] | str | os.PathLike[str], runner: Any, grader: Any, *, k: int = 3, name: str | None = None, max_cost_usd: float | None = None, measure_latency: bool = False, question: str | None = None, margin: float | None = None, undo: Literal['easy', 'hard'] = 'easy') -> None",
+      "signature": "Eval(cases: Sequence[Mapping[str, Any]] | str | os.PathLike[str], runner: Any, grader: Any, *, k: int = 3, name: str | None = None, max_cost_usd: float | None = None, cell_timeout_s: float | None = None, measure_latency: bool = False, question: str | None = None, margin: float | None = None, undo: Literal['easy', 'hard'] = 'easy') -> None",
       "tier": "host-contract"
     },
     "threetears.evals.Example": {
