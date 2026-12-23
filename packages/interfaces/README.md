@@ -45,7 +45,7 @@ implement and media consumers (`3tears-agent-tools`) accept: `VisionProvider`,
 (a store that can also sign an upload) and `ClosableObjectStore` (a store with a
 connection to close). The value types
 that cross them: `MediaInfo`, `GeneratedImage`, `ObjectHandle`,
-`ObjectListing` and `MediaSizeLimitExceeded`. Plus the extraction-status and
+`ObjectListing`, `PresignedUpload` (a signed upload URL with the headers it binds) and `MediaSizeLimitExceeded`. Plus the extraction-status and
 generation-metadata constants, and the object-key builder `build_object_key`
 with its reader `object_key_category`.
 
