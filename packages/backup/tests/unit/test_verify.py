@@ -11,7 +11,12 @@ from typing import Any
 
 import pytest
 import threetears.backup.verify as verify_mod
+from pydantic import SecretStr
 
+from threetears.backup.config import BackupConfig
+from threetears.backup.drivers import YugabyteDriver
+from threetears.backup.engine import BackupEngine
+from threetears.object_store.filesystem import FilesystemObjectStore
 from threetears.backup.verify import (
     RestoreVerifier,
     count_tables,
@@ -293,3 +298,28 @@ class TestTheTempDatabaseTemplate:
         """the name is an identifier, so a quote inside it cannot end it and start SQL."""
         statement = await _create_statement(template='odd"name')
         assert statement == 'CREATE DATABASE "<db>" TEMPLATE "odd""name"'
+
+
+class _SqlDumpDriver(YugabyteDriver):
+    """writes a plain-SQL backup with printf, so the verifier below has a real stored key to restore."""
+
+    def dump_argv(self, dsn: str, *, snapshot: str | None = None) -> list[str]:
+        return ["printf", "%s", "CREATE TABLE widgets (id int);\n"]
+
+
+async def test_a_verify_whose_restore_tool_is_missing_names_it(tmp_path: Path) -> None:
+    """the verify a consumer records: its status, alert and catalogue hold str(exc), which named nothing."""
+    config = BackupConfig(passphrase=SecretStr("pw"), encryption_work_factor=2**8)
+    store = FilesystemObjectStore(tmp_path / "store")
+    record = await BackupEngine(config, store, _SqlDumpDriver()).create_backup("postgresql://src/db")
+    no_tools = tmp_path / "bin"
+    engine = BackupEngine(
+        config, store, YugabyteDriver(), env={"PATH": str(no_tools), "PGPASSWORD": "not-for-the-message"}
+    )
+    lifecycle: list[str] = []
+
+    with pytest.raises(FileNotFoundError) as excinfo:
+        await RestoreVerifier(engine, _provisioner(lifecycle)).verify(record.key)
+
+    assert str(excinfo.value) == f"[Errno 2] ysqlsh not found on PATH ({no_tools})"
+    assert lifecycle == ["enter", "exit"]

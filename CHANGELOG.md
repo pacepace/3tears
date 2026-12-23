@@ -4569,6 +4569,23 @@ backup: hand `create_backup` a dsn naming a database the role can connect to, an
 every other database it cannot, or each is recorded failed and the set is incomplete. A host whose restore role may
 not CREATE EXTENSION passes `template=` a database holding the extensions its dumps create.
 
+### backup: a dump or restore tool that cannot be started is named
+
+**Fixed:** when `pg_dump`, `ysql_dump`, `pg_restore`, `psql`, `ysqlsh` or a dumpall tool was not on PATH, the error
+read only `[Errno 2] No such file or directory`: under uvloop the `FileNotFoundError` that
+`asyncio.create_subprocess_exec` raises carries no filename, so nothing said which tool was missing.
+`threetears.backup.process.stream_stdout`, `feed_stdin` and `pipe_through` now start their child through one spawn,
+which raises the same error type with a message naming the program: `[Errno 2] ysqlsh not found on PATH
+(/usr/local/bin:/usr/bin)`. The PATH is the child's own (the `env` passed in, else this process's); nothing else of
+`env` is printed, since it carries `PGPASSWORD`. A program given as a path reads `<path> does not exist`, a program
+on PATH whose interpreter or loader is missing reads `<program> is at <path> but cannot start`, and one that is
+found but not executable raises `PermissionError` reading `<program> cannot be executed: permission denied (PATH:
+...)`. The spawn's own error is chained as `__cause__`. `RestoreVerifier.verify` over a `BackupEngine` whose
+restore tool is missing raises it with that message.
+
+**Consumers:** nothing to change. A caller catching `FileNotFoundError` or `PermissionError` still catches it.
+scriob's backup status, its alert email and its catalogue record `str(exc)`, so they now name the missing tool.
+
 ### nats: a key watch moves to the successor at a credential renewal, with no moment unwatched
 
 **Fixed:** a key watch (`NatsKvBucket.watch_key`, `watch_prefix`) stayed on the connection a credential renewal
