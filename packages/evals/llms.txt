@@ -55,8 +55,8 @@ THE FIRST EXAMPLE, WHOLE (1-triage/triage.py of the examples fetched below; its 
   triage_eval = Eval("emails.jsonl", runner=triage, grader=["category", "urgent", escalates], k=3)
 Every recorded rung replays the recordings beside it when it runs with no key, so it calls nothing
   and costs nothing, and its output is a real model's, as of that recording.
-Each email is triaged k=3 times; it replays `recordings/triage.jsonl` offline, and `RECORD=1` with
-  `OPENROUTER_API_KEY` set records it again.
+Each email is triaged k=3 times; it replays `recordings/triage.jsonl` offline, and
+  `THREETEARS_EVALS_RECORD=1` with `OPENROUTER_API_KEY` set records it again.
 
 GETTING THE EXAMPLES: they are not in the installed package; fetch them from the repository
   git clone --depth 1 --branch <tag> --filter=blob:none --sparse https://github.com/pacepace/3tears
