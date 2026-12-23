@@ -6,7 +6,8 @@ date: 2026-12-09
 title: The slowest enforcement scans run in a fraction of their time, proving the same things
 ---
 On the testament pool a run ends when its slowest single test ends, so the tests that ran for minutes set every run's
-wall clock. This scope cuts them without proving less (plan `.prawduct/artifacts/build-plan-test-long-poles.md`).
+wall clock. This scope cuts them without proving less (plan
+`.prawduct/artifacts/archive/build-plan-test-long-poles.md`).
 
 ### Chunk 01: enforcement gates
 The private-binding scan reads a file's patch names and own objects in one walk; the public-API scan spells a statement

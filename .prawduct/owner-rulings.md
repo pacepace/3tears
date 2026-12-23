@@ -49,6 +49,13 @@ disabled thinking (Sonnet 5.6), the CLI drops the parameter and the model would 
 cheapest effort stands in. Every other call keeps the API route's default. Lands in
 `packages/models/src/threetears/models/providers/claude_cli.py` (`_default_effort`, `_EXPLICIT_NO_THINKING_EFFORT`).
 
+**2026-12-22 (a tenant's own name in its create and rename audit details; relayed).** Relayed by the scriob session,
+not heard directly in the session that recorded it: a tenant's own name, an admin-chosen organization name, may appear
+beside its tenant id in `tenant.create` and `tenant.rename` audit details. No other tenant event takes it:
+`tenant.member.*`, where a name may be a person's, still refuses a `name`. Landed in commit d3304a6b6, in
+`packages/agent/audit/src/threetears/agent/audit/anonymize.py` (`_BUILT_IN_FAMILY_IDENTIFYING_ALLOWED`), with the
+change record `audit-tenant-name-and-ledger-store-pin`.
+
 **2026-12-22 (support models, don't track them: request settings come from the provider).** On the Claude Sonnet 5.5
 and 5.6 tool turns that failed every time (a thinking block bound to another conversation, a forced `tool_choice`,
 thinking disabled, and LangChain's 4,096 output cap), the owner: "we don't want to track every model in 3tears, we want

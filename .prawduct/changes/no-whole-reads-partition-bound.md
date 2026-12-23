@@ -27,8 +27,10 @@ rows (63 findings, all in that index).
   binds an outer row only in a subquery that has one (`sql._has_outer_row`, placing a derived table by the enclosing
   level's FROM list), over one relation.
 - One declared key compared with another (`({_key_row(t, key)}) = ({_key_row(k, key)})`, both read as `{pk}`, each
-  qualifier inside its interpolation) joins the level's relations by key (`sql._keyed`), so a staged change set keys
-  the target it deletes from. The unqualified-condition change had read it as a condition on the target alone and
+  qualifier inside its interpolation) joins a level of exactly two relations by key (`sql._keyed`), so a staged change
+  set keys the target it deletes from. Over three or more it cannot say which two it joins, so it keys none, and a
+  third relation joined only by a column that is not its key is reported
+  (`test_a_declared_key_matched_to_another_over_three_relations_keys_none_of_them`). The unqualified-condition change had read it as a condition on the target alone and
   reported 14-eng-ai-bot's staged Arrow delete (`proxy.py:3694`, `_stage_rows`, and its caller `:3918`); test
   `test_a_declared_key_matched_to_another_relation_s_declared_key_joins_them` in `test_write_sources.py`.
 - A `WITH` whose CTEs are followed by an upper-case `INSERT INTO`, `UPDATE ... SET` or `DELETE FROM` and no `SELECT`

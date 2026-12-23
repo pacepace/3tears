@@ -365,7 +365,7 @@ GitHub either way.
 
 **YugabyteDB at the boundary.** The per-merge gate leaves the YugabyteDB suites out (owner ruling
 2026-12-15, test speed), and no push to a pull request starts them in CI (owner ruling 2026-12-23:
-every push to a pull request used to start a whole run, and four at once held the pool for hours).
+a run per push holds the shared pool, and several at once hold it for hours).
 They run in three places, all on the pool:
 
 - `./scripts/check-all.sh --boundary`, run by a change's author before a pull request into `develop`

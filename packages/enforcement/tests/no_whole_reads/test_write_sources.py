@@ -264,6 +264,24 @@ def test_a_declared_key_matched_to_another_relation_s_declared_key_joins_them(
         assert [finding for finding in findings if f"in write: {symbol}" in finding.split(" -- ")[0]], findings
 
 
+def test_a_declared_key_matched_to_another_over_three_relations_keys_none_of_them(tmp_path: Path) -> None:
+    """Flips if, over three relations, a declared key matched to another's (``({pk}) = ({pk})``, which cannot say
+    which two it joins) keys a third relation joined to the stage's rows only by a column that is not its key: that
+    relation is read whole, and is reported. Nor does it key the target, which it may not name."""
+    body = (
+        _STAGED_DELETE.replace("TARGET_ROW", repr("tickets"))
+        .replace("TARGET", "tickets")
+        .replace("SOURCE", "(SELECT DISTINCT {read} FROM {_STAGED})")
+        .replace('AS {_KEYS}"', 'AS {_KEYS}, agents o"')
+        .replace('({_key_row(_KEYS, key)})"', '({_key_row(_KEYS, key)}) AND o.owner = {_KEYS}.v"')
+    )
+    assert "agents o" in body and "o.owner" in body, body
+    config = replace(_config(tmp_path, body), transient_producers=frozenset({"_stage_name"}))
+    findings = no_whole_reads_findings(config)
+    kinds = {finding.split(" -- ")[0].split(" in write: ")[-1] for finding in findings}
+    assert kinds == {"non-key-where agents", "non-key-where tickets"}, findings
+
+
 #: each data-modifying ``WITH`` that reads nothing at its top level onto the finding it gives (None: it passes)
 _WRITING_WITH: dict[str, str | None] = {
     "WITH gone AS (DELETE FROM tickets WHERE id = $1 RETURNING tid) UPDATE agents SET owner = NULL WHERE aid = $2": None,
