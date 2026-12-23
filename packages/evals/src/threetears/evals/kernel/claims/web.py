@@ -65,12 +65,13 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Final, Literal
 
-from pydantic import Field, ValidationError
+from pydantic import Field
 
 from threetears.evals.kernel.authored import strict_response_format
 from threetears.evals.kernel.capped_completion import call_ceiling
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
-from threetears.evals.kernel.claims.extraction import ExtractedClaim, claim_call, echo_chars, filler
+from threetears.evals.kernel.claims.calls import SHAPE_FAULT, guided, recorded_reply, unreadable_reason
+from threetears.evals.kernel.claims.extraction import ExtractedClaim, echo_chars, filler
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.host.apparatus import ApparatusError
 from threetears.evals.kernel.claims.verification import (
@@ -85,7 +86,7 @@ from threetears.evals.kernel.claims.verification import (
     numbered_text,
     select_spans,
 )
-from threetears.evals.kernel.provider import describe_incomplete_completion, extract_json
+from threetears.evals.kernel.provider import extract_json
 from threetears.evals.kernel.spend import reported_price_source
 from threetears.evals.kernel.usage_capture import ExternalRateTable, RoleUsageLedger
 from threetears.evals.schema.base import EvalBaseModel, VerbatimText
@@ -191,7 +192,7 @@ _REPAIR_TEMPLATE: Final = (
 #: identity. A citation's own failures are :func:`~threetears.evals.kernel.claims.verification.check_ids`'s.
 _FAULTS: Final[Mapping[str, str]] = MappingProxyType(
     {
-        "shape": "it is not the shape the response format states ({problems})",
+        "shape": SHAPE_FAULT,
         "no_queries": "it writes no search; write at least one",
         "too_many": "it writes {count} searches; write at most {most}",
         "blank": "search {place} is blank; each search names what it looks for",
@@ -560,7 +561,7 @@ class _Prompts:
     guidance: str
 
     def _with_guidance(self, prompt: str) -> str:
-        return prompt + _GUIDANCE_HEADING + self.guidance.strip() if self.guidance.strip() else prompt
+        return guided(prompt, heading=_GUIDANCE_HEADING, guidance=self.guidance)
 
     @property
     def query_system(self) -> str:
@@ -640,6 +641,12 @@ class WebChecker:
         the most windows the budget lets it read with their headings and each sentence's id. Then the most answers the repair budget lets
         the step ask again, each over the same windows. A claim's text is bounded by the echo allowance of the
         longest segment (:func:`~threetears.evals.kernel.claims.extraction.echo_chars`).
+
+        The pages are not fetched yet, so their text is priced at four bytes a character, the most UTF-8 takes. Text a
+        normalising tokenizer reads wider than that (U+FDFA is 33 bytes once normalised) can come to more than this
+        ceiling. It is never spent past: the call that would pass the hold set at it is refused (``hold_exceeded``),
+        which stops the step as a budget does, leaving the claim it struck and every later one ``skipped_cap``. Pricing
+        every page at the widest character there is would refuse ordinary pages' cells for room they never use.
 
         :param segments: The cell's segments.
         :param query_usd: What one search costs, at most; None when it cannot be said.
@@ -1124,7 +1131,7 @@ class WebChecker:
             try:
                 again = _Verdict.model_validate(extract_json(content))
             except ValueError as refused:
-                fault = _FAULTS["correction"].format(failure=fault, why=_unreadable(refused))
+                fault = _FAULTS["correction"].format(failure=fault, why=unreadable_reason(refused))
                 continue
             answer, call = again, repaired
             decided, fault = _checked(answer, shown)
@@ -1193,16 +1200,21 @@ class WebChecker:
         :param reason: The failure the call names to the model, for a call that asks again; None for a first ask.
         :raises ClaimGradingFailed: The reply was cut short.
         """
-        completion = await self.client.generate(system=system, user=user, response_format=response_format)
-        ledger.add_llm_result(completion)
-        recorded = claim_call(role, completion)
-        calls.append(recorded)
-        if self.sink is not None:
-            self.sink.write(recorded, step="web", reason=reason)
-        cut_short = describe_incomplete_completion(completion)
-        if cut_short is not None:
-            raise ClaimGradingFailed(f"a web check's {role} reply was cut short: {cut_short}", loss="cut_short")
-        return completion.content, len(calls) - 1
+        return await recorded_reply(
+            self.client,
+            role=role,
+            step="web",
+            system=system,
+            user=user,
+            response_format=response_format,
+            ledger=ledger,
+            calls=calls,
+            sink=self.sink,
+            reason=reason,
+            named=f"a web check's {role} reply",
+            # A web step's failure is its own, never the criterion's.
+            failure_step=None,
+        )
 
     async def _queries(self, stated: str, calls: list[ClaimCall], ledger: RoleUsageLedger) -> tuple[str, ...]:
         """The searches written for one claim, asked again in full, naming why, while a reply is not usable.
@@ -1220,13 +1232,13 @@ class WebChecker:
                 response_format=_query_format(),
                 calls=calls,
                 ledger=ledger,
-                reason=None if refused is None else _unreadable(refused),
+                reason=None if refused is None else unreadable_reason(refused),
             )
             try:
                 return self._read_queries(content)
             except ValueError as unusable:
                 refused = unusable
-                user = _AGAIN_TEMPLATE.format(user=first, failure=_unreadable(unusable))
+                user = _AGAIN_TEMPLATE.format(user=first, failure=unreadable_reason(unusable))
         raise ClaimGradingFailed(
             f"a web check's searches could not be read in {_ATTEMPTS} attempts", loss="unreadable"
         ) from refused
@@ -1263,13 +1275,13 @@ class WebChecker:
                 response_format=_verdict_format(),
                 calls=calls,
                 ledger=ledger,
-                reason=None if refused is None else _unreadable(refused),
+                reason=None if refused is None else unreadable_reason(refused),
             )
             try:
                 return _Verdict.model_validate(extract_json(content)), call
             except ValueError as unusable:
                 refused = unusable
-                user = _AGAIN_TEMPLATE.format(user=first, failure=_unreadable(unusable))
+                user = _AGAIN_TEMPLATE.format(user=first, failure=unreadable_reason(unusable))
         raise ClaimGradingFailed(
             f"a web check's reading could not be read in {_ATTEMPTS} attempts", loss="unreadable"
         ) from refused
@@ -1321,17 +1333,6 @@ def _checked(answer: _Verdict, shown: Mapping[str, WebWindow]) -> tuple[_Decided
         # A check's record keeps the one window that decided it.
         return None, _FAULTS["windows"].format(refs=", ".join(piece.ref for piece in cited))
     return _Decided(cited=cited[0]), None
-
-
-def _unreadable(refused: ValueError) -> str:
-    """Why a reply could not be read, in a line a model can act on."""
-    if isinstance(refused, ValidationError):
-        problems = "; ".join(
-            f"{'/'.join(str(part) for part in error['loc']) or 'the reply'}: {error['msg']}"
-            for error in refused.errors()[:5]
-        )
-        return _FAULTS["shape"].format(problems=problems)
-    return str(refused)
 
 
 __all__: list[str] = []

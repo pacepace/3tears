@@ -37,6 +37,7 @@ from threetears.evals.kernel.candidate_kind import (
     CellSpanWindow,
     VariantConfig,
 )
+from threetears.evals.kernel.capped_completion import prompt_token_bound
 from threetears.evals.kernel.cassettes import CellCassettes
 from threetears.evals.kernel.claims.grading import (
     claim_payload_bytes,
@@ -221,18 +222,21 @@ class _FakeWebJudge:
 
     ``"hang"`` never answers; ``"cut"`` answers cut short at the output cap; ``"defective"`` answers with its
     ``sent_settings`` the wrong type, the host's protocol defect. ``reply_usd`` prices one schema's replies otherwise
-    than the rest. Records each call's schema name and the prompt it was sent.
+    than the rest. ``usd_per_token`` prices each call by the tokens its prompt could be, as the shipped client does,
+    and bills it that: a tokenizer that reads the prompt as the bound allows. Records each call's schema name and the prompt it was sent.
     """
 
     script: dict[str, list[Any]] = field(default_factory=dict)
     usd_per_call: float | None = None
+    usd_per_token: float | None = None
     reply_usd: dict[str, float] = field(default_factory=dict)
     model_name: str = _JUDGE
     asked: list[str] = field(default_factory=list)
     prompts: list[str] = field(default_factory=list)
 
     def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
-        del system, user, response_format
+        if self.usd_per_token is not None:
+            return self.usd_per_token * prompt_token_bound(system, user, response_format)
         return self.usd_per_call
 
     async def generate(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> _Reply:
@@ -246,6 +250,8 @@ class _FakeWebJudge:
         if isinstance(answer, BaseException):
             raise answer
         cost = self.reply_usd.get(name, _Reply.cost_usd)
+        if self.usd_per_token is not None:
+            cost = self.usd_per_token * prompt_token_bound(system, user, response_format)
         if answer == "cut":
             return _Reply(content='{"outcome": "tr', stop_reason="max_tokens", cost_usd=cost)
         if answer == "defective":
@@ -889,6 +895,7 @@ async def _run(
     cap_usd: float | None,
     judge: _FakeWebJudge | None = None,
     template: EvalTemplate | None = None,
+    evidence: ClaimEvidence = _EVIDENCE,
 ) -> Any:
     judge = judge or _FakeWebJudge()
     template = template or _template()
@@ -899,7 +906,7 @@ async def _run(
     )
     off_loop(host.storage.save_eval_run, run)
     cap = EvalRunCostCap(run.id, cap_usd, enabled=True) if cap_usd is not None else None
-    kind = _FakeWebKind()
+    kind = _FakeWebKind(evidence)
     try:
         await execute_run(
             host,
@@ -1506,6 +1513,29 @@ async def test_a_cell_lost_beside_cells_regraded_over_stored_searches_does_not_s
     assert claim_definitions([lost]) == {_CRITERION: frozenset({today})}, "alone it reads the definition it records"
 
 
+async def test_a_web_step_lost_under_todays_definition_is_reported_lost_as_the_web_with_its_own_loss() -> None:
+    """The next re-grade takes a criterion again whose web step alone an earlier one lost: the report names the web
+    step and what lost it, never the criterion or its ground step, and never calls it redefined."""
+    again = _FakeWebJudge(script={"claim_web_verdict": [ConnectionError("the provider is unavailable"), _verdict()]})
+    host, earlier, _, _, today = await _checked_earlier(again)
+    await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+    lost = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    lost_trace = off_loop(host.storage.load_eval_trace, earlier.id, "u")
+    assert lost is not None and lost_trace is not None
+    assert lost.claim_failures == {} and lost.claim_tallies[_CRITERION].web_loss == "provider_error"
+    (claim,) = lost_trace.claim_grades[_CRITERION].claims
+    assert (claim.web, claim.web_cut) == ("lost", False), "a step that failed is no cut"
+
+    report = await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+
+    assert report.claims_redefined == []
+    assert [(line.criterion, line.fingerprint, line.lost, line.loss) for line in report.claims_lost] == [
+        (_CRITERION, today, "web", "provider_error")
+    ]
+    graded = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert graded is not None and graded.claim_tallies[_CRITERION].web_loss is None, "graded again by the same route"
+
+
 async def test_a_claim_todays_grade_nominates_with_no_stored_check_reads_unchecked_and_is_counted_as_skipped() -> None:
     both = json.dumps(
         {
@@ -1792,6 +1822,50 @@ _WIDE = WebBudget(
 
 #: A page that states the first claim, then runs on past the wide budget's window.
 _LONG_PAGE = WebPage(url=_PAGE.url, title="", text=_PAGE.text + " " + "The reading room opens at nine. " * 7000)
+
+
+@pytest.mark.parametrize(
+    ("character", "asked", "checked"),
+    [
+        # Four bytes a character, the width a page's text is priced at before any page is fetched.
+        pytest.param("\N{GRINNING FACE}", 2, 1, id="four-bytes-fits"),
+        # Three bytes as written, and 33 once a tokenizer normalises it.
+        pytest.param("\N{ARABIC LIGATURE SALLALLAHOU ALAYHE WASALLAM}", 1, 0, id="wider-stops-at-the-hold"),
+    ],
+)
+async def test_a_page_wider_than_four_bytes_a_character_stops_the_web_step_at_its_hold_as_a_budget_does(
+    character: str, asked: int, checked: int
+) -> None:
+    # The page's first reading will not parse, so it is asked again: within the hold at the width it was priced at, and
+    # past it where the text is wider.
+    judge = _FakeWebJudge(script={**_MIXED, "claim_web_verdict": ["not json", _verdict()]}, usd_per_token=1e-6)
+    budget = _WIDE.model_copy(update={"page_chars": 31_000, "window_chars": 31_000})
+    criterion = _criterion(web=budget, repairs=RepairBudget(rounds=1, max_items_per_cell=1))
+    page = WebPage(url=_PAGE.url, title=_PAGE.title, text=_PAGE.text + " " + character * 30_000)
+    evidence = ClaimEvidence(segmentation="sentences-v1", segments=_SEGMENTS, documents=(_BINDING,))
+
+    judge, (result,) = await _run(
+        _FakeWebSearch(pages=(page,), usd_per_query=0.0),
+        rates=None,
+        cap_usd=1000.0,
+        judge=judge,
+        template=_template(criterion),
+        evidence=evidence,
+    )
+
+    assert judge.asked.count("claim_web_verdict") == asked, "a call the hold has no room for is never sent"
+    tally = result.claim_tallies[_CRITERION]
+    assert result.claim_failures == {} and tally.web_loss is None, "a budget's stop, no loss"
+    (counts,) = tally.by_judge
+    assert (counts.web_checked, counts.web_skipped) == (checked, 1 - checked)
+    assert (counts.claims, counts.unverifiable, counts.true_ungrounded) == (2, 1 - checked, checked), (
+        "the verdict case evidence gave the other claim stands"
+    )
+    held = criterion_ceiling(
+        criterion, evidence, key=None, client=cast(CompletionClient, _FakeWebJudge(usd_per_token=1e-6)), query_usd=0.0
+    )
+    billed = sum(row.cost_usd or 0.0 for row in result.usage if row.role == "judge")
+    assert held is not None and billed <= held, "nothing is spent past the hold"
 
 
 def _filled(chars: int) -> ClaimEvidence:
