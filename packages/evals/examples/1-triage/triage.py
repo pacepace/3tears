@@ -2,7 +2,7 @@
 
 The same eval as ``triage.toml`` (rung 0), with your own function as the runner and one grader TOML cannot say:
 ``escalates``, an asymmetric rule. Each email is triaged k=3 times; it replays ``recordings/triage.jsonl`` offline,
-and ``RECORD=1`` with ``OPENROUTER_API_KEY`` set records it again. Recorded on deepseek/deepseek-v4-flash, as the
+and ``THREETEARS_EVALS_RECORD=1`` with ``OPENROUTER_API_KEY`` set records it again. Recorded on deepseek/deepseek-v4-flash, as the
 recordings' cost fields say: 90 calls, $0.0019 (``triage.toml``: 90 calls, $0.0020).
 """
 

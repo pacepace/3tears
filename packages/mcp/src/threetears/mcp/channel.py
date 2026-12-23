@@ -93,7 +93,7 @@ def read_key(path: str | Path) -> str:
     :rtype: str
     :raises ValueError: when the file has no key
     """
-    text = Path(path).expanduser().read_text().strip()
+    text = Path(path).expanduser().read_bytes().decode("utf-8").strip()
     key = text.splitlines()[0].strip() if text else ""
     if not key:
         raise ValueError(f"{path}: no key in it")

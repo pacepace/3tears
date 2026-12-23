@@ -66,7 +66,7 @@ __all__ = [
 log = logging.getLogger("nodriver_sidecar")
 logging.basicConfig(level=logging.INFO)
 
-CHROMIUM_PATH = os.environ.get("CHROMIUM_PATH", "/usr/bin/chromium")
+CHROMIUM_PATH = os.environ.get("THREETEARS_SCRAPE_SIDECAR_CHROMIUM_PATH", "/usr/bin/chromium")
 
 # Egress: this container's DEFAULT exit, as a --proxy-server value (e.g.
 # "socks5://tor:9050"). Set by the deployment, because which exits exist is
@@ -82,19 +82,19 @@ CHROMIUM_PATH = os.environ.get("CHROMIUM_PATH", "/usr/bin/chromium")
 # Chromium does not have; that was true of the command-line flag and wrong about
 # contexts, which is why per-target egress is a request field rather than a second
 # container.
-EGRESS_PROXY = os.environ.get("EGRESS_PROXY") or None
+EGRESS_PROXY = os.environ.get("THREETEARS_SCRAPE_SIDECAR_EGRESS_PROXY") or None
 # `None` when the deployment configured no exit at all, because that is what the consumers of
 # this value mean by it: `ScrapeTargetHealth.last_egress` and `TargetCircuit` both treat `None`
 # as "nobody said" and reserve a name for a stated choice. Stamping "direct" here would fill
 # every row of an unconfigured deployment with the one value that convention exists to withhold,
 # and a reader could no longer tell a deployment that chose the default route from one that
-# never considered the question. A deployment that HAS chosen it says so with `EGRESS_NAME`, or
+# never considered the question. A deployment that HAS chosen it says so with `THREETEARS_SCRAPE_SIDECAR_EGRESS_NAME`, or
 # by passing `DirectEgress` per request.
 #
 # When a proxy is set without a name the name is unknown rather than absent, and "unnamed" says
 # so. A literal placeholder like "direct" would be indistinguishable from a real exit called
 # that, and telling exits apart is the whole point of the name.
-EGRESS_NAME = os.environ.get("EGRESS_NAME") or ("unnamed" if EGRESS_PROXY else None)
+EGRESS_NAME = os.environ.get("THREETEARS_SCRAPE_SIDECAR_EGRESS_NAME") or ("unnamed" if EGRESS_PROXY else None)
 
 # Browser-forced-download capability (scrape-task-04, 2026-07-15): a fixed profile
 # directory (rather than nodriver's own auto-generated temp one) so the Preferences
@@ -807,7 +807,7 @@ async def _hide_the_idle_window() -> None:
     """
     if _browser is None:
         return
-    display = f":{os.environ.get('DISPLAY_NUM', '99')}"
+    display = f":{os.environ.get('THREETEARS_SCRAPE_SIDECAR_DISPLAY_NUM', '99')}"
     try:
         await _browser.update_targets()
         for tab in list(_browser.tabs):
@@ -929,7 +929,7 @@ async def _warm_up() -> None:
 #: Deliberately affects only what a person reads. Rendering for extraction never goes through
 #: this path -- a scraped page's own layout must not depend on an operator's comfort setting, or
 #: two deployments with different values would extract differently from the same site.
-UI_SCALE = os.environ.get("UI_SCALE", "1.0")
+UI_SCALE = os.environ.get("THREETEARS_SCRAPE_SIDECAR_UI_SCALE", "1.0")
 
 
 def _browser_args() -> list[str]:

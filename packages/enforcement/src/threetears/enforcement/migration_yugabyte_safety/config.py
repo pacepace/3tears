@@ -18,7 +18,7 @@ silently according to mode.
 
 defaults:
 
-- :attr:`mode_env_var` defaults to ``MIGRATION_ENFORCEMENT_MODE`` —
+- :attr:`mode_env_var` defaults to ``THREETEARS_MIGRATION_ENFORCEMENT_MODE`` —
   the env-var name the canonical hub harness already reads.
 - :attr:`default_mode` defaults to :data:`MODE_REPORT
   <threetears.enforcement.common.modes.MODE_REPORT>` per the
@@ -69,7 +69,7 @@ class MigrationYugabyteConfig:
         :func:`threetears.core.data.migrations.enforcement.load_exemptions`.
         blank rationales are rejected at load time.
     :ivar mode_env_var: environment variable controlling strict vs
-        report mode. defaults to ``MIGRATION_ENFORCEMENT_MODE`` —
+        report mode. defaults to ``THREETEARS_MIGRATION_ENFORCEMENT_MODE`` —
         the canonical hub harness reads this exact name.
     :ivar default_mode: fallback when the env var is unset. defaults
         to :data:`MODE_REPORT
@@ -82,5 +82,5 @@ class MigrationYugabyteConfig:
     repo_root: Path
     migration_dirs: tuple[Path, ...]
     exemptions_path: Path | None = None
-    mode_env_var: str = "MIGRATION_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_MIGRATION_ENFORCEMENT_MODE"
     default_mode: str = MODE_REPORT

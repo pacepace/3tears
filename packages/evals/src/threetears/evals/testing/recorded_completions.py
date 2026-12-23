@@ -4,7 +4,7 @@ A suite that exercises code calling a model has three choices for the model: cal
 never the same answer twice), stand a scripted double in for it (free, but what is scored is the double's text, not
 a model's), or call it once and keep what it said. :class:`RecordedCompletions` is the third.
 :meth:`RecordedCompletions.record` wraps the host's real client and appends every completion it returns to a JSONL
-file; :meth:`RecordedCompletions.replay` reads that file and hands the same completions back, with no network. The package's examples run on it: live with a key, recorded with ``RECORD=1``, and otherwise
+file; :meth:`RecordedCompletions.replay` reads that file and hands the same completions back, with no network. The package's examples run on it: live with a key, recorded with ``THREETEARS_EVALS_RECORD=1``, and otherwise
 replayed from the ``recordings/`` beside each rung (``examples/README.md``).
 
 **What a call is matched on.** A recording holds one model's calls at one temperature. Each line is keyed by the
@@ -512,7 +512,7 @@ class RecordedCompletions:
         :param settings: The request settings the client this one stands in for is built with, the same value
             :meth:`record` was given for it, or ``None`` for one built with none (which matches only calls recorded
             with none).
-        :param rerecord: The command that re-records ``path`` (``"RECORD=1 pytest tests/test_judge.py"``), quoted in
+        :param rerecord: The command that re-records ``path`` (``"THREETEARS_EVALS_RECORD=1 pytest tests/test_judge.py"``), quoted in
             every refusal; ``None`` says to re-record it with the client it stands in for.
         :return: The replaying client.
         :raises RecordingRefused: ``path`` does not exist, holds no calls, holds a line this build cannot read, or holds

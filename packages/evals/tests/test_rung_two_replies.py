@@ -370,7 +370,9 @@ def test_the_runner_s_recording_covers_every_reply(replies_dir: Path) -> None:
     assert len(emails) == 20
     path = replies_dir / "recordings" / "replies.jsonl"
     calls = [RecordedPrompt(system, email["email"]) for email in emails for _ in range(2)]
-    RecordedCompletions.check_covers(path, calls, settings=recorded_settings(path), rerecord="RECORD=1")
+    RecordedCompletions.check_covers(
+        path, calls, settings=recorded_settings(path), rerecord="THREETEARS_EVALS_RECORD=1"
+    )
     judged = recorded(replies_dir / "recordings" / "judge.jsonl")
     assert len(judged) == 20 * 2 * 3 + 4 * 2, "every reply on every dimension, and every example, each twice"
     assert {json_at(line, "result", "model") for line in judged} == {"google/gemini-2.5-flash-lite"}

@@ -5,6 +5,14 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-23 (every 3tears setting is named `THREETEARS_`; relayed).** Relayed by the scriob session, not heard
+directly in the session that recorded it: 3tears defines its settings and reads them only under `THREETEARS_` names.
+A setting with a foreign or missing prefix is a 3tears setting with the wrong name, and it gets a clean rename, with
+no fallback to the old name and no deprecation shim. Pace had already applied it to
+`FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS` (renamed on `fix/nats-key-watch-renewal-handover`). Landed in
+`tests/enforcement/test_settings_are_threetears_named.py` and the v0.101.0 CHANGELOG entry "each setting 3tears reads
+is named `THREETEARS_...`".
+
 **2026-12-23 (a write's USING / FROM tables are reads).** Asked "Should the no-whole-reads gate also judge the
 USING/FROM tables of an UPDATE or DELETE as reads, in v0.101.0?": "1 yes". So in 0.101.0 every data relation an
 `UPDATE ... FROM` or a `DELETE ... USING` names beside its target is judged as a `SELECT`'s relation is, bounded or

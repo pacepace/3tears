@@ -192,12 +192,14 @@ async def test_an_existing_recording_is_never_recorded_again(tmp_path: Path, mon
 
     with pytest.raises(RecordingRefused, match="it exists, and a turn recording is replayed, never recorded again"):
         RecordedTurns.record(opus(Server()), path)
-    monkeypatch.setenv("RECORD", "1")
+    monkeypatch.setenv("THREETEARS_EVALS_RECORD", "1")
     idle = Server()
     session = opus(idle, turn_recording=path).turn_session("analyst", snapshot=REPLAYED_ON)
     first = await session.turn(system="", messages=ask("?"), tools=(), max_tokens=1)
 
-    assert first.text == f"Reading {REPLAYED_ON}.", "RECORD=1 still replays a turn recording that exists"
+    assert first.text == f"Reading {REPLAYED_ON}.", (
+        "THREETEARS_EVALS_RECORD=1 still replays a turn recording that exists"
+    )
     assert idle.sent == 0
     assert path.read_text(encoding="utf-8") == held
 
@@ -256,7 +258,7 @@ def test_a_turn_recording_beside_a_temperature_is_refused_when_the_model_is_buil
 
 async def replaying_completions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A completion recording of one call, which a model built on it replays with no live client."""
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
     path = tmp_path / "completions.jsonl"
     recorder = opus(Server(reply({"type": "text", "text": "hello"}, stop="end_turn")), recording=path)
     await recorder.generate(system="", user="hi")

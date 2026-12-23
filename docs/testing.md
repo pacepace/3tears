@@ -110,7 +110,7 @@ can't take a run, it exits 2 naming the key instead of running the suite on your
 `--capture=no`, `--pdb` and `--trace` need this terminal (testament runs those here whatever the
 manifest says), so the pool can't take them either. With only named test files (`.py` files or
 node ids) the run goes local with them; any wider run (a package, a directory) is refused, exit 2,
-with how to run it. A run gated by an environment variable (`RECORD`, `THREETEARS_LIVE_*`,
+with how to run it. A run gated by an environment variable (`THREETEARS_EVALS_RECORD`, `THREETEARS_LIVE_*`,
 `TAVILY_API_KEY`) stays local, since its tests would skip on runners without it; that is how the
 live Tavily test runs: `TAVILY_API_KEY=... ./scripts/test.sh search packages/search/tests/test_embedded_smoke.py`. Any other run goes local only with
 `TESTAMENT=off` and a stated reason, `TESTAMENT_OFF_REASON="..."`, which `test.sh` prints; without
@@ -887,7 +887,7 @@ YugabyteDB alone does (a plan, a budget) is marked `yugabyte_only`, and a run th
 
 This is not hypothetical: `test_a_real_display_is_driven_through_the_pipe` was unpassable on
 every machine for three weeks after the 2026-08-18 change that defaulted the sidecar's
-`BIND_HOST` to loopback (correct for the shipping Kubernetes shape, wrong for a testcontainer with
+`THREETEARS_SCRAPE_SIDECAR_BIND_HOST` to loopback (correct for the shipping Kubernetes shape, wrong for a testcontainer with
 its own network namespace). Nobody saw it, because the test skips when the sidecar image is absent
 and CI never runs the suite at all -- the skip that hid the breakage was also the reason nobody
 noticed. It surfaced only when a release stopped to ask why 35 tests were skipping.
@@ -946,8 +946,8 @@ golden holds.
 
 **Goldens move only when a change to a page is intended** (owner ruling, 2026-11-06):
 
-1. Regenerate with `HOT_PATH_ORACLE_REGEN=1`, locally and on one process:
-   `TESTAMENT=off TESTAMENT_OFF_REASON="regenerating the hot-path goldens" HOT_PATH_ORACLE_REGEN=1
+1. Regenerate with `THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN=1`, locally and on one process:
+   `TESTAMENT=off TESTAMENT_OFF_REASON="regenerating the hot-path goldens" THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN=1
    ./scripts/test.sh evals -k hot_path_oracle`. Each
    regenerating test fails, naming the entries it moved with their sizes before and after.
 2. Review the golden diff line by line (`git diff packages/evals/tests/fixtures/hot_path_oracle`).
@@ -991,6 +991,6 @@ marker on the class moves with the class.
 
 `tests/enforcement/test_fake_protocol_parity.py` enforces this. It is a thin shell over the
 canonical walker in `packages/enforcement/src/threetears/enforcement/fake_parity/`.
-`FAKE_PARITY_ENFORCEMENT_MODE` defaults to `strict`. It catches the drift class where production
+`THREETEARS_FAKE_PARITY_ENFORCEMENT_MODE` defaults to `strict`. It catches the drift class where production
 protocols evolve while test fakes rot silently, until some downstream test happens to call the
 missing method.

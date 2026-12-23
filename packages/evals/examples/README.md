@@ -49,8 +49,8 @@ door, and outside the door a relative path is read from the working directory, n
 is `.evals/evals.sqlite` there). Importing a sibling is not the reason: plain `python` puts a script's own directory
 on `sys.path`, and the door puts a rung's there too.
 
-A recording that exists is replayed: no key, no network, no cost. `RECORD=1` with `OPENROUTER_API_KEY` set records it
-again, live (`RECORD=1 uv run python -m threetears.evals examples/1-triage/triage.py`). A recording holds one model at one
+A recording that exists is replayed: no key, no network, no cost. `THREETEARS_EVALS_RECORD=1` with `OPENROUTER_API_KEY` set records it
+again, live (`THREETEARS_EVALS_RECORD=1 uv run python -m threetears.evals examples/1-triage/triage.py`). A recording holds one model at one
 temperature, and an email the recording does not hold fails the run, naming the call, and is never sent to a model.
 
 ### Rungs 0 and 1: email triage, `1-triage/`
@@ -343,7 +343,7 @@ cd 3tears && git sparse-checkout set packages/evals/examples && cd packages/eval
 ```
 
 Keep each rung's directory together: a rung reads its cases and replays its `recordings/` from beside itself. Then
-`python -m threetears.evals 1-triage/triage.py`, or with `export OPENROUTER_API_KEY=...` and `RECORD=1` first, any
+`python -m threetears.evals 1-triage/triage.py`, or with `export OPENROUTER_API_KEY=...` and `THREETEARS_EVALS_RECORD=1` first, any
 rung live.
 
 **A rung file imports the modules beside it.** Its directory is put first on `sys.path` before it loads and stays there for the process, as
@@ -406,7 +406,7 @@ class RecordedClient:
 router = Router(MeteredClient(RecordedClient(), ...))  # the app's own code, unchanged, handed this client
 ```
 
-`recording=` is read relative to the rung file, as every path an eval file hands `Model` is; `RECORD=1` records it
+`recording=` is read relative to the rung file, as every path an eval file hands `Model` is; `THREETEARS_EVALS_RECORD=1` records it
 again. `generate` returns the completion with the attributes above, and a structured reply passes the app's
 `json_schema` directive as `response_format=`. Where the app wants only the reply's text, or a pydantic object
 validated from it, `Model.text(user, system=...)` and `Model.json(user, Schema, system=...)` are the shorter calls.
@@ -419,29 +419,29 @@ above, and says so. A multi-message turn with tool calls is recorded by the harn
 ## Recording
 
 A recording is made once, live, with `OPENROUTER_API_KEY` set, and replaces the rung's file in its `recordings/`
-(`RECORD=1` records afresh; it never appends to an old recording). From this directory:
+(`THREETEARS_EVALS_RECORD=1` records afresh; it never appends to an old recording). From this directory:
 
 ```bash
-RECORD=1 python -m threetears.evals 1-triage/triage.toml   # 1-triage/recordings/triage-toml.jsonl
-RECORD=1 python -m threetears.evals 1-triage/triage.py     # 1-triage/recordings/triage.jsonl
-RECORD=1 python -m threetears.evals 2-replies/replies.py   # 2-replies/recordings/: replies, judge, judge_stronger
-RECORD=1 python -m threetears.evals 3-invoices/compare.py  # 3-invoices/recordings/invoices.jsonl, which 3a to 3e replay
+THREETEARS_EVALS_RECORD=1 python -m threetears.evals 1-triage/triage.toml   # 1-triage/recordings/triage-toml.jsonl
+THREETEARS_EVALS_RECORD=1 python -m threetears.evals 1-triage/triage.py     # 1-triage/recordings/triage.jsonl
+THREETEARS_EVALS_RECORD=1 python -m threetears.evals 2-replies/replies.py   # 2-replies/recordings/: replies, judge, judge_stronger
+THREETEARS_EVALS_RECORD=1 python -m threetears.evals 3-invoices/compare.py  # 3-invoices/recordings/invoices.jsonl, which 3a to 3e replay
 python -m threetears.evals 3-invoices/grid.py              # 3-invoices/recordings/invoices-high.jsonl, once deleted
-RECORD=1 python -m threetears.evals 4-booking/agent.py     # 4-booking/recordings/agent.jsonl
+THREETEARS_EVALS_RECORD=1 python -m threetears.evals 4-booking/agent.py     # 4-booking/recordings/agent.jsonl
 ```
 
-The grid's high-effort recording is made without `RECORD=1`: delete `invoices-high.jsonl` and run `grid.py` with the
-key set, and only the missing file is recorded live while the low-effort cells replay. `RECORD=1` would record
+The grid's high-effort recording is made without `THREETEARS_EVALS_RECORD=1`: delete `invoices-high.jsonl` and run `grid.py` with the
+key set, and only the missing file is recorded live while the low-effort cells replay. `THREETEARS_EVALS_RECORD=1` would record
 `invoices.jsonl` afresh too, and pay for it again.
 
 Rung 2's stronger judge is recorded the same way: delete `judge_stronger.jsonl` and run with `ANTHROPIC_API_KEY`
-set. `RECORD=1` records the replies afresh, and the reference in `labels.csv` does not pair with new replies.
+set. `THREETEARS_EVALS_RECORD=1` records the replies afresh, and the reference in `labels.csv` does not pair with new replies.
 
-Rung 5 records differently: with `ANTHROPIC_API_KEY` and `OPENROUTER_API_KEY` set, and no `RECORD=1`, it
+Rung 5 records differently: with `ANTHROPIC_API_KEY` and `OPENROUTER_API_KEY` set, and no `THREETEARS_EVALS_RECORD=1`, it
 records whatever is missing and replays the rest ([`5-writer/recordings/README.md`](5-writer/recordings/README.md)).
 Rung 3f's harness door needs `ANTHROPIC_API_KEY` alone, and records every run, since each is a new campaign.
 
-`RECORD=1` with no key is refused: a recording is of a live run. Record again whenever a rung's prompt, cases or
+`THREETEARS_EVALS_RECORD=1` with no key is refused: a recording is of a live run. Record again whenever a rung's prompt, cases or
 request settings change: the rung's test checks the recording still covers every prompt the rung sends before it
 replays, and names each one that changed.
 

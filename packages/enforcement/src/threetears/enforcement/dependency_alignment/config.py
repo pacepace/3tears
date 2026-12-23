@@ -63,7 +63,7 @@ class DependencyAlignmentConfig:
     repo_root: Path
     package_globs: tuple[str, ...] = ("packages/*", "packages/agent/*")
     exemptions_path: Path | None = None
-    mode_env_var: str = "DEPENDENCY_ALIGNMENT_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_DEPENDENCY_ALIGNMENT_ENFORCEMENT_MODE"
     contract_packages: tuple[str, ...] = ()
     contract_extra_allowed: tuple[str, ...] = ()
     dependency_floors: tuple[DependencyFloor, ...] = ()

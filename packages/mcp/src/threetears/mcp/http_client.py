@@ -154,9 +154,9 @@ class PlatformHttpClient:
     def from_env(
         cls,
         *,
-        url_env_var: str = "MCP_E2E_URL",
-        email_env_var: str = "MCP_ADMIN_EMAIL",
-        password_env_var: str = "MCP_ADMIN_PASSWORD",
+        url_env_var: str = "THREETEARS_MCP_E2E_URL",
+        email_env_var: str = "THREETEARS_MCP_ADMIN_EMAIL",
+        password_env_var: str = "THREETEARS_MCP_ADMIN_PASSWORD",
         url_default: str = "http://localhost:8002",
         email_default: str = "admin@example.org",
         password_default: str = "password",

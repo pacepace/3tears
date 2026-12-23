@@ -432,7 +432,7 @@ catches a consuming application's own backend that predates this seam.
 `NodriverDownloadDriver` is a third case. The warning names it -- it declares no exit, so it
 lands in the unproxied list like the others -- but the message understates it slightly. It posts
 to the sidecar's `/v1/download`, which accepts no per-request exit and reports none back, so its
-fetch leaves by whatever the CONTAINER's `EGRESS_PROXY` is set to rather than by the container's
+fetch leaves by whatever the CONTAINER's `THREETEARS_SCRAPE_SIDECAR_EGRESS_PROXY` is set to rather than by the container's
 own address. That is still neither the default route nor this tool's configured exit: it is a
 per-container setting, so a deployment running one sidecar behind TOR gets TOR for downloads no
 matter what any driver was given.

@@ -2,7 +2,7 @@
 
 Each request seeds one day's calendar; the agent books through two tools, and the graders read the day it left.
 ``python -m threetears.evals examples/4-booking/agent.py`` replays ``recordings/agent.jsonl`` offline, and
-``RECORD=1`` with ``OPENROUTER_API_KEY`` set records it again. As recorded on deepseek/deepseek-v4-flash:
+``THREETEARS_EVALS_RECORD=1`` with ``OPENROUTER_API_KEY`` set records it again. As recorded on deepseek/deepseek-v4-flash:
 100 calls, $0.0080 (the recording's own cost_usd fields, summed).
 """
 

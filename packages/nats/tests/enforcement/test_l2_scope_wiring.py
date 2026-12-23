@@ -30,7 +30,7 @@ same-named registries in one module read as one, which errs toward demanding MOR
 and the per-REGISTRY keying still separates two DIFFERENTLY-named registries in one module, which
 is exactly the registry server's shape.
 
-Mode via ``L2_SCOPE_WIRING_ENFORCEMENT_MODE`` (default ``strict``). Exemptions live in
+Mode via ``THREETEARS_L2_SCOPE_WIRING_ENFORCEMENT_MODE`` (default ``strict``). Exemptions live in
 ``_l2_scope_wiring_exemptions.txt`` and require a specific ``# rationale:`` line.
 """
 
@@ -64,7 +64,7 @@ from threetears.enforcement.common import (
 
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[4]
 _EXEMPTIONS_PATH: Final[Path] = Path(__file__).resolve().parent / "_l2_scope_wiring_exemptions.txt"
-_MODE_ENV_VAR: Final[str] = "L2_SCOPE_WIRING_ENFORCEMENT_MODE"
+_MODE_ENV_VAR: Final[str] = "THREETEARS_L2_SCOPE_WIRING_ENFORCEMENT_MODE"
 
 _CATEGORY: Final[str] = "l2_scope.live_registry_without_a_scope"
 

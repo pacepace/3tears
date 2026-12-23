@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
 
 from threetears.backup.config import BackupConfig
+from threetears.core.security.secret_refs import SecretResolutionError
 
 
 def test_defaults_are_the_aibots_gfs_shape() -> None:
@@ -77,6 +79,80 @@ def test_from_env_reads_prefixed_vars() -> None:
 def test_from_env_requires_passphrase() -> None:
     with pytest.raises(ValueError, match="PASSPHRASE is required"):
         BackupConfig.from_env({})
+
+
+class TestPassphraseByReference:
+    """``THREETEARS_BACKUP_PASSPHRASE_REF`` names the passphrase as a secret reference, so it need not be in the
+    environment every dump tool inherits; one of the two variables, never both."""
+
+    def test_the_raw_value_is_the_passphrase(self) -> None:
+        config = BackupConfig.from_env({"THREETEARS_BACKUP_PASSPHRASE": "raw-value"})
+        assert config.passphrase.get_secret_value() == "raw-value"
+
+    def test_an_env_reference_resolves_to_the_variable_it_names(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("THREETEARS_TEST_BACKUP_PASSPHRASE_HELD", "from-the-reference")
+        config = BackupConfig.from_env(
+            {"THREETEARS_BACKUP_PASSPHRASE_REF": "env://THREETEARS_TEST_BACKUP_PASSPHRASE_HELD"}
+        )
+        assert config.passphrase.get_secret_value() == "from-the-reference"
+
+    def test_a_k8s_reference_resolves_to_the_mounted_file(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        (tmp_path / "backup").mkdir()
+        (tmp_path / "backup" / "passphrase").write_text("from-the-mount", encoding="utf-8")
+        monkeypatch.setenv("THREETEARS_DATASOURCE_SECRETS_DIR", str(tmp_path))
+        config = BackupConfig.from_env({"THREETEARS_BACKUP_PASSPHRASE_REF": "k8s://backup/passphrase"})
+        assert config.passphrase.get_secret_value() == "from-the-mount"
+
+    def test_both_set_is_refused_naming_neither_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("THREETEARS_TEST_BACKUP_PASSPHRASE_HELD", "the-referenced-value")
+        env = {
+            "THREETEARS_BACKUP_PASSPHRASE": "the-raw-value",
+            "THREETEARS_BACKUP_PASSPHRASE_REF": "env://THREETEARS_TEST_BACKUP_PASSPHRASE_HELD",
+        }
+        with pytest.raises(ValueError, match="not both") as refused:
+            BackupConfig.from_env(env)
+        assert "the-raw-value" not in str(refused.value)
+        assert "the-referenced-value" not in str(refused.value)
+
+    def test_a_reference_that_does_not_resolve_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("THREETEARS_TEST_BACKUP_PASSPHRASE_UNSET", raising=False)
+        with pytest.raises(ValueError, match="THREETEARS_BACKUP_PASSPHRASE_REF did not resolve") as refused:
+            BackupConfig.from_env({"THREETEARS_BACKUP_PASSPHRASE_REF": "env://THREETEARS_TEST_BACKUP_PASSPHRASE_UNSET"})
+        assert isinstance(refused.value.__cause__, SecretResolutionError)
+
+    @pytest.mark.parametrize(
+        "pasted",
+        [
+            "the-passphrase-pasted-by-mistake",
+            "Upper://the-passphrase",
+            "nosuchscheme://the-passphrase",
+            "env://not a name",
+        ],
+    )
+    def test_a_passphrase_pasted_as_the_reference_is_refused_and_never_shown(
+        self, pasted: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """a string in the ``_REF`` variable that is no usable reference may be the passphrase itself: the refusal
+        and its WARNING line describe its shape, and neither quotes it."""
+        with caplog.at_level("WARNING"), pytest.raises(ValueError, match="did not resolve") as refused:
+            BackupConfig.from_env({"THREETEARS_BACKUP_PASSPHRASE_REF": pasted})
+        assert "the-passphrase" not in str(refused.value) and "not a name" not in str(refused.value)
+        assert f"{len(pasted)} characters" in str(refused.value)
+        warned = [record for record in caplog.records if record.levelname == "WARNING"]
+        assert warned, "the refusal is logged"
+        for record in warned:
+            assert "the-passphrase" not in repr(record.__dict__) and "not a name" not in repr(record.__dict__)
+
+    def test_a_reference_to_an_empty_secret_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("THREETEARS_TEST_BACKUP_PASSPHRASE_HELD", "")
+        with pytest.raises(ValueError, match="passphrase must not be empty"):
+            BackupConfig.from_env({"THREETEARS_BACKUP_PASSPHRASE_REF": "env://THREETEARS_TEST_BACKUP_PASSPHRASE_HELD"})
+
+    def test_neither_set_is_refused_as_before(self) -> None:
+        with pytest.raises(ValueError, match="THREETEARS_BACKUP_PASSPHRASE is required"):
+            BackupConfig.from_env({"THREETEARS_BACKUP_PREFIX": "backups"})
 
 
 @pytest.mark.parametrize(

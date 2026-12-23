@@ -71,7 +71,7 @@ SCOPE: Final = "writer-cases"
 MISFIT: Final = "misfit"
 
 #: The variables a recording run reads: none is set here, so a rung's recording that no longer serves it is refused.
-_KEYS: Final = ("RECORD", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")
+_KEYS: Final = ("THREETEARS_EVALS_RECORD", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")
 
 
 def replay_only() -> None:

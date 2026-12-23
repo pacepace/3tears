@@ -9,7 +9,7 @@ every arm faced the same tool answers. A world with no state (``World(tools=[sea
   :class:`~threetears.evals.kernel.cassettes.ToolLike` and records each call that succeeded, which a grader reads on
   the :class:`~threetears.evals.quick.world.WorldOutcome`.
 - **One replay rule.** Handed a recording (:class:`ToolRecording`), a file that is there is replayed and one that is
-  not is recorded; ``RECORD=1`` records it again. An answer is keyed by the case, the tool, its keyword arguments and
+  not is recorded; ``THREETEARS_EVALS_RECORD=1`` records it again. An answer is keyed by the case, the tool, its keyword arguments and
   which time the cell asked it, so every repeat of a case and every arm is served the same answers in the order they
   were first given.
 - **A miss is the rig's, even when the agent swallows it.** A replay asked something the recording does not hold
@@ -45,7 +45,7 @@ from threetears.evals.schema import RecordedCall
 from threetears.evals.schema.hashing import canonical_digest
 
 #: The environment variable that asks for a recording to be made again rather than replayed.
-RECORD_ENV = "RECORD"
+RECORD_ENV = "THREETEARS_EVALS_RECORD"
 
 #: A tool a candidate calls: a function of keyword arguments returning a JSON value, sync or async. The
 #: keyword arguments are what a recording is keyed by, so a call is made with keywords only.
@@ -115,7 +115,7 @@ class ToolRecording:
     """A world of lookups' recording: what each tool answered, by case, tool, arguments and occurrence, in a JSONL file.
 
     One rule, as a model's recording follows it: a file that is there is replayed; a file that is not is recorded,
-    every call made live and its first answer kept; ``RECORD=1`` records it afresh. Which it does is decided when a
+    every call made live and its first answer kept; ``THREETEARS_EVALS_RECORD=1`` records it afresh. Which it does is decided when a
     run starts (:meth:`begin`), and the run's result says which.
 
     :ivar path: The file.
@@ -151,7 +151,7 @@ class ToolRecording:
             except (ValueError, KeyError, TypeError) as unreadable:
                 raise ToolRecordingMiss(
                     f"{self.path} line {number} is not a line a tool recording writes ({unreadable}); record it again "
-                    "with RECORD=1"
+                    "with THREETEARS_EVALS_RECORD=1"
                 ) from unreadable
         self._answers = MappingProxyType(answers)
 
@@ -166,7 +166,7 @@ class ToolRecording:
             raise ToolRecordingMiss(
                 f"{self.path} holds no answer for {tool}({json.dumps(dict(params), sort_keys=True)}) asked "
                 f"{occurrence + 1} time(s) on this case; it changed since it was recorded: record it again with "
-                "RECORD=1"
+                "THREETEARS_EVALS_RECORD=1"
             ) from None
 
     def keep(self, key: str, occurrence: int, tool: str, params: Mapping[str, Any], answer: Any) -> None:

@@ -150,7 +150,7 @@ async def test_count_tables_reports_and_guards() -> None:
 @pytest.mark.asyncio
 async def test_subprocess_hook_exports_dsn_to_the_child(tmp_path: Path) -> None:
     sink = tmp_path / "hook.out"
-    hook = make_subprocess_hook(["sh", "-c", f'printf "%s" "$RESTORED_DATABASE_URL" > {sink}'])
+    hook = make_subprocess_hook(["sh", "-c", f'printf "%s" "$THREETEARS_BACKUP_RESTORED_DATABASE_URL" > {sink}'])
 
     await hook("postgresql://tmp/verify_abc")
 

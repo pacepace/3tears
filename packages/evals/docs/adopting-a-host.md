@@ -243,13 +243,13 @@ RECORDING = Path("tests/recordings/judge.jsonl")
 @pytest.fixture(scope="session")
 def judge_client():
     # The settings my_judge_client() is built with: for the judge, the value its builder applies.
-    if os.environ.get("RECORD"):
+    if os.environ.get("THREETEARS_EVALS_RECORD"):
         client = RecordedCompletions.record(
             my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS, replace=True
         )
     else:
         client = RecordedCompletions.replay(
-            RECORDING, settings=JUDGE_REQUEST_SETTINGS, rerecord="RECORD=1 pytest tests/test_judge.py"
+            RECORDING, settings=JUDGE_REQUEST_SETTINGS, rerecord="THREETEARS_EVALS_RECORD=1 pytest tests/test_judge.py"
         )
     return client
 ```
@@ -299,7 +299,7 @@ attribute your completion type declares beyond the ten and `sent_settings` is ke
 `extra`, and one JSON cannot hold is refused when it is recorded.
 
 The package's own examples run this way: each calls a cheap model through `Model` (DeepSeek's flash model runs,
-Gemini's flash-lite judges, both through OpenRouter), records the run when `RECORD=1` is set with `OPENROUTER_API_KEY`,
+Gemini's flash-lite judges, both through OpenRouter), records the run when `THREETEARS_EVALS_RECORD=1` is set with `OPENROUTER_API_KEY`,
 and otherwise replays the recording kept beside it, so it runs offline on what a real model said rather than on a
 stand-in's text, and its test checks the recording still covers its prompts ([the examples' README](../examples/README.md#recording)).
 
@@ -533,10 +533,10 @@ strings, a `str` enum) and convert them on read.
 
 A key with prepaid credit runs dry mid-run, and the provider says so (Anthropic's 400 "credit balance is too low",
 a 402 on OpenRouter), which stops the run as the account's failure. To go on with another key, set
-`<VARIABLE>_FALLBACKS` to a comma list of other variables' names, tried in order after the provider's own:
+`THREETEARS_EVALS_<VARIABLE>_FALLBACKS` to a comma list of other variables' names, tried in order after the provider's own:
 
 ```bash
-ANTHROPIC_API_KEY_FALLBACKS=ANTHROPIC_API_KEY_LUMENS,ANTHROPIC_API_KEY_3
+THREETEARS_EVALS_ANTHROPIC_API_KEY_FALLBACKS=ANTHROPIC_API_KEY_LUMENS,ANTHROPIC_API_KEY_3
 ```
 
 On a spent key's refusal the model sends the same request again on the next key; the refused call was not billed.
@@ -2810,7 +2810,7 @@ corrupt, a format this build does not read, a call already served to another eva
 recording. `RecordingRefused`, a cassette's `CassetteMiss`, `CassetteExhausted` and `CassetteCorrupt`, and a world
 recording's `ToolRecordingMiss` are each one. It fails the run wherever it is met, a candidate's call or a judge's
 (owner ruling): the cell is recorded the same way, naming the call, and the run raises it, so a replay never reads on
-fewer cells in silence. Each message carries its cause's own remedy. A recording run (`RECORD=1`) fails at a refusal
+fewer cells in silence. Each message carries its cause's own remedy. A recording run (`THREETEARS_EVALS_RECORD=1`) fails at a refusal
 the same way, which extends the ruling to recording: a recording missing that call would fail its first replay anyway,
 and every cell after the refusal is spend it cannot keep. A live run with no recording never meets one. A host whose
 own recording cannot serve its run raises `ReplayMiss`.

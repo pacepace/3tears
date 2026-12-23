@@ -35,4 +35,4 @@ class GrepQPipefailConfig:
     repo_root: Path
     globs: tuple[str, ...] = DEFAULT_GLOBS
     excluded_dirs: frozenset[str] = field(default=DEFAULT_EXCLUDED_DIRS)
-    mode_env_var: str = "GREP_Q_PIPEFAIL_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_GREP_Q_PIPEFAIL_ENFORCEMENT_MODE"

@@ -38,10 +38,10 @@ reads them. Nothing else the fingerprint leaves out is the build's: ``first_resu
 written, and the presentation and pricing fields are what the page prints, so all of them stay compared.
 
 **Goldens move only when a change to a page is intended** (owner ruling, 2026-11-06): regenerate with
-``HOT_PATH_ORACLE_REGEN=1``, review the golden diff line by line, state the reason in the commit and the chunk report,
+``THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN=1``, review the golden diff line by line, state the reason in the commit and the chunk report,
 and never regenerate to make a red go away: a red here means a change moved what a host reads. A regeneration writes
 every golden instead of comparing it (run it locally, on one process: ``TESTAMENT=off
-TESTAMENT_OFF_REASON="regenerating the hot-path goldens" HOT_PATH_ORACLE_REGEN=1 ./scripts/test.sh evals -k
+TESTAMENT_OFF_REASON="regenerating the hot-path goldens" THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN=1 ./scripts/test.sh evals -k
 hot_path_oracle``, the reason ``test.sh`` asks of every local run), and each regenerating test fails naming the entries it moved, with their
 sizes before and after, and how many it left as they were. A capture under ``inputs/`` is written only when it is
 missing; it is the campaign read, not an output, so it is never rewritten by a regeneration.
@@ -124,7 +124,7 @@ GOLDENS = Path(__file__).parent / "fixtures" / "hot_path_oracle"
 INPUTS = GOLDENS / "inputs"
 
 #: Set to write every golden instead of comparing it (see the module docstring).
-REGENERATE = os.environ.get("HOT_PATH_ORACLE_REGEN") == "1"
+REGENERATE = os.environ.get("THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN") == "1"
 
 #: The instant every code-only page is assembled at.
 REPORT_NOW = "2026-10-30T09:00:00+00:00"
@@ -195,7 +195,9 @@ def _captured(name: str, capture: Callable[[], Coroutine[Any, Any, list[dict[str
     path = INPUTS / f"{name}.json"
     if not path.exists():
         if not REGENERATE:
-            raise AssertionError(f"{path} is missing; it is captured once, under HOT_PATH_ORACLE_REGEN=1")
+            raise AssertionError(
+                f"{path} is missing; it is captured once, under THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN=1"
+            )
         INPUTS.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(asyncio.run(capture()), indent=1, sort_keys=True) + "\n")
     documents: list[dict[str, Any]] = json.loads(path.read_text())
@@ -308,7 +310,7 @@ def refuse_unattended_regeneration() -> None:
     )
     if unattended:
         pytest.fail(
-            f"HOT_PATH_ORACLE_REGEN refuses to write goldens here ({', '.join(unattended)} set): run it locally"
+            f"THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN refuses to write goldens here ({', '.join(unattended)} set): run it locally"
         )
 
 

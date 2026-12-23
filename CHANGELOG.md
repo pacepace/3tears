@@ -4382,6 +4382,131 @@ credential minted with it is expired as it is issued.
   the responder then accepts, `REAUTH_MARGIN_SECONDS + 2 + 1` (93 s); the renewal fires about a second after each
   connect, and the test waits past one minted TTL rather than three.
 
+### every package: each setting 3tears reads is named `THREETEARS_...`
+
+**Changed:** every environment variable 3tears defines is read under a `THREETEARS_` name (owner ruling,
+2026-12-23). Each is a clean rename: the old name is no longer read, and nothing falls back to it.
+
+| Old | New | Where it is read |
+|---|---|---|
+| `MIGRATION_ENFORCEMENT_MODE` | `THREETEARS_MIGRATION_ENFORCEMENT_MODE` | `threetears.core.data.migrations.enforcement.get_enforcement_mode`, `MigrationYugabyteConfig.mode_env_var` |
+| `AUDIT_DETAILS_ENFORCEMENT_MODE` | `THREETEARS_AUDIT_DETAILS_ENFORCEMENT_MODE` | `AuditDetailsConfig.mode_env_var` |
+| `AUDIT_ROW_DELETES_ENFORCEMENT_MODE` | `THREETEARS_AUDIT_ROW_DELETES_ENFORCEMENT_MODE` | `AuditRowDeletesConfig.mode_env_var` |
+| `AWAIT_RACE_ENFORCEMENT_MODE` | `THREETEARS_AWAIT_RACE_ENFORCEMENT_MODE` | `AwaitRaceConfig.mode_env_var` |
+| `CACHE_ENFORCEMENT_MODE` | `THREETEARS_CACHE_ENFORCEMENT_MODE` | `CacheEnforcementConfig.mode_env_var` |
+| `CODEBASE_CONVENTIONS_ENFORCEMENT_MODE` | `THREETEARS_CODEBASE_CONVENTIONS_ENFORCEMENT_MODE` | `CodebaseConventionsConfig.mode_env_var` |
+| `COERCE_ENFORCEMENT_MODE` | `THREETEARS_COERCE_ENFORCEMENT_MODE` | `CoerceCoverageConfig.mode_env_var` |
+| `DEPENDENCY_ALIGNMENT_ENFORCEMENT_MODE` | `THREETEARS_DEPENDENCY_ALIGNMENT_ENFORCEMENT_MODE` | `DependencyAlignmentConfig.mode_env_var` |
+| `DICT_STATE_ENFORCEMENT_MODE` | `THREETEARS_DICT_STATE_ENFORCEMENT_MODE` | `DictStateConfig.mode_env_var` |
+| `FAKE_PARITY_ENFORCEMENT_MODE` | `THREETEARS_FAKE_PARITY_ENFORCEMENT_MODE` | `FakeParityConfig.mode_env_var` |
+| `GREP_Q_PIPEFAIL_ENFORCEMENT_MODE` | `THREETEARS_GREP_Q_PIPEFAIL_ENFORCEMENT_MODE` | `GrepQPipefailConfig.mode_env_var` |
+| `INVALIDATION_LISTENER_ENFORCEMENT_MODE` | `THREETEARS_INVALIDATION_LISTENER_ENFORCEMENT_MODE` | `InvalidationListenerConfig.mode_env_var` |
+| `JWT_ALG_PINNING_ENFORCEMENT_MODE` | `THREETEARS_JWT_ALG_PINNING_ENFORCEMENT_MODE` | `JwtAlgPinningConfig.mode_env_var` |
+| `LOGGER_COVERAGE_ENFORCEMENT_MODE` | `THREETEARS_LOGGER_COVERAGE_ENFORCEMENT_MODE` | `LoggerCoverageConfig.mode_env_var` |
+| `NATS_ENFORCEMENT_MODE` | `THREETEARS_NATS_ENFORCEMENT_MODE` | `NatsWrapperConfig.mode_env_var`, nats' own wrapper gate |
+| `NO_SILENT_SWALLOW_MODE` | `THREETEARS_NO_SILENT_SWALLOW_MODE` | `NoSilentSwallowConfig.mode_env_var` |
+| `STDLIB_LOGGING_ENFORCEMENT_MODE` | `THREETEARS_STDLIB_LOGGING_ENFORCEMENT_MODE` | `NoStdlibLoggingConfig.mode_env_var` |
+| `PRINT_LOG_LINES_ENFORCEMENT_MODE` | `THREETEARS_PRINT_LOG_LINES_ENFORCEMENT_MODE` | `PrintLogLinesConfig.mode_env_var` |
+| `SINGLE_RETURN_ENFORCEMENT_MODE` | `THREETEARS_SINGLE_RETURN_ENFORCEMENT_MODE` | `SingleReturnConfig.mode_env_var` |
+| `UNDERSCORE_AUDIT_MODE` | `THREETEARS_UNDERSCORE_AUDIT_MODE` | `UnderscoreAccessConfig.mode_env_var` |
+| `RECORD` | `THREETEARS_EVALS_RECORD` | `threetears.evals.providers.Model`, `threetears.evals.quick.tools.RECORD_ENV` |
+| `<VARIABLE>_FALLBACKS` | `THREETEARS_EVALS_<VARIABLE>_FALLBACKS` | `threetears.evals.providers.wire.fallback_key_variables` |
+| `DELIVER_PRESIGN_TTL_SECONDS` | `THREETEARS_DELIVER_PRESIGN_TTL_SECONDS` | `threetears.agent.tools.deliver` |
+| `REPORT_PRESIGN_TTL_SECONDS` | `THREETEARS_REPORT_PRESIGN_TTL_SECONDS` | `threetears.agent.tools.report` |
+| `DELIVER_TIMEOUT_SECONDS` | `THREETEARS_DELIVER_TIMEOUT_SECONDS` | `threetears.agent.tools.config.get_deliver_timeout` |
+| `REPORT_TIMEOUT_SECONDS` | `THREETEARS_REPORT_TIMEOUT_SECONDS` | `threetears.agent.tools.config.get_report_timeout` |
+| `MCP_ADMIN_USER_ID` | `THREETEARS_MCP_ADMIN_USER_ID` | `threetears.mcp.EnvVarIdentityProvider(user_id_env_var=)` default |
+| `MCP_E2E_URL` | `THREETEARS_MCP_E2E_URL` | `threetears.mcp.PlatformHttpClient.from_env(url_env_var=)` default |
+| `MCP_ADMIN_EMAIL` | `THREETEARS_MCP_ADMIN_EMAIL` | `PlatformHttpClient.from_env(email_env_var=)` default |
+| `MCP_ADMIN_PASSWORD` | `THREETEARS_MCP_ADMIN_PASSWORD` | `PlatformHttpClient.from_env(password_env_var=)` default |
+| `NATS_CONF` | `THREETEARS_NATS_CONF` | the NATS test container `threetears.core.testing.fixtures` starts |
+| `RESTORED_DATABASE_URL` | `THREETEARS_BACKUP_RESTORED_DATABASE_URL` | `threetears.backup.verify.make_subprocess_hook(dsn_env=)` default: the variable a post-restore hook reads the restored dsn from |
+| `HITL_MAX_SLOTS`, `HITL_SESSION_TTL_SECONDS`, `HITL_REAPER_INTERVAL_SECONDS` | `THREETEARS_SCRAPE_SIDECAR_HITL_MAX_SLOTS`, `..._HITL_SESSION_TTL_SECONDS`, `..._HITL_REAPER_INTERVAL_SECONDS` | the scrape sidecar image (`packages/scrape/sidecar/hitl.py`) |
+| `DISPLAY_NUM`, `SCREEN_GEOM`, `PORT`, `BIND_HOST` | `THREETEARS_SCRAPE_SIDECAR_DISPLAY_NUM`, `..._SCREEN_GEOM`, `..._PORT`, `..._BIND_HOST` | the sidecar's `entrypoint.sh`, `hitl.py` and `main.py`, its Dockerfile `ENV` and compose file |
+| `CHROMIUM_PATH`, `EGRESS_PROXY`, `EGRESS_NAME`, `UI_SCALE` | `THREETEARS_SCRAPE_SIDECAR_CHROMIUM_PATH`, `..._EGRESS_PROXY`, `..._EGRESS_NAME`, `..._UI_SCALE` | the sidecar's `main.py` and `openbox-autostart` |
+
+This repository's own test gates move the same way: `PARTITION_ENFORCEMENT_MODE`, `JSONB_ENFORCEMENT_MODE`,
+`L2_SCOPE_WIRING_ENFORCEMENT_MODE`, `EAGER_BUCKET_OPEN_ENFORCEMENT_MODE`, `KV_OPEN_ENFORCEMENT_MODE`,
+`KV_GRANT_ENFORCEMENT_MODE`, `L2_SCOPE_ENFORCEMENT_MODE` and `REUSE_ENFORCEMENT_MODE` each gain the `THREETEARS_`
+prefix; `RECORD_KEYED_GOLDEN` is `THREETEARS_RECORD_KEYED_GOLDEN`, `HOT_PATH_ORACLE_REGEN` is
+`THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN`, `SCRAPE_SIDECAR_IMAGE` is `THREETEARS_SCRAPE_SIDECAR_IMAGE`, and the
+search smoke test's `SEARXNG_BASE_URL`, `SEARXNG_ALLOW_PRIVATE` and `SEARXNG_REQUIRE_RESULTS` are
+`THREETEARS_LIVE_SEARXNG_BASE_URL`, `THREETEARS_LIVE_SEARXNG_ALLOW_PRIVATE` and
+`THREETEARS_LIVE_SEARXNG_REQUIRE_RESULTS`. `scripts/test.sh` keeps a run local while `THREETEARS_EVALS_RECORD` is
+set, where it watched `RECORD`, and now also while a `THREETEARS_LIVE_SEARXNG_*` variable is set, which its
+`THREETEARS_LIVE_*` gate already matches: the SearXNG smoke test runs where its instance is, never skips on the pool.
+`tests/enforcement/test_settings_are_threetears_named.py` fails on any read of a variable that is not `THREETEARS_...`
+or one of its listed third-party names (`ANTHROPIC_API_KEY`, `PATH`, the Claude CLI's `CLAUDE_CODE_*`, and the rest,
+each with why). It walks every python file in the repository (the packages, the scrape sidecar, `scripts`, `docker`,
+`docs`, the examples), leaving out only directories whose name starts with `.`, so a new tree is walked by default; it
+does not read shell scripts, Dockerfiles, compose files or CI YAML, and a module's helper handed the environment only
+by a call in another module is not seen as reading it. A planted source holding each read shape it claims is flagged,
+and its `THREETEARS_` twin passes.
+
+**Added:** `BackupConfig.from_env` takes the passphrase as a secret reference too: `THREETEARS_BACKUP_PASSPHRASE_REF`
+(`k8s://backup/passphrase`, or any scheme `threetears.core.security.secret_refs.resolve_secret` resolves), beside the
+raw `THREETEARS_BACKUP_PASSPHRASE`. Both set raises `ValueError`, and so does a reference that does not resolve. The
+reference is resolved once, when `from_env` builds the config, which then holds the passphrase in a `SecretStr`; a
+`k8s://` one reads the mount under `THREETEARS_DATASOURCE_SECRETS_DIR` (`/var/run/secrets/3tears` by default). The
+passphrase is never in a message or a log line, and neither is a `_REF` value that does not parse as a reference (it
+may be the passphrase, pasted into the wrong variable): it is described by its length and form. The dump and restore
+tools inherit the process environment when the engine is given no `env`, so a raw passphrase there reaches each of
+them; a `k8s://` reference keeps it out (an `env://NAME` one only moves it to `NAME`).
+
+**Fixed:** `k8s://` secret references read the file's exact bytes, decoded as UTF-8
+(`threetears.core.security.secret_refs`). Text mode's universal newlines turned a `\r\n` or a lone `\r` into `\n`,
+so one secret resolved to two values by scheme, and a backup made with a passphrase holding `\r` would not decrypt
+under `THREETEARS_BACKUP_PASSPHRASE_REF=k8s://...`. A file that is not UTF-8 now raises `SecretResolutionError`
+naming the reference, where it raised `UnicodeDecodeError` quoting a byte of the secret. The two other credential
+files 3tears reads move off text mode the same way: the numbers caller token (`file://`) and the MCP channel's app
+key file (`threetears.mcp.channel.read_key`, which used the locale's encoding).
+
+**Fixed:** a `secret_refs` refusal never quotes a string that has not parsed as a usable reference. `parse_ref`,
+`validate_ref` and `resolve_secret` quoted the whole string when it did not parse, named an unknown scheme or held a
+malformed `env://` name, in the `SecretResolutionError` and in its WARNING line, so a secret pasted where its reference
+belongs was printed and logged. Such a string is now described by its length, whether it holds `://`, and its scheme
+when one parses; a parsed reference with a known scheme is still named. The `datasources` connection configs,
+`DatasourceConfig` and `ExportConfig` set pydantic's `hide_input_in_errors`, since their `ValidationError` printed a
+refused `*_ref` field's input whole.
+
+**Consumers:** a deployment, CI job or script that sets an old name sets the new one instead; the old one is now
+ignored. A post-restore hook built with `make_subprocess_hook`'s default reads `THREETEARS_BACKUP_RESTORED_DATABASE_URL`
+(the child is handed only the new name). A deployment of the scrape sidecar image built from this release sets its
+`THREETEARS_SCRAPE_SIDECAR_*` names; an image built before reads the old ones. Searched, each at its head on
+2026-12-23: `14-eng-ai-bot`, `14-eng-ai-bot-agents`, `metallm` (`origin/develop`), `discodon`, `samhla`, `scriob` and
+`faidh`. Not searched, for want of a checkout here: `14-eng-ai-bot-agent-admin` and `14-eng-ai-bot-agent-reports`;
+each should be searched for the old names in the table above, for `monkeypatch.setenv`/`delenv` of a gate mode, and
+for a `mode_env_var=` or `*_env_var=` argument passing an old name. What each searched consumer holds:
+
+- `14-eng-ai-bot`: `src/aibots/hub/app.py:3545` builds `EnvVarIdentityProvider()` with the default, so the hub's
+  admin user id is now read from `THREETEARS_MCP_ADMIN_USER_ID`, where it was `MCP_ADMIN_USER_ID`; no file in the
+  repository sets either, so the deployment that sets it renames it. `CLAUDE.md:273` (`UNDERSCORE_AUDIT_MODE=report`),
+  `docs/guides/cache-primitives.md:18` (`CACHE_ENFORCEMENT_MODE`) and `docs/guides/fake-protocol-parity.md:15`
+  (`FAKE_PARITY_ENFORCEMENT_MODE`) name old names. Its migration gate names its own variable
+  (`FOURTEENAIBOTS_MIGRATION_ENFORCEMENT_MODE`) and is unaffected.
+- `14-eng-ai-bot-agents`: `tests/enforcement/test_migration_yugabyte_safety.py:41` passes
+  `mode_env_var="MIGRATION_ENFORCEMENT_MODE"` (and its docstring, line 10, names it). It keeps working, since the name
+  is passed, but it is 3tears' old name: pass the consumer's own name or drop the argument for
+  `THREETEARS_MIGRATION_ENFORCEMENT_MODE`.
+- `metallm` (`origin/develop`): every `PlatformHttpClient.from_env` call passes its own `METALLM_*` names, and
+  `scripts/metallm-mcp-server.py:172` passes `principal_id=`, so nothing it runs changes. Two comments describe the
+  old defaults as `MCP_*`: `api/tests/enforcement/test_from_env_uses_metallm_names.py:3` and
+  `scripts/metallm-mcp-server.py:158`.
+- `discodon`: `pyproject.toml:200`, a comment, names `<VARIABLE>_FALLBACKS`; its evals clients pass `api_key=`, so no
+  fallback list is read.
+- `samhla`: none of the old names.
+- `scriob`: `server/tests/enforcement/test_await_race.py:59` and `engine/tests/enforcement/test_await_race.py:57` call
+  `monkeypatch.delenv("AWAIT_RACE_ENFORCEMENT_MODE")`, and `server/tests/enforcement/test_dict_state_detection.py:77`
+  `monkeypatch.delenv("DICT_STATE_ENFORCEMENT_MODE")`. The configs no longer read those names, so these positive
+  controls no longer clear the mode: with `THREETEARS_AWAIT_RACE_ENFORCEMENT_MODE=report` set they fail with no clue
+  why. Each clears the `THREETEARS_` name instead.
+- `faidh`: `tests/enforcement/test_cache_primitive_usage.py:41` passes `mode_env_var="CACHE_ENFORCEMENT_MODE"`, which
+  still works since the name is passed; pass its own name or drop the argument. `docker-compose.dev.yaml:131-134` sets
+  the sidecar's `SCREEN_GEOM`, `PORT`, `BIND_HOST` and `EGRESS_PROXY` for the pinned image `nodriver-sidecar:v0.48.0`;
+  on moving to an image built from this release they become `THREETEARS_SCRAPE_SIDECAR_*`, with the comments at
+  lines 120 and 123 and the assertions that read them (`tests/unit/test_dev_outbound_proxy.py:268`,
+  `tests/unit/test_dev_stack_services.py:105`).
+
 ## v0.100.1 -- 2026-12-20
 
 ### core: a recreate's key work runs on a thread

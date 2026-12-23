@@ -569,7 +569,7 @@ compliance). A live tier per provider, env-gated: SearXNG against a
 self-hosted instance (which settled SR-A4's score-semantics assumption on
 2026-08-12), Tavily behind explicit credentials. The SearXNG live test
 tolerates zero results, because zero results is a success (SR-J2) -- so it
-takes `SEARXNG_REQUIRE_RESULTS=1` to make an empty run fail, without which
+takes `THREETEARS_LIVE_SEARXNG_REQUIRE_RESULTS=1` to make an empty run fail, without which
 every per-candidate assertion sits in a loop that ran zero times.
 
 ---
@@ -1258,7 +1258,7 @@ are; SR-A4's SearXNG score semantics confirmed against a live instance
 (**done 2026-08-12** -- the formula, its four consequences and the one residue
 are recorded at SR-A4 in the requirements doc; discharging the last of it wants
 an instance whose engines are not rate-limited, run with
-`SEARXNG_REQUIRE_RESULTS=1`); requirements doc's §13 updated with any vetoes
+`THREETEARS_LIVE_SEARXNG_REQUIRE_RESULTS=1`); requirements doc's §13 updated with any vetoes
 taken during build. *Rider
 2026-08-11:* a release overtook this gate (below), so Gate B now gates the
 **next** release -- the one carrying Phase 2-3 -- not the leaf's first

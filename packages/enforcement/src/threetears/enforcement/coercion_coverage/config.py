@@ -40,7 +40,7 @@ class CoerceCoverageConfig:
     :ivar exemptions_path: path to ``_coercion_coverage_exemptions.txt``;
         ``None`` means "no exemptions file" (used by tests).
     :ivar mode_env_var: environment variable controlling strict vs
-        report mode. defaults to ``COERCE_ENFORCEMENT_MODE``.
+        report mode. defaults to ``THREETEARS_COERCE_ENFORCEMENT_MODE``.
     :ivar base_class_suffixes: a class is considered Tool-ish when any
         base name (last textual segment) ends with one of these
         suffixes. defaults to ``{"Tool"}`` matching the canonical
@@ -50,7 +50,7 @@ class CoerceCoverageConfig:
     repo_root: Path
     src_roots: tuple[Path, ...] | None = None
     exemptions_path: Path | None = None
-    mode_env_var: str = "COERCE_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_COERCE_ENFORCEMENT_MODE"
     base_class_suffixes: frozenset[str] = field(
         default_factory=lambda: _DEFAULT_BASE_CLASS_SUFFIXES,
     )

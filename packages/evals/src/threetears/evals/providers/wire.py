@@ -112,7 +112,7 @@ _VARIABLE_NAME: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def fallback_key_variables(variable: str) -> tuple[str, ...]:
-    """The variables ``<variable>_FALLBACKS`` names, in order: the keys tried after ``variable``'s when one's credit is
+    """The variables ``THREETEARS_EVALS_<variable>_FALLBACKS`` names, in order: the keys tried after ``variable``'s when one's credit is
     spent. The one reading of that list, for the client and for a script that checks it before launch.
 
     The list is a comma list of other variables' names, blank entries skipped; unset, it is empty.
@@ -123,7 +123,7 @@ def fallback_key_variables(variable: str) -> tuple[str, ...]:
         or an entry the environment does not set. Each refusal names entries by their position alone: an operator who
         pastes a spare key in place of its variable's name must never see it printed, whatever the key looks like.
     """
-    listed = f"{variable}_FALLBACKS"
+    listed = f"THREETEARS_EVALS_{variable}_FALLBACKS"
     names = tuple(name.strip() for name in os.environ.get(listed, "").split(",") if name.strip())
     if malformed := [str(place) for place, name in enumerate(names, start=1) if not _VARIABLE_NAME.fullmatch(name)]:
         which = f"entry {malformed[0]} is" if len(malformed) == 1 else f"entries {', '.join(malformed)} are"

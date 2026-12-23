@@ -4,7 +4,7 @@ The pure half of the keyed helpers (their vocabulary, and the builders writing a
 dependency-free interfaces package; core keeps the runners. The move changed no statement: each case below runs a
 helper on a recording reader, and the text and binds it sent (each bind by its ``repr``, so a type change shows)
 are compared with ``keyed_statements.golden.json``, recorded from the helpers as they were before the move
-(``RECORD_KEYED_GOLDEN=1`` writes it again; never to make a failing case pass).
+(``THREETEARS_RECORD_KEYED_GOLDEN=1`` writes it again; never to make a failing case pass).
 """
 
 from __future__ import annotations
@@ -396,7 +396,7 @@ def _recorded() -> dict[str, list[list[str]]]:
 async def test_a_helper_sends_the_statements_it_sent_before_the_move(name: str) -> None:
     """Flips if moving a builder changed one character of a statement, or the value or type of one bind."""
     sent = await _CASES[name]()
-    if os.environ.get("RECORD_KEYED_GOLDEN") == "1":
+    if os.environ.get("THREETEARS_RECORD_KEYED_GOLDEN") == "1":
         golden = _recorded()
         golden[name] = sent
         _GOLDEN.write_text(json.dumps(golden, indent=1, sort_keys=True) + "\n", encoding="utf-8")
