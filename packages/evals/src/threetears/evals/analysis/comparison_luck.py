@@ -29,7 +29,6 @@ __all__ = [
     "cost_observations",
     "luck_over_rigs",
     "luck_read",
-    "paired_luck",
 ]
 
 #: How many trials each per-case value averages, the control's and the arm's; None where not recorded.
@@ -62,7 +61,7 @@ def _every_trial(floors: Sequence[FloorContrast]) -> Observations:
 
 def cost_observations(aspect: AnalysisContextBundle, control: str, arm: str) -> list[Observations]:
     """How many replies each per-case cost of two arms averages: what the luck of their cost, and of any part of it, is
-    read over (:func:`paired_luck`).
+    read over (:func:`luck_over_rigs`).
 
     With a control they are its cost contrast's, held whether or not the question asks about cost; with none, the arms'
     own cells'.
@@ -119,30 +118,21 @@ def _withheld(observations: Observations) -> bool:
     return observations is not None and luck_misled(*observations)
 
 
-def paired_luck(sample: tuple[Sequence[float], Sequence[float]], observations: Observations) -> float | None:
-    """How often luck alone would give a paired gap, exactly where :func:`luck_read` states it: for a gap whose other
-    figures nobody prints.
-
-    :param sample: The control's and the arm's per-case values, aligned.
-    :param observations: How many trials each value averages; None where not recorded, which withholds nothing.
-    :return: The luck; None for no case, and where it is withheld.
-    """
-    return None if _withheld(observations) else luck_p(*sample, paired=True)
-
-
 def luck_over_rigs(
     sample: tuple[Sequence[float], Sequence[float]], observations: Sequence[Observations]
 ) -> float | None:
-    """A paired gap's luck (:func:`paired_luck`) where its values were read under several rigs: withheld where any rig
-    would withhold it, since the values average every rig's trials together.
+    """How often luck alone would give a paired gap, exactly where :func:`luck_read` states it, for a gap whose other
+    figures nobody prints. Its values may have been read under several rigs: it is withheld where any rig would
+    withhold it, since the values average every rig's trials together.
 
     :param sample: The control's and the arm's per-case values, aligned.
     :param observations: How many trials each value averages, one entry per rig; empty where not recorded, which
         withholds nothing.
     :return: The luck; None for no case, and where it is withheld under any rig.
     """
-    lucks = [paired_luck(sample, counts) for counts in observations or [None]]
-    return None if None in lucks else lucks[0]
+    if any(_withheld(counts) for counts in observations):
+        return None
+    return luck_p(*sample, paired=True)
 
 
 def luck_read(sample: tuple[Sequence[float], Sequence[float]] | None, observations: Observations) -> dict[str, Any]:
