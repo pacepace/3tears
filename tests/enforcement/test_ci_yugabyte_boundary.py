@@ -86,8 +86,10 @@ def test_a_merge_into_develop_or_main_runs_both_suites_on_the_pool() -> None:
     """``yugabyte-on-merge.yml``: a push to develop or main alone, over the pushed commit.
 
     Fails if it gains another trigger (a ``pull_request`` one among them) or branch, checks out anything but the
-    pushed commit with its history, drops or reorders a suite, hands the key to another event, lets two merges
-    into one branch each keep a run, or runs a suite for a merge the shared classifier calls documentation only.
+    pushed commit with its history, drops or reorders a suite, hands the key to another event, lets two code
+    merges into one branch each keep a run, runs a suite for a merge the shared classifier calls documentation only,
+    or lets such a merge into the suites' concurrency group, where it would cancel the run of the code merge before it
+    and run nothing in its place.
 
     :return: nothing
     :rtype: None
@@ -98,26 +100,36 @@ def test_a_merge_into_develop_or_main_runs_both_suites_on_the_pool() -> None:
     assert triggers is not None, "yugabyte-on-merge.yml declares no trigger"
     assert set(triggers) == {"push"}, triggers
     assert triggers["push"] == {"branches": ["develop", "main"]}
-    assert workflow["concurrency"] == {
-        "group": "yugabyte-on-merge-${{ github.ref }}",
+    assert "concurrency" not in workflow, "the group is the suite job's: a skipped merge must not be in it"
+    assert set(workflow["jobs"]) == {"scope", "yugabyte"}
+    # a merge that changed only documentation skips both suites, by the classifier every ci.yml job uses, fed the
+    # branch's head before the push (tests/enforcement/test_ci_doc_only_skip.py runs the script itself)
+    scope = workflow["jobs"]["scope"]
+    assert "concurrency" not in scope and "if" not in scope
+    assert scope["outputs"] == {"needed": "${{ steps.scope.outputs.needed }}"}
+    (decides,) = [step for step in scope["steps"] if step.get("id") == "scope"]
+    assert str(decides["run"]).strip() == "./scripts/ci-scope.sh"
+    assert decides["env"] == {"EVENT_NAME": "merge", "BASE_SHA": "${{ github.event.before }}"}
+    (diffed,) = [step for step in scope["steps"] if str(step.get("uses", "")).startswith("actions/checkout@")]
+    assert diffed["with"]["fetch-depth"] == 0, "the classifier diffs against the head before the push"
+    job = workflow["jobs"]["yugabyte"]
+    assert job["needs"] in ("scope", ["scope"])
+    assert job["if"] == "needs.scope.outputs.needed == 'true' && vars.TESTAMENT_CI != 'off'", (
+        "TESTAMENT_CI=off keeps every CI run off the pool, and a documentation-only merge runs nothing"
+    )
+    # only merges that run the suites share a group: one that skips would cancel the run before it and replace it
+    # with nothing
+    assert job["concurrency"] == {
+        "group": "yugabyte-on-merge-${{ github.ref }}-${{ needs.scope.outputs.needed }}",
         "cancel-in-progress": True,
     }
-    (job,) = workflow["jobs"].values()
-    assert job["if"] == "vars.TESTAMENT_CI != 'off'", "TESTAMENT_CI=off keeps every CI run off the pool"
     checkouts = [step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/checkout@")]
     assert len(checkouts) == 1 and "ref" not in checkouts[0]["with"], "a push checks out the pushed commit"
     assert checkouts[0]["with"]["fetch-depth"] == 0
     suite, timing = _suite_steps(job)
     assert suite["env"]["TESTAMENT_KEY"] == "${{ github.event_name == 'push' && secrets.TESTAMENT_KEY || '' }}"
     assert suite["env"]["TESTAMENT_BRANCH"] == "${{ github.ref_name }}"
-    # a merge that changed only documentation skips both, by the classifier every ci.yml job uses, fed the branch's
-    # head before the push (tests/enforcement/test_ci_doc_only_skip.py runs the script itself)
-    (scope,) = [step for step in job["steps"] if step.get("id") == "scope"]
-    assert str(scope["run"]).strip() == "./scripts/ci-scope.sh"
-    assert scope["env"] == {"EVENT_NAME": "merge", "BASE_SHA": "${{ github.event.before }}"}
-    assert job["steps"].index(scope) < job["steps"].index(suite)
-    assert suite.get("if") == "steps.scope.outputs.needed == 'true'"
-    assert timing.get("if") == "!cancelled() && steps.scope.outputs.needed == 'true'"
+    assert "if" not in suite and timing.get("if") == "!cancelled()"
 
 
 def test_the_yugabyte_job_is_never_part_of_checks_verdict() -> None:
