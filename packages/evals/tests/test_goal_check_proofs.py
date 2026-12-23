@@ -48,6 +48,14 @@ from packages.evals.tests.fixtures.toyhost.run import EVERY_FIELD_EMITTED, RUN_M
 from packages.evals.tests.off_loop import off_loop
 
 
+def _world_frozen_from(template: Any) -> dict[str, Any]:
+    """The world a launch of ``template`` freezes on its run, as ``run_launch`` writes it."""
+    return {
+        "resolved_world_seed": dict(template.world_seed.namespaces),
+        "resolved_ambient_perturbation_turns": list(template.world_seed.ambient_perturbation_turns),
+    }
+
+
 def _uncontrolled() -> Any:
     """The toy template as one saved straight to the store would be: its checks, no controls."""
     return toyhost_template().model_copy(update={"goal_check_controls": None})
@@ -389,6 +397,50 @@ class TestACheckTheCurrentGrammarRefusesIsExcludedAndNamed:
         self, refused: dict[str, str] | None
     ) -> None:
         template = toyhost_template()
-        run = make_eval_run(template_digest=measured_template_digest(template), refused_goal_checks=refused)
+        run = make_eval_run(
+            template_digest=measured_template_digest(template),
+            refused_goal_checks=refused,
+            **_world_frozen_from(template),
+        )
         assert not template_edited_since(template, run)
         assert template_edited_since(template.model_copy(update={"goal_state_checks": []}), run)
+
+    def test_a_world_the_host_filled_in_as_it_launched_is_no_edit_of_the_stored_template(self) -> None:
+        """A host may hand the launch its template with the world's defaults filled in, which the stored template
+        never states; the run freezes that world. Flips if such a run's template reads as edited when nobody edited
+        it (every re-judge of the run is then refused), or if an edit to what its judge reads stops being one."""
+        stored = toyhost_template()
+        filled = stored.model_copy(
+            update={
+                "world_seed": stored.world_seed.model_copy(
+                    update={"namespaces": {**stored.world_seed.namespaces, "session": {"turn_number": 1}}}
+                )
+            }
+        )
+        assert measured_template_digest(filled) != measured_template_digest(stored)
+        run = make_eval_run(template_digest=measured_template_digest(filled), **_world_frozen_from(filled))
+
+        assert not template_edited_since(stored, run)
+        assert template_edited_since(stored.model_copy(update={"intent": "Another question."}), run)
+
+    def test_the_world_is_read_off_the_run_so_a_seed_edited_since_is_no_edit_to_what_its_judge_read(self) -> None:
+        """The run holds the world it launched in, and no reader of this question seeds a candidate. Flips if a later
+        edit of the stored seed alone refuses a re-judge of transcripts that seed never touched."""
+        template = toyhost_template()
+        run = make_eval_run(template_digest=measured_template_digest(template), **_world_frozen_from(template))
+        reseeded = template.model_copy(
+            update={"world_seed": template.world_seed.model_copy(update={"namespaces": {"console": {"other": 1}}})}
+        )
+        assert measured_template_digest(reseeded) != measured_template_digest(template)
+        assert not template_edited_since(reseeded, run)
+
+    def test_the_turns_the_world_is_disturbed_before_are_the_run_s_too(self) -> None:
+        """Flips if only the seeded state is read off the run and the perturbation turns off the template, so a host
+        that fills those in as it launches is refused its re-judge."""
+        stored = toyhost_template()
+        filled = stored.model_copy(
+            update={"world_seed": stored.world_seed.model_copy(update={"ambient_perturbation_turns": [2]})}
+        )
+        assert measured_template_digest(filled) != measured_template_digest(stored)
+        run = make_eval_run(template_digest=measured_template_digest(filled), **_world_frozen_from(filled))
+        assert not template_edited_since(stored, run)
