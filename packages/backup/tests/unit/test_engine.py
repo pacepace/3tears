@@ -204,3 +204,110 @@ async def test_two_backups_in_one_millisecond_are_two_objects(tmp_path: Path, mo
     assert first.key != second.key
     assert len(await engine.list_backups()) == 2
     assert (await engine.list_backups())[0].created_at == when, "the stamp still leads the key"
+
+
+class _RecordingStore(FilesystemObjectStore):
+    """a real filesystem store that records every key it is asked to delete."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.deleted: list[str] = []
+
+    async def delete(self, key: str) -> None:
+        self.deleted.append(key)
+        await super().delete(key)
+
+
+def _recording_engine(tmp_path: Path, **cfg: object) -> tuple[BackupEngine, _RecordingStore]:
+    store = _RecordingStore(tmp_path)
+    return BackupEngine(_config(**cfg), store, FakePlainDriver(), env={"scrypt": "fast"}), store
+
+
+@pytest.mark.asyncio
+async def test_plan_retention_eligible_none_is_the_unchanged_plan(tmp_path: Path) -> None:
+    engine = _engine(tmp_path, FakePlainDriver(), retention_daily=1, retention_weekly=1, retention_monthly=1)
+    for day in (6, 7, 8):
+        await engine.create_backup("dsn", when=datetime(2026, 7, day, tzinfo=UTC))
+
+    assert await engine.plan_retention(eligible=None) == await engine.plan_retention()
+    assert (await engine.plan_retention()).not_judged == ()
+
+
+@pytest.mark.asyncio
+async def test_apply_retention_keeps_the_verified_backup_after_failed_nights(tmp_path: Path) -> None:
+    """Failed nights newer than the last verified backup must not push it out, nor be pruned themselves."""
+    engine, store = _recording_engine(
+        tmp_path, allow_delete=True, retention_daily=2, retention_weekly=1, retention_monthly=1
+    )
+    older_verified = await engine.create_backup("dsn", when=datetime(2026, 7, 1, tzinfo=UTC))
+    verified = await engine.create_backup("dsn", when=datetime(2026, 7, 2, tzinfo=UTC))
+    failed = [await engine.create_backup("dsn", when=datetime(2026, 7, day, tzinfo=UTC)) for day in (3, 4, 5)]
+
+    decision = await engine.apply_retention(eligible=[older_verified.key, verified.key])
+
+    assert {r.key for r in decision.keep} == {older_verified.key, verified.key}
+    assert decision.delete == ()
+    assert {r.key for r in decision.not_judged} == {r.key for r in failed}
+    assert store.deleted == [], "retention deleted nothing: every verified backup is kept, no failed one is judged"
+    surviving = {r.key for r in await engine.list_backups()}
+    assert surviving == {older_verified.key, verified.key} | {r.key for r in failed}
+
+
+@pytest.mark.asyncio
+async def test_apply_retention_deletes_only_judged_backups_outside_the_policy(tmp_path: Path) -> None:
+    engine, store = _recording_engine(
+        tmp_path, allow_delete=True, retention_daily=1, retention_weekly=1, retention_monthly=1
+    )
+    stale_verified = await engine.create_backup("dsn", when=datetime(2026, 7, 6, tzinfo=UTC))
+    stale_failed = await engine.create_backup("dsn", when=datetime(2026, 7, 7, tzinfo=UTC))
+    newest_verified = await engine.create_backup("dsn", when=datetime(2026, 7, 8, tzinfo=UTC))
+    newest_failed = await engine.create_backup("dsn", when=datetime(2026, 7, 9, tzinfo=UTC))
+
+    decision = await engine.apply_retention(eligible={stale_verified.key, newest_verified.key})
+
+    assert [r.key for r in decision.delete] == [stale_verified.key]
+    assert store.deleted == [stale_verified.key], "the store was asked to delete the judged one alone"
+    surviving = {r.key for r in await engine.list_backups()}
+    assert surviving == {newest_verified.key, stale_failed.key, newest_failed.key}
+
+
+@pytest.mark.asyncio
+async def test_apply_retention_with_empty_eligible_deletes_nothing(tmp_path: Path) -> None:
+    engine, store = _recording_engine(
+        tmp_path, allow_delete=True, retention_daily=1, retention_weekly=1, retention_monthly=1
+    )
+    for day in (6, 7, 8):
+        await engine.create_backup("dsn", when=datetime(2026, 7, day, tzinfo=UTC))
+
+    decision = await engine.apply_retention(eligible=[])
+
+    assert decision.keep == () and decision.delete == ()
+    assert len(decision.not_judged) == 3
+    assert store.deleted == []
+    assert len(await engine.list_backups()) == 3
+
+
+@pytest.mark.asyncio
+async def test_plan_retention_ignores_an_eligible_key_naming_no_backup(tmp_path: Path) -> None:
+    engine = _engine(tmp_path, FakePlainDriver(), retention_daily=1, retention_weekly=1, retention_monthly=1)
+    older = await engine.create_backup("dsn", when=datetime(2026, 7, 7, tzinfo=UTC))
+    newer = await engine.create_backup("dsn", when=datetime(2026, 7, 8, tzinfo=UTC))
+
+    decision = await engine.plan_retention(eligible=[older.key, newer.key, "backups/2026/06/01/gone.enc"])
+
+    assert [r.key for r in decision.keep] == [newer.key]
+    assert [r.key for r in decision.delete] == [older.key]
+    assert decision.not_judged == ()
+
+
+@pytest.mark.asyncio
+async def test_apply_retention_refuses_a_string_eligible_before_deleting(tmp_path: Path) -> None:
+    engine, store = _recording_engine(
+        tmp_path, allow_delete=True, retention_daily=1, retention_weekly=1, retention_monthly=1
+    )
+    await engine.create_backup("dsn", when=datetime(2026, 7, 7, tzinfo=UTC))
+    newer = await engine.create_backup("dsn", when=datetime(2026, 7, 8, tzinfo=UTC))
+
+    with pytest.raises(TypeError, match="not one str"):
+        await engine.apply_retention(eligible=newer.key)
+    assert store.deleted == []
