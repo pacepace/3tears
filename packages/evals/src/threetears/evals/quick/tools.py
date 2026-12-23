@@ -41,11 +41,9 @@ from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from threetears.evals.kernel.cassettes import Recordable, ToolLike, ToolWrap
 from threetears.evals.kernel.host import ApparatusError, ReplayMiss
+from threetears.evals.providers.wire import RECORD_ENV  # re-exported: the recording switch, spelled at its one home
 from threetears.evals.schema import RecordedCall
 from threetears.evals.schema.hashing import canonical_digest
-
-#: The environment variable that asks for a recording to be made again rather than replayed.
-RECORD_ENV = "THREETEARS_EVALS_RECORD"
 
 #: A tool a candidate calls: a function of keyword arguments returning a JSON value, sync or async. The
 #: keyword arguments are what a recording is keyed by, so a call is made with keywords only.
@@ -151,7 +149,7 @@ class ToolRecording:
             except (ValueError, KeyError, TypeError) as unreadable:
                 raise ToolRecordingMiss(
                     f"{self.path} line {number} is not a line a tool recording writes ({unreadable}); record it again "
-                    "with THREETEARS_EVALS_RECORD=1"
+                    f"with {RECORD_ENV}=1"
                 ) from unreadable
         self._answers = MappingProxyType(answers)
 
@@ -166,7 +164,7 @@ class ToolRecording:
             raise ToolRecordingMiss(
                 f"{self.path} holds no answer for {tool}({json.dumps(dict(params), sort_keys=True)}) asked "
                 f"{occurrence + 1} time(s) on this case; it changed since it was recorded: record it again with "
-                "THREETEARS_EVALS_RECORD=1"
+                f"{RECORD_ENV}=1"
             ) from None
 
     def keep(self, key: str, occurrence: int, tool: str, params: Mapping[str, Any], answer: Any) -> None:

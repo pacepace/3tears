@@ -51,6 +51,7 @@ from threetears.evals.providers.wire import (
     BASE_URLS,
     FAMILIES,
     KEY_VARIABLES,
+    RECORD_ENV,
     PriceSource,
     Reply,
     TurnRead,
@@ -1200,7 +1201,7 @@ class Model:
             reasoning_effort=asked.reasoning_effort,
             reasoning_max_tokens=asked.reasoning_max_tokens,
         )
-        rerecording = os.environ.get("THREETEARS_EVALS_RECORD") == "1"
+        rerecording = os.environ.get(RECORD_ENV) == "1"
         replaying = self.recording is not None and self.recording.exists() and not rerecording
         self._client: _Live | RecordedCompletions
         self._live: _Live | None = None

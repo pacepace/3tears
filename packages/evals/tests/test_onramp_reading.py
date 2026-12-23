@@ -14,6 +14,8 @@ from typing import Any
 
 import pytest
 
+from threetears.evals.providers.wire import RECORD_ENV
+
 from packages.evals.onramp.campaign import CASES, HELD_OUT, TIERS, TRANSCRIPTS, main, quote, registry, run_record
 from packages.evals.onramp.plan import (
     PLANS,
@@ -246,7 +248,7 @@ def test_a_plan_quotes_but_a_live_run_on_one_not_committed_is_refused_before_any
     said = capsys.readouterr().out
     assert said.count("model: ") == len(plan.tiers) and f"at most ${plan.cap_usd:.2f} in all" in said
     monkeypatch.setenv("THREETEARS_EVALS_ONRAMP_LIVE", "1")
-    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     assert main([*argv, "--cap", f"{plan.cap_usd:.2f}"]) == 2
     assert "is not committed" in capsys.readouterr().err
     assert not (tmp_path / "wheels").exists() and not (tmp_path / "images").exists(), "nothing built"

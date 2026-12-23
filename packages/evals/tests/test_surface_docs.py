@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from threetears.evals.providers.wire import RECORD_ENV
+
 from packages.evals.tests.script_loader import load_script
 
 generator = load_script("generate_surface.py")
@@ -73,7 +75,7 @@ def test_the_agent_file_is_short_true_and_sufficient() -> None:
     flat = " ".join(" ".join(lines).split())
     for needed in (
         "calls nothing and costs nothing",
-        "`THREETEARS_EVALS_RECORD=1` with `OPENROUTER_API_KEY` set records it again",
+        f"`{RECORD_ENV}=1` with `OPENROUTER_API_KEY` set records it again",
         "git sparse-checkout set packages/evals/examples",
         "python -m threetears.evals 1-triage/triage.py",
         "The first line printed is the answer",

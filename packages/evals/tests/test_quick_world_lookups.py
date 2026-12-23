@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from threetears.evals import Eval, World
+from threetears.evals.providers.wire import RECORD_ENV
 from threetears.evals.quick.tools import ToolRecordingMiss
 from packages.evals.tests.unchecked import unchecked
 
@@ -28,7 +29,7 @@ CASES = [{"n": 1}, {"n": 2}, {"n": 3}]
 @pytest.fixture(autouse=True)
 def _replay_unless_told(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every test starts with THREETEARS_EVALS_RECORD unset: a recording that is there is replayed."""
-    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
 
 
 class Dice:
@@ -104,11 +105,11 @@ async def test_record_set_to_one_records_the_file_again_live(tmp_path: Path, mon
     dice = Dice()
     world = World(tools=[dice.roll], recording=tmp_path / "rolls.jsonl")
     first = await Eval(CASES, world(adds_a_roll), [total], k=1).run(store=":memory:")
-    monkeypatch.setenv("THREETEARS_EVALS_RECORD", "1")
+    monkeypatch.setenv(RECORD_ENV, "1")
     again = await Eval(CASES, world(adds_a_roll), [total], k=1).run(store=":memory:")
     assert dice.calls == 6
     assert again.summary.measures[0].mean != first.summary.measures[0].mean
-    monkeypatch.delenv("THREETEARS_EVALS_RECORD")
+    monkeypatch.delenv(RECORD_ENV)
     replay = await Eval(CASES, world(adds_a_roll), [total], k=1).run(store=":memory:")
     assert dice.calls == 6 and replay.summary.measures[0].mean == again.summary.measures[0].mean
 

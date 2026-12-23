@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from threetears.evals import Eval, Model, Result
+from threetears.evals.providers.wire import RECORD_ENV, fallback_list_variable
 
 from .agent import (
     AGENT,
@@ -215,8 +216,8 @@ def live_refusal(environment: Mapping[str, str], cap_usd: float | None) -> str |
         return f"a live run spends money: set {LIVE_ENV}=1 to say it may"
     if cap_usd is None or cap_usd <= 0:
         return "a live run states the most it may spend: pass --cap DOLLARS"
-    if held := [key for key in FALLBACK_KEYS if f"THREETEARS_EVALS_{key}_FALLBACKS" in environment]:
-        named = ", ".join(f"THREETEARS_EVALS_{key}_FALLBACKS" for key in held)
+    if held := [key for key in FALLBACK_KEYS if fallback_list_variable(key) in environment]:
+        named = ", ".join(fallback_list_variable(key) for key in held)
         return f"a live run sends on one key, so its cap bounds what it is billed: unset {named}"
     return None
 
@@ -587,7 +588,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     # A replay serves only calls it holds and refuses any other by name: it never sends one, so it spends nothing.
     # THREETEARS_EVALS_RECORD=1 records the files again, live, so it is no replay.
-    replay = os.environ.get("THREETEARS_EVALS_RECORD") != "1" and all(
+    replay = os.environ.get(RECORD_ENV) != "1" and all(
         (recordings[name] / f"{slug(arm)}.jsonl").is_file() for name in tiers for arm in wheels
     )
     if replay:

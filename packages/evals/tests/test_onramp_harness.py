@@ -25,6 +25,7 @@ import pytest
 from threetears.evals import Eval, Model
 from threetears.evals.negotiation import MAX_RESENDS
 from threetears.evals.providers import Catalogue, DeclinedRetry, ProviderError
+from threetears.evals.providers.wire import RECORD_ENV, fallback_list_variable
 from threetears.evals.run.runner import DEFAULT_CELL_TIMEOUT_S
 from packages.evals.onramp.agent import (
     BILLED_SENDS_AT_MOST,
@@ -569,16 +570,16 @@ def test_a_live_run_is_refused_without_its_switch_and_its_cap() -> None:
     assert live_refusal({"THREETEARS_EVALS_ONRAMP_LIVE": "1"}, 4.5) is None
     # A fallback key would let one call be resent on a second key, past the sends the cap reserves.
     refused = live_refusal(
-        {"THREETEARS_EVALS_ONRAMP_LIVE": "1", "THREETEARS_EVALS_OPENROUTER_API_KEY_FALLBACKS": "X"}, 4.5
+        {"THREETEARS_EVALS_ONRAMP_LIVE": "1", fallback_list_variable("OPENROUTER_API_KEY"): "X"}, 4.5
     )
-    assert refused is not None and "THREETEARS_EVALS_OPENROUTER_API_KEY_FALLBACKS" in refused
+    assert refused is not None and fallback_list_variable("OPENROUTER_API_KEY") in refused
 
 
 def test_a_live_run_refuses_to_start_where_no_trial_container_can_run(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     monkeypatch.setenv("THREETEARS_EVALS_ONRAMP_LIVE", "1")
-    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
     wheel = tmp_path / "never-built.whl"
     assert main(["--arm", f"docs@control={wheel}", "--cap", "4.5", "--workdir", str(tmp_path)]) == 2
@@ -706,11 +707,11 @@ def test_a_run_whose_every_arm_is_recorded_replays_and_needs_no_switch(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     monkeypatch.delenv("THREETEARS_EVALS_ONRAMP_LIVE", raising=False)
-    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     (tmp_path / "docs-control.jsonl").write_text("", encoding="utf-8")
     argv = ["--arm", f"docs@control={tmp_path / 'w.whl'}", "--recordings", str(tmp_path), "--dry-run"]
     assert main(argv) == 0 and "nothing spent" in capsys.readouterr().out
-    monkeypatch.setenv("THREETEARS_EVALS_RECORD", "1")  # records them again, live
+    monkeypatch.setenv(RECORD_ENV, "1")  # records them again, live
     assert main(argv) == 0 and "nothing spent" not in capsys.readouterr().out
     assert main(argv[:-1]) == 2 and "THREETEARS_EVALS_ONRAMP_LIVE=1" in capsys.readouterr().err
 
