@@ -190,6 +190,11 @@ class _NameTranslatingChatAnthropic(NameTranslatingChatMixin, SdkMiddlewareChatA
     #: Make tool calls the model wrote out as text into real ones (see
     #: :mod:`threetears.models.written_tool_calls`). Off unless the caller turns it on.
     recover_written_tool_calls: bool = False
+    #: With ``recover_written_tool_calls``, cut written-call markup that is not promoted (a call to a tool that
+    #: was not bound, markup beside a made call) rather than release it as written. A reply that made no call of
+    #: its own names the cut calls in ``response_metadata["written_calls_dropped"]``
+    #: (:data:`~threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`), prose left or not. Off by default.
+    drop_unpromoted_written_calls: bool = False
 
     def bind_tools(
         self,

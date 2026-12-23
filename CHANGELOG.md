@@ -153,6 +153,84 @@ stamped table's partial key written `col IS NOT NULL AND NOT gone`.
 **Consumers:** register these in place of hand-written copies; a consumer still on the pre-contract schema
 (`held_contract=False`) holds the indexes the contract step drops beside them until it applies the step.
 
+### models: DeepSeek's native tool-call block is a written call
+
+**Added.** `threetears.models.written_tool_calls` reads DeepSeek's native block, `<｜tool▁calls▁begin｜>` holding
+`<｜tool▁call▁begin｜>` calls, in both bodies: V3 `function<｜tool▁sep｜>NAME` then fenced JSON, and V3.1
+`NAME<｜tool▁sep｜>{json}`. Two rows join `WRITTEN_CALL_OPENERS`, so the detector, the stripper, the parser and a
+model's stream hold (`recover_written_tool_calls`) all know it; an unclosed block or call runs to the end. Arguments
+must be a JSON object: a call whose name or arguments cannot be read without guessing is no call, and is still
+stripped (#1644). A host that kept its own DeepSeek parser can delete it.
+
+### models: a model can cut written-call markup it cannot promote
+
+**Added.** `drop_unpromoted_written_calls` (a `create_chat_model` argument and a field on the OpenAI, Anthropic,
+OpenRouter and Claude subscription models, beside `recover_written_tool_calls`): with recovery on, written-call markup
+that is not promoted (a call to a tool that was not bound, or markup echoed beside a call the model made) is cut from
+the stream and from the finished reply, rather than released as written. `promote_written_tool_calls` takes it as
+`drop_unpromoted=`. For a host whose reader must never see call syntax; with it, the host needs no stream filter of
+its own (#1644). Off by default: nothing changes for a consumer that does not set it.
+
+### models, langgraph: a cut written call keeps its paragraph break and still reaches the middleware's reply
+
+**Fixed.** A stream that cut written-call markup lost the blank line around it: `"A.\n<call>\n<call>\nB."` streamed as
+`"A.\nB."` while the finished reply read `"A.\n\nB."`. The stream filter now cuts the held text as
+`strip_written_tool_calls` cuts the whole reply, and holds trailing whitespace back until the text after it comes, so
+the streamed and the finished reply agree, the promoted case included (`"Working it out.\n\n<invoke ...>"` now streams
+`"Working it out."`, not `"Working it out.\n\n"`). Whitespace that goes out with the text after it rides that chunk:
+`"2 <"` then `" 3"` streams `"2"`, `" < 3"`.
+
+**Fixed.** With `drop_unpromoted_written_calls`, a reply that was only a call that cannot run (to a tool that was not
+bound, or a tag cut off) came back empty, so `WrittenToolCallMiddleware` saw no markup and ended the turn on nothing,
+never reaching its corrective rounds or `fallback_text`; a reply with prose before such a call ended on the prose
+alone ("Sure."), promising an action that never came. A reply whose unrunnable calls were cut now carries
+`response_metadata["written_calls_dropped"]` (`threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`), the
+names the cut calls were written under (empty when none could be read), prose left or not, streamed or finished. It
+is not set for markup echoed beside a call the model made, whose call runs. The middleware handles a flagged reply as
+a written call that cannot run: its corrective rounds, then at the cap the reply's prose followed by a blank line and
+`fallback_text` (`fallback_text` alone when no prose is left). An unflagged capped reply still keeps its prose alone.
+
+**Fixed.** `WrittenToolCallMiddleware`'s capped reply reached only the saved thread: it swapped the reply in state
+after the model step, so a live stream carried the model's own tokens alone (`"Reading."`) while the thread saved
+`"Reading.\n\n<fallback_text>"`. The cap now happens in `wrap_model_call`. It hears what the step's own model run
+streamed (a callback handler set for that call alone, reading each chunk's text, so a list-content token from Anthropic
+with tools or the Responses API counts, and keyed by run, so another middleware's model call in the same step does
+not), and what the capped reply adds to that, compared as the stripper reads the stream, runs through the model chain
+as a one-message stand-in model: the mechanism `ToolLoopBudgetMiddleware` uses for its fallback (the stand-in now lives
+in `threetears.langgraph._said_text` and both use it). A reply the model cut is saved as its prose streamed (a leading
+line break or a run of blank lines kept), then the fallback, so the streamed tokens, a stream's end content and the
+saved reply agree. Where the markup itself streamed (no `drop_unpromoted_written_calls`), the fallback streams after
+it. If the stand-in's call fails, the failure is logged by class and status only (never its text), and the capped
+reply is saved unstreamed, as the budget's fallback does. One limit: under LangGraph's `stream_mode="messages"`, which sends a run that
+did not stream as one whole message, a model that never streams shows the capped reply's prose twice; `astream_events`
+shows it once.
+
+**Added.** `threetears.models.written_tool_calls.log_dropped`, beside `log_promoted`: every cut of a written call that
+cannot run, streamed or finished, logs the cut calls' names and count, at WARNING when the reply made no call of its
+own and at INFO for an echo beside one. The finished path's bare INFO line is gone.
+
+**Fixed.** `strip_written_tool_calls` left an opening tag the reply ended inside (`<invoke name="look_u`, before its
+`>`) in place, though `has_written_tool_call` detects it; it now cuts it, so `drop_unpromoted_written_calls` never
+shows one.
+
+**Fixed.** `strip_written_tool_calls` closed up three or more line breaks to one blank line only in LF; a CRLF reply
+kept `"A.\r\n\r\n\r\nB."`. Both now close up the same way, in the run's own line breaks (`"A.\r\n\r\nB."`), streamed
+or finished.
+
+**Fixed.** `strip_written_tool_calls` cut a call from inside a line and left the spaces on both sides:
+`"Reading <call> now."` gave `"Reading  now."` on a finished reply, and, once the stream agreed with the finished
+reply (above), on a streamed one too, where the stream had hidden it. A cut
+inside a line now rejoins with one space (none when neither side had whitespace), and a cut across lines keeps the
+line breaks around it and drops the spaces beside them (`"A. <call>\nB."` gives `"A.\nB."`), in every syntax,
+DeepSeek's native block included.
+
+**Consumer note.** A host with `drop_unpromoted_written_calls` on and `WrittenToolCallMiddleware` in its agent needs
+no change: the corrective rounds and `fallback_text` now come instead of an empty reply or a bare "Sure.", and with
+`max_corrections=0` the turn ends at once on the prose and `fallback_text`. A host that reads the cut reply itself
+checks `WRITTEN_CALLS_DROPPED in message.response_metadata` to tell "the model wrote a call that did not run" from an
+answer. A test that pinned the streamed chunks of a reply with markup sees the blank line before the markup gone and
+trailing whitespace moved to the next chunk; the summed text is unchanged where no markup is cut.
+
 ### models, interfaces, evals: every chat model sends what the model takes, learned from the provider
 
 **Added.** Every chat model `threetears.models` builds over HTTP (Anthropic with an API key, OpenAI and compatible

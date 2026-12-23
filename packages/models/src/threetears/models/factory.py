@@ -221,6 +221,7 @@ def create_chat_model(
     breaker_registry: CircuitBreakerRegistry | None = None,
     extra_callbacks: list[BaseCallbackHandler] | None = None,
     recover_written_tool_calls: bool = False,
+    drop_unpromoted_written_calls: bool = False,
     **provider_kwargs: Any,
 ) -> BaseChatModel:
     """builds a configured ``BaseChatModel`` with instrumentation pre-wired.
@@ -269,6 +270,14 @@ def create_chat_model(
         Claude subscription route included. Off by default: it turns text into an action, which a
         caller opts into (see :mod:`threetears.models.written_tool_calls`)
     :ptype recover_written_tool_calls: bool
+    :param drop_unpromoted_written_calls: with ``recover_written_tool_calls``, cut written-call markup that is
+        not promoted (a call to a tool that was not bound, markup beside a call the model made) from the stream
+        and the finished reply, rather than release it as written. For a host whose reader must never see call
+        syntax. A reply that made no call of its own names the cut calls in
+        ``response_metadata["written_calls_dropped"]``
+        (:data:`~threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`), prose left or not, which
+        ``WrittenToolCallMiddleware`` reads. Off by default
+    :ptype drop_unpromoted_written_calls: bool
     :param provider_kwargs: additional keyword arguments forwarded to the provider factory. On the
         anthropic provider with a Claude subscription token (``sk-ant-oat…``, the Claude CLI route)
         only these are kept, and the rest are dropped (see
@@ -321,7 +330,11 @@ def create_chat_model(
             breaker=breaker,
             breaker_registry=breaker_registry,
             extra_callbacks=extra_callbacks,
-            provider_kwargs={**provider_kwargs, "recover_written_tool_calls": recover_written_tool_calls},
+            provider_kwargs={
+                **provider_kwargs,
+                "recover_written_tool_calls": recover_written_tool_calls,
+                "drop_unpromoted_written_calls": drop_unpromoted_written_calls,
+            },
         )
     # exactly one of the two was given, so with no pool there is a key
     api_key = cast("str", api_key)
@@ -330,7 +343,11 @@ def create_chat_model(
         provider_name=provider_name,
         model_name=model_id,
         api_key=api_key,
-        provider_kwargs={**provider_kwargs, "recover_written_tool_calls": recover_written_tool_calls},
+        provider_kwargs={
+            **provider_kwargs,
+            "recover_written_tool_calls": recover_written_tool_calls,
+            "drop_unpromoted_written_calls": drop_unpromoted_written_calls,
+        },
     )
 
     callbacks = _build_callbacks(
