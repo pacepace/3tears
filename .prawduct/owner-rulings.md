@@ -1214,3 +1214,13 @@ of 223 claims run through the runner, the engine and the stores, which no check 
 
 **2026-12-23 (run through evals/main).** The owner, stepping away: "Please run as far as you can, including merging to
 evals/main and updating the PR to develop, but do not merge to develop."
+
+**2026-12-23 (seven asks, "Yes to all").** Asked seven things in one closing list, the owner: "Yes to all". The asks,
+in the session's wording: (1) merge `evals/luck-final` (1362e1759: certificate 257/257, suite green, review clean) into
+`evals/main`; (2) start the YugabyteDB suite re-measurement (Chunk 05 of `build-plan-test-speed.md`) on the pool, once
+no CI YugabyteDB run is on it; (3) the 48 product claims and the 22 engine claims re-run when runner, engine or store
+files change (Discodon builds the `certify_stats.py` subset option, this session the trigger); (4) a plain replay
+refuses a client at another temperature (#1659); (5) the devcontainer gets `libzstd-dev`; (6) the comment at
+`.testament.toml` lines 446-451, now false, is corrected (that comment only); (7) the merged branches are tidied and
+the two branches the advisories named (`fix/reply-arrow-first-build-unmeasured`, `fix/keyset-postgres-page-plan`) are
+decided by this session. Nothing here grants a merge into develop or main, or a tag.
