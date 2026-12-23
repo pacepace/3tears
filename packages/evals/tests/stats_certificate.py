@@ -18,8 +18,8 @@ Running the certification (:data:`COMMAND`, ``packages/evals/scripts/certify_sta
 :data:`CERTIFICATE`: each claim, its count, its Clopper-Pearson 95% bounds, its seeds, and the digest of the files it
 was certified on (:func:`closure`: every repository file the certification imports, derived from the code). ``test_stats_certificate.py`` fails, naming each stale claim and this command, when any of
 those that compute a reading or state a claim (:data:`COUNTED`) has changed since; and fails on any claim whose count
-does not clear its target. The rest of the closure (the runner, the engine, what they import) is held at a tag, all of
-it, by ``scripts/check-stats-certificate.py``.
+does not clear its target. A tag is held to those same files (owner ruling, 2026-12-23), by
+``scripts/check-stats-certificate.py``, and not to the rest of the closure (the runner, the engine, what they import).
 
 Every shard, restated or through the product, runs on the testament pool as one request
 (``test_certified_simulations.py``, the ``simulation`` suite), each recording its counts as metrics named by the run's
@@ -79,11 +79,11 @@ ENTRY_POINTS = (
 
 _EVALS = "packages/evals/src/threetears/evals/"
 
-#: What makes the certificate stale between tags, with :data:`FOR_A_READER`: the modules that compute a reading a decision
-#: is made on, and those that state the claims and draw what they are counted on. Every other file of the closure is held
-#: at a tag, so a change that could move a count only through one of those (a runner that drops a cell, say) is found
-#: there. Every package module one of these imports is listed here or given its reason to be held at a tag
-#: (``test_stats_certificate.py``), so a new one has to be placed.
+#: What makes the certificate stale, with :data:`FOR_A_READER`: the modules that compute a reading a decision is made on,
+#: and those that state the claims and draw what they are counted on. A tag is held to these, the files that decide the
+#: numbers, and not to every other file of the closure (owner ruling, 2026-12-23), so a change that could move a count
+#: only through one of those (a runner that drops a cell, say) makes nothing stale. Every package module one of these
+#: imports is listed here or given its reason not to be (``test_stats_certificate.py``), so a new one has to be placed.
 DECIDES = (
     # every reading's arithmetic, the bets and the intervals
     _EVALS + "analysis/stats.py",
@@ -98,6 +98,10 @@ DECIDES = (
     _EVALS + "analysis/bundle/trials.py",
     _EVALS + "analysis/cells.py",
     _EVALS + "schema/hashing.py",
+    # which measures a question's family holds (family_measure)
+    _EVALS + "kernel/declaration.py",
+    # which runs the bet reads as one comparison (QUICK_PATH_KINDS)
+    _EVALS + "kernel/candidate_kind.py",
     # which results count, and what a cell's figure is
     _EVALS + "kernel/result_condition.py",
     _EVALS + "kernel/metrics.py",
@@ -108,6 +112,10 @@ DECIDES = (
     _EVALS + "analysis/confusion.py",
     # a claim read's draw, interval and lean test
     _EVALS + "analysis/claim_read.py",
+    # the strata it draws over and the most claims it takes of one cell (STRATA_OF, CLAIMS_PER_CELL)
+    _EVALS + "schema/claim_read.py",
+    # the digest of a cell's evidence, which seeds its draw (claim_evidence_digest)
+    _EVALS + "kernel/claims/grading.py",
     # the claims, and what they are counted on
     "packages/evals/tests/advice_nulls.py",
     "packages/evals/tests/claim_loss_nulls.py",
