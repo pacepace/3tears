@@ -329,36 +329,40 @@ left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Own
   `threetears.evals.negotiation`) adds. An evals host keeps importing `Negotiated` from `threetears.evals.negotiation`
   and changes nothing.
 
-**Consumers checked (2026-12-22, the checkouts beside this one; nothing in them was changed):**
+**Consumers checked** (2026-12-23, each fetched and read at its default branch's remote head: `14-eng-ai-bot` develop
+09cf82546, `14-eng-ai-bot-agents` develop df08319b7, `14-eng-ai-bot-agent-admin` develop 4242e142c,
+`14-eng-ai-bot-agent-reports` develop f7f27c641, `scriob` develop f992ef287, `samhla` main 57b4bb06c, `metallm` develop
+a33e9caee, `discodon` develop 4d1932d32; first read on 2026-12-22 in sibling checkouts behind those heads, and every
+verdict below held at the heads; nothing in them was changed):
 
-- `14-eng-ai-bot`: `src/aibots/gateway/model_capabilities.py` `register_configured_models` registers each
-  configured model's record twice: over the built-in row as a static entry (`capabilities_from_row`), and, through
-  `configured_override`, every field it sets that a `CapabilityOverride` has (`max_output_tokens` and the request
-  fields among them) as the model's override. That override now ranks first for every request the model sends, above
-  what refusals teach and what the provider publishes. A `null` in the record is left out of it, so the published
-  or learned fact answers there, and no longer the built-in row. Its static entries carry the same request fields,
-  so the process logs the static-entry WARNING once a configured model; leaving them out of
-  `capabilities_from_row` quiets it and changes nothing a request sends.
+- `14-eng-ai-bot`: `src/aibots/gateway/model_capabilities.py` `register_configured_rows` (called by
+  `register_configured_models`) registers each configured model's record twice, in one `register_capabilities_batch`:
+  over the built-in row as a static entry (`capabilities_from_row`), and, through `configured_override`, every field it
+  sets that a `CapabilityOverride` has (`max_output_tokens` and the request fields among them) as the model's override.
+  That override now ranks first for every request the model sends, above what refusals teach and what the provider
+  publishes. A `null` in the record is left out of it, so the published or learned fact answers there, and no longer
+  the built-in row. Its static entries carry the same request fields, so the process logs the static-entry WARNING once
+  a configured model; leaving them out of `capabilities_from_row` quiets it and changes nothing a request sends.
   `gateway/provider_pool.py` builds Anthropic models with no `max_tokens` (they take the model's cap where one is
   known, where they had 4,096) and OpenAI and OpenRouter models with no client of their own.
 - `14-eng-ai-bot-agents`: passes `max_tokens` from its config to every model; builds no OpenAI model with a client of
   its own; reads no request field from the registry.
+- `14-eng-ai-bot-agent-admin` and `14-eng-ai-bot-agent-reports`: build no chat model (admin imports only
+  `threetears.models.DEFAULT_FAST_MODEL`; reports imports nothing of `threetears.models`), so nothing here reaches them.
+  Neither is checked out beside this one and the `gh` token is refused for `bluelabsio`; both were read through a
+  shallow clone over SSH.
 - `scriob`: passes its own `max_tokens` (`SCRIOB_CHAT_MODEL_MAX_TOKENS`, default 4096) through `create_chat_model`;
   reads no request field; builds no OpenAI client of its own.
 - `samhla`: passes its own cap (`CHAT_MAX_OUTPUT_TOKENS`) through `create_chat_model`; reads no request field.
-- `14-eng-ai-bot-agent-admin` and `14-eng-ai-bot-agent-reports`: not audited. Neither is checked out beside this
-  one, `pacepace/<name>` does not exist on GitHub, and `bluelabsio/<name>` refuses this machine's token (organization
-  SAML enforcement: the token is not authorized for bluelabsio), so neither `gh repo view` nor `gh search code` can
-  read them. Before they re-pin, check for a Claude model built with no `max_tokens` (its cap rises from LangChain's
-  value to the model's own, up to 128,000) and for an OpenAI model handed a client of its own that carries an auth.
-- metallm (develop `api/src`): reads none of the removed fields. Its `model_capability_overrides` table, loaded by
+- metallm (`api/src`): reads none of the removed fields. Its `model_capability_overrides` table, loaded by
   `services/capability_overrides.py` `load_capability_overrides` and set by the admin `set_capability_override`
   route (`PUT /{model_id}/capability-override`), registers `CapabilityOverride`s, so an admin's `max_output_tokens`
   there is now the cap a request is lowered to, and the cap a model built with no `max_tokens` is sent with. It binds
   `llm_max_completion_tokens` only when it is above 0; at its default 0 its Claude models are built with no cap and
   take the model's own (published, learned or overridden), up to 128,000, where `ChatAnthropic` gave them its
   profile's cap or 4,096. It gains the default-client swap and the resends.
-- `discodon` (an evals host): builds tool turns on the evals `Model` and imports `threetears.models`, so its process
+- `discodon` (an evals host): builds tool turns on the evals `Model` (`Model.turn_session`, in
+  `discodon/evals/completion_clients.py`) and imports `threetears.models` (`discodon/llm/connections.py`), so its process
   has the declared-facts source; it reads its facts from the Models API only once it calls
   `load_published_request_facts`.
 
@@ -819,6 +823,11 @@ outcomes go.
 scheduled launch is refused. Nothing runs until you build a `ScheduleTicker` and call it. Build one per environment at boot, then call
 `tick()` every minute or so, and once with `deploy=` when a new build is serving.
 
+**Consumers:** discodon (develop 4d1932d32) runs schedules: its ticker and schedule actions are
+`discodon/evals/schedules.py` and `discodon/evals/schedule_actions.py`, and `discodon/evals/host.py` sets the two caps
+from `DD_BUDGET_EVAL_MONITORING_MAX_COST_USD` and `DD_BUDGET_EVAL_MONITORING_DAY_CAP_USD`. Nothing more to do. No other
+consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: a page where people label judged outputs, the ones the judges disagree on first
 
 **Added:** `label_queue_list` serves the outputs a person should label next, and `label_queue_rate` records the answer
@@ -829,6 +838,11 @@ run, result or case id.
 **Hosts:** a person's label is recorded as theirs only where `EvalHost.attests_person` vouches for the caller on
 `label_queue_rate`; otherwise the call is refused and nothing is written. A label a model drafted and a person confirmed
 is stored as an agent's (`CalibrationRating.confirmed_draft`, durable minor 17.11) and never counts as a person's.
+
+**Consumers:** discodon (develop 4d1932d32) serves the queue at `/eval/label` (`discodon/web/routes/evals.py` calls
+`label_queue_list` and `label_queue_rate`), and its `attests_person` (`discodon/evals/attestation.py`) vouches for a
+repo owner's own GitHub web session alone. Nothing more to do. No other consumer imports `threetears.evals` (at the
+commits named under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: a writer eval says when its judge's recorded answers were about an older rendering of the page
 
@@ -890,6 +904,12 @@ the label queue and a blind read (#1566, above). Not yet: re-judging a stored ce
 second-judge and temperature lenses on unit dimensions, the quick path, and freezing judge cases from stored units or
 from people's labels of them.
 
+**Consumers:** discodon (develop 4d1932d32) declares unit dimensions in its seed corpus (`unit_rubric` in
+`discodon/evals/seed/corpus.py` and its `*_full_loop_v1` templates) and renders what the persona was shown into
+`unit_material` for them (`discodon/evals/kinds/persona/cell.py`). A template with no unit dimension keeps its
+fingerprint. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is
+named `THREETEARS_...`").
+
 ### evals: a name imported from the schema, kernel or host root loads only what it needs (#1567)
 
 **Changed:** `threetears.evals.schema`, `threetears.evals.kernel` and `threetears.evals.kernel.host` serve each name of
@@ -924,6 +944,12 @@ names only where its `grants` extra is installed.
 spent on the caller's event loop each time. The class is now built once a process, and it reads
 `claude_agent_sdk.ClaudeSDKClient` as each call opens its session rather than when it was built, so a client patched
 or swapped after a model was made is the one that model runs.
+
+**Consumers:** metallm (develop a33e9caee) and scriob (develop f992ef287) run subscription models, and their tests that
+fake the CLI patch `claude_agent_sdk.ClaudeSDKClient` (with `langchain_claude_code.claude_chat_model.ClaudeSDKClient`
+and `claude_agent_sdk.client.ClaudeSDKClient.__init__`) around each call, which the model now reads as the call opens
+its session: nothing to change. No other consumer builds a subscription model (at the commits named under "each setting
+3tears reads is named `THREETEARS_...`").
 
 ### models: the Claude CLI pool on claude-agent-sdk 0.2.201, whose CLI knows claude-sonnet-5-6
 
@@ -983,6 +1009,11 @@ undecided, or unreadable), and nothing where every check is. The campaign JSON g
 the report input `Aspect.aa` (left out while empty), and the caveat list a class B `aa_check` caveat per aspect whose
 check is not `met`, which the typed first screen ranks. A page with no arm set up twice is unchanged.
 
+**Consumers:** discodon (develop 4d1932d32) serves the campaign JSON as the package writes it (`GET
+/api/v1/evals/reports/{campaign_id}`, and the page's `campaign.json` download) and reads no field of it, so shape 7
+passes through unread. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears
+reads is named `THREETEARS_...`").
+
 ### search: the SearXNG notice says why an engine was unresponsive (#1559)
 
 **Changed:** `SearxngAdapter` keeps the reason SearXNG gives for each entry of `unresponsive_engines` (an
@@ -990,6 +1021,12 @@ check is not `met`, which the typed first screen ranks. A page with no arm set u
 log: `braveapi (access denied)`; an entry with no reason names the engine alone. The notice reads "searxng reported
 engines unresponsive, so this result set is narrower than the query: ..." instead of "searxng engines did not answer,
 ...". Hosts that match on the old wording must match on the new one; no code in this repo does.
+
+**Consumers:** discodon (develop 4d1932d32) already expects the new wording in its tests ("searxng reported engines
+unresponsive"); its seeded `dj_research_judgement_v2` case findings quote the old text as recorded data, which nothing
+matches. metallm (develop a33e9caee) hands each notice's text to its agent as it is
+(`api/src/graph/turn/execute/shape.py`), so its agent reads the new wording; it matches none. No other consumer reads
+the notice (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: unverifiable claims re-checked on the web after the run, as a reading of their own (#1553)
 
@@ -1207,6 +1244,11 @@ stays above what its grading bills.
 
 **Hosts:** a caller that states no `spend_mode` sees no change: its sweeps record `apparatus`, as before. A build before this one launches a taken-up arm as apparatus, so deploy every process that takes sweeps up together.
 
+**Consumers:** discodon (develop 4d1932d32) has no code that calls `sweep_launch`; its operators reach it through the
+evals tool, where a sweep stating no mode records `apparatus` as before. No
+other consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named
+`THREETEARS_...`").
+
 ### evals: one re-grade of a result applies at a time, in any process (#1475)
 
 **Fixed:** two claims re-grades of one result could interleave so the second's trace write landed between the first's
@@ -1226,6 +1268,12 @@ since when it is held, before anything is read, called or written. Wait for that
 `job_poll` if it is a `result_regrade_claims` job, then re-grade again if a criterion is still lost. A build before
 this one does not honour the guard, so deploy every process that re-grades a store together.
 
+**Consumers:** discodon (develop 4d1932d32) calls `regrade` once, from `regrade_lost` in `discodon/evals/story_sets.py`,
+on a pass's own fresh results (`tools/eval_story_sets.py --regrade-lost`), which no other re-grade holds; a
+`ConflictError` there stops that command, naming the guard. `eval_regrade_guard` is in its runtime document types
+(`tests/unit/audit/test_registry.py`). No other consumer imports
+`threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: a criterion a re-grade lost is reported as lost, not as redefined (#1479)
 
 **Changed:** under `claims_definition="current"`, a re-grade report (`Regrade`, and the `result_regrade` action's
@@ -1238,6 +1286,10 @@ a definition mismatch. It is still graded again by the same route, under the sam
 graded under another definition than today's, each a `RegradedCriterion`.
 
 **Hosts:** a host that reads `claims_redefined` to find what a re-grade will take reads `claims_lost` beside it.
+
+**Consumers:** discodon (develop 4d1932d32) keeps each `Regrade` whole (`regrade_lost` in
+`discodon/evals/story_sets.py`) and reads neither `claims_redefined` nor `claims_lost`: nothing to change. No other
+consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: a claims re-grade counts a lost write's grade once, and a lost cell does not split a stored-web run
 
@@ -1522,6 +1574,11 @@ not measured (`PROMOTIONS.toml`).
 shipped `editor.md`. A report writer template created from now on scores `report_writer.most_important_takeaway` in
 place of `report_writer.first_screen`; a template already stored keeps the rubric it was created with.
 
+**Consumers:** discodon (develop 4d1932d32) reads neither `report_writer.first_screen` nor
+`report_writer.most_important_takeaway`, and its scripted editor reads the rubric items from the system text it is sent
+(`tests/unit/evals/scripted_writer.py`), so it names item 1 as `editor.md` does: nothing to change. No other consumer
+imports `threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: an analyst's page over evidence that has since moved says so
 
 **Fixed:** the analyst's page a campaign is served (`campaign_report`, `report_read`) no longer reads as the
@@ -1537,6 +1594,11 @@ words unchanged. A report over the campaign's current evidence, the code-only pa
 **Hosts:** the served page of a campaign whose evidence moved since its report gains that first line (a rendered-page
 change; a host pinning page strings or the HTML's first callouts sees it). `ReportDocument.needs_regeneration` and the
 JSON form are unchanged.
+
+**Consumers:** discodon (develop 4d1932d32) serves the package's page as rendered, so a moved campaign's page gains the
+line; its campaigns page reads `needs_regeneration` and `why_regenerate` (`web/src/evals/CampaignsPage.tsx`), which are
+unchanged. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named
+`THREETEARS_...`").
 
 ### evals: the headline is the campaign's most important conclusion, and a judged host measure is named (#1465)
 
@@ -1563,6 +1625,11 @@ alone (`Advice: keep v1.`, no longer `Advice: keep v1. v2 is level with it.`).
 dropped, not pooled)`), where it was dropped with no word. It still never ranks. Its text (a rationale, a label), an
 undescribed string, a directionless count and the engine's own judged families stay quiet.
 
+**Consumers:** in discodon (develop 4d1932d32), the judge-graded grounded share
+(`discodon/evals/kinds/persona/grounded_claims.py`, `graded_by="judge"`) is now named in `unreported_observations`, and
+still does not rank; its pages' leads change as above. Nothing to change in its code. No other consumer imports
+`threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: true, false and undetermined claims, and the false share of the decided ones (#1399)
 
 **Added:** three diagnostic readings of a claim criterion, none of which ranks (owner, 2026-12-09: displayed only, for
@@ -1572,6 +1639,10 @@ false over true and false: an undetermined claim is in neither part, so an arm t
 check reads neither better nor worse on it, as it reads better on `<c>_false_share`. A cell with no decided asserted
 claim has no decided share. The counts need one new stored count, `ClaimTally.asserted_true` (core minor 15.27,
 optional), so a tally stored before it carries none of the three until its cell's claims are counted again.
+
+**Consumers:** no consumer reads the three readings or `ClaimTally.asserted_true`: discodon (develop 4d1932d32) declares
+and reads none of them. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears
+reads is named `THREETEARS_...`").
 
 ### evals: several candidates read against the control in one sitting (#1397)
 
@@ -1589,6 +1660,10 @@ read's answer. It returns the person's progress through the sitting (`BlindSitti
 which names that read's arms. The core is `share_cases`, `sitting_order` and `blind_sitting` in
 `threetears.evals.analysis.blind_read`.
 
+**Consumers:** discodon (develop 4d1932d32) vouches for a person's answer in a sitting: its `attests_person` lists
+`blind_read_sitting_answer` (`discodon/evals/attestation.py`). It draws no sitting in code. No other consumer imports
+`threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: a campaign read narrowed to one aspect (#1397)
 
 **Added:** `blind_read_create` and `claim_read_create` take `read_aspect` (ops: `aspect`): one aspect of the campaign,
@@ -1597,6 +1672,10 @@ one template's rubric, and a pair read can name the reference and one candidate 
 read over aspects of more than one template, with no aspect named, is refused with a remedy that names the aspects.
 An aspect is also reached by the name its page prints, and a read drawn over one is named by the aspect's label.
 An unknown aspect, and an aspect without a campaign, are refused.
+
+**Consumers:** discodon (develop 4d1932d32) draws no read in code; its operators draw them through the evals tool,
+where a campaign read over aspects of more than one template now names an aspect. No other consumer imports `threetears.evals` (at the commits
+named under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: runs counted under two claim cuts never pool (#1439)
 
@@ -2381,6 +2460,10 @@ failed. Before this only the report's caveat list held them.
 `Claims` and `Document` are provisional, served by `threetears.evals.quick` (`from threetears.evals.quick import Claims,
 Document`), not the package root, whose names are the stable ladder. `Answer.documents` is optional and defaults to `None`, so a runner returning an
 `Answer` without it is unchanged; nothing stored gains a field.
+
+**Consumers:** no consumer uses the quick path's `Claims` or `Answer.documents`: discodon (develop 4d1932d32) imports
+only `threetears.evals.quick.as_host`, in a test. No other consumer imports `threetears.evals` (at the commits named
+under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: a host's own readings of a claim criterion's grade
 
@@ -4476,40 +4559,49 @@ refused `*_ref` field's input whole.
 **Consumers:** a deployment, CI job or script that sets an old name sets the new one instead; the old one is now
 ignored. A post-restore hook built with `make_subprocess_hook`'s default reads `THREETEARS_BACKUP_RESTORED_DATABASE_URL`
 (the child is handed only the new name). A deployment of the scrape sidecar image built from this release sets its
-`THREETEARS_SCRAPE_SIDECAR_*` names; an image built before reads the old ones. Searched, each at its head on
-2026-12-23: `14-eng-ai-bot`, `14-eng-ai-bot-agents`, `metallm` (`origin/develop`), `discodon`, `samhla`, `scriob` and
-`faidh`. Not searched, for want of a checkout here: `14-eng-ai-bot-agent-admin` and `14-eng-ai-bot-agent-reports`;
-each should be searched for the old names in the table above, for `monkeypatch.setenv`/`delenv` of a gate mode, and
-for a `mode_env_var=` or `*_env_var=` argument passing an old name. What each searched consumer holds:
+`THREETEARS_SCRAPE_SIDECAR_*` names; an image built before reads the old ones. Searched on 2026-12-23 after a fetch,
+each at its default branch's remote head, and every line number below is at that commit: `14-eng-ai-bot` develop
+09cf82546, `14-eng-ai-bot-agents` develop df08319b7, `14-eng-ai-bot-agent-admin` develop 4242e142c,
+`14-eng-ai-bot-agent-reports` develop f7f27c641, `metallm` develop a33e9caee, `discodon` develop 4d1932d32, `samhla`
+main 57b4bb06c, `scriob` develop f992ef287 and `faidh` develop 40acc81e2. Each was searched for the old names in the
+table above, for `monkeypatch.setenv`/`delenv` of a gate mode, for a `mode_env_var=` or `*_env_var=` argument passing an
+old name, and for `EnvVarIdentityProvider` and `PlatformHttpClient.from_env` built on their defaults. A branch not yet
+merged that holds more is named with its commit. What each holds:
 
-- `14-eng-ai-bot`: `src/aibots/hub/app.py:3545` builds `EnvVarIdentityProvider()` with the default, so the hub's
+- `14-eng-ai-bot`: `src/aibots/hub/app.py:3934` builds `EnvVarIdentityProvider()` with the default, so the hub's
   admin user id is now read from `THREETEARS_MCP_ADMIN_USER_ID`, where it was `MCP_ADMIN_USER_ID`; no file in the
-  repository sets either, so the deployment that sets it renames it. `CLAUDE.md:273` (`UNDERSCORE_AUDIT_MODE=report`),
+  repository sets either, so the deployment that sets it renames it. `scripts/aibot-mcp-server.py:147` passes
+  `principal_id=`, so it reads neither. `CLAUDE.md:273` (`UNDERSCORE_AUDIT_MODE=report`),
   `docs/guides/cache-primitives.md:18` (`CACHE_ENFORCEMENT_MODE`) and `docs/guides/fake-protocol-parity.md:15`
-  (`FAKE_PARITY_ENFORCEMENT_MODE`) name old names. Its migration gate names its own variable
-  (`FOURTEENAIBOTS_MIGRATION_ENFORCEMENT_MODE`) and is unaffected.
+  (`FAKE_PARITY_ENFORCEMENT_MODE`) name old names, as do finished plans under `docs/done/`. Its migration gate names its
+  own variable (`FOURTEENAIBOTS_MIGRATION_ENFORCEMENT_MODE`) and is unaffected.
 - `14-eng-ai-bot-agents`: `tests/enforcement/test_migration_yugabyte_safety.py:41` passes
   `mode_env_var="MIGRATION_ENFORCEMENT_MODE"` (and its docstring, line 10, names it). It keeps working, since the name
   is passed, but it is 3tears' old name: pass the consumer's own name or drop the argument for
   `THREETEARS_MIGRATION_ENFORCEMENT_MODE`.
-- `metallm` (`origin/develop`): every `PlatformHttpClient.from_env` call passes its own `METALLM_*` names, and
+- `14-eng-ai-bot-agent-admin`: the same as `14-eng-ai-bot-agents`, at the same lines of its
+  `tests/enforcement/test_migration_yugabyte_safety.py`. `scripts/agent-admin-mcp-server.py:151` passes `principal_id=`
+  to `EnvVarIdentityProvider`, so it reads neither admin id name.
+- `14-eng-ai-bot-agent-reports`: none of the old names.
+- `metallm`: every `PlatformHttpClient.from_env` call passes its own `METALLM_*` names, and
   `scripts/metallm-mcp-server.py:172` passes `principal_id=`, so nothing it runs changes. Two comments describe the
   old defaults as `MCP_*`: `api/tests/enforcement/test_from_env_uses_metallm_names.py:3` and
   `scripts/metallm-mcp-server.py:158`.
-- `discodon`: `pyproject.toml:200`, a comment, names `<VARIABLE>_FALLBACKS`; its evals clients pass `api_key=`, so no
-  fallback list is read.
+- `discodon`: the `pyproject.toml` comment on `providers.Model`'s key failover names `<VARIABLE>_FALLBACKS`; its evals
+  client passes `api_key=` (`discodon/evals/completion_clients.py`), so no fallback list is read.
 - `samhla`: none of the old names.
-- `scriob`: `server/tests/enforcement/test_await_race.py:59` and `engine/tests/enforcement/test_await_race.py:57` call
-  `monkeypatch.delenv("AWAIT_RACE_ENFORCEMENT_MODE")`, and `server/tests/enforcement/test_dict_state_detection.py:77`
-  `monkeypatch.delenv("DICT_STATE_ENFORCEMENT_MODE")`. The configs no longer read those names, so these positive
-  controls no longer clear the mode: with `THREETEARS_AWAIT_RACE_ENFORCEMENT_MODE=report` set they fail with no clue
-  why. Each clears the `THREETEARS_` name instead.
+- `scriob`: develop holds none of the old names. Its branch moving it to 0.101, `chore/3tears-0.101` at d88e51164, adds
+  `server/tests/enforcement/test_await_race.py:59` and `engine/tests/enforcement/test_await_race.py:57`, which call
+  `monkeypatch.delenv("AWAIT_RACE_ENFORCEMENT_MODE")`, and `server/tests/enforcement/test_dict_state_detection.py:77`,
+  which calls `monkeypatch.delenv("DICT_STATE_ENFORCEMENT_MODE")`. The configs no longer read those names, so these
+  positive controls do not clear the mode: with `THREETEARS_AWAIT_RACE_ENFORCEMENT_MODE=report` set they fail with no
+  clue why. Each clears the `THREETEARS_` name instead.
 - `faidh`: `tests/enforcement/test_cache_primitive_usage.py:41` passes `mode_env_var="CACHE_ENFORCEMENT_MODE"`, which
-  still works since the name is passed; pass its own name or drop the argument. `docker-compose.dev.yaml:131-134` sets
-  the sidecar's `SCREEN_GEOM`, `PORT`, `BIND_HOST` and `EGRESS_PROXY` for the pinned image `nodriver-sidecar:v0.48.0`;
-  on moving to an image built from this release they become `THREETEARS_SCRAPE_SIDECAR_*`, with the comments at
-  lines 120 and 123 and the assertions that read them (`tests/unit/test_dev_outbound_proxy.py:268`,
-  `tests/unit/test_dev_stack_services.py:105`).
+  still works since the name is passed; pass its own name or drop the argument. Its unmerged `feature/ingest-fixes` at
+  57abab1e8 also has `docker-compose.dev.yaml:131-134`, setting the sidecar's `SCREEN_GEOM`, `PORT`, `BIND_HOST` and
+  `EGRESS_PROXY` for the pinned image `nodriver-sidecar:v0.48.0`. Once that branch lands and moves to an image built
+  from this release, they become `THREETEARS_SCRAPE_SIDECAR_*`, with the comments at lines 120 and 123 and the
+  assertions that read them (`tests/unit/test_dev_outbound_proxy.py:268`, `tests/unit/test_dev_stack_services.py:105`).
 
 ### tests: four tests that failed by host load wait for what they assert, or time what they bound
 

@@ -55,8 +55,8 @@ is no longer read.
   (an interior `\r` in a `file://` token equals its `env://` twin) and mcp `test_channel_bridge.py` (a non-ASCII
   UTF-8 key read in a process whose locale encoding is ASCII).
 - Left alone, as someone else's: `ANTHROPIC_API_KEY`, `TAVILY_API_KEY` and the other provider keys, the Claude CLI's
-  `CLAUDE_CODE_*` and `MAX_STRUCTURED_OUTPUT_RETRIES`, `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK`, `OPENBLAS_NUM_THREADS`,
-  `OMP_NUM_THREADS`, `ARROW_IO_THREADS`, the proxy variables, `PGOPTIONS`, `PATH`, `PYTHONPATH`, `XDG_CACHE_HOME`,
+  `CLAUDE_CODE_*` and `MAX_STRUCTURED_OUTPUT_RETRIES`, `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`,
+  `ARROW_IO_THREADS`, the proxy variables, `PGOPTIONS`, `PATH`, `PYTHONPATH`, `XDG_CACHE_HOME`,
   `CI`, `PYTEST_XDIST_WORKER`. `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS` is renamed on
   `fix/nats-key-watch-renewal-handover`.
 - Guard: `tests/enforcement/test_settings_are_threetears_named.py` walks every python file in the repository (less
@@ -67,22 +67,26 @@ is no longer read.
   `THREETEARS_` twin passes. Not walked: shell, Dockerfiles, compose and CI YAML.
 
 ## Consumer note
-A deployment, CI job or script that sets an old name sets the new one; the old one is ignored. Searched at their heads
-on 2026-12-23: 14-eng-ai-bot, 14-eng-ai-bot-agents, metallm (`origin/develop`), discodon, samhla, scriob, faidh. Not
-searched, no checkout here: 14-eng-ai-bot-agent-admin and 14-eng-ai-bot-agent-reports (look for the old names, a
-`monkeypatch.setenv`/`delenv` of a gate mode, and a `mode_env_var=`/`*_env_var=` passing an old name).
-`14-eng-ai-bot` `src/aibots/hub/app.py:3545` builds `EnvVarIdentityProvider()` on the default, so the hub's admin user
-id is read from `THREETEARS_MCP_ADMIN_USER_ID`; `CLAUDE.md:273`, `docs/guides/cache-primitives.md:18` and
-`docs/guides/fake-protocol-parity.md:15` name old modes. `14-eng-ai-bot-agents`
-`tests/enforcement/test_migration_yugabyte_safety.py:10,41` passes `mode_env_var="MIGRATION_ENFORCEMENT_MODE"`, which
-works but is 3tears' old name. `metallm` passes its own `METALLM_*` names everywhere; two comments
+A deployment, CI job or script that sets an old name sets the new one; the old one is ignored. Searched on 2026-12-23
+after a fetch, each at its default branch's remote head (line numbers are at that commit): 14-eng-ai-bot develop
+09cf82546, 14-eng-ai-bot-agents develop df08319b7, 14-eng-ai-bot-agent-admin develop 4242e142c,
+14-eng-ai-bot-agent-reports develop f7f27c641, metallm develop a33e9caee, discodon develop 4d1932d32, samhla main
+57b4bb06c, scriob develop f992ef287, faidh develop 40acc81e2 (the two agent repositories through a shallow SSH clone,
+having no checkout here). `14-eng-ai-bot` `src/aibots/hub/app.py:3934` builds `EnvVarIdentityProvider()` on the
+default, so the hub's admin user id is read from `THREETEARS_MCP_ADMIN_USER_ID`; `CLAUDE.md:273`,
+`docs/guides/cache-primitives.md:18` and `docs/guides/fake-protocol-parity.md:15` name old modes.
+`14-eng-ai-bot-agents` and `14-eng-ai-bot-agent-admin` `tests/enforcement/test_migration_yugabyte_safety.py:10,41`
+pass `mode_env_var="MIGRATION_ENFORCEMENT_MODE"`, which works but is 3tears' old name. `14-eng-ai-bot-agent-reports`:
+nothing. `metallm` passes its own `METALLM_*` names everywhere; two comments
 (`api/tests/enforcement/test_from_env_uses_metallm_names.py:3`, `scripts/metallm-mcp-server.py:158`) call the
-defaults `MCP_*`. `discodon` `pyproject.toml:200` is a comment naming `<VARIABLE>_FALLBACKS`. `samhla`: nothing.
-`scriob` `server/tests/enforcement/test_await_race.py:59`, `engine/tests/enforcement/test_await_race.py:57` and
-`server/tests/enforcement/test_dict_state_detection.py:77` `monkeypatch.delenv` the old `AWAIT_RACE_` /
-`DICT_STATE_ENFORCEMENT_MODE`, so those positive controls no longer clear the mode. `faidh`
-`tests/enforcement/test_cache_primitive_usage.py:41` passes `mode_env_var="CACHE_ENFORCEMENT_MODE"` (still works);
-its `docker-compose.dev.yaml:131-134` sets the sidecar's old `SCREEN_GEOM`, `PORT`, `BIND_HOST`, `EGRESS_PROXY` for the
-pinned `nodriver-sidecar:v0.48.0`, which become `THREETEARS_SCRAPE_SIDECAR_*` on the next image, with
-`tests/unit/test_dev_outbound_proxy.py:268` and `tests/unit/test_dev_stack_services.py:105`. A post-restore hook on
-`make_subprocess_hook`'s default reads `THREETEARS_BACKUP_RESTORED_DATABASE_URL`.
+defaults `MCP_*`. `discodon`: the `pyproject.toml` comment on `providers.Model`'s key failover names
+`<VARIABLE>_FALLBACKS`, and its evals client passes `api_key=`. `samhla`: nothing. `scriob` develop: nothing; its
+unmerged `chore/3tears-0.101` (d88e51164) adds `server/tests/enforcement/test_await_race.py:59`,
+`engine/tests/enforcement/test_await_race.py:57` and `server/tests/enforcement/test_dict_state_detection.py:77`, which
+`monkeypatch.delenv` the old `AWAIT_RACE_` / `DICT_STATE_ENFORCEMENT_MODE`, so those positive controls do not clear the
+mode. `faidh` `tests/enforcement/test_cache_primitive_usage.py:41` passes `mode_env_var="CACHE_ENFORCEMENT_MODE"`
+(still works); its unmerged `feature/ingest-fixes` (57abab1e8) has `docker-compose.dev.yaml:131-134` setting the
+sidecar's old `SCREEN_GEOM`, `PORT`, `BIND_HOST`, `EGRESS_PROXY` for the pinned `nodriver-sidecar:v0.48.0`, which become
+`THREETEARS_SCRAPE_SIDECAR_*` on the next image, with `tests/unit/test_dev_outbound_proxy.py:268` and
+`tests/unit/test_dev_stack_services.py:105`. A post-restore hook on `make_subprocess_hook`'s default reads
+`THREETEARS_BACKUP_RESTORED_DATABASE_URL`.
