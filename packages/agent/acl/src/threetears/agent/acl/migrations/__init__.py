@@ -39,8 +39,10 @@ version history:
 
 A deployment whose group names are labels, not identifiers (it tells a group apart by ``group_id``, and two groups of
 one scope may share a name), registers with ``group_names_unique=False``: v001 leaves out the two group-name unique
-indexes and v008 leaves them out of its swap. Every step keeps its ledger name, so the option is read only where those
-two steps have not yet run: a schema keeps the group-name uniqueness it was built with.
+indexes and builds two that are not unique in their place, and v008 makes those live-only instead. Every step keeps
+its ledger name, so the option builds only where those two steps have not yet run: a schema keeps the group-name
+uniqueness it was built with. The keys a keyset read of ``groups`` may hold follow the schema, not the option: every
+run ends by declaring them from the catalog (:func:`register`).
 
 ``agent_tools_platform`` ALTERs ``namespaces``; a deployment that runs
 both registers it with ``depends_on=("agent_acl",)``.
@@ -58,7 +60,7 @@ from threetears.agent.acl.collections import (
     RoleCollection,
     declare_group_keys,
 )
-from threetears.agent.acl.migrations.v001_create_acl_tables import ACL_TABLES_DDL, create_acl_tables
+from threetears.agent.acl.migrations.v001_create_acl_tables import ACL_TABLES_DDL, GROUP_NAME_INDEXES, create_acl_tables
 from threetears.agent.acl.migrations.v002_reader_indexes import create_acl_reader_indexes
 from threetears.agent.acl.migrations.v003_namespace_reader_indexes import create_acl_namespace_reader_indexes
 from threetears.agent.acl.migrations.v004_keyed_method_indexes import create_acl_keyed_method_indexes
@@ -74,8 +76,17 @@ from threetears.agent.acl.migrations.v012_tables_admit_subtree_grants_and_nested
 )
 from threetears.core.data.migrations import MigrationFunc, MigrationRunner, MigrationScope, PackageMigrations
 from threetears.core.data.store import DataStore
+from threetears.observe import get_logger
+
+log = get_logger(__name__)
 
 PACKAGE_NAME = "agent_acl"
+
+#: the unique group name indexes the schema's ``groups`` holds, by name (``pg_indexes``: PostgreSQL's and YugabyteDB's)
+_GROUP_NAME_INDEXES_SQL = (
+    "SELECT indexname, indexdef FROM pg_indexes"
+    " WHERE schemaname = current_schema() AND tablename = 'groups' AND indexname::text = ANY($1::text[])"
+)
 
 
 def _group_names(migration: Callable[..., Awaitable[None]], group_names_unique: bool) -> MigrationFunc:
@@ -105,16 +116,68 @@ def _group_names(migration: Callable[..., Awaitable[None]], group_names_unique: 
     return migrate
 
 
+def _group_keys_from_the_catalog(group_names_unique: bool) -> MigrationFunc:
+    """the body every run ends with: declare the ``groups`` keys from the unique group name indexes the schema holds.
+
+    WHY the catalog and not the setting: a schema keeps the uniqueness its first run built, and a run under the other
+    setting applies nothing, so keys declared from the setting would name, on a schema built with labels, keys its
+    table lacks, and a keyset read ordered by name alone would skip the second of two groups named alike.
+
+    :param group_names_unique: the setting the migrations were registered with, said beside the schema's when the two
+        differ
+    :ptype group_names_unique: bool
+    :return: the body, taking the run's store
+    :rtype: MigrationFunc
+    """
+
+    async def declare(store: DataStore) -> None:
+        """declare the keys the schema's ``groups`` holds.
+
+        :param store: the run's store, bound to the platform schema
+        :ptype store: DataStore
+        :return: nothing
+        :rtype: None
+        :raises RuntimeError: when the schema holds one of the two unique group name indexes and not the other, or
+            one that is not unique: it is built with neither setting
+        :raises ValueError: when this process already declared ``groups`` with the other setting
+        """
+        rows = await store.query(_GROUP_NAME_INDEXES_SQL, list(GROUP_NAME_INDEXES))
+        unique = {str(row["indexname"]) for row in rows if str(row["indexdef"]).startswith("CREATE UNIQUE INDEX ")}
+        if (unique and unique != set(GROUP_NAME_INDEXES)) or len(unique) != len(rows):
+            held = sorted(str(row["indexname"]) for row in rows)
+            raise RuntimeError(
+                f"groups holds {held} of the unique group name indexes {list(GROUP_NAME_INDEXES)} (unique: "
+                f"{sorted(unique)}): a schema built with group names unique holds both, unique, and one built with "
+                "labels holds neither"
+            )
+        held_unique = bool(unique)
+        if held_unique != group_names_unique:
+            log.warning(
+                "agent_acl: the migrations are registered with one group_names_unique and the schema was built with "
+                "the other; the schema's applies",
+                extra={"extra_data": {"registered": group_names_unique, "schema": held_unique}},
+            )
+        declare_group_keys(held_unique)
+
+    return declare
+
+
 def register(runner: MigrationRunner, *, group_names_unique: bool = True) -> PackageMigrations:
     """
     register agent-acl migrations with the given runner.
 
     ``group_names_unique`` False is for a deployment whose group names are labels: v001 creates no
-    ``uq_groups_platform_name`` / ``uq_groups_customer_name`` and v008 swaps the role name indexes alone; every other
-    statement runs as before. v001 and v008 are registered under their functions' own names either way, so a schema
-    migrated with either setting keeps the ledger it has, and the setting takes effect only where they have not run.
-    Hold a consumer's SQLAlchemy tables to the same setting (:func:`~threetears.agent.acl.l3_tables.
-    register_acl_tables`).
+    ``uq_groups_platform_name`` / ``uq_groups_customer_name`` but two indexes by name that are not unique, and v008
+    makes those live-only in place of swapping the group name indexes; every other statement runs as before. v001 and
+    v008 are registered under their functions' own names either way, so a schema migrated with either setting keeps
+    the ledger it has, and the setting builds only where they have not run.
+
+    The keys a keyset read of ``groups`` may hold follow the schema: every run that leaves this package at its last
+    migration ends by reading which unique group name indexes the schema holds and declaring the keys from that
+    (:func:`~threetears.agent.acl.collections.declare_group_keys`), whatever the setting here. A run under the other
+    setting than the schema was built with says so at WARNING. Registering declares nothing: until a run, a keyset
+    read by name alone is refused past its first page. Hold a consumer's SQLAlchemy tables to the schema's setting
+    (:func:`~threetears.agent.acl.l3_tables.register_acl_tables`): one declared the other way makes the run refuse.
 
     :param runner: canonical migration runner to register with
     :ptype runner: MigrationRunner
@@ -123,8 +186,6 @@ def register(runner: MigrationRunner, *, group_names_unique: bool = True) -> Pac
     :return: populated package registration
     :rtype: PackageMigrations
     """
-    # the keys a keyset read of groups may hold follow the same setting as its indexes
-    declare_group_keys(group_names_unique)
     pkg = PackageMigrations(name=PACKAGE_NAME, scope=MigrationScope.PLATFORM)
     pkg.step(1, name=create_acl_tables.__name__)(_group_names(create_acl_tables, group_names_unique))
     pkg.version(2)(create_acl_reader_indexes)
@@ -146,6 +207,8 @@ def register(runner: MigrationRunner, *, group_names_unique: bool = True) -> Pac
         RoleAssignmentCollection.schema,
         NamespaceCollection.schema,
     )
+    # the keys a keyset read of groups may hold follow the schema the run leaves, not the setting
+    pkg.after_each_run(_group_keys_from_the_catalog(group_names_unique))
     runner.register(pkg)
     return pkg
 

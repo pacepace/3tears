@@ -3,7 +3,8 @@
 A process holds one value of a table's setting, and a second declaration of another value refuses: keys registered
 under one value would let through, under the other, the reads that skip rows. Threads declaring conflicting values at
 once, each looking before another stored, would all pass that refusal. The look and the store are taken together, so
-exactly one of them keeps its value and every other one refuses.
+exactly one of them keeps its value and every other one refuses. Every writer of the keys takes the same lock, so a
+table's keys registered beside a setting's keys are never stored over.
 """
 
 from __future__ import annotations
@@ -11,7 +12,13 @@ from __future__ import annotations
 import sys
 import threading
 
-from threetears.interfaces.keyed.keys import declarations, register_table_setting, restore_declarations
+from threetears.interfaces.keyed.keys import (
+    TableKey,
+    declarations,
+    register_table_keys,
+    register_table_setting,
+    restore_declarations,
+)
 
 #: threads declaring at once, each a value of its own, so every pair of them conflicts
 _THREADS = 8
@@ -86,3 +93,54 @@ def test_conflicting_declarations_at_once_keep_one_value_and_refuse_every_other(
         if len(passed) != 1 or len(refused) != _THREADS - 1 or kept != passed
     ]
     assert not wrong, f"{len(wrong)} of {_ROUNDS} rounds kept more than one declaration: {wrong[:5]}"
+
+
+#: keys registered before the keys race, so each writer's read of the keys runs long enough to be handed over inside
+_KEY_FILLER = 2000
+
+
+def _keys_race(round_number: int) -> set[tuple[str, str]]:
+    """``_THREADS`` threads released together, half registering a table's keys, half a setting with its keys.
+
+    :param round_number: the round, which names its tables
+    :ptype round_number: int
+    :return: the (table, column) of every key the threads registered that is not held after
+    :rtype: set[tuple[str, str]]
+    """
+    start = threading.Barrier(_THREADS)
+    asked = {(f"keys_{round_number}_{n}", f"c{n}") for n in range(_THREADS)}
+
+    def register(number: int) -> None:
+        table, column = f"keys_{round_number}_{number}", f"c{number}"
+        start.wait()
+        if number % 2:
+            register_table_keys(table, (TableKey((column,)),))
+        else:
+            register_table_setting(table, "names_unique", True, (TableKey((column,)),))
+
+    threads = [threading.Thread(target=register, args=(number,)) for number in range(_THREADS)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    held = {(relation[1], key.columns[0]) for relation, key in declarations().keys}
+    return asked - held
+
+
+def test_keys_and_a_setting_s_keys_registered_at_once_are_all_kept() -> None:
+    """Flips if one writer of the keys reads them before another stored and stores over it: every key of every
+    round is held after, whichever function registered it."""
+    before = declarations()
+    interval = sys.getswitchinterval()
+    lost: list[set[tuple[str, str]]] = []
+    try:
+        register_table_keys("key_filler", (TableKey((f"filler_{n}",)) for n in range(_KEY_FILLER)))
+        sys.setswitchinterval(_SWITCH_INTERVAL)
+        for number in range(_ROUNDS):
+            missing = _keys_race(number)
+            if missing:
+                lost.append(missing)
+    finally:
+        sys.setswitchinterval(interval)
+        restore_declarations(before)
+    assert not lost, f"{len(lost)} of {_ROUNDS} rounds lost keys: {lost[:5]}"

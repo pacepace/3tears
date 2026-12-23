@@ -255,10 +255,11 @@ class GroupCascade:
     assignments: tuple[dict[str, Any], ...]
 
 
-#: the keys the migrations give ``groups`` beyond its primary key (v001_create_acl_tables: ``UNIQUE (group_id)``,
+#: the name keys a schema built with group names unique gives ``groups`` (v001_create_acl_tables:
 #: ``uq_groups_customer_name`` (customer_id, name) WHERE customer_id IS NOT NULL, ``uq_groups_platform_name`` (name)
 #: WHERE customer_id IS NULL; both among live rows only since v008, AND NOT gone, which every keyset read of a stamped
-#: table adds): a keyset read by name within one customer, or across platform groups, reads every row
+#: table adds): a keyset read by name within one customer, or across platform groups, reads every row. ``(group_id,)``,
+#: v001's ``UNIQUE (group_id)``, is every schema's and is registered below on import
 _GROUP_NAME_KEYS: Final[tuple[TableKey, ...]] = (
     TableKey(("customer_id", "name"), not_null=("customer_id",)),
     TableKey(("name",), null=("customer_id",)),
@@ -270,10 +271,13 @@ def declare_group_keys(group_names_unique: bool) -> None:
     """declare how this process's ``groups`` holds its names, and register the keys that follow: the name keys where
     names are unique (the default migrations' partial unique indexes), none beyond ``(group_id,)`` where they are
     labels, so a keyset read by name alone is refused past its first page rather than skip a same-named group.
-    :func:`~threetears.agent.acl.migrations.register` and :func:`~threetears.agent.acl.l3_tables.register_acl_tables`
-    call it with their own ``group_names_unique``; a process declares one setting, and a second call with the other
-    refuses, since name keys registered by one default call would let through, on a label deployment, the reads that
-    skip rows.
+
+    Every migration run that :func:`~threetears.agent.acl.migrations.register` set up calls it with what the schema's
+    catalog holds, whatever setting it was registered with: the schema keeps the uniqueness it was built with, and
+    the keys follow the schema. :func:`~threetears.agent.acl.l3_tables.register_acl_tables` calls it with its own
+    setting. A process declares one setting, and a second call with the other refuses, so metadata declared one way
+    meets a schema built the other way as a refusal, not as keys the table lacks. A process that serves reads
+    without running the migrations or building the metadata calls it at start-up with its schema's setting.
 
     :param group_names_unique: whether the deployment's group names are unique per scope
     :ptype group_names_unique: bool
@@ -645,9 +649,11 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
         rows -- so this returns at most one row. the resolved row is
         promoted into L1/L2 caches. a deployment whose group names are
         labels (``register(runner, group_names_unique=False)``) has
-        neither index, and a scope may hold two live groups of one name:
-        such a name is refused rather than answered with whichever row
-        the database read first. resolve such a group by ``group_id``.
+        neither unique index but one by name that is not unique per scope
+        (``groups_platform_live_by_name``, ``groups_customer_live_by_name``),
+        and a scope may hold two live groups of one name: such a name is
+        refused rather than answered with whichever row the database read
+        first. resolve such a group by ``group_id``.
 
         the ``customer_id`` predicate uses ``IS NOT DISTINCT FROM`` so a
         ``None`` scope matches the platform partition's NULL exactly
@@ -665,8 +671,8 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
         read_ticket = self.scan_ticket()  # before the first await
         result: GroupEntity | None = None
         if self.l3_pool is not None:
-            # each scope's own unique index: a platform name, or a customer's name. Every row the name names, not the
-            # first: where names are labels the index is absent and the scope may hold two
+            # each scope's own index by name: a platform name, or a customer's name. Every row the name names, not the
+            # first: where names are labels the index is not unique and the scope may hold two
             rows = (
                 await read_by(self.l3_pool, "groups", by={"name": name, "customer_id": None}, records=True)
                 if customer_id is None
@@ -692,8 +698,9 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
         cursor: str | None = None,
     ) -> EntityPage[GroupEntity]:
         """one page of the groups ``customer_id`` owns, by name, through ``uq_groups_customer_name``; two of one name
-        (names as labels, ``register(runner, group_names_unique=False)``) by ``group_id``, so a page's end never falls
-        between them and skips the second.
+        (names as labels, ``register(runner, group_names_unique=False)``, read through
+        ``groups_customer_live_by_name``) by ``group_id``, so a page's end never falls between them and skips the
+        second.
 
         rows are promoted into L1/L2 caches for subsequent ``get(id)`` lookups.
 

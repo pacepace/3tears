@@ -249,11 +249,14 @@ def register_table_keys(table: str, keys: Iterable[TableKey]) -> None:
     relation = _relation(table)
     if relation is None:
         raise ValueError(f"{table!r} names no table (schema.table, or a bare table): its keys cannot be registered")
-    _append_keys(relation, keys)
+    # every writer of the keys under one lock: one racing a setting's keys would otherwise read the keys before the
+    # other stored, and store over them
+    with _SETTINGS_LOCK:
+        _append_keys(relation, keys)
 
 
 def _append_keys(relation: Relation, keys: Iterable[TableKey]) -> None:
-    """add ``keys`` for ``relation``, each once.
+    """add ``keys`` for ``relation``, each once. The caller holds :data:`_SETTINGS_LOCK`.
 
     :param relation: the table
     :ptype relation: Relation
@@ -273,7 +276,9 @@ def _append_keys(relation: Relation, keys: Iterable[TableKey]) -> None:
 _SETTINGS: tuple[tuple[Relation, str, object], ...] = ()
 
 
-#: held while a setting is looked at and stored (:func:`register_table_setting`)
+#: held while a setting is looked at and stored (:func:`register_table_setting`), and while any writer reads and
+#: replaces the keys (:func:`register_table_keys`, :func:`register_table_setting`, :func:`restore_declarations`): each
+#: read-modify-write of :data:`_KEYS` is one step, so no writer stores over another's keys
 _SETTINGS_LOCK: Final = threading.Lock()
 
 
@@ -2013,14 +2018,15 @@ def restore_declarations(saved: Declarations) -> None:
     :rtype: None
     """
     global _KEYS, _STATED, _INDEXES, _VERSIONED, _STAMPED, _SETTINGS
-    _KEYS, _STATED, _INDEXES, _VERSIONED, _STAMPED, _SETTINGS = (
-        saved.keys,
-        saved.stated,
-        saved.indexes,
-        saved.versioned,
-        saved.stamped,
-        saved.settings,
-    )
+    with _SETTINGS_LOCK:
+        _KEYS, _STATED, _INDEXES, _VERSIONED, _STAMPED, _SETTINGS = (
+            saved.keys,
+            saved.stated,
+            saved.indexes,
+            saved.versioned,
+            saved.stamped,
+            saved.settings,
+        )
     _bump_generation()
 
 

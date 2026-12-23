@@ -121,10 +121,12 @@ while an assignment names it.
 
 **Writing.** `migrations.register(runner)` creates the tables. A group's
 name is unique in its scope unless the deployment's group names are labels:
-`register(runner, group_names_unique=False)` leaves the two group-name
-indexes out, a scope may then hold two groups of one name, and a group is
-found by its `group_id` (`get_by_name` refuses a name two share). Pass the
-same setting to `l3_tables.register_acl_tables`.
+`register(runner, group_names_unique=False)` builds two group-name
+indexes that are not unique in place of the unique ones, a scope may then
+hold two groups of one name, and a group is found by its `group_id`
+(`get_by_name` refuses a name two share). Each migration run declares the
+`groups` keys from the indexes the schema holds. Pass the schema's setting
+to `l3_tables.register_acl_tables`.
 `NamespaceCollection.ensure_namespace` gets or creates a namespace.
 `RoleAssignmentCollection.ensure_group_role_assignment` writes a
 `NAMESPACE` or an `ALL` grant once, safe under a race. A `SUBTREE` or a

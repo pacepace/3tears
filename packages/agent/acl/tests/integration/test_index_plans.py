@@ -74,22 +74,44 @@ class _Store:
         return [dict(r) for r in await self._conn.fetch(sql, *params)]
 
 
-@pytest.fixture
-async def conn(db_container: str) -> AsyncIterator[asyncpg.Connection]:
-    """A connection on a fresh schema the acl package (and the tools package that ALTERs it) built."""
+@contextlib.asynccontextmanager
+async def _built(db_container: str, *, group_names_unique: bool = True) -> AsyncIterator[asyncpg.Connection]:
+    """A connection on a fresh schema the acl package (and the tools package that ALTERs it) built.
+
+    :param db_container: the database
+    :ptype db_container: str
+    :param group_names_unique: the setting the acl package is registered with
+    :ptype group_names_unique: bool
+    :return: the connection, its schema dropped after
+    :rtype: AsyncIterator[asyncpg.Connection]
+    """
     schema = f"aclplan_{uuid.uuid4().hex[:12]}"
     connection = await asyncpg.connect(db_container)
     try:
         await connection.execute(f'CREATE SCHEMA "{schema}"')
         await connection.execute(f'SET search_path TO "{schema}"')
         runner = MigrationRunner()
-        register_acl(runner)
+        register_acl(runner, group_names_unique=group_names_unique)
         register_tools_platform(runner, depends_on=("agent_acl",))
         await runner.apply_for_platform_schema(_Store(connection))
         yield connection
     finally:
         await connection.execute(f'DROP SCHEMA "{schema}" CASCADE')
         await connection.close()
+
+
+@pytest.fixture
+async def conn(db_container: str) -> AsyncIterator[asyncpg.Connection]:
+    """A connection on a fresh schema the acl package (and the tools package that ALTERs it) built."""
+    async with _built(db_container) as connection:
+        yield connection
+
+
+@pytest.fixture
+async def label_conn(db_container: str) -> AsyncIterator[asyncpg.Connection]:
+    """A connection on a fresh schema built for a deployment whose group names are labels."""
+    async with _built(db_container, group_names_unique=False) as connection:
+        yield connection
 
 
 #: rows seeded per table: past the size where the planner would rather scan than use an index
@@ -583,6 +605,38 @@ async def test_groups_by_name(conn: asyncpg.Connection) -> None:
     assert len(recorder.plans) == 2
     for paged in recorder.plans:
         assert plan_uses_index(paged, "uq_groups_customer_name"), paged.plan
+
+
+async def test_labelled_groups_by_name(label_conn: asyncpg.Connection) -> None:
+    """Flips if, where group names are labels, a group by name or a customer's pages by name stop reading the live
+    indexes by name v001 and v008 build in place of the unique ones, and scan every tenant's groups."""
+    conn = label_conn
+    await _seed(conn, "groups", row_scope="'platform'", customer_id="NULL", name="'p' || g")
+    await _seed(conn, "groups", row_scope="'customer'", customer_id="gen_random_uuid()", name="'c' || g")
+    platform = await _planned(conn, acl.GroupCollection, lambda groups: groups.get_by_name("p17", None))
+    assert plan_uses_index(platform, "groups_platform_live_by_name"), platform.plan
+    customer = await _planned(conn, acl.GroupCollection, lambda groups: groups.get_by_name("c17", uuid.uuid4()))
+    assert plan_uses_index(customer, "groups_customer_live_by_name"), customer.plan
+    # v001's two, which v008 replaced, are gone
+    assert not await conn.fetch(
+        "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()"
+        " AND indexname IN ('groups_platform_name_id', 'groups_customer_name_id')"
+    )
+    owner = await conn.fetchval("SELECT customer_id FROM groups WHERE customer_id IS NOT NULL LIMIT 1")
+    await conn.execute(
+        "INSERT INTO groups (row_scope, group_id, customer_id, name, date_created, date_updated, epoch)"
+        " SELECT 'customer', gen_random_uuid(), $1, 'o', now(), now(), $2 FROM generate_series(1, 5) g",
+        owner,
+        next_epoch(),
+    )
+    recorder = PlanRecorder(conn)
+    groups = _collection(acl.GroupCollection, recorder)
+    first = await groups.page_by_customer(owner, limit=2)
+    assert first.next_cursor is not None
+    await groups.page_by_customer(owner, limit=2, cursor=first.next_cursor)
+    assert len(recorder.plans) == 2
+    for paged in recorder.plans:
+        assert plan_uses_index(paged, "groups_customer_live_by_name"), paged.plan
 
 
 async def test_roles_platform_name(conn: asyncpg.Connection) -> None:

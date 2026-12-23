@@ -2,8 +2,8 @@
 
 A deployment migrated with ``register(runner, group_names_unique=False)`` has no unique index on a group's name, so
 ``(customer_id, name)`` is no key: a keyset read ordered by the name alone would skip the second of two groups named
-alike at a page's end. ``register`` declares the keys from the same setting it builds the indexes from, so that read
-is refused, and one whose order ends in ``group_id`` reads both.
+alike at a page's end. The run declares the keys from the indexes the schema holds, so that read is refused, and one
+whose order ends in ``group_id`` reads both.
 
 This module declares the label setting alone: a module that also migrates with names unique declares the name keys
 too, and the test plugin replays a module's declarations before each of its tests.

@@ -19,7 +19,9 @@ evaluator and the idempotent writers rely on:
   deployment's group names are labels (``register(runner,
   group_names_unique=False)``): then the two group-name indexes
   (:data:`GROUP_NAME_INDEXES`) are left out, and a group is told apart by
-  ``group_id`` alone;
+  ``group_id`` alone. Two indexes that are not unique take their place
+  (``groups_platform_name_id``, ``groups_customer_name_id``), so a lookup
+  or a page by name still reads its scope's rows alone;
 - a role's ``name`` is unique the same way, by ownership;
 - a grant's natural key is unique -- ``(group_id, role_id,
   scope_namespace_id, managed_by)`` for a namespace grant, ``(group_id,
@@ -97,10 +99,12 @@ ACL_TABLES_DDL: tuple[str, ...] = (
     """,
     "-- purpose: packages/agent/acl/src/threetears/agent/acl/collections.py::GroupCollection.get_by_name\n"
     "-- plan_test: packages/agent/acl/tests/integration/test_index_plans.py::test_groups_by_name\n"
+    "-- reason: a platform group's name is unique among platform groups, and its lookup by name reads one row\n"
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_groups_platform_name ON groups (name) WHERE customer_id IS NULL",
     "-- purpose: packages/agent/acl/src/threetears/agent/acl/collections.py::GroupCollection.get_by_name;"
     " packages/agent/acl/src/threetears/agent/acl/collections.py::GroupCollection.page_by_customer\n"
     "-- plan_test: packages/agent/acl/tests/integration/test_index_plans.py::test_groups_by_name\n"
+    "-- reason: a group's name is unique within its customer; the lookup by name and the customer's pages read it\n"
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_groups_customer_name ON groups (customer_id, name) "
     "WHERE customer_id IS NOT NULL",
     """
@@ -174,6 +178,23 @@ ACL_TABLES_DDL: tuple[str, ...] = (
 #: the indexes making a group's name unique in its scope, which a deployment whose group names are labels leaves out
 GROUP_NAME_INDEXES: Final[tuple[str, ...]] = ("uq_groups_platform_name", "uq_groups_customer_name")
 
+#: what a deployment whose group names are labels builds in their place, after the groups table: the same reads by
+#: name, not unique; a customer's ends in ``group_id``, so its pages order two groups of one name. v008 replaces both
+#: with live-only ones (FROZEN)
+_GROUP_LABEL_INDEXES_DDL: Final[tuple[str, ...]] = (
+    "-- purpose: packages/agent/acl/src/threetears/agent/acl/collections.py::GroupCollection.get_by_name\n"
+    "-- plan_test: packages/agent/acl/tests/integration/test_index_plans.py::test_labelled_groups_by_name\n"
+    "-- reason: a platform group by its name where names are labels, uq_groups_platform_name's read\n"
+    "CREATE INDEX IF NOT EXISTS groups_platform_name_id ON groups (name) WHERE customer_id IS NULL",
+    "-- purpose: packages/agent/acl/src/threetears/agent/acl/collections.py::GroupCollection.get_by_name;"
+    " packages/agent/acl/src/threetears/agent/acl/collections.py::GroupCollection.page_by_customer\n"
+    "-- plan_test: packages/agent/acl/tests/integration/test_index_plans.py::test_labelled_groups_by_name\n"
+    "-- reason: a customer's group by its name, and its pages by name, where names are labels, uq_groups_customer_name's"
+    " reads\n"
+    "CREATE INDEX IF NOT EXISTS groups_customer_name_id ON groups (customer_id, name, group_id)"
+    " WHERE customer_id IS NOT NULL",
+)
+
 
 def _creates_a_group_name_index(statement: str) -> bool:
     """whether ``statement`` is one of :data:`ACL_TABLES_DDL`'s that creates a :data:`GROUP_NAME_INDEXES` index.
@@ -192,12 +213,16 @@ async def create_acl_tables(store: DataStore, *, group_names_unique: bool = True
     :param store: the migration's data store
     :ptype store: DataStore
     :param group_names_unique: whether a group's name is unique in its scope; False leaves out
-        :data:`GROUP_NAME_INDEXES` (the deployment's group names are labels) and runs every other statement
+        :data:`GROUP_NAME_INDEXES` (the deployment's group names are labels), runs every other statement, and builds
+        the two indexes by name that are not unique after them
     :ptype group_names_unique: bool
     :return: nothing
     :rtype: None
     """
     for statement in ACL_TABLES_DDL:
         if group_names_unique or not _creates_a_group_name_index(statement):
+            await store.execute(statement)
+    if not group_names_unique:
+        for statement in _GROUP_LABEL_INDEXES_DDL:
             await store.execute(statement)
     log.info("agent-acl v001: rbac tables created", extra={"extra_data": {"group_names_unique": group_names_unique}})

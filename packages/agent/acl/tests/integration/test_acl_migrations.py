@@ -30,7 +30,9 @@ from threetears.core.collections import init_connection
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.data.migrations import MigrationRunner
-from threetears.interfaces.keyed.keys import declarations, restore_declarations
+from threetears.core.keyed import keyset_page
+from threetears.interfaces.keyed import Sort
+from threetears.interfaces.keyed.keys import TableKey, declarations, restore_declarations
 
 pytestmark = pytest.mark.integration
 
@@ -178,17 +180,48 @@ async def _name_indexes(pool: asyncpg.Pool) -> dict[str, str]:
     }
 
 
+#: the key a keyset read by a platform group's name alone holds, where the schema's names are unique
+_NAME_KEY = TableKey(("name",), null=("customer_id",))
+
+
+def _groups_keys() -> set[TableKey]:
+    """the keys this process holds for ``groups``."""
+    return {key for relation, key in declarations().keys if relation == (None, "groups")}
+
+
 async def test_the_other_setting_applies_nothing_and_changes_no_index(
     acl_pool: asyncpg.Pool, group_names_unique: bool
 ) -> None:
     """every step keeps its ledger name whatever the setting, so a schema migrated with one runs nothing again under
-    the other: it keeps the group-name uniqueness it was built with."""
+    the other: it keeps the group-name uniqueness it was built with, and the keys follow the schema, not the setting.
+    On a schema built with labels a process registering the default holds no name key, so a keyset read of a
+    customer's groups by name alone is still refused past its first page."""
     before = await _name_indexes(acl_pool)
-    # the other setting as another process would declare it: one process refuses to hold both
+    # the other setting as another process would register it
     _forget_the_groups_setting()
+    assert _NAME_KEY not in _groups_keys()
     async with acl_pool.acquire() as conn:
         assert await _runner(not group_names_unique).apply_for_platform_schema(_Store(conn)) == 0
     assert await _name_indexes(acl_pool) == before
+    assert (_NAME_KEY in _groups_keys()) is group_names_unique
+    if group_names_unique:
+        return
+    customer = uuid.uuid4()
+    for _ in range(2):
+        await _group(acl_pool, "editors", customer)
+    pins = {"row_scope": "customer", "customer_id": customer}
+    first = await keyset_page(acl_pool, "groups", columns=("group_id", "name"), by=pins, order=[Sort("name")], limit=1)
+    assert first.next_cursor is not None
+    with pytest.raises(ValueError, match="holds none of its keys"):
+        await keyset_page(
+            acl_pool,
+            "groups",
+            columns=("group_id", "name"),
+            by=pins,
+            order=[Sort("name")],
+            limit=1,
+            cursor=first.next_cursor,
+        )
 
 
 async def test_the_name_indexes_are_live_only_and_the_groups_as_set(
