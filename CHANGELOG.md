@@ -8,6 +8,33 @@ packages (bumped in lock-step).
 
 ## v0.101.0 -- 2026-12-21
 
+### enforcement: the no-whole-reads gate lets a table bounded by one partition read whole, and prints each read
+
+**Added:** `NoWholeReadsConfig.partition_bounds`, a table onto
+`threetears.enforcement.no_whole_reads.PartitionBound(partition=..., reason=...)`: a table that holds one partition's
+derived rows alone, rebuilt from that partition's source (one story's index). A whole select, count, delete or update
+of a declared table, a filter on no key, or a read of it with no key passes; so does a call into a function whose
+every whole read is one, and a `whole-call` (`rebuild()`) reaching only such functions. Every read let through is
+printed and warned on each run, `partition-bound <partition> <path>:<line> in <function>: <kind> <table> --
+<reason>`. A read of any table not declared is judged as before. A bound with a reason under 30 characters
+(`partition-bound-no-reason`), no partition (`partition-bound-no-partition`), on a table no declaration the gate
+reads creates (`partition-bound-unknown-table`), or that no whole read goes through (`partition-bound-unused`) is a
+finding, and lets nothing through.
+
+**Changed:** a `CREATE VIRTUAL TABLE ... USING vec0(...)` (sqlite-vec) declares a table keyed by its `PRIMARY KEY`
+column or its `rowid`; its reads were `unknown-schema`. A raw statement interpolating a loop name that
+`declared_parameters` declares (`for table in self._tables`, declared as `<function>.table`) is judged once per
+declared table, as that option's documentation says, not as written with its relation unknown.
+
+**Fixed (#1653):** a Python module's DDL strings are replayed in source order, whatever their nesting, so a
+module-level `DROP INDEX` written after a migration function's `CREATE INDEX` drops it. A column's inline
+`REFERENCES` is a foreign key, named `<table>_<column>_fkey` (or by its `CONSTRAINT` name), so an `fk:` purpose
+naming one is no longer `index-fk-unknown`.
+
+**Consumers:** nothing to change. A repo whose tables each hold one partition's derived rows (scriob's engine index)
+declares them in `partition_bounds` with the reason; an index declared on a table only through a module-level
+`DROP INDEX` after a function's `CREATE INDEX` is now dropped, as the database drops it.
+
 ### core: a BigQuery dataset as an L3
 
 **Added:** `threetears.core.backends.BigQueryL3Backend` (the `bigquery` extra), opened by
