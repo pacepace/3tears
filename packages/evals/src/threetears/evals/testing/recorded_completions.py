@@ -571,17 +571,12 @@ class RecordedCompletions:
         refuse is sent instead. No line the file holds is rewritten (the module docstring names the one case that
         appends a copy). A file that is not there is recorded whole. ``inner`` is this client's to close.
 
-        A client that states the temperature it asks for (a ``temperature`` attribute) is refused here where the file's
-        calls were sent at another. One that states ``None`` is refused no sooner than a call the file lacks, before it
-        is sent: such a client may be built only to build others from, and send nothing itself.
-
         :param inner: The host's real client.
         :param path: The recording. Its directory is created when missing.
         :param settings: As :meth:`record`'s, and required for the same reason.
         :return: The client.
         :raises RecordingRefused: ``path`` holds a line this build cannot read, or one from a newer format, or calls of
-            another model than ``inner`` names, or at another temperature than the one it states: refused before
-            anything is sent.
+            another model than ``inner`` names: refused before anything is sent.
         """
         path.parent.mkdir(parents=True, exist_ok=True)
         recorded, cells, heads, inputs, prompt_keys = (
@@ -594,8 +589,6 @@ class RecordedCompletions:
                 f"it holds calls of model {held!r}, and this client is {named!r}",
                 f"record {named!r} into a file of its own",
             )
-        if getattr(inner, "temperature", None) is not None:
-            _refuse_another_temperature(path, inner, recorded)
         client = cls(path, inner=inner, settings=settings, recorded=recorded)
         client.mode = "missing"
         client._cells = MappingProxyType(cells)
@@ -770,7 +763,6 @@ class RecordedCompletions:
             held, tag = self._held_or_tag(system, user, response_format, inputs)
             if held is not None:
                 return held
-            _refuse_another_temperature(self.path, self._inner, self._recorded)
         completion = await self._inner.generate(system=system, user=user, response_format=response_format)
         key = self._append(system, user, response_format, completion, tag, inputs)
         if self._held is not None:
@@ -1391,32 +1383,6 @@ def _client_of(recorded: Mapping[str, _Held]) -> _Client:
     """The one model and temperature a non-empty recording's calls hold (:func:`_read_recording` holds it to one)."""
     first = next(call for _, calls in recorded.values() for call in calls)
     return first.model, first.temperature
-
-
-def _refuse_another_temperature(path: Path, inner: CompletionClient, recorded: Mapping[str, _Held]) -> None:
-    """Refuse a client whose answers the file could not take, for the temperature it says it asks for.
-
-    A client that says nothing of one is held to the file's by what its first answer reports. So is one that asks for a
-    temperature over a file sent with none: whether the model takes one is known only by sending.
-
-    :param path: The recording, for the refusal.
-    :param inner: The client.
-    :param recorded: The recording's calls.
-    :raises RecordingRefused: The client states another temperature than the file's calls were sent at.
-    """
-    held = _client_of(recorded)[1] if recorded else None
-    asked = getattr(inner, "temperature", held)
-    if held is not None and asked != held:
-        raise RecordingRefused(
-            path,
-            f"it holds calls at {_temperature_words(held)}, and this client asks for {_temperature_words(asked)}",
-            f"build the client at {_temperature_words(held)}, or record it into a file of its own",
-        )
-
-
-def _temperature_words(temperature: object) -> str:
-    """A client's temperature as a refusal names it."""
-    return "no temperature" if temperature is None else f"temperature {temperature}"
 
 
 def _lookup(
