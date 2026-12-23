@@ -11,6 +11,8 @@ importing:
   runs of digits compared as numbers: ``v118`` before ``v1001``) so a later
   migration's drop or rename wins; a ``DROP TABLE`` takes every index of each table it lists, and an ``ALTER TABLE ...
   DROP COLUMN`` every index whose key, ``INCLUDE``, expression or predicate names the column, as the database does;
+- a SQLite virtual table: an R*Tree (``USING rtree(...)``, keyed by its id, its coordinates a spatial index) and a
+  sqlite-vec ANN table (``USING vec0(...)``, keyed by its ``PRIMARY KEY`` column or its ``rowid``);
 - a table list in YAML (a tool pod's ``tables.yaml``, an ``agent.yaml`` data section): every mapping with a
   ``name``, ``columns`` and a ``primary_key`` or ``indexes``.
 
@@ -149,6 +151,12 @@ _CREATE_TABLE: Final[re.Pattern[str]] = re.compile(
 _CREATE_RTREE: Final[re.Pattern[str]] = re.compile(
     rf"\bCREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{_QNAME}\s+USING\s+(?P<method>rtree(?:_i32)?)\s*\(",
     re.IGNORECASE,
+)
+#: a sqlite-vec ANN table (``CREATE VIRTUAL TABLE [IF NOT EXISTS] <name> USING vec0(<column> TEXT PRIMARY KEY,
+#: embedding float[<n>], ...)``): a table keyed by its ``PRIMARY KEY`` column, or by its ``rowid`` when it declares none;
+#: a ``partition key`` or auxiliary column is no key
+_CREATE_VEC0: Final[re.Pattern[str]] = re.compile(
+    rf"\bCREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{_QNAME}\s+USING\s+vec0\s*\(", re.IGNORECASE
 )
 _CREATE_INDEX: Final[re.Pattern[str]] = re.compile(
     rf"\bCREATE\s+(UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:{_QNAME}\s+)?ON\s+(?:ONLY\s+)?"
@@ -1081,6 +1089,12 @@ def _ddl_events(text: str) -> Iterator[tuple[str, Any]]:
                     ),
                 )
             )
+    for match in _CREATE_VEC0.finditer(text):
+        inner, _ = _paren_body(text, match.end() - 1)
+        keyed = [item for item in _split_top(_strip_comments(inner)) if _INLINE_PK.search(item)]
+        events.append(
+            (match.start(), "table", (match.group(1), (_column_of(keyed[0].split()[0]),) if keyed else ("rowid",)))
+        )
     for match in _DROP_INDEX.finditer(text):
         for name in _split_top(match.group(1)):
             events.append((match.start(), "drop_index", name))

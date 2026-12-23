@@ -142,3 +142,102 @@ def test_a_declaration_no_whole_read_goes_through_is_refused(tmp_path: Path) -> 
         )
     )
     assert _about(keyed, "partition_bounds entities: partition-bound-unused"), keyed
+
+
+#: a sqlite-vec ANN table as scriob's engine creates it: its width interpolated, its key the ``PRIMARY KEY`` column
+_VEC = """
+    def create_vector_index(conn, dim):
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS vchunks USING vec0("
+            f"chunk_key TEXT PRIMARY KEY, embedding float[{int(dim)}] distance_metric=cosine, "
+            "entity_id TEXT, path TEXT)"
+        )
+
+
+    class Vectors:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def nearest(self, vector, k):
+            return self._conn.execute(
+                "SELECT entity_id, distance FROM vchunks WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+                (vector, k),
+            ).fetchall()
+
+        def one(self, chunk_key):
+            return self._conn.execute("SELECT entity_id FROM vchunks WHERE chunk_key = ?", (chunk_key,)).fetchone()
+"""
+
+
+def _vec_config(tmp_path: Path, bounds: dict[str, PartitionBound]) -> NoWholeReadsConfig:
+    src = tmp_path / "src"
+    src.mkdir(exist_ok=True)
+    (src / "vectors.py").write_text(textwrap.dedent(_VEC), encoding="utf-8")
+    (tmp_path / "_no_whole_reads_exemptions.txt").write_text("", encoding="utf-8")
+    return NoWholeReadsConfig(
+        repo_root=tmp_path, src_roots=(src,), ledger_dir=tmp_path, dependency_schema=False, partition_bounds=bounds
+    )
+
+
+def test_a_sqlite_vec_table_is_declared_keyed_by_its_primary_key_and_may_be_bounded(tmp_path: Path) -> None:
+    """Flips if a ``CREATE VIRTUAL TABLE ... USING vec0(...)`` declares no table (its reads unknown-schema, a bound on
+    it refused as unknown), if its ``PRIMARY KEY`` column does not key a read, or if a bound on it does not let its
+    nearest-neighbour read through."""
+    unbounded = no_whole_reads_findings(_vec_config(tmp_path, {}))
+    assert _about(unbounded, "unknown-schema vchunks") == [], unbounded
+    assert _about(unbounded, "in Vectors.one:") == [], unbounded
+    assert _about(unbounded, "in Vectors.nearest:"), unbounded
+    bounded = no_whole_reads_findings(_vec_config(tmp_path, {"vchunks": _STORY}))
+    assert bounded == [], bounded
+
+
+#: tables named in a loop over a fixed tuple, as scriob's engine deletes one file's rows from each of its tables
+_LOOPED = """
+    DDL = (
+        "CREATE TABLE IF NOT EXISTS entities (id TEXT NOT NULL, path TEXT NOT NULL);"
+        "CREATE TABLE IF NOT EXISTS pages (path TEXT PRIMARY KEY, body TEXT NOT NULL)"
+    )
+
+    _TABLES = ("entities", "pages")
+
+
+    class Store:
+        def __init__(self, conn):
+            self._conn = conn
+
+        @property
+        def _maintained(self):
+            return _TABLES
+
+        def delete_path(self, rel_path):
+            for table in self._maintained:
+                self._conn.execute(f"DELETE FROM {table} WHERE path = ?", (rel_path,))
+
+        def clear(self):
+            for table in self._maintained:
+                self._conn.execute(f"DELETE FROM {table}")
+"""
+
+
+def test_a_declared_loop_name_judges_a_raw_statement_once_per_table(tmp_path: Path) -> None:
+    """Flips if a raw statement interpolating a loop name ``declared_parameters`` declares is judged as written (its
+    relation unknown, ``{}``) rather than once per declared table: each table's own key keys its delete by path, and a
+    bound on the keyless one lets its whole delete through."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "store.py").write_text(textwrap.dedent(_LOOPED), encoding="utf-8")
+    (tmp_path / "_no_whole_reads_exemptions.txt").write_text("", encoding="utf-8")
+    declared = {"Store.delete_path.table": ("entities", "pages"), "Store.clear.table": ("entities", "pages")}
+    findings = no_whole_reads_findings(
+        NoWholeReadsConfig(
+            repo_root=tmp_path,
+            src_roots=(src,),
+            ledger_dir=tmp_path,
+            dependency_schema=False,
+            declared_parameters=declared,
+            partition_bounds={"entities": _STORY},
+        )
+    )
+    assert _about(findings, "{}") == [], findings
+    assert _about(findings, "in Store.clear: whole-delete pages"), findings
+    assert [finding.split(" -- ")[0] for finding in findings] == ["src/store.py:24 in Store.clear: whole-delete pages"]

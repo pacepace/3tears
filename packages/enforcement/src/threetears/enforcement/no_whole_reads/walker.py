@@ -3031,7 +3031,9 @@ class _ModuleWalk(ast.NodeVisitor):
         a raw statement interpolating one (``FROM {quoted_table}``, or a name bound once from it) is judged against each
         declared table's own key and indexes, as a keyed helper handed one is (:meth:`_declared_calls`). Empty when it
         declares none, or past :data:`_MAX_DECLARED_COMBINATIONS`: the statement is then judged as written, its relation
-        unknown. A collection parameter's values bind a loop, never a raw statement's name, so only ``str`` ones count.
+        unknown. A collection parameter's values bind a loop, never a raw statement's name, so only ``str`` ones count,
+        and a declared loop name (``for table in self._tables``, ``<function>.table``), each value of which the loop
+        binds in turn.
 
         :param node: the function
         :ptype node: ast.FunctionDef | ast.AsyncFunctionDef
@@ -3043,7 +3045,7 @@ class _ModuleWalk(ast.NodeVisitor):
         one = {
             name: [value for value in values if isinstance(value, str)]
             for name, (values, how) in _declared_of(node, self._function, self._declared).items()
-            if how == "one"
+            if how in {"one", "loop"}
         }
         if not one or not all(one.values()):
             return []
