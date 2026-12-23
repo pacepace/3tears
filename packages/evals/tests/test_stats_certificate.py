@@ -13,9 +13,12 @@ read again against its target, so a certificate written with a claim that fails 
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import os
 import subprocess
 import sys
+from collections.abc import Mapping
 
 import pytest
 
@@ -188,12 +191,14 @@ NOT_RECERTIFIED = {
     ),
     # Named one by one, so none passes for a shape or a wording: DECIDES is where each belongs.
     "a value or rule here reaches a certified count, and no certification is asked for when it changes": (
-        "analysis/bundle/schema.py",  # whether an aspect asks a question, and on time, which the bet's lean follows
         "kernel/candidate_kind.py",  # the kinds read by the bet over the committed order
         "kernel/claims/grading.py",  # the evidence digest that seeds a claim read's draw
         "kernel/declaration.py",  # which measures a question's family holds
         "schema/claim_read.py",  # the most claims a draw takes from one cell, and the strata
-        "schema/models.py",  # the evidence dump that digest is taken over
+    ),
+    "mostly shapes; the members that decide a certified count are pinned by test_the_members_that_decide_are_the_ones_pinned": (
+        "analysis/bundle/schema.py",  # whether an aspect asks a question, and on time, which the bet's lean follows
+        "schema/models.py",  # the evidence a claim read's draw is seeded by a digest of
     ),
     "what a claim's tags count as, read only in tallying a grade, which no certified claim does": (
         "kernel/claims/extraction.py",
@@ -260,6 +265,123 @@ def test_every_package_module_a_deciding_file_imports_is_placed() -> None:
     no_longer = sorted(set(listed) - package)
     assert no_longer == [], f"in NOT_RECERTIFIED but imported by no file that decides: {no_longer}"
     assert sorted(set(listed) & set(DECIDES)) == [], "a module that decides is listed as one that does not"
+
+
+#: The members a certified count reads of modules too large to certify again whenever they change, each by its source's
+#: digest. ``Class.*`` is the names the class declares, so a field added to what the evidence digest hashes is seen too.
+#: A pin moves only in a change that certifies again: moved alone, it hides the change it is there to show.
+PINNED: Mapping[str, Mapping[str, str]] = {
+    "analysis/bundle/schema.py": {
+        "asks_a_question": "a3021d6950e22544ba874ca067739a5ba64160f213f9c1e77262ece50f67e95a",
+        "late_criteria": "1f2b4137e0d866fe949a89276dc6fb18b742efe5ed11e9ad69f56b37eec3817d",
+        "_ordered": "369dfd5088a415557c1147a9a148160196d3d6de3b37493a832ce8170a508ecc",
+        "_instant": "f78f244d169a286c32d52c878b9e7912d2acdd8e7ad8215ba5f7f829d88e2e50",
+    },
+    "schema/models.py": {
+        "ClaimEvidence.provenance_free": "58f6df209b3f3f4520bef80754d25c353bcc854393d73b747a3a99a1d98fadc7",
+        "ClaimEvidence._outside_the_digest": "71352740d997d880c07137efa86eabffe1a862bb413be6e783fcb971ed5b9dff",
+        "ClaimEvidence.DOCUMENT_PROVENANCE": "e22bf8a6a339e7bf26370f3d550aee98df5c58caf39928adf1c5ba6207a4c485",
+        "ClaimEvidence.*": "d6934c717c1cfda6cd50e9d5fb593c757edc2180428b914b950fbf8e08c051c9",
+        "ClaimEvidence.segmentation": "a91c148c6e98cc94737f176509f1ed86b3bdd1ab5857f71d66eaff2731457313",
+        "ClaimEvidence.segments": "524ed04acd723ea62a52f3f97a3d607156ae7d7b689a6df40889a76ec90d891f",
+        "ClaimEvidence.documents": "5383ad7694d97453bcc31c0db9df391a1e28a9999ef8764bf85c5508bacc1897",
+        "ClaimEvidence.session": "05e04d8f8b682ad9b311412b2eb27d60ec70ac4eba2ed5eca54ec6daff44aced",
+        "EvidenceDocument.*": "9b942f456f68f5c98fd0eea8fb9d7d6a7d8739c49aeb8f13debf6a29d51e1389",
+        "EvidenceDocument.id": "50fb52f121d825580ba633cece56d98a27fdd47026c878e591838ba6dc3db14b",
+        "EvidenceDocument.provenance": "30b99c8c89d8ce6745589de27b61a235cdfa873a73157a8b5b1b7adc6378f5c1",
+        "EvidenceDocument.title": "f2696d478827b4854ef05bca6757331a76e333ac00ea34c61a1f1cdbbfe3ce3a",
+        "EvidenceDocument.url": "a5ba7457098b92258ed9883c1a34fecaae54f6b005bcb261bb05d99bd079b773",
+        "EvidenceDocument.text": "7c4e5fed4fc480e4a5148a6b130d25426ca84469f4fa19edaca171fbc7ae2e00",
+        "EvidenceDocument.overrides": "894c8bf9bde5a09bd918c00719e0cf02a2c6f533da5fa86c2e509432cf5f0ee5",
+    },
+    "schema/claims.py": {
+        "Segment.*": "853e6748752d71e1bdbfa70462a28bcf6cc0910ca50bcaa1bd3e24c5406b339c",
+        "Segment.text": "6324ed791a40d2c67cc829c8a07cd929d0788a9596f3a39403f6e3e261f1b6f4",
+        "Segment.unit": "a406b3a65c750312f321a09bfe47652a8a33edab39ff531d8bec5b160af2b5ee",
+        "Segment.tags": "c407c68f4623955b3f7ac912a7aa5160c63545906b75ee530072c89750bba33d",
+    },
+}
+
+
+def _declared(body: list[ast.stmt]) -> dict[str, ast.stmt]:
+    """What a module's or a class's body declares, by name: its functions, classes and assignments."""
+    found: dict[str, ast.stmt] = {}
+    for statement in body:
+        if isinstance(statement, ast.FunctionDef | ast.ClassDef):
+            found[statement.name] = statement
+        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+            found[statement.target.id] = statement
+        elif isinstance(statement, ast.Assign):
+            found.update({target.id: statement for target in statement.targets if isinstance(target, ast.Name)})
+    return found
+
+
+def _moved_members(source: str, pinned: Mapping[str, str]) -> dict[str, str]:
+    """The members of ``pinned`` whose source in ``source`` is not the one pinned, each with its digest now, trailing
+    whitespace aside; ``gone`` for one it no longer declares."""
+    lines = source.splitlines()
+    module = _declared(ast.parse(source).body)
+    moved: dict[str, str] = {}
+    for member, digest in pinned.items():
+        owner, _, name = member.rpartition(".")
+        within = module.get(owner)
+        names = _declared(within.body) if isinstance(within, ast.ClassDef) else {} if owner else module
+        if name == "*" and names:
+            text = "\n".join(sorted(key for key, node in names.items() if isinstance(node, ast.AnnAssign)))
+        elif name in names:
+            node = names[name]
+            text = "\n".join(line.rstrip() for line in lines[node.lineno - 1 : node.end_lineno])
+        else:
+            moved[member] = "gone"
+            continue
+        if (now := hashlib.sha256(text.encode()).hexdigest()) != digest:
+            moved[member] = now
+    return moved
+
+
+@pytest.mark.parametrize("path", PINNED)
+def test_the_members_that_decide_are_the_ones_pinned(path: str) -> None:
+    moved = _moved_members((ROOT / _SRC / path).read_text(), PINNED[path])
+    assert not moved, (
+        f"{path}: members a certified count reads are not the ones pinned:\n  "
+        + "\n  ".join(f"{member}: {digest}" for member, digest in moved.items())
+        + f"\nCertify again from the repository's root ({COMMAND}), then move each pin in PINNED to the digest above."
+    )
+
+
+def test_a_pin_sees_its_member_change_and_nothing_else() -> None:
+    source = """
+LIMIT = 1
+
+def decides(x):
+    return x > LIMIT
+
+class Evidence:
+    text: str = "a"
+
+    def dump(self):
+        return self.text
+
+    def other(self):
+        return 1
+"""
+    unset = dict.fromkeys(("decides", "Evidence.dump", "Evidence.text", "Evidence.*"), "")
+    pins = _moved_members(source, unset)
+    assert list(pins) == list(unset) and "gone" not in pins.values()
+    assert _moved_members(source, pins) == {}
+
+    def moved_by(old: str, new: str) -> list[str]:
+        assert source.count(old) == 1
+        return list(_moved_members(source.replace(old, new), pins))
+
+    assert moved_by("LIMIT = 1\n", "LIMIT = 1\n\n\ndef added():\n    return 2\n") == []
+    assert moved_by("return 1\n", "return 2\n") == []
+    assert moved_by("return x > LIMIT\n", "return x > LIMIT  \n") == []
+    assert moved_by("x > LIMIT", "x >= LIMIT") == ["decides"]
+    assert moved_by("return self.text", "return self.text * 2") == ["Evidence.dump"]
+    assert moved_by('= "a"', '= "b"') == ["Evidence.text"]
+    assert moved_by('= "a"\n', '= "a"\n    more: int = 0\n') == ["Evidence.*"]
+    assert moved_by("def decides", "def renamed") == ["decides"]
 
 
 @pytest.mark.parametrize("path", DECIDES)

@@ -544,6 +544,8 @@ are not run on every build. Instead:
   count does not clear its target. A change anywhere else in the closure needs no certification. Every package module
   a deciding file imports is in `DECIDES`, or listed in that test's `NOT_RECERTIFIED` under why its change asks for
   none, so a module split out of one, or newly imported by one, has to be placed.
+  Of the two largest of those, `analysis/bundle/schema.py` and `schema/models.py`, that test pins the source of the
+  members a certified count reads (`PINNED`): when one changes, certify again, then move its pin.
 - **A tag is held to the same files.** `scripts/check-stats-certificate.py <commit>` refuses a commit where a `DECIDES`
   file is not the one certified, or a claim does not hold. The release workflow runs it on the commit it publishes, and
   the pre-push hook (`./scripts/install-hooks.sh`, once per clone) on every commit a tag is pushed for, a consumer's pin
