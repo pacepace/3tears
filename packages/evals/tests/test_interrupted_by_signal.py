@@ -9,7 +9,8 @@ The first signal cancels the comparison's task (``asyncio.run``'s handler), whic
   ``asyncio.run`` cancels every task once before it reports it;
 - a cell's own step running on the loop thread (a CPU-busy candidate): the cell records itself cut, then the
   interrupt ends its task and leaves the loop from there;
-- the comparison being filed on a worker thread, its cells drained: it leaves the loop as when idle, and filing goes on.
+- the comparison being filed on a worker thread, its cells drained: it leaves the loop as when idle, and filing goes on;
+- the judge's examples being graded, every cell run: the first signal ends the grading, and the comparison is filed.
 
 Each signal is sent after an event the comparison says on its stdout or stderr, never after a wait: the child is
 ``fixtures/interrupted_comparison.py``. The one wait for a state rather than a line is the idle case's: the main
@@ -269,3 +270,47 @@ def test_a_comparison_the_process_ends_before_filing_says_it_was_not_filed(tmp_p
     (said,) = [line for line in stderr if "was not filed" in line]
     assert "may run cells you have already seen" in said
     assert ("out", "campaign written") not in child.seen
+
+
+@pytest.mark.parametrize("mode", ["judging", "judging-busy"])
+def test_a_sigint_landing_while_the_judge_s_examples_are_graded_leaves_the_comparison_filed_once(
+    mode: str, tmp_path: Path
+) -> None:
+    """Every cell has run when the judge grades its examples, so an interrupt there files the comparison: one that ends
+    the judge's call where it awaits, or a second landing in its running step. Run again, no cell runs."""
+    store = tmp_path / "evals.sqlite"
+    child = _Child(mode, store)
+    child.until(lambda name, line: (name, line) == ("out", "judging"))
+    child.process.send_signal(signal.SIGINT)
+    if mode == "judging-busy":
+        child.until(lambda name, line: (name, line) == ("out", "cancel asked"))
+        child.process.send_signal(signal.SIGINT)
+    code, stderr = child.finish()
+
+    assert code == -signal.SIGINT and stderr[-1] == "KeyboardInterrupt", stderr
+    assert child.seen.count(("out", "campaign written")) == 1, child.seen
+    assert not any("was not filed" in line for line in stderr), stderr
+    filed, rows = _recorded(store)
+    every = {(n, arm) for n in range(12) for arm in "ab"}
+    assert len(filed) == 1 and child.cells("answered") == every
+    assert set(rows) == every and all(row == [("completed", False)] for row in rows.values()), rows
+
+    again = _Child("judged", store)
+    code, stderr = again.finish()
+    assert code == 0, stderr
+    assert again.cells("answered") == set()
+
+
+def test_a_comparison_interrupted_while_its_examples_are_graded_says_so_where_it_cannot_be_filed(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / "evals.sqlite"
+    child = _Child("judging-failing", store)
+    child.until(lambda name, line: (name, line) == ("out", "judging"))
+    child.process.send_signal(signal.SIGINT)
+    code, stderr = child.finish()
+
+    assert code == -signal.SIGINT, stderr
+    (said,) = [line for line in stderr if "was not filed" in line]
+    assert said.startswith("Interrupted: ") and "the disk is full" in said
+    assert _recorded(store)[0] == []

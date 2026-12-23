@@ -26,6 +26,7 @@ vocabulary: ``Eval(...).run(host=as_host([...], store=...), scope=...)``.
 from __future__ import annotations
 
 import ast
+import asyncio
 import csv
 import inspect
 import json
@@ -59,6 +60,7 @@ from threetears.evals.quick.one_call import (
     NO_NAME_FOR_THE_ARM,
     SHARED_ARM_MODEL,
     CallableArm,
+    InterruptedFiling,
     Launched,
     callable_host,
     grade_judge_examples,
@@ -742,16 +744,28 @@ class Eval:
             # Graded once for the eval, after its arms, through the judge every arm's answers were graded by, each
             # example judged as a cell's answer is (the classifier's label hidden alike), and held to what the arms
             # left of the eval's cap. A grading that fails is said on the reading, so the arms' results still land.
-            examples = await grade_judge_examples(
-                host,
-                judge,
-                summaries[0].template_id,
-                scope_id,
-                k=self.k,
-                expected=None if self.plan.classifier is None else partial(expected_label, name=self.plan.classifier),
-                max_cost_usd=self.max_cost_usd,
-                landed_usd=_landed_usd(summaries),
-            )
+            try:
+                examples = await grade_judge_examples(
+                    host,
+                    judge,
+                    summaries[0].template_id,
+                    scope_id,
+                    k=self.k,
+                    expected=None
+                    if self.plan.classifier is None
+                    else partial(expected_label, name=self.plan.classifier),
+                    max_cost_usd=self.max_cost_usd,
+                    landed_usd=_landed_usd(summaries),
+                )
+            except (asyncio.CancelledError, KeyboardInterrupt) as first:
+                # Every run has finished, so they are filed before the interrupt goes on, as one cut while they ran is:
+                # a run again reads their cells rather than drawing them anew, and grades the examples then.
+                if self.comparison:
+                    filing = InterruptedFiling(partial(file_cancelled, launched))
+                    further = await filing.to_its_end(host.blocking_executor)
+                    if further is not None:
+                        raise further from first
+                raise
         keyed, control, runs_of, filed = campaign(launched)
 
         def declared() -> Result:

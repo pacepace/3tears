@@ -2439,7 +2439,7 @@ class Launched:
     cancelled: bool = False
 
 
-class _Filing:
+class InterruptedFiling:
     """One filing of what an interrupted comparison recorded: run once, on a worker thread, and said on stderr where it
     does not complete.
 
@@ -2582,8 +2582,8 @@ async def launch_arms(
     :param on_cancel: Handed what the runs recorded (:attr:`Launched.cancelled` set) when a cancel lands while they
         run, once they are settled cancelled and before the cancel goes on, for the caller to file (a comparison's:
         the results it observed are kept). Called once, on a worker thread, and waited for to its end even through a
-        further interrupt (:class:`_Filing`), and then the cancel that landed is re-raised. One that raises is recorded,
-        and said on stderr. ``None`` re-raises the cancel once the runs are settled.
+        further interrupt (:class:`InterruptedFiling`), and then the cancel that landed is re-raised. One that raises
+        is recorded, and said on stderr. ``None`` re-raises the cancel once the runs are settled.
     :return: Each arm's finished run's summary, read back from the store, in arm order.
     :rtype: list[EvalSummary]
     :raises ValueError: The cases, the arms, the graders, the cap or the world refused, each naming why; a host of the
@@ -3017,7 +3017,7 @@ async def launch_arms(
                 raise
             second = await drain(launched_in[0] if launched_in else None, [run.id for run in runs])
             # Filed once, to its end, whatever interrupt lands meanwhile, or said on stderr not to have been.
-            filing = _Filing(partial(file_cancelled, on_cancel))
+            filing = InterruptedFiling(partial(file_cancelled, on_cancel))
             second = await filing.to_its_end(host.blocking_executor) or second
             if second is not None:
                 # The second Ctrl+C is the interrupt the person gave, so it is the one raised, after the first cancel:
@@ -3153,6 +3153,7 @@ __all__ = [
     "CallableKind",
     "Candidate",
     "ExpectedLabel",
+    "InterruptedFiling",
     "NO_NAME_FOR_THE_ARM",
     "Scorer",
     "callable_host",
