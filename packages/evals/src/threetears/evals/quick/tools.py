@@ -42,7 +42,7 @@ from threetears.evals.kernel.cassettes import Recordable, ToolLike, ToolWrap
 from threetears.evals.kernel.host import ApparatusError, ReplayMiss
 from threetears.evals.schema import RecordedCall
 from threetears.evals.schema.hashing import canonical_digest
-from threetears.evals.testing.record_switch import RECORD_ENV, rerecording  # RECORD_ENV re-exported
+from threetears.evals.kernel.record_switch import RECORD_ENV, rerecording  # RECORD_ENV re-exported
 
 #: A tool a candidate calls: a function of keyword arguments returning a JSON value, sync or async. The
 #: keyword arguments are what a recording is keyed by, so a call is made with keywords only.

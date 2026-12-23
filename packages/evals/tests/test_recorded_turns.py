@@ -15,7 +15,7 @@ import httpx
 import pytest
 
 from threetears.evals.providers import Catalogue, Model
-from threetears.evals.testing import RECORD_ENV
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.schema import TurnToolResult, TurnToolSpec, TurnMessage
 from threetears.evals.testing import RecordedTurns, RecordingRefused
 

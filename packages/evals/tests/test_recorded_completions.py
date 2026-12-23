@@ -21,7 +21,7 @@ from threetears.evals.kernel import CallUsage, OutOfRunBudget, PlannedCall
 from threetears.evals.kernel.eval_scope import eval_running
 from threetears.evals.kernel.host import ReplayMiss
 from threetears.evals.providers import describe_failure
-from threetears.evals.testing import RECORD_ENV
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.run import run_judge_llm
 from threetears.evals.schema import (
     CellIdentity,

@@ -88,7 +88,7 @@ from threetears.evals.quick.result import (
     with_judge_examples,
     with_said,
 )
-from threetears.evals.testing.record_switch import rerecording
+from threetears.evals.kernel.record_switch import rerecording
 from threetears.evals.quick.world import World, WorldRunner
 from threetears.evals.run.curation import set_run_archived
 from threetears.evals.storage import InMemoryDocumentStore, SqliteDocumentStore

@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from threetears.evals.testing import RECORD_ENV
+from threetears.evals.kernel import RECORD_ENV
 
 from packages.evals.tests.script_loader import load_script
 

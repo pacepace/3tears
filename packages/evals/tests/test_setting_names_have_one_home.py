@@ -1,8 +1,8 @@
 """The recording switch and the fallback-list names are spelled in one place, and every reader imports them.
 
-``THREETEARS_EVALS_RECORD`` is :data:`threetears.evals.testing.RECORD_ENV`, read by
-:func:`threetears.evals.testing.rerecording` (``testing/record_switch.py``, below both the engine and the client, which
-may not import each other; ``threetears.evals.quick.tools`` re-exports it), and
+``THREETEARS_EVALS_RECORD`` is :data:`threetears.evals.kernel.RECORD_ENV`, read by
+:func:`threetears.evals.kernel.rerecording` (``kernel/record_switch.py``, which both the engine and the client reach,
+though neither may import the other; ``threetears.evals.quick.tools`` re-exports it), and
 ``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` is :func:`threetears.evals.providers.wire.fallback_list_variable`, which
 only the client and the tools outside it read. A reader that spells either name itself goes inert at
 the next rename and nothing says so: the on-ramp's fallback guard did, and let a live run be billed on a second key
@@ -31,13 +31,13 @@ from typing import Final
 import pytest
 
 from threetears.evals.providers.wire import fallback_list_variable
-from threetears.evals.testing import RECORD_ENV
+from threetears.evals.kernel import RECORD_ENV
 
 PACKAGE: Final = Path(__file__).resolve().parents[1]
 
 #: Where each name is spelled: the only files allowed to, the switch's and the fallback lists'.
 HOMES: Final = (
-    PACKAGE / "src" / "threetears" / "evals" / "testing" / "record_switch.py",
+    PACKAGE / "src" / "threetears" / "evals" / "kernel" / "record_switch.py",
     PACKAGE / "src" / "threetears" / "evals" / "providers" / "wire.py",
 )
 
@@ -117,7 +117,7 @@ def test_no_file_spells_the_recording_switch_or_a_fallback_list_name_outside_its
     spelled = [site for path in _walked() for site in _spellings(path)]
 
     assert spelled == [], (
-        "import RECORD_ENV (or rerecording) from threetears.evals.testing, or fallback_list_variable from "
+        "import RECORD_ENV (or rerecording) from threetears.evals.kernel, or fallback_list_variable from "
         "threetears.evals.providers.wire, instead:\n" + "\n".join(spelled)
     )
 

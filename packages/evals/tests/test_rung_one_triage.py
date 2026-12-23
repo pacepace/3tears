@@ -20,7 +20,7 @@ import pytest
 from packages.evals.tests.style_support import lint_page
 
 from threetears.evals.kernel import strict_response_format
-from threetears.evals.testing import RECORD_ENV
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.quick.files import main
 from threetears.evals.testing import RecordedCompletions, RecordedPrompt
 from packages.evals.tests.example_loader import EXAMPLES

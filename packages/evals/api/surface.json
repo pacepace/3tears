@@ -3051,6 +3051,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.kernel.RECORD_ENV": {
+      "kind": "constant (str)",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.kernel.Recordable": {
       "kind": "protocol",
       "signature": "Recordable{model_dump(self, *, mode: Literal['json']) -> dict[str, Any]; model_validate(cls, obj: Any) -> Self}",
@@ -3100,6 +3105,11 @@
       "kind": "dataclass",
       "signature": "ReplayedDelivery(outcome: DeliveryOutcome, payload: P | None = None, error: str | None = None)",
       "tier": "stable"
+    },
+    "threetears.evals.kernel.rerecording": {
+      "kind": "function",
+      "signature": "",
+      "tier": "provisional"
     },
     "threetears.evals.kernel.RescoreReading": {
       "kind": "dataclass",
@@ -6771,11 +6781,6 @@
       "signature": "",
       "tier": "provisional"
     },
-    "threetears.evals.testing.RECORD_ENV": {
-      "kind": "constant (str)",
-      "signature": "",
-      "tier": "provisional"
-    },
     "threetears.evals.testing.RecordedCompletions": {
       "kind": "class",
       "signature": "RecordedCompletions(path: Path, *, inner: CompletionClient | None, settings: ClientRequestSettings | None, recorded: Mapping[str, tuple[ClientRequestSettings | None, Sequence[ReplayedCompletion]]], rerecord: str | None = None) -> None",
@@ -6813,11 +6818,6 @@
     },
     "threetears.evals.testing.ReplayedCompletion": {
       "kind": "dataclass",
-      "signature": "",
-      "tier": "provisional"
-    },
-    "threetears.evals.testing.rerecording": {
-      "kind": "function",
       "signature": "",
       "tier": "provisional"
     },

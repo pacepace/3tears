@@ -78,7 +78,6 @@ if TYPE_CHECKING:
         ReaderConformanceFailure,
         ReaderSample,
     )
-    from threetears.evals.testing.record_switch import RECORD_ENV, rerecording
     from threetears.evals.testing.recorded_completions import (
         RecordedCompletions,
         RecordedPrompt,
@@ -107,7 +106,6 @@ __all__ = [
     "RouterTransport",
     "check_refusal_negotiation",
     "READER_CONFORMANCE_CASES",
-    "RECORD_ENV",
     "RESULT_READINGS_CONFORMANCE_CASES",
     "STORE_CONFORMANCE_CASES",
     "CompletionConformanceFailure",
@@ -126,7 +124,6 @@ __all__ = [
     "StoreConformanceCase",
     "StoreConformanceFailure",
     "check_completion_conformance",
-    "rerecording",
 ]
 
 #: Each name of ``__all__``, by the module defining it: served by :func:`__getattr__` on first read, so importing this
@@ -145,8 +142,6 @@ _LAZY_EXPORTS: Mapping[str, str] = MappingProxyType(
         "RouterTransport": "threetears.evals.testing.negotiation_conformance",
         "check_refusal_negotiation": "threetears.evals.testing.negotiation_conformance",
         "READER_CONFORMANCE_CASES": "threetears.evals.testing.reader_conformance",
-        "RECORD_ENV": "threetears.evals.testing.record_switch",
-        "rerecording": "threetears.evals.testing.record_switch",
         "RESULT_READINGS_CONFORMANCE_CASES": "threetears.evals.testing.readings_conformance",
         "STORE_CONFORMANCE_CASES": "threetears.evals.testing.store_conformance",
         "CompletionConformanceFailure": "threetears.evals.testing.completion_conformance",

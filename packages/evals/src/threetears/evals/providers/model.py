@@ -83,7 +83,7 @@ from threetears.evals.schema import (
 )
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.testing import RecordedCompletions, RecordedTurns, RecordingRefused
-from threetears.evals.testing import rerecording as rerecording_asked
+from threetears.evals.kernel import rerecording as rerecording_asked
 
 __all__ = ["DEFAULT_MAX_TOKENS", "Clients", "Completion", "Model"]
 

@@ -66,7 +66,7 @@ from threetears.evals.kernel.report_snapshot import report_snapshot_id
 from threetears.evals.kernel.numbers import spell_dollars
 from threetears.evals.providers import Catalogue, Model, ProviderError
 from threetears.evals.providers.model import DEFAULT_MAX_TOKENS
-from threetears.evals.testing import RECORD_ENV
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.run.judge import JUDGE_CALL_ATTEMPTS
 from threetears.evals.quick.files import RunResult, Runnable, runnable
 from threetears.evals.harness.writer_cases import writer_case_freeze

@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from threetears.evals.testing import RECORD_ENV
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.quick.files import main as run_example
 from threetears.evals.schema import ClientRequestSettings
 from threetears.evals.schema.call_inputs import bind_call_inputs, current_call_inputs

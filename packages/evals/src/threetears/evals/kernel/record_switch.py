@@ -4,7 +4,8 @@
 ships: the completion client's (:class:`~threetears.evals.providers.Model`), a world's tool answers
 (:class:`~threetears.evals.quick.tools.ToolRecording`) and the on-ramp's. Each asks :func:`rerecording` rather than
 reading the environment, and a script or test that sets or clears the switch imports :data:`RECORD_ENV`, so a rename
-moves every reader. It sits under the testing root, below both the engine and the client, so either imports it.
+moves every reader. It sits in the kernel, which both the engine and the client reach (the client through the
+kernel root).
 """
 
 from __future__ import annotations

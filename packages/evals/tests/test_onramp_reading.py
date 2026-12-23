@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from threetears.evals.testing import RECORD_ENV
+from threetears.evals.kernel import RECORD_ENV
 
 from packages.evals.onramp.campaign import CASES, HELD_OUT, TIERS, TRANSCRIPTS, main, quote, registry, run_record
 from packages.evals.onramp.plan import (

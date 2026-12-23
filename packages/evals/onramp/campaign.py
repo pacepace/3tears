@@ -32,7 +32,7 @@ from typing import Any, cast
 
 from threetears.evals import Eval, Model, Result
 from threetears.evals.providers.wire import fallback_list_variable
-from threetears.evals.testing import rerecording
+from threetears.evals.kernel import rerecording
 
 from .agent import (
     AGENT,
