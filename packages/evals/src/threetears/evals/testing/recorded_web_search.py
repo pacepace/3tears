@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Final, Self
 
 from threetears.evals.schema.web_search import WebPage, WebSearch, WebSearchResult
+from threetears.evals.kernel.runner_spend import noting_misses
 from threetears.evals.testing.recorded_completions import RecordingRefused
 
 __all__ = ["RecordedWebSearch"]
@@ -160,9 +161,10 @@ class RecordedWebSearch:
         if held is not None:
             return WebSearchResult(pages=held, usd=0.0, replayed=query in self._earlier, searched=False)
         if self._inner is None:
-            raise RecordingRefused(
-                self._path, f"it holds no search {query!r} for the web search {self.identity!r}", self._remedy
-            )
+            with noting_misses():  # a runner may catch a miss and answer anyway: its cell still fails
+                raise RecordingRefused(
+                    self._path, f"it holds no search {query!r} for the web search {self.identity!r}", self._remedy
+                )
         result = await self._inner.search(query)
         with self._lock:
             if query not in self._recorded:

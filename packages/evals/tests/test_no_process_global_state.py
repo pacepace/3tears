@@ -168,7 +168,8 @@ ALLOWED: dict[tuple[str, str], str] = {
     ),
     ("threetears/evals/kernel/runner_spend.py", "_SPEND"): (
         "a ContextVar, so its value is per task, never per process: the callable kind sets it around one runner "
-        "call, in that cell's own task, and resets it on leaving; it holds that call's spend ledger, never a host"
+        "call, in that cell's own task, and resets it on leaving; it holds that call's spend ledger and replay "
+        "misses, never a host"
     ),
     ("threetears/evals/kernel/eval_file.py", "_LOADING_DIR"): (
         "a ContextVar, so its value is per load and per task, never per process: loading_eval_file sets it around "

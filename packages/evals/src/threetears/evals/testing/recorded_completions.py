@@ -78,7 +78,8 @@ the inner client's, read through, so the recorder is a bound client exactly when
 ``AttributeError`` naming it). Replaying, ``model_name`` is the model the recording holds, and ``price_ceiling`` is
 ``0.0``: a replay sends nothing and costs nothing.
 
-**A miss is refused, never served live** by a replay. A prompt the recording does not hold, one it holds only under
+**A miss is refused, never served live** by a replay, and a runner that catches the refusal still fails its cell
+(:mod:`threetears.evals.kernel.runner_spend`). A prompt the recording does not hold, one it holds only under
 other request settings, or one asked more times than it was recorded, raises :class:`RecordingRefused` naming the
 prompt (its first 80 characters) or the settings that differ, and how to record what is missing. A missed call that
 3tears-evals makes itself (a judge's, a claims grader's, a simulated user's), told by the reply schema it sends, is
@@ -153,6 +154,7 @@ from typing import Any, ClassVar, Final, Literal, NamedTuple, Self, get_args
 from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.eval_scope import RunningEval, running_eval
 from threetears.evals.kernel.host.apparatus import ReplayMiss
+from threetears.evals.kernel.runner_spend import noting_misses
 from threetears.evals.schema.logs import get_logger
 from threetears.evals.schema.call_inputs import current_call_inputs
 from threetears.evals.schema.completion import (
@@ -745,6 +747,11 @@ class RecordedCompletions:
         :raises CompletionConformanceFailure: Recording, the inner client's completion lacks a member, or holds a value
             of the wrong type or one JSON cannot hold.
         """
+        with noting_misses():  # a runner may catch a miss and answer anyway: its cell still fails
+            return await self._answer(system, user, response_format)
+
+    async def _answer(self, system: str, user: str, response_format: dict[str, Any] | None) -> CompletionResult:
+        """:meth:`generate`, a miss raised."""
         bound = current_call_inputs()
         inputs = None if bound is None else _plain(bound)
         if self._inner is None:
