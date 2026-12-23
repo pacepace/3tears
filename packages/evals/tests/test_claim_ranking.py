@@ -948,7 +948,7 @@ def test_the_aspect_page_says_each_claims_caveat_under_its_scoreboard_on_the_arm
         r"cells it graded\.$",
         "pending": r"^The claims on rules\.claims are not yet known for 1 cell of (?P<arm>.+): each waits on its stored "
         r"grade, which is no loss\.$",
-        "web skipped": r"^The web budget of rules\.claims skipped claims in 2 cells of (?P<arm>.+): each reads "
+        "web skipped": r"^The web check of rules\.claims left claims unchecked in 2 cells of (?P<arm>.+): each reads "
         r"unverifiable, never false, so its false claims there may be undercounted\.$",
         "web lost": r"^The web check of rules\.claims failed in 1 cell of (?P<arm>.+): its undecided claims read "
         r"unverifiable, never false, so its false claims there may be undercounted\.$",
@@ -987,7 +987,7 @@ def test_a_claim_a_regrade_had_no_stored_web_check_for_is_its_own_caveat_and_lin
 
     page = report_markdown(build_code_only_report(bundle, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c"))
     said = {
-        "budget": r"^The web budget of rules\.claims skipped claims in 1 cell of (?P<arm>.+): each reads unverifiable, "
+        "budget": r"^The web check of rules\.claims left claims unchecked in 1 cell of (?P<arm>.+): each reads unverifiable, "
         r"never false, so its false claims there may be undercounted\.$",
         "unstored": r"^A re-grade of rules\.claims found no stored web check for some claims in 1 cell of (?P<arm>.+), "
         r"and searched nothing: each reads unverifiable, never false, so its false claims there may be undercounted; "
