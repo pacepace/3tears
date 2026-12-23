@@ -2476,6 +2476,7 @@ class _ModuleWalk(ast.NodeVisitor):
         key_sources: KeySources | None = None,
         scope_sources: ScopeSources | None = None,
         declared_actions: bool = False,
+        partitioned: frozenset[str] = frozenset(),
     ) -> None:
         """prepare a walk of one module.
 
@@ -2546,10 +2547,13 @@ class _ModuleWalk(ast.NodeVisitor):
             is judged as the keyed read of its child 3tears runs for it (:meth:`_judge_declared_action`): when the
             walked repo does not hold 3tears' ``delete_cascade`` module, whose reads are judged per construction there
         :ptype declared_actions: bool
+        :param partitioned: the tables a sound partition bound declares, lower-case and bare (:attr:`Reader.partitioned`)
+        :ptype partitioned: frozenset[str]
         :return: nothing
         :rtype: None
         """
         self.path = path
+        self._partitioned = partitioned
         self._bounded = bounded if bounded is not None else Bounded()
         self._never_none = never_none
         self._match_builders = dict(match_builders or {})
@@ -3055,7 +3059,9 @@ class _ModuleWalk(ast.NodeVisitor):
         a raw statement interpolating one (``FROM {quoted_table}``, or a name bound once from it) is judged against each
         declared table's own key and indexes, as a keyed helper handed one is (:meth:`_declared_calls`). Empty when it
         declares none, or past :data:`_MAX_DECLARED_COMBINATIONS`: the statement is then judged as written, its relation
-        unknown. A collection parameter's values bind a loop, never a raw statement's name, so only ``str`` ones count.
+        unknown. A collection parameter's values bind a loop, never a raw statement's name, so only ``str`` ones count,
+        and a declared loop name (``for table in self._tables``, ``<function>.table``), each value of which the loop
+        binds in turn.
 
         :param node: the function
         :ptype node: ast.FunctionDef | ast.AsyncFunctionDef
@@ -3067,7 +3073,7 @@ class _ModuleWalk(ast.NodeVisitor):
         one = {
             name: [value for value in values if isinstance(value, str)]
             for name, (values, how) in _declared_of(node, self._function, self._declared).items()
-            if how == "one"
+            if how in {"one", "loop"}
         }
         if not one or not all(one.values()):
             return []
@@ -3252,6 +3258,7 @@ class _ModuleWalk(ast.NodeVisitor):
             template=self._schema.templates.get(self.path),
             source_ids=ids,
             source_unit=unit,
+            partitioned=self._partitioned,
         )
 
     def _judge_string(self, node: ast.expr) -> None:
@@ -3321,7 +3328,7 @@ class _ModuleWalk(ast.NodeVisitor):
             return
         scope = (self._branch_scopes[-1] or [self._envs[-1]])[0]
         text = _string_text(node, scope, self._produced_by, self._key_expression)
-        if text is not None and is_sql(text):
+        if text is not None and is_sql(text, run=self._run_as_written(node)):
             self.statements.append(
                 WrittenStatement(self.path, getattr(node, "lineno", 0), self._function, text, self._reader(node))
             )
@@ -3346,7 +3353,9 @@ class _ModuleWalk(ast.NodeVisitor):
         reader = self._reader(node)
         if template is not None:
             reader = replace(reader, template=self._schema.templates[template])
-        for finding in judge_sql(text, reader) if text is not None and is_sql(text) else []:
+        for finding in (
+            judge_sql(text, reader) if text is not None and is_sql(text, run=self._run_as_written(node)) else []
+        ):
             if (finding.kind, finding.table) in judged:
                 continue
             judged.add((finding.kind, finding.table))
@@ -3539,6 +3548,17 @@ class _ModuleWalk(ast.NodeVisitor):
             or bare in self._registered
             or (self._transient is not None and self._transient.search(bare) is not None)
         )
+
+    def _run_as_written(self, node: ast.expr) -> bool:
+        """whether a string expression is handed straight to a call running it as SQL (:meth:`_runs`).
+
+        :param node: the expression
+        :ptype node: ast.expr
+        :return: whether it is
+        :rtype: bool
+        """
+        parent = self._parents.get(node)
+        return isinstance(parent, ast.Call) and self._runs(parent, node)
 
     def _runs(self, call: ast.Call, argument: ast.expr) -> bool:
         """whether ``call`` runs ``argument`` as SQL, as written.
@@ -6725,7 +6745,8 @@ class _ModuleWalk(ast.NodeVisitor):
             self._hit(node, *found)
 
     def _judge_named_sql(self, node: ast.Call) -> None:
-        """a head run through a name bound to it: ``sql = f"SELECT ... FROM {t}"; conn.fetch(sql)``.
+        """a head run through a name bound to it: ``sql = f"SELECT ... FROM {t}"; conn.fetch(sql)``; and a parenthesised
+        query so run (``sql = "((SELECT ...))"``), SQL only where it is run (:func:`is_sql`), so judged here in full.
 
         :param node: an executing call
         :ptype node: ast.Call
@@ -6735,10 +6756,16 @@ class _ModuleWalk(ast.NodeVisitor):
         argument = node.args[0] if node.args else None
         if isinstance(argument, ast.Name) and argument.id in self._envs[-1]:
             text = self._envs[-1][argument.id]
-            if is_sql(text):
+            if is_sql(text, run=True):
+                # where it is written it was a fragment, judged nowhere: every finding of it is this call's
+                unjudged = not is_sql(text)
                 for finding in judge_sql(text, self._reader(node)):
-                    if finding.kind == HEAD and not self._transient_table(finding.table):
+                    if self._transient_table(finding.table):
+                        continue
+                    if finding.kind == HEAD:
                         self._hit(node, f"whole-select {finding.table}", text)
+                    elif unjudged and finding.kind != KEYED_COUNT:
+                        self._hit(node, f"{finding.kind} {finding.table}", text)
 
     def _call(
         self,
@@ -10251,6 +10278,7 @@ def scan_whole_reads(
     declared_parameters: Mapping[str, tuple[str, ...]] | None = None,
     bounded_producers: Mapping[str, BoundBy] | None = None,
     bound_relations: Mapping[str, str] | None = None,
+    partitioned: frozenset[str] = frozenset(),
 ) -> WholeReadScan:
     """walk every module under ``src_roots`` and record every whole read, write and call.
 
@@ -10300,6 +10328,9 @@ def scan_whole_reads(
     :param bound_relations: ``Class.member`` onto its kind (:data:`BOUND_KINDS`): a relation of keys the statement
         binds as its own parameter, read as :data:`BOUND_RELATION_TEXT` or its membership test
     :ptype bound_relations: Mapping[str, str] | None
+    :param partitioned: the tables a sound partition bound declares, lower-case and bare: each statement is judged
+        with them read as keyed, one relation at a time (:attr:`Reader.partitioned`)
+    :ptype partitioned: frozenset[str]
     :return: the walk
     :rtype: WholeReadScan
     """
@@ -10409,6 +10440,7 @@ def scan_whole_reads(
                 key_sources=key_sources,
                 scope_sources=scope_sources,
                 declared_actions=declared_actions,
+                partitioned=partitioned,
             )
 
         # each foreign-key action a module declares to 3tears is judged where it is constructed, unless the walk holds

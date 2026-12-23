@@ -5,6 +5,26 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-23 (a write's USING / FROM tables are reads).** Asked "Should the no-whole-reads gate also judge the
+USING/FROM tables of an UPDATE or DELETE as reads, in v0.101.0?": "1 yes". So in 0.101.0 every data relation an
+`UPDATE ... FROM` or a `DELETE ... USING` names beside its target is judged as a `SELECT`'s relation is, bounded or
+not: one read by no key of its own, no join to a keyed relation and no partition bound is reported; bound rows
+(`unnest($1::uuid[]) AS u(id)`) read no table; a whole read of one (a dedup's self-join before a unique index) takes
+the exemption or declaration a read takes. Landed in `threetears.enforcement.no_whole_reads.sql` (`_judge_write`,
+`_source_reads`), tests in `packages/enforcement/tests/no_whole_reads/test_write_sources.py`; PR #1657.
+
+**2026-12-23 (a table bounded by one story reads whole, in 0.101.0).** Asked in the metallm-deploy session whether
+to add the "bounded by one story" category of accepted whole read to the no-whole-reads gate in 0.101.0: "yes, but
+why wait to 101.1? Is there a reason we can't do it now?" So the category ships in 0.101.0: a table that holds one
+partition's derived rows alone, rebuilt from that partition's source (scriob's world-graph index, one story's rows),
+declared in `NoWholeReadsConfig.partition_bounds` with its partition and reason, its every read let through printed
+on each run. #1653's two gate fixes (a Python module's DDL replayed in source order, a column's inline `REFERENCES`
+a foreign key) ride along in the same release at the owner's ask for fixes in this release. Landed in
+`threetears.enforcement.no_whole_reads.partitioned` (applied per relation through `sql.Reader.partitioned`) and
+`threetears.enforcement.no_whole_reads.schema`, tests in `packages/enforcement/tests/no_whole_reads/`
+(`test_partition_bound.py`, `test_inline_references.py`, `test_migration_order.py`); PR #1657, change
+`.prawduct/changes/no-whole-reads-partition-bound.md`.
+
 **2026-12-23 (a no-thinking call on the Claude CLI route goes at low effort).** Asked whether metallm's cheap stages
 should run at `low` effort on the Claude CLI subscription route when they ask for no thinking (a call that passes
 `thinking={"type": "disabled"}` and names no effort), where the API route sends `high`: "yes". On a model that refuses

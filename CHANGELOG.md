@@ -447,6 +447,65 @@ CORS rule on the bucket allowing `PUT` from the page's origin with `Content-Type
 signed). On AWS a tagged upload also needs `s3:PutObjectTagging`. Signing checks neither, so without them the pod logs a
 signed upload and the browser's is refused.
 
+### enforcement: the no-whole-reads gate lets a table bounded by one partition read whole, and prints each read
+
+**Added:** `NoWholeReadsConfig.partition_bounds`, a table onto
+`threetears.enforcement.no_whole_reads.PartitionBound(partition=..., reason=...)`: a table that holds one partition's
+derived rows alone, rebuilt from that partition's source (one story's index). A read of a declared table of any of
+these kinds passes: `whole-select`, `whole-aggregate`, `whole-delete`, `whole-update`, `non-key-where`,
+`unbound-where`, `unknown-schema` (a filtered read of a declared table with no key) and `unknown-predicate` (a
+predicate interpolated at run time); `truncate`, `whole-maintenance`, `whole-copy-out` and `unkeyed-sort` (a keyset
+listing's sort column with no index fitting it) are judged as before. So does a call into a function whose every
+whole read is one, and a `whole-call` (`rebuild()`) reaching only such functions, or rebuilds of them. The bound is
+applied per relation inside the SQL judge: a declared table counts as read by key, so a join of it to another table's
+whole read (`FROM entities e JOIN accounts a ON a.owner = e.name`, `FROM entities, accounts`) still reports that
+table, and a join from it by the other table's key passes. Every read the bound is what lets through is printed and
+warned on each run, `partition-bound <partition> <path>:<line> in <function>: <kind> <table> -- <reason>`; one an
+exemption or a declaration already accepts is printed by that alone. A read of any table not declared is judged as
+before. A bound with a reason under 30 characters
+(`partition-bound-no-reason`), no partition (`partition-bound-no-partition`), on a table no declaration the gate
+reads creates (`partition-bound-unknown-table`), or that no whole read goes through (`partition-bound-unused`) is a
+finding, and lets nothing through.
+
+**Changed:** the relations an `UPDATE ... FROM` or a `DELETE ... USING` names beside its target are judged as reads,
+as a `SELECT`'s relations are (owner ruling 2026-12-23): one read by no key of its own and no join to a keyed relation
+(`non-key-where`, `unbound-where`, `whole-select` with no `WHERE`, `unknown-predicate` beside a bare interpolation) is
+reported, whether the target is keyed or not; one joined by its key to a keyed relation passes, and bound arrays
+(`FROM unnest($1::uuid[]) AS u(id)`, several arrays alike) read no table. A `SET`'s `IS DISTINCT FROM` names no
+relation. In a write, a derived table or a CTE's body, an unqualified column-to-column condition (`WHERE tid =
+aid`) now joins that level's own relations, as it already did at a statement's top level and as an `ON` does; before,
+it counted every relation there as read by key, as if compared with an outer row. It binds an outer row's column only
+in a subquery that has one (in a predicate, a select list, an expression such as `IS DISTINCT FROM (SELECT ...)`, or
+a `LATERAL` item), over one relation. A query written in parentheses with more after them (`(SELECT ...) UNION
+(SELECT ...)`, `(SELECT ...) ORDER BY k LIMIT 9`), or handed straight to a call running it (`execute("((SELECT
+...))")`), is SQL the gate judges and the use-the-helper rule shapes; before, it was taken for text and nothing in it
+was judged. One parenthesised group alone, not run where it is written, stays a fragment (a scalar subquery, a derived
+table's body) judged in the statement that splices it in. 3tears' own `ScopeEpochs._read_changed` writes its legs'
+columns as named (`"pending"`, `"epoch"`, `"scope"`), the same statement, so the gate reads each leg's key and index. A `CREATE VIRTUAL TABLE ... USING vec0(...)` (sqlite-vec) declares a table
+keyed by its `PRIMARY KEY` column or its `rowid`; its reads were `unknown-schema`. A raw statement interpolating a
+loop name that `declared_parameters` declares (`for table in self._tables`, declared as `<function>.table`) is
+judged once per declared table, as that option's documentation says, not as written with its relation unknown.
+
+**Fixed (#1653):** a Python module's DDL strings are replayed in source order, whatever their nesting, so a
+module-level `DROP INDEX` written after a migration function's `CREATE INDEX` drops it. A migration's downgrade (a
+function named `downgrade`, or one registered with `@<registry>.downgrade(n)`) is not replayed, so its `DROP` of
+what the upgrade creates does not drop it from the schema the gate judges against. A column's inline
+`REFERENCES` is a foreign key, named `<table>_<column>_fkey` (or by its `CONSTRAINT` name), so an `fk:` purpose
+naming one is no longer `index-fk-unknown`.
+
+**Consumers:** nothing to change. A repo whose tables each hold one partition's derived rows (scriob's engine index)
+declares them in `partition_bounds` with the reason; an index declared on a table only through a module-level
+`DROP INDEX` after a function's `CREATE INDEX` is now dropped, as the database drops it; a downgrade's DDL is no
+longer replayed. A repo declaring a bound sees a join of the bounded table to another table read by no key reported,
+naming the other table. A repo may see new findings on an `UPDATE ... FROM` or a `DELETE ... USING` whose source
+table is read by no key: key it (join it on its key to the keyed target, or to bound rows such as
+`unnest($1::uuid[])`), or, for a whole read by nature (a schema change's dedup before a unique index), take the
+exemption or `whole_read` declaration the same read as a `SELECT` would take. A write, derived table or CTE body whose only
+narrowing is an unqualified column-to-column condition (`DELETE FROM t USING a WHERE tid = aid`, `DELETE FROM t WHERE
+id = parent_id`) is now reported: qualify the columns and bind the key. A statement opening with a parenthesised
+query and more after it, or run as written, is judged for the first time, and its whole reads are reported as any
+statement's are.
+
 ### core: a BigQuery dataset as an L3
 
 **Added:** `threetears.core.backends.BigQueryL3Backend` (the `bigquery` extra), opened by
