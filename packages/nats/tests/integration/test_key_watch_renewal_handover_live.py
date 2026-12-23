@@ -231,7 +231,7 @@ async def test_every_write_across_a_renewal_arrives_once_and_in_order(
     assert during, "no write landed between the successor's connect and the old connection's close"
     heard = watcher.values()[1:]
     missing = [value for value in written if value not in heard]
-    doubled = sorted({value for value in heard if heard.count(value) > 1})
+    doubled = sorted({value for value in heard if value is not None and heard.count(value) > 1})
     assert not missing, f"{len(missing)} of {len(written)} writes never reached the watch: {missing[:5]}"
     assert not doubled, f"writes the watch heard more than once: {doubled[:5]}"
     assert heard == written, "the watch heard the writes out of order"
