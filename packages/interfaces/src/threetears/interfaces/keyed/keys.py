@@ -55,6 +55,7 @@ a set) serves it whatever its order: it reads at most one row a value.
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -272,6 +273,38 @@ def _append_keys(relation: Relation, keys: Iterable[TableKey]) -> None:
 _SETTINGS: tuple[tuple[Relation, str, object], ...] = ()
 
 
+#: held while a setting is looked at and stored (:func:`register_table_setting`)
+_SETTINGS_LOCK: Final = threading.Lock()
+
+
+def _settings_with(
+    held: tuple[tuple[Relation, str, object], ...], table: str, relation: Relation, name: str, value: object
+) -> tuple[tuple[Relation, str, object], ...]:
+    """``held`` with ``relation`` declared with ``name`` set to ``value``: unchanged when it already is.
+
+    :param held: the settings declared so far
+    :ptype held: tuple[tuple[Relation, str, object], ...]
+    :param table: the table's name as declared, for the refusal
+    :ptype table: str
+    :param relation: the table
+    :ptype relation: Relation
+    :param name: the setting
+    :ptype name: str
+    :param value: its value
+    :ptype value: object
+    :return: the settings with it
+    :rtype: tuple[tuple[Relation, str, object], ...]
+    :raises ValueError: when ``relation`` is already declared with another value of ``name``
+    """
+    declared = [setting for named, setting_name, setting in held if named == relation and setting_name == name]
+    if declared and declared[0] != value:
+        raise ValueError(
+            f"{table} is already declared with {name}={declared[0]!r} in this process; a "
+            f"declaration with {name}={value!r} would register keys the table does not hold"
+        )
+    return held if declared else (*held, (relation, name, value))
+
+
 def register_table_setting(table: str, name: str, value: object, keys: Iterable[TableKey] = ()) -> None:
     """record that the L3 table ``table`` names is declared with ``name`` set to ``value`` in this process, refusing a
     second declaration of another value: the table is one table, and keys registered under one value would be wrong
@@ -295,15 +328,11 @@ def register_table_setting(table: str, name: str, value: object, keys: Iterable[
     relation = _relation(table)
     if relation is None:
         raise ValueError(f"{table!r} names no table (schema.table, or a bare table): its setting cannot be registered")
-    declared = [held for named, setting, held in _SETTINGS if named == relation and setting == name]
-    if declared and declared[0] != value:
-        raise ValueError(
-            f"{table} is already declared with {name}={declared[0]!r} in this process; a declaration with "
-            f"{name}={value!r} would register keys the table does not hold"
-        )
-    if not declared:
-        _SETTINGS = (*_SETTINGS, (relation, name, value))
-    _append_keys(relation, keys)
+    # the look and the store in one step: two threads declaring conflicting values at once would otherwise both
+    # look before either stored, and both pass the refusal
+    with _SETTINGS_LOCK:
+        _SETTINGS = _settings_with(_SETTINGS, table, relation, name, value)
+        _append_keys(relation, keys)
 
 
 def _registered_keys(table: str) -> frozenset[TableKey]:

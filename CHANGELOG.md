@@ -34,7 +34,8 @@ raises `ValueError` naming both, and so does `register_acl_tables` on a metadata
 other way.
 
 **Added:** `threetears.interfaces.keyed.register_table_setting(table, name, value, keys=())` records a table's
-declared setting with the keys it gives the table, refusing another value of the same setting in the process. It is
+declared setting with the keys it gives the table, refusing another value of the same setting in the process; the
+look and the store are one step under a lock, so two threads declaring conflicting values at once refuse exactly one. It is
 part of `declarations()` / `restore_declarations()`, so a harness putting back each test's declarations puts back a
 setting and its keys together. A test comparing two settings puts back the declarations between them.
 
