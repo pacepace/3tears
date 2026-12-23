@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
 from dataclasses import replace
 from typing import Any, Literal
 
@@ -1041,6 +1042,51 @@ async def test_a_read_whose_review_job_s_record_is_gone_takes_the_next_review() 
     assert (await settled(host, again.structured["jobs"][0]["job_id"])).status == "completed"
     stored, _ = _stored(host, read_id)
     assert len(stored.answers) == len(stored.items)
+
+
+async def test_two_reviews_asked_for_at_once_spend_once_and_the_other_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second is asked for while the first's job record is still being written."""
+    host, fixture, _ = _world(reviewer_reply=_reply())
+    created = await _call(host, "blind_read_create", run_ids=[fixture.campaign.run_ids[0]], reviewer=REVIEWER)
+    read_id = created.structured["read_id"]
+    clients = [FixturedClient(_reply()), FixturedClient(_reply())]
+    unused = iter(clients)
+    host = _with(host, clients=lambda role, model, *, temperature=None: next(unused))
+    storage = host.eval_host.storage
+    save_job_record = storage.save_job_record
+    writing, go_on = threading.Event(), threading.Event()
+    slow: list[str] = []
+
+    def stall_the_first(document: dict[str, Any], /, *, if_match: str | None, create_only: bool = False) -> None:
+        if not slow:
+            slow.append(str(document["id"]))
+            writing.set()
+            assert go_on.wait(10), "the second review never came"
+        save_job_record(document, if_match=if_match, create_only=create_only)
+
+    monkeypatch.setattr(storage, "save_job_record", stall_the_first)
+
+    first = asyncio.create_task(_call(host, "blind_read_review", read_id=read_id))
+    try:
+        assert await asyncio.to_thread(writing.wait, 10)
+        second = await _call(host, "blind_read_review", read_id=read_id)
+    finally:
+        go_on.set()
+    asked = [await first, second]
+
+    (started,) = [each for each in asked if not each.is_error]
+    (refused,) = [each for each in asked if each.is_error]
+    assert "was started by another call" in refused.text or "is running as job" in refused.text
+    winner = started.structured["jobs"][0]["job_id"]
+    assert (await settled(host, winner)).status == "completed"
+    await settled(host, f"action:{slow[0]}")
+    stored, _ = _stored(host, read_id)
+    assert winner == f"action:{stored.review_job_id}"
+    assert len(stored.answers) == len(stored.items)
+    assert sum(len(client.calls) for client in clients) == len(stored.items), "each item is paid for once"
+    assert [client.closed for client in clients] == [1, 1], "the refused review's client is released too"
 
 
 async def test_a_read_with_no_declared_reviewer_starts_no_review() -> None:

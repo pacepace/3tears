@@ -10,10 +10,11 @@ each read is, what makes two draws one population, and the words a refusal uses 
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
-from typing import Final
+from dataclasses import dataclass, replace
+from typing import Any, Final
 
 from threetears.evals.kernel.errors import ConflictError, NotFoundError
 from threetears.evals.kernel.host.eval_host import EvalHost
@@ -21,6 +22,7 @@ from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.storage import EvalStorage
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted, job_poll, start_job
+from threetears.evals.run.job_work import JobRecorder
 from threetears.evals.schema.blind_read import BlindRead
 from threetears.evals.schema.claim_read import ClaimRead
 from threetears.evals.schema.models import EvalRun
@@ -151,7 +153,8 @@ class ReadDoor[R: (BlindRead, ClaimRead)]:
         """Refuse to start a job on a read whose latest one is still running.
 
         A job whose record is gone has ended: a core reset deletes job records and keeps the reads, which are durable,
-        and a read that waited on a record nothing will write again could never be taken up.
+        and a read that waited on a record nothing will write again could never be taken up. A record still being written
+        is never read as gone: :meth:`start` writes it before the read names the job.
 
         :param host: The host whose store holds the job's record.
         :param read: The read.
@@ -180,10 +183,12 @@ class ReadDoor[R: (BlindRead, ClaimRead)]:
         *,
         admits: Callable[[R], None] | None = None,
     ) -> JobsStarted:
-        """Name ``job`` on the read, then start it.
+        """Start ``job``, and name it on the read before it asks anything.
 
-        The read names its job before the job runs, since what the job makes is kept only from inside the job the read
-        names. One that does not start gives the read back the job it named before.
+        The job's record is written first, so a job a read names has one from the start: a record that is not there was
+        deleted, never one still to be written (:meth:`refuse_under_way`). The job then waits until the read names it,
+        since what it makes is kept only from inside the job the read names. Of two calls started at once, one names
+        its job and the other's ends ``failed`` having asked nothing.
 
         :param host: The host whose job manager runs it.
         :param read: The read, as it was when the job was admitted.
@@ -196,6 +201,8 @@ class ReadDoor[R: (BlindRead, ClaimRead)]:
         """
         eval_host = host.eval_host
         before, mine = self.job_of(read), job.work.record_id
+        decided = asyncio.Event()
+        named = False
 
         def claim(current: R) -> R:
             if admits is not None:
@@ -207,25 +214,24 @@ class ReadDoor[R: (BlindRead, ClaimRead)]:
                 )
             return current.model_copy(update={self.job_field: mine})
 
-        def release(current: R) -> R:
-            # The claim this call made, and no later one, goes back to the job before it.
-            if self.job_of(current) != mine:
-                return current
-            return current.model_copy(update={self.job_field: before})
+        async def once_named(recorder: JobRecorder[Any]) -> Any:
+            try:
+                await decided.wait()
+                if not named:
+                    raise ConflictError(
+                        f"{self.noun} {read.id} was not given to this {self.work}, so it asked nothing",
+                        remedy=f"poll the job the read names ({self.get} names it)",
+                    )
+            # prawduct:ok-broad-except — not handled: the admitted clients are released, and what stopped it is re-raised
+            except BaseException:
+                await discard()
+                raise
+            return await job.work.run(recorder)
 
-        async def rewritten(apply: Callable[[R], R]) -> None:
-            await run_blocking(eval_host.blocking_executor, self.rewrite, eval_host, read.id, read.scope_id, apply)
-
+        started = await start_job(host, replace(job, work=replace(job.work, run=once_named)))
         try:
-            await rewritten(claim)
-        # prawduct:ok-broad-except — not handled: the admitted clients are released, and what refused is re-raised
-        except BaseException:
-            await discard()
-            raise
-        try:
-            return await start_job(host, job)
-        # prawduct:ok-broad-except — not handled: a job that did not start releases its claim, and what refused is re-raised
-        except BaseException:
-            # A read names the last job that ran, which job_poll can answer for, never one that did not start.
-            await rewritten(release)
-            raise
+            await run_blocking(eval_host.blocking_executor, self.rewrite, eval_host, read.id, read.scope_id, claim)
+            named = True
+        finally:
+            decided.set()
+        return started
