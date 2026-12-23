@@ -46,23 +46,31 @@ HELD_OUT = CaseSetRef(name="writer-held-out", version=1)
 #: The scoring judge every run names unless a test says otherwise.
 SCORING_JUDGE = "google/gemini-flash"
 
-#: A candidate's own accuracy offset on each document, so it improves some documents more than others: a move of one
-#: amount on every document is never read by a t-test, which is what reads these candidates' rise.
+#: A candidate's own accuracy offset on each document: it takes back the toy corpus's own offset (0.06 below to 0.06
+#: above, by how hard the document is) and leaves a small difference of its own, so the candidate reads alike on every
+#: document and moves each one by a different amount.
 SPREAD_IMPROVEMENT: dict[str, float] = {
-    document: 0.005 * (index % 3) for index, document in enumerate(TOYHOST_DOCUMENTS)
+    document: offset + 0.005 * (index % 3)
+    for index, (document, offset) in enumerate(
+        zip(
+            TOYHOST_DOCUMENTS,
+            (0.06, 0.05, 0.04, 0.02, 0.01, 0.01, -0.01, -0.01, -0.02, -0.04, -0.05, -0.06),
+            strict=True,
+        )
+    )
 }
 
 #: What the control measures on each document.
-CONTROL: dict[str, Any] = {"cost_usd": 0.02, "total_ms": 900.0, "field_accuracy": 0.78, "layout_fidelity": None}
+CONTROL: dict[str, Any] = {"cost_usd": 0.02, "total_ms": 900.0, "field_accuracy": 0.30, "layout_fidelity": None}
 
-#: A candidate shown better than the control on every reading: cheaper, faster, more accurate. Some of its accuracy
-#: observations lie above field accuracy's declared 0 to 1 (the setting, a document's offset of up to 0.06 and a
-#: repeat's of 0.01), so no bounded reading takes it and the t-test does: held within the range at a setting of 0.92,
-#: the bounded reading called its 0.14 rise over twelve documents not separated (#1390).
+#: A candidate shown better than the control on every reading: cheaper, faster, more accurate. Field accuracy is
+#: declared on 0 to 1, so every observation stays inside it (0.95 to 0.98, the candidate's own offsets cancelling the
+#: corpus's), above the accuracy check's bar on every document, and far enough above the control for the bounded
+#: reading to separate both it and the check on twelve documents.
 BETTER: dict[str, Any] = {
     "cost_usd": 0.01,
     "total_ms": 600.0,
-    "field_accuracy": 0.99,
+    "field_accuracy": 0.96,
     "layout_fidelity": None,
     "accuracy_by_document": SPREAD_IMPROVEMENT,
 }
