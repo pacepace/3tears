@@ -1329,10 +1329,8 @@ async def test_record_missing_refuses_a_client_of_another_temperature_before_any
     path = tmp_path / "rec.jsonl"
     await _record(path, ("Held.", _Reply(content="a", temperature=held)))
     inner = _FakeBoundInner(temperature=asked)
-    client = RecordedCompletions.record_missing(inner, path, settings=BUDGETED)
-    assert (await client.generate(system=SYSTEM, user="Held.")).content == "a", "a held call sends nothing"
     with pytest.raises(RecordingRefused, match=re.escape(said)) as refused:
-        await client.generate(system=SYSTEM, user="New.")
+        RecordedCompletions.record_missing(inner, path, settings=BUDGETED)
     assert "into a file of its own" in str(refused.value)
     assert inner.asked == []
 
