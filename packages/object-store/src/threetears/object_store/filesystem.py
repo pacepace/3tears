@@ -106,6 +106,7 @@ class FilesystemObjectStore:
             )
         return entries
 
+    # deliberately NO presigned_put_url (PresignedUploadStore): a filesystem has no server to sign an upload for.
     async def presigned_get_url(self, key: str, *, expires_in: int = 300) -> str:
         # a filesystem has no server-side presign; hand back a file:// URL (expires_in is moot).
         return self._path_for(key).as_uri()

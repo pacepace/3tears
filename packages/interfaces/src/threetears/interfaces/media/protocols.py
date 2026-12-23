@@ -35,6 +35,7 @@ __all__ = [
     "ObjectHandle",
     "ObjectListing",
     "ObjectStore",
+    "PresignedUploadStore",
     "TextProvider",
     "TranscriptionProvider",
     "VisionProvider",
@@ -615,5 +616,53 @@ class ObjectStore(Protocol):
         :ptype expires_in: int
         :return: presigned URL
         :rtype: str
+        """
+        ...
+
+
+@runtime_checkable
+class PresignedUploadStore(Protocol):
+    """An object store that can sign a time-limited URL a client uploads to directly.
+
+    Separate from :class:`ObjectStore` on purpose: adding a method there would break every existing implementer and
+    test fake. A store signs an upload only when the bytes a client sends straight to the backend are the bytes it
+    would have written itself, so a store that transforms on write (client-side encryption) or has no server to sign
+    for (a filesystem) does not implement this, and a caller checks ``isinstance(store, PresignedUploadStore)``
+    before relying on it.
+    """
+
+    async def presigned_put_url(
+        self,
+        key: str,
+        *,
+        content_type: str,
+        size_bytes: int,
+        expires_in: int = 300,
+        tagging: str | None = None,
+    ) -> str:
+        """Presigned PUT URL that accepts only this size, this type and (when given) this tag.
+
+        The size, type and tag are part of the signature, so the backend refuses an upload that sends any other.
+        The client must send them as headers (``Content-Type``, ``Content-Length``, and ``x-amz-tagging`` when
+        ``tagging`` is given).
+
+        The URL works until it expires, not once: whoever holds it can send another body of the same size and type and
+        replace the object, and an upload begun before it expires can land after. So nothing checked about the object
+        holds until it is copied to a key no URL signs.
+
+        :param key: object key to write
+        :ptype key: str
+        :param content_type: the one MIME type the upload may carry
+        :ptype content_type: str
+        :param size_bytes: the exact byte length the upload must have; at least 1, and no more than the backend takes
+            in one PUT
+        :ptype size_bytes: int
+        :param expires_in: URL validity in seconds; at least 1, and no more than the backend signs for
+        :ptype expires_in: int
+        :param tagging: URL-encoded object tags the upload must send (``a=b&c=d``), or ``None`` for none
+        :ptype tagging: str | None
+        :return: presigned URL
+        :rtype: str
+        :raises ValueError: when ``size_bytes`` or ``expires_in`` is outside what the backend accepts
         """
         ...
