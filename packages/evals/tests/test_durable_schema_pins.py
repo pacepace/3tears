@@ -61,7 +61,8 @@ PINNED_DURABLE_SCHEMA_MINOR = 23
 #: Each durable type's validation JSON schema, normalised as the core pins normalise it, by ``doc_type``.
 DURABLE_SHAPE_DIGESTS: dict[str, str] = {
     # Re-taken under durable 17.23: every durable type's ``schema_minor`` default moved, the blind read gained
-    # ``earlier_reads``, and the calibration and unit ratings gained ``served_model``. Under 17.22 every durable type's ``schema_minor`` default moved, and a claim criterion's web
+    # ``earlier_reads``, the calibration and unit ratings gained ``served_model``, and ``ScheduleBars.window`` and
+    # ``behavior`` lost their read-time bounds. Under 17.22 every durable type's ``schema_minor`` default moved, and a claim criterion's web
     # budget gained ``nominate``. Under 17.21 every durable type's ``schema_minor`` default moved, and the test case
     # gained ``judged_per_unit``. Under 17.20 every durable type's ``schema_minor`` default moved, and a blind read's output
     # gained ``unit``. Under 17.19 every durable type's ``schema_minor`` default moved, and the unit rating
@@ -81,7 +82,7 @@ DURABLE_SHAPE_DIGESTS: dict[str, str] = {
     "claim_read": "5a3b0bd0e4baf89685897559680115da52b5bb400da8c0806f338f95a5e9703d",
     "eval_analyst_gap": "9e51f99102442288b192ae433886c8357f7932a96f9d04cea3c33914c5bdf4c7",
     "eval_campaign": "5e5d884b4fd74a13df69e8553167563a561a9bd904a7dfb63e0ae175f1d63bac",
-    "eval_schedule": "3009a0e541f37dbd180a112fb394b237f21fc8024edfae2916eb1ee196d404be",
+    "eval_schedule": "e3baf8a1ac1da12ea6025af239bf6a85d29fdc74085a429dcddf7b34eefb041f",
     "eval_template": "c32d0d1af85da31b45e2079aa38de0e93dfe179856c87ce70dcc11989f270593",
     "eval_test_case": "2123b4aeec69c75cbbc63a7254481e3333959329a3ebc2dbc5b97c4426ade3f1",
     "judge_config": "c23ba664ec0c37f53a4c8c5ec3457e0707ab60d61d376104d0127af0aebcdab4",

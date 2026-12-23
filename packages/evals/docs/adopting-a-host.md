@@ -1412,6 +1412,36 @@ def test_we_bind_only_declared_names() -> None:
     assert [name for name in ours if surface_tier(name) == "provisional"] == []
 ```
 
+## Upgrading: what a stored run did not record
+
+A run launched now records every coordinate of its identity, or says as it launches which one the package cannot know,
+with the remedy (a log whose lines name no served model, an `Answer` naming a model and no `served_model`). The steps
+below make good what a stored run lacks: one stored by an earlier build, or one read under a definition or a cut you
+have since moved.
+
+**The answering model.** Two runs whose responses each named no model are two cells, since two silences are no match.
+`runs_attest` (coordinate `served_model`) records your statement of the model that answered them.
+
+**Measure definitions.** A run whose results hold a host measure and that recorded no definition is compared with
+nothing until you state its definitions or read it again. `attest_measure_definitions` (`runs_attest`, coordinate
+`measure_definition`) records your statement of the definitions such runs ran under, touching no result
+(`EvalRun.measure_attestation`). `remeasure_run` reads a stored run again from what its cells stored, through your
+`HostProfile.measure_rereader`, and the run then joins the cell of the definitions it was read under, marked
+(`EvalRun.measure_remeasures`). Nothing is guessed: a stored value your reader does not answer refuses the run, and so
+does a moved measure that declares `shapes_run` (its definition decided what the run did).
+
+**Claim cuts.** A run holding a tally stored before cuts were recorded is compared with nothing until a re-measure
+records it. `remeasure_run` holds every stored cell to the cuts you declare in `HostProfile.claim_cuts`. A cell under a
+cut you still declare, or any cell where you declare none, keeps its counts, and one stored before cells recorded their
+cut has it read off its trace. A cell under a cut you no longer declare is cut again through your
+`HostProfile.claim_recut`, which answers the cell's claim evidence under a current cut from its trace. The engine then
+counts each stored grade again with each claim's unit read off its segment under the new cut, the engine's counts and
+your derived readings together. The trace keeps the evidence its grade graded, and the result's cut records where each
+segment now sits, so every later count of the cell (a re-measure of a moved definition, a re-judge, settling a pending
+row) is under the new cut. A re-cut moves units and tags only: one that adds, drops, reorders or rewrites a segment is
+your defect, named by segment. With no `claim_recut`, such a run is refused, naming the cut it was counted under and
+your current ones, and it stays in its old cut's cell.
+
 ## Upgrading: names that move
 
 **Every name that leaves a public root is written down with what replaces it, and none is kept for compatibility.**

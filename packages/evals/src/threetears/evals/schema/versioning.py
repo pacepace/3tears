@@ -1413,11 +1413,14 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   ``blind_read:<id>``. Both are then part of the rating's id, so a later read's rating replaces none of an earlier
 #:   one's (#1235). A person's rating, an agent's given outside a read and every rating stored before keep their id and
 #:   their document byte for byte. ``BlindReview`` may be stored while its reading is under way, and its ``stopped`` then
-#:   says so. **A recorded exception to the additivity rule**: a v17.22 build refuses, on its ``source`` and on its
-#:   ``id``, a rating a model reviewer gave on a read closed under this build, and a query that loads one fails there. It
-#:   ships as a minor by the owner's ruling of 2026-12-22. The sentence below is false for such a rating, and true for
-#:   every other document of this minor. A host upgrades every process before it runs another model review of a blind
-#:   read, and does not roll back past this build once one has run.
+#:   says so. ``ScheduleBars.window`` and ``behavior`` lose their read-time bounds (#1392): a window under 2 or a blank
+#:   behaviour is refused where a schedule is written, and a stored one reads, a window under 2 pooling 2. A v17.22 build
+#:   still refuses to read such a schedule, as it always did, and this build writes none. **A recorded exception to the
+#:   additivity rule**: a v17.22 build refuses, on its ``source`` and on its ``id``, a rating a model reviewer gave on a
+#:   read closed under this build, and a query that loads one fails there. It ships as a minor by the owner's ruling of
+#:   2026-12-22. The sentence below is false for such a rating, and true for every other document of this minor. A host
+#:   upgrades every process before it runs another model review of a blind read, and does not roll back past this build
+#:   once one has run.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
 DURABLE_SCHEMA_MINOR: int = 23
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""

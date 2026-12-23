@@ -7383,7 +7383,7 @@
     },
     "threetears.evals.ops.JobStatus": {
       "kind": "model",
-      "signature": "JobStatus(job_id: str, kind: JobKind, state: JobState, status: str, done: bool, progress: dict[str, Any] = dict(), run_id: str | None = None, run_ids: list[str] = list(), campaign_id: str | None = None, analysis_id: str | None = None, sweep_id: str | None = None, detail: str | None = None, faults: list[str] = list(), refusal: JobRefusal | None = None, result: dict[str, Any] | None = None)",
+      "signature": "JobStatus(job_id: str, kind: JobKind, state: JobState, status: str, done: bool, progress: dict[str, Any] = dict(), run_id: str | None = None, run_ids: list[str] = list(), campaign_id: str | None = None, analysis_id: str | None = None, sweep_id: str | None = None, detail: str | None = None, faults: list[str] = list(), refusals: list[str] = list(), cancel_requested_at: str | None = None, refusal: JobRefusal | None = None, result: dict[str, Any] | None = None)",
       "tier": "stable"
     },
     "threetears.evals.ops.judge_case_author": {

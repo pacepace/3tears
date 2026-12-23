@@ -101,6 +101,33 @@ are untouched (#1235).
 **Added:** `blind_read_get` says, of a closed read, how many of its ratings are stored (`ratings_stored`) and names each
 missing one (`ratings_missing`). Closing the read again writes those that can be written (#1234).
 
+### evals: jobs, re-grades and schedules say what happened (#1516, #1636, #1267, #1274, #1272, #1633, #1613, #1392)
+
+**Added:** `job_poll` says why a report was refused (`refusals`) and when a cancel was asked (`cancel_requested_at`). Both
+are left out when there is nothing to say (#1633, #1274).
+
+**Fixed:**
+
+- A re-grade whose store stops answering gives up within its guard's lease (#1516).
+- A schedule stored with a bar window under 2 or a blank behaviour still reads, and a window under 2 pools 2. Before, one
+  such schedule left its whole scope unticked (#1392).
+
+**For hosts:** `schedule_create` and `schedule_update` now refuse a behaviour that is only whitespace, beside an empty one
+and a window under 2 (#1392).
+
+### evals: bars, history and watches read the right readings (#1184, #1367, #1389, #1390, #1255, #1256, #1574, #1273, #932, #1200)
+
+**Fixed:**
+
+- A proposed bar on a cost or a latency is seeded from the clustered t interval, not the wider skewed one, which on a
+  few skewed cases put the bar at many times the mean. Bars already registered do not move (#1184).
+- History and watches on a host's elapsed-time measures leave out readings taken while other cells ran, and say so
+  (#1367).
+- A watch on a rubric dimension or a dual axis skips the runs never judged on it when it reads its judges' tiers
+  (part of #1389).
+- A writer cell the package's own code broke is excluded, not scored against the candidate (#1255).
+- The published action schema shows that `control_from_run_id` accepts null (#1256).
+
 ### evals: the report kit's render check draws only the pages that fail (#1541, #1532, #1531, #1494, #1535)
 
 **Changed:** `docs/eval-report-kit/scripts/check.py` writes a page picture only for a render that fails, so a passing

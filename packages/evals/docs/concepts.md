@@ -263,7 +263,7 @@ with nothing. The cut a cell's claims are counted under is part of the same defi
 decides how many units a cell has and which unit each claim counts toward, so runs counted under two cuts share no
 cell and no contrast, and a run holding a tally stored before cuts were recorded is compared with nothing. A run
 launched now records each of these; what a stored run lacks is made good as an
-[upgrade of stored data](adopting-a-host.md).
+[upgrade of stored data](adopting-a-host.md#upgrading-what-a-stored-run-did-not-record).
 pass^k splits further: on the measurement context and
 the template revision (see [Measurement context](#measurement-context)).
 

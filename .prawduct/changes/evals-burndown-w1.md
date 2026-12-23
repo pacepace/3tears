@@ -18,9 +18,14 @@ used template keeps what it measures, and names, families and primary readings t
 #1223, #1299, #1358, #1359, #1176, #1302, #1551, #1298, #1290, #1316). Two processes changing one campaign keep both
 changes (#1485). Blind reads keep the answers they paid for, page, and say which ratings are missing, and a model
 reviewer's rating names its read and served model (#1590, #1573, #1484, #1234, #1233, #1235). The report kit's check draws
-only failing pages (#1541, #1532, #1531, #1494, #1535). The claims steps bill a call through one function (part of
-#1575, #1500, #1483). Stored shapes: core minor 15.42 (`EvalRun.results_priced`) and durable minor 17.23
-(`BlindRead.earlier_reads`, `served_model` on the ratings).
+only failing pages (#1541, #1532, #1531, #1494, #1535). `job_poll` says why a report was refused and when a cancel was
+asked, a re-grade whose store hangs gives up within its lease, and a schedule with a bad bar window or a blank behaviour
+still reads (#1516, #1636, #1267, #1274, #1272, #1633, #1613, #1392). A proposed cost or latency bar is seeded from the
+clustered t interval, history and watches leave out contended elapsed times and runs never judged on the watched
+dimension, and a writer cell the package broke is excluded (#1184, #1367, part of #1389, #1390, #1255, #1256, #1574,
+#1273, #932, #1200). The claims steps bill a call through one function (part of #1575, #1500, #1483). Stored shapes: core
+minor 15.42 (`EvalRun.results_priced`) and durable minor 17.23 (`BlindRead.earlier_reads`, `served_model` on the ratings,
+and no read-time bound on `ScheduleBars.window` and `behavior`).
 
 ## Consumer note
 
