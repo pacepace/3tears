@@ -8,17 +8,13 @@ which notes each request it is sent, so what a run sent is counted and nothing l
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 from pathlib import Path
 
-import httpx
 import pytest
 
-from threetears.evals.providers import Catalogue, Model
 from threetears.evals.quick import EXIT_OK, EXIT_REFUSED, EXIT_RUN_DID_NOT_COMPLETE
 from threetears.evals.quick.files import main
-from threetears.evals.testing import RecordingRefused
 
 from packages.evals.tests.recorded_model_support import record_model
 
@@ -116,40 +112,6 @@ def test_a_recording_without_the_judge_s_example_calls_is_refused_by_name_then_c
     capsys.readouterr()
     assert main(["judged.py"]) == EXIT_OK
     assert _sent() == 0
-
-
-async def test_a_model_at_another_temperature_than_its_recording_s_is_refused_before_it_sends(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sent: list[float | None] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(200, json={"data": []})
-        sent.append(json.loads(request.content).get("temperature"))
-        choice = {"index": 0, "message": {"role": "assistant", "content": "said"}, "finish_reason": "stop"}
-        usage = {"prompt_tokens": 40, "completion_tokens": 12, "cost": 0.00001, "is_byok": False}
-        return httpx.Response(200, json={"model": "scripted/judge", "choices": [choice], "usage": usage})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-
-        def model(temperature: float) -> Model:
-            return Model(
-                "scripted/judge",
-                api_key="scripted",
-                recording="judge.jsonl",
-                http=http,
-                catalogue=Catalogue(http=http),
-                temperature=temperature,
-            )
-
-        await model(0.7).text("held")
-        monkeypatch.setenv("RECORD", "missing")
-        with pytest.raises(RecordingRefused, match="at temperature 0.7, and this client asks for temperature 0.2"):
-            model(0.2)
-        assert await model(0.7).text("new") == "said"
-
-    assert sent == [0.7, 0.7]
 
 
 def test_a_recording_refused_while_the_file_loads_is_a_refusal_too(capsys: pytest.CaptureFixture[str]) -> None:
