@@ -228,7 +228,7 @@ async def test_structured_calls_with_thinking_off_on_a_model_that_refuses_it_ans
     :data:`_THINKING_OFF_MODEL` (``claude-sonnet-5-6``) refuses a disabled thinking parameter at every effort; its
     bundled CLI (2.1.354) answers that refusal by sending the request again without the thinking field. This proves
     it on the real CLI: every shape of the batch, invoked and streamed, on the pool, must answer in its schema. With
-    no effort named, the calls go at the lowest effort, ``low``: every CLI the pool holds after them must have been
+    no effort named, the calls go at the lowest effort, ``low``: every CLI the pool started for them must have been
     launched with ``--thinking=disabled``, ``--effort=low`` and ``CLAUDE_CODE_EFFORT_LEVEL=low``, read from the
     process itself (``/proc``).
     """
@@ -237,7 +237,7 @@ async def test_structured_calls_with_thinking_off_on_a_model_that_refuses_it_ans
     from threetears.models.factory import create_chat_model  # noqa: PLC0415
     from threetears.models.providers.structured_output import structured_output_kwargs  # noqa: PLC0415
 
-    _require_the_pool()
+    before = _require_the_pool()
     caplog.set_level("INFO", logger="threetears")
     failures: list[str] = []
     calls = 0
@@ -269,11 +269,10 @@ async def test_structured_calls_with_thinking_off_on_a_model_that_refuses_it_ans
     fallbacks, _starts = _pool_events(caplog)
     assert calls == 2 * len(_TASKS), "every shape ran invoked and streamed"
     assert fallbacks == 0, f"{fallbacks} of {calls} calls ran on a CLI of their own, not the pool"
-    # The batch's calls share these CLIs when their launch options match (the model is switched per
-    # checkout, not keyed), so the CLIs that served this case need not be new. Every call so far asked
-    # for no thinking and named no effort, so every CLI the pool holds must have been launched that way.
-    held = _pool_pids()
-    assert held, "the pool holds no CLI, so none of these calls ran on one"
+    # The effort is a launch option the pool keys on, so these calls (effort low) cannot share the batch's
+    # CLIs (no thinking given, effort high): the CLIs that served them are the ones the pool started now.
+    held = _new_pool_pids(before)
+    assert held, "the pool started no CLI for these calls, so none of them ran on one at effort low"
     read = 0
     for pid in sorted(held):
         try:
@@ -348,19 +347,6 @@ def _new_pool_pids(before: set[int]) -> set[int]:
     pool = claude_cli_pool.claude_cli_pool()
     assert pool is not None
     return set(pool.known_pids()) - before
-
-
-def _pool_pids() -> set[int]:
-    """the pids of every CLI the pool holds now.
-
-    :return: the pids
-    :rtype: set[int]
-    """
-    from threetears.models import claude_cli_pool  # noqa: PLC0415
-
-    pool = claude_cli_pool.claude_cli_pool()
-    assert pool is not None
-    return set(pool.known_pids())
 
 
 def _launch_of(pid: int) -> tuple[list[str], dict[str, str]]:

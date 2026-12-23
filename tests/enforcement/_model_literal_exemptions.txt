@@ -78,6 +78,6 @@ packages/models/tests/unit/models/test_current_model_prices.py::registry keys un
 
 # the live Claude CLI batch's thinking-off case: it proves, on the release tag, that a no-thinking call through the
 # pool answers on a model that refuses a disabled thinking parameter. The model is the subject under test, and an
-# environment variable overrides it; no DEFAULT_* constant names such a model, by the owner's rule that 3tears
-# tracks no per-model facts (2026-12-22).
+# environment variable overrides it; no DEFAULT_* constant names such a model, by the owner ruling of 2026-12-22 that
+# #1639 adds to .prawduct/owner-rulings.md: "we don't want to track every model in 3tears, we want to support them".
 packages/models/tests/live/test_claude_cli_structured_output_live.py::the thinking-off case's subject: a model that refuses disabled thinking, overridable by env; not a default

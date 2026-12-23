@@ -25,17 +25,25 @@ the string `claude-sonnet-5-6` is in its binary, and 0.2.200's (2.1.353) has non
   request again without the thinking field", read from the bundled binary). The release gate proves the retry, and
   reads each pooled CLI's arguments and environment from `/proc`: `--thinking=disabled`, `--effort=low`,
   `CLAUDE_CODE_EFFORT_LEVEL=low`.
-- The subscription model sends effort `low` (`_NO_THINKING_EFFORT`, the lowest the CLI takes) to a call that asks for
-  no thinking, given or defaulted, and names no effort; it sent `high`. A model that cannot switch thinking off thinks
-  anyway, least at `low`. The HTTP negotiation's rule, with no per-model fact. Thinking on with no effort keeps
-  `high`; a named effort is kept. `CLAUDE_CODE_EFFORT_LEVEL` carries the same word. Tests in
-  `test_claude_cli_api_parity.py`, mutation-checked: the no-thinking default back to `high` fails 3, a named effort
-  ignored fails 4, `low` with thinking on fails 1.
+- The subscription model sends effort `low` (`_EXPLICIT_NO_THINKING_EFFORT`, the lowest the CLI takes) to a call whose
+  caller passed `thinking={"type": "disabled"}` itself and named no effort; it sent `high`. A deliberate
+  subscription-route rule: the CLI cannot be asked for no thinking on a model that refuses `disabled` (it drops the
+  field and the model thinks at the effort sent), so the cheapest effort stands in. No per-model fact is read. A call
+  that gives no thinking at all keeps `high`, as on the API route; thinking on with no effort keeps `high`; a named
+  effort is kept. `CLAUDE_CODE_EFFORT_LEVEL` carries the same word. Tests in `test_claude_cli_api_parity.py`,
+  mutation-checked: explicit disabled back to `high` fails 2; the default read from the defaulted thinking (every
+  call at `low`) fails 1; a named effort ignored fails 4; `low` for every call fails 2.
+- Each pooled CLI start logs its thinking and effort at DEBUG ("A pooled Claude CLI's thinking and effort");
+  `test_claude_cli_pool.py` checks it, and fails when the effort is dropped from the line.
+- The pool no longer sets `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK`, and `test_claude_cli_start_skips_version_check.py`
+  is gone. It kept the SDK from spawning `claude -v` on the event loop; 0.2.201 spawns no probe, and the flag would
+  only hide the warning that a CLI is too old to report its version, which such a CLI should give.
 - Not run here: `scripts/test-live-claude-cli.sh` needs `CLAUDE_CODE_OAUTH_TOKEN`; the release workflow runs it on
   the tag.
 
 ## Consumer note
 A host on the `claude-cli` extra resolves claude-agent-sdk 0.2.201 or newer. A host with a 14-day `exclude-newer`
-cooldown needs the same `claude-agent-sdk` exemption, or its lock cannot resolve 0.2.201 until 2027-01-04. A
-subscription call with no thinking and no effort named runs at effort `low`, where it ran at `high`; name
-`effort="high"` to keep the old one.
+cooldown needs the same `claude-agent-sdk` exemption, or its lock cannot resolve 0.2.201 until 2027-01-04. Only a
+subscription call that passes `thinking={"type": "disabled"}` and names no effort moves, from `high` to `low`: in
+metallm, the cheap stages (`services/model_answer.py`); its other calls give no thinking and keep `high`. Name
+`effort="high"` to keep the old effort with thinking off.

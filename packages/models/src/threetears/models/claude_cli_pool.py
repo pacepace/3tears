@@ -996,13 +996,6 @@ class LentClient:
         return getattr(self.client, name)
 
 
-#: Set in the process environment, it stops claude_agent_sdk spawning `claude -v` on the event loop before
-#: every CLI start (read as ``os.environ`` by its transport's ``connect``, claude_agent_sdk 0.2.163). From
-#: 0.2.201 the SDK spawns no probe and reads the version from the CLI's init message; the flag skips that
-#: read, which only warns.
-_SKIP_VERSION_CHECK_ENV = "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK"
-
-
 class PooledCliSession:
     """One live CLI subprocess, lent to exactly one caller at a time."""
 
@@ -1048,12 +1041,6 @@ class PooledCliSession:
                 name: claude_agent_sdk.AgentDefinition(description=_AGENT_DESCRIPTION, prompt=prompt)
                 for name, prompt in prompts.items()
             }
-        # The SDK spawns `claude -v` before every start unless this is set in the PROCESS environment (it
-        # reads os.environ, not the options): an asyncio subprocess spawn on the event loop, which froze
-        # large workers long enough to be killed. The check only warns about an old CLI, so a pooled start
-        # skips it, the first included.
-        if not os.environ.get(_SKIP_VERSION_CHECK_ENV):
-            os.environ[_SKIP_VERSION_CHECK_ENV] = "1"
         # Under uvloop the SDK's spawn forks the whole worker with the interpreter lock held: no thread
         # ran for 2-12 s and the worker was killed (_claude_cli_spawn). It starts the CLI by vfork instead.
         spawn_clis_without_fork()
@@ -1772,6 +1759,19 @@ class ClaudeCliPool:
                     "live": self._total,
                     "cap": self._max_sessions,
                     "fields": launch_fingerprint(options),
+                }
+            },
+        )
+        # What the CLI was asked to think and how hard, so a reply shorter or slower than expected can be
+        # traced to its effort. The fingerprint above hashes these; this names them.
+        _logger.debug(
+            "A pooled Claude CLI's thinking and effort",
+            extra={
+                "extra_data": {
+                    "key": key[:12],
+                    "pid": session.pid,
+                    "thinking": _jsonable(getattr(options, "thinking", None)),
+                    "effort": getattr(options, "effort", None),
                 }
             },
         )

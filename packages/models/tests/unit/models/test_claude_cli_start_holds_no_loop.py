@@ -137,9 +137,8 @@ def test_the_sdk_starts_its_cli_through_its_module_global_anyio() -> None:
 
 
 async def test_a_pooled_start_keeps_the_loop_running_while_the_spawn_blocks(
-    stand_in_cli: Path, slow_spawn: list[subprocess.Popen[bytes]], monkeypatch: pytest.MonkeyPatch
+    stand_in_cli: Path, slow_spawn: list[subprocess.Popen[bytes]]
 ) -> None:
-    monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
     async with _LoopStall() as stall:
         session = await PooledCliSession.start(_options(stand_in_cli), key="k")
     try:
@@ -162,9 +161,8 @@ async def test_a_missing_cli_is_a_start_failure_and_not_a_hang(tmp_path: Path) -
 
 
 async def test_a_start_cancelled_while_spawning_kills_the_child_it_started(
-    stand_in_cli: Path, slow_spawn: list[subprocess.Popen[bytes]], monkeypatch: pytest.MonkeyPatch
+    stand_in_cli: Path, slow_spawn: list[subprocess.Popen[bytes]]
 ) -> None:
-    monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
     starting = asyncio.create_task(PooledCliSession.start(_options(stand_in_cli), key="k"))
     await asyncio.sleep(_SPAWN_BLOCKS / 5)
     starting.cancel()
@@ -183,7 +181,6 @@ async def test_a_start_given_up_after_a_pipe_is_joined_leaves_no_fd_with_the_loo
 ) -> None:
     """Cancelled while joining the child's stderr (its third pipe): stdin and stdout are already joined
     to the loop. Neither fd may stay registered, and a new pipe given the same fd number must work."""
-    monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
     cli = tmp_path / "claude"
     cli.write_text(_STAND_IN_CLI_WITH_A_GRANDCHILD, encoding="utf-8")
     cli.chmod(0o755)
@@ -252,12 +249,9 @@ async def test_a_start_given_up_after_a_pipe_is_joined_leaves_no_fd_with_the_loo
             os.close(w)
 
 
-def test_a_cli_whose_loop_closed_is_still_reaped_when_it_exits(
-    stand_in_cli: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_cli_whose_loop_closed_is_still_reaped_when_it_exits(stand_in_cli: Path) -> None:
     """A pooled session can outlive the loop that started it (the pool abandons such sessions by
     signal). Its CLI must still be collected when it exits, not left a zombie for the worker's life."""
-    monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
 
     async def start() -> int | None:
         return (await PooledCliSession.start(_options(stand_in_cli), key="k")).pid

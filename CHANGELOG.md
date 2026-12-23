@@ -117,7 +117,8 @@ or swapped after a model was made is the one that model runs.
   public call for the `apply_flag_settings`, `mcp_set_servers` or `rewind_conversation` requests.
 - **Changed, the SDK:** 0.2.201 no longer spawns `claude -v` before a CLI start; it reads the version from the CLI's
   init message. The CLI is the transport's one spawn, still through the module's `anyio`, so the pool's fork-free
-  start covers it. `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK`, which the pool sets, now skips only that read.
+  start covers it. The pool no longer sets `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK`: it skipped that spawn, and on 0.2.201
+  it would only hide the SDK's warning that a CLI is too old to report its version, which a too-old CLI should give.
 - **Release gate:** the live Claude CLI batch (`scripts/test-live-claude-cli.sh`) also runs each of its schema shapes,
   invoked and streamed, on the pool with `thinking={"type": "disabled"}` on `claude-sonnet-5-6`
   (`THREETEARS_LIVE_CLAUDE_CLI_THINKING_OFF_MODEL`), and fails unless every one answers in its schema. The subscription
@@ -126,20 +127,23 @@ or swapped after a model was made is the one that model runs.
   again in the session, so the model then thinks, at the effort the call pins. The case also reads each pooled CLI's
   own arguments and environment and fails unless it was launched with `--thinking=disabled`, `--effort=low` and
   `CLAUDE_CODE_EFFORT_LEVEL=low`.
-- **Changed, the subscription model:** a call that asks for no thinking (`thinking={"type": "disabled"}`, or none
-  given) and names no effort is sent effort `low`, the lowest the CLI takes, in the flag and in
-  `CLAUDE_CODE_EFFORT_LEVEL`; it was `high`, the API's default. A model that cannot switch thinking off thinks once the
-  CLI drops the refused `disabled`, and it thinks least at `low`. On a model that can, effort still bounds the
-  reply's own spend, so its answers may be shorter than at `high`. It is
-  the HTTP negotiation's rule, the lowest effort when reasoning can't be switched off, and reads no per-model fact. A
-  call that asks for thinking and names no effort still gets `high`, and a named effort is sent as named.
+- **Changed, the subscription model:** a caller that passes `thinking={"type": "disabled"}` itself and names no effort
+  is sent effort `low`, the lowest the CLI takes, in the flag and in `CLAUDE_CODE_EFFORT_LEVEL`; it was `high`. A
+  deliberate subscription-route rule: the CLI cannot be asked for no thinking on a model that refuses `disabled` (it
+  drops the field and the model thinks, at the effort sent), so the cheapest effort stands in. On a model that can
+  switch thinking off, effort still bounds the reply's own spend, so those answers may be shorter than at `high`. No
+  per-model fact is read. A call that gives no thinking at all keeps `high`, as on the API route, and so does one
+  that asks for thinking; a named effort is sent as named.
+- **Added:** each pooled CLI start logs its thinking and effort at DEBUG ("A pooled Claude CLI's thinking and
+  effort"), so a reply shorter or slower than expected can be traced to them.
 
 **Consumers:** a host on the `claude-cli` extra resolves claude-agent-sdk 0.2.201 or newer. A host with a 14-day
 `exclude-newer` cooldown (metallm's `api/pyproject.toml` has one) needs the same `claude-agent-sdk` exemption, or its
-lock cannot resolve 0.2.201 until 2027-01-04. The wheel grows from about 103 MB to 158 MB (linux x86_64). A
-subscription call with no thinking and no effort named now runs at effort `low` where it ran at `high`; a caller that
-wants `high` there names it (`effort="high"`). Each pooled CLI is keyed on its effort, so calls at different efforts
-do not share one.
+lock cannot resolve 0.2.201 until 2027-01-04. The wheel grows from about 103 MB to 158 MB (linux x86_64). Only a
+subscription call that passes `thinking={"type": "disabled"}` and names no effort moves, from `high` to `low`: in
+metallm that is the cheap stages (`services/model_answer.py`, which passes it); its other calls, which give no
+thinking, keep `high`. A caller that wants `high` with thinking off names it (`effort="high"`). Each pooled CLI is
+keyed on its effort, so calls at different efforts do not share one.
 
 ### core: the loop-stall guard counts no time a turn spends in a module's first import
 
