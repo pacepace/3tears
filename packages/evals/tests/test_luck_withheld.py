@@ -29,7 +29,7 @@ from threetears.evals.analysis.analyst.blocks import block_render
 from threetears.evals.analysis.analyst.facts import campaign_overview
 from threetears.evals.analysis.analyst.snapshot import analyst_input
 from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, AnalysisContextBundle
-from threetears.evals.analysis.comparison_luck import comparison_luck
+from threetears.evals.analysis.comparison_luck import comparison_luck, luck_over_rigs
 from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.build import build_code_only_report
@@ -42,7 +42,6 @@ from threetears.evals.analysis.report.luck_words import LUCK_HEADER, LUCK_UNKNOW
 from threetears.evals.analysis.report.parts.words import LUCK_WITHHELD_NOTE, NO_LUCK_FOR_ANY
 from threetears.evals.analysis.report.serialize_md import report_markdown
 from threetears.evals.analysis.report_input import Contrast, CostSource, ReportInput
-from threetears.evals.analysis.report_input_build import _cost_parts
 from threetears.evals.kernel.chart_query import ChartQuery
 from threetears.evals.kernel.metrics import MeritAxis
 from threetears.evals.kernel.report_doc import PageCompare
@@ -246,10 +245,9 @@ def test_code_s_own_page_says_why_a_change_holds_no_luck_figure(repeats: tuple[i
 def test_a_cost_read_under_several_rigs_states_no_luck_where_any_rig_withholds_it(
     rigs: list[tuple[int, int]], stated: bool
 ) -> None:
-    control, arm = (row.cost_sources for row in _aspect(EVEN).scoreboard)
-    assert control is not None and arm is not None
+    sample = ([0.002] * CASES, [0.008 + 0.0001 * case for case in range(CASES)])
     observations = [([ours] * CASES, [theirs] * CASES) for ours, theirs in rigs]
 
-    parts = _cost_parts(arm, control, observations)
+    luck = luck_over_rigs(sample, observations)
 
-    assert (parts.external.luck is not None, parts.external.gap_share is not None) == (stated, stated)
+    assert luck == (pytest.approx(2 / 2**CASES) if stated else None)

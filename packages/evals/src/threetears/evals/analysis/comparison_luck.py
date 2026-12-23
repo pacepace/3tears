@@ -22,7 +22,15 @@ from threetears.evals.analysis.bundle.schema import (
 from threetears.evals.analysis.luck import luck_misled, luck_p, luck_range
 from threetears.evals.analysis.stats import contrast_cases
 
-__all__ = ["Observations", "cells_read", "comparison_luck", "cost_observations", "luck_read", "paired_luck"]
+__all__ = [
+    "Observations",
+    "cells_read",
+    "comparison_luck",
+    "cost_observations",
+    "luck_over_rigs",
+    "luck_read",
+    "paired_luck",
+]
 
 #: How many trials each per-case value averages, the control's and the arm's; None where not recorded.
 type Observations = tuple[Sequence[int], Sequence[int]] | None
@@ -120,6 +128,21 @@ def paired_luck(sample: tuple[Sequence[float], Sequence[float]], observations: O
     :return: The luck; None for no case, and where it is withheld.
     """
     return None if _withheld(observations) else luck_p(*sample, paired=True)
+
+
+def luck_over_rigs(
+    sample: tuple[Sequence[float], Sequence[float]], observations: Sequence[Observations]
+) -> float | None:
+    """A paired gap's luck (:func:`paired_luck`) where its values were read under several rigs: withheld where any rig
+    would withhold it, since the values average every rig's trials together.
+
+    :param sample: The control's and the arm's per-case values, aligned.
+    :param observations: How many trials each value averages, one entry per rig; empty where not recorded, which
+        withholds nothing.
+    :return: The luck; None for no case, and where it is withheld under any rig.
+    """
+    lucks = [paired_luck(sample, counts) for counts in observations or [None]]
+    return None if None in lucks else lucks[0]
 
 
 def luck_read(sample: tuple[Sequence[float], Sequence[float]] | None, observations: Observations) -> dict[str, Any]:
