@@ -280,12 +280,18 @@ dependencies = [
     { name = "pydantic" },
 ]
 
+[package.optional-dependencies]
+tables = [
+    { name = "sqlalchemy" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "3tears", extras = ["security"], editable = "packages/core" },
     { name = "3tears-nats", extras = ["client"], editable = "packages/nats" },
     { name = "3tears-observe", editable = "packages/observe" },
     { name = "pydantic", specifier = ">=2.0" },
+    { name = "sqlalchemy", marker = "extra == 'tables'" },
 ]
 provides-extras = ["tables"]
 
@@ -948,6 +954,9 @@ models = [
 nats = [
     { name = "3tears-nats" },
 ]
+tables = [
+    { name = "sqlalchemy" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -962,6 +971,7 @@ requires-dist = [
     { name = "langgraph", specifier = ">=1.0" },
     { name = "langgraph-checkpoint", specifier = ">=4.0" },
     { name = "pydantic", specifier = ">=2.0" },
+    { name = "sqlalchemy", marker = "extra == 'tables'" },
     { name = "uuid-utils" },
 ]
 provides-extras = ["nats", "tables", "models"]

@@ -34,9 +34,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# empty: l3_tables needs only SQLAlchemy, which 3tears itself requires. It is kept because metallm's pyproject
-# asks for it, and without it that install would name an extra that does not exist. Nothing needs to ask for it.
-tables = []
+# threetears.agent.audit.l3_tables imports SQLAlchemy, and this extra is where the package declares it: the
+# declared-imports gate wants every import declared, and the package's pinned dependency floor keeps it off the hard
+# list. It installs nothing more: 3tears itself requires SQLAlchemy. Nothing needs to ask for it; metallm does.
+tables = ["sqlalchemy"]
 
 [project.urls]
 Repository = "https://github.com/pacepace/3tears"
