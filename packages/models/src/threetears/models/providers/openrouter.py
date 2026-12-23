@@ -1039,8 +1039,8 @@ _OPENROUTER_CAPABILITIES: dict[str, ModelCapabilities] = {
         model_status=ModelStatus.ACTIVE,
         context_window=1_048_576,
         # no output cap: OpenRouter's models endpoint publishes none for this id
-        # (top_provider.max_completion_tokens is null), and every request is
-        # lowered to a recorded cap, so a guessed one would cut real answers.
+        # (top_provider.max_completion_tokens is null), and a guessed one would
+        # mislead whoever reads the registry.
         supports_streaming=True,
         # Confirmed via the live models endpoint: "tools", "tool_choice", and
         # "structured_outputs" are all in this id's supported_parameters.

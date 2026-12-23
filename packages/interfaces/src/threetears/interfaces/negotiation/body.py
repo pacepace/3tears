@@ -45,10 +45,13 @@ from threetears.interfaces.negotiation.loop import LearnedSettings
 from threetears.interfaces.negotiation.readers import read_anthropic_refusal, read_openai_refusal, read_router_refusal
 from threetears.interfaces.negotiation.refusals import SettingRefusal
 from threetears.interfaces.negotiation.settings import (
-    ANTHROPIC_MIN_THINKING_BUDGET,
     ProviderFamily,
     SettingFacts,
+    budget_below,
+    capped_output,
     closest_effort,
+    effort_for_budget,
+    sent_temperature,
 )
 
 __all__ = ["BodyNegotiation", "PreparedBody"]
@@ -145,7 +148,16 @@ def _anthropic_thinking(body: dict[str, Any], facts: SettingFacts, notes: list[s
     if thinking is not None and kind == "disabled" and facts.reasoning_disable is False:
         switched_on = _rethink(body, thinking, facts, notes, "thinking disabled: the model cannot turn thinking off")
     elif thinking is not None and kind == "enabled" and facts.reasoning_budget is False:
-        _rethink(body, thinking, facts, notes, "a thinking budget: the model takes none")
+        budget, cap = thinking.get("budget_tokens"), body.get("max_tokens")
+        if _rethink(body, thinking, facts, notes, "a thinking budget: the model takes none") and (
+            isinstance(budget, int)
+            and isinstance(cap, int)
+            and cap > 0
+            and "effort" not in (_mapping(body.get("output_config")) or {})
+        ):
+            budget_word = effort_for_budget(budget, cap)
+            body["output_config"] = {**(_mapping(body.get("output_config")) or {}), "effort": budget_word}
+            notes.append(f"thinking budget {budget} of max_tokens {cap} sent as effort {budget_word!r}")
     elif thinking is not None and kind == "adaptive" and facts.adaptive_reasoning is False:
         del body["thinking"]
         notes.append("adaptive thinking sent as no thinking: the model takes no adaptive thinking")
@@ -153,13 +165,14 @@ def _anthropic_thinking(body: dict[str, Any], facts: SettingFacts, notes: list[s
     cap = body.get("max_tokens")
     if thinking is not None and thinking.get("type") == "enabled" and isinstance(cap, int):
         budget = thinking.get("budget_tokens")
-        if isinstance(budget, int) and budget >= cap:
-            if cap - 1 >= ANTHROPIC_MIN_THINKING_BUDGET:
-                body["thinking"] = {**thinking, "budget_tokens": cap - 1}
-                notes.append(f"thinking budget {budget} sent as {cap - 1}, below max_tokens {cap}")
-            else:
+        if isinstance(budget, int):
+            fitted, moved = budget_below(budget, cap, "anthropic")
+            if moved:
+                notes.append(moved)
+            if fitted is None:
                 del body["thinking"]
-                notes.append(f"thinking budget {budget} sent as no thinking: max_tokens {cap} leaves no room for one")
+            elif fitted != budget:
+                body["thinking"] = {**thinking, "budget_tokens": fitted}
     output = _mapping(body.get("output_config"))
     word = output.get("effort") if output is not None else None
     if output is not None and isinstance(word, str):
@@ -173,10 +186,8 @@ def _anthropic_thinking(body: dict[str, Any], facts: SettingFacts, notes: list[s
             else:
                 del body["output_config"]
             notes.append(f"effort {word!r} sent as {sent!r}" if sent else f"effort {word!r} sent as none")
-    if switched_on:
-        for dropped in ("temperature", "top_k"):
-            if body.pop(dropped, None) is not None:
-                notes.append(f"{dropped} dropped: the API takes it only with thinking off")
+    if switched_on and body.pop("top_k", None) is not None:
+        notes.append("top_k dropped: the API takes it only with thinking off")
     _bind(body, facts, notes, betas)
 
 
@@ -331,8 +342,19 @@ def _reasoning_object(
             notes.append(
                 f"reasoning effort {word!r} sent as {sent!r}" if sent else f"reasoning effort {word!r} dropped"
             )
-    if rest.get("max_tokens") is not None and (facts.reasoning_budget is False or facts.reasoning_efforts == ()):
+    budget = rest.get("max_tokens")
+    if isinstance(budget, int) and (facts.reasoning_budget is False or facts.reasoning_efforts == ()):
         notes.append(f"reasoning budget {rest.pop('max_tokens')} dropped: the model takes none")
+    elif isinstance(budget, int):
+        caps = [body.get(key) for key in _CAP_KEYS[family]]
+        cap = next((value for value in caps if isinstance(value, int)), None)
+        fitted, moved = budget_below(budget, cap, family)
+        if moved:
+            notes.append(moved)
+        if fitted is None:
+            del rest["max_tokens"]
+        elif fitted != budget:
+            rest["max_tokens"] = fitted
     if rest == reasoning:
         return
     if rest:
@@ -391,23 +413,30 @@ def _prepare_body(
         if unforced is not None:
             sent["tool_choice"] = unforced
             notes.append("a forced tool call sent as tool_choice auto: the model takes no forced tool call")
-    if facts.max_output_tokens is not None:
-        for key in _CAP_KEYS[provider_family]:
-            cap = sent.get(key)
-            if isinstance(cap, int) and cap > facts.max_output_tokens:
-                sent[key] = facts.max_output_tokens
-                notes.append(f"{key} {cap} sent as {facts.max_output_tokens}, the model's output cap")
+    for key in _CAP_KEYS[provider_family]:
+        cap = sent.get(key)
+        if isinstance(cap, int):
+            capped, moved = capped_output(cap, facts)
+            if moved:
+                sent[key] = capped
+                notes.append(moved.replace("max_tokens", key, 1))
     if provider_family == "anthropic":
         _anthropic_thinking(sent, facts, notes, betas)
     else:
         _openai_shaped(provider_family, sent, facts, notes)
-    if "temperature" in sent:
-        if facts.accepts_temperature is False:
+    temperature = sent.get("temperature")
+    if isinstance(temperature, int | float) and not isinstance(temperature, bool):
+        thinking = _mapping(sent.get("thinking"))
+        kept, dropped = sent_temperature(
+            float(temperature),
+            facts,
+            provider_family,
+            reasoning=_reasons(provider_family, sent),
+            thinking=provider_family == "anthropic" and thinking is not None and thinking.get("type") in _THINKS,
+        )
+        if kept is None:
             del sent["temperature"]
-            notes.append("temperature dropped: the model takes no temperature")
-        elif facts.temperature_beside_reasoning is False and _reasons(provider_family, sent):
-            del sent["temperature"]
-            notes.append("temperature dropped: the model takes no temperature beside reasoning")
+            notes.append(dropped or "temperature dropped")
     return PreparedBody(body=sent, betas=tuple(betas), notes=tuple(notes))
 
 

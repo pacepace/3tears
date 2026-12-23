@@ -411,6 +411,27 @@ class _CatalogueRoute:
         return (why, False) if why is not None else None
 
 
+def _known_facts(key: str, model: str, catalogue: Catalogue | None) -> SettingFacts:
+    """What the client knows of ``model`` under ``key`` before a request, in the family's one order: a deployment's
+    override, then what refusals taught (``catalogue``'s own store, then the process's), then what the provider
+    published. A completion, a tool turn and the pre-send check all read this, so a lesson one learned reaches the
+    others.
+
+    :param key: The key the model's facts are kept under (``endpoint_provider``).
+    :ptype key: str
+    :param model: The model id.
+    :ptype model: str
+    :param catalogue: The catalogue whose store the model's completions learn into, or ``None`` for none.
+    :ptype catalogue: Catalogue | None
+    :return: The facts.
+    :rtype: SettingFacts
+    """
+    declared = declared_facts(key, model)
+    own = catalogue.learned.facts(key, model) if catalogue is not None else SettingFacts()
+    shared = shared_learned_settings().facts(key, model)
+    return declared.override.over(own).over(shared).over(declared.published)
+
+
 class _Live:
     """The model over HTTP: what :class:`Model` sends through when it is not replaying a recording."""
 
@@ -467,7 +488,7 @@ class _Live:
 
     def turn_refusal(self) -> str | None:
         """Why the model's settings send no tool turn (:func:`turn_settings_refusal`), or ``None``."""
-        return turn_settings_refusal(self._facts_key, self.model_name, self._asked)
+        return turn_settings_refusal(self._declared(), self.model_name, self._asked)
 
     def http_client(self) -> httpx.AsyncClient:
         """The client it sends through: the one handed in, else the one it opens, once, and :meth:`aclose` closes."""
@@ -525,9 +546,9 @@ class _Live:
     def _layers(self) -> tuple[SettingFacts, SettingFacts]:
         """What is known of the model before a call, as the override above what is learned and what lies below it.
 
-        The order every client of the family reads in (``threetears.interfaces.negotiation.request_facts``): a
-        deployment's override, then what refusals taught (this catalogue's store, which the negotiation reads itself,
-        then the process's), then what the provider published, then this catalogue's router row. Read at each call,
+        The order :func:`_known_facts` reads in, the family's own: a deployment's override, then what refusals taught
+        (this catalogue's store, which the negotiation reads itself, then the process's), then what the provider
+        published, then this catalogue's router row. Read at each call,
         on purpose: a lesson another client of the process learned, or a refreshed published list, applies from the
         next call, and each completion records the settings it sent (``sent_settings``), never a table of ours.
         """
@@ -540,8 +561,10 @@ class _Live:
         return declared.override, below
 
     def _declared(self) -> SettingFacts:
+        """What is known of the model, every layer: what a completion's negotiation reads, a tool turn's body is
+        built from and the pre-send check refuses by (:func:`_known_facts`), with this catalogue's router row."""
         override, below = self._layers()
-        return override.over(below)
+        return override.over(self._catalogue.learned.facts(self._facts_key, self.model_name)).over(below)
 
     def _json_mode(self) -> bool:
         listed = self._catalogue.supported_parameters(self.model_name)
@@ -1196,7 +1219,8 @@ class Model:
         self._turns_replay = False
         if self.turn_recording is not None:
             self._refuse_turns_off_anthropic()
-            if (refused := turn_settings_refusal(endpoint_provider(self.provider, base_url), id, asked)) is not None:
+            known = _known_facts(endpoint_provider(self.provider, base_url), id, catalogue)
+            if (refused := turn_settings_refusal(known, id, asked)) is not None:
                 raise ValueError(refused)
             # A turn recording that exists is only ever replayed, whatever RECORD says: it is never recorded again.
             if self.turn_recording.exists():

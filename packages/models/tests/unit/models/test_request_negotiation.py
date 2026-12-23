@@ -798,3 +798,18 @@ def test_a_source_a_host_registered_before_importing_models_still_answers() -> N
         [sys.executable, "-c", _HOST_SOURCE_PROBE], capture_output=True, text=True, check=False, timeout=120
     )
     assert result.returncode == 0, result.stderr
+
+
+async def test_a_model_openrouter_stops_listing_loses_its_listing(model_id: str) -> None:
+    """Each read of the list is the whole current answer: a delisted model keeps nothing the old list said."""
+    listed = {
+        "data": [
+            {"id": model_id, "supported_parameters": ["max_tokens"], "top_provider": {"max_completion_tokens": 9000}}
+        ]
+    }
+    await load_published_request_facts("openrouter", client=FakeHttpClient(listed))
+    assert request_facts("openrouter", model_id).max_output_tokens == 9000
+
+    await load_published_request_facts("openrouter", client=FakeHttpClient({"data": []}))
+
+    assert request_facts("openrouter", model_id) == SettingFacts()

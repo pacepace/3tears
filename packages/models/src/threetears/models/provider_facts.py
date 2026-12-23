@@ -4,8 +4,9 @@ Every chat model this package builds sends its request bodies through the family
 (:mod:`threetears.interfaces.negotiation`): before each request, what is known of the model is applied to the body,
 and a refusal the provider answers is learned, the body rewritten and sent again. Nothing here names a model.
 
-:func:`request_facts` is the one read of it, for a host and for every client in the family (the evals client reads
-the same function through :mod:`threetears.interfaces.negotiation`). Highest first:
+:func:`request_facts` is the one read of it for a host and for every chat model built here. The evals client reads
+the same layers in the same order, for its completions, tool turns and pre-send check alike, with its catalogue's own
+lessons beside the process's. Highest first:
 
 * **A deployment's override** (:func:`~threetears.models.register_capability_override`), which a host sets for a
   reason the provider does not know.
@@ -212,7 +213,8 @@ async def _load_openrouter_request_facts(
     }
     global _ROUTER_PUBLISHED
     with _ROUTER_LOCK:
-        _ROUTER_PUBLISHED = MappingProxyType({**_ROUTER_PUBLISHED, **published})
+        # A read of the list is the whole current answer: a model it no longer lists keeps no listing.
+        _ROUTER_PUBLISHED = MappingProxyType(published)
     log.info("OpenRouter model list read: request facts recorded for %d models", len(published))
     return PublishedCapabilityLoad(source=_OPENROUTER_SOURCE)
 

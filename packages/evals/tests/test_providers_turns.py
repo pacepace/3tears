@@ -666,3 +666,41 @@ def test_a_binding_refuses_a_behaviour_the_provider_does_not_take() -> None:
 def test_a_clearing_refuses_a_limit_that_is_not_a_count_above_0() -> None:
     with pytest.raises(ValueError, match="keep_tool_uses is a whole number above 0"):
         ToolResultClearing(keep_tool_uses=0)
+
+
+async def test_a_budget_a_completion_learned_the_model_refuses_is_refused_before_the_next_tool_turn() -> None:
+    """One store: what a completion's refusal taught is what the tool turn's pre-send check reads."""
+    refused_budget = {
+        "type": "invalid_request_error",
+        "message": '"thinking.type.enabled" is not supported for this model.',
+    }
+    reply = {
+        "model": "claude-learns-5",
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 1},
+    }
+    answers: list[httpx.Response] = [
+        httpx.Response(400, json={"type": "error", "error": refused_budget}),
+        httpx.Response(200, json=reply),
+    ]
+    sent: list[dict[str, Any]] = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return answers.pop(0)
+
+    model = Model(
+        "claude-learns-5",
+        provider="anthropic",
+        api_key="test-key",
+        effort=2048,
+        catalogue=catalogue(),
+        http=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
+    )
+    await model.generate(system="", user="x")
+
+    assert sent[0]["thinking"]["type"] == "enabled" and "budget_tokens" not in json.dumps(sent[1])
+    with pytest.raises(ValueError, match="takes no thinking budget"):
+        await model.turn(system=SYSTEM, messages=[TurnMessage("user", OPENING)], tools=TOOLS, max_tokens=4096)
+    assert len(sent) == 2, "the turn sent nothing"

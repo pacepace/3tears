@@ -48,7 +48,6 @@ from threetears.evals.schema import (
     block_from_json,
 )
 from threetears.evals.schema.logs import get_logger
-from threetears.interfaces.negotiation import request_facts
 
 log = get_logger(__name__)
 
@@ -617,20 +616,20 @@ _TURN_STOPS: Final[Mapping[str, TurnStopReason]] = {
 }
 
 
-def turn_settings_refusal(provider: str, model: str, sent: WireSettings) -> str | None:
+def turn_settings_refusal(facts: SettingFacts, model: str, sent: WireSettings) -> str | None:
     """Why a model built with ``sent`` sends no tool turn, or ``None`` when it can send one.
 
     A tool turn sends no temperature (thinking takes none) and negotiates no setting, so a thinking budget on a model
     whose facts say it takes none, or ``effort='none'`` on one whose facts say thinking cannot be disabled, is refused
-    here, before anything is sent, naming what works. The facts are the process's
-    (:func:`threetears.interfaces.negotiation.request_facts`): what the provider published of the model (Anthropic's
-    Models API, read by ``threetears.models``), under what its refusals taught. A model they do not cover is sent the
+    here, before anything is sent, naming what works. The facts are the client's one reading of the model: a
+    deployment's override, what refusals taught (the catalogue's own store, then the process's), and what the provider
+    published (Anthropic's Models API, read by ``threetears.models``). A model they do not cover is sent the
     setting as given, and the provider's 400, if it refuses it, reaches the caller as a
     :class:`~threetears.evals.providers.ProviderError` that is not resent.
 
-    :param provider: The key the model's facts are kept under
-        (:func:`threetears.interfaces.negotiation.endpoint_provider`).
-    :ptype provider: str
+    :param facts: What the client knows of the model (the client's one reading in ``threetears.evals.providers.model``): the same
+        facts a completion's negotiation reads, so a lesson a completion learned refuses the turn's setting here.
+    :ptype facts: SettingFacts
     :param model: The model id.
     :ptype model: str
     :param sent: The model's settings.
@@ -640,7 +639,6 @@ def turn_settings_refusal(provider: str, model: str, sent: WireSettings) -> str 
     """
     if sent.temperature is not None:
         return "tool turns send no temperature (thinking takes none): build the model without one"
-    facts = request_facts(provider, model)
     if sent.reasoning_max_tokens is not None and facts.reasoning_budget is False:
         return (
             f"{model} takes no thinking budget ({sent.reasoning_max_tokens} tokens): build the model with an effort "

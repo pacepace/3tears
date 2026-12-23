@@ -23,9 +23,13 @@ __all__ = [
     "SettingFacts",
     "WireSettings",
     "anthropic_thinking",
+    "budget_below",
+    "capped_output",
     "closest_effort",
     "closest_settings",
+    "effort_for_budget",
     "reasons",
+    "sent_temperature",
 ]
 
 #: The request shape a client speaks, which decides how a setting goes on the wire: ``anthropic`` (Anthropic's
@@ -227,6 +231,99 @@ def closest_effort(word: str, facts: SettingFacts, provider_family: ProviderFami
     return _closest_word(word, on, off)
 
 
+def capped_output(max_tokens: int | None, facts: SettingFacts) -> tuple[int | None, str | None]:
+    """The output cap to send for ``max_tokens``: the model's own where the asked one is above it.
+
+    One rule for every client: :func:`closest_settings` and a request body's negotiation both call it.
+
+    :param max_tokens: The asked cap, or ``None`` for none.
+    :ptype max_tokens: int | None
+    :param facts: What is known of the model.
+    :ptype facts: SettingFacts
+    :return: The cap to send, and why it moved (``None`` when it did not).
+    :rtype: tuple[int | None, str | None]
+    """
+    if max_tokens is not None and facts.max_output_tokens is not None and max_tokens > facts.max_output_tokens:
+        return (
+            facts.max_output_tokens,
+            f"max_tokens {max_tokens} sent as {facts.max_output_tokens}, the model's output cap",
+        )
+    return max_tokens, None
+
+
+def budget_below(budget: int, cap: int | None, provider_family: ProviderFamily) -> tuple[int | None, str | None]:
+    """A reasoning budget that sits below the output cap: as asked when it does, else one token under the cap, else
+    none (an Anthropic budget has a floor, :data:`ANTHROPIC_MIN_THINKING_BUDGET`).
+
+    One rule for every client: :func:`closest_settings` and a request body's negotiation both call it.
+
+    :param budget: The budget asked.
+    :ptype budget: int
+    :param cap: The output cap the request carries, or ``None`` for none.
+    :ptype cap: int | None
+    :param provider_family: The request shape.
+    :ptype provider_family: ProviderFamily
+    :return: The budget to send (``None`` when none fits) and why it moved.
+    :rtype: tuple[int | None, str | None]
+    """
+    if cap is None or budget < cap:
+        return budget, None
+    if cap - 1 >= (ANTHROPIC_MIN_THINKING_BUDGET if provider_family == "anthropic" else 1):
+        return cap - 1, f"reasoning budget {budget} sent as {cap - 1}, below the model's output cap {cap}"
+    return None, f"reasoning budget {budget} sent as no budget: max_tokens {cap} leaves no room for one"
+
+
+def sent_temperature(
+    temperature: float | None,
+    facts: SettingFacts,
+    provider_family: ProviderFamily,
+    *,
+    reasoning: bool,
+    thinking: bool,
+) -> tuple[float | None, str | None]:
+    """The temperature to send: none where the model takes none, none beside reasoning where it takes none there,
+    and on Anthropic none beside thinking, which the API refuses.
+
+    One rule for every client: :func:`closest_settings` and a request body's negotiation both call it.
+
+    :param temperature: The asked temperature, or ``None``.
+    :ptype temperature: float | None
+    :param facts: What is known of the model.
+    :ptype facts: SettingFacts
+    :param provider_family: The request shape.
+    :ptype provider_family: ProviderFamily
+    :param reasoning: Whether the request reasons (an effort word other than ``none``, or a budget).
+    :ptype reasoning: bool
+    :param thinking: Whether an Anthropic request carries thinking (adaptive, or a budget).
+    :ptype thinking: bool
+    :return: The temperature to send, and why it went (``None`` when it did not).
+    :rtype: tuple[float | None, str | None]
+    """
+    if temperature is None:
+        return None, None
+    if facts.accepts_temperature is False:
+        return None, f"temperature {temperature} sent as none: the model takes no temperature"
+    if facts.temperature_beside_reasoning is False and reasoning:
+        return None, f"temperature {temperature} sent as none: the model takes no temperature beside reasoning"
+    if provider_family == "anthropic" and thinking:
+        return None, f"temperature {temperature} sent as none: Anthropic takes no temperature beside thinking"
+    return temperature, None
+
+
+def effort_for_budget(budget: int, max_tokens: int) -> str:
+    """The effort word a reasoning budget stands for: the one whose share of the cap (:data:`BUDGET_SHARES`) is
+    nearest ``budget / max_tokens``, ties going lower. What a budget is sent as where it cannot go as one.
+
+    :param budget: The budget.
+    :ptype budget: int
+    :param max_tokens: The output cap it is a share of.
+    :ptype max_tokens: int
+    :return: The word.
+    :rtype: str
+    """
+    return _word_for_share(budget, max_tokens)
+
+
 def _word_for_share(budget: int, cap: int) -> str:
     """The effort word whose share of the cap (:data:`BUDGET_SHARES`) is nearest ``budget / cap``; ties go lower."""
     share = Fraction(budget, cap)
@@ -277,11 +374,11 @@ def _closest_reasoning(
     effort, budget = asked.reasoning_effort, asked.reasoning_max_tokens
     if budget is not None:
         if takes_budget:
-            if cap is None or budget < cap:
-                return None, budget
-            if cap - 1 >= (ANTHROPIC_MIN_THINKING_BUDGET if family == "anthropic" else 1):
-                notes.append(f"reasoning budget {budget} sent as {cap - 1}, below the model's output cap {cap}")
-                return None, cap - 1
+            fitted, moved = budget_below(budget, cap, family)
+            if fitted is not None:
+                if moved:
+                    notes.append(moved)
+                return None, fitted
         if asked.max_tokens is None:
             if takes_budget:
                 return None, budget
@@ -366,21 +463,19 @@ def closest_settings[W: WireSettings](
             "room: ask for a max_tokens above the budget"
         )
     notes: list[str] = []
-    cap = asked.max_tokens
-    if cap is not None and facts.max_output_tokens is not None and cap > facts.max_output_tokens:
-        notes.append(f"max_tokens {cap} sent as {facts.max_output_tokens}, the model's output cap")
-        cap = facts.max_output_tokens
+    cap, moved = capped_output(asked.max_tokens, facts)
+    if moved:
+        notes.append(moved)
     effort, budget = _closest_reasoning(provider_family, asked, cap, facts, notes)
-    temperature = asked.temperature
-    if temperature is not None and facts.accepts_temperature is False:
-        notes.append(f"temperature {temperature} sent as none: the model takes no temperature")
-        temperature = None
-    elif temperature is not None and facts.temperature_beside_reasoning is False and reasons(effort, budget):
-        notes.append(f"temperature {temperature} sent as none: the model takes no temperature beside reasoning")
-        temperature = None
-    elif temperature is not None and provider_family == "anthropic" and _anthropic_thinks(effort, budget, facts):
-        notes.append(f"temperature {temperature} sent as none: Anthropic takes no temperature beside thinking")
-        temperature = None
+    temperature, dropped = sent_temperature(
+        asked.temperature,
+        facts,
+        provider_family,
+        reasoning=reasons(effort, budget),
+        thinking=_anthropic_thinks(effort, budget, facts),
+    )
+    if dropped:
+        notes.append(dropped)
     strict = asked.strict_output
     if strict and facts.structured_output is False:
         notes.append("the reply format sent unenforced: the model takes no strict schema")

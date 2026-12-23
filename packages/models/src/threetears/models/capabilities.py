@@ -91,11 +91,18 @@ class ModelCapabilities(BaseModel):
     :param requires_alternating_roles: whether model requires alternating user/assistant roles
     :ptype requires_alternating_roles: bool | None
     :param accepts_temperature: whether the provider accepts a ``temperature`` on a
-        request for this model. ``False``: send none (the provider refuses the
-        request, e.g. a 400 "temperature is deprecated for this model"); ``True``:
-        send it as asked; ``None``: not declared, so send it and learn from a refusal.
-        No provider catalogue publishes this, so it comes from the provider's model
-        docs or from a refusal
+        request for this model, as a reader of the registry records it.
+
+        **The request-setting fields describe; they decide nothing a request sends.**
+        On a static entry (:func:`register_capabilities`) this field, the
+        ``reasoning_*`` fields, ``structured_output`` and ``max_output_tokens`` are
+        metadata for whoever reads the registry: the request negotiation never reads
+        a static entry (``threetears.models.request_facts``). Set on the published
+        layer (:func:`register_published_capabilities`, what a provider's catalogue
+        says) or on a deployment's override (:func:`register_capability_override`),
+        the same fields do reach what a request carries. The meanings below are what
+        the negotiation does with a field it reads there. ``False``: send none;
+        ``True``: send it as asked; ``None``: not declared
     :ptype accepts_temperature: bool | None
     :param reasoning_efforts: the provider-native reasoning effort words a request
         for this model may carry in its effort parameter (Anthropic

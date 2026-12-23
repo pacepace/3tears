@@ -22,7 +22,9 @@ left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Own
 `.prawduct/owner-rulings.md`.
 
 - One read of what is known of a model: `threetears.models.request_facts(provider, model)` (the same function as
-  `threetears.interfaces.negotiation.request_facts`, which the evals client reads). Highest first: a deployment's
+  `threetears.interfaces.negotiation.request_facts`). The evals client reads the same layers in the same order for its
+  completions, its tool turns and its pre-send check, with its catalogue's own lessons beside the process's, so a
+  budget a completion learned the model refuses is refused before the next tool turn sends it. Highest first: a deployment's
   `CapabilityOverride`, what refusals taught this process, what the provider published. A static capability row
   decides nothing a request carries, its `max_output_tokens` included: it describes the model for whoever reads the
   registry. The evals client and every chat model read in this one order.
@@ -101,7 +103,11 @@ left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Own
 - `scriob`: passes its own `max_tokens` (`SCRIOB_CHAT_MODEL_MAX_TOKENS`, default 4096) through `create_chat_model`;
   reads no request field; builds no OpenAI client of its own.
 - `samhla`: passes its own cap (`CHAT_MAX_OUTPUT_TOKENS`) through `create_chat_model`; reads no request field.
-- `14-eng-ai-bot-agent-admin` and `14-eng-ai-bot-agent-reports`: not checked out here.
+- `14-eng-ai-bot-agent-admin` and `14-eng-ai-bot-agent-reports`: not audited. Neither is checked out beside this
+  one, `pacepace/<name>` does not exist on GitHub, and `bluelabsio/<name>` refuses this machine's token (organization
+  SAML enforcement: the token is not authorized for bluelabsio), so neither `gh repo view` nor `gh search code` can
+  read them. Before they re-pin, check for a Claude model built with no `max_tokens` (its cap rises from LangChain's
+  value to the model's own, up to 128,000) and for an OpenAI model handed a client of its own that carries an auth.
 - metallm (develop `api/src`, per the review): reads none of the removed fields and passes its own
   `llm_max_completion_tokens`; it gains the default-client swap and the resends.
 - `discodon` (an evals host): builds tool turns on the evals `Model` and imports `threetears.models`, so its process

@@ -23,6 +23,7 @@ from threetears.interfaces.negotiation import (
     SettingRefusal,
     SettingFacts,
     WireSettings,
+    closest_settings,
     negotiate,
     read_openai_refusal,
     read_router_refusal,
@@ -646,3 +647,86 @@ async def test_an_override_wins_over_a_lesson_in_the_settings_loop_and_its_contr
 
     await call()
     assert sent == [0.4, None, 0.4], "the next call sends the temperature the override says the model takes"
+
+
+# --- one rule, two seams: closest_settings and the body negotiation agree, row by row ----------------------------
+
+
+def _as_body(family: ProviderFamily, asked: WireSettings) -> dict[str, Any]:
+    """The request body a client of ``family`` builds for ``asked``, before any negotiation."""
+    body: dict[str, Any] = {"model": "m", "messages": []}
+    if asked.temperature is not None:
+        body["temperature"] = asked.temperature
+    if family == "anthropic":
+        body["max_tokens"] = asked.max_tokens
+        if asked.reasoning_max_tokens is not None:
+            body["thinking"] = {"type": "enabled", "budget_tokens": asked.reasoning_max_tokens}
+        elif asked.reasoning_effort is not None:
+            body["thinking"] = {"type": "adaptive"}
+            body["output_config"] = {"effort": asked.reasoning_effort}
+    elif family == "router":
+        body["max_tokens"] = asked.max_tokens
+        if asked.reasoning_max_tokens is not None:
+            body["reasoning"] = {"max_tokens": asked.reasoning_max_tokens}
+        elif asked.reasoning_effort is not None:
+            body["reasoning"] = {"effort": asked.reasoning_effort}
+    else:
+        body["max_completion_tokens"] = asked.max_tokens
+        if asked.reasoning_effort is not None:
+            body["reasoning_effort"] = asked.reasoning_effort
+    return body
+
+
+def _read_body(family: ProviderFamily, body: dict[str, Any]) -> tuple[Any, ...]:
+    """What a body carries, as (cap, budget, effort word, temperature)."""
+    if family == "anthropic":
+        thinking = body.get("thinking") or {}
+        return (
+            body.get("max_tokens"),
+            thinking.get("budget_tokens"),
+            (body.get("output_config") or {}).get("effort"),
+            body.get("temperature"),
+        )
+    if family == "router":
+        reasoning = body.get("reasoning") or {}
+        return body.get("max_tokens"), reasoning.get("max_tokens"), reasoning.get("effort"), body.get("temperature")
+    return body.get("max_completion_tokens"), None, body.get("reasoning_effort"), body.get("temperature")
+
+
+#: Rows the two seams must send alike: (family, asked, facts).
+RULE_ROWS: Final[list[tuple[ProviderFamily, WireSettings, SettingFacts]]] = [
+    ("router", WireSettings(max_tokens=64000, reasoning_max_tokens=40000), SettingFacts(max_output_tokens=32000)),
+    ("anthropic", WireSettings(max_tokens=64000, reasoning_max_tokens=40000), SettingFacts(max_output_tokens=32000)),
+    ("router", WireSettings(max_tokens=8000, reasoning_max_tokens=2000), SettingFacts(max_output_tokens=32000)),
+    ("anthropic", WireSettings(max_tokens=8000, temperature=0.5, reasoning_max_tokens=2048), SettingFacts()),
+    ("anthropic", WireSettings(max_tokens=8000, temperature=0.5, reasoning_effort="high"), SettingFacts()),
+    ("anthropic", WireSettings(max_tokens=8000, temperature=0.5), SettingFacts()),
+    ("openai", WireSettings(max_tokens=8000, temperature=0.5), SettingFacts(accepts_temperature=False)),
+    (
+        "openai",
+        WireSettings(max_tokens=8000, temperature=0.5, reasoning_effort="high"),
+        SettingFacts(temperature_beside_reasoning=False),
+    ),
+    ("openai", WireSettings(max_tokens=8000, temperature=0.5, reasoning_effort="none"), SettingFacts()),
+    (
+        "anthropic",
+        WireSettings(max_tokens=10240, reasoning_max_tokens=8192),
+        SettingFacts(reasoning_budget=False),
+    ),
+    (
+        "router",
+        WireSettings(max_tokens=8000, reasoning_effort="xhigh"),
+        SettingFacts(refused_efforts=frozenset({"xhigh"})),
+    ),
+]
+
+
+@pytest.mark.parametrize(("family", "asked", "facts"), RULE_ROWS)
+def test_closest_settings_and_the_body_negotiation_send_alike(
+    family: ProviderFamily, asked: WireSettings, facts: SettingFacts
+) -> None:
+    """Each rule (the cap, a budget under it, a temperature, a budget a model takes none of) has one implementation."""
+    wire, _ = closest_settings(asked, facts, family)
+    expected = (wire.max_tokens, wire.reasoning_max_tokens, wire.reasoning_effort, wire.temperature)
+
+    assert _read_body(family, prepare_body(family, _as_body(family, asked), facts).body) == expected

@@ -50,9 +50,10 @@ def facts_from_router_catalogue(supported_parameters: Collection[str] | None) ->
     When the catalogue is read is the caller's choice, and the family's two readers choose differently: the evals
     client reads it once per ``Catalogue`` and keeps those rows for the catalogue's life, while
     ``threetears.models.load_published_request_facts("openrouter")`` reads it when the host calls it (at startup and
-    daily) into the process's published layer, which every call, the evals client's included, reads afresh through
-    :func:`~threetears.interfaces.negotiation.request_facts`. So a refresh applies from the next call, and each
-    completion records the settings it sent.
+    daily) into the process's published layer, which every call reads afresh (a chat model through
+    :func:`~threetears.interfaces.negotiation.request_facts`, the evals client through
+    :func:`~threetears.interfaces.negotiation.declared_facts` in the same order). So a refresh applies from the next
+    call, and each completion records the settings it sent.
 
     :param supported_parameters: The model's ``supported_parameters`` as the catalogue lists them, or ``None`` when the
         catalogue was not read, does not list the model, or lists it without them.
