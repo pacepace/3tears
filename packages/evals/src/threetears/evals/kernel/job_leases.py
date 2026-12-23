@@ -151,7 +151,7 @@ async def _returned_within(
 #: landed; ``held``, another holding's unlapsed lease refused the take; ``gone``, there is no such record; ``closed``,
 #: nothing holds the record any more, by its own account; ``passed``, its lease is another holding's; ``lapsed``, it is
 #: this holding's and has expired in the store's time, which nothing revives; ``contended``, every write lost its race.
-LeaseState = Literal["done", "held", "gone", "closed", "passed", "lapsed", "contended"]
+_LeaseState = Literal["done", "held", "gone", "closed", "passed", "lapsed", "contended"]
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -162,7 +162,7 @@ class LeaseAnswer[R]:
     :ivar read: The record as last read, before any write made of it; ``None`` where there is none, or for ``contended``.
     """
 
-    state: LeaseState
+    state: _LeaseState
     read: R | None = None
 
 
@@ -1935,7 +1935,6 @@ __all__ = [
     "SWEEP_JOB",
     "JobLeases",
     "LeaseAnswer",
-    "LeaseState",
     "LeasedJobKind",
     "RecordLease",
     "lease_lapsed",
