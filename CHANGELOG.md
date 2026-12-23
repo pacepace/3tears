@@ -823,6 +823,11 @@ outcomes go.
 scheduled launch is refused. Nothing runs until you build a `ScheduleTicker` and call it. Build one per environment at boot, then call
 `tick()` every minute or so, and once with `deploy=` when a new build is serving.
 
+**Consumers:** discodon (develop 4d1932d32) runs schedules: its ticker and schedule actions are
+`discodon/evals/schedules.py` and `discodon/evals/schedule_actions.py`, and `discodon/evals/host.py` sets the two caps
+from `DD_BUDGET_EVAL_MONITORING_MAX_COST_USD` and `DD_BUDGET_EVAL_MONITORING_DAY_CAP_USD`. Nothing more to do. No other
+consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: a page where people label judged outputs, the ones the judges disagree on first
 
 **Added:** `label_queue_list` serves the outputs a person should label next, and `label_queue_rate` records the answer
@@ -833,6 +838,11 @@ run, result or case id.
 **Hosts:** a person's label is recorded as theirs only where `EvalHost.attests_person` vouches for the caller on
 `label_queue_rate`; otherwise the call is refused and nothing is written. A label a model drafted and a person confirmed
 is stored as an agent's (`CalibrationRating.confirmed_draft`, durable minor 17.11) and never counts as a person's.
+
+**Consumers:** discodon (develop 4d1932d32) serves the queue at `/eval/label` (`discodon/web/routes/evals.py` calls
+`label_queue_list` and `label_queue_rate`), and its `attests_person` (`discodon/evals/attestation.py`) vouches for a
+repo owner's own GitHub web session alone. Nothing more to do. No other consumer imports `threetears.evals` (at the
+commits named under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: a writer eval says when its judge's recorded answers were about an older rendering of the page
 
@@ -894,6 +904,12 @@ the label queue and a blind read (#1566, above). Not yet: re-judging a stored ce
 second-judge and temperature lenses on unit dimensions, the quick path, and freezing judge cases from stored units or
 from people's labels of them.
 
+**Consumers:** discodon (develop 4d1932d32) declares unit dimensions in its seed corpus (`unit_rubric` in
+`discodon/evals/seed/corpus.py` and its `*_full_loop_v1` templates) and renders what the persona was shown into
+`unit_material` for them (`discodon/evals/kinds/persona/cell.py`). A template with no unit dimension keeps its
+fingerprint. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is
+named `THREETEARS_...`").
+
 ### evals: a name imported from the schema, kernel or host root loads only what it needs (#1567)
 
 **Changed:** `threetears.evals.schema`, `threetears.evals.kernel` and `threetears.evals.kernel.host` serve each name of
@@ -928,6 +944,12 @@ names only where its `grants` extra is installed.
 spent on the caller's event loop each time. The class is now built once a process, and it reads
 `claude_agent_sdk.ClaudeSDKClient` as each call opens its session rather than when it was built, so a client patched
 or swapped after a model was made is the one that model runs.
+
+**Consumers:** metallm (develop a33e9caee) and scriob (develop f992ef287) run subscription models, and their tests that
+fake the CLI patch `claude_agent_sdk.ClaudeSDKClient` (with `langchain_claude_code.claude_chat_model.ClaudeSDKClient`
+and `claude_agent_sdk.client.ClaudeSDKClient.__init__`) around each call, which the model now reads as the call opens
+its session: nothing to change. No other consumer builds a subscription model (at the commits named under "each setting
+3tears reads is named `THREETEARS_...`").
 
 ### models: the Claude CLI pool on claude-agent-sdk 0.2.201, whose CLI knows claude-sonnet-5-6
 
@@ -987,6 +1009,11 @@ undecided, or unreadable), and nothing where every check is. The campaign JSON g
 the report input `Aspect.aa` (left out while empty), and the caveat list a class B `aa_check` caveat per aspect whose
 check is not `met`, which the typed first screen ranks. A page with no arm set up twice is unchanged.
 
+**Consumers:** discodon (develop 4d1932d32) serves the campaign JSON as the package writes it (`GET
+/api/v1/evals/reports/{campaign_id}`, and the page's `campaign.json` download) and reads no field of it, so shape 7
+passes through unread. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears
+reads is named `THREETEARS_...`").
+
 ### search: the SearXNG notice says why an engine was unresponsive (#1559)
 
 **Changed:** `SearxngAdapter` keeps the reason SearXNG gives for each entry of `unresponsive_engines` (an
@@ -994,6 +1021,12 @@ check is not `met`, which the typed first screen ranks. A page with no arm set u
 log: `braveapi (access denied)`; an entry with no reason names the engine alone. The notice reads "searxng reported
 engines unresponsive, so this result set is narrower than the query: ..." instead of "searxng engines did not answer,
 ...". Hosts that match on the old wording must match on the new one; no code in this repo does.
+
+**Consumers:** discodon (develop 4d1932d32) already expects the new wording in its tests ("searxng reported engines
+unresponsive"); its seeded `dj_research_judgement_v2` case findings quote the old text as recorded data, which nothing
+matches. metallm (develop a33e9caee) hands each notice's text to its agent as it is
+(`api/src/graph/turn/execute/shape.py`), so its agent reads the new wording; it matches none. No other consumer reads
+the notice (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: unverifiable claims re-checked on the web after the run, as a reading of their own (#1553)
 
@@ -1211,6 +1244,11 @@ stays above what its grading bills.
 
 **Hosts:** a caller that states no `spend_mode` sees no change: its sweeps record `apparatus`, as before. A build before this one launches a taken-up arm as apparatus, so deploy every process that takes sweeps up together.
 
+**Consumers:** discodon (develop 4d1932d32) has no code that calls `sweep_launch`; its operators reach it through the
+evals tool, where a sweep stating no mode records `apparatus` as before. No
+other consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named
+`THREETEARS_...`").
+
 ### evals: one re-grade of a result applies at a time, in any process (#1475)
 
 **Fixed:** two claims re-grades of one result could interleave so the second's trace write landed between the first's
@@ -1230,6 +1268,12 @@ since when it is held, before anything is read, called or written. Wait for that
 `job_poll` if it is a `result_regrade_claims` job, then re-grade again if a criterion is still lost. A build before
 this one does not honour the guard, so deploy every process that re-grades a store together.
 
+**Consumers:** discodon (develop 4d1932d32) calls `regrade` once, from `regrade_lost` in `discodon/evals/story_sets.py`,
+on a pass's own fresh results (`tools/eval_story_sets.py --regrade-lost`), which no other re-grade holds; a
+`ConflictError` there stops that command, naming the guard. `eval_regrade_guard` is in its runtime document types
+(`tests/unit/audit/test_registry.py`). No other consumer imports
+`threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: a criterion a re-grade lost is reported as lost, not as redefined (#1479)
 
 **Changed:** under `claims_definition="current"`, a re-grade report (`Regrade`, and the `result_regrade` action's
@@ -1242,6 +1286,10 @@ a definition mismatch. It is still graded again by the same route, under the sam
 graded under another definition than today's, each a `RegradedCriterion`.
 
 **Hosts:** a host that reads `claims_redefined` to find what a re-grade will take reads `claims_lost` beside it.
+
+**Consumers:** discodon (develop 4d1932d32) keeps each `Regrade` whole (`regrade_lost` in
+`discodon/evals/story_sets.py`) and reads neither `claims_redefined` nor `claims_lost`: nothing to change. No other
+consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: a claims re-grade counts a lost write's grade once, and a lost cell does not split a stored-web run
 
@@ -1526,6 +1574,11 @@ not measured (`PROMOTIONS.toml`).
 shipped `editor.md`. A report writer template created from now on scores `report_writer.most_important_takeaway` in
 place of `report_writer.first_screen`; a template already stored keeps the rubric it was created with.
 
+**Consumers:** discodon (develop 4d1932d32) reads neither `report_writer.first_screen` nor
+`report_writer.most_important_takeaway`, and its scripted editor reads the rubric items from the system text it is sent
+(`tests/unit/evals/scripted_writer.py`), so it names item 1 as `editor.md` does: nothing to change. No other consumer
+imports `threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: an analyst's page over evidence that has since moved says so
 
 **Fixed:** the analyst's page a campaign is served (`campaign_report`, `report_read`) no longer reads as the
@@ -1541,6 +1594,11 @@ words unchanged. A report over the campaign's current evidence, the code-only pa
 **Hosts:** the served page of a campaign whose evidence moved since its report gains that first line (a rendered-page
 change; a host pinning page strings or the HTML's first callouts sees it). `ReportDocument.needs_regeneration` and the
 JSON form are unchanged.
+
+**Consumers:** discodon (develop 4d1932d32) serves the package's page as rendered, so a moved campaign's page gains the
+line; its campaigns page reads `needs_regeneration` and `why_regenerate` (`web/src/evals/CampaignsPage.tsx`), which are
+unchanged. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named
+`THREETEARS_...`").
 
 ### evals: the headline is the campaign's most important conclusion, and a judged host measure is named (#1465)
 
@@ -1567,6 +1625,11 @@ alone (`Advice: keep v1.`, no longer `Advice: keep v1. v2 is level with it.`).
 dropped, not pooled)`), where it was dropped with no word. It still never ranks. Its text (a rationale, a label), an
 undescribed string, a directionless count and the engine's own judged families stay quiet.
 
+**Consumers:** in discodon (develop 4d1932d32), the judge-graded grounded share
+(`discodon/evals/kinds/persona/grounded_claims.py`, `graded_by="judge"`) is now named in `unreported_observations`, and
+still does not rank; its pages' leads change as above. Nothing to change in its code. No other consumer imports
+`threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: true, false and undetermined claims, and the false share of the decided ones (#1399)
 
 **Added:** three diagnostic readings of a claim criterion, none of which ranks (owner, 2026-12-09: displayed only, for
@@ -1576,6 +1639,10 @@ false over true and false: an undetermined claim is in neither part, so an arm t
 check reads neither better nor worse on it, as it reads better on `<c>_false_share`. A cell with no decided asserted
 claim has no decided share. The counts need one new stored count, `ClaimTally.asserted_true` (core minor 15.27,
 optional), so a tally stored before it carries none of the three until its cell's claims are counted again.
+
+**Consumers:** no consumer reads the three readings or `ClaimTally.asserted_true`: discodon (develop 4d1932d32) declares
+and reads none of them. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears
+reads is named `THREETEARS_...`").
 
 ### evals: several candidates read against the control in one sitting (#1397)
 
@@ -1593,6 +1660,10 @@ read's answer. It returns the person's progress through the sitting (`BlindSitti
 which names that read's arms. The core is `share_cases`, `sitting_order` and `blind_sitting` in
 `threetears.evals.analysis.blind_read`.
 
+**Consumers:** discodon (develop 4d1932d32) vouches for a person's answer in a sitting: its `attests_person` lists
+`blind_read_sitting_answer` (`discodon/evals/attestation.py`). It draws no sitting in code. No other consumer imports
+`threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: a campaign read narrowed to one aspect (#1397)
 
 **Added:** `blind_read_create` and `claim_read_create` take `read_aspect` (ops: `aspect`): one aspect of the campaign,
@@ -1601,6 +1672,10 @@ one template's rubric, and a pair read can name the reference and one candidate 
 read over aspects of more than one template, with no aspect named, is refused with a remedy that names the aspects.
 An aspect is also reached by the name its page prints, and a read drawn over one is named by the aspect's label.
 An unknown aspect, and an aspect without a campaign, are refused.
+
+**Consumers:** discodon (develop 4d1932d32) draws no read in code; its operators draw them through the evals tool,
+where a campaign read over aspects of more than one template now names an aspect. No other consumer imports `threetears.evals` (at the commits
+named under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: runs counted under two claim cuts never pool (#1439)
 
@@ -2385,6 +2460,10 @@ failed. Before this only the report's caveat list held them.
 `Claims` and `Document` are provisional, served by `threetears.evals.quick` (`from threetears.evals.quick import Claims,
 Document`), not the package root, whose names are the stable ladder. `Answer.documents` is optional and defaults to `None`, so a runner returning an
 `Answer` without it is unchanged; nothing stored gains a field.
+
+**Consumers:** no consumer uses the quick path's `Claims` or `Answer.documents`: discodon (develop 4d1932d32) imports
+only `threetears.evals.quick.as_host`, in a test. No other consumer imports `threetears.evals` (at the commits named
+under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: a host's own readings of a claim criterion's grade
 
