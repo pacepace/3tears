@@ -34,7 +34,23 @@ what each broke. This plan's shape, and what it decides (each an inference of th
   temperature, it is refused before sending: its answer would carry no temperature and be refused once paid.
 - **A client stating one over a file sent with none is not refused up front.** Whether the provider takes the
   setting is known only by sending (a declined setting is sent again without it), so the file may be its own.
-- **A call paid and then refused is in the run's spend.** The recorder notes it before raising.
+- **A call paid and then refused is in the run's spend.** The refusal carries the paid completion
+  (`RecordingRefused.paid`) and the `Model` notes it, once: a recorder that noted it itself counted it twice under a
+  client that reports its own spend.
+- **The recorder is told the temperature; it reads no attribute** (decided at the review, 2026-12-23). A host client
+  may hold one temperature and send another, and reading an attribute named `temperature` refused such a client its
+  own recording. `record`, `record_missing` and `replay` take `temperature=`, as they take `settings=`; told nothing,
+  a recorder behaves as it did. Left open, and said in the changelog: a `Model` wrapped in a recorder by hand is told
+  nothing unless the caller passes it; a judge's paid, refused call is not in the spend; two clients at two
+  temperatures built on one file that holds nothing yet (the second pays once before it is refused).
+- **The check reads what the client holds, never the file again** (decided at the second review round). Two ways of
+  looking at the file before a call were built and removed: re-reading it replaced what a client recording only what
+  is missing had held, and reading only its temperature left a second client's ask numbers as they are on
+  `evals/main`, which the review then read as a regression. A third shape, refusing nothing up front once the
+  file's size had moved, switched the refusal off whenever another client wrote the file, and was removed too.
+  Known and left: a recording client that holds calls of a file another client then removes or replaces is refused
+  on what it held. Two clients recording one file
+  is its own defect on `evals/main` (one cell asking one prompt through both replays out of order), filed apart.
 
 ## Chunks
 
@@ -42,17 +58,18 @@ Review: one cumulative over the chunk (`cumulative-final`).
 
 ### Chunk 01: The refusal, the spend, and what a host reads
 
-- `testing/recorded_completions.py`: the client's stated temperature is kept when a recorder is built (`replay` takes
-  `temperature=`; `record` and `record_missing` read the inner client's `temperature` attribute), checked at each
+- `packages/evals/src/threetears/evals/testing/recorded_completions.py`: the temperature the recorder is told its
+  client asks for (`record`, `record_missing` and `replay` take `temperature=`) is checked at each
   call; the unsendable call of a client stating none is refused before it is sent; a paid call the file then refuses
-  is noted as spend.
-- `providers/model.py`: the live client states the temperature it would send; a replaying model passes it.
+  rides on the refusal (`RecordingRefused.paid`).
+- `packages/evals/src/threetears/evals/providers/model.py`: a model tells its recorder the temperature it asks for,
+  and notes a paid, refused call as spend.
 - Tests, each through `Eval.run` or `quick.files.main` where the issue asks: the three numbered gaps; the `Clients`
   template flow completing a recording under `RECORD=missing`, the template stating a temperature and stating none;
   a caught refusal still fails the run; a client stating none replays a file sent at a temperature.
 - Records: `CHANGELOG.md` (what a host sees, and the upgrade note for a replay that now refuses),
   `packages/evals/MIGRATIONS.toml` if the host contract moves, the module docstring, `docs` pages that describe
-  recording, `api/surface.json` and the reference page regenerated.
+  recording, `packages/evals/api/surface.json` and the reference page regenerated.
 
 Done when: the named tests pass and fail without the change; `packages/evals` and `tests/enforcement/` are green on
 the pool; lint and typecheck clean; the cumulative Critic has no blocking finding. Then it is offered to Discodon and

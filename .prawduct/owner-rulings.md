@@ -1246,3 +1246,13 @@ judgment call to run when there are major changes." So no trigger, record or che
 is run by choice after a major change to the runner, the engine or the stores, as `docs/testing.md` already says. This
 narrows ask (3) of the "Yes to all" entry above. Asked whether to run the YugabyteDB suite measurement while CI's own
 YugabyteDB jobs are on the pool, the owner: "Yes wait, but don't block shipping to discodon".
+
+**2026-12-23 (#1659 ships; two recording clients on one file wait for #1672).** After five review rounds on #1659, every
+finding left was about two recording clients sharing one file or a file replaced under a client mid-run: duplicate ask
+numbers (the same on `evals/main`, reproduced there), a client that pays once when its file is replaced at another
+temperature (the same on `evals/main`), and a client refused on what it held once its file is removed or replaced (new
+on the branch, and it needs another client to remove or replace the file mid-run). Three ways of reading the file again
+before a call were built and removed. Asked whether to ship #1659 as it stands with those findings deferred to #1672
+(the session's recommendation), fix two-client recording inside the branch, or park it, the owner: "yes to recs". The
+third finding ships as a known limit, stated in the changelog. The question's wording is the session's; only the quoted
+words are the owner's.

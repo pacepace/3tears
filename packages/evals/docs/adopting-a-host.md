@@ -245,11 +245,14 @@ def judge_client():
     # The settings my_judge_client() is built with: for the judge, the value its builder applies.
     if os.environ.get("RECORD"):
         client = RecordedCompletions.record(
-            my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS, replace=True
+            my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS, replace=True, temperature=0.0
         )
     else:
         client = RecordedCompletions.replay(
-            RECORDING, settings=JUDGE_REQUEST_SETTINGS, rerecord="RECORD=1 pytest tests/test_judge.py"
+            RECORDING,
+            settings=JUDGE_REQUEST_SETTINGS,
+            rerecord="RECORD=1 pytest tests/test_judge.py",
+            temperature=0.0,
         )
     return client
 ```
@@ -295,16 +298,18 @@ the first is refused.
 
 **Recording only what is missing.** A release of the package, or a change to your own code, can ask something your
 recording does not hold. The refusal names the call, and says when it is one the package makes itself.
-`RecordedCompletions.record_missing(my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS)` serves every call
-the recording holds, and sends to your client and appends only the ones it lacks, so no recorded answer changes and only
-the new calls are paid for. A `Model`, and a world's tool recording, do the same when the eval runs with
+`RecordedCompletions.record_missing(my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS, temperature=0.0)`
+serves every call the recording holds, and sends to your client and appends only the ones it lacks, so no recorded
+answer changes and only the new calls are paid for. A `Model`, and a world's tool recording, do the same when the eval runs with
 `RECORD=missing`, as `RECORD=1` records them whole.
 
-**One temperature.** A recording holds one model's calls at one temperature. A client that asks for another is refused
-as each call is asked, replaying or recording, before a held call is served and before anything is sent. Tell a
-replaying client the temperature its real client asks for (`RecordedCompletions.replay(..., temperature=0.0)`); a
-recording client states it as its `temperature` attribute. A client that names none replays the recording whatever it
-was sent at.
+**One temperature.** A recording holds one model's calls at one temperature. Tell the recorder the temperature your
+client asks for, as you tell it the settings: `temperature=0.0` to `record`, `record_missing` and `replay`. A client
+asking for another than the file's calls were sent at is then refused as each call is asked, before a held call is
+served and before anything is sent. `temperature=None` says the client names none: it replays the recording whatever
+it was sent at, and is refused a call the file lacks. Told nothing, a recorder holds your client to the file only by
+what its answers report, after the call is paid for; the refusal then carries the completion (`RecordingRefused.paid`)
+for your spend. A `Model` built with `recording=` tells its own recorder.
 
 Recording onto a file that exists appends to it, and only `replace=True` starts afresh. A replayed price
 (`cost_usd`, `price_source`) is what the call cost when it was recorded, not a quote at today's rates. Every

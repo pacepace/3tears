@@ -73,13 +73,19 @@ goes in a file of its own: recording one onto a file is refused.
 **One temperature.** A client that asks for another temperature than the recording's calls were sent at is refused, as
 a :class:`RecordingRefused`, whether it replays, records or records only what is missing. It is refused as each call
 is asked, before a held call is served and before anything is sent, and never as the client is built: a client may be
-built only to build others from (a role factory's template) and send nothing itself. The client's temperature is its
-``temperature`` attribute, recording, and what :meth:`RecordedCompletions.replay` is told, replaying. A client that
-names none is served the recording's calls whatever they were sent at, but is refused the call the file lacks where
-they were sent at one: its answer would report none and could not be kept. A client with no ``temperature`` attribute
-says nothing of one, and is held to the file by what its answers report; so is a client that asks for a temperature
-over a file sent none, since whether the model takes one is known only by sending. A call sent, paid for and then
-refused by the file is still noted as what the runner call in progress spent.
+built only to build others from (a role factory's template) and send nothing itself. The client's temperature is
+what the recorder is told (``temperature=``), as its settings are: it never reaches ``generate``, and an attribute
+of the client's is not read, since a client may send another temperature than the one it holds. A
+:class:`~threetears.evals.providers.Model` tells its own recorder. A client told as naming none (``None``) is served
+the recording's calls whatever they were sent at, but is refused the call the file lacks where they were sent at one:
+its answer would report none and could not be kept. A recorder told nothing (``"unstated"``, the default for
+:meth:`RecordedCompletions.record` and :meth:`RecordedCompletions.record_missing`) holds its client to the file by
+what its answers report; so is a client that asks for a temperature over a file sent none, since whether the model
+takes one is known only by sending. A call sent, paid for and then refused by the file rides on the refusal
+(:attr:`RecordingRefused.paid`), and a :class:`~threetears.evals.providers.Model` notes it as spend. The check reads
+what the client holds of the file: what it read when it was built and what it has written. So of two clients at two
+temperatures built on one file that holds nothing yet, the second is refused only when its first answer is appended,
+paid for; give each its own file.
 
 **It stands in for any client the engine is handed.** A role factory's client is a
 :class:`~threetears.evals.schema.BoundCompletionClient`, which names its model (``model_name``) and prices a call
@@ -165,7 +171,7 @@ from typing import Any, ClassVar, Final, Literal, NamedTuple, Self, get_args
 from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.eval_scope import RunningEval, running_eval
 from threetears.evals.kernel.host.apparatus import ReplayMiss
-from threetears.evals.kernel.runner_spend import note_spend, noting_misses
+from threetears.evals.kernel.runner_spend import noting_misses
 from threetears.evals.schema.logs import get_logger
 from threetears.evals.schema.call_inputs import current_call_inputs
 from threetears.evals.schema.completion import (
@@ -261,6 +267,11 @@ _CELL_MEMBERS = frozenset({"subject", "variant", "case", "repeat", "ask"})
 _APPEND_LOCK = threading.Lock()
 
 
+#: What a recorder is told of its client's temperature when it is told nothing: the client is held to the file by what
+#: its answers report, as every client was before a recorder could be told.
+_UNSTATED: Final = "unstated"
+
+
 class RecordingRefused(ReplayMiss):
     """A recording cannot serve what was asked of it: a miss, a missing or unreadable file, a newer format, a call
     already served to another eval, or a call refused while recording.
@@ -272,6 +283,8 @@ class RecordingRefused(ReplayMiss):
 
     :ivar path: The recording.
     :ivar remedy: What makes a recording that serves it: usually the command that re-records it.
+    :ivar paid: The completion a call returned before the recording refused to keep it, or ``None`` for a refusal that
+        sent nothing. It was paid for: whoever reports the client's spend reports this one too.
     """
 
     def __init__(self, path: Path, problem: str, remedy: str) -> None:
@@ -283,6 +296,7 @@ class RecordingRefused(ReplayMiss):
         """
         self.path = path
         self.remedy = remedy
+        self.paid: CompletionResult | None = None
         super().__init__(f"recording {path}: {problem}; {remedy}")
 
 
@@ -528,9 +542,9 @@ class RecordedCompletions:
         self._copied: frozenset[tuple[_CellLine, _Borrowed]] = frozenset()
         #: Each key's served calls, by index, with the eval run each went to (None outside every one).
         self._taken: Mapping[str, Mapping[int, RunningEval | None]] = MappingProxyType({})
-        #: Whether the client says what temperature it asks for, and that temperature (``None``: the model's own). A
-        #: client that says nothing of one (a host's own, with no ``temperature`` attribute) is held to the file by
-        #: what its answers report. Set by :meth:`record`, :meth:`record_missing` and :meth:`replay`.
+        #: Whether the recorder was told what temperature its client asks for, and that temperature (``None``: the
+        #: model's own). A client it was told nothing of is held to the file by what its answers report. Set by
+        #: :meth:`record`, :meth:`record_missing` and :meth:`replay`.
         self._states_temperature = False
         self._stated_temperature: float | None = None
         self._lock = threading.Lock()
@@ -546,6 +560,7 @@ class RecordedCompletions:
         *,
         settings: ClientRequestSettings | None,
         replace: bool = False,
+        temperature: float | Literal["unstated"] | None = _UNSTATED,
     ) -> Self:
         """A client that sends every call to ``inner`` and appends what it returns to ``path``.
 
@@ -565,6 +580,9 @@ class RecordedCompletions:
             Every line carries them and every key covers them.
         :param replace: Remove ``path`` first and record afresh. Pass it when building the client, before any call;
             without it, an existing recording is never overwritten.
+        :param temperature: The temperature ``inner`` asks for, ``None`` for a client that names none, or
+            ``"unstated"`` to say nothing of it. One that differs from the temperature the file's calls were sent
+            at is refused as a call is asked, before it is sent (the module docstring, "One temperature").
         :return: The recording client.
         :raises RecordingRefused: ``path`` holds a line this build cannot read, or one from a newer format.
         """
@@ -575,12 +593,19 @@ class RecordedCompletions:
             _read_recording(path, _rerecord_remedy(path, None)) if path.exists() else ({}, {}, {}, {}, {})
         )
         client = cls(path, inner=inner, settings=settings, recorded=recorded)
-        client._states_temperature, client._stated_temperature = _temperature_stated(inner)
+        client._states_temperature, client._stated_temperature = _told(temperature)
         client._cells = MappingProxyType(cells)
         return client
 
     @classmethod
-    def record_missing(cls, inner: CompletionClient, path: Path, *, settings: ClientRequestSettings | None) -> Self:
+    def record_missing(
+        cls,
+        inner: CompletionClient,
+        path: Path,
+        *,
+        settings: ClientRequestSettings | None,
+        temperature: float | Literal["unstated"] | None = _UNSTATED,
+    ) -> Self:
         """A client that serves every call the recording at ``path`` holds, and sends to ``inner`` and appends only the
         calls it lacks: what completes a recording after a release, or the code under test, asks something more.
 
@@ -591,6 +616,7 @@ class RecordedCompletions:
         :param inner: The host's real client.
         :param path: The recording. Its directory is created when missing.
         :param settings: As :meth:`record`'s, and required for the same reason.
+        :param temperature: As :meth:`record`'s.
         :return: The client.
         :raises RecordingRefused: ``path`` holds a line this build cannot read, or one from a newer format, or calls of
             another model than ``inner`` names: refused before anything is sent.
@@ -608,7 +634,7 @@ class RecordedCompletions:
             )
         client = cls(path, inner=inner, settings=settings, recorded=recorded)
         client.mode = "missing"
-        client._states_temperature, client._stated_temperature = _temperature_stated(inner)
+        client._states_temperature, client._stated_temperature = _told(temperature)
         client._cells = MappingProxyType(cells)
         client._heads, client._inputs, client._prompt_keys = heads, inputs, prompt_keys
         client._held = MappingProxyType({key: len(calls) for key, (_, calls) in recorded.items()})
@@ -645,8 +671,7 @@ class RecordedCompletions:
         """
         recorded, cells, heads, inputs, prompt_keys = _readable_replay(path, _rerecord_remedy(path, rerecord))
         client = cls(path, inner=None, settings=settings, recorded=recorded, rerecord=rerecord)
-        client._states_temperature = True
-        client._stated_temperature = None if temperature is None else float(temperature)
+        client._states_temperature, client._stated_temperature = _told(temperature)
         client._cells = MappingProxyType(cells)
         client._heads = heads
         client._inputs = inputs
@@ -798,16 +823,22 @@ class RecordedCompletions:
         completion = await self._inner.generate(system=system, user=user, response_format=response_format)
         try:
             key = self._append(system, user, response_format, completion, tag, inputs)
-        except RecordingRefused:
-            # Paid for and not kept: it is still what the runner call in progress spent.
-            note_spend(completion)
+        except RecordingRefused as refused:
+            # Paid for and not kept. The refusal carries it, so whoever reports this client's spend reports it once.
+            refused.paid = completion
             raise
         if self._held is not None:
             self._name_after(key, tag)
         return completion
 
     def _file_temperature(self) -> float | None:
-        """The temperature the file's calls were sent at, or ``None`` for a file with no calls or calls sent none."""
+        """The temperature the calls this client holds of the file were sent at, or ``None`` where it holds none or
+        they were sent none.
+
+        What the client holds is what it read when it was built and what it has written since. A file another client
+        has written in the meantime is not looked at before a call: that client's lines are met when this one's
+        answer is appended, as they always were.
+        """
         with self._lock:
             return _client_of(self._recorded)[1] if self._recorded else None
 
@@ -826,8 +857,15 @@ class RecordedCompletions:
                 self.path,
                 f"it holds calls sent at temperature {held}, and this client asks for temperature {asked}: a "
                 "recording holds one model at one temperature",
-                f"build the client at temperature {held}, or record it into a file of its own",
+                f"build the client at temperature {held}, or record it into a file of its own{self._if_replaced()}",
             )
+
+    def _if_replaced(self) -> str:
+        """What a temperature refusal adds for a recording client: the temperature is the one of the calls it holds,
+        read when it was built or written since, so a file removed or replaced under it is not what it was refused on."""
+        if self._inner is None:
+            return ""
+        return "; if the file was removed or replaced since this client was built, build the client again"
 
     def _refuse_unsendable(self) -> None:
         """Refuse to send a call whose answer the file could not take: one from a client that names no temperature,
@@ -841,7 +879,7 @@ class RecordedCompletions:
                 self.path,
                 f"it holds calls sent at temperature {held}, and this client names no temperature, so the call the "
                 "file lacks would be answered at the model's own and could not be kept",
-                f"build the client at temperature {held}, or record it into a file of its own",
+                f"build the client at temperature {held}, or record it into a file of its own{self._if_replaced()}",
             )
 
     def _held_or_tag(
@@ -1460,16 +1498,13 @@ def _client_of(recorded: Mapping[str, _Held]) -> _Client:
     return first.model, first.temperature
 
 
-def _temperature_stated(inner: CompletionClient) -> tuple[bool, float | None]:
-    """Whether ``inner`` says what temperature it asks for (a ``temperature`` attribute), and that temperature."""
-    if not hasattr(inner, "temperature"):
-        return False, None
-    stated = inner.temperature
-    if stated is None:
+def _told(temperature: float | Literal["unstated"] | None) -> tuple[bool, float | None]:
+    """Whether a recorder was told its client's temperature, and that temperature (``None``: the model's own)."""
+    if temperature is None:
         return True, None
-    if isinstance(stated, bool) or not isinstance(stated, int | float):
+    if isinstance(temperature, str):
         return False, None
-    return True, float(stated)
+    return True, float(temperature)
 
 
 def _lookup(

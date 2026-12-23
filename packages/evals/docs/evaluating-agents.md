@@ -235,8 +235,7 @@ failure, naming the call, and prints no verdict: the readings after it cover onl
 Every run that did not finish reads so, on every surface: a failed, cancelled or budget-stopped run's print, its
 report in Markdown and HTML, and the line its analysis is listed by open on what stopped it, with no verdict.
 `RECORD=1` records the file again; `RECORD=missing` replays every answer it holds and records only the asks it lacks,
-appending them. A recording holds one model at one temperature: a `Model` built at another is refused when it is
-asked, and one built with no `temperature` replays the file as it is. A world with state takes no recording. A host's own kind can wire cassettes for its
+appending them. A world with state takes no recording. A host's own kind can wire cassettes for its
 lookups next to a world ([cassettes](adopting-a-host.md#cassettes-recording-and-replaying-tools)).
 
 ## Step 5: run the conformance kit against your world

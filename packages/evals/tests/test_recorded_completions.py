@@ -172,6 +172,68 @@ async def test_a_recording_holds_one_model_at_one_temperature(tmp_path: Path, se
         RecordedCompletions.replay(path, settings=BUDGETED)
 
 
+@pytest.mark.parametrize(
+    ("told", "named"),
+    [(0.2, "this client asks for temperature 0.2"), (None, "this client names no temperature")],
+    ids=["another-temperature", "names-none"],
+)
+@pytest.mark.parametrize("build", ["record", "record_missing"])
+async def test_a_recorder_told_its_client_s_temperature_refuses_another_before_it_sends(
+    tmp_path: Path, build: str, told: float | None, named: str
+) -> None:
+    """Appending to a file sent at 0.7, plain recording and recording what is missing alike. Flips if a client the
+    recorder was told asks for 0.2, or names none, is sent, billed and only then refused, or leaves a line."""
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held prompt.", _Reply(content="a", temperature=0.7)))
+    held = path.read_bytes()
+    inner = _FakeInner(_Reply(content="b", temperature=told))
+    builder = getattr(RecordedCompletions, build)
+    client = builder(inner, path, settings=BUDGETED, temperature=told)
+
+    with pytest.raises(RecordingRefused, match=named) as refused:
+        await client.generate(system=SYSTEM, user="A prompt the file lacks.")
+
+    assert inner.asked == [] and refused.value.paid is None
+    assert path.read_bytes() == held
+    # the temperature is the one of the calls this client holds, so the refusal says what to do if the file moved
+    assert refused.value.remedy == (
+        "build the client at temperature 0.7, or record it into a file of its own; if the file was removed or "
+        "replaced since this client was built, build the client again"
+    )
+
+
+async def test_a_recorder_told_nothing_sends_and_the_refusal_carries_what_was_paid(tmp_path: Path) -> None:
+    """A host's client the recorder is told nothing of is held to the file by what its answer reports, as it always
+    was. Flips if the paid completion stops riding on the refusal, where whoever reports the client's spend reads it."""
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held prompt.", _Reply(content="a", temperature=0.7)))
+    paid = _Reply(content="b", temperature=0.2)
+    inner = _FakeInner(paid)
+    client = RecordedCompletions.record(inner, path, settings=BUDGETED)
+
+    with pytest.raises(RecordingRefused, match="a recording holds one model at one temperature") as refused:
+        await client.generate(system=SYSTEM, user="A prompt the file lacks.")
+
+    assert len(inner.asked) == 1 and refused.value.paid is paid
+    assert len(_lines(path)) == 1
+
+
+async def test_a_client_s_own_temperature_attribute_is_not_read(tmp_path: Path) -> None:
+    """A client may hold one temperature and send another (a provider that requires 1 beside thinking). Flips if the
+    recorder takes an attribute named ``temperature`` for what the client sends and refuses it its own recording."""
+
+    # parity-exempt: _FakeInner with the one attribute this test is about, which no protocol declares
+    class _FakeHolding(_FakeInner):
+        temperature = 0.0
+
+    path = tmp_path / "rec.jsonl"
+    inner = _FakeHolding(_Reply(content="a", temperature=1.0), _Reply(content="b", temperature=1.0))
+    client = RecordedCompletions.record(inner, path, settings=BUDGETED)
+    await client.generate(system=SYSTEM, user="First.")
+    await client.generate(system=SYSTEM, user="Second.")
+    assert [line["result"]["temperature"] for line in _lines(path)] == [1.0, 1.0]
+
+
 async def test_concurrent_identical_calls_are_numbered_without_a_gap(tmp_path: Path) -> None:
     path = tmp_path / "rec.jsonl"
     client = RecordedCompletions.record(
