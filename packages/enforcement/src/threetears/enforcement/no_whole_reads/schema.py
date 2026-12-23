@@ -219,6 +219,11 @@ _ADD_FK: Final[re.Pattern[str]] = re.compile(
     rf"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?{_QNAME}\s+ADD\s+(?:CONSTRAINT\s+({_IDENT})\s+)?FOREIGN\s+KEY\s*\(",
     re.IGNORECASE,
 )
+#: a column's inline foreign key (``parent_id UUID [CONSTRAINT <name>] REFERENCES parents (id)``): its name, when given,
+#: and where its ``REFERENCES`` starts; unnamed, Postgres names it ``<table>_<column>_fkey``, as a table-level one
+_INLINE_REFERENCES: Final[re.Pattern[str]] = re.compile(
+    rf"(?:\bCONSTRAINT\s+({_IDENT})\s+)?(?P<references>\bREFERENCES\b)", re.IGNORECASE
+)
 #: what a foreign key references, after its referencing columns: the referenced table and the ``(`` of its columns
 _REFERENCES: Final[re.Pattern[str]] = re.compile(rf"^\s*REFERENCES\s+{_QNAME}\s*\(", re.IGNORECASE)
 _DDL_COMMENT: Final[re.Pattern[str]] = re.compile(
@@ -1021,6 +1026,21 @@ def _ddl_events(text: str) -> Iterator[tuple[str, Any]]:
                 key = (_column_of(item.split()[0]),)
             elif _NOT_A_COLUMN.match(item) is None and _INLINE_UNIQUE.search(item):
                 events.append((match.start(), "unique", (match.group(1), (_column_of(item.split()[0]),))))
+            inline = _INLINE_REFERENCES.search(item)
+            if inline is not None and _NOT_A_COLUMN.match(item.strip()) is None:
+                # a column's own REFERENCES: a foreign key on that column, as the table-level form declares one
+                events.append(
+                    (
+                        match.start(),
+                        "foreign_key",
+                        (
+                            match.group(1),
+                            inline.group(1) or "",
+                            (_column_of(item.split()[0]),),
+                            _referenced(item[inline.start("references") :]),
+                        ),
+                    )
+                )
         events.append((match.start(), "table", (match.group(1), key)))
     for match in _ADD_UNIQUE.finditer(text):
         inner, _ = _paren_body(text, match.end() - 1)
@@ -1914,10 +1934,14 @@ def _apply_python(catalog: SchemaCatalog, tree: ast.Module, relative: str, *, lo
                 index = _index_from_call(call, values, table, f"{relative}:{call.lineno}", local=local)
                 if index is not None:
                     _add_site(catalog, index)
+        # every DDL text the module writes, by where it is written: replayed in source order, whatever its nesting
+        # (a module-level DROP after a migration function's CREATE runs after it, #1653), never in the walk's
+        # breadth-first order
+        written_ddl: list[tuple[int, int, str]] = []
         # a docstring's example DDL declares nothing
         for node in strings:
             if id(node) not in docstrings and id(node) not in pieces:
-                _apply_ddl(catalog, str(node.value), f"{relative}:{node.lineno}", local=local)
+                written_ddl.append((node.lineno, node.col_offset, str(node.value)))
         # only an f-string DDL reads the parents: most modules have none, and the map cost a pass over every node
         parents = (
             {id(child): parent for parent in walk_tree(tree) for child in ast.iter_child_nodes(parent)}
@@ -1929,7 +1953,7 @@ def _apply_python(catalog: SchemaCatalog, tree: ast.Module, relative: str, *, lo
             # binding (``f"... {table}_draft_owner_idx ON {table} ..."`` for each table its callers pass); else its
             # template, the names unknown (C4)
             for text in _instances(joined, values, tree, parents) or [written]:
-                _apply_ddl(catalog, text, f"{relative}:{joined.lineno}", local=local)
+                written_ddl.append((joined.lineno, joined.col_offset, text))
         # DDL written as a ``.format(...)`` template: its placeholders filled from the module's constants (C4)
         for call in calls:
             layout = (
@@ -1945,7 +1969,9 @@ def _apply_python(catalog: SchemaCatalog, tree: ast.Module, relative: str, *, lo
                 except IndexError, KeyError, ValueError:
                     filled = ""
                 if filled:
-                    _apply_ddl(catalog, filled, f"{relative}:{call.lineno}", local=local)
+                    written_ddl.append((call.lineno, call.col_offset, filled))
+        for line, _, text in sorted(written_ddl, key=lambda item: (item[0], item[1])):
+            _apply_ddl(catalog, text, f"{relative}:{line}", local=local)
 
 
 def _instances(joined: ast.JoinedStr, values: _Values, tree: ast.Module, parents: dict[int, ast.AST]) -> list[str]:
