@@ -8,6 +8,7 @@ cannot sign uploads / no customer) are exercised explicitly.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import AsyncIterator
 from uuid import UUID
@@ -22,7 +23,7 @@ from threetears.agent.tools.upload import (
     presign_upload,
     require_own_upload,
 )
-from threetears.interfaces.media import ObjectListing
+from threetears.interfaces.media import ObjectListing, PresignedUpload
 
 _CUSTOMER = UUID("06a41d51-a6d5-7824-8000-29ab66754fc0")
 _OTHER_CUSTOMER = UUID("06a41d51-a6d5-7824-8000-2222aaaa2222")
@@ -31,6 +32,8 @@ _AGENT = UUID("019f1900-0000-7000-8000-000000000002")
 _ENGAGEMENT = UUID("019f1900-0000-7000-8000-000000000003")
 _OBJECT = UUID("019f1924-1a31-72d3-81b4-855415bd34ba")
 _URL = "https://signed.example/secret-signature"
+# headers no backend sends, so a ticket carrying them got them from the store and from nowhere else
+_SIGNED_HEADERS = {"Content-Type": "video/mp4", "x-signed-by": "fake-store", "x-binds": "kind=upload"}
 
 
 # parity-with: threetears.interfaces.media.ObjectStore
@@ -63,10 +66,11 @@ class _FakeStore:
 
 # parity-with: threetears.interfaces.media.PresignedUploadStore
 class _FakeUploadStore(_FakeStore):
-    """A store that signs uploads, recording what it was asked to sign."""
+    """A store that signs uploads, recording what it was asked to sign and returning the headers it was given."""
 
-    def __init__(self) -> None:
+    def __init__(self, headers: Mapping[str, str] = _SIGNED_HEADERS) -> None:
         self.signed: list[dict[str, object]] = []
+        self._headers = headers
 
     async def presigned_put_url(
         self,
@@ -76,7 +80,7 @@ class _FakeUploadStore(_FakeStore):
         size_bytes: int,
         expires_in: int = 300,
         tagging: str | None = None,
-    ) -> str:
+    ) -> PresignedUpload:
         self.signed.append(
             {
                 "key": key,
@@ -86,7 +90,7 @@ class _FakeUploadStore(_FakeStore):
                 "tagging": tagging,
             }
         )
-        return _URL
+        return PresignedUpload(url=_URL, headers=self._headers)
 
 
 def _scope(store: object | None, context: CallContext) -> ToolCallScope:
@@ -126,20 +130,40 @@ async def test_signs_under_the_verified_customer_and_returns_a_ticket() -> None:
             "tagging": "kind=upload",
         }
     ]
-    assert ticket.headers == {"Content-Type": "video/mp4", "Content-Length": "4096", "x-amz-tagging": "kind=upload"}
+    assert ticket.headers == _SIGNED_HEADERS
     assert ticket.expires_at.utcoffset() == timedelta(0)
     assert before + timedelta(seconds=120) <= ticket.expires_at <= after + timedelta(seconds=120)
     async with enter_call_scope(_scope(None, _context())):
         require_own_upload(ticket.object_key)
 
 
-async def test_no_tag_means_no_tag_header() -> None:
+async def test_no_tag_and_the_default_expiry_reach_the_store() -> None:
     store = _FakeUploadStore()
     async with enter_call_scope(_scope(store, _context())):
-        ticket = await presign_upload(filename="a.csv", content_type="text/csv", size_bytes=1)
-    assert ticket.headers == {"Content-Type": "text/csv", "Content-Length": "1"}
+        await presign_upload(filename="a.csv", content_type="text/csv", size_bytes=1)
     assert store.signed[0]["tagging"] is None
     assert store.signed[0]["expires_in"] == 300
+
+
+@pytest.mark.parametrize("tagging", [None, "kind=upload"])
+async def test_the_stores_signed_headers_reach_the_ticket_unchanged(tagging: str | None) -> None:
+    signed = {"Content-Type": "text/csv", "Content-Length": "1", "x-amz-tagging": "kind=upload"}
+    store = _FakeUploadStore(signed)
+    async with enter_call_scope(_scope(store, _context())):
+        ticket = await presign_upload(filename="a.csv", content_type="text/csv", size_bytes=1, tagging=tagging)
+    assert ticket.headers == signed
+    assert ticket.headers is not signed
+
+
+async def test_a_non_s3_stores_own_header_reaches_the_ticket_with_no_s3_header_added() -> None:
+    # an Azure Blob store binds x-ms-blob-type and none of S3's names
+    azure = {"x-ms-blob-type": "BlockBlob", "x-ms-tags": "kind=upload", "Content-Type": "text/csv"}
+    store = _FakeUploadStore(azure)
+    async with enter_call_scope(_scope(store, _context())):
+        ticket = await presign_upload(filename="a.csv", content_type="text/csv", size_bytes=1, tagging="kind=upload")
+    assert ticket.headers == azure
+    assert not any(name.lower().startswith("x-amz-") for name in ticket.headers)
+    assert "Content-Length" not in ticket.headers
 
 
 async def test_the_scope_label_follows_the_engagement_then_conversation_then_agent() -> None:

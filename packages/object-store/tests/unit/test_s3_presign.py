@@ -90,27 +90,46 @@ def _signed_headers(url: str) -> list[str]:
 
 async def test_put_url_signs_size_type_and_tag() -> None:
     store = _store()
-    url = await store.presigned_put_url(
+    signed = await store.presigned_put_url(
         "cust/uploads/a.csv", content_type="text/csv", size_bytes=1234, expires_in=60, tagging="kind=upload"
     )
 
-    host, path, query = _without_time(url)
+    host, path, query = _without_time(signed.url)
     assert (host, path) == ("minio:9000", "/exports/cust/uploads/a.csv")
     assert query["X-Amz-Expires"] == ["60"]
-    assert _signed_headers(url) == ["content-length", "content-type", "host", "x-amz-tagging"]
+    assert _signed_headers(signed.url) == ["content-length", "content-type", "host", "x-amz-tagging"]
 
 
 async def test_put_url_without_a_tag_signs_no_tag_header() -> None:
-    url = await _store().presigned_put_url("k", content_type="text/csv", size_bytes=5)
+    signed = await _store().presigned_put_url("k", content_type="text/csv", size_bytes=5)
 
-    assert _signed_headers(url) == ["content-length", "content-type", "host"]
-    assert parse_qs(urlsplit(url).query)["X-Amz-Expires"] == ["300"]
+    assert _signed_headers(signed.url) == ["content-length", "content-type", "host"]
+    assert parse_qs(urlsplit(signed.url).query)["X-Amz-Expires"] == ["300"]
+    assert signed.headers == {"Content-Type": "text/csv", "Content-Length": "5"}
+
+
+@pytest.mark.parametrize("tagging", [None, "kind=upload&owner=a%20b"])
+async def test_put_url_returns_the_headers_its_signature_binds(tagging: str | None) -> None:
+    signed = await _store().presigned_put_url("k", content_type="text/csv", size_bytes=1234, tagging=tagging)
+
+    # every signed header but host (which every HTTP client sends) is returned, and nothing else is
+    assert sorted(name.lower() for name in signed.headers) == [h for h in _signed_headers(signed.url) if h != "host"]
+    expected = {"Content-Type": "text/csv", "Content-Length": "1234"}
+    if tagging is not None:
+        expected["x-amz-tagging"] = tagging
+    assert dict(signed.headers) == expected
+
+
+async def test_the_put_url_is_not_in_the_repr() -> None:
+    signed = await _store().presigned_put_url("k", content_type="text/csv", size_bytes=5)
+
+    assert "X-Amz-Signature" not in repr(signed)
 
 
 async def test_put_url_differs_by_size_and_type() -> None:
     store = _store()
     urls = {
-        (await store.presigned_put_url("k", content_type=ct, size_bytes=size)).rsplit("X-Amz-Signature=", 1)[1][:16]
+        (await store.presigned_put_url("k", content_type=ct, size_bytes=size)).url.rsplit("X-Amz-Signature=", 1)[1][:16]
         for ct, size in (("text/csv", 5), ("text/csv", 6), ("text/plain", 5))
     }
     assert len(urls) == 3
@@ -188,9 +207,10 @@ async def test_put_url_through_an_injected_session_signs_on_the_loop() -> None:
         endpoint_url=_ENDPOINT, access_key="k", secret_key="s", bucket="exports", session=_FakeSession(client)
     )
 
-    url = await store.presigned_put_url("k1", content_type="text/csv", size_bytes=7, expires_in=30, tagging="a=b")
+    signed = await store.presigned_put_url("k1", content_type="text/csv", size_bytes=7, expires_in=30, tagging="a=b")
 
-    assert url == "https://signed.example/x"
+    assert signed.url == "https://signed.example/x"
+    assert signed.headers == {"Content-Type": "text/csv", "Content-Length": "7", "x-amz-tagging": "a=b"}
     assert client.calls == [
         (
             "put_object",

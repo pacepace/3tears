@@ -34,7 +34,13 @@ import botocore.session  # type: ignore[import-untyped]
 from aiobotocore.session import get_session  # type: ignore[import-untyped]
 from botocore.config import Config as BotoConfig  # type: ignore[import-untyped]
 from botocore.exceptions import ClientError  # type: ignore[import-untyped]
-from threetears.interfaces.media import ClosableObjectStore, ObjectListing, ObjectStore, PresignedUploadStore
+from threetears.interfaces.media import (
+    ClosableObjectStore,
+    ObjectListing,
+    ObjectStore,
+    PresignedUpload,
+    PresignedUploadStore,
+)
 from threetears.observe import get_logger
 
 __all__ = ["S3ObjectStore"]
@@ -595,12 +601,13 @@ class S3ObjectStore:
         size_bytes: int,
         expires_in: int = 300,
         tagging: str | None = None,
-    ) -> str:
+    ) -> PresignedUpload:
         """Presigned PUT URL that accepts only this size, this type and (when given) this tag.
 
         ``ContentType``, ``ContentLength`` and ``Tagging`` are signed, so they become signed headers
         (``content-length``, ``content-type``, ``x-amz-tagging``) and S3 refuses an upload that sends another size or
-        type, or leaves the tag out. The client must send those headers. Signed the way :meth:`presigned_get_url` is.
+        type, or leaves the tag out. Those are the headers returned for the client to send (``host`` is signed too,
+        and every HTTP client sends it). Signed the way :meth:`presigned_get_url` is.
         The URL works until it expires, not once: whoever holds it can send another body of the same size and type and
         replace the object. Signed with temporary credentials (an IAM role), it also stops working when they do.
 
@@ -614,18 +621,21 @@ class S3ObjectStore:
         :ptype expires_in: int
         :param tagging: URL-encoded object tags the upload must send (``a=b&c=d``), or ``None`` for none
         :ptype tagging: str | None
-        :return: presigned URL
-        :rtype: str
+        :return: the presigned URL and the headers the client must send
+        :rtype: PresignedUpload
         :raises ValueError: when ``size_bytes`` or ``expires_in`` is outside those ranges
         """
         if not 1 <= size_bytes <= _MAX_PUT_BYTES:
             raise ValueError(f"size_bytes must be from 1 to {_MAX_PUT_BYTES}, got {size_bytes}")
         if not 1 <= expires_in <= _MAX_PRESIGN_SECONDS:
             raise ValueError(f"expires_in must be from 1 to {_MAX_PRESIGN_SECONDS}, got {expires_in}")
+        # each signed parameter and the header it binds are set together, so the headers handed back are the ones signed
         params: dict[str, Any] = {"Key": key, "ContentType": content_type, "ContentLength": size_bytes}
+        headers = {"Content-Type": content_type, "Content-Length": str(size_bytes)}
         if tagging is not None:
             params["Tagging"] = tagging
-        return await self._sign("put_object", params, expires_in)
+            headers["x-amz-tagging"] = tagging
+        return PresignedUpload(url=await self._sign("put_object", params, expires_in), headers=headers)
 
 
 #: static conformance guarantee -- S3ObjectStore must satisfy the ObjectStore
