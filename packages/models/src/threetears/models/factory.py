@@ -25,6 +25,7 @@ import functools
 from typing import TYPE_CHECKING, Any, cast
 
 from langchain_core.runnables import Runnable, RunnableBinding
+from threetears.interfaces.negotiation import endpoint_provider
 from threetears.observe import get_logger
 
 from threetears.models.capabilities import ModelCapabilities, get_capabilities
@@ -34,7 +35,7 @@ from threetears.models.pooled import PooledChatModel
 from threetears.models.pricing import UnpricedModelError
 from threetears.models.providers.anthropic import create_anthropic_chat
 from threetears.models.providers.openai import create_openai_chat, create_openai_embedding
-from threetears.models.providers.openrouter import create_openrouter_chat
+from threetears.models.providers.openrouter import OPENROUTER_PROVIDER_NAME, create_openrouter_chat
 from threetears.models.providers.voyageai import create_voyageai_embedding
 from threetears.models.tracking import LlmPurpose, UsageTracker, default_usage_tracker
 
@@ -450,10 +451,23 @@ def _pooled_chat_model(
         capabilities,
         {spec.label: key_model(spec) for spec in key_pool.keys},
         max_tokens=provider_kwargs.get("max_tokens"),
+        facts_key=_request_facts_key(provider_name, provider_kwargs.get("base_url")),
     )
     # erased to BaseChatModel for the reason the api_key= model is: every chat-model method a
     # caller uses is reached through the pooled model, re-bound on each key's model
     return cast("BaseChatModel", pooled)
+
+
+def _request_facts_key(provider_name: str, base_url: object) -> str:  # object: a caller's provider setting
+    """The key a model's requests read their facts under, as its route keys them: OpenRouter's calls under its name
+    wherever they go, any other provider's under the endpoint (``base_url``, else the provider's own API).
+
+    A base URL set only in the SDK's environment is not seen here: a pooled call to it reserves at what the
+    provider's own API is known to take.
+    """
+    if provider_name == OPENROUTER_PROVIDER_NAME:
+        return provider_name
+    return endpoint_provider(provider_name, base_url if isinstance(base_url, str) else None)
 
 
 def create_embedding_model(

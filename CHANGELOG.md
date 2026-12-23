@@ -153,6 +153,136 @@ stamped table's partial key written `col IS NOT NULL AND NOT gone`.
 **Consumers:** register these in place of hand-written copies; a consumer still on the pre-contract schema
 (`held_contract=False`) holds the indexes the contract step drops beside them until it applies the step.
 
+### models, interfaces, evals: every chat model sends what the model takes, learned from the provider
+
+**Added.** Every chat model `threetears.models` builds over HTTP (Anthropic with an API key, OpenAI and compatible
+endpoints, chat completions and the Responses API alike, OpenRouter) sends each request body as the model takes it, and answers a refusal it recognises with one
+resend per setting. No model is named anywhere: the facts come from what the provider publishes and what its 400s
+say, kept per (provider, endpoint, model) for the process. A forced tool call goes as `auto`, thinking disabled goes
+as adaptive on a model that cannot turn it off, a refused sampling parameter (`top_p`, `top_k`, `seed`, or any the
+provider names) is dropped, the output cap is lowered to the model's, and a replayed thinking block bound to another
+conversation gets `thinking.block_binding.prefix_mismatch_behavior: drop_block` under the
+`thinking-binding-controls-2026-08-01` beta (on OpenRouter, which has no binding parameter, the replayed reasoning is
+left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Owner ruling 2026-12-22 in
+`.prawduct/owner-rulings.md`.
+
+- One read of what is known of a model: `threetears.models.request_facts(provider, model)` (the same function as
+  `threetears.interfaces.negotiation.request_facts`). The evals client reads the same layers in the same order for its
+  completions, its tool turns and its pre-send check, with its catalogue's own lessons beside the process's, so a
+  budget a completion learned the model refuses is refused before the next tool turn sends it. Highest first: a deployment's
+  `CapabilityOverride`, what refusals taught this process, what the provider published. A static capability row
+  decides nothing a request carries, its `max_output_tokens` included: it describes the model for whoever reads the
+  registry. The evals client and every chat model read in this one order.
+- interfaces: the negotiation moved here from `threetears.evals.negotiation`, stdlib only, and gained
+  `BodyNegotiation`, `PreparedBody`, `closest_effort`, `request_facts`, `declared_facts`, `DeclaredFacts`,
+  `set_declared_facts_source` (which `threetears.models` sets on import, over any source set before it),
+  `endpoint_provider`, `shared_learned_settings`, `negotiate(..., override=)`,
+  `LearnedSettings.forget`, the `tool_choice`, `parameter` and `thinking_binding` refusals and their readers in the
+  Anthropic, OpenAI and router shapes, and `SettingFacts.refused_parameters`, `forced_tool_choice`,
+  `thinking_binding`, `thinking_binding_beta`.
+- models: `load_published_request_facts("anthropic", api_key=...)` reads the Models API and
+  `load_published_request_facts("openrouter")` OpenRouter's model list. The Models API's `max_tokens` is now read as
+  the model's `max_output_tokens`.
+- models: a learned fact lasts for the process. A host clears one with
+  `threetears.interfaces.negotiation.shared_learned_settings().forget(provider, model)`. Learning a fact nothing
+  declared logs at INFO; a refusal that contradicts a deployment's override or a published fact logs at WARNING.
+  A router catalogue states only what no endpoint takes, so a refusal of a parameter it lists logs at INFO. A call
+  that reaches `MAX_RESENDS` (4) keeps what its resends proved before the refusal is raised, so a model refusing more
+  settings than one call answers is sent right within a few calls.
+- models: each endpoint keeps its own facts. A model on Anthropic's or OpenAI's own API is keyed `anthropic` /
+  `openai`; on any other base URL, `anthropic@<host>` / `openai@<host>`, and what a provider publishes applies to its
+  own API only.
+- models: a Claude model built with no `max_tokens` takes the model's published or learned output cap instead of
+  `ChatAnthropic`'s value (its model profile's cap, or 4,096 for a model it has no profile of), at build time and at
+  each request that names no cap. A cap passed at build, bound, or passed with the call is the caller's.
+- models: a key pool reserves a call that names no `max_tokens` at the output cap its requests read
+  (`request_facts`, under the key the request goes under: a deployment's override, a learned cap, what the provider
+  published, OpenRouter's `top_provider.max_completion_tokens` among them), and at the static row's
+  `max_output_tokens` only where none of those knows one. With the rows' new caps a pooled Claude call that names no
+  cap reserves up to 128,000 output tokens where nothing else is known. `deepseek/deepseek-v4-flash`, whose row
+  states no cap and for which OpenRouter's list publishes none today, still raises `NoOutputLimitError` on a pooled
+  call that names no `max_tokens`: pass one, or set a `CapabilityOverride(max_output_tokens=...)`.
+- models: registering a static entry (`register_capabilities`, `register_capabilities_batch`,
+  `register_model_capabilities_bulk`) that sets `accepts_temperature`, `reasoning_*` or `structured_output` logs a
+  WARNING once a model per process, naming the fields: no request reads them there, and a `CapabilityOverride` is
+  what does.
+- interfaces: a refusal of what carries a request's context (`previous_response_id`, `conversation`, `prompt`,
+  `stop_sequences`, `stop`) is raised as it came, never answered by sending the request without it. Thinking the
+  negotiation turns on (for a model that cannot turn it off, or to carry a block binding) sends a forced
+  `tool_choice` as `auto`, since the API takes no forced tool call beside thinking; a caller's own thinking keeps
+  the choice it asked.
+- models: the Anthropic rows' `max_output_tokens` are langchain-anthropic 1.7.5's profile caps: 64,000 for
+  `claude-haiku-4-5-20251001` (was 8,192), 128,000 for `claude-opus-4-8`, `claude-sonnet-5` and `claude-sonnet-4-6`
+  (were 64,000). A test holds every Anthropic row with a profile to it.
+- models: the request-facts module is `threetears.models.provider_facts` (`threetears.models.request_facts` is the
+  function). langchain-openai's floor is 1.6.7, the release its private client builders are verified against.
+- models: no static row states `accepts_temperature`, `reasoning_*` or `structured_output` any more (the Anthropic,
+  OpenAI and OpenRouter rows all carried some), and `deepseek/deepseek-v4-flash` lost its guessed 8,192 output cap,
+  which OpenRouter does not publish. Prices, context windows and the other facts stay.
+- models: an OpenAI model built with no HTTP client gets the clients LangChain itself would build (its TCP keepalive
+  socket options, its proxy-environment rule, a proxied pair for `openai_proxy` or `OPENAI_PROXY`), built by
+  LangChain's own builders, with the negotiation's auth flow attached.
+- evals: the per-model facts table (`_DECLARED_FACTS`) is gone. The client reads `request_facts`, so a tool turn
+  refuses a setting before sending it only when a deployment, the provider or a refusal said the model takes none.
+  `threetears.evals.negotiation` keeps its names; `SettingFacts`, `SettingRefusal` and `RefusedSetting` grew.
+- The Claude CLI subscription route builds its own requests and is not negotiated.
+
+**Consumer note.** What a host must do:
+
+- Call `threetears.models.load_published_request_facts("anthropic", api_key=key)` and
+  `load_published_request_facts("openrouter")` at startup and again daily. Without it the first request to each
+  model is sent as asked and corrected only by the provider's refusal.
+- Read `threetears.models.request_facts(provider, model)` before forcing a tool call: when `forced_tool_choice` is
+  `False` the model takes none, and a forced call is sent as `auto`.
+- Know what is sent unnegotiated: an OpenAI model's own `http_client` / `http_async_client` that carries an auth of
+  its own, and every Claude CLI subscription model. OpenAI's Responses API is negotiated (`max_output_tokens`,
+  `reasoning.effort`, `text.format`, `tool_choice`, `temperature`, `top_p` and the other top-level parameters); a
+  Responses request that continues a stored one (`previous_response_id`) is negotiated on what it sends, not on what
+  the stored response carried.
+- An evals host without `threetears.models` registers a declared-facts source of its own
+  (`threetears.interfaces.negotiation.set_declared_facts_source`), or knows nothing of a model before its first
+  refusal; its tool turns negotiate nothing, so a setting the model refuses there comes back as the provider's 400.
+- A match over `RefusedSetting` handles `tool_choice`, `parameter` and `thinking_binding`. Code that read a static
+  row's `accepts_temperature`, `reasoning_*` or `structured_output` reads `request_facts` instead.
+- A client of its own that calls `threetears.interfaces.negotiation.negotiate` gets back a
+  `threetears.interfaces.negotiation.Negotiated`: its `reply`, the `wire` settings the served request carried (its
+  `temperature` among them), the `notes` on what moved and the `refusals` it answered. It reports `wire` as its
+  completion's settings; it has no `sent_settings`, which only the evals `Negotiated` (a subclass, from
+  `threetears.evals.negotiation`) adds. An evals host keeps importing `Negotiated` from `threetears.evals.negotiation`
+  and changes nothing.
+
+**Consumers checked (2026-12-22, the checkouts beside this one; nothing in them was changed):**
+
+- `14-eng-ai-bot`: `src/aibots/gateway/model_capabilities.py` `register_configured_models` registers each
+  configured model's record twice: over the built-in row as a static entry (`capabilities_from_row`), and, through
+  `configured_override`, every field it sets that a `CapabilityOverride` has (`max_output_tokens` and the request
+  fields among them) as the model's override. That override now ranks first for every request the model sends, above
+  what refusals teach and what the provider publishes. A `null` in the record is left out of it, so the published
+  or learned fact answers there, and no longer the built-in row. Its static entries carry the same request fields,
+  so the process logs the static-entry WARNING once a configured model; leaving them out of
+  `capabilities_from_row` quiets it and changes nothing a request sends.
+  `gateway/provider_pool.py` builds Anthropic models with no `max_tokens` (they take the model's cap where one is
+  known, where they had 4,096) and OpenAI and OpenRouter models with no client of their own.
+- `14-eng-ai-bot-agents`: passes `max_tokens` from its config to every model; builds no OpenAI model with a client of
+  its own; reads no request field from the registry.
+- `scriob`: passes its own `max_tokens` (`SCRIOB_CHAT_MODEL_MAX_TOKENS`, default 4096) through `create_chat_model`;
+  reads no request field; builds no OpenAI client of its own.
+- `samhla`: passes its own cap (`CHAT_MAX_OUTPUT_TOKENS`) through `create_chat_model`; reads no request field.
+- `14-eng-ai-bot-agent-admin` and `14-eng-ai-bot-agent-reports`: not audited. Neither is checked out beside this
+  one, `pacepace/<name>` does not exist on GitHub, and `bluelabsio/<name>` refuses this machine's token (organization
+  SAML enforcement: the token is not authorized for bluelabsio), so neither `gh repo view` nor `gh search code` can
+  read them. Before they re-pin, check for a Claude model built with no `max_tokens` (its cap rises from LangChain's
+  value to the model's own, up to 128,000) and for an OpenAI model handed a client of its own that carries an auth.
+- metallm (develop `api/src`): reads none of the removed fields. Its `model_capability_overrides` table, loaded by
+  `services/capability_overrides.py` `load_capability_overrides` and set by the admin `set_capability_override`
+  route (`PUT /{model_id}/capability-override`), registers `CapabilityOverride`s, so an admin's `max_output_tokens`
+  there is now the cap a request is lowered to, and the cap a model built with no `max_tokens` is sent with. It binds
+  `llm_max_completion_tokens` only when it is above 0; at its default 0 its Claude models are built with no cap and
+  take the model's own (published, learned or overridden), up to 128,000, where `ChatAnthropic` gave them its
+  profile's cap or 4,096. It gains the default-client swap and the resends.
+- `discodon` (an evals host): builds tool turns on the evals `Model` and imports `threetears.models`, so its process
+  has the declared-facts source; it reads its facts from the Models API only once it calls
+  `load_published_request_facts`.
 
 ### core: a BigQuery dataset as an L3
 

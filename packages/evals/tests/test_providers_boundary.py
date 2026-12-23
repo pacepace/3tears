@@ -11,8 +11,11 @@ properties keep it a client the engine never depends on:
   in a fresh interpreter does not load it. A host that brings its own client never loads this one.
 * **It imports only public names of the engine.** Every reach into ``threetears.evals`` from it goes through a public
   root's ``__all__`` (:func:`nonpublic_engine_reaches`), so the client is held to exactly what a host is.
-* **It depends on nothing but ``httpx`` and pydantic.** No provider SDK, no LangChain, and no other 3tears package:
-  every module it names is the standard library, the package itself, ``httpx`` or ``pydantic``.
+* **It depends on nothing but ``httpx``, pydantic and the interfaces package.** No provider SDK, no LangChain, and no
+  other 3tears package: every module it names is the standard library, the package itself, ``httpx``, ``pydantic``, or
+  ``threetears.interfaces``, the one 3tears package evals depends on (owner ruling 2026-11-11, cited in
+  ``packages/evals/pyproject.toml``), which depends on nothing and holds the request negotiation the client reads its
+  request facts from.
 
 Each rule has a planted fixture proving it refuses what it should, so a walk that read nothing cannot pass.
 """
@@ -48,6 +51,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 #: What the client may name past the standard library and the package itself.
 CLIENT_DEPENDENCIES = ("httpx", "pydantic")
+
+#: The one 3tears package the client may name: evals depends on it alone (owner ruling 2026-11-11), and it depends on
+#: nothing. Matched as this package and its submodules, never as the ``threetears`` namespace.
+INTERFACES = "threetears.interfaces"
 
 
 def _names_the_client(text: str) -> bool:
@@ -166,6 +173,8 @@ def outside_dependencies(path: Path, *, root: Path) -> Iterator[str]:
                 continue
             if module == "threetears.evals" or module.startswith("threetears.evals."):
                 continue
+            if module == INTERFACES or module.startswith(f"{INTERFACES}."):
+                continue
             yield f"{line}: {module}"
 
 
@@ -240,13 +249,16 @@ def test_the_logging_exception_is_the_one_reach_it_names() -> None:
 
 
 def test_the_client_names_no_sdk_and_no_other_3tears_package() -> None:
-    """Every module the client names is the standard library, the package, ``httpx`` or pydantic."""
+    """Every module the client names is the standard library, the package, ``httpx``, pydantic or the interfaces
+    package (owner ruling 2026-11-11)."""
     found = [
         f"{path.relative_to(PROVIDERS_ROOT)}:{reach}"
         for path in sorted(PROVIDERS_ROOT.rglob("*.py"))
         for reach in outside_dependencies(path, root=SOURCE_ROOT)
     ]
-    assert not found, "The client names a dependency beyond httpx and pydantic:\n  " + "\n  ".join(found)
+    assert not found, (
+        "The client names a dependency beyond httpx, pydantic and threetears.interfaces:\n  " + "\n  ".join(found)
+    )
 
 
 def test_the_walks_read_the_client() -> None:
@@ -360,11 +372,17 @@ def test_the_engine_rule(tmp_path: Path, planted: str, source: str, found: bool)
         ("import anthropic\n", True),
         ("from langchain_core.messages import AIMessage\n", True),
         ("from threetears.models import create_chat_model\n", True),
+        ("import threetears.models.request_facts\n", True),
+        ("from threetears.observe import get_logger\n", True),
+        ("import threetears.interfacesx\n", True),
+        ("from threetears.interfaces.negotiation import request_facts\n", False),
+        ("import threetears.interfaces\n", False),
         ("import openrouter\n", True),
     ],
 )
 def test_the_dependency_rule(tmp_path: Path, source: str, found: bool) -> None:
-    """An SDK, LangChain or another 3tears package is found; httpx, pydantic, the stdlib and the package are not."""
+    """An SDK, LangChain or another 3tears package is found; httpx, pydantic, the interfaces package, the stdlib and
+    the package are not."""
     path = tmp_path / "threetears" / "evals" / "providers" / "planted.py"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(source, encoding="utf-8")

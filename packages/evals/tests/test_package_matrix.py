@@ -179,10 +179,12 @@ ALLOWED_THIRD_PARTY: dict[str, frozenset[str]] = {
     "ops": frozenset({"pydantic"}),
     "actions": frozenset({"pydantic"}),
     "transports": frozenset({"pydantic"}),
-    # The client's own HTTP, and the pydantic its `json` validates a reply with: no SDK, no other 3tears package.
-    "providers": frozenset({"httpx", "pydantic"}),
-    # The stdlib alone: what a host's own client of raw HTTP imports beside its own transport.
-    "negotiation": frozenset(),
+    # The client's own HTTP, the pydantic its `json` validates a reply with, and the family's request facts (the
+    # dependency-free interfaces package): no SDK, no other 3tears package.
+    "providers": frozenset({"httpx", "pydantic", "threetears.interfaces"}),
+    # The family's negotiation, which lives in the dependency-free interfaces package (owner ruling 2026-11-11): what
+    # a host's own client of raw HTTP imports beside its own transport.
+    "negotiation": frozenset({"threetears.interfaces"}),
 }
 
 #: The module-level third-party exceptions, one per extra: the FastMCP transport and nothing else may import

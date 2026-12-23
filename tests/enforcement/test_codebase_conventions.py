@@ -76,6 +76,11 @@ _CONFIG = CodebaseConventionsConfig(
         # their loggers from this one module rather than from threetears.observe; every other evals module
         # is held to the rule like the rest of the tree.
         "packages/evals/src/threetears/evals/schema/logs.py": "implements 3tears-evals' get_logger over stdlib logging",
+        # 3tears-interfaces depends on nothing (owner ruling 2026-11-11), so the request negotiation's learned-facts
+        # store takes the stdlib's logger; a host hands it one of its own through LearnedSettings(logger=...).
+        "packages/interfaces/src/threetears/interfaces/negotiation/loop.py": (
+            "the dependency-free interfaces package's one logger, for learned request facts"
+        ),
     },
 )
 
