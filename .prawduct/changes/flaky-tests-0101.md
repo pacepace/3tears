@@ -3,11 +3,11 @@ schema: 1
 type: fix
 scope: flaky-tests-0101
 date: 2026-12-23
-title: Three tests that passed only on retry wait for what they assert, or time what they bound
+title: Four tests that passed only on retry wait for what they assert, or time what they bound
 ---
 
-Three tests failed on the testament pool and passed on retry. Each was reproduced in a loop and its cause shown
-before the fix; all three causes were the test's, none was a race in production code.
+Four tests failed on the testament pool and passed on retry. Each was reproduced in a loop and its cause shown
+before the fix; all four causes were the test's, none was a race in production code.
 
 - `test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_read` (core) read the copy's one ask after a
   fixed 50 ms sleep, while the writer answers only once its empty file is written and fsynced: 75 of 400 runs at
@@ -22,6 +22,11 @@ before the fix; all three causes were the test's, none was a race in production 
   beside 24 CPU burners a 9 ms run of tokens waited for a core in every run (wall 2.3-2.8x, the thread's CPU
   1.31-1.42x), 30 of 300 runs red. Both sides are timed turn about on the thread's CPU clock, under the same 2x bound.
   After: 0 of 400 runs beside the burners; a token made one CSPRNG read slower still fails it, 20 of 20.
+- `test_a_duration_the_host_was_busy_for_every_time_could_not_measure` (core) scripted a host 50 ms late with one
+  tick spanning the measured block, so the block's wall time rode on the lateness: beside 24 CPU burners its first
+  attempt read 50.1-50.7 ms in 22 of 2,000 runs and missed the expected `50.0 ms` (0 of 2,000 with no burners). The
+  scripted host now ticks end to end across the block, each tick exactly as late as the script says. After: 0 of
+  6,000 runs beside the burners, and the whole file 20 times over (580 passed).
 
 ## Consumer note
 

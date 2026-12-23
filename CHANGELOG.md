@@ -132,7 +132,7 @@ log: `braveapi (access denied)`; an entry with no reason names the engine alone.
 engines unresponsive, so this result set is narrower than the query: ..." instead of "searxng engines did not answer,
 ...". Hosts that match on the old wording must match on the new one; no code in this repo does.
 
-### tests: three tests that failed by host load wait for what they assert, or time what they bound
+### tests: four tests that failed by host load wait for what they assert, or time what they bound
 
 **Fixed.** Nothing for a caller to change; each cause was the test's, proved before the fix.
 
@@ -149,6 +149,11 @@ engines unresponsive, so this result set is narrower than the query: ..." instea
   host with every core busy a 9 ms run of tokens waited for a core in every run, and the ratio read 2.3-2.8x where the
   thread's CPU read 1.31-1.42x. Both sides are now timed turn about on the thread's CPU clock
   (`threetears.core.testing.calibrate.thread_cpu_seconds`), under the same 2x bound.
+- core: `test_a_duration_the_host_was_busy_for_every_time_could_not_measure` scripted a host 50 ms late with one tick
+  spanning the measured block, so the block's own wall time rode on the lateness: beside 24 CPU burners its first
+  attempt read 50.1-50.7 ms in 22 of 2,000 runs, missing the message's `50.0 ms`. The scripted host in
+  `test_loop_lateness.py` now ticks end to end across the block, each tick exactly as late as the script says, for
+  every test that scripts it.
 
 ## v0.100.1 -- 2026-12-20
 
