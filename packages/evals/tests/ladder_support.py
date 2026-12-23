@@ -25,10 +25,12 @@ from typing import Any
 
 import pytest
 
+from threetears.evals.kernel import RECORD_ENV
+
 from packages.evals.tests.example_loader import EXAMPLES
 
 #: Every variable a model reads a key from, and the switch that asks for a recording to be made again.
-_LIVE_VARIABLES = ("OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "THREETEARS_EVALS_RECORD")
+_LIVE_VARIABLES = ("OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", RECORD_ENV)
 
 
 def offline_copy(rung: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:

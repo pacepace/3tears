@@ -23,6 +23,7 @@ import pytest
 from threetears.evals import Eval, Model, World
 from threetears.evals.kernel import MATCH_MEASURE
 from threetears.evals.ops import scope_frontier, scope_history
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.quick import EXIT_OK, EXIT_REFUSED, as_host
 from threetears.evals.run import list_runs
 from threetears.evals.quick.files import main
@@ -97,7 +98,7 @@ def test_no_key_and_no_recording_names_recording_as_the_way_to_run_without_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     with pytest.raises(ValueError) as refused:
         Model("deepseek/deepseek-v4-flash")
     said = str(refused.value)
@@ -109,7 +110,7 @@ def test_no_key_with_a_recording_not_yet_made_names_that_recording(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     with pytest.raises(ValueError, match=r"; or record .*calls\.jsonl once with it set$"):
         Model("deepseek/deepseek-v4-flash", recording=tmp_path / "calls.jsonl")
 

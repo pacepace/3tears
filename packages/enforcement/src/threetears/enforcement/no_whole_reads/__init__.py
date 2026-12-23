@@ -26,6 +26,14 @@ the code writes, judged by :func:`~threetears.enforcement.no_whole_reads.sql.jud
   (``whole-flag``), no table put in a set of tables to read whole (``marks-whole``);
 - no call into a function of the repo that does any of the reads above (``calls-whole-read``), so the caller is
   named, not only the helper;
+- every lone parenthesised fragment (``"(SELECT count(*) FROM t)"``, a scalar subquery or a derived table's body,
+  not a statement where it is written) is judged where it is spliced into a statement the walk resolves, where a
+  call runs it (``conn.execute(counted())``), or where it is handed to a call that splices it from a parameter
+  (``ordered("(SELECT ...)")``), at the literal or the call handing it. A FROM item or CTE body that is only an
+  interpolation is read as its caller's when it is a parameter, an attribute of one, a ``str.join`` of pieces or a
+  local built from those (the caller's literal is judged), as judged where written when it is a builder's statement,
+  and otherwise as ``unknown-predicate``: a body spliced from a local bound to a call, or from a builder whose
+  template the walk cannot read, is a read the rule cannot judge;
 - every index the repo declares names its ``purpose`` (the function whose keyed read uses it) and a ``plan_test``
   proving that read uses it, and a wide index (``INCLUDE``) or one of more than three on a table gives its
   ``reason`` (:func:`~threetears.enforcement.no_whole_reads.schema.index_findings`); an index no read can name is a

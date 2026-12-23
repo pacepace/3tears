@@ -20,6 +20,7 @@ import pytest
 from packages.evals.tests.style_support import lint_page
 
 from threetears.evals.kernel import strict_response_format
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.quick.files import main
 from threetears.evals.testing import RecordedCompletions, RecordedPrompt
 from packages.evals.tests.example_loader import EXAMPLES
@@ -90,9 +91,7 @@ def test_each_recording_covers_every_call_its_file_makes(triage_dir: Path) -> No
         path = triage_dir / "recordings" / recording
         directive = strict_response_format(schema_name, module.Triage.model_json_schema() | {"title": schema_name})
         calls = [RecordedPrompt("", prompt, directive) for prompt in prompts for _ in range(3)]
-        RecordedCompletions.check_covers(
-            path, calls, settings=recorded_settings(path), rerecord="THREETEARS_EVALS_RECORD=1"
-        )
+        RecordedCompletions.check_covers(path, calls, settings=recorded_settings(path), rerecord=f"{RECORD_ENV}=1")
         assert {json_at(line, "result", "model") for line in recorded(path)} == {"deepseek/deepseek-v4-flash"}
 
 

@@ -61,6 +61,7 @@ __all__ = [
     "TurnRead",
     "directive_of",
     "fallback_key_variables",
+    "fallback_list_variable",
     "in_body_error",
     "read_reply",
     "reported_cost",
@@ -106,9 +107,23 @@ KEY_VARIABLES: Final[Mapping[Provider, str]] = {
 }
 
 
+#: What every key's fallback-list variable starts with: :func:`fallback_list_variable` spells the rest.
+_FALLBACKS_ENV_PREFIX: Final = "THREETEARS_EVALS_"
+
 #: What an environment variable's name is: a letter or underscore, then letters, digits and underscores. A key
 #: carries a hyphen (``sk-ant-...``), so a key pasted where a name belongs is never one.
 _VARIABLE_NAME: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def fallback_list_variable(variable: str) -> str:
+    """The name of the variable listing ``variable``'s fallback keys: ``THREETEARS_EVALS_<variable>_FALLBACKS``.
+
+    Every reader of a fallback list takes its name from here, so a rename moves them all.
+
+    :param variable: The key's own variable (``ANTHROPIC_API_KEY``).
+    :return: The list's variable (``THREETEARS_EVALS_ANTHROPIC_API_KEY_FALLBACKS``).
+    """
+    return f"{_FALLBACKS_ENV_PREFIX}{variable}_FALLBACKS"
 
 
 def fallback_key_variables(variable: str) -> tuple[str, ...]:
@@ -123,7 +138,7 @@ def fallback_key_variables(variable: str) -> tuple[str, ...]:
         or an entry the environment does not set. Each refusal names entries by their position alone: an operator who
         pastes a spare key in place of its variable's name must never see it printed, whatever the key looks like.
     """
-    listed = f"THREETEARS_EVALS_{variable}_FALLBACKS"
+    listed = fallback_list_variable(variable)
     names = tuple(name.strip() for name in os.environ.get(listed, "").split(",") if name.strip())
     if malformed := [str(place) for place, name in enumerate(names, start=1) if not _VARIABLE_NAME.fullmatch(name)]:
         which = f"entry {malformed[0]} is" if len(malformed) == 1 else f"entries {', '.join(malformed)} are"

@@ -26,6 +26,7 @@ from threetears.evals.kernel import EvalStorage
 from threetears.evals.kernel.metrics import holds_host_measure
 from threetears.evals.kernel.scoring import claim_cuts, claim_definitions, definitions_unrecorded
 from threetears.evals.ops import LaunchArguments, OpsHost, run_launch
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.schema import TurnMessage
 from threetears.evals.testing import RecordedTurns
@@ -86,7 +87,7 @@ async def test_a_quick_run_of_a_plain_function_records_every_coordinate() -> Non
 async def test_a_quick_run_replaying_a_model_recording_records_what_answered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     path = tmp_path / "recordings" / "label.jsonl"
     await record_model(path, "scripted/labeller", [str(t["text"]) for t in TICKETS], lambda _: "billing", repeats=2)
     model = Model("scripted/labeller", recording=path)

@@ -133,6 +133,10 @@ PASS_THROUGH_READERS: dict[tuple[str, str], tuple[str | None, str]] = {
         None,
         "the fallback keys an operator lists by their variables' names",
     ),
+    ("packages/evals/onramp/campaign.py", "live_refusal"): (
+        None,
+        "a key's fallback list, named by wire.fallback_list_variable, whose _FALLBACKS_ENV_PREFIX this walk holds",
+    ),
     ("packages/evals/src/threetears/evals/harness/writer_turns.py", "at"): (
         None,
         "the provider's API key, <PROVIDER>_API_KEY, named by the provider",

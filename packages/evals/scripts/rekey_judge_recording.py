@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.quick.files import main as run_example
 from threetears.evals.schema import ClientRequestSettings
 from threetears.evals.schema.call_inputs import bind_call_inputs, current_call_inputs
@@ -50,7 +51,7 @@ EXAMPLE = PACKAGE / "examples" / "5-writer"
 RECORDING = Path("recordings") / "judge.jsonl"
 
 #: The environment a replay must run without, so nothing can reach a provider.
-_LIVE = ("THREETEARS_EVALS_RECORD", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
+_LIVE = (RECORD_ENV, "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
 
 
 @dataclass(frozen=True, slots=True)

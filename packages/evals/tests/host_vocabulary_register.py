@@ -296,6 +296,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "kernel/candidate_kind.py": {},
     "kernel/capped_completion.py": {},
     "kernel/cassettes.py": {},
+    "kernel/record_switch.py": {},
     "kernel/covariates.py": {},
     "kernel/carried_measures.py": {},
     "kernel/declaration.py": {},

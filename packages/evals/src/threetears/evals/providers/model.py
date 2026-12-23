@@ -56,6 +56,7 @@ from threetears.evals.providers.wire import (
     TurnRead,
     directive_of,
     fallback_key_variables,
+    fallback_list_variable,
     in_body_error,
     read_reply,
     read_turn,
@@ -82,6 +83,7 @@ from threetears.evals.schema import (
 )
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.testing import RecordedCompletions, RecordedTurns, RecordingRefused
+from threetears.evals.kernel import rerecording as rerecording_asked
 
 __all__ = ["DEFAULT_MAX_TOKENS", "Clients", "Completion", "Model"]
 
@@ -139,8 +141,9 @@ class _KeyChain:
     def spend(self, key: tuple[str, str], *, provider: Provider, model: str) -> tuple[str, str] | None:
         """Mark ``key`` spent: the key to send on next, or ``None`` when every key in the chain is spent.
 
-        The switch is logged at WARNING by the call that first found the key spent, naming the two variables and
-        never a value; a call that meets the same refusal after it moves to the same key, unlogged.
+        The switch is logged at WARNING by the call that first found the key spent, naming the two variables and the
+        fallback list that named the next (``listed``), never a value; a call that meets the same refusal after it
+        moves to the same key, unlogged.
         """
         spent = _spent_id(key)
         first = spent not in _SPENT_KEYS
@@ -148,11 +151,12 @@ class _KeyChain:
         after = next((other for other in self.keys if _spent_id(other) not in _SPENT_KEYS), None)
         if first and after is not None:
             log.warning(
-                "eval.providers a key's credit is spent, failing over provider=%s model=%s from=%s to=%s",
+                "eval.providers a key's credit is spent, failing over provider=%s model=%s from=%s to=%s listed=%s",
                 provider,
                 model,
                 key[0],
                 after[0],
+                fallback_list_variable(self.keys[0][0]),
             )
         return after
 
@@ -1200,7 +1204,7 @@ class Model:
             reasoning_effort=asked.reasoning_effort,
             reasoning_max_tokens=asked.reasoning_max_tokens,
         )
-        rerecording = os.environ.get("THREETEARS_EVALS_RECORD") == "1"
+        rerecording = rerecording_asked()
         replaying = self.recording is not None and self.recording.exists() and not rerecording
         self._client: _Live | RecordedCompletions
         self._live: _Live | None = None

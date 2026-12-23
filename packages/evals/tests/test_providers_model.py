@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 import httpx
+from threetears.evals.kernel import RECORD_ENV
 import pytest
 from pydantic import BaseModel, ValidationError
 
@@ -1371,7 +1372,7 @@ async def test_a_judge_named_by_id_is_built_from_the_judges_request_settings(mon
 async def test_a_recording_is_made_live_once_then_replayed_with_no_key_and_no_network(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     path = tmp_path / "recordings" / "triage.jsonl"
     live = model("deepseek/deepseek-v4-flash", Scripted(chat('{"category": "bug", "urgent": true}')), recording=path)
     assert await live.json("Triage.", Triage) == Triage(category="bug", urgent=True)
@@ -1396,13 +1397,13 @@ async def test_record_starts_a_stale_recording_afresh_and_adds_to_one_written_th
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "triage.jsonl"
-    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     await model("vendor/m", Scripted(chat("old")), recording=path).text("x")
     os.utime(path, (time.time() - 3600, time.time() - 3600))
-    monkeypatch.setenv("THREETEARS_EVALS_RECORD", "1")
+    monkeypatch.setenv(RECORD_ENV, "1")
     await model("vendor/m", Scripted(chat("new")), recording=path).text("x")
     await model("vendor/m", Scripted(chat("newer")), recording=path).text("x")
-    monkeypatch.delenv("THREETEARS_EVALS_RECORD")
+    monkeypatch.delenv(RECORD_ENV)
     lines = path.read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["result"]["content"] for line in lines] == ["new", "newer"]
     replay = RecordedCompletions.replay(path, settings=ClientRequestSettings(max_tokens=8192))
@@ -1427,10 +1428,10 @@ def test_importing_the_model_module_reads_no_clock() -> None:
 )
 async def test_the_run_start_is_read_on_first_use_and_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "triage.jsonl"
-    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     await model("vendor/m", Scripted(chat("old")), recording=path).text("x")
     os.utime(path, (time.time() - 3600, time.time() - 3600))
-    monkeypatch.setenv("THREETEARS_EVALS_RECORD", "1")
+    monkeypatch.setenv(RECORD_ENV, "1")
     await model("vendor/m", Scripted(chat("first")), recording=path).text("x")
     stamp = path.stat().st_mtime
     # a later call within the same run keeps what was written since the first check
@@ -1444,7 +1445,8 @@ async def test_the_run_start_is_read_on_first_use_and_kept(tmp_path: Path, monke
 _RECORDS_A_NEW_FILE_TWICE: Final = """
 import asyncio, os, sys, time
 from pathlib import Path
-os.environ["THREETEARS_EVALS_RECORD"] = "1"
+from threetears.evals.kernel import RECORD_ENV
+os.environ[RECORD_ENV] = "1"
 from packages.evals.tests.test_providers_model import Scripted, chat, model
 path = Path(sys.argv[1])
 async def record() -> None:

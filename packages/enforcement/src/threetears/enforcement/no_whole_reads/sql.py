@@ -35,13 +35,18 @@ Kinds, each the start of a finding's symbol:
 - ``non-key-where``: a ``WHERE`` with bound values, none of them a key (a), purposed index (b) or keyset page (c);
 - ``unknown-schema``: a predicate on a table whose key the walk cannot find;
 - ``unknown-predicate``: a predicate interpolated at run time (``FROM t {where}``, ``WHERE {}``) the walk cannot
-  see, on a read nothing it can see keys: a read the rule cannot judge is never a pass;
+  see, on a read nothing it can see keys; or a FROM item or CTE body that is only an interpolation the walk did not
+  resolve (``FROM ({sub}) AS d``, ``x AS ({helper()})``), whose rows no level sees: a read the rule cannot judge is
+  never a pass;
 - ``truncate``, ``whole-delete``, ``whole-update``: a write to every row;
 - ``whole-maintenance``: ``ANALYZE`` / ``VACUUM`` of a table, which reads it whole;
 - ``whole-copy-out``: ``COPY <table> TO``.
 
 A ``SELECT ... FROM <table>`` with nothing after the table is a *head* (:data:`HEAD`): the caller adds the
-predicate (a keyset pager does), so a head is judged where it is run, not where it is written. Text interpolated
+predicate (a keyset pager does), so a head is judged where it is run, not where it is written. A FROM item or CTE body
+that is only an interpolation (``FROM ({sub}) AS d``) is ``unknown-predicate`` unless the walk wrote
+:data:`JUDGED_STATEMENT` (a builder's statement, judged where it is written) or :data:`CALLER_JUDGED` (a parameter's
+text, judged where the caller writes it, a lone fragment where it is handed to the call) for it. Text interpolated
 between a table and its clauses (``FROM t {where}``), or a whole predicate that is one interpolation, may or may not
 hold the key: unless what the walk can see keys the read, it is ``unknown-predicate``. An interpolated conjunct beside
 what the walk sees counts only as a whole conjunct in its own parentheses (``k = $1 AND ({extra})``, ``NOT
@@ -81,7 +86,9 @@ from threetears.enforcement.no_whole_reads.schema import (
 )
 
 __all__ = [
+    "CALLER_JUDGED",
     "HEAD",
+    "JUDGED_STATEMENT",
     "condition_shape",
     "KEYED_COUNT",
     "Reader",
@@ -161,6 +168,22 @@ _BARE_INTERPOLATION: Final[re.Pattern[str]] = re.compile(r"(?:NOT\s+)?\{\}", re.
 
 #: the same in its own parentheses (``({})``, ``NOT ({})``): whatever text it holds stays inside them
 _OWN_INTERPOLATION: Final[re.Pattern[str]] = re.compile(r"(?:NOT\s*)?\(\s*\{\}\s*\)", re.IGNORECASE)
+
+#: what the walk writes for a placeholder it resolved to a statement judged where that statement is written (a
+#: builder returning ``SELECT ...``, spliced as ``FROM ({helper()}) AS d`` or ``x AS ({helper()})``). Cleaned, it is an
+#: interpolation like any other; only :func:`_unseen_bodies` tells it apart, so such a body is never unseen
+JUDGED_STATEMENT: Final[str] = "{judged}"
+
+#: what the walk writes for a whole parenthesised body whose text is its caller's (a parameter of the function, an
+#: attribute of one, a ``str.join`` of pieces): a statement judged where the caller writes it, and a lone fragment
+#: judged where it is handed to the call. Cleaned, an interpolation like any other; never unseen
+CALLER_JUDGED: Final[str] = "{caller}"
+
+#: a parenthesised body holding only an interpolation, cleaned: a FROM item's or a CTE's whose text the walk never saw
+_ONLY_INTERPOLATED: Final[re.Pattern[str]] = re.compile(r"\(\s*\{(?:pk)?\}\s*\)")
+#: what opens a FROM item that is a parenthesised body besides ``FROM`` and a comma of a FROM list (``_LISTED``):
+#: ``JOIN`` or ``LATERAL``
+_ITEM_OPENED: Final[re.Pattern[str]] = re.compile(r"\b(?:JOIN|LATERAL)\s*$", re.IGNORECASE)
 #: an operand compared in an explicit collation: ``<operand> COLLATE "C"``
 _COLLATE: Final[re.Pattern[str]] = re.compile(r"(.+?)\s+COLLATE\s+(\"[^\"]+\"|\w+)", re.IGNORECASE | re.DOTALL)
 #: a predicate no row passes: a part that only types a ``UNION``'s columns
@@ -2586,7 +2609,36 @@ def _judged(sql: str, reader: Reader) -> list[_SqlFinding]:
             )
     else:
         findings.extend(_judge_view(text, reader))
+    findings.extend(_unseen_bodies(sql))
     return findings
+
+
+def _unseen_bodies(sql: str) -> list[_SqlFinding]:
+    """each FROM item and CTE body that is only an interpolation the walk did not resolve (``FROM ({sub}) AS d``,
+    ``JOIN LATERAL ({}) l ON true``, ``x AS ({helper()})``): no level of the judgement sees the rows it reads, so each
+    is ``unknown-predicate``, never a pass. A placeholder the walk resolved to a statement judged where it is written
+    (:data:`JUDGED_STATEMENT`), or one whose text is its caller's (:data:`CALLER_JUDGED`), is no such body.
+
+    :param sql: the statement, each interpolation as ``{}``
+    :ptype sql: str
+    :return: one finding per body, named by its CTE or alias (``({})`` when it has none), in text order
+    :rtype: list[_SqlFinding]
+    """
+    text = _clean(sql.replace(JUDGED_STATEMENT, "judged").replace(CALLER_JUDGED, "caller"))
+    depths = _depths(text)
+    bodies = {match.end() - 1: match.group(1).strip('"') for match in _CTE.finditer(text)}
+    found: list[_SqlFinding] = []
+    for match in _ONLY_INTERPOLATED.finditer(text):
+        before = text[: match.start()]
+        if match.start() in bodies:
+            found.append(_SqlFinding("unknown-predicate", bodies[match.start()]))
+        elif _ITEM_OPENED.search(before) or (_LISTED.search(before) and _in_from_list(text, depths, match.start())):
+            # its alias, as written: ``AS d`` or ``d``; an interpolated one (``AS {}``) names nothing
+            alias = re.match(r"\s*(?:AS\s+(\w+)|(?!AS\b)(\w+))", text[match.end() :], re.IGNORECASE)
+            written = (alias.group(1) or alias.group(2)) if alias is not None else None
+            named = written if written is not None and written.upper() not in _NOT_ALIAS else "({})"
+            found.append(_SqlFinding("unknown-predicate", named))
+    return found
 
 
 _VIEW_NAME: Final[re.Pattern[str]] = re.compile(

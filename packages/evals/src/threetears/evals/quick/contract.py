@@ -88,7 +88,7 @@ from threetears.evals.quick.result import (
     with_judge_examples,
     with_said,
 )
-from threetears.evals.quick.tools import RECORD_ENV
+from threetears.evals.kernel.record_switch import rerecording
 from threetears.evals.quick.world import World, WorldRunner
 from threetears.evals.run.curation import set_run_archived
 from threetears.evals.storage import InMemoryDocumentStore, SqliteDocumentStore
@@ -808,7 +808,7 @@ class Eval:
         """What the result must say about how the runner's answers were come by, beside its readings."""
         said: list[str] = []
         if self.world is not None and self.world.recording is not None:
-            recorded = os.environ.get(RECORD_ENV) == "1" or not self.world.recording.is_file()
+            recorded = rerecording() or not self.world.recording.is_file()
             said.append(
                 f"tool answers {'recorded to' if recorded else 'replayed from'} {self.world.recording}: every arm "
                 "faced the same answers"
