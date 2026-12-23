@@ -213,6 +213,14 @@ message names the reference, never a value. The dump and restore tools inherit t
 engine is given no `env`, so a raw passphrase there reaches each of them; a `k8s://` reference keeps it out (an
 `env://NAME` one only moves it to `NAME`).
 
+**Fixed:** `k8s://` secret references read the file's exact bytes, decoded as UTF-8
+(`threetears.core.security.secret_refs`). Text mode's universal newlines turned a `\r\n` or a lone `\r` into `\n`,
+so one secret resolved to two values by scheme, and a backup made with a passphrase holding `\r` would not decrypt
+under `THREETEARS_BACKUP_PASSPHRASE_REF=k8s://...`. A file that is not UTF-8 now raises `SecretResolutionError`
+naming the reference, where it raised `UnicodeDecodeError` quoting a byte of the secret. The two other credential
+files 3tears reads move off text mode the same way: the numbers caller token (`file://`) and the MCP channel's app
+key file (`threetears.mcp.channel.read_key`, which used the locale's encoding).
+
 **Consumers:** a deployment, CI job or script that sets an old name sets the new one instead; the old one is now
 ignored. What each consumer holds, at its head on 2026-12-23:
 

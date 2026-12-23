@@ -130,16 +130,18 @@ def _resolve_k8s(locator: str) -> SecretStr:
 
     reads ``<secrets-dir>/rel/path`` where ``<secrets-dir>`` is
     ``THREETEARS_DATASOURCE_SECRETS_DIR`` or ``/var/run/secrets/3tears``. the file content
-    is the exact secret (no newline stripping -- k8s Secret volumes store exact bytes).
+    is the exact secret, decoded from its bytes as UTF-8: no newline stripping, and no newline translation (text
+    mode's universal newlines would turn a ``\r\n`` or a lone ``\r`` into ``\n``, so the same secret would differ
+    from its ``env://`` value). k8s Secret volumes store exact bytes.
 
-    :raises SecretResolutionError: on path traversal, missing file, or read error
+    :raises SecretResolutionError: on path traversal, missing file, read error, or content that is not UTF-8
     """
     if ".." in Path(locator).parts:
         _reject(f"invalid k8s reference 'k8s://{locator}': path traversal ('..') is not allowed.")
     base = Path(os.environ.get(_K8S_SECRETS_DIR_ENV, _K8S_SECRETS_DIR_DEFAULT))
     secret_path = base / locator
     try:
-        raw = secret_path.read_text(encoding="utf-8")
+        raw = secret_path.read_bytes().decode("utf-8")
     except FileNotFoundError:
         _reject(
             f"k8s://{locator} not found at {secret_path}. confirm the Secret is mounted "
@@ -147,6 +149,9 @@ def _resolve_k8s(locator: str) -> SecretStr:
         )
     except OSError as exc:
         _reject(f"k8s://{locator}: failed to read {secret_path}: {type(exc).__name__}.")
+    except UnicodeDecodeError:
+        # the decode error's own text quotes a byte of the secret: name the file, never the content
+        _reject(f"k8s://{locator}: {secret_path} is not UTF-8.")
     return SecretStr(raw)
 
 

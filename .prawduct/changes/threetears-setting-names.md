@@ -26,6 +26,11 @@ is no longer read.
   `ValueError` naming the reference, never a value. The dump and restore tools inherit the process environment when
   the engine is given no `env`, so a raw passphrase there reaches every one of them; the resolved value is never
   written into a child environment.
+- Fixed: `secret_refs._resolve_k8s` reads the file's bytes and decodes them as UTF-8, so a `\r\n` or a lone `\r` in a
+  projected Secret survives and equals the same secret under `env://`; a file that is not UTF-8 raises
+  `SecretResolutionError` without quoting it. `numbers` `resolve_caller_token` (`file://`) and `mcp`
+  `channel.read_key` read their credential files the same way. Test:
+  `packages/core/tests/unit/security/test_secret_refs.py` (red on the old line: `'a\nb\n' != 'a\r\nb\r'`).
 - Left alone, as someone else's: `ANTHROPIC_API_KEY`, `TAVILY_API_KEY` and the other provider keys, the Claude CLI's
   `CLAUDE_CODE_*` and `MAX_STRUCTURED_OUTPUT_RETRIES`, `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK`, `OPENBLAS_NUM_THREADS`,
   `OMP_NUM_THREADS`, `ARROW_IO_THREADS`, the proxy variables, `PGOPTIONS`, `PATH`, `PYTHONPATH`, `XDG_CACHE_HOME`,
