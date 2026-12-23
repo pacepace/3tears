@@ -1238,3 +1238,11 @@ own rulings file: asked "Merge evals/luck-uneven into 3tears evals/main?", the o
 fa37e2d19 (certificate 257 of 257, whole unit suite green, review clean, as that session reports). Not covered: a
 merge into develop or main, a tag, or Discodon's pin move. The owner gave the same answer in this session, to the same
 question: "1 yes".
+
+**2026-12-23 (the product claims are checked by judgment; a measurement never holds Discodon).** Shown that the six
+product jobs are 1,805 of the certification's 2,280 shards and asked how their re-run should fire (nightly, at every
+tag and pin, or at a tag over a named list of files), the owner: "We're making this too complex. It should just be a
+judgment call to run when there are major changes." So no trigger, record or check is built: `certify_stats.py --jobs`
+is run by choice after a major change to the runner, the engine or the stores, as `docs/testing.md` already says. This
+narrows ask (3) of the "Yes to all" entry above. Asked whether to run the YugabyteDB suite measurement while CI's own
+YugabyteDB jobs are on the pool, the owner: "Yes wait, but don't block shipping to discodon".
