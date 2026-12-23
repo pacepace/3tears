@@ -32,8 +32,10 @@ from threetears.evals.kernel.host.attribution import HostAttributed
 from threetears.evals.kernel.metrics import (
     CLAIMS_FAMILY,
     ENGINE_FAMILIES,
+    MEASURE_PRESENTATION_FIELDS,
     METRIC_DESCRIPTORS,
     containment_defects,
+    describe_measure,
     measure_definition_digests,
     reader_name_defects,
 )
@@ -226,6 +228,17 @@ class MeasureRegistrationError(ValueError):
     """A measure declaration contradicts what this registry promises."""
 
 
+def _says_nothing(descriptor: MetricDescriptor) -> bool:
+    """Whether a descriptor is the engine's own answer for a name nobody describes, given at most a reader's words.
+
+    Registered, it declares nothing: every resolver answers the name as it does unregistered. Anything a host states of
+    its measure (a type, a unit, a range, a class, a description of its own) differs from that answer.
+    """
+    undescribed = describe_measure(descriptor.name, MeasureRegistry(()))
+    said, answered = (each.model_dump(exclude=set(MEASURE_PRESENTATION_FIELDS)) for each in (descriptor, undescribed))
+    return said == answered
+
+
 class MeasureRegistry(HostAttributed):
     """One host's declared measures, validated at construction.
 
@@ -320,7 +333,7 @@ class MeasureRegistry(HostAttributed):
                 )
             if descriptor.derived_from is not None:
                 defects.extend(self._derived_defects(descriptor, graded_by))
-            if descriptor.family is None:
+            if descriptor.family is None and not _says_nothing(descriptor):
                 defects.append(
                     f"{descriptor.name} declares no family — a report describes such a measure as a phase timing, in "
                     "milliseconds and lower is better, whatever it declares; declare family='mechanical' for a number "
