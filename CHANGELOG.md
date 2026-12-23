@@ -6,6 +6,112 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: an estimate says what its launch will do (#1620, #1621, #1622, #1615, #1617, #1413, #1411)
+
+**Changed:**
+
+- `launch_estimate` refuses a metered-call ceiling its launch would refuse, in the same words, and the kind reads the
+  launch's cell deadline, latency declaration and arm schedule while it is estimated (#1620).
+- An estimate given a case count reads the kind's notices and prices its largest call at that count, not at the plan's
+  own (#1621).
+- A resumed run's kind reads the spend mode and the schedule the run was launched under. It read `apparatus` before,
+  whatever the run's mode. A run stored before runs recorded a mode is still taken up as `apparatus`. A launch whose
+  runs record different modes or schedules is refused, naming each; take those runs up one at a time (#1615).
+- `spend_by_mode(since=...)` reads the runs in the window, not the scope's whole history. The figures are the same. A
+  run before the window that this build cannot read no longer fails the call; one inside it still does (#1622).
+- An unpriced estimate names every reason it found, and the closest priced run of any revision or sibling (#1413). No
+  price and no refusal moves.
+
+**Added:**
+
+- `threetears.evals.schema.QUERY_UNIT` (host contract), the unit a web search port's searches are billed in. A host
+  that counts its searches selects spend rows by this name in place of its own copy of the word (#1617).
+- `EvalRun.results_priced` (core minor 15.42, optional), whether any result the run stored carries a cost. An estimate
+  reads it to find the closest priced run without reading results. A run stored before it is counted as before, so
+  nothing needs a backfill (#1411).
+
+### evals: definitions, seeds and declarations refuse the right things (#1627, #1223, #1299, #1358, #1359, #1176, #1302, #1551, #1298, #1290, #1316)
+
+**Fixed:**
+
+- A run can still be re-judged, second-judged and judge-repeated after its template is reset. A reset stamped the
+  revision it archived as edited, and every earlier run was then refused. Revisions an earlier reset stamped read as
+  unedited again, for every run that froze its template's digest (#1627).
+- A case set over template cases the host's own older seed stored reads `current`, not `customized` (#1359).
+- The seed mints no case set over a case an operator archived. It names the set under `archived` on every boot, and
+  leaves a set already stored as it is (#1358).
+- A claims-only eval can lead with a claim or unit reading in `measure_order`, and the refusal of an unknown name lists
+  them (#1302).
+- A reference key keeps two facts that differ in any field (#1290).
+
+**Changed, for hosts:**
+
+- `update_template` refuses, with a `ConflictError`, an edit of what a template measures once a run was launched from it.
+  Change the corpus and reset the template, or create a new one. Its name, description, archive flag, presentation
+  names and each dimension's `judge` are still edited in place, and so is anything on a template no run used (#1223).
+- A rubric or unit dimension may not take the name of a measure the host or the engine describes. The clash is refused,
+  by name, where the template is written and again where it launches: rename one of the two (#1299).
+- Every host measure must declare a `family`. A registry holding one that does not is refused at startup, by name.
+  Declare `family="mechanical"` for a number code computes (#1298).
+- `primary_readings` refuses a claim, unit or derived reading with no better end, since no contrast on it could decide.
+  Campaigns already stored still read (#1551).
+
+**Added:**
+
+- `SeedOutcome.presentation_skipped` and `DefinitionReset.presentation_skipped`: each presentation name of the corpus a
+  stored template could not be given, with why (#1176).
+- `EntityExtractor(mark_declined=True)` has the model say which names a text only declines. The grade lists them in
+  `SetGrade.declined_names` and credits nothing for them. It is off by default; on, the extractor's identity differs, so
+  its sets never pool with sets listed without it (#1316).
+
+### evals: two processes changing one campaign keep both changes (#1485)
+
+**Fixed:** a campaign is saved only if nothing wrote it since it was read. Otherwise it is read again and the change is
+made to what is there now. A write that keeps losing raises `ConflictError`, naming the campaign, and nothing was
+written. Before, two processes sharing a store could each save a whole campaign, and one change was lost silently.
+
+**For hosts:** a host's own `CampaignStore` or `CurationStore` adds `load_campaign_with_etag` and takes `if_match` on
+`save_campaign`. A host on `EvalStorage` changes nothing.
+
+### evals: blind reads keep what was paid for (#1590, #1573, #1484, #1234, #1233, #1235)
+
+**Upgrade order, for hosts:** upgrade every process before running another model review of a blind read, and do not
+roll back past this build once one has run. A model reviewer's rating written by this build is refused by an older
+one, and there a query that loads one fails (durable minor 17.23). People's ratings, and every rating already stored,
+are untouched (#1235).
+
+**Fixed:**
+
+- A model reviewer's rating names its blind read (`source`, `blind_read:<id>`) and the model that served it
+  (`served_model`), and a later read's rating no longer replaces an earlier one's (#1235).
+- A cancelled or timed-out `blind_read_review` keeps every answer it paid for: each is stored as it arrives (#1590).
+- A blind read or a claim read whose job record is gone, as after a core reset, can be reviewed or repeated again
+  (#1590).
+- Recorded web searches replay the pages they were graded on: two cells that search one query at once are both judged on
+  the pages recorded first, and a page holding a Unicode line separator can be read back (#1590).
+- A labels file Excel saved as "CSV UTF-8" keeps its place in the draw. A file with no `item` column is refused, naming
+  it, and a very long answer is read (#1573, #1590).
+- No cell of a blind-read sheet runs as a formula: an answer or case material that starts like one is written behind an
+  apostrophe, which `read_labels` takes off again (#1573).
+
+**Changed, for hosts:** `blind_reads_list` returns one page, 100 reads unless `limit` says otherwise, and `next`, the
+`cursor` of the page after. A caller that wants every read follows `next` until it is None. The storage call
+`query_blind_reads` still returns every read (#1233).
+
+**Added:** `blind_read_get` says, of a closed read, how many of its ratings are stored (`ratings_stored`) and names each
+missing one (`ratings_missing`). Closing the read again writes those that can be written (#1234).
+
+### evals: the report kit's render check draws only the pages that fail (#1541, #1532, #1531, #1494, #1535)
+
+**Changed:** `docs/eval-report-kit/scripts/check.py` writes a page picture only for a render that fails, so a passing
+check needs far less memory. `--out DIR` still writes every render's, and `--failures DIR` names where the failing ones
+go. A render that raises names its page and width.
+
+### evals: a web budget says when a wide page can stop the check (#1500)
+
+**Documentation:** `WebBudget.page_chars` says that, under a cost cap, a page in text wider than four bytes a character
+can stop the web check at the criterion's hold: the claims left are skipped, never lost.
+
 ### evals: a web step cut short says so, and the statistics certificate can be trusted (#1604, #1576, #1561)
 
 **Fixed:** under `nominate = "uncited"`, the `claims_web_skipped` caveat ("resume or rerun") now also counts a claim the

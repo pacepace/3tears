@@ -84,11 +84,12 @@ from threetears.evals.schema.versioning import (
 PINNED_CORE_SCHEMA_VERSION = 15
 
 #: The ``CORE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_CORE_SCHEMA_MINOR = 41
+PINNED_CORE_SCHEMA_MINOR = 42
 
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
-    # Re-taken at 15.41, which lets a claim say a cut left it unchecked (``GradedClaim.web_cut``), after 15.40 let a
+    # Re-taken at 15.42, which lets a run say whether its results are priced (``EvalRun.results_priced``), after 15.41
+    # let a claim say a cut left it unchecked (``GradedClaim.web_cut``), after 15.40 let a
     # claim tally say why its undetermined claims are undetermined
     # (``ClaimTally.undetermined_causes``) and the criterion's own skipped nominations
     # (``ClaimJudgeCounts.web_skipped_criterion``), after 15.39 let a claim's grade say a criterion nominated it for the web
@@ -99,19 +100,19 @@ CORE_SHAPE_DIGESTS: dict[str, str] = {
     # (``OutOfRunSpend.provider_unit``) and 15.35 recorded how a cell's web budget reached its units
     # (``ClaimTally.web_units``); every type's ``schema_minor`` default moved with each. (At 15.34 a sweep's arm gained
     # ``SweepArmArguments.replicate``.)
-    "eval_action_job": "f71e491772ebdc0a4d21bc9779ca4330ee262b9dee4b3a37759e6ca05153e881",
-    "eval_analysis_attempt": "1184edb16e992039b3f81699f3bb48cd94cdd2997f1dfef67e8a91fd39014dc0",
-    "eval_generation_slot": "f19c681adec1c4055470b7ae7a6c99f1083190bf1a0768ce96e68376d2ed3d11",
-    "eval_judge_temperature_check": "3a2ef999ad970f5f1f8e12c752149f1050182e664d3962e88f88d25928e159f0",
-    "eval_launch": "04719dd187c534917e3bef736feddc3881f15fda3ea10b7d0614d51d2aa9e83c",
-    "eval_out_of_run_spend": "ec8d581f92d8888f3a6e8e1f28a41c36efe72b9bce0937edbb0b98738cadef3a",
-    "eval_regrade_guard": "fa528cac71ab05a066d535d9b80b6806c5d6a4d07a15a8a866e538b52fe083cc",
-    "eval_result": "677c3ced55c9ab57d115627c14d3d3f754f8f588911e12213cb3d98fbe5a15df",
-    "eval_run": "4e5bef8c7883ca92499fba46001dea7ca547ece7a7cc037c5aba3d806cfafebb",
-    "eval_schedule_fire": "483e9fc9ad72fafafeedd93b98a590ded36dbe1583d6742878b2b0b30ebfdbdc",
-    "eval_second_judge_pass": "3b66374d763753d6cd9b6f5e4aeeb1f0c0a30aee6be303d2cfd981a6651ecc63",
-    "eval_sweep": "6f9d6bc538de30070ac1ae4617f5118ef96bf5fcf1ed4e9d0e7fd92cf617b3ac",
-    "eval_trace": "952f00bbc9b5511e5f6734a7a6695b15e55182a9547765cf9d449d6342d9ef3d",
+    "eval_action_job": "bedb2c421acad2c52bcbcdc16fc3554dfc5ca9201c5f98d736e05de89851cd89",
+    "eval_analysis_attempt": "154e3aeda753171ade85e68fccc4776d42d1e014e6e9a63ffa45f32006067a7b",
+    "eval_generation_slot": "fc52d8e6235d62f2cf9d7421bbe0c53aefbbbbd5dfe839cb8a821f5504c5b711",
+    "eval_judge_temperature_check": "735fd15c2b674eda8d1abb1326bd9480116d5e8344bcd20d1664aa67985d0e3a",
+    "eval_launch": "924e91a62f06d14ed4d01e6cd6a91c97932e1efc6f601947738160d45c094901",
+    "eval_out_of_run_spend": "745ad9ab3e685a2aefe71225f8e736f7c1ee7f26759dd090acd869c644c2289a",
+    "eval_regrade_guard": "4c5107aedbb44ba262c44f85e23f4219f86012284ebfd8ef5ed3c72169f0b126",
+    "eval_result": "c23093113ea363194cb4191931ac3cbc5cbaf43c501c065248efc00e3da0fe08",
+    "eval_run": "b2e04d76465691e18d4d3b4e23cefc46dbacd738c8c192ab70bbdfd86e48c390",
+    "eval_schedule_fire": "2bdd9a674099c6a5be8ad37116e80b40d5b19d7d69176cb23cca9bca26562640",
+    "eval_second_judge_pass": "54b2a4bb17fb491dd36f4c72c1b45f94a3f15dce954199f3a640b55128917d32",
+    "eval_sweep": "166a5413bec9c98b6f6e48ce220f4640b054318a8ba2c1ff743c43b06538ec93",
+    "eval_trace": "6bac11d45fd82933958a6f902e1d383ec3fb3f23a68681fa4d7eb7dcc32a92c3",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving

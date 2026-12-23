@@ -784,7 +784,14 @@ CORE_SCHEMA_VERSION: int = 15
 #:   stopped the web step before. ``ClaimJudgeCounts.web_skipped_criterion`` no longer counts such a claim. A grade
 #:   stored before it does not say, and keeps its reading. In no identity, key or digest.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 41
+#: - **v15.42** — a run says whether its results are priced (#1411): ``EvalRun.results_priced`` (default None, left out
+#:   while None), whether any result the run stored carries a cost, written with ``completeness`` as its loop ends and
+#:   cleared when it is taken up again or one of its results is deleted. None is not recorded: count the results. It is
+#:   read only to name the closest priced run in an unpriced estimate's reasons, and moves no price and no refusal. In no
+#:   identity, key or digest. A v15.41 build that takes such a run up again, or deletes a result of it, keeps what the
+#:   run said, so until this build runs it again those reasons may name another run, or none.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 42
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When
@@ -1398,7 +1405,21 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   A v17.21 build reading a template at this minor keeps the field opaquely and writes it back; its launch refuses
 #:   the kept field, so it never grades such a criterion under the default rule.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 22
+#: - **v17.23** — a blind read keeps how many came before it, and a model's rating given on one names the read and the
+#:   model that served it. ``BlindRead.earlier_reads`` (default None, left out while None) is how many reads were stored
+#:   over the same population and arms when it was drawn, the count its seed was derived from; None is counted from the
+#:   stored reads (#1233). ``CalibrationRating.served_model`` and ``UnitRating.served_model`` (default None, left out
+#:   while None) stand on an agent's rating beside ``source``, which such a rating may now set with no ``collected_by``:
+#:   ``blind_read:<id>``. Both are then part of the rating's id, so a later read's rating replaces none of an earlier
+#:   one's (#1235). A person's rating, an agent's given outside a read and every rating stored before keep their id and
+#:   their document byte for byte. ``BlindReview`` may be stored while its reading is under way, and its ``stopped`` then
+#:   says so. **A recorded exception to the additivity rule**: a v17.22 build refuses, on its ``source`` and on its
+#:   ``id``, a rating a model reviewer gave on a read closed under this build, and a query that loads one fails there. It
+#:   ships as a minor by the owner's ruling of 2026-12-22. The sentence below is false for such a rating, and true for
+#:   every other document of this minor. A host upgrades every process before it runs another model review of a blind
+#:   read, and does not roll back past this build once one has run.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 23
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

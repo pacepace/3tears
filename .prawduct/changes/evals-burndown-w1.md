@@ -3,7 +3,7 @@ schema: 1
 type: fix
 scope: evals-burndown-w1
 date: 2026-12-22
-title: Eval backlog burn-down, wave 0
+title: Eval backlog burn-down, waves 0 and 1
 ---
 
 Wave 0 of `program-evals-burndown.md`. evals/main takes #1597 (#1587, #1603) and the reviewed test-speed branch
@@ -12,7 +12,20 @@ Wave 0 of `program-evals-burndown.md`. evals/main takes #1597 (#1587, #1603) and
 refuses a shard that failed an assertion and then passed (#1576), and the take-up simulations draw each coin from its own
 seed (#1561). The certificate itself is stale until the shared certification run with the report branch.
 
+Wave 1 lands by chunk. An estimate refuses, plans and prices what its launch would, and a resumed run's kind reads the
+mode the run was launched under (#1620, #1621, #1615, #1622, #1617, #1413, #1411). A run still re-judges after a reset, a
+used template keeps what it measures, and names, families and primary readings that could mislead are refused (#1627,
+#1223, #1299, #1358, #1359, #1176, #1302, #1551, #1298, #1290, #1316). Two processes changing one campaign keep both
+changes (#1485). Blind reads keep the answers they paid for, page, and say which ratings are missing, and a model
+reviewer's rating names its read and served model (#1590, #1573, #1484, #1234, #1233, #1235). The report kit's check draws
+only failing pages (#1541, #1532, #1531, #1494, #1535). The claims steps bill a call through one function (part of
+#1575, #1500, #1483). Stored shapes: core minor 15.42 (`EvalRun.results_priced`) and durable minor 17.23
+(`BlindRead.earlier_reads`, `served_model` on the ratings).
+
 ## Consumer note
 
 Hosts: one new optional stored field and a caveat that can newly appear on criteria that opted into
-`nominate = "uncited"`. No fingerprint moves.
+`nominate = "uncited"`. No fingerprint moves. Wave 1: upgrade every process before another model review of a blind read,
+and do not roll back past this build once one has run, since an older build refuses the ratings it writes (owner's
+ruling, 2026-12-22). A host's measures must each declare a `family`, a used template is no longer edited in place, and
+`blind_reads_list` is paged.
