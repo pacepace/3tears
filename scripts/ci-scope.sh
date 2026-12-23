@@ -4,7 +4,7 @@
 #   EVENT_NAME=pull_request BASE_SHA=<sha> ./scripts/ci-scope.sh
 #
 # One classifier for every job that skips its work on a documentation-only PR: ci.yml's `static`,
-# each `unit` shard, `unit-pool` (the testament pool route), `loop-timing` and `yugabyte` all run it
+# each `unit` shard, `unit-pool` (the testament pool route) and `loop-timing` all run it
 # as their `scope` step, so no job can disagree with the gate about what a doc-only change is.
 # tests/enforcement/test_ci_doc_only_skip.py runs THIS file against fixture changesets and fails if
 # any of those jobs stops calling it.

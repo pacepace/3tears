@@ -482,3 +482,10 @@ failed = 1`, chunk 03) and asked whether to drop it from both, close #1379 and f
 owner: "yes to all". This withdraws part (2) of the 2026-12-15 test-speed ruling (the retry; fixing the worst flakes
 stands). The same answer covers bringing #1558, #1601 and `evals/main` up to date with develop and pushing them, and
 taking #1618 (tagged in discodon-search-extract.34) into `evals/main`. Not granted: merging into `develop` or `main`.
+
+**2026-12-23 (YugabyteDB runs on a merge, not on every push to a pull request).** Every push to a non-draft pull
+request into develop or main started a whole YugabyteDB run on the shared pool, and four were competing for it for four
+hours. Asked (the session's wording) whether to stop pull-request pushes from starting a YugabyteDB run, the owner:
+"Yes please draft a pr to do that"; then: "Can we move the trigger to be on merge to develop or main rather than push to
+the PR?" This amends the 2026-12-15 test-speed ruling, which put the run on every pull request into develop or main: it
+now runs on a merge into either (`yugabyte-on-merge.yml`), nightly, and through `check-all.sh --boundary`.

@@ -1,12 +1,17 @@
-"""Enforcement: the YugabyteDB suites run on the pool at the boundary, and never decide ``check``.
+"""Enforcement: the YugabyteDB suites run on the pool on a merge and nightly, and never decide ``check``.
 
 The per-merge gate leaves ``integration_yugabyte`` and ``integration_yugabyte_timing`` out (a full run costs about
-three times the unit suite), so CI runs them where the boundary is: ci.yml's ``yugabyte`` job on a pull request into
-develop or main, and ``yugabyte-nightly.yml`` over develop and evals/main. Both run
-``scripts/ci-unit-pool.sh run integration_yugabyte`` and then ``run integration_yugabyte_timing`` whatever the first
-ended. Neither is part of ``check``'s verdict: GitHub's runners have no YugabyteDB, so nothing stands in when the pool
-cannot take the run. The key reaches each only for an event of this repository: a same-repo pull request (through
-``route``, which a fork's never passes), and the schedule. tests/test_ci_unit_pool_script.py pins the script's runs.
+three times the unit suite). No push to a pull request starts them (owner ruling 2026-12-23). They run in three
+places:
+
+- ``scripts/check-all.sh --boundary``, on the author's side, before a pull request into develop or main;
+- ``yugabyte-on-merge.yml``, on a merge into develop or main (a push to either);
+- ``yugabyte-nightly.yml``, over develop and evals/main every night.
+
+Both workflows run ``scripts/ci-unit-pool.sh run integration_yugabyte`` and then ``run integration_yugabyte_timing``
+whatever the first ended. Neither is part of ``check``'s verdict: GitHub's runners have no YugabyteDB, so nothing
+stands in when the pool cannot take the run. The key reaches each only for that workflow's own trigger.
+tests/test_ci_unit_pool_script.py pins the script's runs.
 """
 
 from __future__ import annotations
@@ -20,11 +25,6 @@ _WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
 _RUNS = (
     "./scripts/ci-unit-pool.sh run integration_yugabyte",
     "./scripts/ci-unit-pool.sh run integration_yugabyte_timing",
-)
-#: the key only for a push or a pull request from a branch of this repo, as every ci.yml pool job has it
-_GATED_KEY = (
-    "${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)"
-    " && secrets.TESTAMENT_KEY || '' }}"
 )
 
 
@@ -63,29 +63,60 @@ def _suite_steps(job: dict[str, Any]) -> list[dict[str, Any]]:
     return [suite, timing]
 
 
-def test_a_pull_request_into_develop_or_main_runs_both_suites_on_the_pool() -> None:
-    """ci.yml's ``yugabyte``: pull requests into develop or main, on the pool route, the key gated as elsewhere.
+def test_no_ci_job_runs_a_yugabyte_suite() -> None:
+    """``ci.yml``, which every push to a pull request starts, runs neither suite.
+
+    Fails if ci.yml gains a ``yugabyte`` job again, or a step in any of its jobs whose ``run`` names
+    ``integration_yugabyte``.
 
     :return: nothing
     :rtype: None
     """
     jobs = _load("ci.yml")["jobs"]
-    job = jobs["yugabyte"]
-    assert job["needs"] in ("route", ["route"])
-    assert job["if"] == (
-        "github.event_name == 'pull_request' && (github.base_ref == 'develop' || github.base_ref == 'main') "
-        "&& needs.route.outputs.pool == 'true'"
-    )
+    assert "yugabyte" not in jobs
+    running = [
+        name
+        for name, job in jobs.items()
+        if any("integration_yugabyte" in str(step.get("run", "")) for step in job.get("steps", []))
+    ]
+    assert not running, f"ci.yml jobs {running} run a YugabyteDB suite, which a pull request would start"
+
+
+def test_a_merge_into_develop_or_main_runs_both_suites_on_the_pool() -> None:
+    """``yugabyte-on-merge.yml``: a push to develop or main alone, over the pushed commit.
+
+    Fails if it gains another trigger (a ``pull_request`` one among them) or branch, checks out anything but the
+    pushed commit with its history, drops or reorders a suite, hands the key to another event, or lets two merges
+    into one branch each keep a run.
+
+    :return: nothing
+    :rtype: None
+    """
+    workflow = _load("yugabyte-on-merge.yml")
+    # YAML 1.1 reads the bare key `on` as the boolean true
+    triggers = workflow.get("on", workflow.get(True))
+    assert triggers is not None, "yugabyte-on-merge.yml declares no trigger"
+    assert set(triggers) == {"push"}, triggers
+    assert triggers["push"] == {"branches": ["develop", "main"]}
+    assert workflow["concurrency"] == {
+        "group": "yugabyte-on-merge-${{ github.ref }}",
+        "cancel-in-progress": True,
+    }
+    (job,) = workflow["jobs"].values()
+    assert job["if"] == "vars.TESTAMENT_CI != 'off'", "TESTAMENT_CI=off keeps every CI run off the pool"
+    checkouts = [step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/checkout@")]
+    assert len(checkouts) == 1 and "ref" not in checkouts[0]["with"], "a push checks out the pushed commit"
+    assert checkouts[0]["with"]["fetch-depth"] == 0
     suite, timing = _suite_steps(job)
-    assert suite["env"]["TESTAMENT_KEY"] == _GATED_KEY
-    assert suite["env"]["TESTAMENT_BRANCH"] == "${{ github.head_ref || github.ref_name }}"
-    # a doc-only PR skips them, with the classifier every other job uses (tests/enforcement/test_ci_doc_only_skip.py)
-    assert suite.get("if") == "steps.scope.outputs.needed == 'true'"
-    assert timing.get("if") == "!cancelled() && steps.scope.outputs.needed == 'true'"
+    assert suite["env"]["TESTAMENT_KEY"] == "${{ github.event_name == 'push' && secrets.TESTAMENT_KEY || '' }}"
+    assert suite["env"]["TESTAMENT_BRANCH"] == "${{ github.ref_name }}"
+    assert timing.get("if") == "!cancelled()"
 
 
 def test_the_yugabyte_job_is_never_part_of_checks_verdict() -> None:
     """``check`` (the required status) neither needs nor reads it: a pool that cannot take the run has no fallback.
+
+    Fails if ``check`` needs a ``yugabyte`` job or reads its result.
 
     :return: nothing
     :rtype: None

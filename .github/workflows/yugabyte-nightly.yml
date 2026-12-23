@@ -2,7 +2,7 @@ name: YugabyteDB nightly
 
 # The integration suite and its speed tests on YugabyteDB, the database the platform runs on, every night over
 # develop and evals/main, on the testament pool. The per-merge gate leaves them out (a full run costs about three
-# times the unit suite), so this, ci.yml's `yugabyte` job on a pull request into develop or main, and
+# times the unit suite), so this, yugabyte-on-merge.yml on a merge into develop or main, and
 # `scripts/check-all.sh --boundary` are where they run. Reported, never a required status: GitHub's runners have no
 # YugabyteDB, so nothing stands in when the pool cannot take the run.
 #

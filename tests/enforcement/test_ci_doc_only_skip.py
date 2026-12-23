@@ -14,7 +14,7 @@ it is the reason the workflow classifies with shell ``case`` rather than
 differ exactly here.
 
 The classifier lives in ``scripts/ci-scope.sh``, the one file the ``static``
-job, every ``unit`` shard, the ``unit-pool``, ``loop-timing`` and ``yugabyte``
+job, every ``unit`` shard, and the ``unit-pool`` and ``loop-timing``
 jobs run as their ``scope`` step: a job that ran a different rule could skip a
 suite ``check`` believes ran. This test pins that those jobs' ``scope`` steps run that script, then runs the script
 itself rather than restating its logic -- a copy of the rule here could agree
@@ -36,7 +36,7 @@ _WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
 _SCOPE_SCRIPT = "scripts/ci-scope.sh"
 
 #: the jobs whose suite the doc-only skip governs; each must classify with the shared script.
-_SCOPED_JOBS = ("static", "unit", "unit-pool", "loop-timing", "yugabyte")
+_SCOPED_JOBS = ("static", "unit", "unit-pool", "loop-timing")
 
 #: changesets and whether the suite MUST run for them. The mixed entries are
 #: the point of the file; the pure-docs ones stop the skip from becoming a
