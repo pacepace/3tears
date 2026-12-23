@@ -1282,6 +1282,11 @@ model it was declared with, the apparatus, while the model that served each call
 usage rows. Measures over an extracted set are in the `extracted_set` family, which is judge-graded and never ranked on;
 the host declares it on its measure registry.
 
+**A declined name can be marked.** A reply may name an entity only to rule it out. `EntityExtractor(...,
+mark_declined=True)` has the model say which names the text declines; the grade lists them in `declined_names` and
+counts them nowhere. It is off by default. On, the extractor's identity differs, so these sets never pool with sets
+listed without it.
+
 **Matching is the host's to replace.** The default matches a name or alias after folding case and Unicode
 compatibility forms (`É` is `é`, `ﬁ` is `fi`). It keeps accents (`é` is not `e`) and reads no word list, since both
 are rules of a language. A host binds its own normaliser to the grader as an `EntityMatcher`, which sees the whole key.
