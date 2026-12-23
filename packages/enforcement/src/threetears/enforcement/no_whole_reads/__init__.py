@@ -99,6 +99,11 @@ from threetears.core.frozen_state import EMPTY, with_entry
 from threetears.enforcement.common import dotted
 from threetears.enforcement.no_whole_reads.bounded import BoundBy
 from threetears.enforcement.no_whole_reads.declarations import DECLARATIONS_NAME, apply_index_declarations
+from threetears.enforcement.no_whole_reads.partitioned import (
+    PartitionBound,
+    partition_bound_findings,
+    partition_bound_of,
+)
 from threetears.enforcement.no_whole_reads.schema import (
     COPY_PREFIX,
     PRODUCED_PREFIX,
@@ -130,6 +135,7 @@ from threetears.enforcement.no_whole_reads.walker import (
 __all__ = [
     "BoundBy",
     "NoWholeReadsConfig",
+    "PartitionBound",
     "declaration_defects",
     "no_whole_reads_findings",
     "use_the_helper_counts",
@@ -276,6 +282,12 @@ class NoWholeReadsConfig:
         subjects are a zero-argument callable answering the subjects the generated proof binds the clause to, beside
         ``None``: each must restrict the seeded rows, or the proof shows nothing about the clause. Not a judging
         option: the gate's findings are the same with or without it
+    :ivar partition_bounds: each table that holds one partition's derived rows alone, rebuilt from that partition's
+        source (one story's index), onto its :class:`~threetears.enforcement.no_whole_reads.partitioned.PartitionBound`
+        (the partition, and the reason): a whole read of it passes, printed with its bound on every run, and so does a
+        call or a ``whole-call`` reaching only such reads (:mod:`~threetears.enforcement.no_whole_reads.partitioned`).
+        A bound with no reason or partition, on a table no declaration the gate reads creates, or that no whole read of
+        the walk goes through is a finding, and a refused one lets nothing through
     :ivar clause_parents: per clause builder whose clause reads rows of another table (a chunk's parent memory),
         ``module:name`` of the coroutine seeding them in the generated proof, handed the connection and the rows seeded
         in the read's own table: without those rows a subject's clause would match nothing on either side and prove
@@ -315,6 +327,7 @@ class NoWholeReadsConfig:
     bound_relations: Mapping[str, str] = field(default_factory=dict)
     clause_builders: Mapping[str, str] = field(default_factory=dict)
     clause_parents: Mapping[str, str] = field(default_factory=dict)
+    partition_bounds: Mapping[str, PartitionBound] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1109,6 +1122,44 @@ def _unused_declarations(config: NoWholeReadsConfig, scan: WholeReadScan) -> lis
     return findings
 
 
+def _partition_bounded(
+    config: NoWholeReadsConfig, scan: WholeReadScan, hits: list[WholeReadHit]
+) -> tuple[dict[WholeReadHit, PartitionBound], list[str]]:
+    """the hits a sound partition bound lets through, each printed and warned naming its bound, and what is wrong
+    with the declarations (:mod:`~threetears.enforcement.no_whole_reads.partitioned`).
+
+    :param config: the repo's config
+    :ptype config: NoWholeReadsConfig
+    :param scan: the walk
+    :ptype scan: WholeReadScan
+    :param hits: every hit
+    :ptype hits: list[WholeReadHit]
+    :return: each bounded hit onto its bound, and the findings
+    :rtype: tuple[dict[WholeReadHit, PartitionBound], list[str]]
+    """
+    sound, findings = partition_bound_findings(config.partition_bounds, scan.schema)
+    bounded: dict[WholeReadHit, PartitionBound] = {}
+    read: set[str] = set()
+    for hit in hits:
+        relation = hit.symbol.split(" ", 1)[1] if " " in hit.symbol else ""
+        found = partition_bound_of(relation, hit.kind, sound) if relation else None
+        if found is not None and not _marked(hit, scan.operators, scan.schema):
+            read.add(found[0])
+            bounded[hit] = found[1]
+    findings.extend(
+        f"partition_bounds {table}: partition-bound-unused -- no whole read of the walk is of {table}: delete the "
+        "line, or the next whole read of it goes through unjudged"
+        for table in sorted(set(sound) - read)
+    )
+    for hit, bound in sorted(bounded.items(), key=lambda item: (item[0].path, item[0].line, item[0].symbol)):
+        line = (
+            f"partition-bound {bound.partition} {hit.path}:{hit.line} in {hit.function}: {hit.symbol} -- {bound.reason}"
+        )
+        sys.stderr.write(f"{line}\n")
+        warnings.warn(line, _WholeReadAccepted, stacklevel=2)
+    return bounded, findings
+
+
 def no_whole_reads_findings(config: NoWholeReadsConfig) -> list[str]:
     """every finding: each whole read outside an exempt function, and every ledger or walk defect.
 
@@ -1173,13 +1224,22 @@ def no_whole_reads_findings(config: NoWholeReadsConfig) -> list[str]:
             consumer_purposes=config.consumer_purposes,
         )
     )
-    settled = _Settled(hits, declared.covered, sound)
+    bounded, bound_findings = _partition_bounded(config, scan, hits)
+    findings.extend(bound_findings)
+    settled = _Settled(hits, declared.covered | set(bounded), sound)
+    # the functions whose every whole read is bounded by a declared partition, for a whole-call reaching only them
+    partitioned = _Settled(hits, set(bounded), [])
+    holding = {(hit.path, hit.function) for hit in hits}
     for hit in hits:
-        if _marked(hit, scan.operators, scan.schema) or hit in declared.covered:
+        if _marked(hit, scan.operators, scan.schema) or hit in declared.covered or hit in bounded:
             continue
         if hit.kind == "calls-whole-read" and settled(_reached_function(hit)):
-            # the callee's whole reads are each declared or exempt, with their proofs and speed tests: its caller
-            # is not flagged again for reaching them
+            # the callee's whole reads are each declared, exempt or bounded by a partition, with their proofs and
+            # speed tests or their bound: its caller is not flagged again for reaching them
+            continue
+        reached = [place for place in hit.reached if place in holding]
+        if hit.kind == "whole-call" and reached and all(partitioned(place) for place in reached):
+            # a rebuild of one partition's derived tables: every whole read it runs is bounded by the partition
             continue
         if not any(_inside(hit, exemption) for exemption in exemptions):
             findings.append(f"{hit.path}:{hit.line} in {hit.function}: {hit.symbol} -- {hit.statement} -- {_ADVICE}")
