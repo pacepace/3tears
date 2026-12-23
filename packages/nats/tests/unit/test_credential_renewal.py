@@ -9,7 +9,7 @@ kept open for the longest request it may be carrying. Pinned here:
    established, never busy-spinning on a tiny TTL;
 2. the replaced connection is held for the longest request, but never past its credential's expiry;
 3. an unknown / non-positive TTL is re-checked on a cadence, never renewed on a guess;
-4. a standalone connection's TTL comes from ``FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS``;
+4. a standalone connection's TTL comes from ``THREETEARS_NATS_USER_JWT_TTL_SECONDS`` (the old ``FOURTEENAIBOTS_`` name is not read);
 5. a TTL too short to carry the caller's longest request across a renewal is named, with the TTL;
 6. the loop renews on schedule, measured from the connection's own age, retries a failed renewal
    on the retry cadence rather than a full cycle, and never renews while the TTL is unknown;
@@ -30,6 +30,7 @@ import pytest
 
 from threetears.nats import (
     DEFAULT_NATS_USER_JWT_TTL_SECONDS,
+    NATS_USER_JWT_TTL_ENV,
     PLATFORM_DEFAULT_NATS_USER_JWT_TTL_SECONDS,
     REAUTH_BUFFER_SECONDS,
     REAUTH_LEEWAY_SECONDS,
@@ -48,7 +49,7 @@ from threetears.nats import (
     unsafe_renewal_reason,
 )
 
-_TTL_ENV = "FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS"
+_TTL_ENV = "THREETEARS_NATS_USER_JWT_TTL_SECONDS"
 
 
 class TestTheSchedule:
@@ -121,6 +122,15 @@ class TestTheEnvironmentTtl:
     def test_an_unusable_value_is_unknown_not_a_crash(self, monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
         monkeypatch.setenv(_TTL_ENV, raw)
         assert nats_user_jwt_ttl_seconds() is None
+
+    def test_the_exported_name_is_the_threetears_one(self) -> None:
+        assert NATS_USER_JWT_TTL_ENV == _TTL_ENV
+
+    def test_the_old_fourteenaibots_name_is_no_longer_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """a breaking rename in 0.101.0, with no fallback: the old name alone leaves the default."""
+        monkeypatch.delenv(_TTL_ENV, raising=False)
+        monkeypatch.setenv("FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS", "600")
+        assert nats_user_jwt_ttl_seconds() == PLATFORM_DEFAULT_NATS_USER_JWT_TTL_SECONDS
 
 
 class TestAnUnsafeTtlIsNamed:

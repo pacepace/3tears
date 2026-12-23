@@ -13,7 +13,12 @@ connection's permissions. So a short TTL used to be the fence: every pod renewed
 so that a revoked or superseded one would be cut off within one TTL, and every renewal was a
 handover carrying its own residual risk.
 
-The TTL is now a **backstop**: `PLATFORM_DEFAULT_NATS_USER_JWT_TTL_SECONDS` is a day. Access is
+The TTL is now a **backstop**: `PLATFORM_DEFAULT_NATS_USER_JWT_TTL_SECONDS` is a day. A deployment
+tunes it with `THREETEARS_NATS_USER_JWT_TTL_SECONDS` (`NATS_USER_JWT_TTL_ENV`; before 0.101.0 it was
+`FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`, which is no longer read). One reading of it,
+`nats_user_jwt_ttl_seconds`, gives both the TTL a client schedules its renewals against and the TTL an
+`AuthCalloutResponder` built with no `user_jwt_ttl_seconds` mints; a value that is no positive whole
+number of seconds is an unknown TTL to the client and refuses the responder's construction. Access is
 taken away when it must be:
 
 - **Kick.** Every auth-callout request carries the requesting server's id and the client's id

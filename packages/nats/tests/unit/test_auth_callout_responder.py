@@ -10,6 +10,7 @@ in ``test_auth_callout.py`` / ``test_user_jwt.py``.
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import os
 from typing import Any
@@ -17,11 +18,19 @@ from typing import Any
 import nkeys
 import pytest
 
+from threetears.nats import NatsClient
+from threetears.nats.auth_callout import decode_auth_request
 from threetears.nats.auth_callout_responder import (
     AUTH_CALLOUT_SUBJECT,
     AuthAccountKeyError,
     AuthCalloutResponder,
     ResolvedPrincipal,
+)
+from threetears.nats.credential_renewal import (
+    NATS_USER_JWT_TTL_ENV,
+    REAUTH_MARGIN_SECONDS,
+    nats_user_jwt_ttl_seconds,
+    seconds_until_reauth,
 )
 from threetears.nats.subject_permissions import PrincipalPermissions
 from threetears.nats.subjects import Subject
@@ -559,3 +568,63 @@ async def test_a_denied_connection_is_never_recorded() -> None:
     await responder.build_response(request)
 
     assert recorder.recorded == []
+
+
+class TestTheMintedTtlIsTheOneTheClientAssumes:
+    """with no TTL given, the responder reads the same variable, through the same reading, as a client's renewal
+    loop, so one setting keeps the minted ``exp`` and the client's renewal cadence together."""
+
+    @staticmethod
+    async def _minted_ttl(responder: AuthCalloutResponder) -> int:
+        request = decode_auth_request(_request_jwt())
+        user = _decode_payload(_decode_payload(await responder.build_response(request))["nats"]["jwt"])
+        return int(user["exp"]) - int(user["iat"])
+
+    async def test_one_value_reaches_the_minted_exp_and_the_clients_renewal_cadence(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("THREETEARS_NATS_USER_JWT_TTL_SECONDS", "600")
+        responder = _responder(_FakeNats(), resolver=_FakeResolver(_principal()), policy=_FakePolicy(_perms()))
+
+        minted = await self._minted_ttl(responder)
+        # the client's renew_credential schedules against nats_user_jwt_ttl_seconds unless told otherwise
+        client_ttl_source = inspect.signature(NatsClient.renew_credential).parameters["ttl_seconds"].default
+        assumed = client_ttl_source()
+
+        assert client_ttl_source is nats_user_jwt_ttl_seconds
+        assert minted == assumed == 600
+        assert seconds_until_reauth(assumed, longest_request_seconds=30.0) == 600 - REAUTH_MARGIN_SECONDS - 30.0
+
+    async def test_unset_mints_the_platform_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(NATS_USER_JWT_TTL_ENV, raising=False)
+        responder = _responder(_FakeNats(), resolver=_FakeResolver(_principal()), policy=_FakePolicy(_perms()))
+
+        assert await self._minted_ttl(responder) == 86_400
+
+    async def test_a_ttl_given_wins_over_the_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(NATS_USER_JWT_TTL_ENV, "600")
+        responder = AuthCalloutResponder(
+            _FakeNats(),
+            account_seed=generate_account_seed(),
+            resolver=_FakeResolver(_principal()),
+            policy=_FakePolicy(_perms()),
+            account_name="SCRIOB",
+            user_jwt_ttl_seconds=900,
+        )
+
+        assert await self._minted_ttl(responder) == 900
+
+    @pytest.mark.parametrize("raw", ["0", "-30", "not-a-number"])
+    def test_an_unusable_value_is_refused_at_construction_naming_the_variable(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str
+    ) -> None:
+        """a client reads it as an unknown TTL and only re-checks; a responder cannot mint an unknown lifetime,
+        and minting any other would leave it apart from its clients."""
+        monkeypatch.setenv(NATS_USER_JWT_TTL_ENV, raw)
+
+        with pytest.raises(ValueError, match="THREETEARS_NATS_USER_JWT_TTL_SECONDS"):
+            _responder(_FakeNats(), resolver=_FakeResolver(_principal()), policy=_FakePolicy(_perms()))
+        with pytest.raises(ValueError, match="THREETEARS_NATS_USER_JWT_TTL_SECONDS"):
+            AuthCalloutResponder.from_secret(
+                generate_account_seed(), nc=_FakeNats(), resolver=_FakeResolver(None), policy=_FakePolicy(_perms())
+            )

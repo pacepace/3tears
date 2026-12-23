@@ -151,6 +151,30 @@ contained. A watch cancelled while it waited on a closed connection now ends: na
 
 **Consumers:** nothing to change. The renewal's handover logs `key_watches_moved` beside `subscriptions_moved`.
 
+### nats: the NATS user JWT TTL is `THREETEARS_NATS_USER_JWT_TTL_SECONDS`, and the responder reads it too
+
+**Breaking:** `NATS_USER_JWT_TTL_ENV` is now `"THREETEARS_NATS_USER_JWT_TTL_SECONDS"`, and only that name is read.
+`FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`, the name before, is no longer read: a deployment that still sets only it
+gets the 24 h default. There is no fallback.
+
+**Changed:** `AuthCalloutResponder` (and `AuthCalloutResponder.from_secret`) take `user_jwt_ttl_seconds: int | None =
+None`. With none given, the responder mints the TTL `nats_user_jwt_ttl_seconds()` reads, the same reading a client's
+`renew_credential` schedules against by default, so one setting keeps the minted `exp` and the renewal cadence equal;
+unset, both are `DEFAULT_NATS_USER_JWT_TTL_SECONDS` (86,400 s) as before. A value given still wins. A set value that is
+no positive whole number of seconds, which a client takes as an unknown TTL and only re-checks, refuses the
+responder's construction with `ValueError` naming the variable, since it cannot mint an unknown lifetime.
+
+**Consumers:** set `THREETEARS_NATS_USER_JWT_TTL_SECONDS` where `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS` was set.
+- 14-eng-ai-bot `docker/docker-compose.yaml:631`: set `THREETEARS_NATS_USER_JWT_TTL_SECONDS` in place of
+  `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`.
+- 14-eng-ai-bot `src/aibots/hub/security/auth_callout_responder.py:212-266`: stop reading the variable and build the
+  3tears responder with no `user_jwt_ttl_seconds`, so its default decides. The 3tears responder has no minimum TTL of
+  its own (it refuses only an unusable value; the client names an unsafe TTL through `unsafe_renewal_reason`), so the
+  hub's `MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS` check stays the only startup floor until 3tears has one.
+- 14-eng-ai-bot-agents: no change; its tests (`tests/unit/runtime/test_nats_credential_ttl.py`,
+  `test_data_version.py`) read the exported `NATS_USER_JWT_TTL_ENV`, which carries the new name.
+- A consumer that set its own TTL setting to keep both sides equal (scriob) can drop it for this variable.
+
 ## v0.100.1 -- 2026-12-20
 
 ### core: a recreate's key work runs on a thread

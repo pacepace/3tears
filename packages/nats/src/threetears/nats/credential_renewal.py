@@ -87,9 +87,11 @@ REAUTH_MIN_SLEEP_SECONDS: Final[float] = 1.0
 #: when the TTL is unknown, re-check on this cadence rather than renew on a guess.
 REAUTH_UNKNOWN_TTL_RECHECK_SECONDS: Final[float] = 60.0
 
-#: the variable a standalone connection reads its TTL from -- the same one the platform's
-#: auth-callout responder mints with, so both sides agree without a handshake.
-NATS_USER_JWT_TTL_ENV: Final[str] = "FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS"
+#: the variable a standalone connection reads its TTL from -- the same one the generic auth-callout
+#: responder mints with when it is given no TTL (:class:`~threetears.nats.AuthCalloutResponder`), so both
+#: sides agree without a handshake. Read through :func:`nats_user_jwt_ttl_seconds` alone. It was
+#: ``FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`` before 0.101.0; that name is no longer read.
+NATS_USER_JWT_TTL_ENV: Final[str] = "THREETEARS_NATS_USER_JWT_TTL_SECONDS"
 #: the TTL the platform's auth-callout mints when :data:`NATS_USER_JWT_TTL_ENV` is unset, and
 #: so the TTL a connection with no handshake assumes: 24 hours.
 #:
@@ -107,7 +109,8 @@ NATS_USER_JWT_TTL_ENV: Final[str] = "FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS"
 #: symmetric: assuming LESS than the minted TTL costs only churn (a still-valid credential is
 #: replaced early), while assuming MORE is fatal (the JWT expires first, and nats-py routes the
 #: auth ``-ERR`` to a terminal close forever-reconnect does not cover). a deployment that tunes the
-#: minted TTL sets :data:`NATS_USER_JWT_TTL_ENV` on both sides.
+#: minted TTL sets :data:`NATS_USER_JWT_TTL_ENV` on both sides; a responder built with no TTL reads it
+#: too, so one setting on a process that runs both keeps them equal.
 PLATFORM_DEFAULT_NATS_USER_JWT_TTL_SECONDS: Final[int] = 86_400
 
 
@@ -219,7 +222,8 @@ def nats_user_jwt_ttl_seconds() -> int | None:
     :data:`NATS_USER_JWT_TTL_ENV` when set, :data:`PLATFORM_DEFAULT_NATS_USER_JWT_TTL_SECONDS`
     when not. A non-positive or malformed value is ``None`` -- unknown -- so the renewal loop
     re-checks rather than churning the connection on a guess, and an operator's typo is never
-    a crash.
+    a crash. The ONE reading of the variable: the generic auth-callout responder's default TTL is this
+    too, and it refuses ``None`` at construction, since it cannot mint an unknown lifetime.
 
     :return: the TTL, or ``None`` when the configured value is unusable
     :rtype: int | None
