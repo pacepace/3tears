@@ -552,7 +552,7 @@ def test_a_length_is_read_as_printed_at_its_edge_never_as_written() -> None:
 def test_a_long_arm_name_costs_its_writer_no_more_than_a_short_one() -> None:
     """How long a campaign's names are is not the writer's: a name counts NAME_CHARS at most, in every cap."""
     held = _input(_KAIRO)
-    long = "claude-sonnet-5-6 with retrieval and reranker v2"
+    long = "candidate-large-b with retrieval and reranker v2"
     named = held.model_copy(
         update={"arms": [arm.model_copy(update={"short_name": long}) if arm.id == "1017" else arm for arm in held.arms]}
     )
