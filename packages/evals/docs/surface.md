@@ -467,7 +467,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `actions.ConformanceSample`: One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - `actions.ConformanceStage`: What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 
-## Shapes: 291 values a reader is handed
+## Shapes: 292 values a reader is handed
 
 ### Protocols the engine implements and hands a host (10)
 
@@ -737,7 +737,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `ops.ScheduleOutcome`: One outcome of a schedule a host hears about: which schedule and slot, what happened, and why.
 - `ops.ScheduleTick`: What one tick did: each slot record it wrote or moved, and each schedule it suspended.
 
-### Constants (65)
+### Constants (66)
 
 - `__version__`: The installed distribution's version, as its metadata states it (`importlib.metadata`): the build a host records beside what it stores, since no stored document or analysis bundle carries it.
 - `PUBLIC_ROOTS`: The public roots, as absolute module names.
@@ -762,6 +762,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `schema.LEASE_POOL_WORKERS`: How many threads the job leases' own pool runs store round-trips on: enough that every lease a busy launch holds (a launch and each of its runs) renews at once; renewals past it wait only for each other.
 - `schema.NON_TERMINAL_RUN_STATUSES`: Statuses a run can still leave under its own power — it is either queued or executing, and something in-process is expected to write its terminal status.
 - `schema.PROSE_SCHEMA_KEY`: The JSON Schema keyword marking a string property as model prose, for vocabularies declared as schema rather than as Pydantic models (a world dimension's value schema).
+- `schema.QUERY_UNIT`: The unit a web search port's searches are billed in: the `provider_unit` of the `judge` rows of a run's spend that count them, and the unit a declared rate for them is keyed by (`ExternalRateTable`, `(identity, unit)`).
 - `schema.REFUSAL_KINDS`: The refusal kinds this build knows, one per public engine error class, in the order its readers list them.
 - `schema.REGENERABLE_SCHEMA_VERSION`: The version every regenerable document is written under, the cassette apart (`CASSETTE_SCHEMA_VERSION`), and the only one a read of one accepts.
 - `schema.RESERVED_DIM_IDS`: The reserved dim ids, which are deliberately NOT namespaced: they identify the two dual-score axes rather than a rubric dimension scored in some context, so there is no context to name. `require_namespaced_dim_name` exempts them — a judge service is built for these ids on every run.
@@ -882,9 +883,9 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | `bound` | 114 | a host implements it or hands it to the engine |
 | `action` | 20 | the function behind a catalogue action, which an agent or operator invokes by name |
 | `invoked` | 111 | a function a host's own code calls, to make the engine act or do one step its way |
-| `received` | 291 | a value someone is handed and reads |
+| `received` | 292 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 567 | |
+| all | 568 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.

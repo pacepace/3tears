@@ -421,7 +421,8 @@ def _verdict(
 
 def refuse_unreadable_bars(declaration: ScheduleDeclaration, registry: BarRegistry) -> None:
     """Refuse bars a tick could never read, where a schedule is written: a gate token this build does not know, a
-    window under 2, verdicts asked for with no behaviour named, or a behaviour ``registry`` registers no bar for.
+    window under 2, a blank behaviour, verdicts asked for with no behaviour named, or a behaviour ``registry`` registers
+    no bar for.
 
     Never where a stored schedule is read: one unreadable schedule leaves its whole scope unticked, and a tick reads
     only the tokens it knows.
@@ -442,6 +443,12 @@ def refuse_unreadable_bars(declaration: ScheduleDeclaration, registry: BarRegist
         raise ValidationFailedError(
             f"schedule {name!r} pools {stated.window} run in its bars' window, and a window pools at least 2",
             remedy="state bars.window as 2 or more, or leave it out to pool ceil(14 / launch.k_runs)",
+        )
+    if stated.behavior is not None and not stated.behavior.strip():
+        raise ValidationFailedError(
+            f"schedule {name!r} names a blank behaviour for its bars, which no bar is registered for",
+            remedy="state bars.behavior: the behaviour whose registered bars the schedule's runs are held to, or leave "
+            "it out where bars.fail_on is empty",
         )
     if not stated.fail_on:
         return
@@ -480,7 +487,7 @@ def schedule_window_proposals(host: EvalHost, name: str, scope_id: str) -> Basel
     if schedule is None:
         raise NotFoundError("schedule", name, remedy="name a schedule the scope holds, as its host declared it")
     behavior = schedule.declaration.bars.behavior
-    if behavior is None:
+    if behavior is None or not behavior.strip():
         raise ValidationFailedError(
             f"schedule {name!r} names no behaviour for its bars, so there is none to register proposals under",
             remedy="state bars.behavior in the schedule's declaration, through the host's own edit of it: the "

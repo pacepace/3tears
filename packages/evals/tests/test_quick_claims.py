@@ -20,6 +20,7 @@ towers.
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -38,12 +39,14 @@ from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.kernel import ValidationFailedError
 from threetears.evals.kernel.host import ClaimView
 from threetears.evals.kernel.claims.readings import claim_readings
+from threetears.evals.quick import contract, one_call
 from threetears.evals.quick.one_call import JUDGED_CALLABLE_KIND
 from threetears.evals.run import get_result_trace, list_results, list_runs
 from threetears.evals.run.authoring import get_template
 from threetears.evals.run.remeasure import remeasure_run
 from threetears.evals.schema import CompletionClient, EvalTrace, Segment, WebBudget, WebPage, WebSearchResult
 from threetears.evals.schema.models import CLAIM_DOCUMENT_BYTES
+from threetears.evals.storage import InMemoryDocumentStore
 
 MODEL = "scripted/claims"
 MEMORY = ":memory:"
@@ -274,6 +277,61 @@ async def test_a_comparison_ranks_its_arms_on_false_claims_and_the_page_reads_th
     assert "| False claims per answer (answer.claims, judged) | 0 | 0.50 (0.17 to 0.83) | +0.50 |" in page
     assert "| Share of answers with a false claim (answer.claims, judged) | 0% | 50% (17 to 83) | +50 pts |" in page
     assert "Readings not shown" not in page, "every claim reading is carried by both arms"
+
+
+def _says_something(case: Mapping[str, Any], out: str) -> bool:
+    return bool(out)
+
+
+def _compared(cases: list[dict[str, Any]], model: str) -> Eval:
+    """Two arms graded by a function, a judge and claims, the last two on ``model``."""
+    client = cast(CompletionClient, _FakeClaimsGrader(model_name=model))
+    graders = [_says_something, Judge(client, {"plain": "It is plain."}), Claims(client, case_documents="source")]
+    return Eval(cases, {"v1": careful, "v2": careless}, graders, k=1, name="towns", cell_timeout_s=60)
+
+
+async def test_a_comparison_that_cannot_continue_is_graded_by_its_claims_when_it_runs_afresh() -> None:
+    """Another judge model reads otherwise than the runs before it, which is found once the new runs have run: every
+    case then runs again as a new comparison, graded by every grader the eval lists."""
+    store = InMemoryDocumentStore()
+    await _compared(CASES[:1], MODEL).run(store=store)
+
+    again = await _compared(CASES, "scripted/other-grader").run(store=store)
+
+    assert any(said.startswith("A new comparison: ") for said in again.disclosures), again.disclosures
+    for arm, false in (("v1", 0), ("v2", 1)):
+        cells = _results(again, arm)
+        assert [cell.host_measures["_says_something"] for cell in cells] == [1.0, 1.0]
+        assert all(cell.claim_fingerprints for cell in cells), "each cell's claims were graded"
+        read = off_loop(again.claim_cells, arm)
+        assert sum(cell.readings["answer.claims_false_per_unit"] for cell in read) == false
+
+
+async def test_a_comparison_run_afresh_is_launched_with_every_argument_it_was_first_launched_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first launch and the one that takes its place when it cannot continue differ only in what they continue and
+    what they say of it, whatever a launch comes to take."""
+    launches: list[dict[str, Any]] = []
+    launch = one_call.launch_arms
+
+    async def recorded(*args: Any, **kwargs: Any) -> one_call.Launched:
+        launches.append(dict(inspect.signature(launch).bind(*args, **kwargs).arguments))
+        return await launch(*args, **kwargs)
+
+    monkeypatch.setattr(one_call, "launch_arms", recorded)
+    monkeypatch.setattr(contract, "launch_arms", recorded)
+    store = InMemoryDocumentStore()
+    await _compared(CASES[:1], MODEL).run(store=store)
+    await _compared(CASES, "scripted/other-grader").run(store=store)
+
+    _, first, afresh = launches
+    assert first.pop("earlier") is not None and afresh.pop("earlier", None) is None
+    assert first.pop("said") is None and afresh.pop("said").startswith("A new comparison: ")
+    # Named, not only equal: one left at its default reads equal until an eval sets it.
+    assert set(afresh) == set(inspect.signature(launch).parameters) - {"earlier", "said"}
+    assert {name: afresh[name] for name in first} == first
+    assert all(afresh[name] is None for name in set(afresh) - set(first)), "only what the first left at its default"
 
 
 async def test_what_the_candidate_read_grounds_its_claims_and_reading_nothing_reads_zero() -> None:

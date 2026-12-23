@@ -278,6 +278,12 @@ def current_files() -> dict[str, str]:
     return {path: file_digest(path) for path in closure()}
 
 
+def moved_files(then: Mapping[str, str], now: Mapping[str, str]) -> list[str]:
+    """The files that differ between two readings of the closure (:func:`current_files`), one that joined or left it
+    among them, in path order."""
+    return sorted(path for path in then.keys() | now.keys() if then.get(path) != now.get(path))
+
+
 # --- the shards ------------------------------------------------------------------------------------------------------
 
 #: How a shard counts: ``restated`` over the bet alone (:func:`run_restated`), or ``product`` through ``Eval.run`` or the
@@ -1631,11 +1637,10 @@ def tally(results: Mapping[str, Mapping[str, int]]) -> dict[str, tuple[int, int]
     return out
 
 
-def certificate(results: Mapping[str, Mapping[str, int]], **about: Any) -> dict[str, Any]:
-    """The certificate of ``results``: every claim with its count, bounds, verdict and seeds, and the closure's files
-    with their digests and the digest over them. ``about`` adds what the run says of itself (its wall time, its pool
-    request)."""
-    files = current_files()
+def certificate(results: Mapping[str, Mapping[str, int]], *, files: Mapping[str, str], **about: Any) -> dict[str, Any]:
+    """The certificate of ``results``: every claim with its count, bounds, verdict and seeds, and ``files``, the
+    closure's files with their digests as the shards ran them (:func:`current_files`, read before they were sent), with
+    the digest over them. ``about`` adds what the run says of itself (its wall time, its pool request)."""
     counted = tally(results)
     claims = []
     for claim in CLAIMS:
@@ -1659,7 +1664,7 @@ def certificate(results: Mapping[str, Mapping[str, int]], **about: Any) -> dict[
         "command": COMMAND,
         "digest": sources_digest(files),
         "entry_points": list(ENTRY_POINTS),
-        "files": files,
+        "files": dict(files),
         **about,
         "claims": claims,
     }
@@ -1751,6 +1756,8 @@ __all__ = [
     "DECIDES",
     "FOR_A_READER",
     "closure",
+    "current_files",
+    "moved_files",
     "moved_statistics",
     "Claim",
     "Shard",

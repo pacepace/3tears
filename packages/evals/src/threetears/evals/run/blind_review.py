@@ -7,14 +7,15 @@ the sheet's criteria, the case material and the outputs in their drawn slots, wi
 of any other item. The model is never shown an arm, a run, a result or a judge score, since the sheet holds none.
 
 What the reading produces is answers and a :class:`~threetears.evals.schema.blind_read.BlindReview`; it writes
-nothing to a read. Which door may keep a model's answers on a read is the door's rule.
+nothing to a read. A door that keeps each answer as it is paid for hands in how (``answer_sheet``'s ``keep``). Which
+door may keep a model's answers on a read is the door's rule.
 """
 
 from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import Any, Final
 
 from threetears.evals.kernel.host.apparatus import ApparatusError
@@ -173,6 +174,14 @@ def plan_review(sheet: BlindSheet, items: Collection[str] | None = None) -> dict
     }
 
 
+#: Why a reading written while it is under way stopped, should nothing be written after it: a cancel or a deadline ends
+#: a reading between two calls, where it can write no ending of its own.
+_UNDER_WAY: Final = (
+    "it was still reading when this was written, and has written nothing since: it is under way, or it was cancelled "
+    "or ran out of time"
+)
+
+
 async def answer_sheet(
     sheet: BlindSheet,
     client: PricedCompletion,
@@ -181,6 +190,7 @@ async def answer_sheet(
     *,
     reused: int = 0,
     stop: Callable[[float, int], str | None] | None = None,
+    keep: Callable[[BlindAnswer, BlindReview], Awaitable[None]] | None = None,
 ) -> tuple[list[BlindAnswer], BlindReview]:
     """Have a model answer ``sheet``, one call per item, each with nothing of any other item in it.
 
@@ -199,7 +209,9 @@ async def answer_sheet(
     a call that fails (the provider down, the account refused), stops the reading, said the same way: the items not
     reached stay unanswered, for a later reading to ask. Either way what was answered, and paid for, is returned. A
     fault of the rig (:class:`~threetears.evals.kernel.host.apparatus.ApparatusError`, a recording with no such call
-    among them) is raised instead: no later call would go better.
+    among them) is raised instead: no later call would go better. So is a cancel, and whatever ``keep`` raises: a
+    caller that must not lose what was paid for by then hands in ``keep``, which is awaited with each answer before the
+    next call is made.
 
     :param sheet: The blinded view of a read.
     :param client: The reviewer's client, which names its model and prices its calls where it can.
@@ -209,6 +221,8 @@ async def answer_sheet(
     :param reused: How many items the caller read from answers recorded earlier, for the reading to state.
     :param stop: Why the reading stops before the next call, from the priced spend so far and the unpriced calls;
         None asks every admitted call.
+    :param keep: Keeps one answer as its call returns, a skip for an unusable reply included, with the reading so far,
+        whose ``stopped`` says it was still under way; None keeps nothing before the reading ends.
     :return: An answer per item asked, in order (a skip where the reply could not be used), and the reading.
     """
     model = client.model_name
@@ -218,6 +232,20 @@ async def answer_sheet(
     priced: list[float] = []
     calls = unpriced = 0
     stopped: str | None = None
+
+    def reading(ended: str | None) -> BlindReview:
+        return BlindReview(
+            reviewer=model,
+            served_models=sorted(served),
+            asked=calls,
+            reused=reused,
+            calls=calls,
+            cost_usd=math.fsum(priced) if priced else None,
+            unpriced_calls=unpriced,
+            unanswered=list(unanswered),
+            stopped=ended,
+        )
+
     for index, item in enumerate(sheet.items):
         call = admitted.get(item.item)
         if call is None:
@@ -261,10 +289,9 @@ async def answer_sheet(
             verdicts, prefer = _answer_of(sheet, index, str(getattr(recorded.result, "content", "")))
         except _ReplyUnusable as unusable:
             unanswered.append(f"case {index + 1}: {unusable}")
-            answers.append(BlindAnswer(item=item.item, rater=model, made_by="model", skipped=True))
-            continue
-        answers.append(
-            BlindAnswer(
+            answer = BlindAnswer(item=item.item, rater=model, made_by="model", skipped=True)
+        else:
+            answer = BlindAnswer(
                 item=item.item,
                 rater=model,
                 made_by="model",
@@ -272,19 +299,10 @@ async def answer_sheet(
                 verdicts=verdicts,
                 prefer=prefer,
             )
-        )
-    review = BlindReview(
-        reviewer=model,
-        served_models=sorted(served),
-        asked=calls,
-        reused=reused,
-        calls=calls,
-        cost_usd=math.fsum(priced) if priced else None,
-        unpriced_calls=unpriced,
-        unanswered=unanswered,
-        stopped=stopped,
-    )
-    return answers, review
+        answers.append(answer)
+        if keep is not None:
+            await keep(answer, reading(_UNDER_WAY))
+    return answers, reading(stopped)
 
 
 __all__ = ["REVIEWER_PURPOSE", "answer_score", "answer_sheet", "plan_review"]

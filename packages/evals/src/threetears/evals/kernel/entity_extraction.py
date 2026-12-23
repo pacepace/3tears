@@ -5,6 +5,11 @@ values from it in code. Prose does not, so :class:`EntityExtractor` asks a model
 the list: a :class:`~threetears.evals.kernel.set_grade.SetGrader` bound to the extractor does both
 (``grade_text``). The extractor never sees the case's key, so the list is not primed by what the key holds.
 
+**A name a text only declines can be marked.** A reply may name an entity to rule it out, and a list of every name
+would credit it. An extractor built with ``mark_declined`` has the model say which entities the text declines, and a
+grade lists those apart and credits nothing for them. It is off unless asked for: the mark changes the prompt, the reply
+schema and so the identity, and sets listed with it never pool with sets listed without it.
+
 **It records what it spent, and how the list was made.** Every completion, parsed or not, is folded into the cell's
 ``judge`` ledger, which the kind puts on ``CandidateTelemetry.usage``. Its :attr:`EntityExtractor.identity` names the
 model and a digest of everything that shapes the list (the prompts, the entity kind, the fields, the reply schema),
@@ -20,6 +25,7 @@ Raised out of a kind's ``invoke``, where a kind grades its output, the runner ex
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -48,6 +54,12 @@ _SYSTEM_PROMPT: Final = (
     "with JSON only, in the shape the response format states."
 )
 
+#: Added to the system prompt of an extractor that marks declined entities, and to no other.
+_DECLINED_PROMPT: Final = (
+    " Give declined for each entity too: true when the text names it only to decline it, rule it out or advise "
+    "against it, and offers it nowhere; false otherwise."
+)
+
 _USER_TEMPLATE: Final = "Kind of entity: {entity_kind}\nFields to give for each: {fields}\n\n# Text\n\n{text}"
 
 
@@ -72,6 +84,18 @@ class _Listing(EvalBaseModel):
     entities: list[_ListedEntity]
 
 
+class _MarkedEntity(_ListedEntity):
+    """One entity as an extractor marking declined entities has its reply list it."""
+
+    declined: bool = Field(strict=True)
+
+
+class _MarkedListing(EvalBaseModel):
+    """The whole reply of an extractor marking declined entities."""
+
+    entities: list[_MarkedEntity]
+
+
 @dataclass(frozen=True)
 class EntityExtractor:
     """A model step that lists the entities of one kind a text names, with the fields asked for each.
@@ -81,11 +105,14 @@ class EntityExtractor:
     :ivar entity_kind: What kind of entity to list, in the words the prompt shows the model ("cities", "sources").
     :ivar fields: The other values to ask for each entity, by field name; each lands on ``NamedEntity.fields`` when
         the text states it.
+    :ivar mark_declined: Whether to have the model say which entities the text names only to decline, which lands on
+        ``NamedEntity.declined``. Off by default; on, the identity differs.
     """
 
     client: CompletionClient
     entity_kind: str
     fields: tuple[str, ...] = ()
+    mark_declined: bool = False
 
     def __post_init__(self) -> None:
         """Refuse a client that names no model, a blank entity kind, and a blank or repeated field.
@@ -112,13 +139,16 @@ class EntityExtractor:
     @property
     def response_format(self) -> dict[str, Any]:
         """The strict ``json_schema`` directive every call sends: ``{"entities": [{"name", "fields": {...}}]}``, with
-        ``fields`` holding exactly the declared fields, each a string or null, and left out when none is declared."""
+        ``fields`` holding exactly the declared fields, each a string or null, and left out when none is declared. With
+        ``mark_declined``, each entity also has a boolean ``declined``."""
         entity: dict[str, Any] = {"type": "object", "properties": {"name": {"type": "string"}}}
         if self.fields:
             entity["properties"]["fields"] = {
                 "type": "object",
                 "properties": {field: {"anyOf": [{"type": "string"}, {"type": "null"}]} for field in self.fields},
             }
+        if self.mark_declined:
+            entity["properties"]["declined"] = {"type": "boolean"}
         schema = {"type": "object", "properties": {"entities": {"type": "array", "items": entity}}}
         return strict_response_format("entity_listing", schema)
 
@@ -128,7 +158,7 @@ class EntityExtractor:
         reply schema, so any change to how the list is made is a changed identity."""
         digest = canonical_digest(
             {
-                "system": _SYSTEM_PROMPT,
+                "system": self._system_prompt,
                 "user": _USER_TEMPLATE,
                 "entity_kind": self.entity_kind,
                 "fields": list(self.fields),
@@ -136,6 +166,10 @@ class EntityExtractor:
             }
         )
         return f"{self.model_name}|extract:{digest[:12]}"
+
+    @property
+    def _system_prompt(self) -> str:
+        return _SYSTEM_PROMPT + _DECLINED_PROMPT if self.mark_declined else _SYSTEM_PROMPT
 
     async def extract(self, text: str, *, ledger: RoleUsageLedger) -> tuple[NamedEntity, ...]:
         """List the entities ``text`` names, in the order the reply gives them.
@@ -146,7 +180,8 @@ class EntityExtractor:
 
         :param text: The prose to read.
         :param ledger: The cell's ``judge`` ledger.
-        :return: The entities, each with the declared fields the text stated.
+        :return: The entities, each with the declared fields the text stated and, with ``mark_declined``, whether the
+            text only declines it.
         :raises ValueError: ``ledger`` is not the ``judge`` role's.
         :raises EntityExtractionFailed: A reply was cut short, or none of the attempts' replies parsed.
         """
@@ -162,7 +197,9 @@ class EntityExtractor:
         response_format = self.response_format
         unreadable: ValueError | None = None
         for _attempt in range(_ATTEMPTS):
-            completion = await self.client.generate(system=_SYSTEM_PROMPT, user=user, response_format=response_format)
+            completion = await self.client.generate(
+                system=self._system_prompt, user=user, response_format=response_format
+            )
             ledger.add_llm_result(completion)
             cut_short = describe_incomplete_completion(completion)
             if cut_short is not None:
@@ -183,17 +220,23 @@ class EntityExtractor:
         :raises ValueError: The reply is not the listing's shape, or an entity's fields are not exactly the declared
             ones.
         """
-        listing = _Listing.model_validate(extract_json(content))
+        reply = extract_json(content)
+        entities: Sequence[_ListedEntity] = (
+            _MarkedListing.model_validate(reply).entities
+            if self.mark_declined
+            else _Listing.model_validate(reply).entities
+        )
         declared = set(self.fields)
         named: list[NamedEntity] = []
-        for entity in listing.entities:
+        for entity in entities:
             if set(entity.fields) != declared:
                 raise ValueError(
                     f"a listed entity gave the fields {sorted(entity.fields)}, and the extractor asked for "
                     f"{sorted(declared)}"
                 )
             stated = {field: value for field, value in entity.fields.items() if value is not None and value.strip()}
-            named.append(NamedEntity(name=entity.name, fields=stated))
+            declined = isinstance(entity, _MarkedEntity) and entity.declined
+            named.append(NamedEntity(name=entity.name, fields=stated, declined=declined))
         return tuple(named)
 
 

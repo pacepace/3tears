@@ -72,6 +72,8 @@ each package runs in one worker in its usual order, and packages run side by sid
 single-package run (`./scripts/test.sh core`) stays serial. On the local route (`TESTAMENT=off`, or
 no testament) pass `-n 0` to run the whole suite serially, for a debugger or to rule out the
 parallel run; on the pool route `test.sh` refuses `-n` on anything wider than named test files.
+`packages/evals/tests/test_lease_grid.py` needs `--dist loadgroup` to honour its xdist group:
+under `-n auto` alone (`--dist load`) its widest cell can lose a healthy lease.
 
 On GitHub's runners CI runs the same thing as parallel shards, through
 `./scripts/ci-unit-tests.sh --shard <name>`: `evals-1` to `evals-8`, `core` (with datasources),
@@ -527,7 +529,9 @@ are not run on every build. Instead:
   (`null_newcomers.py`: the package's own statistics functions over the same seeded answers, no `Eval.run`), which
   the `restated-as-product` claims hold read for read to several hundred newcomers through `Eval.run`. The claims
   that depend on time (which cells an interrupt finds in flight) run through the product: a drained stop draws
-  nothing afresh, so each drained engine comparison is held exactly to the uninterrupted reading of its first draws
+  nothing afresh, so each drained engine comparison is held exactly to the uninterrupted reading of its first draws (each
+  coin is drawn from a seed of its own, so its count is the same in every run; a cut row's is not, since the clock says
+  which cells a cut strikes)
   and each drained quick-path watcher to the bet over its whole committed path, whose rate the `horizon` claims
   bound; a stop that cuts is counted. Every one runs at the simulation's full size (engine 800 or 500 a cell,
   watchers 300 or 1,000). The trade against the simulations they replace: each comparison is held to equality, not
@@ -542,19 +546,24 @@ are not run on every build. Instead:
   `stats_certificate.FOR_A_READER`, whose change makes the certificate stale as one to `DECIDES` does.
 - **`test_stats_certificate.py`**, in the unit suite, fails when a file that computes a reading or states a claim
   (`stats_certificate.COUNTED`: `DECIDES`, which is the statistics, what a family is made of and the simulations
-  themselves, and `FOR_A_READER`) has changed since the certificate was written, naming the files, each stale claim and
-  the command; and fails on any claim whose count does not clear its target. A change anywhere else in the closure needs
-  no certification of its own. Every package module one of these files imports is in one of the two lists or has its
-  reason to be held at a tag in that test, so a module split out of one, or newly imported by one, has to be placed.
-- **A tag is held to the whole closure.** `scripts/check-stats-certificate.py <commit>` refuses a commit where any file
-  the certification imported is not the one it counted, or a claim does not hold. The release workflow runs it on the
-  commit it publishes, and the pre-push hook (`./scripts/install-hooks.sh`, once per clone) on every commit a tag is
-  pushed for, a consumer's pin among them; a tag under `archive/` is not checked. **So certify once before tagging**,
-  on the code being tagged, whatever changed. A runner or engine change that skewed a comparison is found there (owner
-  ruling, 2026-12-01: the closure is some 500 files, and most of what made it stale could move no count).
+  themselves, and `FOR_A_READER`, the luck figure a page prints and its simulations) has changed since the certificate
+  was written, naming the files, each stale claim and the command; and fails on any claim whose count does not clear
+  its target. A change anywhere else in the closure needs no certification. Every package module one of these files
+  imports is in one of the two lists, or listed in that test's `NOT_RECERTIFIED` under why its change asks for none,
+  so a module split out of one, or newly imported by one, has to be placed.
+  Of the two largest of those, `analysis/bundle/schema.py` and `schema/models.py`, that test pins the source of the
+  members a certified count reads (`PINNED`): when one changes, certify again, then move its pin.
+- **A tag is held to the same files.** `scripts/check-stats-certificate.py <commit>` refuses a commit where one of the
+  files the certified claims are counted over (the commit's own `COUNTED`, or `DECIDES` where it names no more) is not
+  the one certified, or a claim does not hold. The release workflow runs it on the commit it publishes, and
+  the pre-push hook (`./scripts/install-hooks.sh`, once per clone) on every commit a tag is pushed for, a consumer's pin
+  among them; a tag under `archive/` is not checked. The newcomers' seeds are fixed, so certifying again over unchanged
+  deciding files tells nothing new, and a tag needs no certification of its own (owner ruling, 2026-12-23). **What this
+  leaves unchecked:** a change to the runner, the engine or the stores that skewed a product claim makes no certificate
+  stale. After one that could drop, repeat or reorder cells, certify by choice.
 
-**Re-certify** from the repository's root when that test says the certificate is stale, and before every tag, and commit the certificate it
-writes:
+**Re-certify** from the repository's root when that test or the tag check says the certificate is stale, and commit the
+certificate it writes:
 
 ```bash
 uv run python packages/evals/scripts/certify_stats.py
@@ -565,24 +574,30 @@ arithmetic over seeded answers) and the product shards (through `Eval.run` or th
 an xdist group of its own so the pool spreads them. Nothing runs on this machine but the request, so the certification
 does not load it. Each shard records the counts its claims read as metrics named by the run's key, which the command
 reads back, asking again for up to ten minutes while the pool's metrics catch up with a request that has passed, and
-naming any shard still missing a count at that limit. A shard that fails fails the command. It exits 1 if a claim
-fails its target, and the certificate it wrote then fails `test_stats_certificate.py` too: a claim that fails is
-reported with its evidence, never re-run until it passes. With the pool down, `--local` runs every shard here, each in a
-process of its own (an hour or more, and it loads this machine).
+naming any shard still missing a count at that limit. testament tries once more, alone, each shard that did not pass:
+one that errored or ran out of time counts if it then passes, and is named in the log; one that failed has broken what
+it holds, so the command fails even where the second try passes, and writes nothing. The files are digested before they
+are sent, and the certificate names those digests: a file of the closure changed by the time the request is accepted, or
+when the run ends, fails the command the same way, naming it. So leave the tree as it is until the command ends, or run
+it from a worktree of its own. It exits 1 if a claim fails its target, and the certificate it wrote then fails
+`test_stats_certificate.py` too: a claim that fails is reported with its evidence, never re-run until it passes. With
+the pool down, `--local` runs every shard here, each in a process of its own (an hour or more, and it loads this
+machine).
 
 The command never hangs silently. It prints, flushed as it goes: a start line with its pid; the pool request's id once
 testament accepts it; where the request stands every minute (its state, and how many shards are done, passed and
-failed); each round of the metrics read-back; and each phase's start and end. A `testament run` past an hour, a
+failed); each round of the metrics read-back; and each phase's start and end. A `testament run` past an hour (`--run-hours` sets another limit), a
 `testament metrics` past two minutes, or under `--local` a shard past 25 minutes, is stopped and fails the run, naming
-which and how long it ran. A request the coordinator lists counts as alive, queued or running, up to the run's one-hour
-limit, which stops a queued request too. The run stalls when the coordinator stops answering for ten minutes
+which and how long it ran. A request the coordinator lists counts as alive, queued or running, up to that
+limit, which stops a queued request too: on a busy pool, give it more hours before you start, since editing the script
+afterwards makes the certificate stale at a tag. The run stalls when the coordinator stops answering for ten minutes
 (`--stall-minutes`), when the request is gone from the coordinator with no verdict for as long, when the request has
 batches running and none finishes for thirty minutes, or, before the request is accepted, under `--local` and while its
 modules load, when nothing moves for ten minutes. A stall writes every thread's stack to its log, names the phase
-(`loading`, `pool request`, `metrics read-back` or `local shards`) and which of those it was (the coordinator's own
-error, when it stopped answering), stops its subprocesses, removes its key file and exits 3. A signal (`timeout`'s
-SIGTERM, a hang-up) stops it with its last line written and its key file removed. A key file left by a killed run is
-replaced at the next run's start, and said so.
+(`loading`, `sources`, `pool request`, `metrics read-back`, `local shards` or `sources again`) and which of those it was
+(the coordinator's own error, when it stopped answering), stops its subprocesses, removes its key file and exits 3. A
+signal (`timeout`'s SIGTERM, a hang-up) stops it with its last line written and its key file removed. A key file left by
+a killed run is replaced at the next run's start, and said so.
 
 **On a stall**, before stopping the run, take its stacks and attach them to the report: `kill -USR1 <pid>` (the pid is
 on its first line, and the signal is caught from then on) writes every thread's stack into its log, and `py-spy dump --pid <pid>` shows the same from

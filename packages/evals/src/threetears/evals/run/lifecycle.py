@@ -1080,6 +1080,7 @@ def record_completeness(
     cells: Sequence[CellSummary],
     *,
     metered: MeteredCallTally | None = None,
+    results_priced: bool | None = None,
     leases: JobLeases | None = None,
 ) -> None:
     """Stamp how much of its matrix a run's loop delivered, and what bounded it.
@@ -1129,6 +1130,8 @@ def record_completeness(
         the completeness counts it is NOT recomputed per attempt — the
         tally belongs to the run's ledger, not to whichever document
         version this write lands on.
+    :param results_priced: Whether any result the run stored carries a cost (``EvalRun.results_priced``), written with
+        the record; ``None`` leaves it unrecorded, for a caller that cannot say.
     :param leases: The leases of the process running the run, so the record is the holder's own write
         (:func:`update_eval_run`): declined, and nothing written, once the run's lease has lapsed or passed to another
         holding of the run — another process, or a later epoch, which counts the cells itself. ``None`` for a run held
@@ -1155,6 +1158,8 @@ def record_completeness(
             # bound this run" is a fact an operator needs, and is what separates
             # it from a run whose loop counted nothing.
             data["metered_calls_refused"] = metered.refused
+        if results_priced is not None:
+            data["results_priced"] = results_priced
         return data
 
     try:

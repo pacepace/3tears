@@ -188,7 +188,7 @@ examples above state nothing more. On a host, where a template's rubric is regis
 not, naming every such dimension at once. Registration and every launch also refuse `"configured"` with no active
 config, and `"builtin"` beside an active (or launch-selected) one, so no dimension is ever scored by the built-in
 prompt in its config's place, or the reverse. A template stored before the declaration existed reads, and its
-launch is refused until `update_template` declares its dimensions. The declaration is not part of the criterion
+launch is refused until `update_template` declares its dimensions, in place, whatever runs it has. The declaration is not part of the criterion
 (`fingerprint_criterion`), so labels keep pairing across it. The two reserved axes (transcript and outcome) are
 declared by the kind, not by a rubric, and keep taking a config when one is active.
 
@@ -462,7 +462,7 @@ case.
   scenario intent, variation and goal outcomes are context the engine adds around the evidence, so they are not
   part of it.
 - **The criterion** is the dimension's definition, not its id: its name, description, scale and scoring guide
-  (`fingerprint_criterion`). Templates are edited in place, so an id outlives its wording. A label keyed by the id
+  (`fingerprint_criterion`). A template no run has used can be edited in place, and a reset rewords one under the same name, so an id outlives its wording. A label keyed by the id
   would follow an output to a dimension that now asks something else. When you reword a dimension or move it to
   another scale, you get a new criterion, and no earlier label claims it. The rubric axis is not part of the
   criterion. A reserved transcript or outcome axis is its id and its 1-5 scale.
@@ -1282,6 +1282,11 @@ model it was declared with, the apparatus, while the model that served each call
 usage rows. Measures over an extracted set are in the `extracted_set` family, which is judge-graded and never ranked on;
 the host declares it on its measure registry.
 
+**A declined name can be marked.** A reply may name an entity only to rule it out. `EntityExtractor(...,
+mark_declined=True)` has the model say which names the text declines; the grade lists them in `declined_names` and
+counts them nowhere. It is off by default. On, the extractor's identity differs, so these sets never pool with sets
+listed without it.
+
 **Matching is the host's to replace.** The default matches a name or alias after folding case and Unicode
 compatibility forms (`É` is `é`, `ﬁ` is `fi`). It keeps accents (`é` is not `e`) and reads no word list, since both
 are rules of a language. A host binds its own normaliser to the grader as an `EntityMatcher`, which sees the whole key.
@@ -1392,7 +1397,12 @@ claim read checks that judgement against people, the page says it reads as a scr
 Beside them, and ranking nothing, each answer's asserted claims are counted true (`_true`), false (`_false`) and
 undetermined (`_undetermined`: no shared evidence settled them), which add up to its asserted claims, and the false
 share of the decided ones (`_false_decided_share`, false over true and false). An undetermined claim is in neither part
-of that share, so an arm that says more than the evidence can check reads neither better nor worse on it.
+of that share, so an arm that says more than the evidence can check reads neither better nor worse on it. Five counts
+say why the undetermined ones are, and add up to them: case evidence in conflict (`_undetermined_conflict`), checked on
+the web and unsettled (`_undetermined_unsettled`), nominated and not checked (`_undetermined_skipped`, which more web
+budget reaches), left by a failed web step (`_undetermined_lost`), and never sent to the web
+(`_undetermined_unsearched`, which a web budget opted in to uncited claims, `WebBudget.nominate = "uncited"`,
+reaches).
 
 - **Truth** is decided by the case's own evidence, the same for every arm: `case_documents` names the field holding it
   (a text, a list of texts, or mappings with `text`, `title` and `url`), or is a callable rendering a case's documents.
@@ -1403,7 +1413,10 @@ of that share, so an arm that says more than the evidence can check reads neithe
   unit of its own, in order) or a `Segment` for a piece outside every unit, a unit spanning several pieces, or your own
   tags. `unit="entry"` names the unit on the page.
 - **The web**: with `search=`, a `WebSearch` port (a `RecordedWebSearch` replays one offline), a claim no case evidence
-  covers that the grader doubts is checked on the web, within `web=`, a `WebBudget`.
+  covers that the grader doubts is checked on the web, within `web=`, a `WebBudget`. With
+  `WebBudget(nominate="uncited")`, every claim no case evidence covers goes to the web check, within the same budget,
+  the doubted ones first; one naming a key entity is first asked again against that entity's key facts, and a key fact
+  it then cites decides it before any page can.
 
 A `Claims` with nothing to check a claim against (no `case_documents`, no `search`, no `grounded_in`) is refused,
 since its every reading would read 0. With `grounded_in="run"` alone, nothing decides truth, and the result says its

@@ -742,7 +742,8 @@ async def launch_estimate(
     :param arguments: What the launch would name.
     :param scope_id: The scope the launch would run in.
     :param n_test_cases: A case count to price each planned arm at in place of its plan's, for a hypothetical grid;
-        ``None`` prices each at its plan, as the launch would.
+        what the template's kind discloses and refuses where it prices its largest call is asked at it too. ``None``
+        prices each at its plan, as the launch would.
     :return: The estimate.
     :raises NotFoundError: The template is not in the scope.
     :raises ValidationFailedError: Any refusal the launch makes before pricing an arm (``monitoring`` stated as its
@@ -761,6 +762,7 @@ async def launch_estimate(
         overlays=arguments.overlays,
         apparatus_settings=arguments.apparatus_settings,
         max_cost_usd=arguments.max_cost_usd,
+        max_metered_calls=arguments.max_metered_calls,
         judge_model=arguments.judge_model,
         simulator_model=arguments.simulator_model,
         scope_id=scope_id,
@@ -768,6 +770,8 @@ async def launch_estimate(
         cell_timeout_s=arguments.cell_timeout_s,
         case_set=arguments.case_set,
         spend_mode=arguments.spend_mode,
+        measure_latency=arguments.measure_latency,
+        arm_schedule=arguments.arm_schedule,
     )
     arms = [_arm_estimate(arm, quote.k_runs, quote.n_variations) for arm in quote.arms]
     predicted = [arm.predicted_usd for arm in arms]
@@ -1270,19 +1274,23 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
             if run.template_id is not None and run.template_id != template.id:
                 runs_by_template.setdefault(run.template_id, []).append(run)
         loaded = {stored.id: stored for stored in host.storage.load_templates(sorted(runs_by_template), quote.scope_id)}
+        # Each sibling, its runs launched otherwise than the arm will be, and those launched as it will.
         siblings: list[tuple[EvalTemplate, list[EvalRun], list[EvalRun]]] = []
         for sibling_id in sorted(runs_by_template):
             sibling = loaded.get(sibling_id)
             if sibling is None or sibling.name == template.name or sibling.candidate_kind != template.candidate_kind:
                 continue
-            runs = runs_by_template[sibling_id]
-            siblings.append((sibling, runs, [run for run in runs if not _sibling_differences(run, quote)]))
+            unmatched: list[EvalRun] = []
+            matching: list[EvalRun] = []
+            for run in runs_by_template[sibling_id]:
+                (unmatched if _sibling_differences(run, quote) else matching).append(run)
+            siblings.append((sibling, unmatched, matching))
         # Each reason keyed by its sibling's place, so the closest priced run's, found only when nothing prices the
         # arm, reads where that sibling stands among the rest.
         reasons: list[tuple[int, str]] = []
         observations: list[CostObservation] = []
         drawn_on: list[str] = []
-        for place, (sibling, _runs, matching) in enumerate(siblings):
+        for place, (sibling, _unmatched, matching) in enumerate(siblings):
             named = f"template {sibling.name!r} ({sibling.id!r})"
             if not matching:
                 continue
@@ -1311,16 +1319,17 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
         )
         if borrowing is None:
             # Only an arm nothing prices names the closest priced run, so only it asks which unmatched runs are priced.
+            # No sibling's matching run priced it, so every sibling is a candidate, one with a matching run included.
             closest = _closest_priced(
                 host,
                 quote.scope_id,
-                [run for _sibling, runs, matching in siblings if not matching for run in runs],
+                [run for _sibling, unmatched, _matching in siblings for run in unmatched],
                 lambda run: _sibling_differences(run, quote),
             )
             if closest is not None:
                 [(place, sibling)] = [
                     (place, sibling)
-                    for place, (sibling, _runs, _matching) in enumerate(siblings)
+                    for place, (sibling, _unmatched, _matching) in enumerate(siblings)
                     if sibling.id == closest[0].template_id
                 ]
                 reasons.append(
@@ -1363,17 +1372,35 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
             "a reading; ",
         )
 
+    def mismatched(quote: ArmQuote, walked: Sequence[EvalTemplate], scope_runs: Sequence[EvalRun]) -> list[str]:
+        """What the closest priced run of each earlier revision in ``walked`` was launched under otherwise than the arm
+        will be; nothing said of a revision holding none."""
+        said: list[str] = []
+        for earlier in walked:
+            runs = [run for run in scope_runs if run.template_id == earlier.id]
+            closest = _closest_priced(host, quote.scope_id, runs, lambda run: _launch_differences(run, quote))
+            if closest is not None and closest[1]:
+                said.append(f"revision {earlier.revision}'s priced runs differ in {', '.join(closest[1])}")
+        return said
+
     def or_borrowed(
-        quote: ArmQuote, template: EvalTemplate | None, launched: str, basis: str, scope_runs: Sequence[EvalRun]
+        quote: ArmQuote,
+        template: EvalTemplate | None,
+        launched: str,
+        basis: str,
+        scope_runs: Sequence[EvalRun],
+        walked: Sequence[EvalTemplate] = (),
     ) -> ArmPrice:
         """The arm's price borrowed from its siblings when its own history and its revisions price nothing
-        (``basis`` says why they do not); unpriced, saying what each lacks, when no sibling prices it either."""
+        (``basis`` says why they do not); unpriced, saying what each lacks, when no sibling prices it either.
+        ``walked`` is each earlier revision read for a price that gave none: how its priced runs differ is found, as
+        the siblings' closest is, only for an arm nothing prices."""
         if template is None:
             return ArmPrice(predicted_usd=None, basis=basis)
         sibling = borrowed(quote, template, launched, scope_runs)
         if isinstance(sibling, ArmPrice):
             return sibling
-        return ArmPrice(predicted_usd=None, basis=f"{basis}; {sibling}")
+        return ArmPrice(predicted_usd=None, basis="; ".join([basis, *mismatched(quote, walked, scope_runs), sibling]))
 
     def price(quote: ArmQuote) -> ArmPrice:
         judges = dict(quote.judge.effective_judges) if quote.judge is not None else None
@@ -1400,7 +1427,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
         # A revision a reset wrote prices from the one before it while the step leaves what an arm spends alone
         # (_PRICING_UNCHANGED). Its results only predict the cost; analysis never pools two revisions.
         later = template
-        mismatched: list[str] = []
+        walked: list[EvalTemplate] = []
         while (earlier := _predecessor(host, later)) is not None:
             if changed := _pricing_changes(earlier, later):
                 return or_borrowed(
@@ -1410,6 +1437,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
                     f"{basis}; revision {earlier.revision} of {template.name!r} cannot price it: the step to "
                     f"revision {later.revision} changed {', '.join(changed)}",
                     scope_runs,
+                    walked,
                 )
             earlier_cell = priced_history(quote, earlier.id, scope_runs)
             if earlier_cell.predicted is not None:
@@ -1420,10 +1448,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
                     drawn_on=f"priced from revision {earlier.revision} of {template.name!r}: this revision has no "
                     f"priced result yet; {_PRICING_UNCHANGED}; ",
                 )
-            earlier_runs = [run for run in scope_runs if run.template_id == earlier.id]
-            closest = _closest_priced(host, quote.scope_id, earlier_runs, lambda run: _launch_differences(run, quote))
-            if closest is not None and closest[1]:
-                mismatched.append(f"revision {earlier.revision}'s priced runs differ in {', '.join(closest[1])}")
+            walked.append(earlier)
             later = earlier
         if later is template:
             return or_borrowed(
@@ -1442,9 +1467,9 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
             quote,
             template,
             launched,
-            f"{basis}, nor of {earlier_revisions} of {template.name!r}, which would price it with "
-            f"{_PRICING_UNCHANGED}" + (f"; {'; '.join(mismatched)}" if mismatched else ""),
+            f"{basis}, nor of {earlier_revisions} of {template.name!r}, which would price it with {_PRICING_UNCHANGED}",
             scope_runs,
+            walked,
         )
 
     return price
@@ -1542,8 +1567,8 @@ _PRICED_COUNTS: Mapping[str, GroupMeasure] = MappingProxyType(
 )
 
 #: The most runs one grouped count of :func:`_closest_priced` names. A host's store may read every result of every run
-#: it names to answer one (a store that reads each path out of each result's whole document does), so a statement costs what
-#: its runs hold. A count over every candidate run of a scope's history passed a host's statement timeout once that
+#: it names to answer one (a store that reads each path out of each result's whole document does), so a statement costs
+#: what its runs hold. A count over every candidate run of a scope's history passed a host's statement timeout once that
 #: history grew. Asked a few runs at a time, closest first, the read stops at the batch holding the closest priced run,
 #: which is most often the first. Eight keeps each statement to a handful of runs' results while a few statements still
 #: cover a long history that holds no priced run.
@@ -1553,19 +1578,20 @@ _PRICED_PROBE_RUNS = 8
 def _priced_runs(host: EvalHost, scope_id: str, runs: Sequence[EvalRun]) -> frozenset[str]:
     """Which of ``runs`` hold a priced result (one whose ``cost_usd`` is set), from one grouped count of their results
     by run: no result is hydrated, and of each only its run and its cost are read. A count costs what its runs hold, so
-    callers name a bounded batch (:data:`_PRICED_PROBE_RUNS`).
+    callers name a bounded batch (:data:`_PRICED_PROBE_RUNS`). A run that recorded whether its results are priced
+    (``EvalRun.results_priced``) is answered from its own document and not counted.
 
     :param host: The host whose store holds the results.
     :param scope_id: The scope the runs live in.
-    :param runs: The runs to ask about. None asks the store nothing.
+    :param runs: The runs to ask about. None to count asks the store nothing.
     :return: The ids of those holding a priced result.
     """
-    if not runs:
-        return frozenset()
-    groups = host.storage.result_groups(
-        [run.id for run in runs], scope_id, by=("eval_run_id",), measures=_PRICED_COUNTS
-    ).groups
-    return frozenset(group["eval_run_id"] for group in groups if group["results"] > group["unpriced"])
+    recorded = frozenset(run.id for run in runs if run.results_priced)
+    unrecorded = [run.id for run in runs if run.results_priced is None]
+    if not unrecorded:
+        return recorded
+    groups = host.storage.result_groups(unrecorded, scope_id, by=("eval_run_id",), measures=_PRICED_COUNTS).groups
+    return recorded | {group["eval_run_id"] for group in groups if group["results"] > group["unpriced"]}
 
 
 def _closest_priced(
@@ -1576,9 +1602,11 @@ def _closest_priced(
 
     **The answer is the one a count over every run gives.** The closest differs in the fewest conditions, and is the
     first in ``runs``' order among as few. **What it reads is bounded by that answer, not by how many runs there
-    are.** Every run's differences come off its own document. The runs are then asked about in that order
-    (:func:`_priced_runs`), :data:`_PRICED_PROBE_RUNS` at a time, and the read stops at the first batch holding a
-    priced run: no run after it can be closer. Only where no run is priced is every run asked about, a batch at a time.
+    are.** Every run's differences come off its own document, and so does whether it is priced, for a run that recorded
+    it (``EvalRun.results_priced``). The runs that did not are counted in that order (:func:`_priced_runs`),
+    :data:`_PRICED_PROBE_RUNS` at a time, and only those standing before the closest run recorded as priced: no run
+    after it can be closer, so a history that records it costs no read. The read stops at the first batch holding
+    a priced run. Only where no run is priced is every unrecorded run asked about, a batch at a time.
 
     :param host: The host whose store holds the results.
     :param scope_id: The scope the runs live in.
@@ -1588,7 +1616,12 @@ def _closest_priced(
     :return: The closest priced run and its differences, or ``None``.
     """
     # A stable sort on the count alone keeps the listing's order among runs differing in as many conditions.
-    ranked = sorted(((differences_of(run), run) for run in runs), key=lambda pair: len(pair[0]))
+    ranked = sorted(
+        ((differences_of(run), run) for run in runs if run.results_priced is not False), key=lambda pair: len(pair[0])
+    )
+    recorded = next((place for place, (_differences, run) in enumerate(ranked) if run.results_priced), None)
+    if recorded is not None:
+        del ranked[recorded + 1 :]
     for start in range(0, len(ranked), _PRICED_PROBE_RUNS):
         batch = ranked[start : start + _PRICED_PROBE_RUNS]
         priced_runs = _priced_runs(host, scope_id, [run for _differences, run in batch])

@@ -4,8 +4,9 @@ A suite that exercises code calling a model has three choices for the model: cal
 never the same answer twice), stand a scripted double in for it (free, but what is scored is the double's text, not
 a model's), or call it once and keep what it said. :class:`RecordedCompletions` is the third.
 :meth:`RecordedCompletions.record` wraps the host's real client and appends every completion it returns to a JSONL
-file; :meth:`RecordedCompletions.replay` reads that file and hands the same completions back, with no network. The package's examples run on it: live with a key, recorded with ``RECORD=1``, and otherwise
-replayed from the ``recordings/`` beside each rung (``examples/README.md``).
+file; :meth:`RecordedCompletions.replay` reads that file and hands the same completions back, with no network. :meth:`RecordedCompletions.record_missing` does both: it
+replays what the file holds and records what it lacks. The package's examples run on it: live with a key, recorded with
+``RECORD=1``, and otherwise replayed from the ``recordings/`` beside each rung (``examples/README.md``).
 
 **What a call is matched on.** A recording holds one model's calls at one temperature. Each line is keyed by the
 sha256 of the canonical JSON of the call's ``system``, ``user`` and ``response_format``, the model and temperature, and
@@ -77,9 +78,13 @@ the inner client's, read through, so the recorder is a bound client exactly when
 ``AttributeError`` naming it). Replaying, ``model_name`` is the model the recording holds, and ``price_ceiling`` is
 ``0.0``: a replay sends nothing and costs nothing.
 
-**A miss is refused, never served live.** A prompt the recording does not hold, one it holds only under other request
-settings, or one asked more times than it was recorded, raises :class:`RecordingRefused` naming the prompt (its first
-80 characters) or the settings that differ, and the command that re-records it. A prompt held under no key names its
+**A miss is refused, never served live** by a replay, and a runner that catches the refusal still fails its cell
+(:mod:`threetears.evals.kernel.runner_spend`). A prompt the recording does not hold, one it holds only under
+other request settings, or one asked more times than it was recorded, raises :class:`RecordingRefused` naming the
+prompt (its first 80 characters) or the settings that differ, and how to record what is missing. A missed call that
+3tears-evals makes itself (a judge's, a claims grader's, a simulated user's), told by the reply schema it sends, is
+named as that call rather than put down to the caller's code, since a release of the package can add or reword one
+after a recording was made. A prompt held under no key names its
 own key's first 12 hex digits and where it parts from the recorded prompts: how many open on the same 80 characters (a
 line keeps no more, so what changed lies past them), else the nearest recorded key and the character it parts at. A
 call keyed by its inputs and held under no key names its inputs' components and, against the recorded call sharing
@@ -98,6 +103,14 @@ at the miss, and a run's scoring judge, or a judge kind's judge under test on an
 call. A page whose text moved under a judge's recording is named, never judged on the calls still found.
 :meth:`RecordedCompletions.check_covers` asks the same question of a list of prompts before any replay starts, which
 is how a test says by name that a prompt changed under its recording.
+
+**Recording only what is missing** (:meth:`RecordedCompletions.record_missing`; a
+:class:`~threetears.evals.providers.Model` under ``RECORD=missing``). Each ask is matched against the recording as it
+was read, by the rules above. A call it holds is served and nothing is sent; a call a replay would refuse is sent to
+the inner client and appended. No line already in the file is rewritten or removed. One case appends a copy, which
+sends nothing: a cell served calls recorded under another name (a renamed arm, or an added one asking a recorded arm's
+prompt) that then records a call of its own, or whose namesake then asks for them, is written those calls under its own
+name too, so a later replay serves every cell what it was served here.
 
 **What is kept.** All ten :class:`~threetears.evals.schema.CompletionResult` members as the inner client returned
 them; the optional ``sent_settings`` member, what the request actually carried, as
@@ -136,11 +149,13 @@ from dataclasses import dataclass, fields, is_dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, ClassVar, Literal, NamedTuple, Self, get_args
+from typing import Any, ClassVar, Final, Literal, NamedTuple, Self, get_args
 
 from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.eval_scope import RunningEval, running_eval
 from threetears.evals.kernel.host.apparatus import ReplayMiss
+from threetears.evals.kernel.runner_spend import noting_misses
+from threetears.evals.schema.logs import get_logger
 from threetears.evals.schema.call_inputs import current_call_inputs
 from threetears.evals.schema.completion import (
     COMPLETION_RESULT_ATTRIBUTES,
@@ -159,6 +174,8 @@ from threetears.evals.testing.completion_conformance import (
 )
 
 __all__ = ["RecordedCompletions", "RecordedPrompt", "RecordingRefused", "ReplayedCompletion"]
+
+log = get_logger(__name__)
 
 #: The recording format this build writes, and the only one it reads: a line's ``recorder_version`` above it is refused
 #: as newer, and one below it as older.
@@ -200,6 +217,30 @@ _PATHS_NAMED = 4
 
 #: The longest input value a miss quotes whole; a longer one, or a list or object, is named by its digest's head.
 _VALUE_QUOTED = 40
+
+#: The calls 3tears-evals composes itself, by the name of the reply schema each sends, as a refusal names them. A miss of
+#: one is not put down to the caller's code: the package wrote the call, and a release can add or reword it.
+_PACKAGE_CALLS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "judge_reply": "a judge grading",
+        "claim_listing": "listing an answer's claims",
+        "claim_repair": "repairing a listed claim",
+        "claim_truth": "checking claims' truth",
+        "claim_truth_repair": "repairing a truth answer",
+        "claim_ground": "checking claims' grounds",
+        "claim_ground_repair": "repairing a grounds answer",
+        "claim_reask": "asking again about claims",
+        "claim_web_queries": "writing a claim's web searches",
+        "claim_web_verdict": "judging a claim from what a web search found",
+        "claim_web_repair": "repairing a web verdict",
+        "entity_listing": "listing an answer's entities",
+        "blind_review": "a model answering a blind read's sheet",
+        "variation_values": "writing case variations",
+        "rubric_proposal": "proposing a rubric",
+        "simulated_user_reply": "writing a simulated user's reply",
+        "next_speaker": "choosing a simulation's next speaker",
+    }
+)
 
 #: The members a format-3 line's ``cell`` object carries, and nothing else.
 _CELL_MEMBERS = frozenset({"subject", "variant", "case", "repeat", "ask"})
@@ -266,6 +307,16 @@ def _shared(recorded: _CellLine, asking: _CellLine) -> int:
 def _coordinates(cell: CellIdentity) -> _CellCoordinates:
     """The coordinates of ``cell`` a recording notes: the ones that name the same cell on every run of the eval."""
     return (cell.subject_id, cell.variant_key, cell.test_case_id, cell.k_iteration)
+
+
+class _Borrowed(NamedTuple):
+    """A held call served to a cell it was not recorded for, recording only what is missing: where it is, and the
+    repeat and ask that cell made it at, should it be written under the cell's own name."""
+
+    key: str
+    at: int
+    repeat: int | None
+    ask: int
 
 
 class RecordedPrompt(NamedTuple):
@@ -373,8 +424,9 @@ class _Read(NamedTuple):
 class RecordedCompletions:
     """A completion client that records the calls an inner client answers, or replays a recording of them.
 
-    Build one with :meth:`record` (every call goes to the inner client and is appended to the recording) or
-    :meth:`replay` (every call is served from the recording, with no network). Either satisfies
+    Build one with :meth:`record` (every call goes to the inner client and is appended to the recording),
+    :meth:`replay` (every call is served from the recording, with no network) or :meth:`record_missing` (held calls are
+    served, the rest sent and appended). Each satisfies
     :class:`~threetears.evals.schema.CompletionClient`, and ``generate`` is safe to call concurrently on one instance.
     A replaying client, and a recording one whose inner client is bound, also satisfies
     :class:`~threetears.evals.schema.BoundCompletionClient` (:attr:`model_name`, :meth:`price_ceiling`), so either
@@ -388,7 +440,7 @@ class RecordedCompletions:
 
     :ivar FORMAT_VERSION: The recording format this build writes, and the newest it reads.
     :ivar path: The recording.
-    :ivar mode: ``"record"`` or ``"replay"``, so an example can say which it did.
+    :ivar mode: ``"record"``, ``"replay"`` or ``"missing"``, so an example can say which it did.
     """
 
     FORMAT_VERSION: ClassVar[int] = _FORMAT_VERSION
@@ -404,7 +456,7 @@ class RecordedCompletions:
     ) -> None:
         """Hold a recording's calls, recording onto it through ``inner`` or replaying it without one.
 
-        :meth:`record` and :meth:`replay` build one: they read and check the file, which this does not.
+        :meth:`record`, :meth:`record_missing` and :meth:`replay` build one: they read and check the file, which this does not.
 
         :param path: The recording.
         :param inner: The client every call goes to while recording; ``None`` replays.
@@ -416,7 +468,7 @@ class RecordedCompletions:
             with the client it stands in for.
         """
         self.path = path
-        self.mode: Literal["record", "replay"] = "replay" if inner is None else "record"
+        self.mode: Literal["record", "replay", "missing"] = "replay" if inner is None else "record"
         self._inner = inner
         self._settings = settings
         # One recording's keys, calls and cells (tens to hundreds), so every map and set below is a frozen value rebuilt
@@ -451,7 +503,18 @@ class RecordedCompletions:
         self._bound: Mapping[_CellLine, _CellLine] = MappingProxyType({})
         #: Replaying, every recorded line a cell has asked as itself: never bound to a cell that matches none.
         self._live: frozenset[_CellLine] = frozenset()
+        #: What a refusal of a file that cannot be read says to do, and what a refusal of a call it lacks says.
         self._remedy = _rerecord_remedy(path, rerecord)
+        self._miss_remedy = _missing_remedy(path, rerecord)
+        #: Recording only what is missing, how many calls the file held under each key when it was read: all an ask is
+        #: matched against, so what this run appends is never served to it. ``None`` recording or replaying.
+        self._held: Mapping[str, int] | None = None
+        #: Recording only what is missing: the calls each cell line was served that were recorded for no cell or for
+        #: another line, the lines to be written theirs under their own name, the lines that are, and what was written.
+        self._borrowed: Mapping[_CellLine, tuple[_Borrowed, ...]] = MappingProxyType({})
+        self._to_name: frozenset[_CellLine] = frozenset()
+        self._named: frozenset[_CellLine] = frozenset()
+        self._copied: frozenset[tuple[_CellLine, _Borrowed]] = frozenset()
         #: Each key's served calls, by index, with the eval run each went to (None outside every one).
         self._taken: Mapping[str, Mapping[int, RunningEval | None]] = MappingProxyType({})
         self._lock = threading.Lock()
@@ -497,6 +560,40 @@ class RecordedCompletions:
         )
         client = cls(path, inner=inner, settings=settings, recorded=recorded)
         client._cells = MappingProxyType(cells)
+        return client
+
+    @classmethod
+    def record_missing(cls, inner: CompletionClient, path: Path, *, settings: ClientRequestSettings | None) -> Self:
+        """A client that serves every call the recording at ``path`` holds, and sends to ``inner`` and appends only the
+        calls it lacks: what completes a recording after a release, or the code under test, asks something more.
+
+        Each ask is matched against the recording as it is now, by :meth:`replay`'s rules, and a call a replay would
+        refuse is sent instead. No line the file holds is rewritten (the module docstring names the one case that
+        appends a copy). A file that is not there is recorded whole. ``inner`` is this client's to close.
+
+        :param inner: The host's real client.
+        :param path: The recording. Its directory is created when missing.
+        :param settings: As :meth:`record`'s, and required for the same reason.
+        :return: The client.
+        :raises RecordingRefused: ``path`` holds a line this build cannot read, or one from a newer format, or calls of
+            another model than ``inner`` names: refused before anything is sent.
+        """
+        path.parent.mkdir(parents=True, exist_ok=True)
+        recorded, cells, heads, inputs, prompt_keys = (
+            _read_recording(path, _rerecord_remedy(path, None)) if path.exists() else ({}, {}, {}, {}, {})
+        )
+        named = getattr(inner, "model_name", None)
+        if recorded and isinstance(named, str) and named != (held := _client_of(recorded)[0]):
+            raise RecordingRefused(
+                path,
+                f"it holds calls of model {held!r}, and this client is {named!r}",
+                f"record {named!r} into a file of its own",
+            )
+        client = cls(path, inner=inner, settings=settings, recorded=recorded)
+        client.mode = "missing"
+        client._cells = MappingProxyType(cells)
+        client._heads, client._inputs, client._prompt_keys = heads, inputs, prompt_keys
+        client._held = MappingProxyType({key: len(calls) for key, (_, calls) in recorded.items()})
         return client
 
     @classmethod
@@ -549,8 +646,7 @@ class RecordedCompletions:
         :raises RecordingRefused: The recording cannot be read (as :meth:`replay`), or holds fewer calls than asked for
             one or more prompts, or holds them only under other request settings, each named.
         """
-        remedy = _rerecord_remedy(path, rerecord)
-        recorded, *_ = _readable_replay(path, remedy)
+        recorded, *_ = _readable_replay(path, _rerecord_remedy(path, rerecord))
         uncovered: list[str] = []
         for prompt, asked in _tally(prompts):
             key, others = _lookup(recorded, prompt, settings)
@@ -565,7 +661,9 @@ class RecordedCompletions:
                 uncovered.append(f"{_head(prompt.user)} is asked {asked} time(s) and recorded {held}")
         if uncovered:
             raise RecordingRefused(
-                path, f"the recording no longer covers {len(uncovered)} prompt(s): " + "; ".join(uncovered), remedy
+                path,
+                f"the recording no longer covers {len(uncovered)} prompt(s): " + "; ".join(uncovered),
+                _missing_remedy(path, rerecord),
             )
 
     @property
@@ -636,27 +734,143 @@ class RecordedCompletions:
         user: str,
         response_format: dict[str, Any] | None = None,
     ) -> CompletionResult:
-        """Record or replay one call.
+        """Record or replay one call; recording only what is missing, replay it if it is held and record it if not.
 
         :param system: The system prompt.
         :param user: The user message.
         :param response_format: The provider directive, or ``None``.
-        :return: Recording, the inner client's completion, unchanged; replaying, the recorded one as a
-            :class:`ReplayedCompletion`.
+        :return: The inner client's completion, unchanged, for a call sent to it; the recorded one as a
+            :class:`ReplayedCompletion` for a call served from the recording.
         :raises RecordingRefused: Replaying, the recording holds no call for this prompt, holds it only under other
             request settings, or has served every call it holds for it (to another eval's run, named as the cause). Recording, the completion names
             another model or temperature than the calls the recording holds.
         :raises CompletionConformanceFailure: Recording, the inner client's completion lacks a member, or holds a value
             of the wrong type or one JSON cannot hold.
         """
+        with noting_misses():  # a runner may catch a miss and answer anyway: its cell still fails
+            return await self._answer(system, user, response_format)
+
+    async def _answer(self, system: str, user: str, response_format: dict[str, Any] | None) -> CompletionResult:
+        """:meth:`generate`, a miss raised."""
         bound = current_call_inputs()
         inputs = None if bound is None else _plain(bound)
         if self._inner is None:
             return self._serve(system, user, response_format, inputs)
-        tag = self._numbered(system, user, response_format, inputs)  # numbered as it is asked, as a replay numbers it
+        # Numbered, and recording only what is missing matched, as it is asked, never after the await.
+        if self._held is None:
+            tag = self._numbered(system, user, response_format, inputs)
+        else:
+            held, tag = self._held_or_tag(system, user, response_format, inputs)
+            if held is not None:
+                return held
         completion = await self._inner.generate(system=system, user=user, response_format=response_format)
-        self._append(system, user, response_format, completion, tag, inputs)
+        key = self._append(system, user, response_format, completion, tag, inputs)
+        if self._held is not None:
+            self._name_after(key, tag)
         return completion
+
+    def _held_or_tag(
+        self, system: str, user: str, response_format: dict[str, Any] | None, inputs: dict[str, Any] | None
+    ) -> tuple[ReplayedCompletion | None, _CellAsk | None]:
+        """Recording only what is missing: the held call this ask is served, or ``None`` beside the tag the call about
+        to be sent is recorded under (``None`` outside every cell)."""
+        cell = current_cell_identity()
+        coordinates = None if cell is None else _coordinates(cell)
+        counted: tuple[str, _CellCoordinates] | None = None
+        ask = 0
+        if coordinates is not None:
+            asked = (
+                {"system": system, "user": user, "response_format": response_format}
+                if inputs is None
+                else {"inputs": inputs, "response_format": response_format}
+            )
+            counted = (canonical_digest(asked), coordinates)
+            with self._lock:
+                ask = self._next_ask.get(counted, 0)
+                self._next_ask = MappingProxyType({**self._next_ask, counted: ask + 1})
+        if self._recorded:
+            try:
+                key, index = self._match(system, user, response_format, inputs)
+            except RecordingRefused as lacking:
+                # What a replay would refuse is what is missing here: the caller sends it.
+                log.info("recording only what is missing: sending a call, %s", lacking)
+            else:
+                served = self._recorded[key][1][index]
+                if coordinates is not None:
+                    self._note_borrowed(key, index, coordinates, ask)
+                self._write_names()
+                return served, None
+            self._write_names()  # a refused ask can still have shown a stand-in to be a cell of its own
+        if coordinates is None or counted is None:
+            return None, None
+        with self._lock:
+            if self._recorded:
+                model, temperature = _client_of(self._recorded)
+                key = _call_key(system, user, response_format, model, temperature, self._settings, inputs)
+                held = [tag.ask for tag in self._cells.get(key, ()) if tag is not None and tag[:4] == coordinates]
+                # After every ask the file holds for the cell, so a replay serves this one after them.
+                ask = max(ask, max(held, default=-1) + 1)
+                self._next_ask = MappingProxyType({**self._next_ask, counted: ask + 1})
+        return None, _CellAsk(*coordinates, ask)
+
+    def _note_borrowed(self, key: str, index: int, coordinates: _CellCoordinates, ask: int) -> None:
+        """Remember a held call served to a cell it was not recorded for, to be written under that cell's name at once
+        if the cell is already written under it."""
+        line = coordinates[:3]
+        with self._lock:
+            source = self._cells[key][index]
+            if source is not None and source[:3] == line:
+                return
+            borrowed = _Borrowed(key, index, coordinates[3], ask)
+            self._borrowed = MappingProxyType({**self._borrowed, line: (*self._borrowed.get(line, ()), borrowed)})
+            if line in self._named:
+                self._to_name = self._to_name | {line}
+
+    def _name_after(self, key: str, tag: _CellAsk | None) -> None:
+        """Once a call is appended: write what was borrowed under the name of the cell that recorded it, and, for a
+        call recorded for no cell, under the name of each cell standing for another under its key, which a replay would
+        otherwise hand the appended call."""
+        with self._lock:
+            if tag is not None:
+                self._to_name = self._to_name | {tag[:3]}
+            else:
+                self._to_name = self._to_name | {
+                    line
+                    for line, borrowed in self._borrowed.items()
+                    if any(one.key == key and self._cells[one.key][one.at] is not None for one in borrowed)
+                }
+        self._write_names()
+
+    def _write_names(self) -> None:
+        """Append, under each waiting cell's own name, a copy of every call it borrowed. Nothing is sent, and no line
+        is rewritten."""
+        with _APPEND_LOCK, self._lock:
+            if not self._to_name:
+                return
+            waiting = [
+                (line, one)
+                for line in self._to_name
+                for one in self._borrowed.get(line, ())
+                if (line, one) not in self._copied
+            ]
+            self._named = self._named | self._to_name
+            self._to_name = frozenset()
+            if not waiting:
+                return
+            self._reread()
+            held = _lines_by_call(self.path)
+            for line, one in waiting:
+                source = held[(one.key, one.at)]
+                tag = _CellAsk(*line, one.repeat, one.ask)
+                copy = {
+                    **source,
+                    # A format-2 line has no cell member; naming one makes it a format-3 line.
+                    "recorder_version": max(source["recorder_version"], 3),
+                    "index": len(self._recorded[one.key][1]),
+                    "cell": tag._asdict(),
+                }
+                self._write(copy, self._recorded[one.key][1][one.at], tag)
+            self._copied = self._copied | frozenset(waiting)
 
     def _numbered(
         self, system: str, user: str, response_format: dict[str, Any] | None, inputs: dict[str, Any] | None
@@ -693,6 +907,13 @@ class RecordedCompletions:
     def _serve(
         self, system: str, user: str, response_format: dict[str, Any] | None, inputs: dict[str, Any] | None
     ) -> ReplayedCompletion:
+        key, index = self._match(system, user, response_format, inputs)
+        return self._recorded[key][1][index]
+
+    def _match(
+        self, system: str, user: str, response_format: dict[str, Any] | None, inputs: dict[str, Any] | None
+    ) -> tuple[str, int]:
+        """The held call this ask is served, by key and index, marked as served; or the refusal saying why none is."""
         prompt = RecordedPrompt(system, user, response_format)
         key, others = _lookup(self._recorded, prompt, self._settings, inputs)
         if inputs is not None and key is None and not others:
@@ -707,8 +928,9 @@ class RecordedCompletions:
                 f"the prompt {_head(user)} is recorded only under other request settings "
                 f"({_settings_drift(others, self._settings)}), and a recording serves only a client built with the "
                 "settings it was made under",
-                self._remedy,
+                self._miss_remedy,
             )
+        package = _package_call(response_format, current_cell_identity())
         if key is None:
             model, temperature = _client_of(self._recorded)
             asked = _call_key(system, user, response_format, model, temperature, self._settings, inputs)
@@ -716,34 +938,49 @@ class RecordedCompletions:
                 raise RecordingRefused(
                     self.path,
                     f"no call is recorded for the inputs {_spelled_inputs(inputs)} (call 0, key {asked[:_KEY_DIGITS]}, "
-                    f"prompt {_head(user)}): what the call is asked about changed since it was recorded, or the code "
-                    f"now asks something it did not ask then; {_nearest_inputs(self._inputs, inputs)}",
-                    self._remedy,
+                    f"prompt {_head(user)}){_why_absent(package, 'what the call is asked about')}; "
+                    f"{_nearest_inputs(self._inputs, inputs)}",
+                    self._miss_remedy,
                 )
             raise RecordingRefused(
                 self.path,
-                f"no call is recorded for the prompt {_head(user)} (call 0, key {asked[:_KEY_DIGITS]}): the prompt "
-                f"changed since it was recorded, or the code now asks something it did not ask then; "
-                f"{_nearest(self._heads, user)}",
-                self._remedy,
+                f"no call is recorded for the prompt {_head(user)} (call 0, key {asked[:_KEY_DIGITS]})"
+                f"{_why_absent(package, 'the prompt')}; {_nearest(self._heads, user)}",
+                self._miss_remedy,
             )
         cell = current_cell_identity()
         asking = running_eval()
         with self._lock:
             _, calls = self._recorded[key]
             taken = self._taken.get(key, MappingProxyType({}))
-            index = self._index_of(key, cell, user)
+            index = self._index_of(key, cell, user, package)
             if index is None:
-                raise self._spent(user, len(calls), taken.values(), asking)
+                raise self._spent(user, len(calls), taken.values(), asking, package)
+            taken = self._taken.get(key, MappingProxyType({}))  # a released stand-in's calls are no longer taken
             self._taken = MappingProxyType({**self._taken, key: MappingProxyType({**taken, index: asking})})
             recorded_prompt = self._prompt_keys.get(key, [None] * len(calls))[index]
             if inputs is not None and recorded_prompt is not None:
                 model, temperature = _client_of(self._recorded)
                 if _call_key(system, user, response_format, model, temperature, self._settings) != recorded_prompt:
                     self._changed_prompts += 1
-        return calls[index]
+        return key, index
 
-    def _index_of(self, key: str, cell: CellIdentity | None, user: str) -> int | None:
+    def _tags(self, key: str) -> Sequence[_CellAsk | None]:
+        """The cells ``key``'s calls name, as an ask is matched against them: recording only what is missing, those of
+        the calls the file held when it was read."""
+        tags = self._cells.get(key, ())
+        return tags if self._held is None else tags[: self._held.get(key, 0)]
+
+    def _release(self, stand_in: _CellLine) -> None:
+        """Recording only what is missing, unbind a cell shown to be another than the one it stood for: the calls it
+        was served are free for their own cell again, and are written under the stand-in's name."""
+        self._bound = MappingProxyType({by: to for by, to in self._bound.items() if by != stand_in})
+        for one in self._borrowed.get(stand_in, ()):
+            served = {index: by for index, by in self._taken.get(one.key, {}).items() if index != one.at}
+            self._taken = MappingProxyType({**self._taken, one.key: MappingProxyType(served)})
+        self._to_name = self._to_name | {stand_in}
+
+    def _index_of(self, key: str, cell: CellIdentity | None, user: str, package: str | None) -> int | None:
         """Which of ``key``'s calls the asking ``cell`` is served; ``None`` when every one it could be is served.
 
         Called under the lock. In order:
@@ -767,9 +1004,10 @@ class RecordedCompletions:
         served turns on no order but in one case: several cells whose best fit is one same recorded line (the recorded
         cell itself and a stand-in, or two stand-ins: an arm added beside a recorded arm whose every prompt it shares,
         rather than one renamed, or two cases of one arm where the recording held one), where the first to ask takes
-        it and each later one is refused, naming who did.
+        it and each later one is refused, naming who did. Recording only what is missing, that last refusal is not
+        made: the recorded cell is served its own calls, and the stand-in is written them under its own name.
         """
-        tags = self._cells[key]
+        tags = self._tags(key)
         taken = self._taken.get(key, {})
         repeat = cell.k_iteration if cell is not None else None
         coordinates = _coordinates(cell) if cell is not None else None
@@ -781,13 +1019,17 @@ class RecordedCompletions:
             if line in self._lines():
                 self._live = self._live | {line}
                 if (bound := next((by for by, to in self._bound.items() if to == line), None)) is not None:
-                    raise RecordingRefused(
-                        self.path,
-                        f"the calls recorded for the cell {_spelled(line)} were served to the cell {_spelled(bound)}, "
-                        "which the recording names nowhere and which asked before this one did, the one recorded cell "
-                        "it fit: an arm added beside one whose every prompt it shares cannot be told from a rename",
-                        self._remedy,
-                    )
+                    if self._held is None:
+                        raise RecordingRefused(
+                            self.path,
+                            f"the calls recorded for the cell {_spelled(line)} were served to the cell "
+                            f"{_spelled(bound)}, which the recording names nowhere and which asked before this one did, "
+                            "the one recorded cell it fit: an arm added beside one whose every prompt it shares cannot "
+                            "be told from a rename",
+                            self._miss_remedy,
+                        )
+                    self._release(bound)
+                    taken = self._taken.get(key, {})
             own = _ranked(tags, coordinates)
             if own:
                 return own[ask] if ask < len(own) and own[ask] not in taken else None
@@ -805,9 +1047,10 @@ class RecordedCompletions:
                 return None
             raise RecordingRefused(
                 self.path,
-                f"the prompt {_head(user)} is asked outside every cell, and every call recorded for it that is left "
-                "was made for a cell: which one this ask stands for cannot be told",
-                self._remedy,
+                f"the prompt {_head(user)}{'' if package is None else f', {package},'} is asked outside every cell, and "
+                "every call recorded for it that is left was made for a cell: which one this ask stands for cannot be "
+                "told",
+                self._miss_remedy,
             )
         line = coordinates[:3]
         fitting = {
@@ -825,7 +1068,7 @@ class RecordedCompletions:
                 f"the cell {_spelled(line)} is named nowhere in the recording, and the prompt {_head(user)} was asked "
                 f"at its repeat by {len(candidates)} recorded cells it could stand for "
                 f"({', '.join(_spelled(c) for c in candidates)}): which is its own cannot be told",
-                self._remedy,
+                self._miss_remedy,
             )
         if not candidates and not free:
             return None  # every call under the key is served: the refusal names who took them
@@ -835,7 +1078,7 @@ class RecordedCompletions:
                 f"the cell {_spelled(line)} is named nowhere in the recording, and no recorded cell it could stand for "
                 f"(one sharing its subject, arm or case) asked the prompt {_head(user)} at its repeat {ask + 1} "
                 "time(s): its case, arm and eval all changed since it was recorded, or it asks what it did not ask then",
-                self._remedy,
+                self._miss_remedy,
             )
         (stands_for,) = candidates
         holder = next((by for by, to in self._bound.items() if to == stands_for), None)
@@ -846,7 +1089,7 @@ class RecordedCompletions:
                 f"stand for, {_spelled(stands_for)}, is "
                 + ("asking as itself" if holder is None else f"already stood for by the cell {_spelled(holder)}")
                 + ": its calls are not this cell's",
-                self._remedy,
+                self._miss_remedy,
             )
         self._bound = MappingProxyType({**self._bound, line: stands_for})
         recorded = _ranked(tags, (*stands_for, repeat))
@@ -854,10 +1097,15 @@ class RecordedCompletions:
 
     def _lines(self) -> set[_CellLine]:
         """Every cell line the recording names, under any key."""
-        return {tag[:3] for tags in self._cells.values() for tag in tags if tag is not None}
+        return {tag[:3] for key in self._cells for tag in self._tags(key) if tag is not None}
 
     def _spent(
-        self, user: str, recorded: int, takers: Iterable[RunningEval | None], asking: RunningEval | None
+        self,
+        user: str,
+        recorded: int,
+        takers: Iterable[RunningEval | None],
+        asking: RunningEval | None,
+        package: str | None,
     ) -> RecordingRefused:
         """The refusal of a prompt every recorded call of which is served: to another eval's run, or to this code."""
         others = sorted({taker.name for taker in takers if taker is not None and taker is not asking})
@@ -870,11 +1118,17 @@ class RecordedCompletions:
                 "none",
                 "build a Model per eval; the recording is whole, so record nothing again",
             )
+        more = (
+            "the code asks it more often than it did when it was recorded"
+            if package is None
+            else f"{package}: the package asks again when its reply does not parse, and a release can change how often "
+            "it asks"
+        )
         return RecordingRefused(
             self.path,
             f"the prompt {_head(user)} is recorded {recorded} time(s), and this is call {recorded} (counting from 0): "
-            "the code asks it more often than it did when it was recorded",
-            self._remedy,
+            f"{more}",
+            self._miss_remedy,
         )
 
     def _append(
@@ -885,18 +1139,14 @@ class RecordedCompletions:
         completion: CompletionResult,
         tag: _CellAsk | None,
         inputs: dict[str, Any] | None,
-    ) -> None:
+    ) -> str:
         check_completion_conformance(completion)
         members = _recordable_members(completion)
         sent = sent_settings_of(completion)
         extra = _declared_extras(completion)
         key = _call_key(system, user, response_format, members["model"], members["temperature"], self._settings, inputs)
         with _APPEND_LOCK, self._lock:
-            if _file_size(self.path) != self._size:
-                reread, cells, *_ = (
-                    _read_recording(self.path, self._remedy) if self.path.exists() else ({}, {}, {}, {}, {})
-                )
-                self._recorded, self._cells = MappingProxyType(dict(reread)), MappingProxyType(cells)
+            self._reread()
             if self._recorded and (held := _client_of(self._recorded)) != (members["model"], members["temperature"]):
                 raise RecordingRefused(
                     self.path,
@@ -904,8 +1154,7 @@ class RecordedCompletions:
                     f"{members['model']!r} at {members['temperature']!r}: a recording holds one model at one temperature",
                     "record this client into a file of its own",
                 )
-            kept, calls = self._recorded.get(key, (self._settings, ()))
-            tags = self._cells.get(key, ())
+            _, calls = self._recorded.get(key, (self._settings, ()))
             line = {
                 "recorder_version": _FORMAT_VERSION,
                 "recorded_at": datetime.now(UTC).isoformat(),
@@ -922,13 +1171,25 @@ class RecordedCompletions:
                 if inputs is None
                 else _call_key(system, user, response_format, members["model"], members["temperature"], self._settings),
             }
-            with self.path.open("a", encoding="utf-8") as recording:
-                recording.write(json.dumps(line, ensure_ascii=False, allow_nan=False) + "\n")
-            self._recorded = MappingProxyType(
-                {**self._recorded, key: (kept, (*calls, _completion_of(members, sent, extra)))}
-            )
-            self._cells = MappingProxyType({**self._cells, key: (*tags, tag)})
-            self._size = _file_size(self.path)
+            self._write(line, _completion_of(members, sent, extra), tag)
+        return key
+
+    def _reread(self) -> None:
+        """Read the file's calls again if its size is not the one this client left: another appended to it, or it was
+        removed. Called under both locks."""
+        if _file_size(self.path) != self._size:
+            reread, cells, *_ = _read_recording(self.path, self._remedy) if self.path.exists() else ({}, {}, {}, {}, {})
+            self._recorded, self._cells = MappingProxyType(dict(reread)), MappingProxyType(cells)
+
+    def _write(self, line: Mapping[str, Any], completion: ReplayedCompletion, tag: _CellAsk | None) -> None:
+        """Append one line and hold the call it records. Called under both locks."""
+        key = line["key"]
+        kept, calls = self._recorded.get(key, (self._settings, ()))
+        with self.path.open("a", encoding="utf-8") as recording:
+            recording.write(json.dumps(line, ensure_ascii=False, allow_nan=False) + "\n")
+        self._recorded = MappingProxyType({**self._recorded, key: (kept, (*calls, completion))})
+        self._cells = MappingProxyType({**self._cells, key: (*self._cells.get(key, ()), tag)})
+        self._size = _file_size(self.path)
 
     async def refresh_prices(self) -> None:
         """Bring the prices :meth:`price_ceiling` reads up to date: recording, the inner client's; replaying, none
@@ -962,6 +1223,61 @@ def _spelled(line: _CellLine) -> str:
     """A cell line as a refusal names it."""
     subject, variant, case = line
     return f"(subject {subject!r}, arm {variant!r}, case {case!r})"
+
+
+def _lines_by_call(path: Path) -> dict[tuple[str, int], dict[str, Any]]:
+    """Each line of a recording already read and checked, by its key and index."""
+    lines = (json.loads(text) for text in path.read_text(encoding="utf-8").split("\n") if text)
+    return {(line["key"], line["index"]): line for line in lines}
+
+
+def _package_call(response_format: dict[str, Any] | None, cell: CellIdentity | None) -> str | None:
+    """A call 3tears-evals composes itself, as a refusal names it, or ``None`` for a call of the caller's own.
+
+    :param response_format: The directive the call sends, whose schema name says which call it is.
+    :param cell: The cell asking, or ``None`` outside every one.
+    """
+    directive = (response_format or {}).get("json_schema")
+    if not isinstance(directive, Mapping) or (what := _PACKAGE_CALLS.get(str(directive.get("name")))) is None:
+        return None
+    if directive["name"] == "judge_reply":
+        scores = directive.get("schema", {}).get("properties", {}).get("criteria_scores", {})
+        if graded := ", ".join(map(repr, scores.get("properties", {}))):
+            what = f"{what} {graded}"
+        if cell is None:
+            what += (
+                ", outside every run's cell as the grading of a Judge's examples is, part of an eval's run since "
+                "3tears-evals 0.95.0"
+            )
+    return f"a call 3tears-evals makes itself ({what}), not one your code writes"
+
+
+def _why_absent(package: str | None, asked: str) -> str:
+    """Why a call may be under no key, as the clause that follows the call's name.
+
+    :param package: :func:`_package_call`'s naming of the call, or ``None`` for the caller's own.
+    :param asked: What the caller's call is keyed by, as the clause names it.
+    """
+    if package is None:
+        return f": {asked} changed since it was recorded, or the code now asks something it did not ask then"
+    return (
+        f", {package}: a release of 3tears-evals can add or reword such a call after a recording was made, and so can "
+        "a change to what it is asked about"
+    )
+
+
+def _missing_remedy(path: Path, rerecord: str | None) -> str:
+    """What to do about a call a recording lacks: record what is missing, or all of it again."""
+    only = (
+        "sending only what it lacks with RecordedCompletions.record_missing (a Model: RECORD=missing), which replays "
+        "and keeps every call it holds"
+    )
+    if rerecord:
+        return f"record it {only}; or re-record {path} with `{rerecord}`, the provider's key set"
+    return (
+        f"re-record {path} with the client it stands in for, {only}; RecordedCompletions.record(..., replace=True) "
+        "sends every call again"
+    )
 
 
 def _rerecord_remedy(path: Path, rerecord: str | None) -> str:

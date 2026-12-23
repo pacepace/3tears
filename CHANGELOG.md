@@ -18,6 +18,341 @@ where it read `Cannot tell apart`.
 **Fixed.** The likely range of a cost under a billionth of a dollar ran backwards: its step was matched by a fixed amount,
 which took every such cost for none.
 
+### evals: an estimate says what its launch will do (#1620, #1621, #1622, #1615, #1617, #1413, #1411)
+
+**Changed:**
+
+- `launch_estimate` refuses a metered-call ceiling its launch would refuse, in the same words, and the kind reads the
+  launch's cell deadline, latency declaration and arm schedule while it is estimated (#1620).
+- An estimate given a case count reads the kind's notices and prices its largest call at that count, not at the plan's
+  own (#1621).
+- A resumed run's kind reads the spend mode and the schedule the run was launched under. It read `apparatus` before,
+  whatever the run's mode. A run stored before runs recorded a mode is still taken up as `apparatus`. A launch whose
+  runs record different modes or schedules is refused, naming each; take those runs up one at a time (#1615).
+- `spend_by_mode(since=...)` reads the runs in the window, not the scope's whole history. The figures are the same. A
+  run before the window that this build cannot read no longer fails the call; one inside it still does (#1622).
+- An unpriced estimate names every reason it found, and the closest priced run of any revision or sibling (#1413). No
+  price and no refusal moves.
+
+**Added:**
+
+- `threetears.evals.schema.QUERY_UNIT` (host contract), the unit a web search port's searches are billed in. A host
+  that counts its searches selects spend rows by this name in place of its own copy of the word (#1617).
+- `EvalRun.results_priced` (core minor 15.42, optional), whether any result the run stored carries a cost. An estimate
+  reads it to find the closest priced run without reading results. A run stored before it is counted as before, so
+  nothing needs a backfill (#1411).
+
+### evals: definitions, seeds and declarations refuse the right things (#1627, #1223, #1299, #1358, #1359, #1176, #1302, #1551, #1298, #1290, #1316)
+
+**Fixed:**
+
+- A run can still be re-judged, second-judged and judge-repeated after its template is reset. A reset stamped the
+  revision it archived as edited, and every earlier run was then refused. Revisions an earlier reset stamped read as
+  unedited again, for every run that froze its template's digest (#1627).
+- A run whose template holds a goal check the current grammar refuses can be re-judged, second-judged and have its
+  claims re-graded. It read as edited, since the launch froze the template without that check.
+- A case set over template cases the host's own older seed stored reads `current`, not `customized` (#1359).
+- The seed mints no case set over a case an operator archived. It names the set under `archived` on every boot, and
+  leaves a set already stored as it is (#1358).
+- A claims-only eval can lead with a claim or unit reading in `measure_order`, and the refusal of an unknown name lists
+  them (#1302).
+- A reference key keeps two facts that differ in any field (#1290).
+
+**Changed, for hosts:**
+
+- `update_template` refuses, with a `ConflictError`, an edit of what a template measures once a run was launched from it.
+  Change the corpus and reset the template, or create a new one. Its name, description, archive flag, presentation
+  names and each dimension's `judge` are still edited in place, and so is anything on a template no run used (#1223).
+- A rubric or unit dimension may not take the name of a measure the host or the engine describes. The clash is refused,
+  by name, where the template is written and again where it launches: rename one of the two (#1299).
+- Every host measure must declare a `family`. A registry holding one that does not is refused at startup, by name.
+  Declare `family="mechanical"` for a number code computes. The engine's own answer for a name nobody describes is
+  not a declaration and still registers (#1298).
+- `primary_readings` refuses a claim, unit or derived reading with no better end, since no contrast on it could decide.
+  Campaigns already stored still read (#1551).
+
+**Added:**
+
+- `SeedOutcome.presentation_skipped` and `DefinitionReset.presentation_skipped`: each presentation name of the corpus a
+  stored template could not be given, with why (#1176).
+- `EntityExtractor(mark_declined=True)` has the model say which names a text only declines. The grade lists them in
+  `SetGrade.declined_names` and credits nothing for them. It is off by default; on, the extractor's identity differs, so
+  its sets never pool with sets listed without it (#1316).
+
+### evals: a quick eval refuses what it cannot grade, and files an interrupted comparison once (#1216, #1215, #1230, #1266, #1281)
+
+**Added:** `Eval` takes `cell_timeout_s=`, how many seconds one cell may take, 600 unless stated (#1230).
+
+**Fixed:**
+
+- A graded field no answer carried is refused even when the answers are stored as their `repr`, and the first line says
+  when every answer was `None` (#1215).
+- A runner with no name is refused when the eval is built (#1216).
+- A grader's repeated error is printed once, with its count (#1216).
+- `contrasts()` gives no advice where the print gives none (#1281).
+- An interrupted comparison is filed once, or stderr says it was not. One interrupted while its judge's examples were
+  being graded was left unfiled without a word (#1266).
+- A comparison that cannot continue its earlier runs, and so runs every case afresh, keeps its `Claims` grader. The fresh
+  launch had dropped it.
+
+### evals: a recording takes only the calls it lacks, and a replay miss always fails the run (#1227, #1222)
+
+**Added:** `RECORD=missing`, and `RecordedCompletions.record_missing` for a client a host wires itself, replay every call
+a recording holds and record only the ones it lacks. No recorded answer changes (#1227).
+
+**Changed:**
+
+- A replay miss fails its cell and the run even when the runner catches it, for recorded completions, tool turns and web
+  searches. Before, the runner's fallback was scored as the model's answer (#1227).
+- A miss names `RECORD=missing`, and says so when the missed call is one the package makes itself, such as a judge's
+  grading. Outside a run it exits 2, not 3 with a traceback (#1227).
+
+**For hosts:** a judged eval with `examples` whose recording was made before 0.95.0 lacks the calls that grade the
+examples. Run it once with `RECORD=missing` (#1227).
+
+**Maintainers only:** a stale list of what a host imports is caught before a release, given a checkout of the host;
+`docs/releasing.md` says how (#1222).
+
+### evals: two processes changing one campaign keep both changes (#1485)
+
+**Fixed:** a campaign is saved only if nothing wrote it since it was read. Otherwise it is read again and the change is
+made to what is there now. A write that keeps losing raises `ConflictError`, naming the campaign, and nothing was
+written. Before, two processes sharing a store could each save a whole campaign, and one change was lost silently.
+
+**For hosts:** a host's own `CampaignStore` or `CurationStore` adds `load_campaign_with_etag` and takes `if_match` on
+`save_campaign`. A host on `EvalStorage` changes nothing.
+
+### evals: blind reads keep what was paid for (#1590, #1573, #1484, #1234, #1233, #1235)
+
+**Upgrade order, for hosts:** upgrade every process before running another model review of a blind read, and do not
+roll back past this build once one has run. A model reviewer's rating written by this build is refused by an older
+one, and there a query that loads one fails (durable minor 17.23). People's ratings, and every rating already stored,
+are untouched (#1235).
+
+**Fixed:**
+
+- A model reviewer's rating names its blind read (`source`, `blind_read:<id>`) and the model that served it
+  (`served_model`), and a later read's rating no longer replaces an earlier one's (#1235).
+- A cancelled or timed-out `blind_read_review` keeps every answer it paid for: each is stored as it arrives (#1590).
+- A blind read or a claim read whose job record is gone, as after a core reset, can be reviewed or repeated again
+  (#1590).
+- Two `blind_read_review` or `claim_read_repeat` calls made at once on one read start one paid job. The other is
+  refused, having spent nothing, and leaves a failed job record.
+- Recorded web searches replay the pages they were graded on: two cells that search one query at once are both judged on
+  the pages recorded first, and a page holding a Unicode line separator can be read back (#1590).
+- A labels file Excel saved as "CSV UTF-8" keeps its place in the draw. A file with no `item` column is refused, naming
+  it, and a very long answer is read (#1573, #1590).
+- No cell of a blind-read sheet runs as a formula: an answer or case material that starts like one is written behind an
+  apostrophe, which `read_labels` takes off again (#1573).
+
+**Changed, for hosts:** `blind_reads_list` returns one page, 100 reads unless `limit` says otherwise, and `next`, the
+`cursor` of the page after. A caller that wants every read follows `next` until it is None. The storage call
+`query_blind_reads` still returns every read (#1233).
+
+**Added:** `blind_read_get` says, of a closed read, how many of its ratings are stored (`ratings_stored`) and names each
+missing one (`ratings_missing`). Closing the read again writes those that can be written (#1234).
+
+### evals: jobs, re-grades and schedules say what happened (#1516, #1636, #1267, #1274, #1272, #1633, #1613, #1392)
+
+**Added:** `job_poll` says why a report was refused (`refusals`) and when a cancel was asked (`cancel_requested_at`). Both
+are left out when there is nothing to say (#1633, #1274).
+
+**Fixed:**
+
+- A re-grade whose store stops answering gives up within its guard's lease (#1516).
+- A schedule stored with a bar window under 2 or a blank behaviour still reads, and a window under 2 pools 2. Before, one
+  such schedule left its whole scope unticked (#1392).
+
+**For hosts:** `schedule_create` and `schedule_update` now refuse a behaviour that is only whitespace, beside an empty one
+and a window under 2 (#1392).
+
+### evals: bars, history and watches read the right readings (#1184, #1367, #1389, #1390, #1255, #1256, #1574, #1273, #932, #1200)
+
+**Fixed:**
+
+- A proposed bar on a cost or a latency is seeded from the clustered t interval, not the wider skewed one, which on a
+  few skewed cases put the bar at many times the mean. Bars already registered do not move (#1184).
+- History and watches on a host's elapsed-time measures leave out readings taken while other cells ran, and say so
+  (#1367).
+- A watch on a rubric dimension or a dual axis skips the runs never judged on it when it reads its judges' tiers
+  (part of #1389).
+- A writer cell the package's own code broke is excluded, not scored against the candidate (#1255).
+- The published action schema shows that `control_from_run_id` accepts null (#1256).
+
+### evals: the report kit's render check draws only the pages that fail (#1541, #1532, #1531, #1494, #1535)
+
+**Changed:** `docs/eval-report-kit/scripts/check.py` writes a page picture only for a render that fails, so a passing
+check needs far less memory. `--out DIR` still writes every render's, and `--failures DIR` names where the failing ones
+go. A render that raises names its page and width.
+
+### evals: a web budget says when a wide page can stop the check (#1500)
+
+**Documentation:** `WebBudget.page_chars` says that, under a cost cap, a page in text wider than four bytes a character
+can stop the web check at the criterion's hold: the claims left are skipped, never lost.
+
+### evals: a tag is held to the files that decide the certified statistics
+
+**Changed:** a tag or consumer pin is held to the files that decide the certified statistics
+(`stats_certificate.DECIDES`), no longer to every file the certification imports. `scripts/check-stats-certificate.py`
+refuses a commit only when one of those files is not the one certified, the certificate's record of files was altered,
+or a claim does not hold. Certify again when a deciding file changes, not before every tag.
+
+### evals: a web step cut short says so, and the statistics certificate can be trusted (#1604, #1576, #1561)
+
+**Fixed:** under `nominate = "uncited"`, the `claims_web_skipped` caveat ("resume or rerun") now also counts a claim the
+cost cap, the criterion's hold or the deadline cut. Claims past `max_checked_per_cell` still raise no caveat, since a
+rerun would skip them again. A claim says so in a new optional field, `GradedClaim.web_cut` (core minor 15.41); grades
+stored before it read as they did. No fingerprint moves and no host action is needed.
+
+**Fixed, maintainers only:** `certify_stats.py` refuses a certificate when a shard fails an assertion and then passes on a
+retry, records the files as they were sent, and takes `--run-hours` for a busy pool. The engine take-up simulations draw
+each coin from its own seed, so a drained comparison gives the same counts on every run.
+
+### evals: a host's claim reader sees each claim's web check (#1603)
+
+**Added:** `ViewedClaim.web` (`threetears.evals.kernel.host`, provisional), the claim's stored web check: `checked`,
+`skipped_cap` (nominated and not checked: past the cell's web budget, the cost cap or the deadline, or no stored check
+in a re-grade), `lost` (left by a failed web step, which a re-judge finishes) or `none`. A restatement reads its
+original's. It defaults to `none`, so a view a host builds itself still constructs.
+
+A host's share of confirmed claims can now leave out the claims the web never got to check, so an arm that states
+more specific claims, and so runs past `max_checked_per_cell` more often, stops reading worse for that alone. Such a
+reading is the host's own, over the host's own population. The engine's claim counts (`<c>_undetermined`, `<c>_true`)
+are over every asserted world claim, specific or not, so they share no denominator with a host share over the
+specific ones, and a count derived by dividing one by the other comes out too large.
+
+**Changed:** launch's synthetic world claim now reads `skipped_cap`, so a reader whose share over the claims checked
+has nothing to divide by fails at launch, by name, before any spend.
+
+**Consumer note:** declare the new reading as a derived measure and re-measure finished runs
+(`threetears.evals.run.remeasure_run`): a measure a run never recorded is read from each cell's stored grade, with no
+model call. A host whose existing reader comes to read `web` raises that measure's `definition_revision`.
+
+### evals: a claim criterion can send undoubted claims no case evidence cites to the web check (#1587)
+
+**Added**, opt-in. A world claim that no case evidence cites and that the judge did not doubt read `unverifiable`
+and was never searched, so a no-key arm stayed undecided on most of its true claims. A criterion's web budget can now
+opt in with `WebBudget.nominate = "uncited"` (the default, `"doubted"`, keeps today's behaviour):
+
+- The claims the judge doubts still take the budget first, spread across the cell's units as before. What is left of
+  `max_checked_per_cell` then goes to every other claim no case evidence cites, spread the same way. A claim that case
+  evidence cites, for or against, is never searched.
+- Before the web decides it, such a claim gets the second look a doubted one gets: if it names a key entity, it joins
+  the cell's re-ask, shown that entity's key facts. A key fact the re-ask cites decides it from the case before any
+  web page can, and the web never checks it. One the re-ask cites nothing for goes on to the web, as a doubted claim
+  does. In an arm with no key facts nothing changes.
+- Such a claim is graded by the web as a doubted one is (`true_ungrounded`, `contradicted` or `unverifiable`) and
+  stored with `GradedClaim.nominated_by = "criterion"` (`"judge"` still means the judge doubted it). Readings are
+  unchanged in formula and count it as any nominated claim: `web_checked`, `web_skipped` and `web_units` include it.
+  Their descriptions now say a claim is nominated by the judge's doubt or by the criterion's opt-in.
+- **Cost:** more searches and web calls per cell, up to the cap you already set. The cell's reserved worst case is the
+  same either way, since it was always `max_checked_per_cell` checks. In a keyed arm, the re-ask's one call per cell
+  is made in more cells, within the ceiling already reserved for it. Its items share the truth step's repair budget
+  (`max_items_per_cell`), so a cell with many failing re-ask items can lose the criterion where it did not before.
+- **Fingerprint:** an opted-in criterion grades under a new fingerprint, so its cells never pool with runs graded
+  before the switch. A criterion that does not opt in keeps its fingerprint, and its documents are byte for byte as
+  before. Re-grades over stored checks, repeats and a finished lost web step nominate as the first grade did.
+
+**For hosts:** schema core 15.39 and durable 17.22. A build before them keeps the new template field and refuses to
+launch the criterion by name. It also refuses, by name (`nominated_by`), a trace graded under `"uncited"`, so deploy
+this build everywhere before you opt in, and do not roll back past it once you have. Traces from criteria that do not
+opt in read under older builds as before. If you match `nominated_by` exhaustively, add `"criterion"`.
+
+### evals: a claim criterion says why its undetermined claims are undetermined (#1587)
+
+**Added:** five diagnostic readings that split `<c>_undetermined` by cause and add up to it, so a reader can tell how
+much of it more search would reach. Each asserted claim that reads `unverifiable` counts under the first cause that
+holds for it:
+
+- `<c>_undetermined_conflict`: case evidence both supports and contradicts it. No web check reaches it.
+- `<c>_undetermined_unsettled`: checked on the web, which did not settle it. More budget does not reach it.
+- `<c>_undetermined_skipped`: nominated and not checked (past the cell's budget, the cost cap or the deadline, or a
+  re-grade with no stored check to read). More budget, or a new live run, reaches it.
+- `<c>_undetermined_lost`: left undecided by a failed web step. A re-judge, which finishes the step, reaches it.
+- `<c>_undetermined_unsearched`: never sent to the web. Opting in with `WebBudget.nominate = "uncited"` reaches it.
+
+They are counts, as `<c>_undetermined` is, so they sum over cells. No call is made and nothing in a grade, a
+criterion's definition or its fingerprint moves. They read one new stored record, `ClaimTally.undetermined_causes`
+(core minor 15.40, optional), so a tally stored before it reads none of the five, never 0, until its cell's claims are
+counted again: a re-judge, a re-grade, or a re-measure that re-cuts the cell. A plain re-measure does not count them
+again. A host claim reader that answered one of the five names renames it.
+
+**Changed:** the `claims_web_skipped` caveat ("resume or rerun") counts a claim the judge doubted that the budget, the
+cost cap or the deadline skipped, and a claim the criterion nominated only where the cost cap, the criterion's hold or
+the deadline cut it (#1604, below). Under `nominate = "uncited"`, skipping the criterion's own nominations past the
+budget is the opt-in's designed reach, which a rerun skips again, so `<c>_undetermined_skipped` reports it and no
+caveat does. The tally counts those claims apart (`ClaimJudgeCounts.web_skipped_criterion`, same minor, in no
+reading).
+
+**Fixed:** a web step that failed stored every nominated claim it had not decided as `lost`, those past
+`max_checked_per_cell` included, which the budget would never have reached. Only the claims within the budget read
+`lost` now, and the rest `skipped_cap`, as a re-grade over stored checks already read them. A grade stored before this
+build may hold such claims as `lost`, and a re-judge that finishes its web step reads them `skipped_cap`.
+
+## v0.101.0 -- 2026-12-21
+
+### core: a BigQuery dataset as an L3
+
+**Added:** `threetears.core.backends.BigQueryL3Backend` (the `bigquery` extra), opened by
+`l3_store("bigquery://<project>/<dataset>[?location=<location>]")`: the tables of one BigQuery dataset behind the
+durable-store seams, held to the contract suite the Postgres and SQLite stores keep. It creates a registered table
+or checks the stored one (a nullable or defaulted column is added; any other difference raises
+`BigQueryStoreFormatError`), enforces the primary key, unique constraints, unique indexes and declared `NOT NULL`
+itself, raises the `asyncpg` exceptions Postgres raises, runs a caller's transaction as a BigQuery session, and
+rewrites raw statements written for Postgres. Every statement is a job of seconds and a table has one writer at a
+time (docs/adoption/core-bigquery.md).
+
+**Consumers:** nothing to change. A host whose durable data is in BigQuery installs `3tears[bigquery]` and
+names the dataset in its L3 URL.
+
+### core: a store reads and deletes the rows a filter names, and reads the rows nearest a vector
+
+**Added:** `threetears.core.backends.row_filter.RowFilter` (and `Membership`): the rows of one table that meet
+every condition given (a value held, one of several, none of several, not null, a pattern, an age, a membership in
+another table). Three optional store contracts take it, and none takes SQL:
+`FilteredReadingStore.fetch_where` (paged in key order, or the newest by a column),
+`FilterDeletingStore.delete_where` (one filter or several, in one transaction; a filter with no condition is
+refused) and `NearestReadingStore.fetch_nearest` (the rows nearest a vector by cosine or euclidean distance, each
+with its distance; refused unless the filter pins a column and the table declares a vector index of the column).
+The Postgres, SQLite and BigQuery stores keep the first two and Postgres and BigQuery the third, each held to one
+contract suite (`packages/core/tests/filtered_contract.py`). The no-whole-reads gate passes one new reviewed
+shape: the Postgres store's nearest read, after the check that refuses an unpinned filter and an undeclared index
+(docs/adoption/core-sqlite.md#rows-by-a-filter).
+
+**Consumers:** nothing to change. A host that wrote SQL for such a read or delete can name the rows in a
+`RowFilter` instead and run on any of the three stores. The keyed helpers stay Postgres only.
+
+### core: a calendar date and a float are column types
+
+**Added:** `DATE_TYPE` and `FLOAT_TYPE` in `threetears.core.collections.schema_backed`. A `date` column holds a
+`datetime.date`: Postgres `date`, BigQuery `DATE`, ISO text in the SQLite store. It is written from a `date` or its
+ISO text; an instant is refused, because the day it falls on depends on a zone the column does not hold. It may be
+a key and a filter operand. A `float` column holds a `float`: Postgres `double precision`, BigQuery `FLOAT64`,
+SQLite `REAL`. It is written from a `float`, an `int` or a `Decimal` and reads back a `float`; a value that is no finite
+number (`nan`, `inf`) is refused with `ValueError`, since the stores disagree on them. A float is a value
+column only: a filter, an array of keys and a restore bucket each refuse it, since a float compares inexactly and
+differently on each store. A stamped table keyed by a date is refused as before. The shared store contract and the
+filter contract write, read and filter both on Postgres, YugabyteDB, SQLite and BigQuery
+(docs/adoption/core-sqlite.md#limits).
+
+**Consumers:** nothing to change. A table that kept a date as text or an instant, or a float as a `NUMERIC`, may
+declare the column as what it is; the stored column's type has to match (a migration on Postgres).
+
+### core: a list of strings is a column type
+
+**Added:** `STRING_LIST_TYPE` in `threetears.core.collections.schema_backed`. A `string_list` column holds a
+`list` of `str` in the order written: Postgres `text[]`, BigQuery `ARRAY<STRING>`, the JSON text of the list in
+the SQLite store. It is written from a list or a tuple of strings; a bare string is refused with `TypeError` (it
+would be stored as its characters), and so is a member that is no string. A row with no list reads back `[]` on
+every store and tier, because BigQuery stores no null array and the empty list is the one answer all of them can
+give. It is a value column only: a filter, an array of keys and a restore bucket each refuse it, and a read of
+the rail as Arrow has no type for it (read it with `fetch`). The shared store contract writes and reads it on
+Postgres, YugabyteDB, SQLite and BigQuery.
+
+**Consumers:** nothing to change. A table that kept a list of strings as `jsonb` may declare the column as what
+it is; the stored column's type has to match (a migration on Postgres), and its readers get `[]` where they got
+`None`.
+
 ### evals: an estimate plans and prices under the launch's spend mode, and says what the kind disclosed
 
 **Fixed** (#1618). A kind planning or pricing an estimate's arms read `launch_group.spend_mode` as `apparatus`
@@ -12672,6 +13007,8 @@ failed at its browser install in about 30 seconds. The `unit` job in `ci.yml` an
 `ubuntu-24.04`. Every other job stays on `ubuntu-latest`. Hosts need do nothing.
 
 ## v0.95.0 -- 2026-11-29
+
+- evals, for hosts: a quick-path eval judged by a `Judge` with `examples` grades each example in its run, calls a recording made before this release lacks. On this release record the file again (`RECORD=1`); a later one with `RECORD=missing` records only the missing calls (#1227).
 
 - epoch: `RowFollower(key_reads=...)` hands a composite-key table's row read its WHOLE primary key (`tuple(message.ids)`, in the key's declared order), so a cache keyed by `(customer_id, id)` applies one row by its full key instead of re-reading its tenant; `reads` keep getting the key's first column, and a table takes one of the two.
 

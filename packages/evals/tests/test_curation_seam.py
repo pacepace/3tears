@@ -254,7 +254,7 @@ def test_delete_insight_loads_its_own_target_and_raises_when_absent() -> None:
 
 def test_detaching_an_unattached_run_is_refused_before_any_write() -> None:
     storage = _storage_double()
-    storage.load_campaign.return_value = make_aspect_campaign(run_ids=["r1"])
+    storage.load_campaign_with_etag.return_value = (make_aspect_campaign(run_ids=["r1"]), "etag-1")
 
     with pytest.raises(ValidationFailedError):
         campaigns.remove_runs_from_campaign(storage, "camp-1", SCOPE, ["r1", "never-attached"])
@@ -275,21 +275,21 @@ def test_detaching_the_run_a_control_was_declared_from_is_no_longer_refused() ->
     """
     campaign = _controlled(["ctl", "cell"], "a" * 64)
     storage = _storage_double()
-    storage.load_campaign.return_value = campaign
+    storage.load_campaign_with_etag.return_value = (campaign, "etag-1")
     storage.save_campaign.return_value = True
 
     detached = campaigns.remove_runs_from_campaign(storage, "camp-1", SCOPE, ["ctl"])
 
     assert detached.run_ids == ["cell"]
     assert detached.control == campaign.control, "detaching a run must not edit the declaration"
-    storage.save_campaign.assert_called_once_with(detached)
+    storage.save_campaign.assert_called_once_with(detached, if_match="etag-1")
 
 
 def test_detaching_a_run_leaves_the_declaration_untouched() -> None:
     """Membership and the declaration are two facts, and this path writes only the first."""
     campaign = _controlled(["ctl", "cell", "stray"], "b" * 64)
     storage = _storage_double()
-    storage.load_campaign.return_value = campaign
+    storage.load_campaign_with_etag.return_value = (campaign, "etag-1")
     storage.save_campaign.return_value = True
 
     detached = campaigns.remove_runs_from_campaign(storage, "camp-1", SCOPE, ["stray"])
@@ -314,6 +314,7 @@ def test_deleting_a_run_detaches_membership_and_leaves_the_declared_control_alon
     campaign = _controlled(["ctl", "cell"], "c" * 64, id="camp-1")
     storage = _storage_double()
     storage.list_campaigns.return_value = [campaign]
+    storage.load_campaign_with_etag.return_value = (campaign, "etag-1")
     storage.save_campaign.return_value = True
 
     removed = curation.delete_run(storage, _run("ctl"), SCOPE, confirm="ctl")

@@ -1031,7 +1031,7 @@ _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
     ),
     (
         "n_web_skipped",
-        "The web budget of {criterion} skipped claims in {who}: each reads unverifiable, never false, so its false "
+        "The web check of {criterion} left claims unchecked in {who}: each reads unverifiable, never false, so its false "
         "claims there may be undercounted.",
     ),
     (

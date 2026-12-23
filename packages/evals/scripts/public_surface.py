@@ -584,6 +584,9 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.kernel.host.ClaimRecutter",
         # The host's web search, which claims grading's web check sends its queries to.
         "threetears.evals.schema.WebSearch",
+        # The unit those searches are billed in: a host counting them selects a run's spend rows, and keys its declared
+        # rate, by this name and never by a copy of the word (#1617).
+        "threetears.evals.schema.QUERY_UNIT",
         # What EvalHost.web_search holds: the factory claim_recheck calls once per job for a fresh WebSearch, so a
         # host's port can read its hot-reloaded rate and settings per job. A host names it to type that field (#1553).
         "threetears.evals.kernel.host.WebSearchFactory",

@@ -1775,8 +1775,10 @@ def _refuse_unreadable_guardrail_margins(design: AspectDesign, template: EvalTem
 
 def _refuse_unread_measure_order(design: AspectDesign, template: EvalTemplate | None, profile: HostProfile) -> None:
     """Refuse a ``measure_order`` entry naming no measure the aspect's results can carry: the host's measures and the
-    engine's, the template's judged dimensions and its goal-state checks. A page's lead reads the first entry a
-    contrast tested, so an entry naming nothing would pass the lead to the next, or to the pass rate, without a word.
+    engine's, the template's judged dimensions, its goal-state checks, and the readings of its claim criteria and unit
+    dimensions (:func:`~threetears.evals.kernel.claims.readings.template_claim_readings`). A page's lead reads the
+    first entry a contrast tested, so an entry naming nothing would pass the lead to the next, or to the pass rate,
+    without a word.
 
     :raises DesignRefused: An entry names no such measure, naming it and every name the aspect declares.
     """
@@ -1784,13 +1786,14 @@ def _refuse_unread_measure_order(design: AspectDesign, template: EvalTemplate | 
         return
     rubric = [dim.name for dim in template.rubric] if template is not None else []
     checks = list(template.goal_state_checks) if template is not None else []
-    known = {*rubric, *checks}
+    claimed = list(template_claim_readings(template, profile.measures)) if template is not None else []
+    known = {*rubric, *checks, *claimed}
     if stray := [
         name
         for name in design.measure_order
         if name not in known and profile.measures.get(name) is None and name not in METRIC_DESCRIPTORS
     ]:
-        declared = sorted({*profile.measures.names, *rubric, *checks})
+        declared = sorted({*profile.measures.names, *rubric, *checks, *claimed})
         raise DesignRefused(
             f"measure_order names {', '.join(map(repr, stray))}, which no grader of this aspect reads, so the page's "
             "lead could not read it",
@@ -1813,6 +1816,9 @@ def _primary_reading_names(design: AspectDesign, template: EvalTemplate | None, 
     text, whose rate is on the quality axis; and, where the question asks about quality, a capability rubric dimension
     of the template, a reserved judged axis every run scores, and a claim reading of the template's claim criteria. A
     boundary dimension is a guardrail, held on its own and in no family.
+
+    A claim or unit reading with no better end (a diagnostic, a unit dimension's count of units, a derived reading
+    declaring no direction) is offered to no question: no family holds it, so deciding on it would decide nothing.
 
     :param design: The aspect's design; its ``merit_axes`` say which axes are asked about (None asks none, and offers
         nothing).
@@ -1845,8 +1851,9 @@ def _primary_reading_names(design: AspectDesign, template: EvalTemplate | None, 
     judged: list[str] = []
     if axis_in_question_scope(JUDGED_MERIT_AXIS, axes):
         rubric = [dim.name for dim in template.rubric if dim.axis == "capability"] if template is not None else []
-        claimed = list(template_claim_readings(template, profile.measures)) if template is not None else []
-        judged = sorted({*rubric, *RESERVED_DIM_IDS, *claimed})
+        claimed = template_claim_readings(template, profile.measures) if template is not None else {}
+        ranked = [name for name, descriptor in claimed.items() if descriptor.higher_is_better is not None]
+        judged = sorted({*rubric, *RESERVED_DIM_IDS, *ranked})
     return [PASS_RATE_READING, *measures, *checks, *judged]
 
 
@@ -1868,10 +1875,24 @@ def _refuse_unread_primary_readings(design: AspectDesign, template: EvalTemplate
     if stray := [name for name in design.primary_readings if name not in offered]:
         axes = design.merit_axes or []
         asked = f"on the axes the question asks about ({', '.join(axes)})" if axes else "on any merit axis"
+        claimed = template_claim_readings(template, profile.measures) if template is not None else {}
+        undirected = [
+            name
+            for name in stray
+            if (described := claimed.get(name) or profile.measures.get(name) or METRIC_DESCRIPTORS.get(name))
+            is not None
+            and described.higher_is_better is None
+        ]
+        why = (
+            f". {', '.join(map(repr, undirected))} declare{'s' if len(undirected) == 1 else ''} no better end, so no "
+            f"contrast on {'it' if len(undirected) == 1 else 'them'} could read improved or regressed"
+            if undirected
+            else ""
+        )
         raise DesignRefused(
             f"primary_readings names {', '.join(map(repr, stray))}, which is no reading this aspect's question could "
             f"decide on: a primary reading is the pass rate, or a reading with a better end {asked} that a result of "
-            "this aspect carries, never a guardrail",
+            f"this aspect carries, never a guardrail{why}",
             remedy=(
                 f"name readings this aspect offers: {', '.join(repr(name) for name in offered)}"
                 + (

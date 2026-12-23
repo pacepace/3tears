@@ -39,7 +39,6 @@ catalogue: none is exported from :mod:`threetears.evals.ops`.
 
 from __future__ import annotations
 
-import hashlib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -61,7 +60,7 @@ from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.claims.grading import claim_evidence_digest, criterion_fingerprint, criterion_steps
 from threetears.evals.kernel.claims.repeat import refuse_repeat_past_cap, repeat_ceiling, repeat_grade
-from threetears.evals.kernel.errors import ConflictError, EvalServiceError, NotFoundError, ValidationFailedError
+from threetears.evals.kernel.errors import EvalServiceError, NotFoundError, ValidationFailedError
 from threetears.evals.kernel.host.apparatus import ApparatusError
 from threetears.evals.kernel.host.eval_host import EvalHost, PersonOperation
 from threetears.evals.kernel.job_context import running_job
@@ -69,7 +68,8 @@ from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.out_of_run import AdmittedCall, OutOfRunBudget, PlannedCall
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.ops.host import OpsHost
-from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted, job_poll, start_job
+from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted
+from threetears.evals.ops.read_door import ReadDoor, named_runs, read_seed
 from threetears.evals.ops.runs import attested_person, campaign_read_runs
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
 from threetears.evals.schema.base import EvalBaseModel
@@ -127,12 +127,6 @@ SHEET_INSTRUCTIONS: Final = (
     "the evidence (and, where a question says so, your own search). Take the items in order, starting at next; a "
     "skip is an answer."
 )
-
-#: A change to a read, applied to it as stored.
-_Apply = Callable[[ClaimRead], ClaimRead]
-
-#: How often a write that lost its race to another answer is read again and applied again before it is refused.
-_WRITE_ATTEMPTS: Final = 3
 
 #: Every question a read asks by default where its grades read groundedness, in the order a read lists them.
 _DEFAULT_QUESTIONS: Final[tuple[ClaimQuestion, ...]] = ("true", "grounded", "is_claim")
@@ -292,37 +286,22 @@ class ClaimSheet(EvalBaseModel):
 # --- reading the store -----------------------------------------------------------------------------------------
 
 
-def _loaded(host: EvalHost, read_id: str, scope_id: str) -> tuple[ClaimRead, str]:
-    """The read and its etag.
-
-    :raises NotFoundError: No claim read with that id in the scope.
-    """
-    read, etag = host.storage.load_claim_read_with_etag(read_id, scope_id)
-    if read is None or etag is None:
-        raise NotFoundError("claim read", read_id, remedy=FIND_CLAIM_READ)
-    return read, etag
-
-
-def _refuse_closed(read: ClaimRead, what: str) -> None:
-    """:raises ConflictError: The read is closed."""
-    if read.closed_at is not None:
-        raise ConflictError(
-            f"claim read {read.id} was closed at {read.closed_at}, so it takes no {what}",
-            remedy="draw another read over the same claims (claim_read_create)",
-        )
-
-
 def _same_population(read: ClaimRead, other: ClaimRead) -> bool:
     return other.draw.population_digest == read.draw.population_digest
 
 
-def _earlier(reads: Sequence[ClaimRead], read: ClaimRead) -> int:
-    """How many of ``reads`` were drawn over ``read``'s population before it."""
-    return sum(
-        1
-        for other in reads
-        if other.id != read.id and _same_population(read, other) and other.created_at <= read.created_at
-    )
+#: How a claim read is stored, claimed and refused, by the steps it shares with a blind read's door.
+_DOOR: Final = ReadDoor[ClaimRead](
+    noun="claim read",
+    find=FIND_CLAIM_READ,
+    redraw="draw another read over the same claims (claim_read_create)",
+    load=lambda storage, read_id, scope_id: storage.load_claim_read_with_etag(read_id, scope_id),
+    save=lambda storage, read, etag: storage.save_claim_read(read, if_match=etag),
+    same_population=_same_population,
+    work="repeat",
+    job_field="repeat_job_id",
+    get="claim_read_get",
+)
 
 
 def _repeat_figures(read: ClaimRead) -> list[ClaimRepeatFigures]:
@@ -389,7 +368,7 @@ def _line(read: ClaimRead, every: Sequence[ClaimRead]) -> ClaimReadLine:
         strata=list(read.draw.strata),
         excluded={str(why): count for why, count in read.draw.excluded.items()},
         items=len(read.items),
-        earlier_reads=_earlier(every, read),
+        earlier_reads=_DOOR.earlier(every, read),
         raters=raters,
         closed_at=read.closed_at,
         closed_by=read.closed_by,
@@ -409,17 +388,6 @@ def _line_of(host: EvalHost, read: ClaimRead) -> ClaimReadLine:
 
 
 # --- the draw --------------------------------------------------------------------------------------------------
-
-
-def _runs(host: EvalHost, run_ids: Sequence[str], scope_id: str) -> list[EvalRun]:
-    """:raises NotFoundError: A run named is not stored."""
-    runs: list[EvalRun] = []
-    for run_id in dict.fromkeys(run_ids):
-        run = host.storage.load_eval_run(run_id, scope_id)
-        if run is None:
-            raise NotFoundError("run", run_id, remedy="runs_list names this scope's runs")
-        runs.append(run)
-    return runs
 
 
 def _graded(
@@ -496,10 +464,7 @@ def _fingerprint(cells: Sequence[GradedCell], criterion: str) -> str:
 def _seed(digest: str, stratify_by: ClaimStratifier, questions: Sequence[ClaimQuestion], earlier: int) -> int:
     """The seed of the next read over a population: its digest, its stratifier and questions, and how many reads were
     drawn over it before."""
-    asked = "|".join(questions)
-    return int(
-        hashlib.sha256(f"claim-read-seed|{digest}|{stratify_by}|{asked}|{earlier}".encode()).hexdigest()[:15], 16
-    )
+    return read_seed("claim-read-seed", digest, stratify_by, "|".join(questions), earlier=earlier)
 
 
 def claim_read_create(
@@ -567,7 +532,7 @@ def claim_read_create(
             raise NotFoundError("campaign", campaign_id, remedy=FIND_CAMPAIGN)
         aspect, run_ids = campaign_read_runs(campaign, aspect)
     assert run_ids is not None
-    arms, cells = _graded(host, _runs(host, run_ids, scope_id), scope_id, criterion)
+    arms, cells = _graded(host, named_runs(host, run_ids, scope_id), scope_id, criterion)
     if not cells:
         raise ValidationFailedError(
             f"no cell of the runs holds a stored grade under claim criterion {criterion!r}, so there is nothing to draw",
@@ -610,7 +575,7 @@ def claim_read_create(
             remedy="plan more items, ask fewer questions, or draw over runs graded under one definition",
         )
     stored = host.storage.query_claim_reads(scope_id)
-    earlier = sum(1 for other in stored if _same_population(probe, other))
+    earlier = _DOOR.drawn_over(stored, probe)
     read = draw(_seed(probe.draw.population_digest, stratify_by, questions, earlier))
     host.storage.save_claim_read(read, create_only=True)
     log.info(
@@ -638,7 +603,7 @@ def claim_read_sheet(host: EvalHost, read_id: str, scope_id: str, *, rater: str 
     :return: The sheet.
     :raises NotFoundError: No such read.
     """
-    read, _ = _loaded(host, read_id, scope_id)
+    read, _ = _DOOR.loaded(host, read_id, scope_id)
     answered = {answer.item for answer in read.answers if rater is not None and answer.rater == rater}
     return ClaimSheet(
         read_id=read.id,
@@ -678,24 +643,6 @@ def _verdicts(read: ClaimRead, answers: Mapping[str, str], reason: str) -> list[
             raise ValueError(f"question {question!r} is answered {label!r}; a claim read's answers are pass or fail")
         verdicts.append(ClaimVerdict(question=asked, score=int(word == "pass"), reason=reason))
     return verdicts
-
-
-def _rewrite(host: EvalHost, read_id: str, scope_id: str, apply: _Apply) -> ClaimRead:
-    """Read the read, apply ``apply`` and write it back conditionally, again on a lost race, a few times.
-
-    :raises ConflictError: Every attempt lost its race.
-    """
-    for attempt in range(_WRITE_ATTEMPTS):
-        read, etag = _loaded(host, read_id, scope_id)
-        changed = apply(read)
-        try:
-            host.storage.save_claim_read(changed, if_match=etag)
-        except ConflictError:
-            if attempt + 1 == _WRITE_ATTEMPTS:
-                raise
-            continue
-        return changed
-    raise AssertionError("unreachable: the last attempt returns or raises")
 
 
 def claim_read_answer(
@@ -743,7 +690,7 @@ def claim_read_answer(
     )
 
     def apply(read: ClaimRead) -> ClaimRead:
-        _refuse_closed(read, "answer")
+        _DOOR.refuse_closed(read, "answer")
         kept = [
             each
             for each in read.answers
@@ -767,7 +714,7 @@ def claim_read_answer(
             ) from unasked
         return read.model_copy(update={"answers": [*kept, answer]})
 
-    return _line_of(host, _rewrite(host, read_id, scope_id, apply))
+    return _line_of(host, _DOOR.rewrite(host, read_id, scope_id, apply))
 
 
 # --- close, and reading back -----------------------------------------------------------------------------------
@@ -791,7 +738,7 @@ def claim_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
     closed_at = utc_now_iso()
 
     def apply(read: ClaimRead) -> ClaimRead:
-        _refuse_closed(read, "second close")
+        _DOOR.refuse_closed(read, "second close")
         views = {item.view_digest for item in read.items}
         lenders = [
             other
@@ -806,7 +753,7 @@ def claim_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
         report = claim_read_report(calibration, read_at=closed_at, borrowed_from=[other.id for other in lenders])
         return read.model_copy(update={"closed_at": closed_at, "closed_by": closed_by, "report": report})
 
-    closed = _rewrite(host, read_id, scope_id, apply)
+    closed = _DOOR.rewrite(host, read_id, scope_id, apply)
     log.info(
         "eval.claim_read_close read=%s scope=%s by=%s unanswered=%d borrowed_from=%d",
         read_id,
@@ -827,7 +774,7 @@ def claim_read_get(host: EvalHost, read_id: str, scope_id: str) -> ClaimReadLine
     :return: Its line.
     :raises NotFoundError: No such read.
     """
-    read, _ = _loaded(host, read_id, scope_id)
+    read, _ = _DOOR.loaded(host, read_id, scope_id)
     return _line_of(host, read)
 
 
@@ -1034,7 +981,7 @@ def keep_repeats(host: EvalHost, read_id: str, scope_id: str, repeats: Sequence[
             )
         return read.model_copy(update={"repeats": [*read.repeats, *repeats]})
 
-    return _rewrite(host, read_id, scope_id, apply)
+    return _DOOR.rewrite(host, read_id, scope_id, apply)
 
 
 def _repeats_of(cell: _Cell, repeat_id: str, regraded: ClaimGrade | None, loss: str | None) -> list[ClaimItemRepeat]:
@@ -1083,15 +1030,8 @@ async def claim_read_repeat(
     :raises StorageError: The job's record could not be written; nothing started.
     """
     eval_host = host.eval_host
-    read, _ = await run_blocking(eval_host.blocking_executor, _loaded, eval_host, read_id, scope_id)
-    if (
-        read.repeat_job_id is not None
-        and not (await job_poll(host, f"{ACTION_JOB_PREFIX}{read.repeat_job_id}", scope_id)).done
-    ):
-        raise ConflictError(
-            f"claim read {read_id}'s repeat is running as job {ACTION_JOB_PREFIX}{read.repeat_job_id}",
-            remedy="poll it (job_poll) and ask again once it ends",
-        )
+    read, _ = await run_blocking(eval_host.blocking_executor, _DOOR.loaded, eval_host, read_id, scope_id)
+    await _DOOR.refuse_under_way(host, read)
     factory = eval_host.completion_clients("a claim read's repeat")
     plan = await run_blocking(
         eval_host.blocking_executor, _plan, eval_host, read, scope_id, judge_model, lambda m: factory("judge", m)
@@ -1183,33 +1123,9 @@ async def claim_read_repeat(
         discard=release,
     )
 
-    def claim(current: ClaimRead) -> ClaimRead:
-        if current.repeat_job_id != read.repeat_job_id:
-            raise ConflictError(
-                f"claim read {read_id}'s repeat was started by another call as this one was",
-                remedy="poll its job (claim_read_get names it) and ask again once it ends",
-            )
-        return current.model_copy(update={"repeat_job_id": work.record_id})
-
-    try:
-        await run_blocking(eval_host.blocking_executor, _rewrite, eval_host, read_id, scope_id, claim)
-    # prawduct:ok-broad-except — not handled: the admitted clients are released, and what refused is re-raised
-    except BaseException:
-        await release()
-        raise
-
-    def unclaim(current: ClaimRead) -> ClaimRead:
-        # The claim this call made, and no later one, goes back to the job before it.
-        if current.repeat_job_id != work.record_id:
-            return current
-        return current.model_copy(update={"repeat_job_id": read.repeat_job_id})
-
-    try:
-        return await start_job(host, AdmittedJob(work=work, kind="action", target_id=REPEAT_ACTION, label=label))
-    # prawduct:ok-broad-except — not handled: a job that did not start releases its claim, and what refused is re-raised
-    except BaseException:
-        await run_blocking(eval_host.blocking_executor, _rewrite, eval_host, read_id, scope_id, unclaim)
-        raise
+    return await _DOOR.start(
+        host, read, AdmittedJob(work=work, kind="action", target_id=REPEAT_ACTION, label=label), release
+    )
 
 
 __all__ = [

@@ -273,7 +273,7 @@ A page is done when all of these pass. `scripts/check.py` automates the first th
 
 1. It renders at every width `scripts/check.py` draws, in light and dark, with no console errors.
 2. `document.documentElement.scrollWidth` equals the viewport width at every width (nothing scrolls sideways).
-3. No two chart labels overlap, no label overlaps a marker or leaves its chart, and no drawn line strikes a label through: a vertical line stops short of a chart's head, a reference label, a group's heading and a bar's note, and a scatter's reference line stops short of a point's label (inspect the screenshots; `check.py` lists any element past the right edge and any label an axis or reference line crosses).
+3. No two chart labels overlap, no label overlaps a marker or leaves its chart, and no drawn line strikes a label through: a vertical line stops short of a chart's head, a reference label, a group's heading and a bar's note, and a scatter's reference line stops short of a point's label (inspect the screenshots `check.py --out DIR` draws; `check.py` lists any element past the right edge and any label an axis or reference line crosses).
 4. Every chart has a table view (Full results) and states its interval level.
 5. The explore part says where the answer flips (or that it can't, and where each reading flips); on a reference page its controls change the outcome text and the chart.
 6. The headline states the most important takeaway (§2 item 2), and it is true: it matches the comparison table and the first chart.

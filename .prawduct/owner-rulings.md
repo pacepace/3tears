@@ -5,6 +5,35 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-22 (one red test on `evals/main` until the shared certification).** The wave 0 review (rev-20261222T224009Z-b371facc)
+blocked on `test_stats_certificate.py::test_the_certificate_is_current`, red because wave 0 changes files that decide
+certified claims. Asked whether `evals/main` may carry that one failing test until Discodon's certified report branch
+merges, instead of certifying wave 0 alone and then again after that merge, the owner: "Yes 1 is fine". It covers this
+test only and ends when that certificate lands; any other red still stops a merge. The Critic's verify-resolutions pass
+on this work may run past this one red for the same reason (*this session's reading*, as on 2026-12-18).
+
+**2026-12-22 (#1235: a model reviewer's rating older builds cannot read).** Told that the fix for #1235 (a model
+reviewer's blind-read rating names its read and served model, and no later read replaces an earlier one's) stores ratings
+an older build refuses on their id and `source`, so a query that loads one fails there, and that a host must therefore
+upgrade everywhere before running another model review and cannot roll back past it, the owner was asked whether it may
+ship, with the upgrade order in the release notes and a direct warning to Discodon: "yes to all". A recorded exception to
+the additive-minor rule, as #1587's was on 2026-12-18. Existing ratings and people's ratings are untouched.
+
+**2026-12-22 (the eval backlog burn-down, all six waves planned).** Shown the program (`program-evals-burndown.md`) and the
+plan for waves 0 and 1 (`build-plan-evals-burndown-w1.md`), and asked three things, the owner: "Yes accepted now".
+(1) Start waves 0 and 1: merge them into `evals/main` once reviewed and once Discodon has answered, and close the 12
+issues with nothing to build (#1618 only after #1447 merges, #1134 only after Discodon's report branch does). (2) Two
+quick-path behaviours stay: the function under test does not receive a case's id, stratum or world (#1224), and the
+"your runner returns nothing" refusal keeps reading the function's source, the one exception to "declaration read,
+never source" (#1216). (3) The recommendations for waves 2 and 3 in the program's decision table are accepted now. Four
+were put to the owner in full: a paid report goes on after one read action breaks, logged and named on the report, and a
+second failure of the same action ends it (#1635); a cell may reserve less than its web step's worst case where the host
+states an expected size, its last claims going unchecked if it outgrows that (#1588); an out-of-run spend row may store
+its search count, an optional core field (#1616), which the 2026-12-21 "no stored units for written-over attempts"
+ruling does not cover; and the late-question gap is fixed with one optional stored field (#926), replacing the
+2026-10-23 choice to disclose it only. *Not asked, so not granted:* wave 5 (the structure work paused 2026-11-24 and the
+re-root), any paid run, and moving a claim fingerprint before Discodon says so.
+
 **2026-12-22 (the unit suite's retry goes back).** Asked whether to restore the retry in #1558 and #1447: "Yes retry
 back in both, after confirming it does not in fact hide flaky tests. I think the opposite is true: without the retry,
 nothing logs the fact failed once and passed the second time, because models or scripts will just retry themselves or
@@ -83,6 +112,54 @@ and randomness in production code, pinned per test). The bar is a family-wide st
 randomness and other ambient sources, not per-site patches. Phases 2 and 3 (the tests' own reads; turning on the
 `Test caching` switch) wait for a measured rerun. Phase 0 lands in `build-plan-test-cacheability.md` on
 `chore/test-cacheability`; phase 1, the family-wide standard, in `build-plan-ambient.md` on `feat/ambient`.
+
+**2026-12-13 (the nearest-vector read).** Shown that the nearest-vector reader this repo already has
+(`read_nearest`) refuses a read that pins no column, and asked whether the new store contract should (1) allow an
+unpinned read through a statement of the store's own or (2) require a pin and reuse `read_nearest`: "2". Shown then
+that the no-whole-reads gate names the Postgres store's `fetch_nearest`, because it passes a `read_nearest` call only
+where the table and the pinned columns are written at the call and a store method is handed them at run time, and
+asked whether to (1) teach the gate that one shape, the store method refusing at run time a filter that pins no
+column and a column whose table declares no vector index, or (2) drop the store contract and leave vector search to
+Postgres alone: "1". Landed in `threetears.enforcement.no_whole_reads.walker` (`_store_nearest`, its tests in
+`packages/enforcement/tests/no_whole_reads/test_walker_store_nearest.py`) and
+`threetears.core.backends.row_filter.nearest_checked`. Plan: `build-plan-filtered-store-contracts.md`.
+
+**2026-12-13 (later).** Replaces the part of the entry below that says the keyed helpers run on BigQuery. Shown that
+every keyed helper sends Postgres-only SQL, that none runs on the SQLite store either, and asked whether to (A) port
+the keyed helpers to BigQuery and SQLite now or (B) add only the shared optional contracts and leave the keyed helpers
+on Postgres, as they are for SQLite: "B". Asked after that for an issue saying the keyed helpers need support on the
+other L3s where it applies ("it might not be possible on git l3"): issue 1506. Plan:
+`build-plan-filtered-store-contracts.md`.
+
+**2026-12-13 (the v0.96.7 ledger tests).** Shown that three tests of the whole suite fail on this branch and on a
+clean checkout of develop alike, because the tag v0.96.7 has no section in `CHANGELOG.md` or
+`packages/evals/MIGRATIONS.toml` (`packages/evals/tests/test_api_surface.py`, two tests;
+`tests/enforcement/test_changelog_names_consumer_changes.py`, one), and asked whether this branch should add that
+section, the owner said: "0.97.0 is sitting on develop, that is what we'll be working with, so I don't know, we
+shouldn't be trying to do anything to 0.96.7". Asked then whether to hold the BigQuery store's review on those three
+or override the gate for them, the owner said: "override". So the BigQuery branch leaves the three as develop has
+them, and its review runs with `--force` for those three alone; any other failing test still blocks.
+
+**2026-12-13 (the v0.96.7 ledger tests, the filtered-store-contracts branch).** Shown that the review of the
+branch stacked on the BigQuery one is refused for the same three tests, failing for the same cause, and asked
+whether the same override holds for it, the owner said: "yes to the override." So that branch's review runs with
+`--force` for those three alone; any other failing test still blocks.
+
+**2026-12-17 (the v0.96.7 ledger tests, the date-and-float-column-types branch).** Shown that the review of the
+branch stacked on the filtered-store-contracts one blocks on the same three tests, run again that day and failing
+for the same cause on develop, and offered two ways out (1: an override for this branch, which changes no code;
+2: the maintainer adds the two missing 0.96.7 sections on develop), the owner said: "1." So that branch's review
+runs with `--force` for those three alone; any other failing test still blocks.
+
+**2026-12-13.** On BigQuery as a durable store, shown a store kept outside this repo that held the four basic
+operations and about fifteen methods no contract here names: "we have sqlite l3, postgres l3, git l3, this needs to
+add in like those, no half way done. SO do this all the way this time." Asked before that whether an application
+converted to 3tears keeps BigQuery as a full peer of Postgres (A) or drops it (B): "A". So BigQuery is built here as a
+supported L3 beside Postgres and SQLite: it passes the shared contract's schema tier and the collection tier unchanged,
+it carries no method outside this repo's contracts, and the keyed helpers run on it. Earlier the same day, on the
+operations that store has and this repo's contracts lack, becoming optional contracts every SQL store implements:
+"yes". Plan: `build-plan-bigquery-l3.md` (the store), then the keyed helpers and the added contracts on their own
+branches.
 
 **2026-12-03** (derived, not newly given). Whether 0.97.0 keeps a copy's read of the old whole-table record
 (`legacy_whole_record`), which #1395 left open when it kept develop's contract step. Derived from the owner's
@@ -1027,3 +1104,113 @@ easily be chance) explained once, with a short page one and folded caveats, and 
 test staying for automatic decisions. The owner: "Fantastic, please also be sure this kind of thinking and logic is in the instructions used for
 the report, so we don't just do a one time fix of this particular report", then "Yes this is a huge improvement / Yes to using luck figure".
 Built under `build-plan-evals-report-luck.md`. Not granted: merging into `evals/main`, `develop` or `main`, or a tag.
+**2026-12-18 (#1587: a new nominated_by value ships as a minor).** `GradedClaim.nominated_by` is a closed vocabulary, and
+the versioning rule makes a new member a major; a core major is a baseline reset that refuses and deletes every stored core
+document, Discodon's included. Asked whether `nominated_by="criterion"` (a claim a criterion opted in with
+`WebBudget.nominate = "uncited"` sent to the web check) ships as core minor 15.39, a bounded exception under which a 15.38
+build refuses, by name, only a trace graded under the opt-in, or as a core major, the owner: "Minor 15.39". The exception
+covers this value only; MIGRATIONS, the versioning ledger and the CHANGELOG say which read it is false for.
+
+**2026-12-18 (#1587: ask 1 before item 3).** Asked whether item 3 (an uncited claim the judge did not doubt is re-asked
+against its entity's key facts before the web decides it) is built before ask 1 (the undetermined share split by cause),
+the owner: "Yes" to keeping the order, ask 1 first. Item 3 bites only a keyed arm that opts in to `"uncited"`; Discodon's
+no-key arm is unblocked by ask 2, and its keyed arm stays on `"doubted"` until item 3 lands.
+
+**2026-12-18 (#1587's verify-resolutions review runs past the version checks).** Asked whether the verify-resolutions
+review of the final review's fixes (rev-20261218T130639Z-0fb6afd4) may run with `--force` while
+`test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads` fail, both
+failing on merge-base a70ca5345 too because the evals line has not taken develop's v0.98.0, the owner: "1 yes". It
+covers those two failures only (whole run 14:05Z, 74,741 passed); any other red still stops the commit, and the whole
+suite runs again at the PR.
+
+**2026-12-18 (#1587 Chunk 03 runs past the version checks).** Asked whether Chunk 03's review (final
+rev-20261218T150019Z-d080a328, blocking R-1 on the saved test evidence) and the Discodon tag `.31` after it may go ahead
+while `test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads` fail,
+both failing on the merge-base because the evals line has not taken develop's v0.98.0, the owner: "Yes those fails are
+normal... please continue". It covers those two failures only, until the evals line takes v0.98.0; any other red still
+stops the commit and the tag.
+
+**2026-12-18 (the report writer's paid check is a judgment call, not a file list).** Discodon asked 3tears-evals to
+declare the report writer's file set, so its Stage 5 would buy the paid analysis-gen check only when those files change
+between pins. The writer's static import closure is 493 of the 509 `.py` files in evals, and it also reads the analyst
+skill's `.md` files, so no narrower list is a fact. Asked whether the trigger should instead be a runbook step (the
+release agent reads the evals diff between pins and judges whether it changes what the writer sees or how it writes,
+records the call and a one-line reason in the release notes, and the check also runs on a fixed backstop schedule),
+the owner: "Yeah, I think that's right. Let's try it. The cost of being wrong is low." 3tears-evals declares no
+writer file set; the step and its backstop live in Discodon's runbook.
+
+**2026-12-18 (the report writer's paid check has no backstop).** Amends the ruling above. Told by Discodon that the
+check's ~20-30 recorded runs caught no writer regression (five failures: infrastructure, a flake, a harness API break),
+the owner confirmed to the Discodon session, which relayed it, that the paid analysis-gen check is a release-time
+judgment step with no scheduled backstop: "too much complexity for little benefit".
+
+**2026-12-18 (release velocity: four answers).** An audit of recent releases (develop-to-tag latency up from under half
+a day to 13-17 days; 8 of 11 release runs since 11-30 failed the pool unit gate on a tree byte-identical to a develop
+commit CI had passed; 9 of 30 sampled red CI runs were the API-growth gate between releases) put four questions. The
+owner:
+(1) At tag time, reuse a passing pool verdict for a commit with the identical tree (pool verdicts only, never the
+GitHub-shard fallback), and run only the checks a tag changes: "Yes". This amends the 11-30 release-gate design.
+(2) `test_the_workspace_declares_an_honest_version` stops failing PRs into develop between releases; it stays a hard
+gate in the version-bump PR and in `release.yml`, where a version is chosen, so API growth still cannot ship without a
+minor: "Yes". The 2026-10-19 ruling (the maintainer sets versions at release) stands.
+(3) Delegating merges of mechanical release PRs, or a fixed release cadence: "Leave these alone".
+(4) Landing the evals line (#1447) into develop in slices: "Slicing makes sense if there are parts we're confident are
+stable, and other parts still in flux". Slice only what is shown to be stable; what is still moving stays on evals/main.
+
+**2026-12-18 (#1522: the 22 engine claims re-certify when their code changes).** Since 12-01, 201 of the 223
+certificate claims gave identical counts on every run and 22 (the engine drain and cut claims) changed on every run,
+so #1522's exact-output fingerprint cannot cover those 22. Asked whether they (a) re-certify only when a file on the
+engine/drain path they exercise changes, or (b) certify once per family release, the owner: "a makes sense".
+
+**2026-12-18 (the back-merge PR without a release token).** A PR opened by a workflow with `GITHUB_TOKEN` runs no CI,
+and the Actions setting that lets a workflow open PRs could not be read. Asked whether the owner would create a scoped
+`RELEASE_PR_TOKEN` secret, the owner: "I can't do that, we need to work around for now". So `release.yml` checks that
+the tag and the GitHub Release exist and prints the next step; the releaser opens the `main` -> `develop` PR from
+their own checkout with `scripts/release-followup.sh <tag>`, so the PR is theirs and its CI runs.
+
+**2026-12-18 (slice 2 of the evals line lands without #1555).** The core and search fixes that exist only on evals/main
+go to develop the way #1558 does (one branch, a PR into develop, the same branch merged into evals/main). Asked whether
+#1555's fix (1.79x on its one run against a 2.0x bound) rides in it, the owner accepted the recommendation: land #1559,
+the #1509 keyset test and the #1463 held-cap tests now, and #1555 once it passes its bound.
+
+**2026-12-18 (#1603 rides #1597).** The owner: "build 1603 as part of the 1597 PR". The confirmed-share-of-checked
+claims ask (#1603) is Chunk 04 of `build-plan-evals-claims-nominate-1587.md`, on `evals/claims-nominate-1587`, with no
+PR of its own.
+
+**2026-12-20 (#1603: Chunk 04 goes to a tag under the 12-18 version-check ruling).** The owner to the Discodon
+session, relayed: "Great please work with @3tears to get it done", replying to the plan to build and tag #1603 so
+Discodon moves its pin; and to this session: "please help them". The 12-18 ruling on #1587 Chunk 03 covers
+`test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads` "until the
+evals line takes v0.98.0", and the line is still on 0.97.0. Chunk 04's verify-resolutions review
+(rev-20261218T223952Z-9404a1dd's fixes) therefore runs with `--force` past those two failures, and the Discodon tag `.32`
+follows. This is the session's reading of the two statements, not new owner words. Any other red still stops the commit
+and the tag.
+
+**2026-12-21 (.32 tagged past #1555).** The whole suite on the `.32` integration tree (1929a68a0, certificate d1bb5f0fe)
+had one red outside the 12-18 version-check ruling: #1555 (`test_rebuild_streams_speed_at_real_size`, 1.72x then 1.70x
+against its 2.0x margin, both on markpace-mbp). The `.31` to `.32` diff touches only evals, which that test does not run.
+#1549 failed once and passed when retaken. Asked whether `discodon-search-extract.32` may be tagged past #1555 on this
+tag only, the owner: "Yes please do". It covers that one red on this tag only.
+
+**2026-12-09 (test long poles).** Asked whether to `--force` the verify pass on review rev-20261209T082953Z-635adec1
+for perf/evals-test-long-poles, whose saved suite evidence holds 3 failures (the v0.96.7-sections tests, red on clean
+`evals/main` too, request 6ef36ece; they clear when the evals line takes develop after #1447), or wait for #1447. The
+owner said "Yes to recommendations": force the verify pass, then commit and push the review fixes. Not granted:
+merging any PR.
+
+**2026-12-23 (a tag is held to the deciding files).** Relayed by the Discodon session, which recorded it in its own
+rulings (0371f2442). The owner asked whether certification serves a real purpose. Discodon showed: claims failed only on
+2026-11-18 while being written; no committed certificate since has a failing claim; seeds are fixed, so a rerun over
+unchanged deciding files reproduces the same counts; yet the tag check refused a tag when any of the 542 files the
+certification imports differed. The owner: "Yes to all recs", to three recommendations: (1) Discodon certifies once for
+its report branch, after it merges this wave's evals/main; (2) the tag check (`scripts/check-stats-certificate.py`, the
+release workflow, the pre-push hook, docs/testing.md) reads the files that decide the numbers, as
+`test_stats_certificate.py` already does, not the whole closure; (3) Discodon adds certified claims for the luck figure.
+This amends the 2026-12-01 ruling that a tag is held to the whole closure. Only the four quoted words are the owner's;
+the rest is the sessions' wording. Found while building (2), and sent to Discodon for the owner: a rerun does not
+reproduce the counts of the cut and second-interrupt claims, where the clock decides which cells a cut strikes; and 48
+of 223 claims run through the runner, the engine and the stores, which no check now holds. Chunk 15 of
+`build-plan-evals-burndown-w1.md`.
+
+**2026-12-23 (run through evals/main).** The owner, stepping away: "Please run as far as you can, including merging to
+evals/main and updating the PR to develop, but do not merge to develop."

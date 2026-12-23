@@ -21,10 +21,11 @@ grade and its tally (``ground_loss``), and truth stands, so a tally recomputed f
 
 **The web check** runs last, for a criterion with a web budget, over the claims the truth step nominated
 (:class:`~threetears.evals.kernel.claims.web.WebChecker`), on the caller's search. A claim it did not check (past the
-cell's budget, refused by the cost cap, or cut by the cell's deadline) reads ``skipped_cap`` and ``unverifiable``. A
-web step that fails is its own loss (``web_loss``), as a ground step's is: the claims it left undecided read ``lost``
-and ``unverifiable``, and truth stands; so is a web step whose stored windows would outgrow the trace
-(:func:`within_the_trace`). A criterion with no web budget checks nothing, and a nominated claim reads
+cell's budget, refused by the cost cap, or cut by the cell's deadline) reads ``skipped_cap`` and ``unverifiable``, and
+stores which of the two it was (``GradedClaim.web_cut``): past the budget, or cut before it was reached. A
+web step that fails is its own loss (``web_loss``), as a ground step's is: the claims within the cell's budget it left
+undecided read ``lost`` and ``unverifiable`` (those past the budget ``skipped_cap``), and truth stands; so is a web
+step whose stored windows would outgrow the trace (:func:`within_the_trace`). A criterion with no web budget checks nothing, and a nominated claim reads
 ``unverifiable`` with no web state. A re-judge finishes a web step a stored grade lost, and only that step
 (:func:`finish_web_step`). A grade made again under today's claim definition from what its cell stored searches
 nothing: its web step reads the cell's stored checks (``stored_web``,
@@ -38,7 +39,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Final
+from typing import Final, Literal
 
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
 from threetears.evals.kernel.claims.cuts import counted_evidence
@@ -49,12 +50,13 @@ from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.claims.readings import claim_tally
 from threetears.evals.kernel.claims.verification import (
     ClaimVerifier,
+    Nominator,
     Verification,
     WebGraded,
     graded_claims,
+    nominations,
     redecided_claims,
     text_sha256,
-    truth_verdict,
 )
 from threetears.evals.kernel.claims.web import (
     QUERY_UNIT,
@@ -143,6 +145,7 @@ def criterion_steps(
         repairs=criterion.repairs,
         grounded_in=criterion.grounded_in,
         guidance=criterion.guidance,
+        nominate="doubted" if criterion.web is None else criterion.web.nominate,
         sink=sink,
     )
     return extractor, verifier
@@ -548,7 +551,8 @@ async def grade_criterion(
         the grade and tally its truth step leaves, its ground step lost to the deadline (``ground_loss``
         ``deadline``), since the ground step's length grows with what the arm fetched; and before a web step starts,
         the grade and tally the verify step leaves, every nominated claim unchecked (``skipped_cap``). In both, every
-        claim the criterion would check on the web reads ``skipped_cap``. Not told when that grade would not fit the
+        claim the criterion would check on the web reads ``skipped_cap``, those within the cell's web budget cut
+        (:meth:`~threetears.evals.kernel.claims.web.WebChecker.unreached`). Not told when that grade would not fit the
         trace.
     :param search: The host's search, billed and bounded by the caller; required for a criterion with a web budget
         that nominates a claim. A grade that checked a claim on a result a recording served is marked
@@ -590,21 +594,19 @@ async def grade_criterion(
     claims = extraction.claims
     fingerprint = criterion_fingerprint(criterion, extractor, verifier)
 
-    def nominated(verification: Verification) -> list[int]:
-        """The claims the truth step nominated for the web check, each one that restates nothing, in claim order."""
+    nominate: Literal["doubted", "uncited"] = "doubted" if criterion.web is None else criterion.web.nominate
+
+    def nominated(verification: Verification) -> dict[int, Nominator]:
+        """The claims the truth step nominated for the web check, each one that restates nothing, in claim order, with
+        who nominated it."""
         if checker is None:
-            return []
-        return [
-            position
-            for position, (claim, finding) in enumerate(zip(claims, verification.findings, strict=True))
-            if finding is not None
-            and claim.restates is None
-            and truth_verdict(finding.truth_citations, suspect=finding.suspect).nominated_by is not None
-        ]
+            return {}
+        return nominations(claims, verification, nominate=nominate)
 
     def unchecked(verification: Verification) -> WebCheck:
         """The web step as a cell keeps it when it never ran: every nominated claim unchecked."""
-        return WebCheck(calls=(), records=(), outcomes=dict.fromkeys(nominated(verification), WebGraded("skipped_cap")))
+        outcomes = {} if checker is None else checker.unreached(claims, nominated(verification))
+        return WebCheck(calls=(), records=(), outcomes=outcomes)
 
     def kept(verification: Verification, web: WebCheck) -> GradedCriterion:
         def built(
@@ -618,7 +620,7 @@ async def grade_criterion(
                 documents=verification.documents,
                 segment_sha256=tuple(text_sha256(segment.text) for segment in evidence.segments),
                 documents_truncated=verification.documents_truncated,
-                claims=graded_claims(claims, verification, calls_before=len(calls), web=outcomes),
+                claims=graded_claims(claims, verification, calls_before=len(calls), web=outcomes, nominate=nominate),
                 dropped=extraction.dropped,
                 web=records,
                 ground_loss=verification.ground_loss,
@@ -669,8 +671,8 @@ async def grade_criterion(
         return kept(verification, web)
     if search is None:
         raise ValueError(
-            f"claim criterion {criterion.name!r} declares a web budget and nominated claims {to_check}, and no web "
-            "search was given to check them"
+            f"claim criterion {criterion.name!r} declares a web budget and nominated claims {sorted(to_check)}, and no "
+            "web search was given to check them"
         )
     fallback(verification)
     web = await checker.check(
@@ -845,7 +847,12 @@ async def finish_web_step(
         )
     fields = set(ExtractedClaim.model_fields)
     claims = tuple(ExtractedClaim.model_validate(claim.model_dump(include=fields)) for claim in grade.claims)
-    lost = [position for position, claim in enumerate(grade.claims) if claim.web == "lost" and claim.restates is None]
+    # The judge's lost nominations go on first, then the criterion's, as the step that lost them ordered them.
+    lost: dict[int, Nominator] = {
+        position: claim.nominated_by
+        for position, claim in enumerate(grade.claims)
+        if claim.web == "lost" and claim.restates is None and claim.nominated_by is not None
+    }
     web = await checker.check(
         claims,
         lost,
@@ -864,7 +871,7 @@ async def finish_web_step(
             **{
                 **stored,
                 "calls": (*grade.calls, *web.calls),
-                "claims": redecided_claims(grade.claims, outcomes),
+                "claims": redecided_claims(grade.claims, outcomes, nominate=checker.budget.nominate),
                 "web": records,
                 "web_loss": loss,
                 "web_replayed": grade.web_replayed or (web.replayed and len(records) > len(grade.web)),

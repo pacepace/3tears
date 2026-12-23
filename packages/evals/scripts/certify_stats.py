@@ -12,11 +12,16 @@ shard's counts back from the metrics it records under this run's key. Nothing ru
 the certificate (every claim, its count, its Clopper-Pearson bounds, its seeds and the digest of every file it
 imported) and exits 1 if any claim does not clear its target. Commit the certificate it writes.
 
+It certifies only what every shard showed of the code that was sent, and otherwise writes nothing and exits 2. A shard
+that errors or times out may pass on a second try; one that fails has broken a claim, and passing on a second try does
+not mend it. The files are digested before they are sent, and none may have changed by the time the request is accepted
+or when the run ends, so leave the tree as it is until it does.
+
 It never hangs silently. It prints, as it goes, its start, the pool request's id once testament accepts it, the
 request's progress every minute, the metrics it reads back and the end of each phase. A ``testament run`` past
-:data:`RUN_TIMEOUT_S` or a ``testament metrics`` past :data:`METRICS_TIMEOUT_S` is stopped and fails the run, naming
+``--run-hours`` (:data:`RUN_TIMEOUT_S` unless given) or a ``testament metrics`` past :data:`METRICS_TIMEOUT_S` is stopped and fails the run, naming
 which and how long it ran. A request the pool holds queued behind others' work counts as alive up to the run's limit,
-:data:`RUN_TIMEOUT_S`, which stops it like any other run. The run stalls, writing every thread's stack, naming the phase
+which stops it like any other run, so give a busy pool more hours. The run stalls, writing every thread's stack, naming the phase
 and why, and exiting 3, when the coordinator stops answering for ``--stall-minutes``, when the request leaves the
 coordinator with no verdict for as long, when the request has batches running and none finishes for
 :data:`STUCK_MINUTES`, or, anywhere else, when nothing moves for ``--stall-minutes``. ``kill -USR1 <pid>`` writes every
@@ -118,6 +123,9 @@ SHARD_TIMEOUT_S = 1500.0
 
 #: How often the command says where the pool's request stands while it waits.
 PROGRESS_EVERY_S = 60.0
+
+#: How often to look whether testament has accepted the request, so an edit made while the tree shipped is found then.
+_ACCEPTED_EVERY_S = 0.5
 
 #: How long to wait for the pool's metrics once its request has passed, and how often to ask again meanwhile.
 _METRICS_WAIT_S, _METRICS_EVERY_S = 600, 15
@@ -346,7 +354,7 @@ def _status(testament: Sequence[str], request: str) -> Standing:
 
 class Liveness:
     """Whether the pool's request is alive, from one :class:`Standing` after another. A request the coordinator lists
-    is alive, queued or running, up to the run's limit (:data:`RUN_TIMEOUT_S`) while others' work keeps it waiting. It
+    is alive, queued or running, up to the run's limit (``--run-hours``) while others' work keeps it waiting. It
     is stalled only when the coordinator stops answering for ``stall_s``, when the request is gone from it for
     ``stall_s`` with no verdict, or when it has batches running and none finishes for ``stuck_s``."""
 
@@ -399,13 +407,15 @@ def _run_streaming(
     testament: Sequence[str],
     watchdog: Watchdog,
     out: Out,
+    shipped: Callable[[], None],
     timeout_s: float,
     every_s: float,
     stuck_s: float,
 ) -> tuple[int, str, str, str]:
     """Run ``testament run``: echo each line it says on stderr as it says it, the request's id the moment it is
     accepted, and where the request stands every ``every_s``. Returns the exit code, stdout, stderr and the request's
-    id ("" if none was accepted). Past ``timeout_s`` it stops the run and raises :class:`CommandTimeout`."""
+    id ("" if none was accepted). ``shipped`` is called once the request is accepted, when the tree has gone; what it
+    raises stops the run. Past ``timeout_s`` it stops the run and raises :class:`CommandTimeout`."""
     started = time.monotonic()
     process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     withdraw = watchdog.on_stall(_kill(process))
@@ -434,18 +444,27 @@ def _run_streaming(
         reader.start()
     watchdog.waiting_on("testament to accept the request")
     liveness: Liveness | None = None
+    gone, spoke = False, started
     try:
         while True:
-            ran = time.monotonic() - started
+            now = time.monotonic()
+            ran = now - started
             if ran >= timeout_s:
                 process.kill()
                 process.wait()
                 raise CommandTimeout("testament run", ran, timeout_s)
+            due = max(spoke + every_s - now, 0.0)
             try:
-                process.wait(timeout=min(every_s, timeout_s - ran))
+                process.wait(timeout=min(due if gone else min(due, _ACCEPTED_EVERY_S), timeout_s - ran))
                 break
             except subprocess.TimeoutExpired:
                 pass
+            if request and not gone:
+                gone = True
+                shipped()
+            if time.monotonic() - spoke < every_s:
+                continue
+            spoke = time.monotonic()
             if not request:
                 out.say(f"pool: {time.monotonic() - started:.0f}s; waiting for testament to accept the request")
                 continue
@@ -470,11 +489,37 @@ def _run_streaming(
     return process.returncode, "".join(said), "".join(heard), request[0] if request else ""
 
 
+#: The last line pytest gives a test that ran out of time: pytest-timeout's own, or a ``TimeoutError`` nobody caught.
+_TIMED_OUT = re.compile(r"Failed: Timeout \(>[\d.]+s\) from pytest-timeout\.|(?:\w+\.)*TimeoutError(?::|$)")
+
+#: The line of pytest's that says an assertion failed.
+_ASSERTED = re.compile(r"assert\b|(?:\w+\.)*AssertionError\b")
+
+
+def broke_a_claim(outcome: object, message: str) -> bool:
+    """Whether a shard's attempt that ended ``outcome``, saying ``message``, broke what it holds: it ``failed`` other
+    than by running out of time. An attempt that errored (its runner, its container, its fixtures) says nothing of the
+    claim. A failure that does not say what it was is read as one."""
+    if outcome == "error":
+        return False
+    errors = [line[1:].strip() for line in message.splitlines() if re.match(r"E\s", line)]
+    timed_out = bool(errors) and _TIMED_OUT.match(errors[-1]) is not None
+    return not timed_out or any(_ASSERTED.match(line) for line in errors)
+
+
+def first_attempt(item: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The first attempt of a shard that passed on its retry, as testament's report keeps it: under ``flaky``, or under
+    ``memory_kill`` where its container's memory cap killed it. ``None`` for a shard tried once."""
+    found = item.get("flaky") or item.get("memory_kill")
+    return found if isinstance(found, dict) else None
+
+
 def pool(
     key: str,
     watchdog: Watchdog,
     out: Out,
     *,
+    shipped: Callable[[], None],
     testament: Sequence[str] = TESTAMENT,
     timeout_s: float = RUN_TIMEOUT_S,
     every_s: float = PROGRESS_EVERY_S,
@@ -482,10 +527,10 @@ def pool(
     retry_after_s: float = 60.0,
 ) -> tuple[dict[str, dict[str, int]], str]:
     """Run every shard on the pool as one request and read each one's counts back. Returns them by shard id, and the
-    request's id."""
-    # A shard that errors or fails is retried once, alone, on another runner: every shard is a seeded, deterministic
-    # count, so a retry reproduces it exactly and a real break fails again, while a runner too loaded to answer within
-    # its stall bound no longer costs the whole certification.
+    request's id. ``shipped`` is called each time the pool accepts the request (:func:`_run_streaming`)."""
+    # testament tries again, once and alone, every shard that did not pass, so a runner too loaded to answer in time
+    # does not cost the whole certification. It cannot be asked to spare the shards that failed, whose claim is broken
+    # (a race that broke it once need not break it again), so their retry is refused below.
     command = [
         *testament, "run", "--no-fallback", "--no-cache", "--retry-failed", "--suite", "simulation", "--json=summary",
         "--", SHARD_FILE, "-q",
@@ -497,11 +542,12 @@ def pool(
                 testament=testament,
                 watchdog=watchdog,
                 out=out,
+                shipped=shipped,
                 timeout_s=timeout_s,
                 every_s=every_s,
                 stuck_s=stuck_s,
             )
-            if not any(word in stdout + stderr for word in _DROPPED) or attempt == 4:
+            if not any(word in stdout + stderr for word in _DROPPED) or attempt == 4 or _failed_in(stdout):
                 break
             out.say(
                 f"pool: the connection dropped (attempt {attempt}, exit {code}: {why(stdout, stderr)}); trying again "
@@ -520,15 +566,36 @@ def pool(
             raise CertificationFailed(
                 f"pool: the shards did not all pass (exit {code}: {why(stdout, stderr)}):\n" + "\n".join(lines)
             )
+        retried = [(item, first) for item in report.get("items", []) if (first := first_attempt(item)) is not None]
+        broken = [
+            f"  {item.get('id')} on {first.get('runner')}: {str(first.get('message', ''))[-2000:]}"
+            for item, first in retried
+            if broke_a_claim(first.get("first_outcome"), str(first.get("message", "")))
+        ]
+        if broken:
+            raise CertificationFailed(
+                "pool: these shards failed, and passed only when tried again, which certifies nothing: a race that "
+                "breaks a claim once need not break it again. Fix what each failure says, then certify again:\n"
+                + "\n".join(broken)
+            )
         request = str(envelope.get("request_id", "")) or request
         out.say(f"pool: request {request} passed")
-        for item in report.get("items", []):
-            if isinstance(item.get("flaky"), dict):
-                # Passed on its retry: named, so a shard that keeps needing one is seen, never read as a clean pass.
-                out.say(f"pool: {item.get('id')} passed on its retry")
+        for item, first in retried:
+            # Named, so a shard that keeps needing a retry is seen, never read as a clean pass.
+            out.say(f"pool: {item.get('id')} passed on its retry, after {first.get('first_outcome')} on its first try")
     with watchdog.phase("metrics read-back"):
         counts = counts_of(key, watchdog, out, testament=testament)
     return counts, request
+
+
+def _failed_in(stdout: str) -> bool:
+    """Whether the envelope testament printed holds a shard that broke its claim (:func:`broke_a_claim`)."""
+    try:
+        envelope = json.loads(stdout)
+    except json.JSONDecodeError:
+        return False
+    items = (envelope.get("report") or {}).get("items") or []
+    return any(item.get("outcome") == "failed" and broke_a_claim("failed", item.get("message") or "") for item in items)
 
 
 def why(stdout: str, stderr: str) -> str:
@@ -715,6 +782,16 @@ def here(
     return results
 
 
+def require_unmoved(sent: Mapping[str, str], when: str) -> None:
+    """Refuse the run if any file of the closure is no longer what ``sent`` says was sent."""
+    moved = cert.moved_files(sent, cert.current_files())
+    if moved:
+        raise CertificationFailed(
+            f"the code changed while the certification ran ({when}), so its counts are not of the code here; certify "
+            f"again, and leave the tree as it is until it ends: {', '.join(moved)}"
+        )
+
+
 def _stop_on(signum: int, _frame: FrameType | None) -> None:
     raise Stopped(signum)
 
@@ -738,6 +815,12 @@ def main(
         type=float,
         default=STALL_MINUTES,
         help="stall when the coordinator stops answering, or nothing moves, for this long",
+    )
+    parser.add_argument(
+        "--run-hours",
+        type=float,
+        default=RUN_TIMEOUT_S / 3600,
+        help="stop the pool request after this long, time spent queueing included; raise it on a busy pool",
     )
     parser.add_argument("--shard", help="run one shard here and print its counts (what each --local worker runs)")
     options = parser.parse_args(argv)
@@ -763,11 +846,22 @@ def main(
             out.say(f"certify: replacing the key file an earlier run left behind ({key_file.read_text().strip()})")
         key_file.write_text(key + "\n")
         out.say(f"certify: this run's key is {key}")
+        with watchdog.phase("sources"):
+            sent = cert.current_files()
         if options.local:
             results = here(cert.SHARDS, options.workers, watchdog, out, worker=worker)
             about["pool_request"] = None
         else:
-            results, about["pool_request"] = pool(key, watchdog, out, testament=testament, **(pool_options or {}))
+            results, about["pool_request"] = pool(
+                key,
+                watchdog,
+                out,
+                shipped=lambda: require_unmoved(sent, "while the tree was sent"),
+                testament=testament,
+                **{"timeout_s": options.run_hours * 3600, **(pool_options or {})},
+            )
+        with watchdog.phase("sources again"):
+            require_unmoved(sent, "since the tree was sent")
     except CertificationFailed as error:
         out.say(f"certification failed after {time.monotonic() - started:.0f}s: {error}")
         return FAILED
@@ -784,7 +878,7 @@ def main(
             signal.signal(sig, previous)
         faulthandler.unregister(signal.SIGUSR1)
     about["wall_s"] = round(time.monotonic() - started)
-    document = cert.certificate(results, **about)
+    document = cert.certificate(results, files=sent, **about)
     cert.write(document, options.out)
     failing = [claim for claim in document["claims"] if not claim["holds"]]
     for claim in document["claims"]:

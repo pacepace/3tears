@@ -60,6 +60,7 @@ from threetears.evals.kernel.run_pages import iter_stored_results
 from threetears.evals.schema.logs import get_logger
 from threetears.evals.schema.web_search import WebSearch
 from threetears.evals.kernel.scoring import boundary_dim_names
+from threetears.evals.kernel.template_content import template_edited_since
 from threetears.evals.schema.models import (
     CLAIM_PENDING,
     CLAIM_TRACE_BYTES,
@@ -1204,9 +1205,9 @@ def judged_template(storage: JudgeInputStore, run: EvalRun, scope_id: str) -> Ev
     :param run: The run.
     :param scope_id: The partition it lives in.
     :return: The template.
-    :raises ValidationFailedError: The run names no template; the template was edited after the run was
-        created, so its intent is not the one the run was judged against; or its rubric names one
-        dim twice.
+    :raises ValidationFailedError: The run names no template; the template was edited since the run launched
+        (:func:`~threetears.evals.kernel.template_content.template_edited_since`), so its intent is not the one the
+        run was judged against; or its rubric names one dim twice.
     :raises NotFoundError: The template does not load.
     """
     if run.template_id is None:
@@ -1217,12 +1218,18 @@ def judged_template(storage: JudgeInputStore, run: EvalRun, scope_id: str) -> Ev
     template = storage.load_template(run.template_id, scope_id)
     if template is None:
         raise NotFoundError("template", run.template_id, remedy=FIND_TEMPLATE)
-    # Templates are edited in place, and the judge reads the template's intent (and a config-less
-    # dim's own text): an edit after launch would change the question.
-    if template.updated_at > run.created_at:
+    # The judge reads the template's intent (and a config-less dim's own text), so an edit since the launch would
+    # change the question.
+    if template_edited_since(template, run):
+        # A run that froze what its template measures was compared with it, so the stamp says nothing the reader can use:
+        # an archive or a reset by an older build moves it too.
+        edited = (
+            f"was edited at {template.updated_at}, after run '{run.id}' launched at {run.created_at}"
+            if run.template_digest is None
+            else f"was edited in what run '{run.id}' measured since the run launched at {run.created_at}"
+        )
         raise ValidationFailedError(
-            f"template '{template.id}' was edited at {template.updated_at}, after run '{run.id}' launched at "
-            f"{run.created_at}, so the judge would read an intent the run was not judged against",
+            f"template '{template.id}' {edited}, so the judge would read an intent the run was not judged against",
             remedy=RELAUNCH_TO_REJUDGE,
         )
     # Scores, configs and errors are keyed by dim NAME everywhere a result stores them, so a

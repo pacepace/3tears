@@ -78,6 +78,7 @@ from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.remedies import FIND_JOB, FIND_RUN
 from threetears.evals.kernel.run_pages import RUN_RESULTS_PAGE, iter_run_results
 from threetears.evals.kernel.storage import EvalStorage
+from threetears.evals.kernel.template_content import template_edited_since
 from threetears.evals.run.budget import EvalRunCostCap
 from threetears.evals.run.job_work import start_job_work
 from threetears.evals.run.launch import LaunchGroup, LaunchHost, admit_group, admit_resumed_run
@@ -94,6 +95,8 @@ from threetears.evals.schema.models import (
     EvalTemplate,
     EvalTestCase,
     RunLifetime,
+    ScheduleStamp,
+    SpendMode,
     ended_lifetimes,
     run_ending_reason,
 )
@@ -194,6 +197,7 @@ _UNPINNED_FIELDS: frozenset[str] = frozenset(
         # How the run stands and ended, which a take-up reopens, and its curation.
         "status",
         "completeness",
+        "results_priced",
         "progress",
         "cancellation_reason",
         "budget_stop_reason",
@@ -430,7 +434,7 @@ def _resume_drift(stored: EvalRun, fresh: EvalRun, template: EvalTemplate, profi
             "variation axes, required tools, universal flag or another field a run measures; its name and "
             "description are not)"
         )
-    elif stored.template_digest is None and _edited_since(template, stored):
+    elif stored.template_digest is None and template_edited_since(template, stored):
         differences.append(
             f"template {template.id!r}: edited at {template.updated_at}, after the run was created at "
             f"{stored.created_at}, and the run was stored before runs froze what their template measures, so whether "
@@ -484,11 +488,6 @@ def _case_set_drift(was: Sequence[str], now: Sequence[str]) -> str:
         else "",
     ]
     return "; ".join(part for part in parts if part)
-
-
-def _edited_since(template: EvalTemplate, run: EvalRun) -> bool:
-    """Whether ``template`` was edited after ``run`` was created."""
-    return template.updated_at > run.created_at
 
 
 @dataclass(frozen=True)
@@ -555,7 +554,7 @@ class RunResumption:
                 "launch the template again (run_launch) to measure as things stand now, or restore what moved and call "
                 "job_resume again"
             )
-            if stored.template_digest is None and _edited_since(template, stored):
+            if stored.template_digest is None and template_edited_since(template, stored):
                 remedy += (
                     "; a run stored before runs froze their template's measured content is taken up only while its "
                     "template is unedited since the run was created"
@@ -595,7 +594,8 @@ class RunResumption:
             labels=dict(fresh.subject_snapshot.labels),
             run_labels=list(stored.labels),
             max_cost_usd=fresh.max_cost_usd,
-            template_edited_at=template.updated_at if _edited_since(template, stored) else None,
+            # Any edit, one in nothing measured included: the take-up went ahead past it, so the holding says when.
+            template_edited_at=template.updated_at if template.updated_at > stored.created_at else None,
             goal_check_proof_rules=fresh.goal_check_proof_rules,
         )
         reopened = stored.model_copy(
@@ -611,6 +611,8 @@ class RunResumption:
                 "failed_because": None,
                 "exhausted_because": None,
                 "completeness": None,
+                # What the last holding's results said of the run's stops holding once this one stores more.
+                "results_priced": None,
                 # The cap it was stopped under is replayed as named, so a cap it inherited keeps saying so unless the
                 # take-up raised it.
                 "max_cost_usd": fresh.max_cost_usd,
@@ -1016,7 +1018,13 @@ async def _check_take_up(host: LaunchHost, resuming: RunResumption) -> tuple[str
         refused now.
     :raises NotFoundError: Its template is gone.
     """
-    group = LaunchGroup(candidate_models=[resuming.run.candidate_model], group_id=str(host.ids()))
+    run = resuming.run
+    group = LaunchGroup(
+        candidate_models=[run.candidate_model],
+        group_id=str(host.ids()),
+        spend_mode=run.spend_mode or "apparatus",
+        schedule=run.schedule,
+    )
     try:
         await (await admit_resumed_run(host, resuming, launch_group=group)).start()
         return tuple(group.notices)
@@ -1158,6 +1166,31 @@ async def read_job_to_take_up[R: EvalDocumentModel](
     return record, etag
 
 
+def _spent_for(launch_id: str, runs: Sequence[EvalRun]) -> tuple[SpendMode, ScheduleStamp | None]:
+    """What a launch's runs were launched to spend for, and the schedule that launched them: what the group taking them
+    up again carries, so their kind reads the mode it read when they were launched.
+
+    :param launch_id: The launch, as a refusal names it.
+    :param runs: The runs taken up, at least one.
+    :return: The mode, ``apparatus`` for runs stored before the mode was, and the schedule.
+    :raises ValidationFailedError: The runs disagree. One launch stamps every run it starts alike, and one group plans
+        its arms under one mode, so taking them up together would plan some under a mode they were not launched in.
+    """
+    first, *others = [(run.spend_mode or "apparatus", run.schedule) for run in runs]
+    if any(other != first for other in others):
+        said = ", ".join(
+            f"run '{run.id}' {run.spend_mode or 'apparatus'}"
+            + (f" (schedule {run.schedule.schedule_id!r} version {run.schedule.version})" if run.schedule else "")
+            for run in runs
+        )
+        raise ValidationFailedError(
+            f"launch '{launch_id}' is not taken up again: its runs record different spend modes or schedules "
+            f"({said}), and one launch spends for one",
+            remedy="take each run up on its own (job_resume with run:<run id>)",
+        )
+    return first
+
+
 async def resume_launch(
     host: LaunchHost, launch_id: str, scope_id: str, *, max_cost_usd: float | None = None
 ) -> TakenUp[EvalLaunch]:
@@ -1181,7 +1214,8 @@ async def resume_launch(
         admitting them (a served-model check that could not be made), each once.
     :raises NotFoundError: There is no such launch, or a run's template is gone.
     :raises ValidationFailedError: The launch cannot be taken up (still running, completed, failed, or it started no
-        run), every run it started has ended, or a run cannot be taken up — every run's refusal named.
+        run), every run it started has ended, its runs record different spend modes or schedules, or a run cannot be
+        taken up — every run's refusal named.
     :raises ConflictError: Another take-up of the launch or of one of its runs won, or another writer moved it;
         nothing was started.
     :raises AdmissionRefusedError: The host has no room for the runs.
@@ -1206,6 +1240,7 @@ async def resume_launch(
             f"every run launch '{launch.id}' started has ended completed or failed, so there is nothing to take up",
             remedy="read each run with run_get",
         )
+    spend_mode, schedule = _spent_for(launch.id, [by_id[run_id] for _model, run_id in unfinished])
     take_up, refusals = await take_up_arms(host, unfinished, scope_id, max_cost_usd=max_cost_usd)
     if refusals:
         raise refused_as_one(f"launch '{launch.id}'", refusals)
@@ -1214,6 +1249,8 @@ async def resume_launch(
         candidate_models=[resuming.run.candidate_model for resuming in take_up.resumptions],
         arm_schedule=launch.arm_schedule,
         group_id=launch.id,
+        spend_mode=spend_mode,
+        schedule=schedule,
     )
 
     async def form() -> tuple[LaunchGroup, None]:

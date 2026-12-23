@@ -16,6 +16,7 @@ score, and a campaign whose arms were scored by another judge or rubric, are ref
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field, replace
 import json
 import re
@@ -40,6 +41,7 @@ from packages.evals.tests.report_writer_support import (
     review,
     submitted,
 )
+import threetears.evals.actions.analyst_price as analyst_price
 from threetears.evals.actions.report_writing import report_writer_kind
 from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
 from threetears.evals.analysis.judge_profiles import judges_tiers
@@ -909,3 +911,32 @@ async def test_a_turn_whose_client_failed_is_routed_by_whose_failure_the_host_sa
     assert (result.infra_error, result.candidate_error) == (infra, candidate)
     assert result.host_measures[ENDING_MEASURE] == "failed"
     assert (stopped is AccountExhaustedError) is refused, "only the account's refusal stops the run"
+
+
+@pytest.mark.expect_contained(TypeError, why="the test drives a TypeError from a tool's package code into the writer")
+async def test_a_writing_the_package_broke_excludes_the_cell_and_is_not_the_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def price_fails(*args: Any, **kwargs: Any) -> Any:  # Any: stands in for the package's arithmetic
+        raise TypeError("unsupported operand type(s) for +: 'float' and 'NoneType'")
+
+    monkeypatch.setattr(analyst_price, "price_tradeoff", price_fails)
+    priced = {"gain_key": "cost_usd", "arm_filter": "arm:September"}
+
+    def factory(effort: EffortWord | None) -> FakeTurnModel:
+        analyst = FakeToolTurnClient(reply(call(1, "price_tradeoff", _snapshot_id(KAIRO), **priced)))
+        return FakeTurnModel(analyst=analyst)
+
+    host = off_loop(_host)
+    run = _arm(load_skill()).model_copy(update={"test_case_ids": ["writer-kairo round 2"]})
+
+    with contextlib.suppress(NothingMeasuredError):
+        await _execute(host, run, factory, skills={}, cases=_cases()[:1])  # type: ignore[arg-type]
+
+    (result,) = _results(host, run)
+    assert result.candidate_error is None, "a defect of the package's is never the candidate's"
+    assert (result.infra_error or "").startswith(
+        "apparatus: report_writer: the writing ended on an internal error, not the provider's: TypeError raised in "
+    ), result.infra_error
+    assert "price_tradeoff" in (result.infra_error or ""), "the defect's record is kept on the output"
+    assert result.host_measures[ENDING_MEASURE] == "failed"

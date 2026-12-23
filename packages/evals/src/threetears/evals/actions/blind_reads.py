@@ -16,7 +16,8 @@ from pydantic import Field
 
 from threetears.evals.actions import render
 from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage
-from threetears.evals.actions.params import CampaignId, ReadAspect
+from threetears.evals.actions.params import CampaignId, Limit, PageCursor, ReadAspect
+from threetears.evals.kernel.list_pages import LIST_PAGE_SIZE
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.ops.blind_reads import (
     BLIND_READ_ANSWER_ACTION,
@@ -200,6 +201,8 @@ class BlindReadsListParams(EvalBaseModel):
     """``blind_reads_list``."""
 
     campaign_id: Annotated[str | None, get_args(CampaignId)[1]] = None
+    cursor: PageCursor = None
+    limit: Limit = LIST_PAGE_SIZE
 
 
 async def _create(host: OpsHost, caller: Caller, params: BlindReadCreateParams) -> BlindReadLine:
@@ -329,7 +332,7 @@ async def _list(host: OpsHost, caller: Caller, params: BlindReadsListParams) -> 
     eval_host = host.eval_host
     return await run_blocking(
         eval_host.blocking_executor,
-        partial(blind_reads_list, campaign_id=params.campaign_id),
+        partial(blind_reads_list, campaign_id=params.campaign_id, cursor=params.cursor, limit=params.limit),
         eval_host,
         caller.scope_id,
     )
@@ -521,6 +524,10 @@ def blind_read_actions(workflow: str) -> tuple[Action, ...]:
             handler=_get,
             render=render.render_model,
             example={"read_id": read_id},
+            detail=(
+                "Of a closed read it says how many of its ratings are stored and names each missing one: "
+                "blind_read_close again writes those that can be."
+            ),
         ),
         Action(
             name="blind_reads_list",
@@ -532,6 +539,11 @@ def blind_read_actions(workflow: str) -> tuple[Action, ...]:
             handler=_list,
             render=render.render_model,
             example={"campaign_id": "0193a1b2-campaign"},
+            detail=(
+                "Paged: each call reads limit reads (100 unless named) and returns next, the cursor for the page "
+                "after; call again with cursor=next, and the same filter, until next is None to read every read. A "
+                "line here says nothing of a closed read's stored ratings: blind_read_get does."
+            ),
         ),
     )
 

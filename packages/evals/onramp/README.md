@@ -30,7 +30,7 @@ the agent's commands and every re-grade run only in trial containers, never on t
 |---|---|---|
 | `./scripts/onramp-agent.sh --dry-run` | prints the arms and the quote; builds nothing | free |
 | `./scripts/onramp-agent.sh --scripted succeeds --k 1` | fixed transcripts that should pass every check on every app | free |
-| `./scripts/onramp-agent.sh --scripted stuck --k 1` | a fixed transcript that gets stuck: every check fails | free |
+| `./scripts/onramp-agent.sh --scripted stuck --k 1` | a fixed transcript that gets stuck: every check fails, and the command exits 0, because failed checks are a measurement | free |
 | `... --scripted succeeds --host` | the same, with commands run on this machine (scripted only) | free |
 | `./scripts/onramp-agent.sh --regrade packages/evals/onramp/runs/<stamp>` | grades a stored run again with today's checks | free |
 | `ONRAMP_LIVE=1 ./scripts/onramp-agent.sh --cap 4.50 --k 7 --arm docs@candidate=PATH.whl` | the live comparison: cheap tier, 3 apps, 2 arms | see below |
