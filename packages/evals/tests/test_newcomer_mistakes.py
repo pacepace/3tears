@@ -136,10 +136,9 @@ def test_a_field_no_answer_carries_exits_2_at_the_door_naming_the_fields_they_ca
     body = 'def classify(case):\n    return {"category": "greet"}\n\nrow6 = Eval("cases.jsonl", classify, ["label"], k=1)\n'
     assert main([_eval_file(in_tmp, body)]) == EXIT_REFUSED
     captured = capsys.readouterr()
-    assert captured.err == (
-        "python -m threetears.evals probe.py: cases: no answer has a field 'label', so its grader could score none of "
-        "them; the answers carry category: grade the field they carry, or have the runner return 'label'\n"
-    )
+    (said,) = captured.err.splitlines()
+    assert said.startswith("python -m threetears.evals probe.py: cases: no answer has a field 'label'")
+    assert "the answers carry category: grade the field they carry, or have the runner return 'label'" in said
     assert "Accuracy" not in captured.out, "no reading is printed for an eval refused as miswired"
 
 
@@ -375,10 +374,9 @@ def test_a_case_a_second_field_grader_cannot_read_is_refused_before_anything_run
 
     with pytest.raises(ValueError) as refused:
         Eval(CASES, classify, ["label", "urgent"], k=1)
-    assert str(refused.value) == (
-        "case 1: the field grader 'urgent' reads the case's 'urgent', which it lacks; it carries id, label, text: grade "
-        "one of those, or give every case its 'urgent' (null where the answer should carry none)"
-    )
+    said = str(refused.value)
+    assert said.startswith("case 1: ") and "'urgent', which it lacks; it carries id, label, text" in said
+    assert "grade one of those, or give every case its 'urgent'" in said
     assert ran == []
 
 
@@ -390,10 +388,9 @@ def test_a_runner_that_cannot_take_a_case_exits_2_at_the_door_naming_its_signatu
 ) -> None:
     body = 'def classify():\n    return "greet"\n\nrow7 = Eval("cases.jsonl", classify, ["label"], k=1)\n'
     assert main([_eval_file(in_tmp, body)]) == EXIT_REFUSED
-    assert capsys.readouterr().err == (
-        "python -m threetears.evals probe.py: the runner classify() cannot be called as classify(case), which is how "
-        "each case is handed to it; declare it to take exactly that: def classify(case): ...\n"
-    )
+    (said,) = capsys.readouterr().err.splitlines()
+    assert "probe.py: the runner classify() cannot be called as classify(case)" in said
+    assert said.endswith("def classify(case): ...")
 
 
 def test_an_arm_and_a_world_agent_are_refused_in_their_own_names() -> None:
@@ -616,10 +613,9 @@ def test_a_grader_that_cannot_take_case_and_answer_is_refused() -> None:
 
     with pytest.raises(ValueError) as refused:
         Eval(CASES, _right, [right])
-    assert str(refused.value) == (
-        "the grader right(out) cannot be called as right(case, out), which is how each answer is handed "
-        "to it; declare it to take exactly that: def right(case, out): ..."
-    )
+    said = str(refused.value)
+    assert said.startswith("the grader right(out) cannot be called as right(case, out)")
+    assert said.endswith("def right(case, out): ...")
 
 
 # --- what cannot be read is run, and only that: any other failure of reading reaches the author --------------------

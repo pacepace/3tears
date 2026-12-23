@@ -599,7 +599,8 @@ class Result:
         lost or unchecked, its web checks failed or replayed, its judge uncalibrated). A run that did not finish (one that failed, as a replay miss
         fails one, was cancelled, was stopped by its budget or its provider, or is still running) leads with what
         stopped it and prints no verdict: its readings follow, said to cover only the results recorded before it
-        stopped.
+        stopped. An eval whose every answer was ``None`` where no grader reads a field opens on that: its author may have
+        forgotten a ``return``, and its product may answer nothing, so it is graded all the same.
 
         :param full: Every arm's whole summary and the whole report, Methods included, as Markdown.
         :return: The text.
@@ -619,7 +620,11 @@ class Result:
                 ]
             )
         one_arm = len(self.arms) == 1
-        lines = self._stopped_lines() or [*self._advice_line(), self._verdict_line(), *self._reread_line()]
+        lines = [
+            *(stopped := self._stopped_lines()),
+            *self._no_answer_line(),
+            *([] if stopped else [*self._advice_line(), self._verdict_line(), *self._reread_line()]),
+        ]
         # How far its judge can be trusted is read with the verdict: against people's labels, then on its examples.
         judged = self.calibration_lines() + (self.judge_examples.lines() if self.judge_examples is not None else [])
         if one_arm:
@@ -647,8 +652,10 @@ class Result:
             ):
                 if line is not None:
                     lines.append(f"  {one_line(line)}")
-            lines += [f"  error: {one_line(error)}" for error in summary.errors]
-            lines += [f"  excluded: {cause}" for cause in _exclusion_causes(summary)]
+            # A reason several results were excluded for alike is one line, with its count: the exclusion's own.
+            causes = _exclusion_causes(summary)
+            lines += [f"  error: {one_line(error)}" for error in summary.error_lines if error not in causes]
+            lines += [f"  excluded: {cause}" for cause in causes]
         if not one_arm:
             lines += judged
         order = self._page_order()
@@ -863,6 +870,25 @@ class Result:
         advice = self._verdict().advice
         return [f"{self.name}: {advice}"] if advice else []
 
+    def _no_answer_line(self) -> list[str]:
+        """The print's opening line where every answer graded was ``None`` and no grader reads a field off one; empty
+        otherwise. A runner that forgot its ``return`` scores as a product answering nothing does, and only its author
+        can tell which it is, so the print says what every grade was given to and refuses nothing. A runner on a world
+        is not told: what its graders read is the world it left and the calls it made."""
+        answered = [
+            result
+            for summary in self.arms.values()
+            for result in summary.case_results or ()
+            if result.outcome in ("scored", "not_judged")
+        ]
+        if self.fields or not answered or any(result.answer is not None for result in answered):
+            return []
+        runner = "the runner" if len(self.arms) == 1 else "every arm's runner"
+        return [
+            f"{self.name}: every answer was None, so every grade below is a grade of None: if {runner} has an answer to "
+            "give, return it."
+        ]
+
     def _reread_line(self) -> list[str]:
         """What a reader may do with the comparison the first line reads, one line under it: read it again as cases are
         added (:data:`~threetears.evals.analysis.bundle.comparisons.REREAD_SENTENCE`, its family's disclosure on the
@@ -1030,16 +1056,18 @@ class Result:
             over the campaign's family), ``verdict`` (in words, printed from ``outcome``) and ``outcome`` (the
             typed verdict: ``improved``, ``regressed``, ``equivalent``, ``not_separated`` or ``untested``, which
             code branches on), and ``advice`` (what to do beside that proof, on the first grader's reading: ``switch``
-            or ``keep``, which an agent branches on as it does on ``outcome``; None on any other reading, and where no
-            bet read it); empty when the report tested nothing.
+            or ``keep``, which an agent branches on as it does on ``outcome``; None on any other reading, where no bet
+            read it, and wherever the print gives none: under the case floor, in a run that did not finish); empty when the report tested nothing.
         """
+        # The rows advise exactly where the verdict line does, so a program is never told to switch where a reader is not.
+        advised = bool(self._verdict().advice)
         rows = contrast_rows(self.report.bundle, forms=self._aspect_forms(), arm_labels=self.arm_labels or None)
         typed = [verdict for verdict in self.report.verdicts if verdict.kind == "contrast"]
         arms = self.contrast_arms if len(self.contrast_arms) == len(rows) else (None,) * len(rows)
         keys = self.contrast_measures if len(self.contrast_measures) == len(rows) else (None,) * len(rows)
         outcomes = [verdict.outcome for verdict in typed] if len(typed) == len(rows) else [None] * len(rows)
         return [
-            {"arm": arm, "measure_id": key, **row, "outcome": outcome}
+            {"arm": arm, "measure_id": key, **row, "advice": row["advice"] if advised else None, "outcome": outcome}
             for row, arm, key, outcome in zip(rows, arms, keys, outcomes, strict=True)
             if reading is None or reading in (key, row["reading"])
         ]
