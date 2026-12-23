@@ -15,9 +15,17 @@ rename is done whole, with no fallback). A responder given no TTL mints what `na
 same reading the client's `renew_credential` uses by default; an explicit TTL still wins. An unusable value, an
 unknown TTL to the client, refuses the responder's construction with a `ValueError` naming the variable.
 
+The responder also owns the floor its consumers copied (scriob's `config.py`, 14-eng-ai-bot's
+`MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS`): it takes `longest_request_seconds` (default `SYNC_REPLY_BUDGET_SECONDS`, the
+client's own) and refuses at construction any TTL `unsafe_renewal_reason` names, given or read from the environment.
+The client could only log that every cycle and run on. Three live tests minted TTLs the floor refuses; they now tell
+the responder their longest request, or mint a TTL above it.
+
 Tests: `packages/nats/tests/unit/test_auth_callout_responder.py` (one value reaches the minted `exp` and the
 client's renewal cadence; unset mints the default; a given TTL wins; an unusable value is refused) and
-`packages/nats/tests/unit/test_credential_renewal.py` (the exported name, and the old name no longer read).
+`packages/nats/tests/unit/test_credential_renewal.py` (the exported name, and the old name no longer read); the floor's
+boundary (210 s refused and 211 s accepted at a 120 s longest request, the environment judged alike, the default
+accepted) in `TestTheResponderRefusesATtlNoRenewalCanCarry`.
 
 ## Consumer note
 

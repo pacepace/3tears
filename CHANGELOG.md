@@ -164,16 +164,26 @@ unset, both are `DEFAULT_NATS_USER_JWT_TTL_SECONDS` (86,400 s) as before. A valu
 no positive whole number of seconds, which a client takes as an unknown TTL and only re-checks, refuses the
 responder's construction with `ValueError` naming the variable, since it cannot mint an unknown lifetime.
 
+**Added:** the responder owns the TTL floor its consumers each kept. `AuthCalloutResponder` and `from_secret` take
+`longest_request_seconds: float = SYNC_REPLY_BUDGET_SECONDS` (30 s, `renew_credential`'s own default): the longest
+request its clients carry across a renewal. At construction a TTL that `unsafe_renewal_reason(ttl,
+longest_request_seconds=...)` names, one at or below the longest request plus `REAUTH_MARGIN_SECONDS` (90 s), is
+refused with `ValueError` naming `THREETEARS_NATS_USER_JWT_TTL_SECONDS` and the reason, whether the TTL was given or
+read from the environment. The judge is the client's own, which until now could only log an ERROR every renewal cycle
+and run on. A responder built with a TTL it now refuses, below 121 s at the 30 s default, fails to start: pass the
+longest request your clients make, or a longer TTL.
+
 **Consumers:** set `THREETEARS_NATS_USER_JWT_TTL_SECONDS` where `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS` was set.
 - 14-eng-ai-bot `docker/docker-compose.yaml:631`: set `THREETEARS_NATS_USER_JWT_TTL_SECONDS` in place of
   `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`.
-- 14-eng-ai-bot `src/aibots/hub/security/auth_callout_responder.py:212-266`: stop reading the variable and build the
-  3tears responder with no `user_jwt_ttl_seconds`, so its default decides. The 3tears responder has no minimum TTL of
-  its own (it refuses only an unusable value; the client names an unsafe TTL through `unsafe_renewal_reason`), so the
-  hub's `MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS` check stays the only startup floor until 3tears has one.
+- 14-eng-ai-bot `src/aibots/hub/security/auth_callout_responder.py:212-266`: stop reading the variable, build the
+  3tears responder with no `user_jwt_ttl_seconds` and with `longest_request_seconds=120` (its model-call time), and
+  delete `MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS` with its own check: the 3tears responder's default and floor decide,
+  by the same inequality.
 - 14-eng-ai-bot-agents: no change; its tests (`tests/unit/runtime/test_nats_credential_ttl.py`,
   `test_data_version.py`) read the exported `NATS_USER_JWT_TTL_ENV`, which carries the new name.
-- A consumer that set its own TTL setting to keep both sides equal (scriob) can drop it for this variable.
+- A consumer that kept its own TTL setting or floor to keep both sides equal (scriob's `config.py`) can drop both for
+  this variable and `longest_request_seconds`.
 
 ## v0.100.1 -- 2026-12-20
 

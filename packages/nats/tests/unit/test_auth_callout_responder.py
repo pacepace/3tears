@@ -31,6 +31,7 @@ from threetears.nats.credential_renewal import (
     REAUTH_MARGIN_SECONDS,
     nats_user_jwt_ttl_seconds,
     seconds_until_reauth,
+    unsafe_renewal_reason,
 )
 from threetears.nats.subject_permissions import PrincipalPermissions
 from threetears.nats.subjects import Subject
@@ -628,3 +629,70 @@ class TestTheMintedTtlIsTheOneTheClientAssumes:
             AuthCalloutResponder.from_secret(
                 generate_account_seed(), nc=_FakeNats(), resolver=_FakeResolver(None), policy=_FakePolicy(_perms())
             )
+
+
+class TestTheResponderRefusesATtlNoRenewalCanCarry:
+    """the floor is the client's own judge (:func:`unsafe_renewal_reason`), applied once at construction: a TTL at
+    or below the longest request plus :data:`REAUTH_MARGIN_SECONDS` would cut that request off at a renewal, and
+    the client could only log it every cycle while running on."""
+
+    @staticmethod
+    def _build(ttl: int | None = None, *, longest_request_seconds: float | None = None) -> AuthCalloutResponder:
+        """a responder minting ``ttl``; ``longest_request_seconds`` is left to its default when ``None``."""
+        resolver, policy, seed = _FakeResolver(_principal()), _FakePolicy(_perms()), generate_account_seed()
+        return (
+            AuthCalloutResponder(
+                _FakeNats(), account_seed=seed, resolver=resolver, policy=policy, user_jwt_ttl_seconds=ttl
+            )
+            if longest_request_seconds is None
+            else AuthCalloutResponder(
+                _FakeNats(),
+                account_seed=seed,
+                resolver=resolver,
+                policy=policy,
+                user_jwt_ttl_seconds=ttl,
+                longest_request_seconds=longest_request_seconds,
+            )
+        )
+
+    def test_the_last_unsafe_ttl_is_refused_naming_the_variable_and_the_reason(self) -> None:
+        assert REAUTH_MARGIN_SECONDS + 120 == 210, "the boundary below assumes today's margin"
+        with pytest.raises(ValueError, match="THREETEARS_NATS_USER_JWT_TTL_SECONDS") as refused:
+            self._build(210, longest_request_seconds=120.0)
+
+        reason = unsafe_renewal_reason(210, longest_request_seconds=120.0)
+        assert reason is not None and reason in str(refused.value)
+
+    def test_the_first_safe_ttl_is_accepted(self) -> None:
+        self._build(211, longest_request_seconds=120.0)
+
+    def test_the_longest_request_defaults_to_the_clients_own(self) -> None:
+        """the client's ``renew_credential`` and the responder default to the same synchronous reply budget."""
+        client_default = inspect.signature(NatsClient.renew_credential).parameters["longest_request_seconds"].default
+        responder_default = inspect.signature(AuthCalloutResponder).parameters["longest_request_seconds"].default
+
+        assert responder_default == client_default
+        with pytest.raises(ValueError, match="THREETEARS_NATS_USER_JWT_TTL_SECONDS"):
+            self._build(int(REAUTH_MARGIN_SECONDS + client_default))
+        self._build(int(REAUTH_MARGIN_SECONDS + client_default) + 1)
+
+    def test_the_environment_reading_is_judged_the_same_way(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(NATS_USER_JWT_TTL_ENV, "210")
+        with pytest.raises(ValueError, match="THREETEARS_NATS_USER_JWT_TTL_SECONDS"):
+            self._build(longest_request_seconds=120.0)
+        with pytest.raises(ValueError, match="THREETEARS_NATS_USER_JWT_TTL_SECONDS"):
+            AuthCalloutResponder.from_secret(
+                generate_account_seed(),
+                nc=_FakeNats(),
+                resolver=_FakeResolver(None),
+                policy=_FakePolicy(_perms()),
+                longest_request_seconds=120.0,
+            )
+
+        monkeypatch.setenv(NATS_USER_JWT_TTL_ENV, "211")
+        self._build(longest_request_seconds=120.0)
+
+    def test_the_platform_default_is_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(NATS_USER_JWT_TTL_ENV, raising=False)
+        self._build()
+        self._build(86_400, longest_request_seconds=120.0)

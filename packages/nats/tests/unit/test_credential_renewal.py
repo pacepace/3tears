@@ -155,7 +155,7 @@ class TestAnUnsafeTtlIsNamed:
         assert "answers quickly, then hangs" in reason
 
     def test_the_boundary_is_exclusive(self) -> None:
-        """the Hub refuses a TTL at or below longest + margin; the client agrees on the same number."""
+        """the responder refuses a TTL at or below longest + margin; the client agrees on the same number."""
         assert unsafe_renewal_reason(int(120 + REAUTH_MARGIN_SECONDS), longest_request_seconds=120.0) is not None
         assert unsafe_renewal_reason(int(121 + REAUTH_MARGIN_SECONDS), longest_request_seconds=120.0) is None
 

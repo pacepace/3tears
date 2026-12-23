@@ -193,8 +193,8 @@ def unsafe_renewal_reason(ttl_seconds: int | None, *, longest_request_seconds: f
     presents as "it answers quickly, then hangs" with nothing in the logs naming the TTL. This
     names it.
 
-    The ONE judge of that invariant; the Hub's minimum TTL is the same inequality, from the same
-    :data:`REAUTH_MARGIN_SECONDS`.
+    The ONE judge of that invariant: the client logs it every renewal cycle, and the generic auth-callout
+    responder (:class:`~threetears.nats.AuthCalloutResponder`) refuses at construction to mint a TTL it names.
 
     :param ttl_seconds: the credential's TTL, or ``None`` when unknown
     :ptype ttl_seconds: int | None

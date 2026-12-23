@@ -42,7 +42,9 @@ from threetears.nats.credential_renewal import (
     NATS_USER_JWT_TTL_ENV,
     PLATFORM_DEFAULT_NATS_USER_JWT_TTL_SECONDS,
     nats_user_jwt_ttl_seconds,
+    unsafe_renewal_reason,
 )
+from threetears.nats.result_delivery import SYNC_REPLY_BUDGET_SECONDS
 from threetears.nats.subject_permissions import PrincipalPermissions
 from threetears.nats.subjects import Subject, Subjects
 from threetears.nats.user_jwt import account_public_key, mint_user_jwt
@@ -100,6 +102,28 @@ def _ttl_from_environment() -> int:
             "unset it for the default"
         )
     return ttl
+
+
+def _renewable_ttl(ttl_seconds: int, *, longest_request_seconds: float) -> int:
+    """``ttl_seconds``, once it is known to carry the longest request across a renewal.
+
+    The floor is the client's own judge, :func:`~threetears.nats.credential_renewal.unsafe_renewal_reason`, so the
+    responder and its clients cannot disagree on it. A client can only log an unsafe TTL every cycle and run on; a
+    responder that mints one cuts every such request off at a renewal, so it refuses to start instead.
+
+    :param ttl_seconds: the TTL the responder would mint
+    :ptype ttl_seconds: int
+    :param longest_request_seconds: the longest request its clients carry across a renewal
+    :ptype longest_request_seconds: float
+    :return: ``ttl_seconds``
+    :rtype: int
+    :raises ValueError: naming :data:`~threetears.nats.credential_renewal.NATS_USER_JWT_TTL_ENV` and the reason,
+        when the TTL is too short
+    """
+    unsafe = unsafe_renewal_reason(ttl_seconds, longest_request_seconds=longest_request_seconds)
+    if unsafe is not None:
+        raise ValueError(f"the auth-callout responder will not mint a TTL no renewal can carry: {unsafe}")
+    return ttl_seconds
 
 
 class AuthAccountKeyError(ValueError):
@@ -271,8 +295,15 @@ class AuthCalloutResponder:
         reads the TTL it assumes (:func:`~threetears.nats.credential_renewal.nats_user_jwt_ttl_seconds`:
         :data:`~threetears.nats.credential_renewal.NATS_USER_JWT_TTL_ENV`, else
         :data:`DEFAULT_NATS_USER_JWT_TTL_SECONDS`), so with no argument the responder mints exactly what
-        its clients schedule their renewals against. A value given here wins.
+        its clients schedule their renewals against. A value given here wins. Either way the TTL must carry
+        ``longest_request_seconds`` across a renewal, or construction refuses it.
     :ptype user_jwt_ttl_seconds: int | None
+    :param longest_request_seconds: the longest request a client of this responder carries across a renewal, as it
+        passes to :meth:`~threetears.nats.NatsClient.renew_credential` (the same default,
+        :data:`~threetears.nats.SYNC_REPLY_BUDGET_SECONDS`). A TTL at or below it plus
+        :data:`~threetears.nats.credential_renewal.REAUTH_MARGIN_SECONDS` is refused at construction
+        (:func:`~threetears.nats.credential_renewal.unsafe_renewal_reason`, the client's own judge).
+    :ptype longest_request_seconds: float
     :param admission_recorder: records every admission, so its connection can be closed later;
         ``None`` records nothing. A recorder that raises denies the connection
     :ptype admission_recorder: AdmissionRecorder | None
@@ -290,6 +321,7 @@ class AuthCalloutResponder:
         queue_group: str = DEFAULT_AUTH_CALLOUT_QUEUE_GROUP,
         user_jwt_ttl_seconds: int | None = None,
         admission_recorder: AdmissionRecorder | None = None,
+        longest_request_seconds: float = SYNC_REPLY_BUDGET_SECONDS,
     ) -> None:
         self._nc = nc
         self._account_seed = _validated_seed(account_seed)
@@ -298,7 +330,10 @@ class AuthCalloutResponder:
         self._account_name = account_name
         self._issuer_account = _validated_issuer_account(issuer_account) if issuer_account is not None else None
         self._queue_group = queue_group
-        self._ttl_seconds = user_jwt_ttl_seconds if user_jwt_ttl_seconds is not None else _ttl_from_environment()
+        self._ttl_seconds = _renewable_ttl(
+            user_jwt_ttl_seconds if user_jwt_ttl_seconds is not None else _ttl_from_environment(),
+            longest_request_seconds=longest_request_seconds,
+        )
         self._admission_recorder = admission_recorder
         self._subscription: Any = None
 
@@ -315,6 +350,7 @@ class AuthCalloutResponder:
         queue_group: str = DEFAULT_AUTH_CALLOUT_QUEUE_GROUP,
         user_jwt_ttl_seconds: int | None = None,
         admission_recorder: AdmissionRecorder | None = None,
+        longest_request_seconds: float = SYNC_REPLY_BUDGET_SECONDS,
     ) -> AuthCalloutResponder:
         """build a responder from the account signing seed, FAILING CLOSED on a bad key.
 
@@ -325,12 +361,16 @@ class AuthCalloutResponder:
         :ptype issuer_account: str | None
         :param admission_recorder: records every admission; see :class:`AuthCalloutResponder`.
         :ptype admission_recorder: AdmissionRecorder | None
+        :param longest_request_seconds: the longest request a client carries across a renewal; see
+            :class:`AuthCalloutResponder`.
+        :ptype longest_request_seconds: float
         :return: a ready responder.
         :rtype: AuthCalloutResponder
         :raises AuthAccountKeyError: when the seed is not a usable NATS account nkey seed, or
             ``issuer_account`` is not an account public key.
         :raises ValueError: when no TTL is given and
-            :data:`~threetears.nats.credential_renewal.NATS_USER_JWT_TTL_ENV` holds an unusable value.
+            :data:`~threetears.nats.credential_renewal.NATS_USER_JWT_TTL_ENV` holds an unusable value, or when the
+            TTL cannot carry ``longest_request_seconds`` across a renewal.
         """
         seed = account_seed.encode("ascii") if isinstance(account_seed, str) else bytes(account_seed)
         # __init__ validates the seed + issuer_account (fail closed) — a str convenience over the same guard.
@@ -344,6 +384,7 @@ class AuthCalloutResponder:
             queue_group=queue_group,
             user_jwt_ttl_seconds=user_jwt_ttl_seconds,
             admission_recorder=admission_recorder,
+            longest_request_seconds=longest_request_seconds,
         )
 
     async def start(self) -> None:

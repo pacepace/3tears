@@ -152,8 +152,9 @@ The successor opens `ttl - REAUTH_LEEWAY_SECONDS - REAUTH_BUFFER_SECONDS - longe
 connection was established (90s at TTL 300 with a 120s completion); the old connection is retired
 `longest` later, `REAUTH_BUFFER_SECONDS` short of `ttl - leeway`. A TTL at or below
 `longest + REAUTH_MARGIN_SECONDS` cannot hold the longest request across a renewal:
-`unsafe_renewal_reason` names it every cycle, and the Hub refuses to start with it
-(`MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS`, the same inequality).
+`unsafe_renewal_reason` names it every cycle, and an `AuthCalloutResponder` refuses at construction to
+mint it (its `longest_request_seconds`, by default `SYNC_REPLY_BUDGET_SECONDS` as the client's, is the
+`longest` here).
 
 ### One lifecycle model
 
