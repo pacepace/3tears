@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import heapq
 import itertools
 import uuid
@@ -19,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from threetears.evals.kernel import JobLeases
 from threetears.evals.ops import LaunchArguments, OpsHost, SweepArguments, SweepArm, job_poll, run_job_id, run_launch
 from threetears.evals.ops.jobs import parse_job_id
 from threetears.evals.schema import IdSource
@@ -29,16 +31,17 @@ from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_templa
 from packages.evals.tests.ops_support import TOYHOST_SCOPE, TOYHOST_SUBJECT
 
 __all__ = [
-    "LIVE_HOLDER_LEASE_S",
     "T0",
     "ClockedStore",
     "DrivenClock",
     "HandClock",
     "HeldGate",
+    "driven_leases",
     "held_extraction",
     "launched_arm",
     "launched_run",
     "other_process",
+    "renewed_at",
     "style_sweep",
     "supplied_ids",
     "until",
@@ -46,14 +49,6 @@ __all__ = [
 
 #: When the clocked store's clock starts.
 T0 = datetime(2026, 10, 10, 12, 0, tzinfo=UTC)
-
-#: A lease for a test whose holder must stay live while another process acts on its job through the record (a cancel
-#: it hears at its next renewal, a third of this later). Paired with a :class:`ClockedStore` held still, so no reader
-#: ever finds the lease lapsed by the store's time; what is left is the holder's own count, which stops a job whose
-#: renewals have not landed for a whole lease. That count runs on wall time, so the margin between a renewal and a
-#: lapse (the lease less its renewal interval, 1.2 s) must outlast a scheduling stall on a loaded runner, which a
-#: 0.3 s lease (a 0.2 s margin) did not (#1012). The figure the lease-renewal tests under load settled on too.
-LIVE_HOLDER_LEASE_S = 1.8
 
 
 class HandClock:
@@ -162,6 +157,40 @@ class DrivenClock:
     def _move_store(self) -> None:
         if self.store is not None:
             self.store.at = T0 + timedelta(seconds=self.now)
+
+
+def driven_leases(monkeypatch: pytest.MonkeyPatch, store: ClockedStore | None = None) -> DrivenClock:
+    """The clock every host built from here on keeps its job leases by, moved only by the test.
+
+    A launching host builds its own leases, on this process's clock; here they are built on the test's, so a job started
+    through the host lapses at the instant the test says and no other, however long the machine stalls. Every host built
+    under it (:func:`other_process` builds one) shares the one clock, as processes on one machine do.
+
+    :param monkeypatch: Undoes it at the test's end.
+    :param store: The store whose time moves with the clock; ``None`` for a test that sets the two apart.
+    :return: The clock.
+    """
+    clock = DrivenClock(store)
+    built = functools.partial(JobLeases, clock=clock, sleep=clock.sleep)
+    monkeypatch.setattr("threetears.evals.run.launch.JobLeases", built)
+    return clock
+
+
+async def renewed_at(clock: DrivenClock, at: float) -> None:
+    """Move time to ``at``, the end of a renewal interval, and wait until every renewal due then is done with.
+
+    Done with, not merely landed: the holder starts no renewal of a record whose last one is still running, so time moved
+    on at the store's word alone would leave that record unrenewed until the interval after. An expiry the renewals start
+    is one of them, and is waited for too.
+    """
+    await clock.waits()
+    clock.advance_to(at)
+    await until(lambda: bool(clock.waiting()) and not _renewing())
+
+
+def _renewing() -> bool:
+    """Whether any renewal, or expiry, of a held lease is still running."""
+    return any(task.get_name().startswith("eval-job-lease-") for task in asyncio.all_tasks())
 
 
 def other_process(host: OpsHost) -> OpsHost:

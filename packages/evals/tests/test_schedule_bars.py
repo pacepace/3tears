@@ -18,7 +18,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
 
 from threetears.evals.actions import eval_catalogue, standard_tools
 from threetears.evals.analysis.contention import CONCURRENT, EXECUTION_MODE
@@ -484,8 +483,7 @@ def test_a_window_left_unstated_pools_fourteen_runs_over_the_repeats_and_never_f
     assert ScheduleBars().window_for(3) == 5
     assert ScheduleBars().window_for(20) == 2
     assert ScheduleBars(window=4).window_for(3) == 4
-    with pytest.raises(ValidationError):
-        ScheduleBars(window=1)
+    assert ScheduleBars(window=1).window_for(3) == 2, "a stored window under 2 pools the fewest a window can"
 
 
 @pytest.mark.parametrize(
@@ -494,7 +492,9 @@ def test_a_window_left_unstated_pools_fourteen_runs_over_the_repeats_and_never_f
         (ScheduleBars(fail_on=["missed", "regressed"], behavior=_BEHAVIOR), "['regressed'], which no bar verdict is"),
         (ScheduleBars(fail_on=["missed"]), "names no behaviour whose bars they are held to"),
         (ScheduleBars(fail_on=["missed"], behavior="summarise"), "registers no bar for behaviour 'summarise'"),
-        (ScheduleBars(behavior=_BEHAVIOR).model_copy(update={"window": 1}), "a window pools at least 2"),
+        (ScheduleBars(behavior=_BEHAVIOR, window=1), "a window pools at least 2"),
+        (ScheduleBars(behavior=""), "names a blank behaviour for its bars"),
+        (ScheduleBars(fail_on=["missed"], behavior=" "), "names a blank behaviour for its bars"),
     ],
 )
 def test_bars_a_tick_could_never_read_are_refused_where_a_schedule_is_written(bars: ScheduleBars, words: str) -> None:
@@ -528,6 +528,37 @@ def test_a_schedule_s_bars_are_stored_round_trip_and_an_edit_is_refused_as_a_cre
                 version=created.version,
             )
         )
+
+
+@pytest.mark.parametrize(
+    ("stored", "refused", "unproposed"),
+    [
+        ({"window": 1}, "a window pools at least 2", "has no completed run"),
+        ({"behavior": ""}, "names a blank behaviour", "names no behaviour for its bars"),
+    ],
+)
+def test_a_schedule_stored_with_bars_no_write_takes_still_reads_and_is_refused_at_its_next_write(
+    stored: dict[str, Any], refused: str, unproposed: str
+) -> None:
+    """One schedule the store cannot read leaves every schedule of its scope unticked, so what a write refuses, a read
+    takes: the schedule lists and ticks, and an edit that keeps the figure is refused by name."""
+    store = InMemoryDocumentStore()
+    host = _host(_profile(_ACCURACY), _Clock(_LAST_DAY.replace(hour=6, minute=40)), store)
+    created = asyncio.run(schedule_create(host, _declaration(_GATED), TOYHOST_SCOPE, created_by="ops"))
+    document = created.to_dict()
+    document["declaration"]["bars"] |= stored
+    off_loop(store.upsert, document)
+
+    read, _ = off_loop(host.eval_host.storage.load_schedule_with_etag, created.id, TOYHOST_SCOPE)
+
+    assert read is not None and read.to_dict()["declaration"]["bars"] == document["declaration"]["bars"]
+    outcomes = _Outcomes()
+    ticker = ScheduleTicker(host=host, environment=_ENV, scope_ids=[TOYHOST_SCOPE], outcomes=outcomes)
+    assert asyncio.run(ticker.tick()).unread == []
+    with pytest.raises(ValidationFailedError, match=refused):
+        asyncio.run(schedule_update(host, read.declaration, TOYHOST_SCOPE, version=read.version))
+    with pytest.raises(ValidationFailedError, match=unproposed):
+        bars_propose(host.eval_host, None, TOYHOST_SCOPE, schedule="nightly")
 
 
 def test_a_schedule_stating_no_bars_reads_none() -> None:
