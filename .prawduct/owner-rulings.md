@@ -5,6 +5,14 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-23 (every 3tears setting is named `THREETEARS_`; relayed).** Relayed by the scriob session, not heard
+directly in the session that recorded it: 3tears defines its settings and reads them only under `THREETEARS_` names.
+A setting with a foreign or missing prefix is a 3tears setting with the wrong name, and it gets a clean rename, with
+no fallback to the old name and no deprecation shim. Pace had already applied it to
+`FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS` (renamed on `fix/nats-key-watch-renewal-handover`). Landed in
+`tests/enforcement/test_settings_are_threetears_named.py` and the v0.101.0 CHANGELOG entry "each setting 3tears reads
+is named `THREETEARS_...`".
+
 **2026-12-22 (the unit suite's retry goes back).** Asked whether to restore the retry in #1558 and #1447: "Yes retry
 back in both, after confirming it does not in fact hide flaky tests. I think the opposite is true: without the retry,
 nothing logs the fact failed once and passed the second time, because models or scripts will just retry themselves or

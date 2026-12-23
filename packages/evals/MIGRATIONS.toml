@@ -61,11 +61,12 @@
 version = "0.101.0"
 since = "v0.100.1"
 summary = """
-Core's new stores and column types only: a BigQuery dataset as an L3, the read, delete and nearest-vector contracts
-that take a row filter, and a calendar date, a float and a list of strings as column types. No public name of
-3tears-evals moved or was removed, and no judge wording changed.
+Core's new stores and column types, and the two settings 3tears-evals reads renamed under THREETEARS_EVALS_. No
+public name of 3tears-evals moved or was removed, and no judge wording changed.
 """
-notes = []
+notes = [
+    "Two settings are renamed, with no fallback to the old names: `RECORD` is `THREETEARS_EVALS_RECORD` (`THREETEARS_EVALS_RECORD=1` records a recording again), and a provider key's fallback list `<VARIABLE>_FALLBACKS` is `THREETEARS_EVALS_<VARIABLE>_FALLBACKS` (`THREETEARS_EVALS_ANTHROPIC_API_KEY_FALLBACKS`). The entries of a fallback list still name the key variables themselves. `threetears.evals.quick.tools.RECORD_ENV` keeps its name and now holds the new one. A host or script that sets either old name sets the new one instead; the old one is ignored.",
+]
 
 [[release]]
 version = "0.100.1"
