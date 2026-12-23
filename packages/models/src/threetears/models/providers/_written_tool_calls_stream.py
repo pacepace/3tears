@@ -46,6 +46,7 @@ from threetears.models.written_tool_calls import (
     WRITTEN_CALL_OPENERS,
     WRITTEN_CALL_START_RE,
     WRITTEN_CALLS_DROPPED,
+    log_dropped,
     log_promoted,
     parse_written_tool_calls,
     resolved_written_calls,
@@ -252,8 +253,10 @@ class WrittenToolCallStreamFilter:
         if calls is None:
             if not self._drop_unpromoted:
                 return self._held, []
+            names = [call["name"] for call in parse_written_tool_calls(self._held)]
             if not self._called:
-                self._dropped = [call["name"] for call in parse_written_tool_calls(self._held)]
+                self._dropped = names
+            log_dropped(names, beside_a_made_call=self._called)
             return self._cut(), []
         log_promoted(calls)
         fragments = [

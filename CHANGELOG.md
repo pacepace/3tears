@@ -47,12 +47,22 @@ a written call that cannot run: its corrective rounds, then at the cap the reply
 
 **Fixed.** `WrittenToolCallMiddleware`'s capped reply reached only the saved thread: it swapped the reply in state
 after the model step, so a live stream carried the model's own tokens alone (`"Reading."`) while the thread saved
-`"Reading.\n\n<fallback_text>"`. The cap now happens in `wrap_model_call`, which hears the tokens the step streamed
-(a callback handler set for that call alone), and what the capped reply adds to them (`"\n\n" + fallback_text` after
-streamed prose, `fallback_text` alone, or the whole reply from a model that never streams) runs through the model
-chain as a one-message stand-in model, the mechanism `ToolLoopBudgetMiddleware` uses for its fallback (the stand-in now lives in
-`threetears.langgraph._said_text` and both use it). The streamed tokens, a stream's end content and the saved reply
-agree. A capped reply whose markup itself streamed (no `drop_unpromoted_written_calls`) streams nothing more.
+`"Reading.\n\n<fallback_text>"`. The cap now happens in `wrap_model_call`. It hears what the step's own model run
+streamed (a callback handler set for that call alone, reading each chunk's text, so a list-content token from Anthropic
+with tools or the Responses API counts, and keyed by run, so another middleware's model call in the same step does
+not), and what the capped reply adds to that, compared as the stripper reads the stream, runs through the model chain
+as a one-message stand-in model: the mechanism `ToolLoopBudgetMiddleware` uses for its fallback (the stand-in now lives
+in `threetears.langgraph._said_text` and both use it). A reply the model cut is saved as its prose streamed (a leading
+line break or a run of blank lines kept), then the fallback, so the streamed tokens, a stream's end content and the
+saved reply agree. Where the markup itself streamed (no `drop_unpromoted_written_calls`), the fallback streams after
+it. If the stand-in's call fails, the failure is logged by class and status only (never its text), and the capped
+reply is saved unstreamed, as the budget's fallback does. One limit: under LangGraph's `stream_mode="messages"`, which sends a run that
+did not stream as one whole message, a model that never streams shows the capped reply's prose twice; `astream_events`
+shows it once.
+
+**Added.** `threetears.models.written_tool_calls.log_dropped`, beside `log_promoted`: every cut of a written call that
+cannot run, streamed or finished, logs the cut calls' names and count, at WARNING when the reply made no call of its
+own and at INFO for an echo beside one. The finished path's bare INFO line is gone.
 
 **Fixed.** `strip_written_tool_calls` left an opening tag the reply ended inside (`<invoke name="look_u`, before its
 `>`) in place, though `has_written_tool_call` detects it; it now cuts it, so `drop_unpromoted_written_calls` never

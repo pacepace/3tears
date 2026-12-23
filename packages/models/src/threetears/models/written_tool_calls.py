@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import re
 from collections.abc import Iterable, Sequence
 from typing import Any, Final
@@ -60,6 +61,7 @@ __all__ = [
     "WRITTEN_CALL_OPENERS",
     "bound_tool_names",
     "has_written_tool_call",
+    "log_dropped",
     "log_promoted",
     "match_bound_tool_name",
     "parse_written_tool_calls",
@@ -674,13 +676,11 @@ def promote_written_tool_calls(
     calls = None if made else resolved_written_calls(text, bound_names)
     if calls is None:
         if drop_unpromoted and has_written_tool_call(text):
-            prose = strip_written_tool_calls(text)
-            message.content = _stripped_content(message.content, prose)
+            names = [call["name"] for call in parse_written_tool_calls(text)]
+            message.content = _stripped_content(message.content, strip_written_tool_calls(text))
             if not made:
-                message.response_metadata[WRITTEN_CALLS_DROPPED] = [
-                    call["name"] for call in parse_written_tool_calls(text)
-                ]
-            _logger.info("written tool-call markup that was not promoted was cut from the reply")
+                message.response_metadata[WRITTEN_CALLS_DROPPED] = names
+            log_dropped(names, beside_a_made_call=made)
         return []
     message.content = _stripped_content(message.content, strip_written_tool_calls(text))
     message.tool_calls = list(calls)
@@ -691,6 +691,27 @@ def promote_written_tool_calls(
         ]
     log_promoted(calls)
     return list(calls)
+
+
+def log_dropped(names: Sequence[str], *, beside_a_made_call: bool) -> None:
+    """Log the written calls cut from a reply (``drop_unpromoted``) because they could not run.
+
+    At WARNING when the reply made no call of its own: the model meant an action that never ran, and a
+    reader sees only the prose around it. At INFO for an echo beside a call the model made, whose call
+    runs.
+
+    :param names: the names the cut calls were written under; empty when none could be read
+    :ptype names: Sequence[str]
+    :param beside_a_made_call: whether the reply made a call of its own
+    :ptype beside_a_made_call: bool
+    """
+    _logger.log(
+        logging.INFO if beside_a_made_call else logging.WARNING,
+        "written tool calls that could not run were cut from the reply",
+        extra={
+            "extra_data": {"count": len(names), "tool_names": list(names), "beside_a_made_call": beside_a_made_call}
+        },
+    )
 
 
 def log_promoted(calls: Sequence[ToolCall]) -> None:

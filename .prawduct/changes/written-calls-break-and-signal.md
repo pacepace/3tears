@@ -29,6 +29,10 @@ already streamed through `SaidTextChatModel` (`threetears.langgraph._said_text`)
 `ToolLoopBudgetMiddleware` already ran its fallback through, moved there so both use it. Before, a live stream showed
 "Reading." while the thread saved "Reading.\n\n<fallback_text>" (scriob). `test_a_live_stream_carries_the_capped_reply`
 asserts tokens == saved replies, finished and streaming model, 0 and 2 corrections.
+The cap hears the step's own model run only (each chunk's text, keyed by run, so Anthropic's content-block tokens
+count and an inner middleware's model call does not), compares as the stripper reads the stream, saves a cut reply's
+prose as it streamed, and survives its stand-in failing (logged by class and status, the reply saved unstreamed).
+Every cut of an unrunnable call logs its names and count through `log_dropped`, on both paths.
 
 `strip_written_tool_calls` also cuts an opening tag the reply ended inside, before its `>`, which it used to leave, and
 closes up a run of three or more CRLF line breaks as it does LF ones. It marks each cut and rejoins the text around it

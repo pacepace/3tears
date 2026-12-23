@@ -40,7 +40,12 @@ whose ``after_model`` reads the reply's tool calls -- ``HumanInTheLoopMiddleware
 they see a promoted call as the call it is.
 
 **Streaming.** The markup of the reply this hook replaces has already streamed by the time
-``after_model`` runs, and a capped reply whose markup streamed streams nothing more. For a model from :func:`threetears.models.create_chat_model`, also pass
+``after_model`` runs. What the cap adds streams after it, measured against what the step's own model
+run streamed, so with ``astream_events`` (``on_chat_model_stream``) the tokens sum to the saved reply. One
+limit: LangGraph's ``stream_mode="messages"`` sends a model run that did not stream as one whole message
+when it ends, which ``astream_events`` carries as no token; on a model that never streams, the cap then
+streams the whole capped reply there too, so ``messages`` mode shows its prose twice. A model that streams
+shows it once in both modes. For a model from :func:`threetears.models.create_chat_model`, also pass
 ``recover_written_tool_calls=True`` there: the model then holds markup off the stream and promotes
 in its own output, and this middleware handles what is left (a call to a tool that was not offered,
 or a model from elsewhere).
@@ -50,19 +55,23 @@ Needs the ``models`` extra (``3tears-langgraph[models]``); ``threetears.langgrap
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
+from types import MappingProxyType
 from typing import Annotated, Any, Final, NotRequired, cast
+from uuid import UUID
 
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse, hook_config
 from langchain.agents.middleware.types import AgentState, ExtendedModelResponse, PrivateStateAttr
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, GenerationChunk, LLMResult
 from langchain_core.tracers.context import register_configure_hook
+from langgraph.errors import GraphBubbleUp
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
-from threetears.langgraph._said_text import SaidTextChatModel
+from threetears.langgraph._said_text import SaidTextChatModel, model_call_failure
 from threetears.models.written_tool_calls import (
     WRITTEN_CALLS_DROPPED,
     bound_tool_names,
@@ -73,7 +82,7 @@ from threetears.models.written_tool_calls import (
     resolved_written_calls,
     strip_written_tool_calls,
 )
-from threetears.observe import get_logger
+from threetears.observe import contain, get_logger
 
 __all__ = ["WrittenToolCallMiddleware"]
 
@@ -93,27 +102,77 @@ _DEFAULT_FALLBACK_TEXT = "I tried to use a tool and it didn't run, so I have no 
 #: The agent-state key the middleware keeps its record under.
 _STATE_KEY: Final = "written_tool_calls"
 
+#: What the log says when the stand-in that streams the capped reply fails.
+_STAND_IN_FAILED: Final = "the written-call cap's stand-in call failed; the capped reply is saved unstreamed"
+
 
 class _Heard(BaseCallbackHandler):
-    """The text a model step streamed, so the cap streams only what it did not say. One per model call."""
+    """What each model run inside one model step streamed, and the message each ended on. One per model call.
+
+    Another middleware's own model call inside the step (a summary, say) streams too, so the text is kept per
+    run, and :meth:`said` answers for the run that wrote the step's reply.
+    """
 
     run_inline = True
 
     def __init__(self) -> None:
         """start with nothing heard."""
         super().__init__()
-        self.text = ""
+        self.texts: Mapping[UUID, str] = MappingProxyType({})
+        self.ended: Mapping[UUID, str | None] = MappingProxyType({})
 
-    def on_llm_new_token(self, token: str | list[str | dict[str, Any]], **kwargs: Any) -> None:
-        """record one streamed token's text.
+    def on_llm_new_token(
+        self,
+        token: str | list[str | dict[str, Any]],
+        *,
+        chunk: GenerationChunk | ChatGenerationChunk | None = None,
+        run_id: UUID,
+        **kwargs: Any,
+    ) -> None:
+        """record one streamed token's text against its run.
 
-        :param token: the token; only a text token is recorded, as a reply's ``.text`` reads its text
+        :param token: the token: text, or content blocks (Anthropic with tools, the Responses API)
         :ptype token: str | list[str | dict[str, Any]]
+        :param chunk: the chunk the token came in, whose message's ``.text`` reads text from either form
+        :ptype chunk: GenerationChunk | ChatGenerationChunk | None
+        :param run_id: the model run
+        :ptype run_id: UUID
         :param kwargs: the callback's other arguments
         :ptype kwargs: Any
         """
-        if isinstance(token, str):
-            self.text += token
+        text: str = ""
+        if isinstance(chunk, ChatGenerationChunk):
+            text = str(chunk.message.text)
+        elif isinstance(token, str):
+            text = token
+        if text:
+            self.texts = MappingProxyType({**self.texts, run_id: self.texts.get(run_id, "") + text})
+
+    def on_llm_end(self, response: LLMResult, *, run_id: UUID, **kwargs: Any) -> None:
+        """record the message a run ended on.
+
+        :param response: the run's result
+        :ptype response: LLMResult
+        :param run_id: the model run
+        :ptype run_id: UUID
+        :param kwargs: the callback's other arguments
+        :ptype kwargs: Any
+        """
+        ids = [g.message.id for gens in response.generations for g in gens if isinstance(g, ChatGeneration)]
+        self.ended = MappingProxyType({**self.ended, run_id: ids[0] if ids else None})
+
+    def said(self, reply: AIMessage) -> str | None:
+        """What streamed of the run that wrote ``reply``; ``None`` when that run cannot be told apart.
+
+        :param reply: the step's reply
+        :ptype reply: AIMessage
+        :return: the streamed text (empty when the run did not stream), or ``None``
+        :rtype: str | None
+        """
+        runs = [run for run, ended_on in self.ended.items() if reply.id is not None and ended_on == reply.id]
+        if not runs and len(self.ended) == 1:
+            runs = list(self.ended)
+        return self.texts.get(runs[0], "") if len(runs) == 1 else None
 
 
 #: while set, every run started in this context reports its tokens to the handler it holds
@@ -242,19 +301,21 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
             alone when no prose is left
         :rtype: str
         """
-        prose = strip_written_tool_calls(reply.text)
+        # a reply the model cut is already its prose, exactly as it streamed; any other is cut here
+        cut = WRITTEN_CALLS_DROPPED in reply.response_metadata
+        prose = reply.text.rstrip() if cut else strip_written_tool_calls(reply.text)
         log.warning(
             "the model still wrote a tool call that cannot run after %d corrections; its reply keeps only its prose",
             self.max_corrections,
-            extra={"extra_data": {"prose_left": bool(prose), "written": written, "not_offered": not_offered}},
+            extra={"extra_data": {"prose_left": bool(prose.strip()), "written": written, "not_offered": not_offered}},
         )
-        # the reply was shown as its prose; a cut call promised an action, so the fallback follows it
-        if prose and WRITTEN_CALLS_DROPPED in reply.response_metadata:
-            return f"{prose}\n\n{self.fallback_text}"
-        return prose or self.fallback_text
+        if not prose.strip():
+            return self.fallback_text
+        # a cut call promised an action, so the fallback follows the prose that was shown
+        return f"{prose}\n\n{self.fallback_text}" if cut else prose
 
     def _cap(
-        self, response: ModelResponse, request: ModelRequest, corrections: int, heard: str
+        self, response: ModelResponse, request: ModelRequest, corrections: int, heard: _Heard
     ) -> tuple[ModelResponse, ModelRequest | None]:
         """On the last try, ``response`` with a reply that still cannot run capped; and the stand-in to stream.
 
@@ -264,8 +325,8 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
         :ptype request: ModelRequest
         :param corrections: the corrections so far
         :ptype corrections: int
-        :param heard: the text the step streamed
-        :ptype heard: str
+        :param heard: what the step streamed
+        :ptype heard: _Heard
         :return: the response (capped, or as it was) and the stand-in request that streams what the capped
             reply adds to what already streamed, or ``None`` when nothing is capped or nothing is added
         :rtype: tuple[ModelResponse, ModelRequest | None]
@@ -280,9 +341,7 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
         capped = reply.model_copy(update={"content": text})
         result = [capped if m is reply else m for m in response.result]
         response = ModelResponse(result=result, structured_response=response.structured_response)
-        # only what the capped text adds to what streamed is still to say; all of it when nothing streamed, and
-        # nothing when the markup itself streamed, which no later token can take back
-        added = text[len(heard) :] if text.startswith(heard) else ""
+        added = _unsaid(text, heard.said(reply))
         stand_in = request.override(model=SaidTextChatModel(text=added), tool_choice=None) if added else None
         return response, stand_in
 
@@ -305,9 +364,16 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
             response = handler(to_run)
         finally:
             _HEARD.reset(listening)
-        capped, stand_in = self._cap(response, to_run, corrections, heard.text)
+        capped, stand_in = self._cap(response, to_run, corrections, heard)
         if stand_in is not None:
-            handler(stand_in)
+            try:
+                handler(stand_in)
+            except GraphBubbleUp:
+                raise
+            except Exception as exc:
+                # the capped reply is already built; it is saved, unstreamed
+                failure, fields = model_call_failure(exc)
+                contain(failure, log=log, what=_STAND_IN_FAILED, extra={"call": "cap", **fields})
         return self._recorded(capped, to_run, corrections, capped=capped is not response)
 
     async def awrap_model_call(
@@ -329,9 +395,16 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
             response = await handler(to_run)
         finally:
             _HEARD.reset(listening)
-        capped, stand_in = self._cap(response, to_run, corrections, heard.text)
+        capped, stand_in = self._cap(response, to_run, corrections, heard)
         if stand_in is not None:
-            await handler(stand_in)
+            try:
+                await handler(stand_in)
+            except GraphBubbleUp:
+                raise
+            except Exception as exc:
+                # the capped reply is already built; it is saved, unstreamed
+                failure, fields = model_call_failure(exc)
+                contain(failure, log=log, what=_STAND_IN_FAILED, extra={"call": "cap", **fields})
         return self._recorded(capped, to_run, corrections, capped=capped is not response)
 
     @hook_config(can_jump_to=["model"])
@@ -381,6 +454,27 @@ class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]
         # the step was capped in wrap_model_call unless another middleware changed the reply since
         text = self._capped_text(reply, written, not_offered)
         return {"messages": [reply.model_copy(update={"content": text})], **settled}
+
+
+def _unsaid(text: str, said: str | None) -> str:
+    """What of the capped ``text`` the live stream has not shown, given what the step's own run streamed.
+
+    Compared as the stripper reads the stream, not only by raw prefix: the stream's markup, a leading line
+    break or a run of blank lines it kept are no reason to say the capped text again or to say nothing.
+
+    :param text: the capped reply's text
+    :ptype text: str
+    :param said: what the run that wrote the reply streamed, or ``None`` when that run cannot be told apart
+    :ptype said: str | None
+    :return: the rest to stream; empty when nothing is owed or it cannot be told what was shown
+    :rtype: str
+    """
+    if said is None:
+        return ""
+    if text.startswith(said):
+        return text[len(said) :]
+    shown = strip_written_tool_calls(said)
+    return text[len(shown) :] if text.startswith(shown) else ""
 
 
 def _written(reply: AIMessage, offered: list[str]) -> bool:

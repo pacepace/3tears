@@ -570,3 +570,33 @@ class TestACutCallThatCannotRunIsNamed:
         message = AIMessage(content=_INVOKE)
         assert promote_written_tool_calls(message, ["tool_search"], drop_unpromoted=True)
         assert WRITTEN_CALLS_DROPPED not in message.response_metadata
+
+
+class TestACutIsLogged:
+    """An operator chasing a reply that said "Sure." and then did nothing finds the cut call in the log, by name."""
+
+    def test_a_cut_call_that_cannot_run_is_logged_at_warning_with_its_names(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.INFO, logger="threetears.models.written_tool_calls"):
+            promote_written_tool_calls(AIMessage(content="Sure.\n\n" + _INVOKE), ["look_up"], drop_unpromoted=True)
+
+        [record] = [r for r in caplog.records if r.getMessage().startswith("written tool calls that could not run")]
+        assert record.levelno == logging.WARNING
+        assert record.__dict__["extra_data"] == {
+            "count": 2,
+            "tool_names": ["tool_search", "tool_search"],
+            "beside_a_made_call": False,
+        }
+
+    def test_an_echo_beside_a_made_call_is_logged_at_info(self, caplog: pytest.LogCaptureFixture) -> None:
+        message = AIMessage(
+            content=_DSML, tool_calls=[{"name": "conversation_recall", "args": {}, "id": "c1", "type": "tool_call"}]
+        )
+        with caplog.at_level(logging.INFO, logger="threetears.models.written_tool_calls"):
+            promote_written_tool_calls(message, ["conversation_recall"], drop_unpromoted=True)
+
+        [record] = [r for r in caplog.records if r.getMessage().startswith("written tool calls that could not run")]
+        assert record.levelno == logging.INFO
+        assert record.__dict__["extra_data"]["beside_a_made_call"] is True
+        assert record.__dict__["extra_data"]["tool_names"] == ["conversation_recall"]

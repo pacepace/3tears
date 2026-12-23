@@ -61,7 +61,7 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
-from threetears.langgraph._said_text import SaidTextChatModel
+from threetears.langgraph._said_text import SaidTextChatModel, model_call_failure
 from threetears.observe import contain, get_logger
 
 __all__ = [
@@ -296,41 +296,6 @@ class _MayFail:
     extra: Mapping[str, object] = field(default_factory=dict)
 
 
-class _ModelCallFailedError(Exception):
-    """What the log records in place of a failed retry or stand-in call's own exception.
-
-    A provider's error message and traceback can echo the prompt, so neither is logged: this
-    carries only the original exception's class name (and its HTTP status, when the provider
-    types one), has no traceback and no cause, and is what :func:`threetears.observe.contain`
-    logs and counts.
-    """
-
-
-def _redacted(exc: Exception) -> _ModelCallFailedError:
-    """A stand-in for ``exc`` that names its class and status and carries none of its text.
-
-    :param exc: the provider call's exception
-    :ptype exc: Exception
-    :return: the stand-in, never raised
-    :rtype: _ModelCallFailedError
-    """
-    status = _status_code(exc)
-    named = type(exc).__name__ if status is None else f"{type(exc).__name__} (status {status})"
-    return _ModelCallFailedError(named)
-
-
-def _status_code(exc: Exception) -> int | None:
-    """The HTTP status a provider's exception types as ``status_code``, if it does.
-
-    :param exc: the exception
-    :ptype exc: Exception
-    :return: the status, or ``None``
-    :rtype: int | None
-    """
-    status = getattr(exc, "status_code", None)
-    return status if isinstance(status, int) and not isinstance(status, bool) else None
-
-
 class _Driver:
     """Runs one plan: hands each call's response back to it, and absorbs the failures it survives.
 
@@ -404,12 +369,9 @@ class _Driver:
         step = self._step
         if not isinstance(step, _MayFail):
             raise TypeError("only a call the plan survives is absorbed") from exc
-        fields: dict[str, object] = {**step.extra, "error_type": type(exc).__name__}
-        status = _status_code(exc)
-        if status is not None:
-            fields["status_code"] = status
+        failure, fields = model_call_failure(exc)
         # Never the exception itself: a provider's message and traceback can echo the prompt.
-        contain(_redacted(exc), log=log, what=step.what, extra=fields)
+        contain(failure, log=log, what=step.what, extra={**step.extra, **fields})
         self._advance(lambda: self._plan.send(None))
 
 

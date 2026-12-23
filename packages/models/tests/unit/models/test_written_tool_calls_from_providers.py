@@ -7,6 +7,7 @@ finished ``ainvoke`` / ``invoke``.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import pytest
@@ -367,6 +368,26 @@ class TestACutCallThatCannotRunIsNamed:
         assert result.tool_calls == []
         assert _text(result) == prose
         assert result.response_metadata[WRITTEN_CALLS_DROPPED] == names
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True], ids=["finished", "streamed"])
+    async def test_the_cut_is_logged_with_its_names(self, streaming: bool, caplog: pytest.LogCaptureFixture) -> None:
+        """Flips if the stream's cut goes unlogged: OpenRouter's invoke is collected from the stream."""
+        reply = "Sure.\n\n" + _call("1+1", "delete_everything")
+        wire = ChatCompletionsWire(deltas=text_deltas(reply), message={"role": "assistant", "content": reply})
+        model = openai_model(
+            wire, recover_written_tool_calls=True, drop_unpromoted_written_calls=True, streaming=streaming
+        )
+        with caplog.at_level(logging.INFO, logger="threetears.models.written_tool_calls"):
+            await model.bind_tools([DottedTool()]).ainvoke("hi")
+
+        [record] = [r for r in caplog.records if r.getMessage().startswith("written tool calls that could not run")]
+        assert record.levelno == logging.WARNING
+        assert record.__dict__["extra_data"] == {
+            "count": 1,
+            "tool_names": ["delete_everything"],
+            "beside_a_made_call": False,
+        }
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("streaming", [False, True], ids=["finished", "streamed"])
