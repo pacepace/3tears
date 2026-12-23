@@ -119,9 +119,4 @@ def rewrite_campaign(
     raise AssertionError("unreachable: the last attempt returns or raises")
 
 
-__all__ = [
-    "CAMPAIGN_WRITE_ATTEMPTS",
-    "CampaignRewrite",
-    "CampaignRewriteStore",
-    "rewrite_campaign",
-]
+__all__ = ["rewrite_campaign"]
