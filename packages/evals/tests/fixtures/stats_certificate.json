@@ -1,6 +1,6 @@
 {
  "command": "uv run python packages/evals/scripts/certify_stats.py",
- "digest": "61df38a57d8e5eba676216965984aa8af10af8507d5e3c2a0200297ff1fc0650",
+ "digest": "c09b7c1eea9d4b43e41ce006a99bb9199780acb873b3a0a4dc333a6bd255a0c5",
  "entry_points": [
   "packages/evals/tests/advice_nulls.py",
   "packages/evals/tests/claim_loss_nulls.py",
@@ -13,7 +13,7 @@
   "packages/evals/scripts/certify_stats.py"
  ],
  "files": {
-  "packages/evals/scripts/certify_stats.py": "f70ca75c7c8e1b485466642f20cb152069feac7f356f312e3df4557bd1685a7d",
+  "packages/evals/scripts/certify_stats.py": "0ea5ff0910505dbcfc019117051d754ac676b9d0e22cf81d92e8e2bfd3f6558a",
   "packages/evals/src/threetears/evals/__init__.py": "c4aa760205843b1fa99a66ae82f83000ac42049da3e4536e48e467b39673536b",
   "packages/evals/src/threetears/evals/actions/__init__.py": "be4ba0a57308b7f987597d0e99dac20256c77700e57dafac222e1fcc60378fc7",
   "packages/evals/src/threetears/evals/actions/analyst.py": "ed9a2ab7612040fe464fc3205c06b50950ffb42089ec131e8af59da1c4d9553b",
@@ -41,7 +41,7 @@
   "packages/evals/src/threetears/evals/analysis/analyst/blocks.py": "2782e566156baeedd9cbb68b4803d9ea44818300b86add6d6dee1b30489a6fd6",
   "packages/evals/src/threetears/evals/analysis/analyst/cited.py": "6f6153c6baf026f161bf88631bd2ff20f069c50c3f4f4e2c70615909ef46708a",
   "packages/evals/src/threetears/evals/analysis/analyst/compare.py": "25374d5b72472e42467b71b36225a87c64ba1fb0198b954f1d13fa659e9fcb9c",
-  "packages/evals/src/threetears/evals/analysis/analyst/facts.py": "3fc685090aa0aeeebad3818b613f438914e11d066502d196f458566a6fa7fbe0",
+  "packages/evals/src/threetears/evals/analysis/analyst/facts.py": "c8b9d35f67b6dceffed4ffe0bbdf9feec157c1b0013c53e3ca20f696c3831bad",
   "packages/evals/src/threetears/evals/analysis/analyst/keys.py": "15fc102301ad68042c3919461e0a2428753bb9b0c12ae31aba7f0a40e4421461",
   "packages/evals/src/threetears/evals/analysis/analyst/levers.py": "1dbaf5d04672e1b5e0eff46c7d3b80037108805eb008cb9014be0ed0b3e74c3d",
   "packages/evals/src/threetears/evals/analysis/analyst/price.py": "9f98c09531d52648f748a55c05e7350dde53f2eada46b80ea4b47757d6845715",
@@ -88,7 +88,7 @@
   "packages/evals/src/threetears/evals/analysis/cells.py": "f026c2343b2a4f850e42edc790b9752ac1d9425ef34006aa5de50280b7789651",
   "packages/evals/src/threetears/evals/analysis/checks.py": "dc7613c8ffea56c02b31a565e5ed77fe125f8ae6c3d42be1b8a014526411d898",
   "packages/evals/src/threetears/evals/analysis/claim_read.py": "3c934acffe968fada714ae9c871f2188e8f790577791c39cafc1228055467116",
-  "packages/evals/src/threetears/evals/analysis/comparison_luck.py": "d93240bccb2cd38e286b67f893c81349670280bf01cacdd8e6fed70b3f478588",
+  "packages/evals/src/threetears/evals/analysis/comparison_luck.py": "d987b8d99a063e44c6a7e9d255b2935b10dba646eff6ea2ad345d5b6df249ef6",
   "packages/evals/src/threetears/evals/analysis/completeness.py": "631a76fc867f35d46b5990724d22afab529a00ab0c02748cbf848e43083b76ae",
   "packages/evals/src/threetears/evals/analysis/confusion.py": "b0e0f3f748ced139582f6df84aae1479ea9f3118cb97c44dad16b66af44af463",
   "packages/evals/src/threetears/evals/analysis/contention.py": "edcb45e6eb71bab0e5792363fc3944e218b2c59795ba9a6ec2f011dd7e7e737e",
@@ -112,7 +112,7 @@
   "packages/evals/src/threetears/evals/analysis/kinds.py": "4db54b76477f506f1c0b8d35427d033eb3cb4a96e6287b6686b804ff7599530b",
   "packages/evals/src/threetears/evals/analysis/label_queue.py": "9658206e3d3ccc2a132d62bf1c377e3fc48b945ee300846ee9ae9f26c5cf3150",
   "packages/evals/src/threetears/evals/analysis/latency_partition.py": "e390908cb906f17880b3bfb7a77cfd8a9a14e07869d4ad1cc53dc14b31a6316b",
-  "packages/evals/src/threetears/evals/analysis/lens_text.py": "10cb51ddfc5ee8e9bb919605293ad54cafd3d5883fd60fe4b8eeab985cd6f0cf",
+  "packages/evals/src/threetears/evals/analysis/lens_text.py": "25e3509d2229ee1b2f8611db6bb40023c0c4bfabc9ac8965e4705eaf751ff6ce",
   "packages/evals/src/threetears/evals/analysis/lenses/__init__.py": "acfc9801d195bcd046a269b0bb02998c5f9b04db8e68bf8d39cc80abdb68e88d",
   "packages/evals/src/threetears/evals/analysis/lenses/aggregation.py": "37a9dbfba5127e54c85904962343e71efb057a2c07860e009ff2d0445ad9a0f1",
   "packages/evals/src/threetears/evals/analysis/lenses/comparison_sets.py": "6ce79f9ba8baf6500c7797b4acc20fc3c34b49f10e97a17a28f03e1e51014aee",
@@ -124,7 +124,7 @@
   "packages/evals/src/threetears/evals/analysis/lenses/orphaned_runs.py": "f3a708bbc4c4be8292ac1c8342633dd7b3dda1e8e68fbaf29134882ac813650e",
   "packages/evals/src/threetears/evals/analysis/lenses/pivot.py": "2ccc3a8e5689c88ca36c7da955affdc9f9b5ea0115d73a5d7fe84b82420dbf52",
   "packages/evals/src/threetears/evals/analysis/lenses/program_budget.py": "1afbfdafea08e3d66365c7bb24490b11d9da06b9e1052eed05210ca753b731dd",
-  "packages/evals/src/threetears/evals/analysis/luck.py": "71f604660b098498f0b65fcd9e705404003d2dd6857cc1b8fd00eee1441934d5",
+  "packages/evals/src/threetears/evals/analysis/luck.py": "2082663e652b117833417c3edd1d741e90052dd6120642019b9579b57bb9ed96",
   "packages/evals/src/threetears/evals/analysis/measurement_windows.py": "d86b9aeaf08299afcb69a4fbfa1a964f6de605c59010b3344549f3af0a11357a",
   "packages/evals/src/threetears/evals/analysis/out_of_run_spend.py": "aef0d4ad6c2eca939565098e6196ecd3933fed71391797229881b216d331ae82",
   "packages/evals/src/threetears/evals/analysis/per_input.py": "c1751389177736fbd9d2d93767de0a0937b7c95b531a1bbeb5b0197e1d273c97",
@@ -136,7 +136,7 @@
   "packages/evals/src/threetears/evals/analysis/report/__init__.py": "4eb2ca619063607925be4cb1cfe19e566a002739b8b136e38d8999e6624a6069",
   "packages/evals/src/threetears/evals/analysis/report/aspect/__init__.py": "157a43efd7a233a20c8b0036e556282fd32d3d4c5727fdc3f991b02843f16595",
   "packages/evals/src/threetears/evals/analysis/report/aspect/common.py": "ace8cb23e60c1da2fa33b046711c2bd6dedc409bed0936a365fe4a21d5335bea",
-  "packages/evals/src/threetears/evals/analysis/report/aspect/contrasts.py": "ab3f4b54fa0fdadc57d60157d11598f533fa5555f64300c08d42cb93ac05d69c",
+  "packages/evals/src/threetears/evals/analysis/report/aspect/contrasts.py": "9460c46dbe97a13e50344113ec03055837161fd44ef0c0edc12b51da382263b2",
   "packages/evals/src/threetears/evals/analysis/report/aspect/guardrails.py": "5216abf9b178d707cc281ce216449995e921937109caa7aab05192c9790c0961",
   "packages/evals/src/threetears/evals/analysis/report/aspect/head.py": "b52e0a33047d39ad46be910657455f8301f6f268f94126e35cefac508fbcd801",
   "packages/evals/src/threetears/evals/analysis/report/aspect/method.py": "e39287b7eec474693aef7d413651db0551cf8a552c83ab01e6e193b97d98f6b8",
@@ -159,7 +159,7 @@
   "packages/evals/src/threetears/evals/analysis/report/campaign/names.py": "99f8eae3989571cb1bf9b80cb32b26eaf016043c0315a72efd3d4777e6d3330a",
   "packages/evals/src/threetears/evals/analysis/report/campaign/page.py": "729170b7c365015797d25a4a317d15eb4fe56a3a0ab0e4645853aead05d7a57b",
   "packages/evals/src/threetears/evals/analysis/report/campaign/provenance.py": "2a8a92667e5d9d8275e7c7a1150874a892b94aa8cb95bb5d7ebf03cef37fd8b9",
-  "packages/evals/src/threetears/evals/analysis/report/campaign/scorecard.py": "a5f4af490b5e321a5657768497be8f02cd8d71d70d92ab2787addd0b8c1cae73",
+  "packages/evals/src/threetears/evals/analysis/report/campaign/scorecard.py": "b94f397dd88a67c312c7207627569fcc97279fb93aa81827694d9956f7abbc30",
   "packages/evals/src/threetears/evals/analysis/report/campaign/warnings.py": "4a7b5ea8c676371e186f69228a09b33ffef8d08cbbbba0e21576ccc2fd969ffa",
   "packages/evals/src/threetears/evals/analysis/report/campaign_page.py": "6472d453f5207804bb04eb2610e51843d46ed864eab4eb7ca4f1e8b72d8ea6f3",
   "packages/evals/src/threetears/evals/analysis/report/chart_levels.py": "4ee5ae21a86db62736d5a1698c4a9478b7aa45f724f3d973791e0f1704f7078e",
@@ -175,27 +175,27 @@
   "packages/evals/src/threetears/evals/analysis/report/doc_page/compare_text.py": "549878eb67b3814e0cb2cc4e2a0e595d386a7daeb28f02e8eccec4f667690af6",
   "packages/evals/src/threetears/evals/analysis/report/doc_page/facts.py": "1faf1d4f279f703668511bc3ee8e599cd314e537ecfce13040c7fe30afc5f59b",
   "packages/evals/src/threetears/evals/analysis/report/doc_page/html.py": "1db9a60f5e0bca2cffc383d66b3aa6bc500a66416f6348275d838e0ef890e087",
-  "packages/evals/src/threetears/evals/analysis/report/doc_page/markdown.py": "32e7b385d99ef037dabfe6d93c5f5099f6859900814d9221f2afbf30bd4da1c5",
+  "packages/evals/src/threetears/evals/analysis/report/doc_page/markdown.py": "1bd02407a85bf4963df8a7d5a95a66d8326886f346a03a172931ab8e8acd32d1",
   "packages/evals/src/threetears/evals/analysis/report/doc_page/model.py": "651737911c20f11758b9fdbf548a70cd2e30cb7a718c64f18d8f1a1b1266f7b0",
   "packages/evals/src/threetears/evals/analysis/report/doc_page/prose.py": "1d7589d0ef924704552b5b21024e5d2815ce36fcc21c188cb037cac347d9aa57",
   "packages/evals/src/threetears/evals/analysis/report/doc_page/stopped.py": "c498b7e11f61d48608ffc42ba27829779b6b7d2a197a30af0558e2ef449fa357",
   "packages/evals/src/threetears/evals/analysis/report/doc_page/store.py": "5fca98668ad2612f0aac4b67e7928a20a06440578669d9e39f25d51d4efc350a",
-  "packages/evals/src/threetears/evals/analysis/report/doc_page/text.py": "6618efeeb828f372a043e5ec1f313403562a913a44f197415a5c92568a43d1fb",
+  "packages/evals/src/threetears/evals/analysis/report/doc_page/text.py": "e698cdb6471bdfc51343693ca7ff11e02d9c9da61051e4d50d43ab68c34bb726",
   "packages/evals/src/threetears/evals/analysis/report/doc_page/words.py": "cb0a13f0ec5ec330f4e05346429d55414545d55edc7126155787202be962a1a6",
   "packages/evals/src/threetears/evals/analysis/report/fact_arms.py": "83cf0b1e34305e25bc37861e3cabb3a473880b201f6db0c85a14bc5bde3048bd",
   "packages/evals/src/threetears/evals/analysis/report/figure_keys.py": "2adca4b36a939ffe5a39a6716f7d72c726373cafd2192261c24aceb5d537523b",
   "packages/evals/src/threetears/evals/analysis/report/figures.py": "14af00cf06b1865799c80be4e3b708f5c93047f4cfe42a5b88542aa52edb97a8",
-  "packages/evals/src/threetears/evals/analysis/report/forms.py": "d7877b7b77f2b577bb30bb6f7f93e0ce68c64257e73fe2af241bd68563e1a116",
+  "packages/evals/src/threetears/evals/analysis/report/forms.py": "9bc13ee90ac8ccc7590d6a8e42acdae93b53355002ed5affa51f306ff9aeb372",
   "packages/evals/src/threetears/evals/analysis/report/gates.py": "d74e623ab3bc3b3fcac38063ec2949393c545b2f9370e61fcc4a19370aa03ce1",
   "packages/evals/src/threetears/evals/analysis/report/html_parts.py": "bf218fafb034dc71c3a96ce1cbac3f1bfa86f7430e4a61bda325ea3180010760",
   "packages/evals/src/threetears/evals/analysis/report/keys/__init__.py": "3d75d49e3ed4cee573277738c726e2c2ffbec8c73050ca2c5c054a0412176af2",
-  "packages/evals/src/threetears/evals/analysis/report/keys/cost_sources.py": "c0981da94202e70897486fab1709a2aaeaf9276e627ca515f92ead7614f87237",
+  "packages/evals/src/threetears/evals/analysis/report/keys/cost_sources.py": "7a3a65353f56130d59dda13c576a73c72204af50737d5d7498808be37a32b4d7",
   "packages/evals/src/threetears/evals/analysis/report/keys/counts.py": "04f50734551245a8bf2304e144b48194d049d6b90305f469eedb17999e561b6f",
   "packages/evals/src/threetears/evals/analysis/report/keys/families.py": "3f1153e87010630dcf69d4a8343c372ca64a7257d62a9276530140d42ce7f361",
   "packages/evals/src/threetears/evals/analysis/report/keys/figure.py": "f3708dadb9bdb5178e55ea10e233c9eefb7b3c763d62350166653a190504862c",
   "packages/evals/src/threetears/evals/analysis/report/keys/grammar.py": "def547442b4c1751f3f582efb7bbfb31cdd11cab67433bf726d37b88cd9852a2",
   "packages/evals/src/threetears/evals/analysis/report/keys/levers.py": "488a07e008a7a814c5396d9f2ac87671086d3ad693a18fa0de8a503e42ef4856",
-  "packages/evals/src/threetears/evals/analysis/report/keys/luck.py": "4ae899bd3cedc86348253d0ef94f3e30b7c31c8e5a385899eae0afd9921ea6df",
+  "packages/evals/src/threetears/evals/analysis/report/keys/luck.py": "bfff77528a3fe3399168c1952f95fd372765d669b3b9cd218ccb145f7ba6b821",
   "packages/evals/src/threetears/evals/analysis/report/keys/multiples.py": "fa39bd6ca91717a5e7ac61487c3da6681b26a62ec3eaaa02e8d446df43f138da",
   "packages/evals/src/threetears/evals/analysis/report/keys/names.py": "260c5d04241b952e24b5b2061f694e7e91680c00dcd9669dee087b6e88e229c6",
   "packages/evals/src/threetears/evals/analysis/report/keys/prices.py": "46b9b5a0ce88584a6f722723625f5100f139bd3fec75065360530ae406da6af0",
@@ -207,27 +207,28 @@
   "packages/evals/src/threetears/evals/analysis/report/keys/weakest.py": "bb057a6592224112f302d9283e01fc789facabce6e934cab7c7341c5e77e4f77",
   "packages/evals/src/threetears/evals/analysis/report/kit_colours.py": "36d5201c8c5a35a541f137156e0f04100bd7ffaa8d01f5f3658da9d534a90cdc",
   "packages/evals/src/threetears/evals/analysis/report/level_words.py": "b1130d1f82b3d9fcc3d4ec05249af9f5fa269b7afc48566e712d5ff974fc14e4",
-  "packages/evals/src/threetears/evals/analysis/report/luck_words.py": "81433d1db040ca559c4be849b3c952e81e7ab5060b33a9e1fb5cbdff4e298613",
+  "packages/evals/src/threetears/evals/analysis/report/luck_words.py": "464c46241b1c9120346206eee82d08e3b3a7762b536811c4151c533acdeb7647",
   "packages/evals/src/threetears/evals/analysis/report/md_parts.py": "ee133892e0c79ce7a735658cc9f4271de724994c713b619f20e017a94dac4030",
   "packages/evals/src/threetears/evals/analysis/report/model.py": "d657f1c18f27613dfb9e0886deb6c4d7bb4577a393aea0079c8cb5ced4d96779",
-  "packages/evals/src/threetears/evals/analysis/report/number_forms/__init__.py": "a2ab6bfb5c95269c93faf9b78620acf4dc04b5d995d800e3fe452e910ac96135",
+  "packages/evals/src/threetears/evals/analysis/report/number_forms/__init__.py": "f9e0daf94112d689f7baf0b5ceb22d994dd8401792dae9ceef324945e3dbda5b",
   "packages/evals/src/threetears/evals/analysis/report/number_forms/code_page.py": "ee62b4636cc7fc8d5935195839ae001c94965bea9072362118ea27b6f0a0fbef",
+  "packages/evals/src/threetears/evals/analysis/report/number_forms/fixed.py": "6e589c6407e514985dd3aa759da38fb22e4fe8e59371914ae14e0363d02a68ee",
   "packages/evals/src/threetears/evals/analysis/report/number_forms/intervals.py": "492153bfb7cd09f2c0d770f72a532d3352a05e8c6a301bf8e544293fa2c7b26e",
   "packages/evals/src/threetears/evals/analysis/report/number_forms/kinds.py": "588266b835370e479084cc33aca3d743ee8078169268af065d0dd6f8be3ddb33",
   "packages/evals/src/threetears/evals/analysis/report/number_forms/policy.py": "dcccf2599d036b97f0f4810aaa35b5634c19eaeab95cbd1717ce630131101273",
-  "packages/evals/src/threetears/evals/analysis/report/number_forms/printed.py": "7d94f3085d4eb935c8e838076150e4d6222393afae2f5730b3c52db433830a5e",
+  "packages/evals/src/threetears/evals/analysis/report/number_forms/printed.py": "6c2febb074155d72746d3a9ae7277e81638b3ec1ab6bf797f51e023f8aa2e688",
   "packages/evals/src/threetears/evals/analysis/report/number_forms/sets.py": "324315fc6f76d80fc1bdfd91774fcd8da4626ce193b9258c88353ff9d5ed32b7",
   "packages/evals/src/threetears/evals/analysis/report/number_forms/written.py": "12f6643d61130058975fd7fa99346bab746aa4ce93961d46800b8303879328b0",
   "packages/evals/src/threetears/evals/analysis/report/parts/__init__.py": "015a0c73a26f1a49ec01d49b4d1b70c952534aa78b8c672213c7a7ef3b013ecf",
-  "packages/evals/src/threetears/evals/analysis/report/parts/appendix_words.py": "739b7f37c9f75d9d9a04d00aa15a4a459ea787aacf0e1babfd24676a7f0ea426",
+  "packages/evals/src/threetears/evals/analysis/report/parts/appendix_words.py": "9bd71571e6aed279963b7c50b649ac0ef74f932901cfef5aeb9d9cc70bb1db86",
   "packages/evals/src/threetears/evals/analysis/report/parts/charting.py": "c11eae3c43be9b20656d8716d72fc49feab548b9226bb87c3410b283d56f293a",
-  "packages/evals/src/threetears/evals/analysis/report/parts/cost_sources.py": "b5b9329dea65d349c7ecba8cdd1f823932ead309fa530e27b396653674a29543",
-  "packages/evals/src/threetears/evals/analysis/report/parts/full_results.py": "bd376c834264b4bcf03af8a7e93549aef4d3d5b98dc1c5624517293d9ff5567a",
+  "packages/evals/src/threetears/evals/analysis/report/parts/cost_sources.py": "fb062ad6f685f1c26156f1ef018cb784f1398d01d33c5c4b5995115455d91fa5",
+  "packages/evals/src/threetears/evals/analysis/report/parts/full_results.py": "64a21711f680ebff1477f598c86fc69b01e158c293069d1efafa7cce057b0e33",
   "packages/evals/src/threetears/evals/analysis/report/parts/look.py": "dc66d17c26681cef63bfc1b38e56be9a9ad1d2b5ac0a318f020c7c2a1650674a",
   "packages/evals/src/threetears/evals/analysis/report/parts/model.py": "48ce3f9965f7c84bd8891920664cadb878ef724290c361b075a1306a72edb32a",
   "packages/evals/src/threetears/evals/analysis/report/parts/resolve.py": "6235f0a8f2edb0d56ece4a44ffdf35c3d21b94ea6da14dc2547afa9940c430b0",
   "packages/evals/src/threetears/evals/analysis/report/parts/resolve_cells.py": "fa9ce149dcb82b5cfbdd23fc90299f3d35e0dac5df7ae4cee26d9247aec5d7cd",
-  "packages/evals/src/threetears/evals/analysis/report/parts/resolve_changes.py": "d23697f8947087504f4bfed5da35e4f4036e5472051896227337d0b42d297584",
+  "packages/evals/src/threetears/evals/analysis/report/parts/resolve_changes.py": "8cd39d3623d2d0971984ca442393811d3d9b8828f816901bc176543e62375d02",
   "packages/evals/src/threetears/evals/analysis/report/parts/resolve_examples.py": "05c373e186ecf77f3178ebc6b0d89e1bbfc35f75e3c824a8177c84e42e87c2cb",
   "packages/evals/src/threetears/evals/analysis/report/parts/resolve_gates.py": "3c527f9ce2fd6cd83cdd60e8a597e004c42e410cedc781a8cd2030036287e573",
   "packages/evals/src/threetears/evals/analysis/report/parts/resolve_magnitudes.py": "586c10a25ec8e9201d88a3cb7fbc098d0f95e77c11b76e97785f06199db0504d",
@@ -241,13 +242,13 @@
   "packages/evals/src/threetears/evals/analysis/report/serialize.py": "b1169a72c82832d07fee3c5db75cadb52d1ccf1ee45ee61e80a572ca751ffd40",
   "packages/evals/src/threetears/evals/analysis/report/serialize_html.py": "f4239193d0e1c26db35ef93766c5775caaabda31af3fd845bd08cafc8769eea7",
   "packages/evals/src/threetears/evals/analysis/report/serialize_md.py": "7b06efc7897c39d839359c355d05365d58799af0b31418df2a8850e4359effec",
-  "packages/evals/src/threetears/evals/analysis/report/setting_words.py": "c43617b2c091e47cd69ffb7357902f0fecd4038289e3d77ee5ef9b0216b1745b",
+  "packages/evals/src/threetears/evals/analysis/report/setting_words.py": "c3eb1a57e8fbd5627a1a95cea3728de8945b6c26e99e866d3b57df05bbc1d29f",
   "packages/evals/src/threetears/evals/analysis/report/svg.py": "4ae57717380e08b214541b9ee531300c24a91ac7d4c117c53cb853ea09554add",
   "packages/evals/src/threetears/evals/analysis/report/unit_once.py": "b7fb4ac27fd2efa5ef5528076ed6897a95b27b8b9c12869c9ef8165ec0fafbe4",
   "packages/evals/src/threetears/evals/analysis/report/verdict.py": "2d4fc33ae106cc7e7d901e01dca2138f65a45ccd4d2d0968412fa745c14d24bc",
   "packages/evals/src/threetears/evals/analysis/report/words.py": "fe6904cd58b2e125bde31635276aa805b556209327f4406a4964447503dfd1ae",
-  "packages/evals/src/threetears/evals/analysis/report_input.py": "1f78f287fa3b9cab4308d294ebc9a601e1bf7ba92ec069342cde9b98d12e58b3",
-  "packages/evals/src/threetears/evals/analysis/report_input_build.py": "f7464844289688bba0f9956c0ac526c79067162aecedd543ef32a2aaa6858ef3",
+  "packages/evals/src/threetears/evals/analysis/report_input.py": "b1ef86ce732fcf2442acd2348a46586d79cf12628778940f819c8f13df2c4464",
+  "packages/evals/src/threetears/evals/analysis/report_input_build.py": "dd2c4e034a9479e21ad621c3a5da06dfd3838801067a8c78b65cb57341c10244",
   "packages/evals/src/threetears/evals/analysis/report_margins.py": "1b5fe09628651e952b70ffdba50e48c22ee459b10553cfc585392f2fcffb776d",
   "packages/evals/src/threetears/evals/analysis/reporting.py": "02d23ec1307e764baf1ddb610567ae97993fa6e35bf8179bb0fb40bbae620751",
   "packages/evals/src/threetears/evals/analysis/revisions.py": "e0fb06a8d0422255a785049bb4f065e2ef3e6d0df1db3cc7afb8c65e66d8e8fe",
@@ -559,7 +560,7 @@
   "packages/evals/tests/null_newcomers.py": "1b82e0ce4323830950257f304d749a203258e02f3c0d38c6b2ae87af3c98a554",
   "packages/evals/tests/off_loop.py": "4eda432324e7125974c82cae3153662b8dcd06d4bd89a75a6159f2ec2e48b943",
   "packages/evals/tests/simulation_support.py": "5f3bd32355090a26b569947ee0b32a45a9b5a653b6eeb19ea0b46ec19a23b101",
-  "packages/evals/tests/stats_certificate.py": "e41d338a3f9b18c18ba6d4507dc3f127ca8d97dc385abd5716ce07d949e3b43a",
+  "packages/evals/tests/stats_certificate.py": "1c64f8261e452050929f894c6a2e5284fecc503239095799ffffd9944983476e",
   "packages/evals/tests/test_certified_simulations.py": "7a76b6b312d21a98abf4b1852bac8830bdfe69399dd51d4ce4a85f38a92e3cb4",
   "packages/evals/tests/v15_shapes.py": "571f6ed22383d3bc087aebe8bc9497fe8e386e04cb9cb29c945568bb0e947ee6",
   "packages/interfaces/src/threetears/interfaces/__init__.py": "a3beb1e27dc40edb81b326a5f3320d958064d70fe0cd9f92f5f35e5de3f6ddbd",
@@ -577,8 +578,8 @@
   "packages/interfaces/src/threetears/interfaces/keyed/sweeps.py": "26ca6f5b7a218d5e3da1c670a65c568767d554855e80c4834f4bccae7ef7043f",
   "packages/interfaces/src/threetears/interfaces/keyed/writes.py": "6be7d4d7d764af7750d4e92f5ae22e5d7c26160eb9697ace44061b43e8607b64"
  },
- "pool_request": "a74f652977892ed9d811b17b41c4f32a",
- "wall_s": 2491,
+ "pool_request": "68649d83ac64c59547b794649d2f6af9",
+ "wall_s": 1850,
  "claims": [
   {
    "id": "small-n.once.binary",
@@ -1932,121 +1933,121 @@
   },
   {
    "id": "luck.shares-lost.12.likely",
-   "says": "Between two identical arms paired over 12 cases (the share of six trials passed, a rare pass, one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 10% or less at most 10% of the time. Every case at six trials against four, the most uneven still shown, is not claimed.",
+   "says": "Between two identical arms paired over 12 cases (the share of six trials passed, a rare pass, one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 10% or less at most 10% of the time. An arm run fewer times on every case and still shown, five trials against four say, is not claimed.",
    "test": "at_most",
    "target": 0.1,
-   "count": 2334,
-   "replicates": 36518,
+   "count": 2300,
+   "replicates": 36150,
    "bounds": [
-    0.0614260438257066,
-    0.0664709512106168
+    0.061128984374117845,
+    0.06618897648193717
    ],
-   "figure": 0.0664709512106168,
+   "figure": 0.06618897648193717,
    "holds": true,
    "seeds": "luck-shares-lost-12-<index>, 0-63999, on luck.luck_p, those luck.luck_misled withholds left out"
   },
   {
    "id": "luck.shares-lost.12.clear",
-   "says": "Between two identical arms paired over 12 cases (the share of six trials passed, a rare pass, one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 1% or less at most 1% of the time. Every case at six trials against four, the most uneven still shown, is not claimed.",
+   "says": "Between two identical arms paired over 12 cases (the share of six trials passed, a rare pass, one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 1% or less at most 1% of the time. An arm run fewer times on every case and still shown, five trials against four say, is not claimed.",
    "test": "at_most",
    "target": 0.01,
-   "count": 78,
-   "replicates": 36518,
+   "count": 77,
+   "replicates": 36150,
    "bounds": [
-    0.00168872132922136,
-    0.002665034600655203
+    0.0016813280126372924,
+    0.002661443270916386
    ],
-   "figure": 0.002665034600655203,
+   "figure": 0.002661443270916386,
    "holds": true,
    "seeds": "luck-shares-lost-12-<index>, 0-63999, on luck.luck_p, those luck.luck_misled withholds left out"
   },
   {
    "id": "luck.shares-lost.40.likely",
-   "says": "Between two identical arms paired over 40 cases (the share of six trials passed, a rare pass, one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 10% or less at most 10% of the time. Every case at six trials against four, the most uneven still shown, is not claimed.",
+   "says": "Between two identical arms paired over 40 cases (the share of six trials passed, a rare pass, one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 10% or less at most 10% of the time. An arm run fewer times on every case and still shown, five trials against four say, is not claimed.",
    "test": "at_most",
    "target": 0.1,
-   "count": 3366,
-   "replicates": 35417,
+   "count": 3355,
+   "replicates": 35318,
    "bounds": [
-    0.09200400568906938,
-    0.098140795117518
+    0.09195538308771023,
+    0.09809950946985041
    ],
-   "figure": 0.098140795117518,
+   "figure": 0.09809950946985041,
    "holds": true,
    "seeds": "luck-shares-lost-40-<index>, 0-63999, on luck.luck_p, those luck.luck_misled withholds left out"
   },
   {
    "id": "luck.shares-lost.40.clear",
-   "says": "Between two identical arms paired over 40 cases (the share of six trials passed, a rare pass, one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 1% or less at most 1% of the time. Every case at six trials against four, the most uneven still shown, is not claimed.",
+   "says": "Between two identical arms paired over 40 cases (the share of six trials passed, a rare pass, one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 1% or less at most 1% of the time. An arm run fewer times on every case and still shown, five trials against four say, is not claimed.",
    "test": "at_most",
    "target": 0.01,
-   "count": 287,
-   "replicates": 35417,
+   "count": 286,
+   "replicates": 35318,
    "bounds": [
-    0.00719614331513019,
-    0.00909275518906777
+    0.0071896316594242116,
+    0.009088301657324604
    ],
-   "figure": 0.00909275518906777,
+   "figure": 0.009088301657324604,
    "holds": true,
    "seeds": "luck-shares-lost-40-<index>, 0-63999, on luck.luck_p, those luck.luck_misled withholds left out"
   },
   {
    "id": "luck.costs-lost.12.likely",
-   "says": "Between two identical arms paired over 12 cases (the mean of six skewed costs (log-normal, sigma 1.5), one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 10% or less at most 10% of the time, within a tolerance of one point. Every case at six trials against four, the most uneven still shown, is not claimed.",
+   "says": "Between two identical arms paired over 12 cases (the mean of six skewed costs (log-normal, sigma 1.5), one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 10% or less at most 10% of the time, within a tolerance of one point. An arm run fewer times on every case and still shown, five trials against four say, is not claimed.",
    "test": "at_most",
    "target": 0.11,
-   "count": 3689,
-   "replicates": 36562,
+   "count": 3651,
+   "replicates": 36162,
    "bounds": [
-    0.09782792741536683,
-    0.10402984047682179
+    0.09787543497872875,
+    0.10411348708046958
    ],
-   "figure": 0.10402984047682179,
+   "figure": 0.10411348708046958,
    "holds": true,
    "seeds": "luck-costs-lost-12-<index>, 0-63999, on luck.luck_p, those luck.luck_misled withholds left out"
   },
   {
    "id": "luck.costs-lost.12.clear",
-   "says": "Between two identical arms paired over 12 cases (the mean of six skewed costs (log-normal, sigma 1.5), one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 1% or less at most 1% of the time, within a tolerance of half a point. Every case at six trials against four, the most uneven still shown, is not claimed.",
+   "says": "Between two identical arms paired over 12 cases (the mean of six skewed costs (log-normal, sigma 1.5), one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 1% or less at most 1% of the time, within a tolerance of half a point. An arm run fewer times on every case and still shown, five trials against four say, is not claimed.",
    "test": "at_most",
    "target": 0.015,
-   "count": 359,
-   "replicates": 36562,
+   "count": 351,
+   "replicates": 36162,
    "bounds": [
-    0.008833646013633137,
-    0.010883216091740977
+    0.008721535498140694,
+    0.0107710019670752
    ],
-   "figure": 0.010883216091740977,
+   "figure": 0.0107710019670752,
    "holds": true,
    "seeds": "luck-costs-lost-12-<index>, 0-63999, on luck.luck_p, those luck.luck_misled withholds left out"
   },
   {
    "id": "luck.costs-lost.40.likely",
-   "says": "Between two identical arms paired over 40 cases (the mean of six skewed costs (log-normal, sigma 1.5), one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 10% or less at most 10% of the time, within a tolerance of one point. Every case at six trials against four, the most uneven still shown, is not claimed.",
+   "says": "Between two identical arms paired over 40 cases (the mean of six skewed costs (log-normal, sigma 1.5), one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 10% or less at most 10% of the time, within a tolerance of one point. An arm run fewer times on every case and still shown, five trials against four say, is not claimed.",
    "test": "at_most",
    "target": 0.11,
-   "count": 3553,
-   "replicates": 35413,
+   "count": 3540,
+   "replicates": 35291,
    "bounds": [
-    0.09721999702524634,
-    0.10350649490061553
+    0.0971934321982266,
+    0.10349023810626762
    ],
-   "figure": 0.10350649490061553,
+   "figure": 0.10349023810626762,
    "holds": true,
    "seeds": "luck-costs-lost-40-<index>, 0-63999, on luck.luck_p, those luck.luck_misled withholds left out"
   },
   {
    "id": "luck.costs-lost.40.clear",
-   "says": "Between two identical arms paired over 40 cases (the mean of six skewed costs (log-normal, sigma 1.5), one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 1% or less at most 1% of the time, within a tolerance of half a point. Every case at six trials against four, the most uneven still shown, is not claimed.",
+   "says": "Between two identical arms paired over 40 cases (the mean of six skewed costs (log-normal, sigma 1.5), one arm losing trials at random), counted only where the arms' trials are near enough in number for the figure to be shown, the luck figure reads 1% or less at most 1% of the time, within a tolerance of half a point. An arm run fewer times on every case and still shown, five trials against four say, is not claimed.",
    "test": "at_most",
    "target": 0.015,
-   "count": 385,
-   "replicates": 35413,
+   "count": 381,
+   "replicates": 35291,
    "bounds": [
-    0.009817810235220662,
-    0.01200694374379635
+    0.009744017602896674,
+    0.011929517001015355
    ],
-   "figure": 0.01200694374379635,
+   "figure": 0.011929517001015355,
    "holds": true,
    "seeds": "luck-costs-lost-40-<index>, 0-63999, on luck.luck_p, those luck.luck_misled withholds left out"
   },
@@ -2445,13 +2446,13 @@
    "says": "Watchers whose arms are b-slower-4x, three stops in ten cut by a second interrupt, separate below 2\u03b1: a continuation draws each cut cell afresh, which can lean the reading, and the print counts them.",
    "test": "share_below",
    "target": 0.1,
-   "count": 21,
+   "count": 23,
    "replicates": 1000,
    "bounds": [
-    0.01304519229038709,
-    0.03192233518041715
+    0.014634582325176736,
+    0.03431233761285396
    ],
-   "figure": 0.021,
+   "figure": 0.023,
    "holds": true,
    "seeds": "cut-b-slower-4x-<index>, 0-999, through the product"
   },
@@ -2460,13 +2461,13 @@
    "says": "Watchers whose arms are b-slower-20x, three stops in ten cut by a second interrupt, separate below 2\u03b1: a continuation draws each cut cell afresh, which can lean the reading, and the print counts them.",
    "test": "share_below",
    "target": 0.1,
-   "count": 34,
+   "count": 35,
    "replicates": 1000,
    "bounds": [
-    0.02365864810759795,
-    0.04718943861570718
+    0.024497527894758793,
+    0.04834238161422172
    ],
-   "figure": 0.034,
+   "figure": 0.035,
    "holds": true,
    "seeds": "cut-b-slower-20x-<index>, 0-999, through the product"
   },
@@ -3270,13 +3271,13 @@
    "says": "Under the null, an engine comparison of coin pairs (alike-20x, grade) read at a fixed count of 40 at \u03b1 by the bounded test, three of ten interrupts cut by a second, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 78,
+   "count": 76,
    "replicates": 2400,
    "bounds": [
-    0.025772901579420797,
-    0.040397119751239774
+    0.025029146059929425,
+    0.03947682864390417
    ],
-   "figure": 0.040397119751239774,
+   "figure": 0.03947682864390417,
    "holds": true,
    "seeds": "engine-fixed-alike-20x-grade-second-<index>, through the engine"
   },
@@ -3345,13 +3346,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-20x, grade) read at a fixed count of 40 at \u03b1 by the bounded test, three of ten interrupts cut by a second, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 87,
+   "count": 82,
    "replicates": 2400,
    "bounds": [
-    0.02913462697059766,
-    0.044523857752426566
+    0.027264113560390144,
+    0.042234065570045
    ],
-   "figure": 0.044523857752426566,
+   "figure": 0.042234065570045,
    "holds": true,
    "seeds": "engine-fixed-b-slower-20x-grade-second-<index>, through the engine"
   },
@@ -3495,13 +3496,13 @@
    "says": "Under the null, an engine comparison of coin pairs (alike-20x, grade) read over a plan of three looks, each at \u03b1/3 by the bounded test, three of ten interrupts cut by a second, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 39,
+   "count": 40,
    "replicates": 1500,
    "bounds": [
-    0.01855239568494764,
-    0.03537274562808007
+    0.019117869613302516,
+    0.03613674069767653
    ],
-   "figure": 0.03537274562808007,
+   "figure": 0.03613674069767653,
    "holds": true,
    "seeds": "engine-looks-alike-20x-grade-second-<index>, through the engine"
   },
@@ -3510,13 +3511,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-20x, check) read over a plan of three looks, each at \u03b1/3 by the bounded test, every interrupt cutting, separates more often than the uninterrupted watcher can (3%, engine.null.3.60.0.25.baseline): the cells the cuts draw afresh lean it.",
    "test": "above",
    "target": 0.03,
-   "count": 91,
+   "count": 110,
    "replicates": 1500,
    "bounds": [
-    0.049122879595161456,
-    0.07396522470161254
+    0.06065353663010109,
+    0.08771240604758429
    ],
-   "figure": 0.049122879595161456,
+   "figure": 0.06065353663010109,
    "holds": true,
    "seeds": "engine-looks-b-slower-20x-check-cut-<index>, through the engine"
   },
@@ -3555,13 +3556,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-20x, grade) read over a plan of three looks, each at \u03b1/3 by the bounded test, every interrupt cutting, separates more often than the uninterrupted watcher can (3%, engine.null.3.60.0.25.baseline): the cells the cuts draw afresh lean it.",
    "test": "above",
    "target": 0.03,
-   "count": 105,
+   "count": 109,
    "replicates": 1500,
    "bounds": [
-    0.05760677129294202,
-    0.08410694686062986
+    0.060043531713429826,
+    0.08699195807170784
    ],
-   "figure": 0.05760677129294202,
+   "figure": 0.060043531713429826,
    "holds": true,
    "seeds": "engine-looks-b-slower-20x-grade-cut-<index>, through the engine"
   },
@@ -3600,13 +3601,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-20x, grade) read over a plan of three looks, each at \u03b1/3 by the bounded test, three of ten interrupts cut by a second, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 52,
+   "count": 48,
    "replicates": 1500,
    "bounds": [
-    0.02599694956306122,
-    0.04521418846678743
+    0.023686581037514434,
+    0.04220521154185514
    ],
-   "figure": 0.04521418846678743,
+   "figure": 0.04220521154185514,
    "holds": true,
    "seeds": "engine-looks-b-slower-20x-grade-second-<index>, through the engine"
   },
