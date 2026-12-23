@@ -277,7 +277,7 @@ One run each. Commands are the Measurement paragraph's.
   failed only on brooks-14th-mbp, overloaded (300 s stalls, test processes killed); A1 of the same tree passed them.
   The cacheable share, which no rerun's batching moves, is the figure this plan's goal reads.
 - `cpu_quota` is no longer a cause in A' (it was in A).
-- Evidence for A' recorded by `prawduct-hook test-evidence record`: 64,540 passed in default, the 3 base reds in
+- Evidence for A' recorded by `prawduct-hook test-evidence record`: the default suite green, the 3 base reds in
   release (owner ruling 2026-12-13, fd01cd342 on evals/main: the gates go past them).
 
 ## Governance Checkpoints

@@ -309,7 +309,7 @@ is demoted instead.
 ### 4.3 In-repo tests and pages
 
 The cut re-points tests mechanically. A demoted import becomes a home-module import (`--home-for-left`), and test
-bodies do not change. 177 test files import a demoted or kept name from an old root, 91 of them
+bodies do not change. 177 files of tests import a demoted or kept name from an old root, 91 of them
 `assemble_context_bundle`, now `testing`. X5 holds one rule instead of a migration: each action that replaces a
 demoted function has a catalogue-level test of its result and of one refusal with its remedy.
 
@@ -359,20 +359,20 @@ Designed now, built in X0 and run by every later move:
 | Data paths | Every `files("threetears.evals...")` literal resolves in a fresh interpreter |
 | Recordings and digests | Rung 5 and `judge.jsonl` replay with zero misses; every identity golden, fingerprint and schema pin is unchanged |
 
-The in-repo churn is not paid twice. The cut re-points about 1,700 root-import statements in 523 test files. S6 and
+The in-repo churn is not paid twice. The cut re-points about 1,700 root-import statements in 523 files of tests. S6 and
 S9 re-point different statements (home imports of the modules they move) by re-running the script.
 
 ## 7. Build chunks
 
 | Chunk | Scope | Files owned (disjoint) | Size | Needs | Can start |
 |---|---|---|---|---|---|
-| X0 | The rule (rules 1 to 6, observed use, reached by definition, the Q1 switch); `defined_in` computed in its own generator (snapshot format 4 waits for X3); `reroot_map.py` with the epoch and prefix invariant; the stored-name pins of §6; a test placing every declared name, late ones included | new `scripts/role_roots.py`, new `scripts/reroot_map.py`, new `tests/test_role_roots_rule.py`, new `tests/test_stored_class_names.py`, new `tests/test_no_name_shadows_a_module.py` (marked xfail-strict until X3 renames the six) | about 450, 350 test | this revision | **Now** |
-| X1 | The script and its tests | new `scripts/reroot.py`, new `tests/test_reroot_script.py`, new `tests/fixtures/reroot/**` | about 900, 600 test | this revision | **Now** |
-| X2 | Four courier uses; `AWAITING_SHIPPED_USE` deleted | `tests/fixtures/courierhost/**`, new `tests/test_courier_shipped_uses.py`, the register in `scripts/surface_kinds.py`, `tests/test_declared_holdbacks.py` | about 220, 150 test | V on `evals/main` | **Now** |
+| X0 | The rule (rules 1 to 6, observed use, reached by definition, the Q1 switch); `defined_in` computed in its own generator (snapshot format 4 waits for X3); `reroot_map.py` with the epoch and prefix invariant; the stored-name pins of §6; a test placing every declared name, late ones included | new `scripts/role_roots.py`, new `scripts/reroot_map.py`, new `tests/test_role_roots_rule.py`, new `tests/test_stored_class_names.py`, new `tests/test_no_name_shadows_a_module.py` (marked xfail-strict until X3 renames the six) | about 450, and 350 in tests | this revision | **Now** |
+| X1 | The script and its tests | new `scripts/reroot.py`, new `tests/test_reroot_script.py`, new `tests/fixtures/reroot/**` | about 900, and 600 in tests | this revision | **Now** |
+| X2 | Four courier uses; `AWAITING_SHIPPED_USE` deleted | `tests/fixtures/courierhost/**`, new `tests/test_courier_shipped_uses.py`, the register in `scripts/surface_kinds.py`, `tests/test_declared_holdbacks.py` | about 220, and 150 in tests | V on `evals/main` | **Now** |
 | X4, part 1 | Prove §4.1's host-test replacements and §4.2's three kept doors on a throwaway clone of the host, outside `/opt/venv`, never pushed | none in this repo; findings to `.prawduct/artifacts/reroot-host-proof.md` | small | X0's planned map | After X0 |
 | X3 | The cut-over: one PR, three commits. (a) Roots, lazy tables, `EVAL_DOC_CLASSES`, emptied inits with their `__getattr__`, six renames, `EXTRAS`, `PUBLIC_ROOTS`, demotions, kits, 16 stored classes declared, O4, registers deleted, pages, the tier promise, `test_import_time` re-pointed, design-structure §4.3/Q6/§7 amended. (b) Script output over `src`, tests, examples, docs, README. (c) Regenerated files, snapshot format 4 | every evals file | hand about 2,000; mechanical about 1,900 statements | X0, X1, X2, X4 part 1, S5a-2's batch | At the next quiet point |
 | X4, part 2 | Handover | a note on #1199 | small | X3 | |
-| X5 | A catalogue-level test of result and refusal per replacing action, where missing | new `tests/test_replacing_actions.py` | about 300 test | X3 | |
+| X5 | A catalogue-level test of result and refusal per replacing action, where missing | new `tests/test_replacing_actions.py` | about 300 in tests | X3 | |
 
 **The judges and remedy chunks** add public names now (judges' `Check`, the remedy actions, O2's `ModelRates`). X0,
 X1 and X2 need nothing from them. X0's placement test judges any late name by rule, so a name that no rule places
