@@ -2590,6 +2590,9 @@ async def launch_arms(
         caller's own declaring no callable-kind contract, or no measure for a scorer.
     :raises ValidationFailedError: The launch refused.
     """
+    # Every argument as it was given, read before any other name is bound: a comparison that cannot continue is launched
+    # afresh from these, so an argument this function comes to take reaches that launch too.
+    given: dict[str, Any] = dict(locals())
     plain_cases = _plain_cases(cases)
     names = _case_names(plain_cases)
     plain_cases, strata = _case_strata(plain_cases, names)
@@ -3023,29 +3026,8 @@ async def launch_arms(
             raise
     if await run_blocking(host.blocking_executor, differs):
         # The comparison cannot continue: the new runs are archived, and every case runs as a new comparison.
-        return await launch_arms(
-            cases,
-            arms,
-            scorers,
-            scope_id=scope_id,
-            host=host,
-            template_name=template_name,
-            expected=expected,
-            label_field=label_field,
-            judge=judge,
-            intent=intent,
-            world=world,
-            goal_checks=goal_checks,
-            k=k,
-            max_cost_usd=max_cost_usd,
-            cell_timeout_s=cell_timeout_s,
-            fields=fields,
-            subject=subject,
-            margins=margins,
-            measure_latency=measure_latency,
-            said=new_comparison_sentence("an arm's levers, a grader's declaration or the judge changed"),
-            on_cancel=on_cancel,
-        )
+        afresh = new_comparison_sentence("an arm's levers, a grader's declaration or the judge changed")
+        return await launch_arms(**{**given, "earlier": None, "said": afresh})
     return await run_blocking(host.blocking_executor, partial(read, cancelled=False))
 
 
