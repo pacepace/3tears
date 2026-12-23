@@ -179,6 +179,11 @@ JUDGED_STATEMENT: Final[str] = "{judged}"
 #: judged where it is handed to the call. Cleaned, an interpolation like any other; never unseen
 CALLER_JUDGED: Final[str] = "{caller}"
 
+#: every token the walk writes into a statement's text to mark how it read a placeholder. Source text arrives on the
+#: same channel, so the walk escapes each one the code spells (``walker._unspelled_tokens``): a template's field name
+#: never decides how its read is judged
+WALK_TOKENS: Final[tuple[str, ...]] = (PK_TOKEN, JUDGED_STATEMENT, CALLER_JUDGED)
+
 #: a parenthesised body holding only an interpolation, cleaned: a FROM item's or a CTE's whose text the walk never saw
 _ONLY_INTERPOLATED: Final[re.Pattern[str]] = re.compile(r"\(\s*\{(?:pk)?\}\s*\)")
 #: what opens a FROM item that is a parenthesised body besides ``FROM`` and a comma of a FROM list (``_LISTED``):
