@@ -9,7 +9,7 @@ declared in ``NoWholeReadsConfig.partition_bounds``, the table onto :class:`Part
         "entities": PartitionBound(partition="story", reason="one story's derived index, rebuilt from its markdown"),
     }
 
-A whole read of a declared table (:data:`PARTITION_KINDS`: a whole select, count, delete or update, a filter on no key,
+A whole read of a declared table (:data:`_PARTITION_KINDS`: a whole select, count, delete or update, a filter on no key,
 a read of a table with no key) then passes, and so does a call into a function whose every whole read is one, and a
 ``whole-call`` (``rebuild()``) whose every function reached is. Each read let through is printed and warned on every
 run, naming the partition and the reason (``partition-bound story <path>:<line> in <function>: <kind> <table> --
@@ -38,10 +38,10 @@ from typing import Final
 
 from threetears.enforcement.no_whole_reads.schema import MIN_REASON, SchemaCatalog
 
-__all__ = ["PARTITION_KINDS", "PartitionBound", "partition_bound_findings", "partition_bound_of"]
+__all__ = ["PartitionBound", "partition_bound_findings", "partition_bound_of"]
 
 #: the whole reads a partition bound lets through: each one statement over the declared table itself
-PARTITION_KINDS: Final[frozenset[str]] = frozenset(
+_PARTITION_KINDS: Final[frozenset[str]] = frozenset(
     {
         "whole-select",
         "whole-aggregate",
@@ -123,7 +123,7 @@ def partition_bound_of(
     :rtype: tuple[str, PartitionBound] | None
     """
     found: tuple[str, PartitionBound] | None = None
-    if kind in PARTITION_KINDS and "{" not in relation:
+    if kind in _PARTITION_KINDS and "{" not in relation:
         parts = [part.strip().strip('"').lower() for part in re.findall(r"\"[^\"]+\"|[^.\"]+", relation.strip())]
         # a local copy's, a declared producer's or another schema's relation is not the declared table
         bound = sound.get(parts[-1]) if parts and (len(parts) == 1 or parts[:-1] == ["public"]) else None
