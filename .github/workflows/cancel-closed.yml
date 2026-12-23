@@ -1,0 +1,28 @@
+name: Cancel a closed pull request's CI
+
+# A pull request that is merged or closed needs no more results, but ci.yml's own concurrency only lets a newer push
+# cancel a run: two merged pull requests' YugabyteDB suites held the testament pool for up to 100 minutes (2026-12-22).
+# This run joins the group of that pull request's CI, so GitHub cancels what is still running there. Reopening it starts
+# CI again.
+on:
+  pull_request:
+    branches: [develop, main]
+    types: [closed]
+
+# Joining the group is the whole of it: the token writes nothing.
+permissions:
+  contents: read
+
+# ci.yml's group for this pull request, spelled out: on a merged pull request's `closed` event `github.ref` is the base
+# branch, not `refs/pull/<number>/merge`.
+concurrency:
+  group: ci-pull_request-refs/pull/${{ github.event.pull_request.number }}/merge
+  cancel-in-progress: true
+
+jobs:
+  cancel:
+    name: cancel
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "This pull request is closed; its CI runs still in progress are cancelled."

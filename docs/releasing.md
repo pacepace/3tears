@@ -164,6 +164,9 @@ the tag. Do not bump the version to carry one artifact.
    workflow whose file is on the repo's default branch, which here is `develop`. Land it on
    `main` alone and `gh workflow run` returns 422 with the trigger apparently missing. This is a
    hotfix, so it goes to both branches anyway. The ordering is what matters.
+   Where both pull requests have the same head commit, let the first one's CI finish before you
+   merge it. Closing a pull request cancels its CI, its `check` then fails on that commit, and
+   `main` requires `check`. If that has already happened, re-run the CI of the pull request into `main`.
 3. Run `gh workflow run release.yml --ref main -f version=X.Y.Z`. The `--ref` decides which
    version of the workflow file runs and which tree is built, so it must carry both the fix and
    the version being published. Do not dispatch against the old tag: that tree predates the fix.
