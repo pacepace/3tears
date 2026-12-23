@@ -16,7 +16,7 @@ import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Self, cast
 
 import pytest
 from threetears.evals import Eval, Example, Judge
@@ -38,7 +38,7 @@ from threetears.evals.run import SeedCorpus, get_result_trace, list_results, lis
 from threetears.evals.run.authoring import get_template
 from threetears.evals.run.authoring import list_templates
 from threetears.evals.run.lifecycle import rejudge_result
-from threetears.evals.schema import JudgedArtifact, RubricDim, StopReason
+from threetears.evals.schema import BoundCompletionClient, JudgedArtifact, RubricDim, StopReason
 from threetears.evals.testing import RecordedCompletions
 
 from packages.evals.tests.clock_support import frozen_clock
@@ -426,7 +426,9 @@ async def test_a_run_of_a_template_since_reset_is_rejudged_from_the_revision_the
     keeps its intent and criteria. A run that froze its template's digest says so whatever the revision's stamp, which
     a reset by an older build moved; one that froze none has only the stamp to go by."""
     client = _FakeJudgeClient(reply="no json here")
-    host = _authoring(callable_host(clients=lambda _role, _model, *, temperature=None: client))
+    host = _authoring(
+        callable_host(clients=lambda _role, _model, *, temperature=None: cast(BoundCompletionClient, client))
+    )
     summary = await _summary(CASES[:1], answer, [_judge(client, rubric={"helpful": "Helps."})], host=host)
     run = off_loop(host.storage.load_eval_run, summary.run_id, SCOPE)
     assert run is not None and run.template_digest is not None, "the launch froze what the template measures"
