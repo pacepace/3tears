@@ -199,6 +199,7 @@ from threetears.evals.schema.models import (
 )
 from threetears.evals.schema import Segment
 from threetears.evals.kernel.claims.cuts import cut_of
+from threetears.evals.kernel.template_content import measured_template_digest
 from threetears.evals.ops.jobs import AdmittedJob, start_job
 from threetears.evals.run.ceilings import CeilingRaisedError, refuse_raised_ceiling
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
@@ -2217,7 +2218,13 @@ def _lost_under_an_earlier_definition(eval_host: EvalHost, run_id: str, scope_id
         update={"id": str(uuid.uuid7()), "claim_criteria": [*template.claim_criteria, _REGRADE_CRITERION]}
     )
     storage.save_template(copied)
-    copy = run.model_copy(update={"id": str(uuid.uuid7()), "template_id": copied.id})
+    copy = run.model_copy(
+        update={
+            "id": str(uuid.uuid7()),
+            "template_id": copied.id,
+            "template_digest": measured_template_digest(copied),
+        }
+    )
     storage.save_eval_run(copy)
     evidence = ClaimEvidence(
         segmentation="conformance", segments=(Segment(text="The reading room opened in 1921.", unit=0),), documents=()

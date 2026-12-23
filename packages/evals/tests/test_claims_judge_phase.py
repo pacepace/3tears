@@ -78,6 +78,7 @@ from threetears.evals.kernel.host.eval_host import EvalHost
 from threetears.evals.kernel.identity import IDENTITY_VERSION, DerivedVariantIdentity, compute_variant_key
 from threetears.evals.kernel.provider import withhold_failure_detail
 from threetears.evals.kernel.scoring import claim_cuts, claim_definitions, pass_hat_k_cell
+from threetears.evals.kernel.template_content import measured_template_digest
 from threetears.evals.ops import JobsStarted, OpsHost, await_job
 from threetears.evals.run import Regrade
 from threetears.evals.run import RegradedCriterion, regrade
@@ -2452,12 +2453,13 @@ def test_the_grades_a_regrade_replaced_count_in_the_traces_claims_cap(monkeypatc
 
 
 async def test_a_run_graded_under_an_earlier_claim_definition_pools_with_todays_once_graded_again() -> None:
+    template = _template()
     host, result, trace = await _stored_cell(
         _FakeClaimsJudge(script={"claim_ground": ["not json"]}),
-        _template(),
+        template,
         _FakeClaimsJudge(),
         context_key="e" * 64,
-        template_digest="d" * 64,
+        template_digest=measured_template_digest(template),
     )
     run = off_loop(host.storage.load_eval_run, result.eval_run_id, "u")
     assert run is not None
