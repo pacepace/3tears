@@ -100,6 +100,7 @@ def test_any_other_parameter_anthropic_names_is_read_by_its_name(message: str, p
         "`max_tokens` is not supported for this model.",
         "`tools` is not supported for this model.",
         "max_tokens: Field required",
+        "`stop_sequences` is not supported for this model.",
     ],
 )
 def test_what_the_request_is_is_never_read_as_a_parameter_to_drop(message: str) -> None:
@@ -130,6 +131,10 @@ def test_what_the_request_is_is_never_read_as_a_parameter_to_drop(message: str) 
             None,
         ),
         ({"message": "Bad frequency_penalty.", "param": "frequency_penalty", "code": "invalid_value"}, None),
+        *(
+            ({"message": f"Unsupported parameter: '{name}'.", "param": name, "code": "unsupported_parameter"}, None)
+            for name in ("previous_response_id", "conversation", "prompt", "stop")
+        ),
     ],
 )
 def test_openai_reads_a_forced_tool_call_and_any_parameter_off_param_and_code(

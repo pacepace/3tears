@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from uuid import uuid4
 
@@ -35,6 +36,7 @@ from threetears.models.capabilities import (
     unregister_published_capabilities,
 )
 from threetears.models.enums import ModelStatus, ModelTier, ModelType
+from threetears.models.registry_loader import register_model_capabilities_bulk
 
 
 class TestModelCapabilities:
@@ -948,3 +950,68 @@ class TestRegisterCapabilitiesBatch:
         layered = get_capabilities(model_id)
         assert layered is not None
         assert layered.context_window == 5
+
+
+def _entry(model_id: str, fields: dict[str, object]) -> ModelCapabilities:
+    return ModelCapabilities.model_validate(
+        {"model_name": model_id, "model_type": ModelType.CHAT, "model_tier": ModelTier.SMALL, **fields}
+    )
+
+
+#: each way a static entry is registered: one model, a batch, and a host's catalogue rows
+def _one(model_id: str, **fields: object) -> None:
+    register_capabilities(model_id, _entry(model_id, fields))
+
+
+def _batch(model_id: str, **fields: object) -> None:
+    register_capabilities_batch({model_id: _entry(model_id, fields)})
+
+
+def _rows(model_id: str, **fields: object) -> None:
+    register_model_capabilities_bulk([{"model_name": model_id, **fields}])
+
+
+@pytest.mark.parametrize("register", [_one, _batch, _rows], ids=["register_capabilities", "batch", "bulk_loader"])
+class TestARequestFieldOnAStaticEntryWarns:
+    """a static entry's request-setting fields are read by no request, so registering one says so, once a model."""
+
+    def test_it_names_the_fields_and_the_override_once_a_model(
+        self, register: Callable[..., None], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """the warning names each field set and points at a CapabilityOverride; a second registration is quiet.
+
+        :param register: the way the entry is registered
+        :ptype register: Callable[..., None]
+        :param caplog: log capture
+        :ptype caplog: pytest.LogCaptureFixture
+        :return: nothing
+        :rtype: None
+        """
+        model_id = f"test-static-request-fields-{uuid4().hex}"
+        with caplog.at_level(logging.WARNING, logger="threetears.models.capabilities"):
+            register(model_id, accepts_temperature=False, reasoning_efforts=["low"], max_output_tokens=10)
+            register(model_id, accepts_temperature=False, reasoning_efforts=["low"], max_output_tokens=10)
+
+        warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and model_id in r.getMessage()]
+        assert len(warned) == 1
+        assert "accepts_temperature, reasoning_efforts" in warned[0]
+        assert "max_output_tokens" not in warned[0], "a static cap is the key pool's last fallback, not ignored"
+        assert "CapabilityOverride" in warned[0]
+
+    def test_an_entry_with_no_request_field_is_quiet(
+        self, register: Callable[..., None], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """an entry setting only what describes the model warns of nothing.
+
+        :param register: the way the entry is registered
+        :ptype register: Callable[..., None]
+        :param caplog: log capture
+        :ptype caplog: pytest.LogCaptureFixture
+        :return: nothing
+        :rtype: None
+        """
+        model_id = f"test-static-no-request-fields-{uuid4().hex}"
+        with caplog.at_level(logging.WARNING, logger="threetears.models.capabilities"):
+            register(model_id, max_output_tokens=10, context_window=100)
+
+        assert not [r for r in caplog.records if model_id in r.getMessage()]

@@ -411,12 +411,44 @@ class _CatalogueRoute:
         return (why, False) if why is not None else None
 
 
-def _known_facts(key: str, model: str, catalogue: Catalogue | None) -> SettingFacts:
-    """What the client knows of ``model`` under ``key`` before a request, in the family's one order: a deployment's
-    override, then what refusals taught (``catalogue``'s own store, then the process's), then what the provider
-    published. A completion, a tool turn and the pre-send check all read this, so a lesson one learned reaches the
-    others.
+def _known_layers(
+    provider: str, key: str, model: str, catalogue: Catalogue | None
+) -> tuple[SettingFacts, SettingFacts]:
+    """What the client knows of ``model`` under ``key`` before a request, split where ``catalogue``'s own lessons go:
+    a deployment's override above them, and below them what the process's refusals taught, then what the provider
+    published, then, for the router, the catalogue's row (what no endpoint takes, and the top endpoint's cap).
 
+    The one statement of the order. A completion's negotiation is handed the two halves and reads the catalogue's
+    store between them itself; :func:`_known_facts` joins them over that store for a tool turn and the pre-send check.
+    Read at each call, on purpose: a lesson another client of the process learned, or a refreshed list, applies from
+    the next call.
+
+    :param provider: The provider (the router adds the catalogue's row).
+    :ptype provider: str
+    :param key: The key the model's facts are kept under (``endpoint_provider``).
+    :ptype key: str
+    :param model: The model id.
+    :ptype model: str
+    :param catalogue: The catalogue the client reads, or ``None`` for none.
+    :ptype catalogue: Catalogue | None
+    :return: The override, and what lies below the catalogue's own lessons.
+    :rtype: tuple[SettingFacts, SettingFacts]
+    """
+    declared = declared_facts(key, model)
+    below = shared_learned_settings().facts(key, model).over(declared.published)
+    if provider == "openrouter" and catalogue is not None:
+        listed = facts_from_router_catalogue(catalogue.supported_parameters(model))
+        below = below.over(listed).over(SettingFacts(max_output_tokens=catalogue.max_output_tokens(model)))
+    return declared.override, below
+
+
+def _known_facts(provider: str, key: str, model: str, catalogue: Catalogue | None) -> SettingFacts:
+    """Everything the client knows of ``model`` under ``key`` before a request: :func:`_known_layers`' override, then
+    what refusals taught ``catalogue``'s own store, then the rest of those layers. A completion, a tool turn and the
+    pre-send check all read in this order, so a lesson one learned reaches the others.
+
+    :param provider: The provider.
+    :ptype provider: str
     :param key: The key the model's facts are kept under (``endpoint_provider``).
     :ptype key: str
     :param model: The model id.
@@ -426,10 +458,9 @@ def _known_facts(key: str, model: str, catalogue: Catalogue | None) -> SettingFa
     :return: The facts.
     :rtype: SettingFacts
     """
-    declared = declared_facts(key, model)
+    override, below = _known_layers(provider, key, model, catalogue)
     own = catalogue.learned.facts(key, model) if catalogue is not None else SettingFacts()
-    shared = shared_learned_settings().facts(key, model)
-    return declared.override.over(own).over(shared).over(declared.published)
+    return override.over(own).over(below)
 
 
 class _Live:
@@ -544,27 +575,14 @@ class _Live:
         return await self._catalogue.read(timeout=self._catalogue_fetch_timeout)
 
     def _layers(self) -> tuple[SettingFacts, SettingFacts]:
-        """What is known of the model before a call, as the override above what is learned and what lies below it.
-
-        The order :func:`_known_facts` reads in, the family's own: a deployment's override, then what refusals taught
-        (this catalogue's store, which the negotiation reads itself, then the process's), then what the provider
-        published, then this catalogue's router row. Read at each call,
-        on purpose: a lesson another client of the process learned, or a refreshed published list, applies from the
-        next call, and each completion records the settings it sent (``sent_settings``), never a table of ours.
-        """
-        declared = declared_facts(self._facts_key, self.model_name)
-        below = shared_learned_settings().facts(self._facts_key, self.model_name).over(declared.published)
-        if self.provider == "openrouter":
-            listed = facts_from_router_catalogue(self._catalogue.supported_parameters(self.model_name))
-            cap = SettingFacts(max_output_tokens=self._catalogue.max_output_tokens(self.model_name))
-            below = below.over(listed).over(cap)
-        return declared.override, below
+        """What is known of the model before a call, as the override and what lies below this catalogue's own
+        lessons (:func:`_known_layers`); each completion records the settings it sent (``sent_settings``)."""
+        return _known_layers(self.provider, self._facts_key, self.model_name, self._catalogue)
 
     def _declared(self) -> SettingFacts:
         """What is known of the model, every layer: what a completion's negotiation reads, a tool turn's body is
-        built from and the pre-send check refuses by (:func:`_known_facts`), with this catalogue's router row."""
-        override, below = self._layers()
-        return override.over(self._catalogue.learned.facts(self._facts_key, self.model_name)).over(below)
+        built from and the pre-send check refuses by (:func:`_known_facts`)."""
+        return _known_facts(self.provider, self._facts_key, self.model_name, self._catalogue)
 
     def _json_mode(self) -> bool:
         listed = self._catalogue.supported_parameters(self.model_name)
@@ -1219,7 +1237,7 @@ class Model:
         self._turns_replay = False
         if self.turn_recording is not None:
             self._refuse_turns_off_anthropic()
-            known = _known_facts(endpoint_provider(self.provider, base_url), id, catalogue)
+            known = _known_facts(self.provider, endpoint_provider(self.provider, base_url), id, catalogue)
             if (refused := turn_settings_refusal(known, id, asked)) is not None:
                 raise ValueError(refused)
             # A turn recording that exists is only ever replayed, whatever RECORD says: it is never recorded again.

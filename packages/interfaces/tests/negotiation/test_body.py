@@ -88,9 +88,11 @@ def test_the_body_handed_in_is_never_changed() -> None:
     assert json.dumps(TOOL_TURN, sort_keys=True) == held
 
 
-def test_the_three_sonnet_refusals_are_each_answered_once_and_the_fourth_body_is_served() -> None:
-    """Thinking disabled, a forced tool call, and a bound replayed block: each answered with one resend, from the
-    original body, and once served, all three are learned for the next request."""
+def test_the_sonnet_refusals_are_each_answered_once_and_the_body_after_them_is_served() -> None:
+    """Thinking disabled and a bound replayed block: each answered with one resend, from the original body, and once
+    served, both are learned for the next request. The thinking the first resend turns on goes out with the forced
+    tool call as ``auto``, which the API takes no forced call beside, so Sonnet's refusal of the forced call never
+    comes."""
     learned = LearnedSettings()
     negotiation = BodyNegotiation("anthropic", "m", TOOL_TURN, learned=learned, provider="anthropic")
     first = negotiation.first()
@@ -100,10 +102,7 @@ def test_the_three_sonnet_refusals_are_each_answered_once_and_the_fourth_body_is
     assert after_disable is not None
     assert after_disable.body["thinking"] == {"type": "adaptive"}
     assert "temperature" not in after_disable.body and "top_k" not in after_disable.body
-
-    after_forced = negotiation.answer(400, refused(FORCED))
-    assert after_forced is not None
-    assert after_forced.body["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+    assert after_disable.body["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
 
     after_binding = negotiation.answer(400, refused(BINDING))
     assert after_binding is not None
@@ -116,10 +115,45 @@ def test_the_three_sonnet_refusals_are_each_answered_once_and_the_fourth_body_is
     assert learned.facts("anthropic", "m") == SettingFacts(), "nothing is learned before a body is served"
     negotiation.served()
     known = learned.facts("anthropic", "m")
-    assert (known.reasoning_disable, known.forced_tool_choice, known.thinking_binding) == (False, False, "drop_block")
+    assert (known.reasoning_disable, known.forced_tool_choice, known.thinking_binding) == (False, None, "drop_block")
 
     following = BodyNegotiation("anthropic", "m", TOOL_TURN, learned=learned, provider="anthropic").first()
     assert following.body == after_binding.body and following.betas == (BETA,), "the next request goes right first"
+
+
+#: The tool turn with no thinking at all, replaying its thinking block.
+UNTHINKING_TOOL_TURN: Final[dict[str, Any]] = {key: value for key, value in TOOL_TURN.items() if key != "thinking"}
+
+
+@pytest.mark.parametrize(
+    ("body", "facts", "thinking"),
+    [
+        (TOOL_TURN, SettingFacts(reasoning_disable=False), {"type": "adaptive"}),
+        (
+            UNTHINKING_TOOL_TURN,
+            SettingFacts(thinking_binding="drop_block", thinking_binding_beta=BETA),
+            {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+        ),
+    ],
+    ids=["for-a-model-that-cannot-turn-thinking-off", "to-carry-a-block-binding"],
+)
+def test_thinking_the_negotiation_turns_on_sends_a_forced_tool_call_as_auto(
+    body: dict[str, Any], facts: SettingFacts, thinking: dict[str, Any]
+) -> None:
+    """The API takes no forced tool call beside thinking, on any model, so thinking turned on here unforces it."""
+    prepared = prepare_body("anthropic", body, facts)
+
+    assert prepared.body["thinking"] == thinking
+    assert prepared.body["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+
+
+@pytest.mark.parametrize("kind", ["adaptive", "enabled"])
+def test_a_caller_s_own_thinking_keeps_the_tool_choice_it_asked(kind: str) -> None:
+    """Thinking the caller asked for, beside a forced call, is the caller's request: its refusal reaches the caller."""
+    thinking = {"type": kind, "budget_tokens": 1024} if kind == "enabled" else {"type": kind}
+    body = {**TOOL_TURN, "thinking": thinking}
+
+    assert prepare_body("anthropic", body, SettingFacts()).body["tool_choice"] == TOOL_TURN["tool_choice"]
 
 
 def test_a_refusal_answered_once_is_not_answered_again() -> None:

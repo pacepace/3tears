@@ -155,13 +155,14 @@ async def call(model: Any, how: str, messages: Any) -> None:  # noqa: ANN401 -- 
 
 
 @pytest.mark.parametrize("how", CALLS)
-async def test_the_anthropic_route_answers_the_three_sonnet_refusals_and_the_next_call_goes_right_first(
+async def test_the_anthropic_route_answers_the_sonnet_refusals_and_the_next_call_goes_right_first(
     model_id: str, how: str
 ) -> None:
+    """Sonnet refused thinking disabled, then the forced tool call beside the adaptive thinking sent for it, then the
+    bound replayed block. The resend for the first sends the forced call as auto, the API taking none beside thinking,
+    so the second never comes."""
     streamed = how in ("stream", "astream")
-    provider = Scripted(
-        refusing(DISABLED), refusing(FORCED), refusing(BINDING), anthropic_answer(streamed), anthropic_answer(streamed)
-    )
+    provider = Scripted(refusing(DISABLED), refusing(BINDING), anthropic_answer(streamed), anthropic_answer(streamed))
     with serve_http_handler(provider) as base_url:
         model = create_anthropic_chat(
             model_id, "sk-ant-api03-test", base_url=base_url, max_retries=0, thinking={"type": "disabled"}
@@ -170,17 +171,18 @@ async def test_the_anthropic_route_answers_the_three_sonnet_refusals_and_the_nex
         for _ in range(2):
             await call(bound, how, REPLAYED)
 
-    first, _, _, served, following = provider.bodies
+    first, rethought, served, following = provider.bodies
     assert first["thinking"] == {"type": "disabled"}
     assert first["tool_choice"]["type"] == "any"
+    assert rethought["thinking"] == {"type": "adaptive"} and rethought["tool_choice"]["type"] == "auto"
     assert served["thinking"] == {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
     assert served["tool_choice"]["type"] == "auto"
-    assert BETA in provider.requests[3].headers["anthropic-beta"]
+    assert BETA in provider.requests[2].headers["anthropic-beta"]
     assert following == served, "what the refusals taught is sent first on the next call"
-    assert BETA in provider.requests[4].headers["anthropic-beta"]
+    assert BETA in provider.requests[3].headers["anthropic-beta"]
     key = f"anthropic@{httpx.URL(base_url).host}"
     known = request_facts(key, model_id)
-    assert (known.reasoning_disable, known.forced_tool_choice, known.thinking_binding) == (False, False, "drop_block")
+    assert (known.reasoning_disable, known.forced_tool_choice, known.thinking_binding) == (False, None, "drop_block")
     shared_learned_settings().forget(key, model_id)
 
 
@@ -658,7 +660,8 @@ def anthropic_parameter_refusal(name: str) -> Callable[[httpx.Request], httpx.Re
 
 @pytest.mark.parametrize("how", ("invoke", "ainvoke"))
 async def test_the_anthropic_route_out_of_resends_keeps_what_it_proved(model_id: str, how: str) -> None:
-    names = ("top_p", "top_k", "stop_sequences", "inference_geo", "service_tier")
+    # stop_sequences is no such parameter: dropping it would send another request, so its refusal is raised
+    names = ("top_p", "top_k", "container", "inference_geo", "service_tier")
     provider = Scripted(
         *(anthropic_parameter_refusal(name) for name in names),
         anthropic_parameter_refusal(names[-1]),
@@ -667,8 +670,8 @@ async def test_the_anthropic_route_out_of_resends_keeps_what_it_proved(model_id:
     settings: dict[str, Any] = {
         "top_p": 0.5,
         "top_k": 3,
-        "stop_sequences": ["x"],
         "inference_geo": "us",
+        "container": "c",
         "model_kwargs": {"service_tier": "auto"},
     }
     with serve_http_handler(provider) as base_url:

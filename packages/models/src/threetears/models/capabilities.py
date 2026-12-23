@@ -42,6 +42,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 from threetears.models.enums import ModelStatus, ModelTier, ModelType
+from threetears.observe import get_logger
 
 __all__ = [
     "CapabilityOverride",
@@ -97,7 +98,10 @@ class ModelCapabilities(BaseModel):
         On a static entry (:func:`register_capabilities`) this field, the
         ``reasoning_*`` fields, ``structured_output`` and ``max_output_tokens`` are
         metadata for whoever reads the registry: the request negotiation never reads
-        a static entry (``threetears.models.request_facts``). Set on the published
+        a static entry (``threetears.models.request_facts``), and registering one
+        that sets any of them but ``max_output_tokens`` logs a warning, once a model.
+        A key pool reserves a call that names no cap at the static
+        ``max_output_tokens`` only where its requests know no cap. Set on the published
         layer (:func:`register_published_capabilities`, what a provider's catalogue
         says) or on a deployment's override (:func:`register_capability_override`),
         the same fields do reach what a request carries. The meanings below are what
@@ -354,6 +358,49 @@ class CapabilityOverride(BaseModel):
     cost_per_request: Decimal | None = None
 
 
+log = get_logger(__name__)
+
+#: The request-setting fields a static entry records as metadata only: no request reads them there.
+_REQUEST_FIELDS = (
+    "accepts_temperature",
+    "reasoning_efforts",
+    "reasoning_budget",
+    "adaptive_reasoning",
+    "reasoning_disable",
+    "structured_output",
+)
+
+
+#: the model ids already warned of, so a catalogue a host reloads warns once a model in the process. a frozenset
+#: rebound whole under its lock, never changed in place
+_WARNED_LOCK = threading.Lock()
+_WARNED: frozenset[str] = frozenset()
+
+
+def _warn_request_fields(entries: Mapping[str, ModelCapabilities]) -> None:
+    """Warn, once a model, where a static entry sets a request-setting field no request reads.
+
+    :param entries: model id to the entry being registered
+    :ptype entries: Mapping[str, ModelCapabilities]
+    """
+    global _WARNED
+    for model_id, capabilities in entries.items():
+        stated = [name for name in _REQUEST_FIELDS if getattr(capabilities, name) is not None]
+        if not stated:
+            continue
+        with _WARNED_LOCK:
+            first = model_id not in _WARNED
+            _WARNED = _WARNED | {model_id}
+        if first:
+            log.warning(
+                "model %s registers request-setting fields as a static entry, where no request reads them: %s; "
+                "register them with register_capability_override (a CapabilityOverride) to change what a request "
+                "sends",
+                model_id,
+                ", ".join(stated),
+            )
+
+
 _REGISTRY_LOCK = threading.Lock()
 #: the three layers are read-only maps, each replaced whole under the lock, never changed in place: a reader holding
 #: one never sees it change under it
@@ -376,6 +423,7 @@ def register_capabilities(model_id: str, capabilities: ModelCapabilities) -> Non
     :param capabilities: capability metadata
     :ptype capabilities: ModelCapabilities
     """
+    _warn_request_fields({model_id: capabilities})
     global _REGISTRY
     with _REGISTRY_LOCK:
         _REGISTRY = MappingProxyType({**_REGISTRY, model_id: capabilities})
@@ -434,6 +482,7 @@ def register_capabilities_batch(
         as it is
     :ptype overrides: Mapping[str, CapabilityOverride | None] | None
     """
+    _warn_request_fields(capabilities)
     global _REGISTRY, _OVERRIDES
     with _REGISTRY_LOCK:
         if capabilities:

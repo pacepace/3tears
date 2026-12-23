@@ -50,6 +50,22 @@ left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Own
 - models: a Claude model built with no `max_tokens` takes the model's published or learned output cap instead of
   `ChatAnthropic`'s value (its model profile's cap, or 4,096 for a model it has no profile of), at build time and at
   each request that names no cap. A cap passed at build, bound, or passed with the call is the caller's.
+- models: a key pool reserves a call that names no `max_tokens` at the output cap its requests read
+  (`request_facts`, under the key the request goes under: a deployment's override, a learned cap, what the provider
+  published, OpenRouter's `top_provider.max_completion_tokens` among them), and at the static row's
+  `max_output_tokens` only where none of those knows one. With the rows' new caps a pooled Claude call that names no
+  cap reserves up to 128,000 output tokens where nothing else is known. `deepseek/deepseek-v4-flash`, whose row
+  states no cap and for which OpenRouter's list publishes none today, still raises `NoOutputLimitError` on a pooled
+  call that names no `max_tokens`: pass one, or set a `CapabilityOverride(max_output_tokens=...)`.
+- models: registering a static entry (`register_capabilities`, `register_capabilities_batch`,
+  `register_model_capabilities_bulk`) that sets `accepts_temperature`, `reasoning_*` or `structured_output` logs a
+  WARNING once a model per process, naming the fields: no request reads them there, and a `CapabilityOverride` is
+  what does.
+- interfaces: a refusal of what carries a request's context (`previous_response_id`, `conversation`, `prompt`,
+  `stop_sequences`, `stop`) is raised as it came, never answered by sending the request without it. Thinking the
+  negotiation turns on (for a model that cannot turn it off, or to carry a block binding) sends a forced
+  `tool_choice` as `auto`, since the API takes no forced tool call beside thinking; a caller's own thinking keeps
+  the choice it asked.
 - models: the Anthropic rows' `max_output_tokens` are langchain-anthropic 1.7.5's profile caps: 64,000 for
   `claude-haiku-4-5-20251001` (was 8,192), 128,000 for `claude-opus-4-8`, `claude-sonnet-5` and `claude-sonnet-4-6`
   (were 64,000). A test holds every Anthropic row with a profile to it.
@@ -92,10 +108,14 @@ left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Own
 
 **Consumers checked (2026-12-22, the checkouts beside this one; nothing in them was changed):**
 
-- `14-eng-ai-bot`: `gateway/model_capabilities.py` registers each configured model over the built-in row
-  (`capabilities_from_row`), and its record names the request fields. Where a record leaves one `null`, it no longer
-  inherits a value from the built-in row, and the configured values describe the model only: no request reads
-  them.
+- `14-eng-ai-bot`: `src/aibots/gateway/model_capabilities.py` `register_configured_models` registers each
+  configured model's record twice: over the built-in row as a static entry (`capabilities_from_row`), and, through
+  `configured_override`, every field it sets that a `CapabilityOverride` has (`max_output_tokens` and the request
+  fields among them) as the model's override. That override now ranks first for every request the model sends, above
+  what refusals teach and what the provider publishes. A `null` in the record is left out of it, so the published
+  or learned fact answers there, and no longer the built-in row. Its static entries carry the same request fields,
+  so the process logs the static-entry WARNING once a configured model; leaving them out of
+  `capabilities_from_row` quiets it and changes nothing a request sends.
   `gateway/provider_pool.py` builds Anthropic models with no `max_tokens` (they take the model's cap where one is
   known, where they had 4,096) and OpenAI and OpenRouter models with no client of their own.
 - `14-eng-ai-bot-agents`: passes `max_tokens` from its config to every model; builds no OpenAI model with a client of
@@ -108,8 +128,13 @@ left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Own
   SAML enforcement: the token is not authorized for bluelabsio), so neither `gh repo view` nor `gh search code` can
   read them. Before they re-pin, check for a Claude model built with no `max_tokens` (its cap rises from LangChain's
   value to the model's own, up to 128,000) and for an OpenAI model handed a client of its own that carries an auth.
-- metallm (develop `api/src`, per the review): reads none of the removed fields and passes its own
-  `llm_max_completion_tokens`; it gains the default-client swap and the resends.
+- metallm (develop `api/src`): reads none of the removed fields. Its `model_capability_overrides` table, loaded by
+  `services/capability_overrides.py` `load_capability_overrides` and set by the admin `set_capability_override`
+  route (`PUT /{model_id}/capability-override`), registers `CapabilityOverride`s, so an admin's `max_output_tokens`
+  there is now the cap a request is lowered to, and the cap a model built with no `max_tokens` is sent with. It binds
+  `llm_max_completion_tokens` only when it is above 0; at its default 0 its Claude models are built with no cap and
+  take the model's own (published, learned or overridden), up to 128,000, where `ChatAnthropic` gave them its
+  profile's cap or 4,096. It gains the default-client swap and the resends.
 - `discodon` (an evals host): builds tool turns on the evals `Model` and imports `threetears.models`, so its process
   has the declared-facts source; it reads its facts from the Models API only once it calls
   `load_published_request_facts`.

@@ -62,8 +62,10 @@ _ANTHROPIC_BINDING_BETA: Final = re.compile(r"`(?P<beta>[a-z0-9][a-z0-9.-]*)` va
 _QUOTED_NAME: Final = re.compile(r"[`'\"](?P<name>[a-z][a-z0-9_]*)[`'\"]")
 _LEADING_FIELD: Final = re.compile(r"^(?P<name>[a-z][a-z0-9_]*):")
 
-#: Request parameters a refusal never drops: what the request is. A provider refusing one of these is not refusing a
-#: setting a client can go without, so the error is raised as it came.
+#: Request parameters a refusal never drops: what the request is, and what carries its context (an earlier response
+#: or conversation it continues, a stored prompt it runs, where its output stops). A provider refusing one of these is
+#: not refusing a setting a client can go without: sent without it, the request is another request, so the error is
+#: raised as it came.
 _ESSENTIAL_PARAMETERS: Final = frozenset(
     {
         "model",
@@ -83,6 +85,11 @@ _ESSENTIAL_PARAMETERS: Final = frozenset(
         "reasoning",
         "reasoning_effort",
         "provider",
+        "previous_response_id",
+        "conversation",
+        "prompt",
+        "stop_sequences",
+        "stop",
     }
 )
 

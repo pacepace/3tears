@@ -16,7 +16,8 @@ What a body is sent without, or moved to, per fact:
 * **The output cap** above the model's own (``max_output_tokens``): lowered to it, and an Anthropic thinking budget
   the lowered cap no longer exceeds lowered below it.
 * **Anthropic thinking**: disabled on a model that cannot turn it off becomes adaptive (temperature and ``top_k``
-  then dropped, which the API takes with no thinking only); a budget on a model that takes none becomes adaptive;
+  then dropped, which the API takes with no thinking only, and a forced ``tool_choice`` sent as ``auto``, the API
+  taking no forced tool call beside thinking); a budget on a model that takes none becomes adaptive;
   adaptive on a model that takes no adaptive thinking is dropped. Each one falls back to sending no ``thinking``,
   the model's own default, where the model takes no adaptive thinking either.
 * **An effort word** the model does not take: the closest one it does
@@ -144,6 +145,7 @@ def _anthropic_thinking(body: dict[str, Any], facts: SettingFacts, notes: list[s
     """Apply the thinking, effort and binding rules to an Anthropic body, in place on the (already copied) body."""
     thinking = _mapping(body.get("thinking"))
     kind = thinking.get("type") if thinking is not None else None
+    asked_thinking = kind in _THINKS
     switched_on = False
     if thinking is not None and kind == "disabled" and facts.reasoning_disable is False:
         switched_on = _rethink(body, thinking, facts, notes, "thinking disabled: the model cannot turn thinking off")
@@ -189,6 +191,14 @@ def _anthropic_thinking(body: dict[str, Any], facts: SettingFacts, notes: list[s
     if switched_on and body.pop("top_k", None) is not None:
         notes.append("top_k dropped: the API takes it only with thinking off")
     _bind(body, facts, notes, betas)
+    # Thinking this negotiation turned on (for a model that cannot turn it off, or to carry a block binding) takes no
+    # forced tool call: the API refuses one beside any thinking. A caller's own thinking keeps the choice it asked.
+    thinking_sent = _mapping(body.get("thinking"))
+    if not asked_thinking and thinking_sent is not None and thinking_sent.get("type") in _THINKS:
+        unforced = _unforced("anthropic", body.get("tool_choice"))
+        if unforced is not None:
+            body["tool_choice"] = unforced
+            notes.append("a forced tool call sent as tool_choice auto: the API takes none beside the thinking sent")
 
 
 def _rethink(

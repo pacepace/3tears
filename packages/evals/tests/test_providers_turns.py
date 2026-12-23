@@ -9,6 +9,7 @@ live API.
 from __future__ import annotations
 
 import json
+from uuid import uuid4
 from dataclasses import replace
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
@@ -30,7 +31,13 @@ from threetears.evals.schema import (
     TurnMessage,
     block_from_json,
 )
-from threetears.interfaces.negotiation import DeclaredFacts, SettingFacts, set_declared_facts_source
+from threetears.interfaces.negotiation import (
+    DeclaredFacts,
+    SettingFacts,
+    SettingRefusal,
+    set_declared_facts_source,
+    shared_learned_settings,
+)
 
 #: The pinned cases, by name: each one's request body and the reply it is answered with.
 CASES: Final[dict[str, dict[str, Any]]] = {
@@ -704,3 +711,43 @@ async def test_a_budget_a_completion_learned_the_model_refuses_is_refused_before
     with pytest.raises(ValueError, match="takes no thinking budget"):
         await model.turn(system=SYSTEM, messages=[TurnMessage("user", OPENING)], tools=TOOLS, max_tokens=4096)
     assert len(sent) == 2, "the turn sent nothing"
+
+
+def _cap_taught(limit: int) -> list[SettingRefusal]:
+    return [SettingRefusal("max_tokens", f"max_tokens: the model's limit is {limit}", limit=limit)]
+
+
+async def test_a_completion_reads_the_catalogue_s_own_lesson_above_the_process_s() -> None:
+    """Where the catalogue's store and the process's taught the same field differently, the catalogue's wins.
+
+    A tool turn reads the same order (``_known_facts``), but only fields a refusal can teach as ``False``
+    (``reasoning_budget``, ``reasoning_disable``, ``adaptive_reasoning``), on which two stores never disagree, and it
+    sends the caller's ``max_tokens`` as chosen: so the order is observable on a completion's cap alone.
+    """
+    model_id = f"model-test-{uuid4().hex[:12]}"
+    own = catalogue()
+    own.learned.learn("anthropic", model_id, _cap_taught(4_000), declared=SettingFacts(), sent="max_tokens 4000")
+    shared_learned_settings().learn(
+        "anthropic", model_id, _cap_taught(8_000), declared=SettingFacts(), sent="max_tokens 8000"
+    )
+    reply = {
+        "model": model_id,
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 1},
+    }
+    server = Server(reply)
+    model = Model(
+        model_id,
+        provider="anthropic",
+        api_key="test-key",
+        max_tokens=10_000,
+        catalogue=own,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(server)),
+    )
+    try:
+        await model.generate(system="", user="x")
+    finally:
+        shared_learned_settings().forget("anthropic", model_id)
+
+    assert [body["max_tokens"] for body in server.bodies] == [4_000], "the catalogue's 4,000 over the process's 8,000"
