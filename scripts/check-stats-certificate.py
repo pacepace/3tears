@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""A commit about to be tagged carries a statistics certificate of the files that decide its numbers.
+"""A commit about to be tagged carries a statistics certificate of the files its claims are counted over.
 
     python3 scripts/check-stats-certificate.py <commit>
 
-The certified newcomers are drawn from fixed seeds, so while the files that decide the counts stand, certifying again
-tells nothing new. Those files are DECIDES in the commit's own packages/evals/tests/stats_certificate.py, the list the unit suite
-holds the certificate to (packages/evals/tests/test_stats_certificate.py). Each must be, in the commit, byte for byte
-the one certified, and every claim must hold; any other file the certification imported may have changed since. The
-release workflow runs this on the commit it publishes, and the pre-push hook (scripts/install-hooks.sh) on every commit
-a tag is pushed for.
+The certified newcomers are drawn from fixed seeds, so while the files they are counted over stand, certifying again
+tells nothing new. Those files are COUNTED in the commit's own packages/evals/tests/stats_certificate.py, or DECIDES
+where it names no COUNTED: the list the unit suite holds the certificate to
+(packages/evals/tests/test_stats_certificate.py). Each must be, in the commit, byte for byte the one certified, and
+every claim must hold; any other file the certification imported may have changed since. The release workflow runs this
+on the commit it publishes, and the pre-push hook (scripts/install-hooks.sh) on every commit a tag is pushed for.
 
-It reads the commit through git, so it needs no checkout of it and nothing but the standard library: DECIDES is read off
+It reads the commit through git, so it needs no checkout of it and nothing but the standard library: the list is read off
 the module's text, never imported. A commit from before the certificate existed has nothing to check.
 
 Exit 0: current, or nothing to check. Exit 1: refused, saying what moved. Exit 2: the commit, its certificate or its
-DECIDES is unreadable.
+list of files is unreadable.
 """
 
 import ast
@@ -24,7 +24,7 @@ import subprocess
 import sys
 
 CERTIFICATE = "packages/evals/tests/fixtures/stats_certificate.json"
-#: The module that states DECIDES.
+#: The module that lists the files the claims are counted over.
 STATES = "packages/evals/tests/stats_certificate.py"
 COMMAND = "uv run python packages/evals/scripts/certify_stats.py"
 #: How many moved files a refusal names before it counts the rest.
@@ -35,38 +35,77 @@ def git(*args: str) -> "subprocess.CompletedProcess[bytes]":
     return subprocess.run(["git", *args], capture_output=True, check=False)
 
 
-def deciding(source: bytes) -> "list[str]":
-    """The paths in ``source``'s DECIDES, each a string or strings and module constants joined by ``+``.
+def counted(source: bytes) -> "list[str]":
+    """The files ``source`` says its certified claims are counted over: its COUNTED, or its DECIDES where it names no
+    COUNTED.
 
-    Raises ValueError where it is absent, empty or written any other way: a path that cannot be read is never skipped.
+    Each is a tuple of paths, a path being strings and named strings joined by ``+``; such tuples may be joined by ``+``
+    or unpacked in one another. Raises ValueError naming what is absent, empty or written any other way: a list that
+    cannot be read is never skipped, nor read as a shorter one.
     """
-    constants: "dict[str, str]" = {}
+    tree = ast.parse(source)
+    known: "dict[str, str | list[str] | ValueError]" = {}
 
-    def text(node: ast.expr) -> str:
+    def value(node: ast.expr) -> "str | list[str]":
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return node.value
-        if isinstance(node, ast.Name) and node.id in constants:
-            return constants[node.id]
+        if isinstance(node, ast.Name):
+            found = known.get(node.id, ValueError(f"{node.id} (line {node.lineno}) is bound to nothing it can read"))
+            if isinstance(found, ValueError):
+                raise found
+            return found
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            return text(node.left) + text(node.right)
-        raise ValueError(f"line {node.lineno} is not a path this check can read")
+            left, right = value(node.left), value(node.right)
+            if isinstance(left, str) and isinstance(right, str):
+                return left + right
+            if isinstance(left, list) and isinstance(right, list):
+                return left + right
+        if isinstance(node, ast.Tuple):
+            paths: "list[str]" = []
+            for element in node.elts:
+                unpacked = isinstance(element, ast.Starred)
+                held = value(element.value if isinstance(element, ast.Starred) else element)
+                if unpacked and isinstance(held, list):
+                    paths += held
+                elif not unpacked and isinstance(held, str):
+                    paths.append(held)
+                else:
+                    raise ValueError(f"line {element.lineno} is not a path")
+            return paths
+        raise ValueError(f"line {node.lineno} is neither a path nor a tuple of paths")
 
-    for statement in ast.parse(source).body:
+    plain: "set[ast.AST]" = set()
+    for statement in tree.body:
         if isinstance(statement, ast.Assign):
             targets = statement.targets
         elif isinstance(statement, ast.AnnAssign):
             targets = [statement.target]
         else:
             continue
-        names = [target.id for target in targets if isinstance(target, ast.Name)]
-        value = statement.value
-        if "DECIDES" in names:
-            if not isinstance(value, ast.Tuple) or not value.elts:
-                raise ValueError("DECIDES is not a tuple of paths")
-            return [text(path) for path in value.elts]
-        if isinstance(value, ast.Constant) and isinstance(value.value, str):
-            constants.update(dict.fromkeys(names, value.value))
-    raise ValueError("it states no DECIDES")
+        if statement.value is None:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                plain.add(target)
+                try:
+                    known[target.id] = value(statement.value)
+                except ValueError as unreadable:
+                    known[target.id] = ValueError(f"{target.id}: {unreadable}")
+    # A name bound any other way too (under an ``if``, by ``+=``, by an import) holds what the text alone does not say.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node not in plain:
+            known[node.id] = ValueError(f"{node.id} (line {node.lineno}) is bound by more than a plain assignment")
+        elif isinstance(node, ast.alias) and (node.asname or node.name) in ("COUNTED", "DECIDES"):
+            name = node.asname or node.name
+            known[name] = ValueError(f"{name} (line {node.lineno}) is imported")
+
+    name = "COUNTED" if "COUNTED" in known else "DECIDES"
+    paths = known.get(name, ValueError("it states no DECIDES"))
+    if isinstance(paths, ValueError):
+        raise paths
+    if not isinstance(paths, list) or not paths:
+        raise ValueError(f"{name} is not a tuple of paths")
+    return paths
 
 
 def main(argv: "list[str]") -> int:
@@ -103,15 +142,18 @@ def main(argv: "list[str]") -> int:
         print(f"error: {commit[:12]}'s certificate names no files or no claims", file=sys.stderr)
         return 2
     if STATES not in blobs:
-        print(f"error: {commit[:12]} has a certificate and no {STATES} to say what decides it", file=sys.stderr)
+        print(f"error: {commit[:12]} has a certificate and no {STATES} to say what it is counted over", file=sys.stderr)
         return 2
     try:
-        decides = deciding(git("cat-file", "blob", blobs[STATES]).stdout)
+        held = counted(git("cat-file", "blob", blobs[STATES]).stdout)
     except (ValueError, SyntaxError) as unreadable:
-        print(f"error: {commit[:12]}'s DECIDES cannot be read from {STATES}: {unreadable}", file=sys.stderr)
+        print(
+            f"error: {commit[:12]}'s list of files counted over cannot be read from {STATES}: {unreadable}",
+            file=sys.stderr,
+        )
         return 2
     moved = []
-    for path in sorted(decides):
+    for path in sorted(held):
         blob = git("cat-file", "blob", blobs[path]) if path in blobs else None
         if path not in files:
             moved.append(f"{path} (not certified)")
@@ -123,7 +165,7 @@ def main(argv: "list[str]") -> int:
     altered = record != recorded
     if not moved and not failing and not altered:
         print(
-            f"{commit[:12]}: the statistics certificate is current ({claims} claims, {len(decides)} files that decide them)."
+            f"{commit[:12]}: the statistics certificate is current ({claims} claims, {len(held)} files they are counted over)."
         )
         return 0
     print(f"error: {commit[:12]} may not be tagged on its statistics certificate.", file=sys.stderr)
@@ -132,7 +174,7 @@ def main(argv: "list[str]") -> int:
     if altered:
         print("  its record of the files certified is not the one it was written with.", file=sys.stderr)
     if moved:
-        print(f"  {len(moved)} files that decide the claims differ from those certified:", file=sys.stderr)
+        print(f"  {len(moved)} files the claims are counted over differ from those certified:", file=sys.stderr)
         for path in moved[:NAMED]:
             print(f"    {path}", file=sys.stderr)
         if len(moved) > NAMED:

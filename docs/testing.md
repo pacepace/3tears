@@ -548,8 +548,9 @@ are not run on every build. Instead:
   none, so a module split out of one, or newly imported by one, has to be placed.
   Of the two largest of those, `analysis/bundle/schema.py` and `schema/models.py`, that test pins the source of the
   members a certified count reads (`PINNED`): when one changes, certify again, then move its pin.
-- **A tag is held to the same files.** `scripts/check-stats-certificate.py <commit>` refuses a commit where a `DECIDES`
-  file is not the one certified, or a claim does not hold. The release workflow runs it on the commit it publishes, and
+- **A tag is held to the same files.** `scripts/check-stats-certificate.py <commit>` refuses a commit where one of the
+  files the certified claims are counted over (the commit's own `COUNTED`, or `DECIDES` where it names no more) is not
+  the one certified, or a claim does not hold. The release workflow runs it on the commit it publishes, and
   the pre-push hook (`./scripts/install-hooks.sh`, once per clone) on every commit a tag is pushed for, a consumer's pin
   among them; a tag under `archive/` is not checked. The newcomers' seeds are fixed, so certifying again over unchanged
   deciding files tells nothing new, and a tag needs no certification of its own (owner ruling, 2026-12-23). **What this
