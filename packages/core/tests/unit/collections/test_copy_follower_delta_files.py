@@ -659,9 +659,10 @@ async def test_a_record_naming_a_file_the_volume_lost_reads_nothing_from_l3_and_
     assert l3.statements == 0
 
 
-#: how long a wait in this file gives a writer's answer before it is called a hang. It bounds nothing the tests
-#: claim: most answers write a file, and the write fsyncs the file and its directory, which on a runner whose disk
-#: other work shares took past 5 s (stacks taken at the stall sat in ``os.fsync`` in ``write_table_file``)
+#: how long a wait in this file gives what it waits for before it is called a hang: every ``_until`` condition, every
+#: fold's ``folds.wait()`` and ``_until_current``'s passes. It bounds nothing the tests claim: most of what they wait
+#: for writes a file, and the write fsyncs the file and its directory, which on a runner whose disk other work shares
+#: took past 5 s (stacks taken at the stall sat in ``os.fsync`` in ``write_table_file``)
 _HANG_SECONDS = 60.0
 
 
@@ -2325,7 +2326,7 @@ async def test_a_load_from_files_hands_each_committed_request_its_file_and_gener
         )
         for files, generations in told.commits:
             folds.committed(files, generations, version=2, in_flight_from=None)
-        await folds.wait()
+        await asyncio.wait_for(folds.wait(), timeout=_HANG_SECONDS)
         await folds.close()
     finally:
         await workers.close()
@@ -2366,7 +2367,7 @@ async def test_a_copy_lagging_its_writer_applies_every_delta_file_a_published_fu
         # the writer folds and publishes before its copy has applied any of the three: the copy lags
         for file, token in tokens.items():
             folds.committed({_TABLE: file}, {_TABLE: token}, version=2, in_flight_from=None)
-            await folds.wait()
+            await asyncio.wait_for(folds.wait(), timeout=_HANG_SECONDS)
         await folds.close()
     finally:
         await workers.close()
@@ -2517,7 +2518,7 @@ async def test_a_load_writing_two_runs_drops_the_older_from_the_copy_and_the_fol
         )
         for files, generations in told.commits:
             folds.committed(files, generations, version=2, in_flight_from=None)
-        await folds.wait()
+        await asyncio.wait_for(folds.wait(), timeout=_HANG_SECONDS)
         await folds.close()
     finally:
         await workers.close()
@@ -3024,7 +3025,7 @@ async def test_a_fold_told_a_confirmed_file_holds_its_rows(_volume: Path) -> Non
         delta.rows([_row("VA", 100, 1, "new", _LATER)], list(_NAMES))
         name = write_delta_file(_volume, delta, "confirmed", confirmed=True)
         folds.confirmed(_TABLE, file=name, epoch="inc:2")
-        await folds.wait()
+        await asyncio.wait_for(folds.wait(), timeout=_HANG_SECONDS)
         await folds.close()
     finally:
         await workers.close()
@@ -3910,14 +3911,19 @@ def _bytes_of(holders: Mapping[str, Any], name: str) -> int:
     return 0 if size is None else size.nbytes or 0
 
 
-async def _until_current(follower: CopyFollower, passes: int = 40) -> None:
-    """catch up until nothing of the table is pending, the passes a backlog past the bound takes."""
-    for _ in range(passes):
+async def _until_current(follower: CopyFollower) -> None:
+    """catch up until nothing of the table is pending, the passes a backlog past the bound takes, for at most
+    :data:`_HANG_SECONDS`: a count of passes bounds the polls, not the writer's fsynced files they wait for."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _HANG_SECONDS
+    passes = 0
+    while loop.time() < deadline:
         await follower.catch_up()
+        passes += 1
         await asyncio.sleep(0.02)  # a file waited for is looked for every poll
         if not follower.status().pending and not follower.status().waiting_for_file:
             return
-    raise AssertionError(f"still pending after {passes} passes: {follower.status()}")
+    raise AssertionError(f"still pending after {passes} passes in {_HANG_SECONDS:.0f} s: {follower.status()}")
 
 
 async def test_a_write_holding_every_state_keeps_the_changes_heard_in_their_files_and_no_key_in_memory(

@@ -139,8 +139,9 @@ engines unresponsive, so this result set is narrower than the query: ..." instea
 - core: `test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_read` read the copy's one ask after a
   fixed 50 ms sleep, but the writer answers it only once its empty file is written and fsynced; at `-n 8` 75 of 400
   runs read no answer yet, and stacks taken at a stall sat in `os.fsync` past 2 s. It now waits for the answer, then
-  for a few poll intervals in which a second ask would come. Every wait in `test_copy_follower_delta_files.py` is
-  bounded by one 60 s hang cap, `_HANG_SECONDS`, in place of 5 s caps an fsync on a shared disk outlasted.
+  for a few poll intervals in which a second ask would come. In `test_copy_follower_delta_files.py` one 60 s hang
+  cap, `_HANG_SECONDS`, bounds every `_until` condition (in place of 5 s caps an fsync on a shared disk outlasted),
+  every `folds.wait()`, which had no cap, and `_until_current`, which a count of 40 passes bounded.
 - core: `test_a_version_made_from_another_names_its_own_parts` asked `part_names` of a version it did not hold after a
   newer one superseded it, racing the sweep the publish leaves on the store's thread (37 of 2,000 runs; with that
   sweep settled first, 50 of 50). It holds the version with a lease, as `part_names` asks of its caller, and settles
@@ -155,10 +156,12 @@ engines unresponsive, so this result set is narrower than the query: ..." instea
   `test_loop_lateness.py` now ticks end to end across the block, each tick exactly as late as the script says, for
   every test that scripts it.
 - core: the tests in `test_loop_lateness.py` whose host is scripted still read the process's real major page faults,
-  so a real fault during a scripted block marked the window untrusted: with the real reading made to report 5 faults
-  a block, 15 of them failed. The scripted host now has its own disk-wait reading, scripted like its ticks
-  (`_ScriptedHost.disk_waits`, none unless a test scripts faults), and the `scripted` fixture fails a test that scripts
-  the host without reading it; the tests that time the real host keep the real reading.
+  so a real fault during a scripted block marked the window untrusted. The scripted host now has its own fault
+  reading, scripted like its ticks (`_ScriptedHost.disk_waits`, none unless a test scripts faults), and the `scripted`
+  fixture puts it where `trusted` and `quietly` read faults on a call that names no `disk_waits=`:
+  `resource.getrusage`. The tests that script windows directly get no faults the same way (`unfaulted`). With the
+  real reading made to report 5 faults a read, every scripted-host test passes, and fails with that patch taken out;
+  the tests that time the real host keep the real reading.
 - core: `test_plans_and_calibrate.py`'s two quiet-host tests of `best_seconds_interleaved` read the real page faults
   the same way (both failed with the real reading made to report 5 faults a read). One fixture, `quiet_host`, now
   scripts the host's idle loop and its page faults together, for those two and the disk-wait test that already
