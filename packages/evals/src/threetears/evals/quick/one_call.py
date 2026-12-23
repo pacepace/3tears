@@ -170,7 +170,7 @@ from threetears.evals.quick.judged import Example, ExampleGrade, Judge, JudgeExa
 from threetears.evals.quick.levers import CallableLevers, levers_model
 from threetears.evals.quick.logged import Log
 from threetears.evals.quick.measures import Measure
-from threetears.evals.quick.graders import UNUSABLE_ANSWER, declares_a_check, predicted_label
+from threetears.evals.quick.graders import UNUSABLE_ANSWER, carries_field, declares_a_check, predicted_label
 from threetears.evals.quick.tools import CellTools, Tool, ToolRecording, ToolUsingCandidate
 from threetears.evals.quick.world import (
     World,
@@ -219,6 +219,9 @@ _ARM_PAYLOAD_KEY = "arm"
 
 #: Where a case rides on its stored test case: verbatim, for the candidate to be handed back.
 _CASE_KEY = "case"
+
+#: Where a result carries which graded fields its answer held, on its ``kind_payload``: each field's name, and whether.
+_FIELDS_PRESENT_KEY = "fields_present"
 
 #: Where a classifier's case carries its expected label on its stored test case.
 _EXPECTED_KEY = "expected"
@@ -277,7 +280,13 @@ JUDGED_CALLABLE_UNSEATED: frozenset[str] = frozenset(
 _JUDGE_SEATS = next(role for role in SHARED_CORE.roles if role.name == "judge")
 
 
-def _launch_settings(arms: int = 1, max_cost_usd: float | None = None) -> LaunchSettings:
+#: The refusal of a runner nothing names: it has no ``__name__`` and no arm's name was given for it.
+NO_NAME_FOR_THE_ARM = "{runner!r} has no __name__ to label its arm by; name the arm ({{'<name>': runner}})"
+
+
+def _launch_settings(
+    arms: int = 1, max_cost_usd: float | None = None, cell_timeout_s: float | None = None
+) -> LaunchSettings:
     """The launch settings of the one-call path, for a launch of ``arms`` arms, capped at ``max_cost_usd`` a run.
 
     Every arm of the launch admitted and started together (:class:`~threetears.evals.quick.contract.Eval` launches one,
@@ -292,6 +301,9 @@ def _launch_settings(arms: int = 1, max_cost_usd: float | None = None) -> Launch
     not exceed it, and the run records it as ``chosen``. The out-of-run ceiling binds nothing, since the
     callable kind declines ``n_variations`` and so never generates; no metered tools are declared
     (``max_metered_calls=None``). A judge scores one dimension at a time.
+
+    A launch naming a cell's time limit is its own ceiling on it, as its cap is: with none declared a launch may only
+    lower the engine's default, and a limit is named to raise it.
     """
     return LaunchSettings(
         max_launch_arms=arms,
@@ -300,6 +312,7 @@ def _launch_settings(arms: int = 1, max_cost_usd: float | None = None) -> Launch
         enforcement_enabled=max_cost_usd is not None,
         max_cost_usd=1.0 if max_cost_usd is None else max_cost_usd,
         max_metered_calls=None,
+        max_cell_timeout_s=cell_timeout_s,
         max_out_of_run_cost_usd=1.0 if max_cost_usd is None else max_cost_usd,
     )
 
@@ -316,6 +329,22 @@ def refuse_an_unusable_cap(max_cost_usd: float | None) -> None:
         or max_cost_usd <= 0
     ):
         raise ValueError(f"max_cost_usd= is a spend ceiling in US dollars: a positive number, not {max_cost_usd!r}")
+
+
+def refuse_an_unusable_time_limit(cell_timeout_s: float | None) -> None:
+    """Refuse a cell's time limit that is not a positive finite number of seconds.
+
+    :raises ValueError: A ``cell_timeout_s`` that is a bool, not a number, not finite, or not above 0.
+    """
+    if cell_timeout_s is not None and (
+        isinstance(cell_timeout_s, bool)
+        or not isinstance(cell_timeout_s, int | float)
+        or not math.isfinite(cell_timeout_s)
+        or cell_timeout_s <= 0
+    ):
+        raise ValueError(
+            f"cell_timeout_s= is the most one cell may take, in seconds: a positive number, not {cell_timeout_s!r}"
+        )
 
 
 def _scorer_reader_name(name: str) -> str:
@@ -895,6 +924,7 @@ class CallableKind:
         ranges: Mapping[str, tuple[float, float]] | None = None,
         positions: Mapping[str, int] | None = None,
         claims: Claims | None = None,
+        fields: Sequence[str] = (),
     ) -> None:
         """Bind the candidate and its scorers.
 
@@ -914,8 +944,11 @@ class CallableKind:
             cases it stores, in their order. ``None`` (a host's own kind, :func:`callable_kind`) names such a case by
             its stored id.
         :param claims: The claims grader whose evidence each answer carries, or ``None``.
+        :param fields: The fields the graders read off each answer, by name: whether the answer carried each is recorded
+            on its result (:data:`_FIELDS_PRESENT_KEY`). None for graders that read no field.
         """
         self._candidate = candidate
+        self._fields = tuple(fields)
         self._claims = claims
         self._positions = dict(positions or {})
         self._ranges = dict(ranges or {})
@@ -1063,6 +1096,10 @@ class CallableKind:
                 # claims-graded answer is stored with what its claims are read from.
                 return CandidateOutput(infra_errors=[str(unrenderable)], telemetry=telemetry)
         trace = [_as_stored(answer)]
+        # Read off the answer as returned: its stored form may be a ``repr``, which hides what fields it has.
+        payload = (
+            {_FIELDS_PRESENT_KEY: {name: carries_field(answer, name) for name in self._fields}} if self._fields else None
+        )
         measures: dict[str, bool | float | str] = {}
         if self._classifies:
             expected = test_case.host_payload[_EXPECTED_KEY]
@@ -1083,6 +1120,7 @@ class CallableKind:
                     judge_evidence=evidence,
                     claim_evidence=claim_evidence,
                     telemetry=telemetry,
+                    kind_payload=payload,
                 )
             # Held to its declaration first: a function grader's every value is a verdict or a reading, never a cell
             # to drop, so one its declaration cannot hold fails the run.
@@ -1102,6 +1140,7 @@ class CallableKind:
                     judge_evidence=evidence,
                     claim_evidence=claim_evidence,
                     telemetry=telemetry,
+                    kind_payload=payload,
                 )
             measures[name] = float(score)
         return CandidateOutput(
@@ -1110,6 +1149,7 @@ class CallableKind:
             judge_evidence=evidence,
             claim_evidence=claim_evidence,
             telemetry=telemetry,
+            kind_payload=payload,
         )
 
     def _contradiction(self, name: str, score: object, case: str) -> str | None:
@@ -2071,6 +2111,7 @@ def _launch_host(
     world: World | None = None,
     *,
     max_cost_usd: float | None = None,
+    cell_timeout_s: float | None = None,
     preparing: Sequence[_WiredArm] = (),
     claims: Claims | None = None,
 ) -> LaunchHost:
@@ -2199,7 +2240,7 @@ def _launch_host(
     )
     launch_host = LaunchHost(
         eval_host=replace(host, template_checks=checks),
-        settings=partial(_launch_settings, len(arms), max_cost_usd),
+        settings=partial(_launch_settings, len(arms), max_cost_usd, cell_timeout_s),
         job_timeout_factory=default_job_timeout,
         world_placements=place if declared is not None else None,
     )
@@ -2264,6 +2305,7 @@ def _kind_factory(
     ranges: Mapping[str, tuple[float, float]],
     positions: Mapping[str, int],
     claims: Claims | None = None,
+    fields: Sequence[str] = (),
 ) -> KindFactory:
     """The factory building each cell's kind: one :class:`CallableKind` for every cell, or a world cell's own kind,
     each naming a case by its index in ``positions``, the stored case list (:func:`_case_called`)."""
@@ -2279,6 +2321,7 @@ def _kind_factory(
             ranges=ranges,
             positions=positions,
             claims=claims,
+            fields=fields,
         )
         return lambda _cell: kind
     stateful = world
@@ -2293,6 +2336,7 @@ def _kind_factory(
             ranges=ranges,
             positions=positions,
             claims=claims,
+            fields=fields,
         )
 
     def cell_kind(context: CellContext) -> WorldCellKind:
@@ -2313,6 +2357,7 @@ def _logged_kind_factory(
     ranges: Mapping[str, tuple[float, float]],
     positions: Mapping[str, int],
     claims: Claims | None = None,
+    fields: Sequence[str] = (),
 ) -> KindFactory:
     """The factory building each cell's kind for a logged runner: the cell's case and repeat served from the log,
     each naming a case by its index in ``positions``, the stored case list (:func:`_case_called`)."""
@@ -2328,6 +2373,7 @@ def _logged_kind_factory(
             ranges=ranges,
             positions=positions,
             claims=claims,
+            fields=fields,
         )
 
     return cell_kind
@@ -2403,6 +2449,8 @@ async def launch_arms(
     claims: Claims | None = None,
     k: int = DEFAULT_LAUNCH_K_RUNS,
     max_cost_usd: float | None = None,
+    cell_timeout_s: float | None = None,
+    fields: Sequence[str] = (),
     subject: str | None = None,
     margins: Mapping[str, float] | None = None,
     measure_latency: bool = False,
@@ -2455,6 +2503,10 @@ async def launch_arms(
     :param k: Repeats per case, per arm.
     :param max_cost_usd: The most each arm's run may spend, in US dollars; ``None`` runs uncapped, which every summary
         states.
+    :param cell_timeout_s: The most one cell of any arm may take, in seconds, stored on every arm's run; ``None`` for the
+        engine's default. It moves no arm's identity, so it does not keep a comparison from continuing ``earlier``.
+    :param fields: The fields the graders read off each answer, by name, for each result to record whether its answer
+        carried them.
     :param subject: The subject every arm's run shares (a comparison's: its arms are variants of one subject, so the
         frontier and history rank them together); ``None`` makes each run's subject its arm's name, else its
         model.
@@ -2478,6 +2530,7 @@ async def launch_arms(
     addressed = [{key: value for key, value in case.items() if key != WORLD_KEY} for case in plain_cases]
     stimulus = [{key: value for key, value in case.items() if key not in RESERVED_CASE_KEYS} for case in plain_cases]
     refuse_an_unusable_cap(max_cost_usd)
+    refuse_an_unusable_time_limit(cell_timeout_s)
     goal_checks = list(goal_checks)
     if not scorers and expected is None and judge is None and claims is None and not goal_checks:
         raise ValueError(
@@ -2500,9 +2553,7 @@ async def launch_arms(
         if model is None:
             model = getattr(arm.candidate, "__name__", None)
             if not model:
-                raise ValueError(
-                    f"{arm.candidate!r} has no __name__ to label its arm by; name the arm ({{'<name>': runner}})"
-                )
+                raise ValueError(NO_NAME_FOR_THE_ARM.format(runner=arm.candidate))
         models.append(model)
     graded_by = (
         "the judge and every scorer grade"
@@ -2671,6 +2722,7 @@ async def launch_arms(
                 ranges=ranges,
                 positions=positions,
                 claims=claims,
+                fields=fields,
             )
             if isinstance(arm.candidate, Log)
             else _kind_factory(
@@ -2684,6 +2736,7 @@ async def launch_arms(
                 ranges=ranges,
                 positions=positions,
                 claims=claims,
+                fields=fields,
             ),
             arm=arm.arm,
             shared_subject=subject,
@@ -2700,6 +2753,7 @@ async def launch_arms(
         judge,
         world,
         max_cost_usd=max_cost_usd,
+        cell_timeout_s=cell_timeout_s,
         preparing=preparing,
         claims=claims,
     )
@@ -2737,6 +2791,7 @@ async def launch_arms(
                 judge_model=judge.model if judge is not None else claims.model if claims is not None else None,
                 overlays=dict(arm.levers) if arm.levers else None,
                 max_cost_usd=max_cost_usd,
+                cell_timeout_s=cell_timeout_s,
                 launch_group=group,
                 margins=margins,
                 measure_latency=measure_latency,
@@ -2919,6 +2974,8 @@ async def launch_arms(
             goal_checks=goal_checks,
             k=k,
             max_cost_usd=max_cost_usd,
+            cell_timeout_s=cell_timeout_s,
+            fields=fields,
             subject=subject,
             margins=margins,
             measure_latency=measure_latency,
@@ -2991,6 +3048,7 @@ def _with_case_results(
                 case=names[index] if index is not None else result.test_case_id,
                 given=payload.get(_CASE_KEY),
                 expected=payload.get(_EXPECTED_KEY),
+                fields_present=(result.kind_payload or {}).get(_FIELDS_PRESENT_KEY),
                 answer=_stored_answer(trace.trace if trace is not None else []),
                 stratum=strata.get(result.test_case_id),
                 catalog=catalog,
@@ -3042,6 +3100,7 @@ __all__ = [
     "CallableKind",
     "Candidate",
     "ExpectedLabel",
+    "NO_NAME_FOR_THE_ARM",
     "Scorer",
     "callable_host",
     "callable_kind",
@@ -3050,6 +3109,7 @@ __all__ = [
     "launch_arms",
     "launched_as_run",
     "refuse_an_unusable_cap",
+    "refuse_an_unusable_time_limit",
     "refuse_unusable_guardrails",
     "refuse_unusable_margins",
     "scorer_measure",
