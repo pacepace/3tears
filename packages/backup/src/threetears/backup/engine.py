@@ -15,13 +15,13 @@ from datetime import UTC, datetime
 from uuid import uuid7
 
 from threetears.interfaces.media import ObjectStore
-from threetears.object_store import EncryptedObjectStore
 from threetears.observe import get_logger
 
 from threetears.backup.config import BackupConfig
 from threetears.backup.drivers import DbDumpDriver
 from threetears.backup.gzip import gunzip_stream, gzip_stream
 from threetears.backup.retention import BackupRecord, GfsRetention, RetentionDecision
+from threetears.backup.store import EngineStore
 
 __all__ = ["BackupEngine", "DeleteNotAllowedError"]
 
@@ -74,23 +74,18 @@ class BackupEngine:
         self._driver = driver
         self._env = env
         # encrypt by construction: everything written/read goes through the AEAD wrapper.
-        encrypted = EncryptedObjectStore(store, config.passphrase, scrypt_n=config.encryption_work_factor)
-        self._store: ObjectStore = encrypted
-        #: what :meth:`aclose` closes: the wrapper, which closes ``store``, when the engine owns it; ``None`` once closed
-        self._owned_store: EncryptedObjectStore | None = encrypted if owns_store else None
+        self._store = EngineStore(store, config, owns_store=owns_store, engine="BackupEngine")
 
     async def aclose(self) -> None:
-        """Close the store, when the engine owns it (``owns_store=True``); a second call closes nothing.
+        """Close the engine: every later call raises :class:`~threetears.backup.store.EngineClosedError`.
 
-        Closing an ``S3ObjectStore`` closes its aiobotocore client and the aiohttp session under it. The engine is not
-        used after it is closed: a request would open a client again, and nothing would close it.
+        The store is closed too when the engine owns it (``owns_store=True``), once; a second call closes nothing.
+        Closing an ``S3ObjectStore`` closes its aiobotocore client and the aiohttp session under it.
 
         :return: nothing
         :rtype: None
         """
-        owned, self._owned_store = self._owned_store, None
-        if owned is not None:
-            await owned.aclose()
+        await self._store.aclose()
 
     def _key_for(self, when: datetime) -> str:
         """The object key a new backup taken at ``when`` is written under.

@@ -10,6 +10,7 @@ drops into any 3tears app.
   client-side AES-256-GCM encrypted and never sits whole in memory.
   The store stays the caller's to close; built with `owns_store=True`, the
   engine closes it in `aclose()` (an `S3ObjectStore`'s aiohttp session with it).
+  A closed engine raises `EngineClosedError` on any later call.
 - **Postgres *and* Yugabyte.** A pluggable `DbDumpDriver` wraps the right dump
   tool; the engine autodetects the target from `version()`.
 - **GFS retention.** Keep N daily / weekly / monthly backups; prune the rest.

@@ -96,9 +96,19 @@ _COPY_CALLS: Final[frozenset[str]] = frozenset({"copy_records_to_table", "copy_t
 
 #: backend bulk-write methods, distinctive by name wherever they are called. ``delete_prefixes`` is a store's delete of
 #: whole key prefixes: called anywhere but the collection's own (``SchemaBackedCollection.delete_prefixes``, which
-#: settles the prefixes when the caller's transaction ends), no pod learns the rows went
+#: settles the prefixes when the caller's transaction ends), no pod learns the rows went. ``delete_many_returning`` is
+#: ``delete_many`` returning the rows it deleted (``ReturningDeletingStore``), the same write
 _BACKEND_BULK_WRITES: Final[frozenset[str]] = frozenset(
-    {"truncate", "load_files", "copy_many", "upsert_many", "delete_many", "delete_prefixes", "upsert_ordered"}
+    {
+        "truncate",
+        "load_files",
+        "copy_many",
+        "upsert_many",
+        "delete_many",
+        "delete_many_returning",
+        "delete_prefixes",
+        "upsert_ordered",
+    }
 )
 
 #: the bulk writes a collection itself offers as its epoch-advancing primitive, the call the epoch-bypass advice sends
@@ -917,7 +927,7 @@ class _ModuleWalk(ast.NodeVisitor):
             and any(part.endswith("Collection") for part in self._stack)
         ):
             self._hit(RULE_EPOCH_BYPASS, node, f"kv.{name}")
-        elif self._calls_own_primitive(node, name):
+        elif self._calls_own_primitive(node, name) or _object_store_delete(node, name):
             return
         elif isinstance(node.func, ast.Attribute) and (
             name in _BACKEND_BULK_WRITES or (name in _BACKEND_ROW_WRITES and backend)
@@ -1150,6 +1160,28 @@ def _target_names(target: ast.expr) -> set[str]:
     :rtype: set[str]
     """
     return {each.id for each in ast.walk(target) if isinstance(each, ast.Name)}
+
+
+def _object_store_delete(node: ast.Call, name: str) -> bool:
+    """whether a ``delete_many`` is the object-store protocol's (``ObjectStore.delete_many(keys)``): one argument, the
+    object keys, and nothing else. Every L3 backend's ``delete_many(table, keys, *, max_rows, conn=None)`` names its
+    table first and requires ``max_rows``, so a call with one argument and no keyword cannot be a row delete; it
+    removes objects (a backup's archives, an export's files), which no collection caches and no epoch covers. Any other
+    shape, a starred or ``**`` argument included, is judged a row delete as before.
+
+    :param node: the call
+    :ptype node: ast.Call
+    :param name: its final callee name
+    :ptype name: str
+    :return: whether it is an object store's delete
+    :rtype: bool
+    """
+    return (
+        name == "delete_many"
+        and len(node.args) == 1
+        and not isinstance(node.args[0], ast.Starred)
+        and not node.keywords
+    )
 
 
 def _handed_a_collection(node: ast.Call, name: str) -> bool:

@@ -4302,15 +4302,32 @@ session") unless the app kept the store's handle itself.
 **Added:** `BackupEngine(..., owns_store=False)` and `ClusterBackup(..., owns_store=False)`, with `aclose()`. With
 `owns_store=True` the engine closes the store once; a second `aclose()` closes nothing. With the default it closes
 nothing and the store stays the caller's, as every resource handed to a 3tears class does (`BigQueryL3Backend`'s
-`owns_client`). An engine is not used after it is closed. `EncryptedObjectStore.aclose()` closes the inner store when
-it has an `aclose`, and does nothing over one that does not (a `FilesystemObjectStore`).
+`owns_client`). Either way a closed engine refuses: every later call that reads or writes the store raises
+`threetears.backup.EngineClosedError` (a `RuntimeError` naming the engine), since an `S3ObjectStore` opens a new client
+on its next request after `aclose()` and nothing would close that one; `ClusterBackup.get_manifest` raises it rather
+than `ManifestNotFoundError`. Both engines share the store and its close (`threetears.backup.store.EngineStore`).
+`EncryptedObjectStore.aclose()` closes the inner store when it has an `aclose`, and does nothing over one that does
+not (a `FilesystemObjectStore`).
 `threetears.interfaces.media.ClosableObjectStore`: a runtime-checkable Protocol for a store with `aclose()`, which
 `S3ObjectStore` and `EncryptedObjectStore` satisfy. It is separate from `ObjectStore`, as `PresignedUploadStore` is, so
 no existing implementer or fake changes. Proven over a real `S3ObjectStore` and aiohttp session against a local S3
-listing: the session is closed after an owning engine's `aclose()`, and open after a non-owning one's.
+listing: the session is closed after an owning engine's `aclose()`, open after a non-owning one's, and no session
+opens for a call after the close.
 
-**Consumers:** nothing to change. scriob closes its own `S3ObjectStore` handle at shutdown today; on 0.101.0 it can
-build the engine with `owns_store=True` and call `engine.aclose()` instead.
+**Changed:** the epoch-bypass gate (`threetears.enforcement.epoch_discipline`) no longer counts an object store's
+`delete_many(keys)` as a row delete. It matched `delete_many` by name alone; every L3 backend's takes
+`(table, keys, *, max_rows, conn=None)`, so a call with one argument and no keyword is an object store's. The two
+waivers that excused such calls (`BackupEngine.apply_retention`, `EncryptedObjectStore.delete_many`) are gone. It now
+also watches `delete_many_returning`, which it did not see at all; its one call,
+`SchemaBackedCollection._delete_rows_returning`, is `delete_rows`' own body and is listed with it as the write path.
+
+**Consumers:** scriob changes at its 0.101.0 relock. In its pushed code (develop `f992ef2`, chore/3tears-0.101
+`d88e511`), `build_backup_engine` (`server/src/scriob_server/backup/store.py`) builds an `S3ObjectStore` as a local and
+returns only the `BackupEngine`; `build_backup_runner`, `build_restore_tester` and `build_disaster_recovery` each build
+one engine through it at app start. Each engine's store is never closed: one aiohttp session left open per engine per
+app start, plus one per build in tests and scripts. At the relock: pass `owns_store=True` in `build_backup_engine`, and
+`await engine.aclose()` for each engine at shutdown. 14-eng-ai-bot builds neither engine any more (its hub backup
+engine is retired), so nothing to change there.
 
 ### backup: the globals dump connects to the dsn's own database
 
