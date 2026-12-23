@@ -72,6 +72,7 @@ import ast
 from copy import deepcopy
 import itertools
 import re
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -139,7 +140,9 @@ from threetears.enforcement.no_whole_reads.schema import (
     purposes,
 )
 from threetears.enforcement.no_whole_reads.sql import (
+    CALLER_JUDGED,
     HEAD,
+    JUDGED_STATEMENT,
     KEYED_COUNT,
     PK_TOKEN,
     Reader,
@@ -1311,6 +1314,16 @@ class WholeReadScan:
 #: ``'"' + name + '"'`` is one too, and its template (``"{}"``) would hide the name it quotes
 _QUOTERS: Final[frozenset[str]] = frozenset({"quote_identifier", "_quote_ident", "quote_ident", "_quoted", "quoted"})
 
+#: the calls a piece of a statement is handed to while the statement is built (a list of pieces, a template filled, a
+#: text trimmed): never a call that runs or splices it, so a lone parenthesised fragment handed to one is judged
+#: where the statement it builds is
+_BUILDING_CALLS: Final[frozenset[str]] = frozenset(
+    {"append", "extend", "insert", "join", "format", "replace", "add", "strip", "lstrip", "rstrip", "dedent", "SQL"}
+    | {"text", "startswith", "endswith", "split", "lower", "upper", "count", "find", "index", "sub", "search", "match"}
+    | {"fullmatch", "len", "str", "repr", "print", "isinstance"}
+    | _QUOTERS
+)
+
 
 #: methods of a list, tuple or mapping that read it and never change it: a local they are called on keeps its binding
 _READING_METHODS: Final[frozenset[str]] = frozenset({"index", "count", "copy", "get", "keys", "values", "items"})
@@ -1346,6 +1359,10 @@ _ATTRIBUTE_TEMPLATE: Final[str] = "self.{}"
 #: the key a method's parameter is kept under when every call of the method in its class passes it one name
 #: (``self._delete_band(table, index)`` after ``table = self._ring_table(index)``: :func:`_method_templates`)
 _PARAMETER_TEMPLATE: Final[str] = "self.{}({})"
+
+#: the key a function's own parameter is marked under in its scope's names (its value is empty): a statement spliced
+#: from one is its caller's, judged where the caller writes it (:func:`_caller_judged`)
+_PARAMETER_KEY: Final[str] = "\x00parameter:{}"
 
 
 def _constant_text(value: ast.expr, constants: dict[str, str], depth: int = 0) -> str | None:
@@ -1398,12 +1415,43 @@ def _constant_text(value: ast.expr, constants: dict[str, str], depth: int = 0) -
         text = constants[_TEMPLATE.format(_final(value))]
         # a helper returning a statement is judged once where it is written, with its own module's constants; in its
         # caller (``FROM ({helper()}) AS d``, ``x AS ({helper()})``) it is an already-judged subquery or CTE
+        # (:func:`_judged_statement`)
         text = None if is_sql(text) else text
     elif isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add):
         left = _constant_text(value.left, constants, depth + 1)
         right = _constant_text(value.right, constants, depth + 1)
         text = None if left is None or right is None else left + right
     return text
+
+
+def _judged_statement(value: ast.expr, constants: dict[str, str]) -> bool:
+    """whether an expression is a builder's statement the walk judges where the builder writes it: a call of a module
+    function, or of a method or an attribute of the class, whose template is SQL (:func:`is_sql`). Spliced into a
+    caller (``FROM ({helper()}) AS d``, ``x AS ({helper()})``) it reads as :data:`JUDGED_STATEMENT`.
+
+    :param value: the expression
+    :ptype value: ast.expr
+    :param constants: names onto their strings, and template functions under ``<name>()``
+    :ptype constants: dict[str, str]
+    :return: whether it is
+    :rtype: bool
+    """
+    key: str | None = None
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and dotted(value.func.value)
+        in {
+            "self",
+            "cls",
+        }
+    ):
+        key = _METHOD_TEMPLATE.format(value.func.attr)
+    elif isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name) and value.value.id in {"self", "cls"}:
+        key = _ATTRIBUTE_TEMPLATE.format(value.attr)
+    if (key is None or key not in constants) and isinstance(value, ast.Call):
+        key = _TEMPLATE.format(_final(value))
+    return key is not None and key in constants and is_sql(constants[key])
 
 
 def _placeholder(value: ast.expr, constants: dict[str, str], produced: Produced = None, keyed: Keyed = None) -> str:
@@ -1595,14 +1643,7 @@ def _string_text(node: ast.expr, env: dict[str, str], produced: Produced = None,
     elif isinstance(node, ast.Constant) and isinstance(node.value, str):
         text = _unspelled_key(node.value)
     elif isinstance(node, ast.JoinedStr):
-        text = "".join(
-            _unspelled_key(str(part.value))
-            if isinstance(part, ast.Constant)
-            else _placeholder(part.value, env, produced, keyed)
-            if isinstance(part, ast.FormattedValue)
-            else "{}"
-            for part in node.values
-        )
+        text = "".join(_piece(node.values, index, env, produced, keyed) for index in range(len(node.values)))
     elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         left = _string_text(node.left, env, produced, keyed)
         right = _string_text(node.right, env, produced, keyed)
@@ -1627,6 +1668,127 @@ def _string_text(node: ast.expr, env: dict[str, str], produced: Produced = None,
     elif isinstance(node, ast.Call) and node.args and _final(node) in {"dedent", "SQL", "text"}:
         text = _string_text(node.args[0], env, produced, keyed)
     return text
+
+
+def _piece(parts: list[ast.expr], index: int, env: dict[str, str], produced: Produced, keyed: Keyed) -> str:
+    """one part of an f-string as the walk reads it: a literal as written, a placeholder as :func:`_placeholder`
+    reads it, and a placeholder that is a whole parenthesised body (``FROM ({sql}) AS d``, ``x AS ({sql})``) the
+    walk cannot resolve but whose text is its caller's (:func:`_caller_judged`) as :data:`CALLER_JUDGED`.
+
+    :param parts: the f-string's parts
+    :ptype parts: list[ast.expr]
+    :param index: the part
+    :ptype index: int
+    :param env: names bound to strings in scope
+    :ptype env: dict[str, str]
+    :param produced: what a relation expression reads as, where the walk is
+    :ptype produced: Produced
+    :param keyed: whether an expression flows from a declared key source, where the walk is
+    :ptype keyed: Keyed
+    :return: the part's text
+    :rtype: str
+    """
+    part = parts[index]
+    if isinstance(part, ast.Constant):
+        return _unspelled_key(str(part.value))
+    if not isinstance(part, ast.FormattedValue):
+        return "{}"
+    text = _placeholder(part.value, env, produced, keyed)
+    before = parts[index - 1] if index else None
+    after = parts[index + 1] if index + 1 < len(parts) else None
+    opened = isinstance(before, ast.Constant) and _BODY_OPENED.search(str(before.value)) is not None
+    # a builder writing a FROM item itself (``f"({relation}) AS {name}"``): the group opens the text and is aliased
+    item = (
+        index == 1
+        and isinstance(before, ast.Constant)
+        and str(before.value).strip() == "("
+        and isinstance(after, ast.Constant)
+        and re.match(r"\)\s*AS\b", str(after.value).lstrip(), re.IGNORECASE) is not None
+    )
+    body = (opened or item) and isinstance(after, ast.Constant) and str(after.value).lstrip().startswith(")")
+    if body and text == "{}" and _judged_body(part.value, env):
+        return JUDGED_STATEMENT
+    if body and text == "{}" and _caller_judged(part.value, env):
+        return CALLER_JUDGED
+    if body and _FILLED_FIELD.fullmatch(text) is not None and not isinstance(part.value, ast.Call):
+        # a constant that is one format field (``KEYS = "{keys}"``): the call running the statement fills it with the
+        # relation it binds (``run_joined``), never with text the walk could read
+        return CALLER_JUDGED
+    return text
+
+
+#: a constant's text that is one format field the code running the statement fills (``{keys}``)
+_FILLED_FIELD: Final[re.Pattern[str]] = re.compile(r"\{[A-Za-z_]\w*\}")
+
+#: what opens a FROM item's or a CTE's parenthesised body: ``FROM (``, ``JOIN (``, ``LATERAL (``, a FROM list's
+#: ``, (`` and a CTE's ``AS [NOT] [MATERIALIZED] (``; never a predicate's parenthesis (``WHERE (``, ``IN (``)
+_BODY_OPENED: Final[re.Pattern[str]] = re.compile(
+    r"(?:\bFROM|\bJOIN|\bLATERAL|,|\bAS(?:\s+NOT)?(?:\s+MATERIALIZED)?)\s*\(\s*$", re.IGNORECASE
+)
+
+#: the key a function's local is marked under when it binds it once to a builder's statement (``relation =
+#: newest_relation(...)``), judged where the builder writes it (:func:`_judged_locals`)
+_JUDGED_KEY: Final[str] = "\x00judged:{}"
+
+
+def _judged_body(value: ast.expr, env: dict[str, str]) -> bool:
+    """whether a body's placeholder is a builder's statement, judged where the builder writes it: a call of one
+    (:func:`_judged_statement`), or a local bound once to one (:data:`_JUDGED_KEY`).
+
+    :param value: the placeholder's expression
+    :ptype value: ast.expr
+    :param env: names bound to strings in scope
+    :ptype env: dict[str, str]
+    :return: whether it is
+    :rtype: bool
+    """
+    if isinstance(value, ast.Name):
+        return _JUDGED_KEY.format(value.id) in env
+    return _judged_statement(value, env)
+
+
+def _judged_locals(function: ast.FunctionDef | ast.AsyncFunctionDef, env: dict[str, str]) -> dict[str, str]:
+    """the locals a function binds exactly once to a builder's statement (``relation = newest_relation(...)``),
+    each as :data:`_JUDGED_KEY`: a body spliced from one is judged where the builder writes it.
+
+    :param function: the function
+    :ptype function: ast.FunctionDef | ast.AsyncFunctionDef
+    :param env: names bound to strings in scope, the builders' templates among them
+    :ptype env: dict[str, str]
+    :return: the marks, to merge into the function's names
+    :rtype: dict[str, str]
+    """
+    stored = _stored_names(function)
+    return {
+        _JUDGED_KEY.format(node.targets[0].id): ""
+        for node in walk_tree(function)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and stored[node.targets[0].id] == 1
+        and _judged_statement(node.value, env)
+    }
+
+
+def _caller_judged(value: ast.expr, env: dict[str, str]) -> bool:
+    """whether a placeholder's text is its caller's: a parameter of the function (or of one it is nested in), an
+    attribute of one (``{step.sql}``, ``{self._sql}``), or a ``str.join`` of pieces (``{" UNION ALL ".join(legs)}``).
+    A statement spliced from one is judged where the caller (or the function, for its pieces) writes it, and a lone
+    parenthesised fragment is judged where it is handed to the call (:meth:`_ModuleWalk._judge_handed_fragment`).
+
+    :param value: the placeholder's expression
+    :ptype value: ast.expr
+    :param env: names bound to strings in scope, its parameters under :data:`_PARAMETER_KEY`
+    :ptype env: dict[str, str]
+    :return: whether it is
+    :rtype: bool
+    """
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "join":
+        return True
+    root = value
+    while isinstance(root, ast.Attribute):
+        root = root.value
+    return isinstance(root, ast.Name) and _PARAMETER_KEY.format(root.id) in env
 
 
 #: a template's literal ``{pk}`` (the token the walk writes for a declared key's interpolation) as the code spells it:
@@ -2755,7 +2917,20 @@ class _ModuleWalk(ast.NodeVisitor):
             builders=builders,
         )
         self._envs[0].update(imported or {})
-        self._envs[0].update(_module_strings(tree))
+        own = _module_strings(tree)
+        self._envs[0].update(own)
+        # a builder splicing an imported builder's statement (``f"({newest_relation(...)}) AS t"``, or a local bound
+        # to one) reads it as judged where it is written, which only the module's imports can say
+        for statement in tree.body:
+            if (
+                isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and _TEMPLATE.format(statement.name) in own
+            ):
+                judged = _judged_locals(statement, self._envs[0])
+                builders = {name: text for name, text in (imported or {}).items() if name.endswith("()")}
+                template = _function_template(statement, {**builders, **own}, judged)
+                if template is not None:
+                    self._envs[0][_TEMPLATE.format(statement.name)] = template
         self._envs[0].update(_method_templates(tree, self._envs[0]))
         self._bind(tree.body, self._envs[0])
         self._constants_of(tree.body, "")
@@ -3029,6 +3204,9 @@ class _ModuleWalk(ast.NodeVisitor):
         # its receiver's class, which the function's parameters and assignments say
         self._function_nodes.append(node)
         env = dict(self._envs[-1])
+        # the names holding its caller's text: a body spliced from one is the caller's to key (:func:`_caller_judged`)
+        env.update(_caller_texts(node))
+        env.update(_judged_locals(node, env))
         for argument in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
             # a parameter every call of the method in its class passes one name for (:func:`_method_templates`)
             passed = env.get(_PARAMETER_TEMPLATE.format(node.name, argument.arg))
@@ -3353,8 +3531,12 @@ class _ModuleWalk(ast.NodeVisitor):
         reader = self._reader(node)
         if template is not None:
             reader = replace(reader, template=self._schema.templates[template])
+        # a lone parenthesised fragment is SQL where it is run, or where it is handed to code the walk does not follow
+        handed = self._handed_off(node)
         for finding in (
-            judge_sql(text, reader) if text is not None and is_sql(text, run=self._run_as_written(node)) else []
+            judge_sql(text, reader)
+            if text is not None and is_sql(text, run=self._run_as_written(node) or handed)
+            else []
         ):
             if (finding.kind, finding.table) in judged:
                 continue
@@ -3367,7 +3549,8 @@ class _ModuleWalk(ast.NodeVisitor):
                 continue
             if finding.kind != HEAD:
                 self._hit(node, f"{finding.kind} {finding.table}", text or "")
-            elif isinstance(parent, ast.Call) and self._runs(parent, node):
+            elif (isinstance(parent, ast.Call) and self._runs(parent, node)) or (handed and not is_sql(text or "")):
+                # a head is judged where it runs; a fragment handed off reads every row wherever it is spliced
                 self._hit(node, f"whole-select {finding.table}", text or "")
 
     def _keyset_listing(self, node: ast.JoinedStr) -> bool:
@@ -3559,6 +3742,57 @@ class _ModuleWalk(ast.NodeVisitor):
         """
         parent = self._parents.get(node)
         return isinstance(parent, ast.Call) and self._runs(parent, node)
+
+    def _handed_off(self, node: ast.expr) -> bool:
+        """whether a string expression is handed as an argument to a call that neither runs it (:meth:`_runs`) nor
+        builds a statement from it (:data:`_BUILDING_CALLS`): a helper the walk does not follow its text into
+        (``ordered(Step("(SELECT ...)", []))``), so a lone parenthesised fragment there is judged where it is written.
+
+        :param node: the expression
+        :ptype node: ast.expr
+        :return: whether it is
+        :rtype: bool
+        """
+        parent = self._parents.get(node)
+        if isinstance(parent, ast.keyword):
+            parent = self._parents.get(parent)
+        return isinstance(parent, ast.Call) and self._hands_off(parent)
+
+    def _hands_off(self, call: ast.Call) -> bool:
+        """whether a call takes a fragment off to code the walk does not follow: no executing call, no building call.
+
+        :param call: the call
+        :ptype call: ast.Call
+        :return: whether it does
+        :rtype: bool
+        """
+        final = _final(call)
+        return final is not None and final not in self._exec_calls and final not in _BUILDING_CALLS
+
+    def _judge_handed_fragment(self, node: ast.Call) -> None:
+        """a lone parenthesised fragment handed to a call by a name bound to it or by a builder returning it
+        (``sub = "(SELECT ...)"; ordered(sub)``, ``ordered(counted())``): a fragment where it is written, and the code
+        it is handed to splices it from a parameter, so judged here in full (:meth:`_handed_off` for a literal).
+
+        :param node: a call that hands off what it is given (:meth:`_hands_off`)
+        :ptype node: ast.Call
+        :return: nothing
+        :rtype: None
+        """
+        env = self._envs[-1]
+        for argument in (*node.args, *(keyword.value for keyword in node.keywords)):
+            text: str | None = None
+            if isinstance(argument, ast.Name):
+                text = env.get(argument.id)
+            elif isinstance(argument, ast.Call):
+                text = _constant_text(argument, env)
+            if text is None or is_sql(text) or not is_sql(text, run=True):
+                continue
+            for finding in judge_sql(text, self._reader(node)):
+                if self._transient_table(finding.table) or finding.kind == KEYED_COUNT:
+                    continue
+                kind = "whole-select" if finding.kind == HEAD else finding.kind
+                self._hit(node, f"{kind} {finding.table}", text)
 
     def _runs(self, call: ast.Call, argument: ast.expr) -> bool:
         """whether ``call`` runs ``argument`` as SQL, as written.
@@ -6623,6 +6857,8 @@ class _ModuleWalk(ast.NodeVisitor):
             self._hit(node, "truncate-call truncate", spelled)
         if name in self._exec_calls:
             self._judge_named_sql(node)
+        elif self._hands_off(node):
+            self._judge_handed_fragment(node)
         if name in _CREDITED_PAGERS:
             self._credit_pager(node)
         if name == "backfill_pages":
@@ -6746,7 +6982,9 @@ class _ModuleWalk(ast.NodeVisitor):
 
     def _judge_named_sql(self, node: ast.Call) -> None:
         """a head run through a name bound to it: ``sql = f"SELECT ... FROM {t}"; conn.fetch(sql)``; and a parenthesised
-        query so run (``sql = "((SELECT ...))"``), SQL only where it is run (:func:`is_sql`), so judged here in full.
+        query so run (``sql = "((SELECT ...))"``), SQL only where it is run (:func:`is_sql`), so judged here in full; and
+        one a builder returns, run as the call's argument (``conn.execute(counted())``, ``counted`` returning
+        ``"(SELECT count(*) FROM t)"``), a fragment where the builder writes it, so judged here in full too.
 
         :param node: an executing call
         :ptype node: ast.Call
@@ -6754,8 +6992,14 @@ class _ModuleWalk(ast.NodeVisitor):
         :rtype: None
         """
         argument = node.args[0] if node.args else None
+        text: str | None = None
         if isinstance(argument, ast.Name) and argument.id in self._envs[-1]:
             text = self._envs[-1][argument.id]
+        elif isinstance(argument, ast.Call):
+            built = _constant_text(argument, self._envs[-1])
+            # a builder's statement is judged where the builder writes it; only its fragment is this call's
+            text = built if built is not None and not is_sql(built) else None
+        if text is not None:
             if is_sql(text, run=True):
                 # where it is written it was a fragment, judged nowhere: every finding of it is this call's
                 unjudged = not is_sql(text)
@@ -10035,6 +10279,9 @@ def _formatted_ctes(body: list[ast.stmt], strings: dict[str, str] | None = None)
 def _module_strings(tree: ast.Module) -> dict[str, str]:
     """the strings a module's top level binds once, by name: what another module importing one of them reads.
 
+    A function returning a string has the text it returns as its template (``<name>()``); one returning a local it
+    binds exactly once at its top level (``sql = "(SELECT ...)"; return sql``) has that local's text.
+
     :param tree: the module
     :ptype tree: ast.Module
     :return: name onto string
@@ -10053,7 +10300,7 @@ def _module_strings(tree: ast.Module) -> dict[str, str]:
             and statement.body[-1].value is not None
         ):
             # a function returning a string: a name it builds at run time is its template
-            template = _string_text(statement.body[-1].value, found)
+            template = _function_template(statement, found)
             if template is not None:
                 found[_TEMPLATE.format(statement.name)] = template
             continue
@@ -10070,6 +10317,156 @@ def _module_strings(tree: ast.Module) -> dict[str, str]:
             if text is not None:
                 found[target.id] = text
     return {name: text for name, text in found.items() if name not in twice}
+
+
+def _function_template(
+    function: ast.FunctionDef | ast.AsyncFunctionDef, known: dict[str, str], judged: dict[str, str] | None = None
+) -> str | None:
+    """the template of a function returning a string: what it returns (:func:`_returned_value`), its parameters (and
+    what it builds from them) as its caller's (:func:`_caller_texts`). A function returning a statement in every
+    branch (``kept = f"SELECT ..."`` on each, ``return kept``), or another builder's statement (``return
+    _kept(...)``), returns a statement, judged where it is written: its template is the first.
+
+    :param function: a function whose last statement returns a value
+    :ptype function: ast.FunctionDef | ast.AsyncFunctionDef
+    :param known: the module's names onto their strings and templates
+    :ptype known: dict[str, str]
+    :param judged: the locals it binds once to a builder's statement (:func:`_judged_locals`), read against what the
+        module imports too; None when they are not known yet
+    :ptype judged: dict[str, str] | None
+    :return: the template, or None
+    :rtype: str | None
+    """
+    value = _returned_value(function)
+    scope = {**known, **_caller_texts(function), **(judged or {})}
+    if isinstance(value, ast.Call) and _TEMPLATE.format(_final(value)) in known:
+        built = known[_TEMPLATE.format(_final(value))]
+        if is_sql(built):
+            return built
+    if isinstance(value, ast.Name) and value.id not in _parameters(function):
+        texts = [
+            _string_text(node.value, scope)
+            for node in walk_tree(function)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == value.id
+        ]
+        if len(texts) == _stored_names(function)[value.id] > 1 and all(t is not None and is_sql(t) for t in texts):
+            return texts[0]
+    return _string_text(value, scope)
+
+
+def _returned_value(function: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.expr:
+    """what a function's last statement returns, through a local it binds exactly once at its top level and nowhere
+    else (``sql = f"(SELECT ...)"; return sql``): that binding's value; any other return as written.
+
+    :param function: a function whose last statement returns a value
+    :ptype function: ast.FunctionDef | ast.AsyncFunctionDef
+    :return: the expression its template is read from
+    :rtype: ast.expr
+    """
+    last = function.body[-1]
+    returned = last.value if isinstance(last, ast.Return) and last.value is not None else ast.Constant(None)
+    if not isinstance(returned, ast.Name) or returned.id in _parameters(function):
+        return returned
+    if _stored_names(function)[returned.id] != 1:
+        return returned
+    for statement in function.body[:-1]:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target, value = statement.targets[0], statement.value
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            target, value = statement.target, statement.value
+        else:
+            continue
+        if isinstance(target, ast.Name) and target.id == returned.id:
+            return value
+    return returned
+
+
+def _stored_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Counter[str]:
+    """how many times a function (with what it nests) binds each name."""
+    return Counter(
+        node.id for node in walk_tree(function) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    )
+
+
+def _caller_texts(function: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, str]:
+    """the names a function holds its caller's text under, each as :data:`_PARAMETER_KEY` (its value empty): its
+    parameters, a local every binding of which is built from one or from such a local, an attribute of one or a
+    method's result on one (``body = sql.strip().rstrip(";")``, ``inner, params = shape.statement().filtered()``),
+    and a local every binding of which is a ``str.join`` of pieces (``union = " UNION ALL ".join(legs)``), whose pieces are judged
+    where the function writes them. A whole parenthesised body spliced from one is its caller's to key (:func:`_caller_judged`).
+
+    :param function: the function
+    :ptype function: ast.FunctionDef | ast.AsyncFunctionDef
+    :return: the marks, to merge into the function's names
+    :rtype: dict[str, str]
+    """
+    parameters = _parameters(function)
+    stored = _stored_names(function)
+    values: dict[str, list[ast.expr]] = {}
+    for node in walk_tree(function):
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
+            continue
+        target = node.targets[0]
+        # ``inner, params = statement.filtered()``: each name the unpacking binds is built from the value
+        names = [target] if isinstance(target, ast.Name) else list(target.elts) if isinstance(target, ast.Tuple) else []
+        for name in names:
+            if isinstance(name, ast.Name):
+                values.setdefault(name.id, []).append(node.value)
+    marked = set(parameters)
+    # to a fixed point: a local built from another the caller's text reaches (``shape = self._shape``, then
+    # ``statement = shape.statement(...)``) is the caller's text too
+    grown = True
+    while grown:
+        grown = False
+        for name, bound in values.items():
+            if (
+                name not in marked
+                and stored[name] == len(bound)
+                and all(_joins(value) or _rooted_in(value, marked) for value in bound)
+            ):
+                marked.add(name)
+                grown = True
+    return {_PARAMETER_KEY.format(name): "" for name in marked}
+
+
+def _joins(value: ast.expr) -> bool:
+    """whether an expression is a ``str.join`` of pieces."""
+    return isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "join"
+
+
+def _rooted_in(value: ast.expr, names: set[str]) -> bool:
+    """whether an expression is one of ``names``, an attribute of one, or a method's result on one
+    (``sql.strip().rstrip(";")``). A method of the function's own class (``self._sub()``) is the class's code, not
+    its caller's text: its template is read where it is written, or its body is unseen.
+
+    :param value: the expression
+    :ptype value: ast.expr
+    :param names: the names holding the caller's text
+    :ptype names: set[str]
+    :return: whether it is
+    :rtype: bool
+    """
+    root = value
+    while isinstance(root, (ast.Attribute, ast.Call)):
+        if (
+            isinstance(root, ast.Call)
+            and isinstance(root.func, ast.Attribute)
+            and isinstance(root.func.value, ast.Name)
+            and root.func.value.id in {"self", "cls"}
+        ):
+            return False
+        root = root.func if isinstance(root, ast.Call) else root.value
+    return isinstance(root, ast.Name) and root.id in names
+
+
+def _parameters(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """a function's parameter names."""
+    arguments = function.args
+    named = (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg)
+    return {argument.arg for argument in named if argument is not None}
 
 
 #: the enum bases whose members' values are text: a member is its literal (``OPEN = "open"``)

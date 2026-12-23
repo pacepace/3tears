@@ -8,6 +8,36 @@ packages (bumped in lock-step).
 
 ## v0.101.0 -- 2026-12-21
 
+### enforcement: no lone parenthesised fragment passes unjudged
+
+**Fixed:** a lone parenthesised fragment (`"(SELECT count(*) FROM t)"`, not a statement where it is written) is now
+judged where it is spliced into a statement the walk resolves, where a call runs it, or where it is handed to a call:
+
+- a builder returning one and run as the call's argument (`conn.execute(counted())`) is judged at the call;
+- one handed to a call that neither runs it nor builds a statement from it (`ordered("(SELECT ...)")`, a name bound
+  to one, a builder returning one) is judged at the literal or the call handing it, since the helper splices it
+  from a parameter;
+- a builder returning a local it binds once (`sql = "(SELECT ...)"; return sql`), a statement in every branch, or
+  another builder's statement has a template, so its splice is judged.
+
+A FROM item or CTE body that is only an interpolation (`FROM ({sub}) AS d`, `x AS ({helper()})`) was read as bound
+rows, so the read inside it passed in both places. It is now `unknown-predicate` unless the walk reads it as its
+caller's (a parameter, an attribute of one, a `str.join` of pieces, a local built from those, a constant that is
+one format field the running call fills) or as a builder's statement judged where it is written.
+
+**Consumers:** a repo may see new `unknown-predicate` findings on interpolated subqueries: a FROM item or CTE body
+spliced from a local bound to a call, or from a builder whose template the walk cannot read. Key it, or bind the
+text so the walk reads it. A statement spliced from a parameter is judged at the caller's literal, so a caller
+handing a helper a whole-reading fragment is now reported there.
+
+### evals: the record switch and the fallback-list names have one home
+
+**Changed:** `threetears.evals.providers.wire.RECORD_ENV` (`THREETEARS_EVALS_RECORD`) and
+`wire.fallback_list_variable(variable)` (`THREETEARS_EVALS_<variable>_FALLBACKS`) are where both names are spelled;
+`threetears.evals.quick.tools.RECORD_ENV` re-exports the first, unchanged.
+
+**Consumers:** nothing to change. A script that spells either name can import it instead.
+
 ### agent-acl: a member's oldest live membership in a group, read by key
 
 **Added:** `GroupMemberCollection.find_live_membership(group_id, member_type, member_id)` returns the member's oldest

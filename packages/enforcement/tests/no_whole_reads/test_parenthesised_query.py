@@ -113,6 +113,204 @@ def test_a_fragment_a_function_returns_is_not_judged(tmp_path: Path) -> None:
     assert findings == [], findings
 
 
+#: a builder whose template the walk cannot read (it returns one of two texts), so its placeholder stays ``{}`` in
+#: the statement splicing it
+_UNRESOLVED = """
+def part(flag):
+    return "(SELECT v FROM tickets)" if flag else "(SELECT v FROM tickets WHERE id = $1)"
+"""
+
+
+@pytest.mark.parametrize(
+    ("statement", "symbol"),
+    [
+        ('f"SELECT v FROM ({part(flag)}) AS d"', "unknown-predicate d"),
+        ('f"SELECT d.v FROM tickets t JOIN ({part(flag)}) d ON d.v = t.v WHERE t.id = $1"', "unknown-predicate d"),
+        ('f"SELECT l.v FROM tickets t, LATERAL ({part(flag)}) l WHERE t.id = $1"', "unknown-predicate l"),
+        ('f"WITH x AS ({part(flag)}) SELECT v FROM x"', "unknown-predicate x"),
+        (
+            'f"WITH k AS (SELECT $1::uuid AS id), x AS ({part(flag)}) SELECT v FROM x JOIN k ON true"',
+            "unknown-predicate x",
+        ),
+        ('f"INSERT INTO tickets (id, v) SELECT id, v FROM ({part(flag)}) AS d"', "unknown-predicate d"),
+    ],
+)
+def test_a_body_that_is_only_an_unresolved_interpolation_is_unknown(
+    tmp_path: Path, statement: str, symbol: str
+) -> None:
+    """Flips if a FROM item or a CTE body that is only an interpolation the walk did not resolve is read as bound rows
+    (so the read inside the fragment, judged nowhere where the builder writes it, passes here too), rather than as a
+    read the rule cannot judge."""
+    module = f"""{_UNRESOLVED}
+
+def read(conn, flag):
+    return conn.execute({statement}).fetchall()
+"""
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    assert [finding for finding in findings if f"in read: {symbol} -- " in finding], findings
+
+
+def test_a_body_spliced_from_a_local_bound_to_an_unresolved_call_is_unknown(tmp_path: Path) -> None:
+    """Flips if a body that is only a local the function binds from a call the walk cannot resolve passes as bound
+    rows: the walk could have resolved it in scope, and did not."""
+    module = f"""{_UNRESOLVED}
+
+def read(conn, flag):
+    sub = part(flag)
+    return conn.execute(f"SELECT v FROM ({{sub}}) AS d").fetchall()
+"""
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    assert [finding for finding in findings if "in read: unknown-predicate d -- " in finding], findings
+
+
+def test_a_builder_returning_a_local_it_binds_once_is_spliced_and_judged(tmp_path: Path) -> None:
+    """Flips if a builder returning a local it binds once (``sql = "(SELECT ...)"; return sql``) has no template, so
+    the fragment it returns is spliced as an unseen body rather than judged in the statement splicing it."""
+    module = """
+    def counted():
+        sql = "(SELECT count(*) FROM tickets)"
+        return sql
+
+
+    def read(conn):
+        return conn.execute(f"SELECT n FROM {counted()} AS d").fetchall()
+    """
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    assert [finding for finding in findings if "in read: whole-aggregate tickets -- " in finding], findings
+    assert not [finding for finding in findings if "unknown-predicate" in finding], findings
+
+
+#: one of the platform's own helper shapes: a wrapper ordering a statement its caller hands it
+_ORDERED = """
+def ordered(sql):
+    return f"SELECT o.* FROM ({sql}) AS o ORDER BY o.v"
+"""
+
+
+def test_a_body_spliced_from_a_parameter_is_its_caller_s(tmp_path: Path) -> None:
+    """Flips if a wrapper splicing a parameter, an attribute of one or a join of pieces as a whole body is reported
+    unseen: the text is its caller's, judged where the caller writes it."""
+    module = f"""{_ORDERED}
+
+def stepped(step):
+    return f"SELECT o.* FROM ({{step.sql}}) AS o"
+
+
+def unioned(legs):
+    return f"SELECT * FROM ({{' UNION ALL '.join(legs)}}) AS u"
+
+
+def read(conn):
+    return conn.execute(ordered("SELECT v FROM tickets WHERE id = $1")).fetchall()
+"""
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    assert findings == [], findings
+
+
+@pytest.mark.parametrize(
+    ("handed", "line"),
+    [
+        ('ordered("(SELECT v FROM tickets)")', 10),
+        ('ordered(sql="(SELECT v FROM tickets)")', 10),
+        ("ordered(sub)", 10),
+        ("ordered(fragment())", 10),
+    ],
+)
+def test_a_fragment_handed_to_a_helper_is_judged_where_it_is_handed(tmp_path: Path, handed: str, line: int) -> None:
+    """Flips if a lone parenthesised fragment handed to a call that neither runs it nor builds a statement from it
+    (a literal, a name bound to one, a builder returning one) is judged nowhere: the helper splices it from a
+    parameter, which is its caller's to key."""
+    module = f"""{_ORDERED}
+
+def fragment():
+    return "(SELECT v FROM tickets)"
+def read(conn):
+    sub = "(SELECT v FROM tickets)"
+    return conn.execute({handed}).fetchall()
+"""
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    assert [finding for finding in findings if f"src/reads.py:{line} in read: whole-select tickets -- " in finding], (
+        findings
+    )
+
+
+def test_a_keyed_fragment_handed_to_a_helper_passes(tmp_path: Path) -> None:
+    """Flips if a fragment handed to a helper is reported when it reads by key."""
+    module = f"""{_ORDERED}
+
+def read(conn):
+    return conn.execute(ordered("(SELECT v FROM tickets WHERE id = $1)")).fetchall()
+"""
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    assert findings == [], findings
+
+
+def test_a_fragment_built_into_a_statement_is_not_handed_off(tmp_path: Path) -> None:
+    """Flips if a fragment appended to a statement's pieces, or filled into a template, is judged on its own: the
+    statement those pieces build is where it is judged."""
+    module = """
+    def read(conn):
+        pieces = []
+        pieces.append("(SELECT count(*) FROM tickets) AS n")
+        template = "SELECT {} FROM agents a WHERE a.aid = $1"
+        return pieces, template.format("(SELECT count(*) FROM tickets)")
+    """
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    assert findings == [], findings
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'f"SELECT v FROM ({keyed()}) AS d"',
+        'f"WITH x AS ({keyed()}) SELECT v FROM x"',
+        'f"SELECT v FROM ({ranked}) AS d"',
+    ],
+)
+def test_a_body_the_walk_resolved_is_judged_where_it_is_written(tmp_path: Path, statement: str) -> None:
+    """Flips if a body spliced from a statement the walk resolved (a builder returning ``SELECT ...``, a string the
+    function binds once), judged where it is written, is reported unseen in the statement splicing it."""
+    module = f"""
+def keyed():
+    return "SELECT v FROM tickets WHERE id = $1"
+
+
+def read(conn):
+    ranked = "SELECT v FROM tickets WHERE id = $2"
+    return conn.execute({statement}).fetchall()
+"""
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    assert findings == [], findings
+
+
+@pytest.mark.parametrize(
+    ("fragment", "symbol"),
+    [
+        ("(SELECT v FROM tickets)", "whole-select tickets"),
+        ("(SELECT count(*) FROM tickets)", "whole-aggregate tickets"),
+        ("(SELECT v FROM tickets WHERE id = $1)", None),
+    ],
+)
+def test_a_fragment_a_builder_returns_is_judged_at_the_call_running_it(
+    tmp_path: Path, fragment: str, symbol: str | None
+) -> None:
+    """Flips if one parenthesised group a builder returns, a fragment where the builder writes it, is judged nowhere
+    when it is handed straight to a call running it (``conn.execute(counted())``), or is reported when keyed."""
+    module = f"""
+def counted():
+    return {fragment!r}
+
+
+def read(conn):
+    return conn.execute(counted()).fetchall()
+"""
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    if symbol is None:
+        assert findings == [], findings
+    else:
+        assert [finding for finding in findings if f"in read: {symbol} -- " in finding], findings
+
+
 def _gate(tmp_path: Path, module: str) -> NoWholeReadsConfig:
     src = tmp_path / "src"
     src.mkdir(exist_ok=True)
@@ -179,3 +377,118 @@ def test_a_statement_bound_to_a_name_and_run_is_reported_once(tmp_path: Path) ->
     assert [finding.split(" -- ")[0] for finding in findings] == ["src/reads.py:3 in read: non-key-where tickets"], (
         findings
     )
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        pytest.param(
+            """
+            def kept(flag):
+                if flag:
+                    sql = "SELECT v FROM tickets WHERE id = $1"
+                else:
+                    sql = "SELECT v FROM tickets WHERE id = $2"
+                return sql
+
+
+            def newest(flag):
+                return kept(flag)
+
+
+            def read(conn, flag):
+                relation = newest(flag)
+                one = conn.execute(f"SELECT v FROM ({newest(flag)}) AS d").fetchall()
+                return one, conn.execute(f"SELECT v FROM ({relation}) AS d").fetchall()
+            """,
+            id="a-statement-in-every-branch-and-a-builder-returning-it",
+        ),
+        pytest.param(
+            """
+            class Lead:
+                def __init__(self, shape):
+                    self._shape = shape
+
+                def read(self, conn):
+                    shape = self._shape
+                    inner, params = shape.statement().filtered()
+                    return conn.execute(f"SELECT DISTINCT v FROM ({inner}) AS d ORDER BY v LIMIT 9", *params)
+            """,
+            id="a-local-built-from-a-parameter-s-attribute",
+        ),
+        pytest.param(
+            """
+            def counted(conn, legs, more):
+                sql = " UNION ALL ".join(legs)
+                if more:
+                    sql = " UNION ALL ".join([*legs, *more])
+                return conn.execute(f"SELECT * FROM ({sql}) AS paged ORDER BY v LIMIT 9")
+            """,
+            id="a-local-every-binding-of-which-joins-pieces",
+        ),
+        pytest.param(
+            """
+            KEYS = "{keys}"
+
+
+            def read(conn):
+                return conn.execute(f"SELECT v FROM tickets WHERE id IN (SELECT id FROM ({KEYS}))")
+            """,
+            id="a-constant-the-running-call-fills",
+        ),
+    ],
+)
+def test_a_body_the_walk_can_read_as_judged_elsewhere_is_not_unseen(tmp_path: Path, module: str) -> None:
+    """Flips if a body the walk can tell is judged elsewhere is reported unseen: a builder's statement written in
+    every branch, or returned from another builder; a local built from a parameter's attribute (tuple unpacking
+    included); a local every binding of which joins pieces; a constant that is one format field the running call
+    fills (``{keys}``)."""
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    assert not [finding for finding in findings if "unknown-predicate" in finding], findings
+
+
+def test_a_body_spliced_from_the_class_s_own_unread_method_is_unknown(tmp_path: Path) -> None:
+    """Flips if a body spliced from a method of the function's own class the walk cannot read (``self._sub()``) is
+    taken for its caller's text: the method is the class's code, and the fragment it returns is judged nowhere."""
+    module = """
+    class Reads:
+        def _sub(self, flag):
+            return "(SELECT v FROM tickets)" if flag else "(SELECT v FROM tickets WHERE id = $1)"
+
+        def read(self, conn, flag):
+            sub = self._sub(flag)
+            return conn.execute(f"SELECT v FROM ({sub}) AS d").fetchall()
+    """
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    assert [finding for finding in findings if "in Reads.read: unknown-predicate d -- " in finding], findings
+
+
+def test_a_builder_writing_an_aliased_group_is_read_as_a_from_item(tmp_path: Path) -> None:
+    """Flips if a builder writing a FROM item itself (``f"({relation}) AS t"``) over a local the walk cannot read is
+    spliced into its caller as bound rows: the caller's body is unseen, one level down; over an imported builder's
+    statement it is judged where that builder writes it."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "relations.py").write_text(
+        'def newest(flag):\n    return "SELECT v FROM tickets WHERE id = $1"\n', encoding="utf-8"
+    )
+    module = """
+    from relations import newest
+
+
+    def unread(flag):
+        relation = other(flag)
+        return f"({relation}) AS t"
+
+
+    def judged(flag):
+        relation = newest(flag)
+        return f"({relation}) AS t"
+
+
+    def read(conn, flag):
+        conn.execute(f"SELECT v FROM {unread(flag)}")
+        return conn.execute(f"SELECT v FROM {judged(flag)}")
+    """
+    findings = no_whole_reads_findings(_gate(tmp_path, module))
+    assert [finding for finding in findings if "reads.py:16 in read: unknown-predicate t -- " in finding], findings
+    assert not [finding for finding in findings if "reads.py:17 " in finding], findings
