@@ -1191,3 +1191,20 @@ for perf/evals-test-long-poles, whose saved suite evidence holds 3 failures (the
 `evals/main` too, request 6ef36ece; they clear when the evals line takes develop after #1447), or wait for #1447. The
 owner said "Yes to recommendations": force the verify pass, then commit and push the review fixes. Not granted:
 merging any PR.
+
+**2026-12-23 (a tag is held to the deciding files).** Relayed by the Discodon session, which recorded it in its own
+rulings (0371f2442). The owner asked whether certification serves a real purpose. Discodon showed: claims failed only on
+2026-11-18 while being written; no committed certificate since has a failing claim; seeds are fixed, so a rerun over
+unchanged deciding files reproduces the same counts; yet the tag check refused a tag when any of the 542 files the
+certification imports differed. The owner: "Yes to all recs", to three recommendations: (1) Discodon certifies once for
+its report branch, after it merges this wave's evals/main; (2) the tag check (`scripts/check-stats-certificate.py`, the
+release workflow, the pre-push hook, docs/testing.md) reads the files that decide the numbers, as
+`test_stats_certificate.py` already does, not the whole closure; (3) Discodon adds certified claims for the luck figure.
+This amends the 2026-12-01 ruling that a tag is held to the whole closure. Only the four quoted words are the owner's;
+the rest is the sessions' wording. Found while building (2), and sent to Discodon for the owner: a rerun does not
+reproduce the counts of the cut and second-interrupt claims, where the clock decides which cells a cut strikes; and 48
+of 223 claims run through the runner, the engine and the stores, which no check now holds. Chunk 15 of
+`build-plan-evals-burndown-w1.md`.
+
+**2026-12-23 (run through evals/main).** The owner, stepping away: "Please run as far as you can, including merging to
+evals/main and updating the PR to develop, but do not merge to develop."
