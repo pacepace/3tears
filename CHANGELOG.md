@@ -8,6 +8,19 @@ packages (bumped in lock-step).
 
 ## v0.101.0 -- 2026-12-21
 
+### agent-acl: a member's oldest live membership in a group, read by key
+
+**Added:** `GroupMemberCollection.find_live_membership(group_id, member_type, member_id)` returns the member's oldest
+live membership in the group (by `date_added`, its `id` breaking a tie), or `None`. `group_members` holds no unique
+key over `(group, member)`, so a caller adding a membership idempotently looks for the live row first; this read goes
+through `idx_group_members_reverse` (member_type, member_id) a page at a time, as the loaders read a member's
+memberships, never a scan of the group; agent-acl v002's purpose comment names it, and `test_members_reverse` proves the
+plan. A retired row is never found. Proven on Postgres: none, one, two live rows (the older found whatever the write and id
+order), a tie on `date_added` (the smaller id), a retired row, the member in another group, and an older membership
+elsewhere that must not hide this group's.
+
+**Consumers:** additive. scriob replaces its own SQL look-up in `ensure_group_membership` with it.
+
 ### conversations: a request recorded or answered inside the caller's transaction, and one pending request per key
 
 **Added:** `RequestBroker.record(new, *, within=None)` and `RequestBroker.answer(..., within=None)` take a
