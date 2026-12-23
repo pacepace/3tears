@@ -51,7 +51,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, cast
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from threetears.evals.kernel.offload import drain_then_cut, run_blocking, wait_through_cancellation
 from threetears.evals.kernel.candidate_kind import CALLABLE_KIND, JUDGED_CALLABLE_KIND
@@ -83,6 +83,7 @@ from threetears.evals.schema import (
     DEFAULT_LAUNCH_K_RUNS,
     ClaimEvidence,
     DocumentStore,
+    EvalResult,
     EvalRun,
     EvalTemplate,
     EvalTestCase,
@@ -1101,8 +1102,10 @@ class CallableKind:
                 return CandidateOutput(infra_errors=[str(unrenderable)], telemetry=telemetry)
         trace = [_as_stored(answer)]
         # Read off the answer as returned: its stored form may be a ``repr``, which hides what fields it has.
-        payload = (
-            {_FIELDS_PRESENT_KEY: {name: carries_field(answer, name) for name in self._fields}} if self._fields else None
+        payload: dict[str, JsonValue] | None = (
+            {_FIELDS_PRESENT_KEY: {name: carries_field(answer, name) for name in self._fields}}
+            if self._fields
+            else None
         )
         measures: dict[str, bool | float | str] = {}
         if self._classifies:
@@ -3109,7 +3112,7 @@ def _with_case_results(
                 case=names[index] if index is not None else result.test_case_id,
                 given=payload.get(_CASE_KEY),
                 expected=payload.get(_EXPECTED_KEY),
-                fields_present=(result.kind_payload or {}).get(_FIELDS_PRESENT_KEY),
+                fields_present=_fields_present(result),
                 answer=_stored_answer(trace.trace if trace is not None else []),
                 stratum=strata.get(result.test_case_id),
                 catalog=catalog,
@@ -3117,6 +3120,13 @@ def _with_case_results(
             )
         )
     return summary.model_copy(update={"case_results": case_results})
+
+
+def _fields_present(result: EvalResult) -> dict[str, bool] | None:
+    """Whether the answer held each graded field, as its cell recorded it (:data:`_FIELDS_PRESENT_KEY`); ``None`` for a
+    result that recorded none."""
+    held = (result.kind_payload or {}).get(_FIELDS_PRESENT_KEY)
+    return {name: bool(carried) for name, carried in held.items()} if isinstance(held, dict) else None
 
 
 def _stored_answer(trace: list[dict[str, Any]]) -> Any:

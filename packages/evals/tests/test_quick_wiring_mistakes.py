@@ -35,13 +35,17 @@ def _right(case: Mapping[str, Any]) -> str:
 # --- a declaration is read, never evaluated -------------------------------------------------------------------------
 
 
-def _annotated_with(evaluated: list[str], source: str) -> Callable[..., Any]:
+def _annotated_with(evaluated: list[str], source: str) -> Any:
     """The runner ``source`` defines, whose annotations run code when they are evaluated (``note``)."""
-    namespace: dict[str, Any] = {"note": lambda name: evaluated.append(name) or str}
+
+    def note(name: str) -> type:
+        evaluated.append(name)
+        return str
+
+    namespace: dict[str, Any] = {"note": note}
     # Not under this file's own "from __future__ import annotations", which would store each one as text.
     exec(compile(source, "<runner>", "exec", dont_inherit=True), namespace)
-    runner: Callable[..., Any] = namespace["classify"]
-    return runner
+    return namespace["classify"]
 
 
 _PLAIN = "def classify(case: note('case'), *, effort: note('effort') = 'low') -> note('return'):\n    return 'greet'\n"
