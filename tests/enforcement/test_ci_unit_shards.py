@@ -97,6 +97,22 @@ def test_the_evals_shards_are_every_group_of_the_split() -> None:
     assert (_REPO_ROOT / ".test_durations").is_file(), "the evals split balances by .test_durations"
 
 
+def test_the_durations_are_collected_over_the_selection_the_shards_run() -> None:
+    """``update-test-durations.sh`` times the ids the evals shards split, so it selects exactly what they run.
+
+    Neither runs the statistics certification's product shards: they certify nothing there, and cost hours of CPU.
+
+    :return: nothing
+    :rtype: None
+    """
+    shard = re.search(r'uv run pytest \$dirs -m "([^"]+)"', _SCRIPT.read_text())
+    durations = (_REPO_ROOT / "scripts" / "update-test-durations.sh").read_text()
+    collected = re.search(r'uv run pytest packages/evals -m "([^"]+)" --collect-only', durations)
+    assert shard is not None and collected is not None, "one of the scripts no longer selects by -m; update this test"
+    assert collected[1] == shard[1]
+    assert "not long_simulation" in shard[1]
+
+
 @pytest.mark.parametrize("workflow", ["ci.yml"])
 def test_the_unit_matrix_runs_every_shard(workflow: str) -> None:
     """every shard the script knows is in the matrix, and the job runs the selected one.

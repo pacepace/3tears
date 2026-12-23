@@ -28,6 +28,17 @@ class NullIsOmitted:
     """
 
 
+@dataclass(frozen=True, slots=True)
+class NullIsAValue:
+    """An optional parameter's declaration, in its ``Annotated`` metadata, that ``null`` sent for it means something
+    leaving it out does not: the tool's published schema keeps the ``null`` its type admits.
+
+    Every other optional parameter is published as its one value type, since ``null`` there says only "not given".
+    Declared parameter by parameter, beside :class:`NullIsOmitted`, which says the opposite: ``campaign_update``'s
+    ``control_from_run_id`` declares it, because a null clears the control and an omitted one leaves it.
+    """
+
+
 #: The most rows one page of a listing may ask for: a page is read into an agent's context.
 _PAGE_MAX = 200
 
@@ -121,6 +132,7 @@ __all__ = [
     "CampaignId",
     "Limit",
     "MeasureKey",
+    "NullIsAValue",
     "NullIsOmitted",
     "Offset",
     "ReadAspect",

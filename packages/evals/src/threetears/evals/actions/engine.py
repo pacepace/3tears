@@ -29,7 +29,7 @@ from threetears.evals.actions.blind_reads import blind_read_actions
 from threetears.evals.actions.label_queue import label_queue_actions
 from threetears.evals.actions.claim_reads import claim_read_actions
 from threetears.evals.actions.catalogue import Action, ActionCatalogue, Caller, ConformanceStage
-from threetears.evals.actions.params import AnalysisId, CampaignId, Limit, Offset, PageCursor
+from threetears.evals.actions.params import AnalysisId, CampaignId, Limit, NullIsAValue, Offset, PageCursor
 from threetears.evals.actions.report_writing import campaign_report_writer
 from threetears.evals.kernel.analyst_gap import GapDigest
 from threetears.evals.kernel.list_pages import LIST_PAGE_SIZE
@@ -583,7 +583,9 @@ class CampaignUpdateParams(EvalBaseModel):
     arm_short_names: Annotated[dict[str, str | None] | None, CampaignChanges.model_fields["arm_short_names"]] = None
     campaign_arms: Annotated[list[dict[str, Any]] | None, CampaignChanges.model_fields["arms"]] = None
     exploratory: Annotated[bool, CampaignChanges.model_fields["exploratory"]] = False
-    control_from_run_id: Annotated[str | None, CampaignChanges.model_fields["control_from_run_id"]] = None
+    control_from_run_id: Annotated[str | None, CampaignChanges.model_fields["control_from_run_id"], NullIsAValue()] = (
+        None
+    )
 
 
 class CampaignRunsParams(EvalBaseModel):

@@ -72,6 +72,8 @@ each package runs in one worker in its usual order, and packages run side by sid
 single-package run (`./scripts/test.sh core`) stays serial. On the local route (`TESTAMENT=off`, or
 no testament) pass `-n 0` to run the whole suite serially, for a debugger or to rule out the
 parallel run; on the pool route `test.sh` refuses `-n` on anything wider than named test files.
+`packages/evals/tests/test_lease_grid.py` needs `--dist loadgroup` to honour its xdist group:
+under `-n auto` alone (`--dist load`) its widest cell can lose a healthy lease.
 
 On GitHub's runners CI runs the same thing as parallel shards, through
 `./scripts/ci-unit-tests.sh --shard <name>`: `evals-1` to `evals-8`, `core` (with datasources),
