@@ -1306,6 +1306,13 @@ def _keyed(level: _Level, reader: Reader) -> tuple[list[bool], list[bool]]:
                 for i in mine:
                     eq[i].add(name)
                     eq[i].add(oname)
+            elif not qualifier and not oq and name == oname == PK_TOKEN and count > 1:
+                # one declared key compared with another (``({_key_row(t, key)}) = ({_key_row(k, key)})``): each side
+                # is a key list the code qualifies inside its own interpolation, which the walk reads as ``{pk}``, so
+                # it cannot tell which relation each names. A relation's key equal to itself is no condition anyone
+                # writes, so the two sides are two relations' keys: each relation's key joins every other's, and a
+                # bound or keyed one (a stage's rows, bound keys) keys the rest
+                joins.extend((a, name, b, oname) for a in range(count) for b in range(count) if a != b)
             else:
                 joins.extend((a, name, b, oname) for a in mine for b in theirs if a != b)
         elif atom.kind in {"eq", "range"} and _known(level, qualifier):

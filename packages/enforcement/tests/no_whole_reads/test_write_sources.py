@@ -6,6 +6,7 @@ read of one takes the same exemption a read takes."""
 from __future__ import annotations
 
 import textwrap
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -199,3 +200,64 @@ def test_an_unqualified_column_condition_binds_an_outer_row_only_in_a_subquery_t
         assert findings == [], findings
     else:
         assert [finding for finding in findings if f"in write: {symbol} -- " in finding], findings
+
+
+#: a staged delete as a broker writes one: the stage (a declared transient producer's relation) emptied into a CTE, and
+#: the target's declared key matched to the staged keys', each key list qualified inside its own interpolation
+_STAGED_DELETE = """
+    from collections.abc import Sequence
+
+    from threetears.core.keyed import KeyColumn, KeyColumns
+
+    _STAGED = '"L3Rows"'
+    _KEYS = '"L3Keys"'
+
+
+    def _stage_name(columns):
+        return '"L3Stage_x"'
+
+
+    def _key_row(relation: str, key: Sequence[str]) -> KeyColumn:
+        return ", ".join(f"{relation}.{column}" for column in key)
+
+
+    async def write(conn, table, columns, key: KeyColumns, read):
+        stage = _stage_name(columns)
+        merge = (
+            f"WITH {_STAGED} AS (DELETE FROM {stage} RETURNING {columns})"
+            f" DELETE FROM TARGET USING SOURCE AS {_KEYS}"
+            f" WHERE ({_key_row(TARGET_ROW, key)}) = ({_key_row(_KEYS, key)})"
+        )
+        return await conn.execute(merge)
+"""
+
+
+@pytest.mark.parametrize(
+    ("target", "source", "transient", "symbol"),
+    [
+        ("{table}", "(SELECT DISTINCT {read} FROM {_STAGED})", True, None),
+        ("{table}", "(SELECT DISTINCT {read} FROM {stage})", True, None),
+        ("tickets", "(SELECT DISTINCT {read} FROM {_STAGED})", True, None),
+        # the keys drawn from a table read whole: that read is reported
+        ("tickets", "(SELECT DISTINCT {read} FROM agents)", True, "whole-aggregate agents"),
+        # a stage the repo does not declare transient is a table: emptying it is a whole delete
+        ("tickets", "(SELECT DISTINCT {read} FROM {stage})", False, "whole-delete"),
+    ],
+)
+def test_a_declared_key_matched_to_another_relation_s_declared_key_joins_them(
+    tmp_path: Path, target: str, source: str, transient: bool, symbol: str | None
+) -> None:
+    """Flips if a write whose target's declared key is matched to a staged change set's declared key
+    (``({_key_row(t, key)}) = ({_key_row(k, key)})``, each side read as ``{pk}``) is reported as reading its target
+    whole: the two sides are two relations' keys, so the stage's rows key the target. A source read by no key, or a
+    stage the repo does not declare transient, is still reported."""
+    row = "table" if target == "{table}" else repr(target)
+    body = _STAGED_DELETE.replace("TARGET_ROW", row).replace("TARGET", target).replace("SOURCE", source)
+    config = _config(tmp_path, body)
+    if transient:
+        config = replace(config, transient_producers=frozenset({"_stage_name"}))
+    findings = no_whole_reads_findings(config)
+    if symbol is None:
+        assert findings == [], findings
+    else:
+        assert [finding for finding in findings if f"in write: {symbol}" in finding.split(" -- ")[0]], findings
