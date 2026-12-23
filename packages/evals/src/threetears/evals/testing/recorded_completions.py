@@ -576,19 +576,32 @@ class RecordedCompletions:
         :param settings: As :meth:`record`'s, and required for the same reason.
         :return: The client.
         :raises RecordingRefused: ``path`` holds a line this build cannot read, or one from a newer format, or calls of
-            another model than ``inner`` names: refused before anything is sent.
+            another model than ``inner`` names, or at a temperature other than the one it states (its ``temperature``,
+            where it has one): refused before anything is sent.
         """
         path.parent.mkdir(parents=True, exist_ok=True)
         recorded, cells, heads, inputs, prompt_keys = (
             _read_recording(path, _rerecord_remedy(path, None)) if path.exists() else ({}, {}, {}, {}, {})
         )
-        named = getattr(inner, "model_name", None)
-        if recorded and isinstance(named, str) and named != (held := _client_of(recorded)[0]):
-            raise RecordingRefused(
-                path,
-                f"it holds calls of model {held!r}, and this client is {named!r}",
-                f"record {named!r} into a file of its own",
-            )
+        if recorded:
+            held, held_temperature = _client_of(recorded)
+            named = getattr(inner, "model_name", None)
+            if isinstance(named, str) and named != held:
+                raise RecordingRefused(
+                    path,
+                    f"it holds calls of model {held!r}, and this client is {named!r}",
+                    f"record {named!r} into a file of its own",
+                )
+            # A client that states no temperature is held to the file's by what its first answer reports. So is one that
+            # asks for a temperature over a file sent with none: whether the model takes one is known only by sending.
+            asked = getattr(inner, "temperature", held_temperature)
+            if held_temperature is not None and asked != held_temperature:
+                raise RecordingRefused(
+                    path,
+                    f"it holds calls at {_temperature_words(held_temperature)}, and this client asks for "
+                    f"{_temperature_words(asked)}",
+                    f"build the client at {_temperature_words(held_temperature)}, or record it into a file of its own",
+                )
         client = cls(path, inner=inner, settings=settings, recorded=recorded)
         client.mode = "missing"
         client._cells = MappingProxyType(cells)
@@ -1383,6 +1396,11 @@ def _client_of(recorded: Mapping[str, _Held]) -> _Client:
     """The one model and temperature a non-empty recording's calls hold (:func:`_read_recording` holds it to one)."""
     first = next(call for _, calls in recorded.values() for call in calls)
     return first.model, first.temperature
+
+
+def _temperature_words(temperature: object) -> str:
+    """A client's temperature as a refusal names it."""
+    return "no temperature" if temperature is None else f"temperature {temperature}"
 
 
 def _lookup(

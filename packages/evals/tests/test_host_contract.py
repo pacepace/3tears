@@ -1305,6 +1305,16 @@ def test_a_host_measure_declared_with_no_family_is_refused_naming_it() -> None:
     assert "mechanical" in str(refused.value), "the refusal says which family to declare"
 
 
+def test_a_host_measure_declared_with_neither_family_nor_type_is_refused_too() -> None:
+    """Its own words are a declaration; only the engine's answer for a name nobody describes is none."""
+    unplaced = _host_measure("host_throughput").model_copy(
+        update={"family": None, "data_type": None, "higher_is_better": None, "value_range": None}
+    )
+
+    with pytest.raises(MeasureRegistrationError, match="host_throughput declares no family"):
+        MeasureRegistry([unplaced])
+
+
 # --- observed_model_levers names levers this host declares ------------------------------------------
 
 

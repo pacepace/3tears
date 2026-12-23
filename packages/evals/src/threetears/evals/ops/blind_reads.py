@@ -1367,10 +1367,10 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
 
     Each unanswered item is one call (:func:`~threetears.evals.run.blind_review.plan_review`), admitted together
     against the host's out-of-run cap under the purpose ``reviewer``; a cap that cannot pay refuses the call and
-    nothing is spent. The read records the job before it starts, and the job's answers are kept only from inside it
+    nothing is spent. The job asks nothing until the read names it, and its answers are kept only from inside it
     (:func:`keep_review`), each as its call returns: a review cancelled, out of time or failed part way leaves what it
-    paid for on the read, and the next review asks the rest. A job that fails to start gives the read back its earlier job, and the failure reaches the
-    caller, so a later review can start. ``job_poll`` on the job returns the read's line once it ends.
+    paid for on the read, and the next review asks the rest. A job that fails to start leaves the read as it was, and
+    the failure reaches the caller, so a later review can start. ``job_poll`` on the job returns the read's line once it ends.
 
     :param host: The host whose clients and job manager serve the review.
     :param read_id: The read.
