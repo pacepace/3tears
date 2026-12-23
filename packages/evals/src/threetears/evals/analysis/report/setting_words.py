@@ -32,14 +32,12 @@ from threetears.evals.analysis.report.level_words import EMPTY, is_empty, is_uns
 from threetears.evals.analysis.style import lever_reader_name
 
 __all__ = [
-    "SettingChange",
     "against_said",
     "arm_is_said",
     "arm_setting_said",
     "is_stored_object",
     "setting_changes",
     "setting_name",
-    "setting_said",
 ]
 
 #: What a stored value cut short says of the rest.

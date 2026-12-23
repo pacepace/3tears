@@ -31,8 +31,9 @@ from threetears.evals.analysis.report.html_parts import check_header_links
 from threetears.evals.analysis.report.parts.full_results import LaidTable, every_table, laid_out
 from threetears.evals.analysis.report.keys.names import known_capitals
 from threetears.evals.analysis.report.parts.tables import arms_key, pass_rate_cell
-from threetears.evals.analysis.report.setting_words import setting_said
+from threetears.evals.analysis.report.setting_words import arm_setting_said
 from threetears.evals.analysis.report_input import (
+    Arm,
     Aspect,
     Contrast,
     CostSource,
@@ -73,11 +74,13 @@ _ARMS = ("September", "qwen3.8-flash", "1017")
         ("{not json", "{not json"),
         ("medium", "medium"),
         (3, "3"),
-        (False, "False"),
+        # A setting is held as its display string or a number (SettingValue): an arm cannot hold a bool, which reads as 0.
+        ("False", "False"),
     ],
 )
 def test_a_setting_is_said_in_words_and_any_other_value_as_written(stored: str | int | float | None, said: str) -> None:
-    assert setting_said(stored) == said
+    arm = Arm(id="a", role="control", settings={"route": stored})
+    assert arm_setting_said(_held(), arm, "route") == said
 
 
 def _measure(

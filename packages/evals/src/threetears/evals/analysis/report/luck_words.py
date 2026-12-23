@@ -29,7 +29,6 @@ __all__ = [
     "NO_SIGN_FROM",
     "SO_HEADER",
     "STRICT_AND_LUCK",
-    "TOO_FEW",
     "UNDECIDED",
     "UNDECIDED_NO_LUCK",
     "WITHIN_MARGIN",

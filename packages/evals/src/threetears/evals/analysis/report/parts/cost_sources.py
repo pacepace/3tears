@@ -27,7 +27,7 @@ from threetears.evals.analysis.report.rows import CostSplit
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import CostSource, Number
 
-__all__ = ["CostPart", "cost_parts", "cost_source_bars", "cost_source_notes"]
+__all__ = ["cost_parts", "cost_source_bars", "cost_source_notes"]
 
 #: The figure a source's dollars are a part of, whose number form they are drawn in.
 _COST: Final = "reply_cost_usd"

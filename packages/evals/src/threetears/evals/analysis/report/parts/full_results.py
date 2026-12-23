@@ -133,7 +133,7 @@ from threetears.evals.analysis.style import humanize, lever_reader_name
 
 from threetears.evals.kernel.metrics import MEASURING_SPEND_MEASURES
 
-__all__ = ["LaidPart", "LaidTable", "arms_laid", "every_table", "laid_out"]
+__all__ = ["LaidTable", "arms_laid", "every_table", "laid_out"]
 
 
 #: Each corrected comparison's verdict's pill: a separated gain or equivalence good, a regression bad, the rest

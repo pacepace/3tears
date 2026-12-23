@@ -30,7 +30,6 @@ __all__ = [
     "COMPARED_SAID",
     "CONFOUNDS_NOTE",
     "COULD_BE_CHANCE",
-    "DECIDED_TITLE",
     "COMPARED_WITH_TITLE",
     "EXPECTED_BY_LUCK",
     "PAIRS_TITLE",
@@ -115,8 +114,7 @@ WHOLE_LEAD: Final = "The whole text, the entries the arms differ in first:"
 #: An arm that holds no figure on an aspect takes no column there.
 ARM_NOT_HERE: Final = "No figures here for {arms}."
 
-#: The tables of comparisons: what the campaign's question was decided on, and everything else.
-DECIDED_TITLE: Final = "The comparisons the question was decided on"
+#: The table of the comparisons the campaign's question was not decided on.
 EXPLORATORY_TITLE: Final = "Everything else compared with the control"
 #: The same in a campaign with no control: against its reference arm, or, with none marked, a pair at a time.
 COMPARED_WITH_TITLE: Final = "Everything compared with {base}"
