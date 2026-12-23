@@ -2,7 +2,7 @@
 artifact: build-plan
 version: 1
 scope: evals-report-luck
-branch: fix/report-writer-round-b
+branch: evals/luck-final
 last_validated: 2026-12-22
 ---
 
