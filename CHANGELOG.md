@@ -159,6 +159,10 @@ engines unresponsive, so this result set is narrower than the query: ..." instea
   a block, 15 of them failed. The scripted host now has its own disk-wait reading, scripted like its ticks
   (`_ScriptedHost.disk_waits`, none unless a test scripts faults), and the `scripted` fixture fails a test that scripts
   the host without reading it; the tests that time the real host keep the real reading.
+- core: `test_plans_and_calibrate.py`'s two quiet-host tests of `best_seconds_interleaved` read the real page faults
+  the same way (both failed with the real reading made to report 5 faults a read). One fixture, `quiet_host`, now
+  scripts the host's idle loop and its page faults together, for those two and the disk-wait test that already
+  scripted its faults; the two tests beside a real `HostTicker` keep the real reading.
 
 ## v0.100.1 -- 2026-12-20
 

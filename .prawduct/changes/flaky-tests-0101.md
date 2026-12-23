@@ -32,6 +32,11 @@ before the fix; all four causes were the test's, none was a race in production c
   block, 15 of the file's 29 unit tests failed; with the fix, 0. The scripted host has its own disk-wait reading,
   scripted like its ticks, and the `scripted` fixture fails a test that scripts the host without reading it (tried:
   one call with the reading dropped errors at teardown). The tests that time the real host keep the real reading.
+- `test_plans_and_calibrate.py` had the same gap in its two quiet-host tests of `best_seconds_interleaved`: with
+  `resource.getrusage` wrapped in a scratch plugin to report 5 more faults at each read, both failed; with the fix,
+  both pass. One fixture, `quiet_host`, scripts the host's idle loop and its page faults together. The two tests
+  beside a real `HostTicker` fail under that plugin either way, as they should: a paging host is not to be trusted.
+  No other test in the repo replaces `HostTicker` and then reads the real faults.
 
 ## Consumer note
 

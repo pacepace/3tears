@@ -126,10 +126,27 @@ class _QuietHost:
         return None
 
 
-async def test_the_two_sides_of_a_budget_run_turn_about(monkeypatch: pytest.MonkeyPatch) -> None:
+class _Usage:
+    """``resource.getrusage``'s answer as far as :func:`best_seconds_interleaved` reads it: the major faults so far."""
+
+    def __init__(self, faults: int) -> None:
+        self.ru_majflt = faults
+
+
+@pytest.fixture
+def quiet_host(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """the host scripted quiet, its idle loop (:class:`_QuietHost`) and its process's major page faults alike: the
+    faults so far, 0 unless the test adds to the list handed back. Both together, so a test that scripts the host
+    reads nothing of the real one: a real fault taken while its sides ran would mark the measurement untrusted."""
+    monkeypatch.setattr(calibrate, "HostTicker", _QuietHost)
+    faults = [0]
+    monkeypatch.setattr(resource, "getrusage", lambda _who: _Usage(faults[0]))
+    return faults
+
+
+async def test_the_two_sides_of_a_budget_run_turn_about(quiet_host: list[int]) -> None:
     """Flips if the interleaved timing runs one side's runs all before the other's (the load then lands on one side
     only), or answers the sides swapped."""
-    monkeypatch.setattr(calibrate, "HostTicker", _QuietHost)
     order: list[str] = []
 
     async def bare() -> None:
@@ -145,12 +162,9 @@ async def test_the_two_sides_of_a_budget_run_turn_about(monkeypatch: pytest.Monk
 
 
 @pytest.mark.loop_timing
-async def test_what_both_sides_of_a_run_start_from_is_made_before_each_run_untimed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_what_both_sides_of_a_run_start_from_is_made_before_each_run_untimed(quiet_host: list[int]) -> None:
     """Flips if ``between`` runs other than once before each run of the pair (a side then maps files written for
     another run, or older than the other side's), or is timed into a side."""
-    monkeypatch.setattr(calibrate, "HostTicker", _QuietHost)
     order: list[str] = []
 
     async def between() -> None:
@@ -168,20 +182,11 @@ async def test_what_both_sides_of_a_run_start_from_is_made_before_each_run_untim
     assert best_bare < 0.02 and best_path < 0.02
 
 
-class _Usage:
-    """``resource.getrusage``'s answer as far as :func:`best_seconds_interleaved` reads it: the major faults so far."""
-
-    def __init__(self, faults: int) -> None:
-        self.ru_majflt = faults
-
-
-async def test_a_disk_wait_inside_between_leaves_the_measurement_trusted(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_disk_wait_inside_between_leaves_the_measurement_trusted(quiet_host: list[int]) -> None:
     """Flips if a page ``between`` waits on the disk for (its writes' library code read back, markpace-mbp
     2026-12-02: 1-4 pages a run) untrusts the measurement, which says nothing of the timed sides; or if one a timed side
     waits for no longer does."""
-    monkeypatch.setattr(calibrate, "HostTicker", _QuietHost)
-    faults = [0]
-    monkeypatch.setattr(resource, "getrusage", lambda _who: _Usage(faults[0]))
+    faults = quiet_host
 
     async def between() -> None:
         faults[0] += 3
