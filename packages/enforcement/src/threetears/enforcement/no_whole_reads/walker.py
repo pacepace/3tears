@@ -2452,6 +2452,7 @@ class _ModuleWalk(ast.NodeVisitor):
         key_sources: KeySources | None = None,
         scope_sources: ScopeSources | None = None,
         declared_actions: bool = False,
+        partitioned: frozenset[str] = frozenset(),
     ) -> None:
         """prepare a walk of one module.
 
@@ -2522,10 +2523,13 @@ class _ModuleWalk(ast.NodeVisitor):
             is judged as the keyed read of its child 3tears runs for it (:meth:`_judge_declared_action`): when the
             walked repo does not hold 3tears' ``delete_cascade`` module, whose reads are judged per construction there
         :ptype declared_actions: bool
+        :param partitioned: the tables a sound partition bound declares, lower-case and bare (:attr:`Reader.partitioned`)
+        :ptype partitioned: frozenset[str]
         :return: nothing
         :rtype: None
         """
         self.path = path
+        self._partitioned = partitioned
         self._bounded = bounded if bounded is not None else Bounded()
         self._never_none = never_none
         self._match_builders = dict(match_builders or {})
@@ -3230,6 +3234,7 @@ class _ModuleWalk(ast.NodeVisitor):
             template=self._schema.templates.get(self.path),
             source_ids=ids,
             source_unit=unit,
+            partitioned=self._partitioned,
         )
 
     def _judge_string(self, node: ast.expr) -> None:
@@ -10232,6 +10237,7 @@ def scan_whole_reads(
     declared_parameters: Mapping[str, tuple[str, ...]] | None = None,
     bounded_producers: Mapping[str, BoundBy] | None = None,
     bound_relations: Mapping[str, str] | None = None,
+    partitioned: frozenset[str] = frozenset(),
 ) -> WholeReadScan:
     """walk every module under ``src_roots`` and record every whole read, write and call.
 
@@ -10281,6 +10287,9 @@ def scan_whole_reads(
     :param bound_relations: ``Class.member`` onto its kind (:data:`BOUND_KINDS`): a relation of keys the statement
         binds as its own parameter, read as :data:`BOUND_RELATION_TEXT` or its membership test
     :ptype bound_relations: Mapping[str, str] | None
+    :param partitioned: the tables a sound partition bound declares, lower-case and bare: each statement is judged
+        with them read as keyed, one relation at a time (:attr:`Reader.partitioned`)
+    :ptype partitioned: frozenset[str]
     :return: the walk
     :rtype: WholeReadScan
     """
@@ -10390,6 +10399,7 @@ def scan_whole_reads(
                 key_sources=key_sources,
                 scope_sources=scope_sources,
                 declared_actions=declared_actions,
+                partitioned=partitioned,
             )
 
         # each foreign-key action a module declares to 3tears is judged where it is constructed, unless the walk holds

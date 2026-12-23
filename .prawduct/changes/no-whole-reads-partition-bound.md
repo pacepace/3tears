@@ -5,24 +5,39 @@ scope: no-whole-reads-partition-bound
 date: 2026-12-23
 title: The no-whole-reads gate lets a table bounded by one partition read whole, and prints each read
 ---
-A declared category of whole read for 0.101.0 (owner approved): a table that holds one partition's derived rows
+A declared category of whole read for 0.101.0 (owner ruling 2026-12-23, `.prawduct/owner-rulings.md`): a table that holds one partition's derived rows
 alone, rebuilt from that partition's source. Motivated by scriob's engine, whose world-graph index holds one story's
 rows (63 findings, all in that index).
 
 - `NoWholeReadsConfig.partition_bounds`: table onto `PartitionBound(partition, reason)`
-  (`packages/enforcement/src/threetears/enforcement/no_whole_reads/partitioned.py`). A whole select, count, delete or
-  update, a filter on no key, or a read with no key of a declared table passes, as does a call or a `whole-call`
-  reaching only such reads. Each read let through is printed and warned naming its partition and reason.
+  (`packages/enforcement/src/threetears/enforcement/no_whole_reads/partitioned.py`). A read of a declared table of a
+  kind in `_PARTITION_KINDS` passes (`whole-select`, `whole-aggregate`, `whole-delete`, `whole-update`,
+  `non-key-where`, `unbound-where`, `unknown-schema`, `unknown-predicate`; not `unkeyed-sort`, a listing's sort
+  declaration), as does a call or a `whole-call` reaching only such reads, or rebuilds of them. The bound is applied
+  per relation inside the SQL judge (`Reader.partitioned`): a bounded table counts as keyed, so the judge goes on to
+  the statement's other relations and a join to another table's whole read is still reported. Each read the bound is
+  what lets through is printed and warned naming its partition and reason; one already exempt or declared is not.
 - Refused, letting nothing through: a reason under 30 characters, no partition, a table no declaration the gate reads
   creates, a bound no whole read goes through.
+- The relations an `UPDATE ... FROM` or a `DELETE ... USING` names beside its target are judged as reads
+  (`sql._source_reads`, owner ruling 2026-12-23): one read by no key and no join to a keyed relation is reported;
+  bound arrays (`unnest($1::uuid[])`) read no table; a self-join dedup takes the exemption a read takes.
 - A sqlite-vec `vec0` virtual table is a declared table keyed by its `PRIMARY KEY` column or `rowid`.
 - A declared loop name (`declared_parameters`, `<function>.<loop name>`) judges a raw statement interpolating it once
   per declared table, as the option's documentation already said.
-- #1653: a Python module's DDL is replayed in source order, not breadth-first; a column's inline `REFERENCES` is a
-  foreign key named `<table>_<column>_fkey` or by its `CONSTRAINT`.
-- Tests: `packages/enforcement/tests/no_whole_reads/test_partition_bound.py`, `test_inline_references.py`, and a
-  source-order case in `test_migration_order.py`; each mutation-checked.
+- #1653: a Python module's DDL is replayed in source order, not breadth-first, and a downgrade's body (`downgrade`,
+  `@<registry>.downgrade(n)`) is not replayed; a column's inline `REFERENCES` is a foreign key named
+  `<table>_<column>_fkey` or by its `CONSTRAINT`. Owner ruling 2026-12-23 (`.prawduct/owner-rulings.md`).
+- Tests: `packages/enforcement/tests/no_whole_reads/test_partition_bound.py` (a join of a bounded table to an unkeyed
+  one in the `JOIN` and comma forms, beside a bare interpolation, and through a whole-call; a table keyed through a
+  bounded one by a join, a write's `USING` and a CTE; a whole-call reaching a bounded and an unbounded function; two
+  bounded tables; an exempt bounded read not printed; a `vec0` table keyed by `rowid`), `test_inline_references.py`,
+  the source-order and downgrade cases in `test_migration_order.py`, and `test_write_sources.py` (a write's
+  `USING` / `FROM` reads); each guard mutation-checked.
 
 ## Consumer note
 Nothing changes for a repo that declares no bound. A repo with a module-level `DROP INDEX` written after a migration
-function's `CREATE INDEX` of the same index now sees it dropped, as the database does.
+function's `CREATE INDEX` of the same index now sees it dropped, as the database does; a downgrade's `DROP` no longer
+drops what its upgrade creates. An `UPDATE ... FROM` or a `DELETE ... USING` whose source table is read by no key is
+now reported: key it (a join on its key to the keyed target, or to bound rows such as `unnest($1::uuid[])`), or take
+the exemption or `whole_read` declaration the same read as a `SELECT` would take.

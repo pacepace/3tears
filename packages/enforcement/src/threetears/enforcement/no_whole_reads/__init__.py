@@ -92,7 +92,7 @@ import sys
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final
 
 from threetears.core.frozen_state import EMPTY, with_entry
@@ -511,6 +511,9 @@ def _hits(config: NoWholeReadsConfig, *, discovering: bool = False) -> tuple[lis
     """
     schema = _schema_of(config)
     schema.discovering = discovering
+    # each statement is judged with the soundly bounded tables read as keyed, relation by relation; a refused bound
+    # bounds nothing (its finding is _partition_bounded's)
+    sound, _ = partition_bound_findings(config.partition_bounds, schema)
     scan = scan_whole_reads(
         config.repo_root,
         config.src_roots,
@@ -528,6 +531,7 @@ def _hits(config: NoWholeReadsConfig, *, discovering: bool = False) -> tuple[lis
         declared_parameters=config.declared_parameters,
         bounded_producers=config.bounded_producers,
         bound_relations=config.bound_relations,
+        partitioned=frozenset(sound),
     )
     return scan.hits, scan
 
@@ -1123,10 +1127,16 @@ def _unused_declarations(config: NoWholeReadsConfig, scan: WholeReadScan) -> lis
 
 
 def _partition_bounded(
-    config: NoWholeReadsConfig, scan: WholeReadScan, hits: list[WholeReadHit]
+    config: NoWholeReadsConfig,
+    scan: WholeReadScan,
+    hits: list[WholeReadHit],
+    accepted: Callable[[WholeReadHit], bool],
 ) -> tuple[dict[WholeReadHit, PartitionBound], list[str]]:
-    """the hits a sound partition bound lets through, each printed and warned naming its bound, and what is wrong
-    with the declarations (:mod:`~threetears.enforcement.no_whole_reads.partitioned`).
+    """the hits a sound partition bound lets through, and what is wrong with the declarations
+    (:mod:`~threetears.enforcement.no_whole_reads.partitioned`). Each hit names one relation (the SQL judge reports
+    every relation of a statement apart), so a hit of a bounded table is that table's read alone. Each one the bound is
+    what lets through is printed and warned naming its bound; one an exemption or a declaration already accepts is
+    printed by that, not again.
 
     :param config: the repo's config
     :ptype config: NoWholeReadsConfig
@@ -1134,6 +1144,8 @@ def _partition_bounded(
     :ptype scan: WholeReadScan
     :param hits: every hit
     :ptype hits: list[WholeReadHit]
+    :param accepted: whether a hit is let through without the bound, by an exemption or a sound declaration
+    :ptype accepted: Callable[[WholeReadHit], bool]
     :return: each bounded hit onto its bound, and the findings
     :rtype: tuple[dict[WholeReadHit, PartitionBound], list[str]]
     """
@@ -1151,13 +1163,41 @@ def _partition_bounded(
         "line, or the next whole read of it goes through unjudged"
         for table in sorted(set(sound) - read)
     )
-    for hit, bound in sorted(bounded.items(), key=lambda item: (item[0].path, item[0].line, item[0].symbol)):
+    shown = {hit: bound for hit, bound in bounded.items() if not accepted(hit)}
+    for hit, bound in sorted(shown.items(), key=lambda item: (item[0].path, item[0].line, item[0].symbol)):
         line = (
             f"partition-bound {bound.partition} {hit.path}:{hit.line} in {hit.function}: {hit.symbol} -- {bound.reason}"
         )
         sys.stderr.write(f"{line}\n")
         warnings.warn(line, _WholeReadAccepted, stacklevel=2)
     return bounded, findings
+
+
+def _partition_rebuilds(hits: list[WholeReadHit], bounded: set[WholeReadHit]) -> set[WholeReadHit]:
+    """the ``whole-call`` hits that rebuild only partition-bounded tables: every function each reaches holds only
+    whole reads a partition bound lets through, or such rebuilds of its own (a rebuild calling a rebuild).
+
+    :param hits: every hit
+    :ptype hits: list[WholeReadHit]
+    :param bounded: the hits a sound partition bound lets through
+    :ptype bounded: set[WholeReadHit]
+    :return: the rebuilds
+    :rtype: set[WholeReadHit]
+    """
+    holding = {(hit.path, hit.function) for hit in hits}
+    calls = [hit for hit in hits if hit.kind == "whole-call"]
+    rebuilds: set[WholeReadHit] = set()
+    grew = True
+    while grew:
+        grew = False
+        # judged afresh each round: a rebuild found this round settles the functions holding it
+        partitioned = _Settled(hits, bounded | rebuilds, [])
+        for hit in calls:
+            reached = [place for place in hit.reached if place in holding]
+            if hit not in rebuilds and reached and all(partitioned(place) for place in reached):
+                rebuilds.add(hit)
+                grew = True
+    return rebuilds
 
 
 def no_whole_reads_findings(config: NoWholeReadsConfig) -> list[str]:
@@ -1224,22 +1264,21 @@ def no_whole_reads_findings(config: NoWholeReadsConfig) -> list[str]:
             consumer_purposes=config.consumer_purposes,
         )
     )
-    bounded, bound_findings = _partition_bounded(config, scan, hits)
+    bounded, bound_findings = _partition_bounded(
+        config,
+        scan,
+        hits,
+        lambda hit: hit in declared.covered or any(_inside(hit, exemption) for exemption in exemptions),
+    )
     findings.extend(bound_findings)
-    settled = _Settled(hits, declared.covered | set(bounded), sound)
-    # the functions whose every whole read is bounded by a declared partition, for a whole-call reaching only them
-    partitioned = _Settled(hits, set(bounded), [])
-    holding = {(hit.path, hit.function) for hit in hits}
+    rebuilds = _partition_rebuilds(hits, set(bounded))
+    settled = _Settled(hits, declared.covered | set(bounded) | rebuilds, sound)
     for hit in hits:
-        if _marked(hit, scan.operators, scan.schema) or hit in declared.covered or hit in bounded:
+        if _marked(hit, scan.operators, scan.schema) or hit in declared.covered or hit in bounded or hit in rebuilds:
             continue
         if hit.kind == "calls-whole-read" and settled(_reached_function(hit)):
             # the callee's whole reads are each declared, exempt or bounded by a partition, with their proofs and
             # speed tests or their bound: its caller is not flagged again for reaching them
-            continue
-        reached = [place for place in hit.reached if place in holding]
-        if hit.kind == "whole-call" and reached and all(partitioned(place) for place in reached):
-            # a rebuild of one partition's derived tables: every whole read it runs is bounded by the partition
             continue
         if not any(_inside(hit, exemption) for exemption in exemptions):
             findings.append(f"{hit.path}:{hit.line} in {hit.function}: {hit.symbol} -- {hit.statement} -- {_ADVICE}")

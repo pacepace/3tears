@@ -9,8 +9,9 @@ importing:
 - SQL DDL written anywhere in them (a migration's ``CREATE TABLE`` / ``CREATE INDEX`` / ``ALTER TABLE ... ADD
   PRIMARY KEY`` / ``DROP INDEX``, in ``.py`` strings and ``.sql`` files), applied in migration order (each path's
   runs of digits compared as numbers: ``v118`` before ``v1001``) so a later
-  migration's drop or rename wins; a ``DROP TABLE`` takes every index of each table it lists, and an ``ALTER TABLE ...
-  DROP COLUMN`` every index whose key, ``INCLUDE``, expression or predicate names the column, as the database does;
+  migration's drop or rename wins, and a ``.py`` module's in source order, whatever its nesting, a downgrade's body
+  (``def downgrade``, ``@<registry>.downgrade(n)``) left out, since it runs only to roll back; a ``DROP TABLE``
+  takes every index of each table it lists, and an ``ALTER TABLE ... DROP COLUMN`` every index whose key, ``INCLUDE``, expression or predicate names the column, as the database does;
 - a SQLite virtual table: an R*Tree (``USING rtree(...)``, keyed by its id, its coordinates a spatial index) and a
   sqlite-vec ANN table (``USING vec0(...)``, keyed by its ``PRIMARY KEY`` column or its ``rowid``);
 - a table list in YAML (a tool pod's ``tables.yaml``, an ``agent.yaml`` data section): every mapping with a
@@ -1743,6 +1744,30 @@ def _collations(node: ast.expr | None, values: _Values) -> dict[str, str]:
     return found
 
 
+def _downgrade_nodes(tree: ast.Module) -> set[int]:
+    """every node inside a migration's downgrade: a function named ``downgrade`` (Alembic's), or one registered as a
+    downgrade (``@migrations.downgrade(3)``, 3tears' ``MigrationRegistry.downgrade``).
+
+    :param tree: the module
+    :ptype tree: ast.Module
+    :return: their ids
+    :rtype: set[int]
+    """
+    inside: set[int] = set()
+    for node in walk_tree(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        registered = any(
+            isinstance(decorator, ast.Call)
+            and isinstance(decorator.func, ast.Attribute)
+            and decorator.func.attr == "downgrade"
+            for decorator in node.decorator_list
+        )
+        if node.name == "downgrade" or registered:
+            inside.update(id(child) for child in ast.walk(node))
+    return inside
+
+
 def _enclosing_functions(
     tree: ast.Module,
     params_of: dict[int, set[str]],
@@ -1936,11 +1961,13 @@ def _apply_python(catalog: SchemaCatalog, tree: ast.Module, relative: str, *, lo
                     _add_site(catalog, index)
         # every DDL text the module writes, by where it is written: replayed in source order, whatever its nesting
         # (a module-level DROP after a migration function's CREATE runs after it, #1653), never in the walk's
-        # breadth-first order
+        # breadth-first order. A downgrade's body is not replayed: it runs only to roll its migration back, so its
+        # DROP of what the upgrade above it creates is not the schema the code runs against
+        reverted = _downgrade_nodes(tree)
         written_ddl: list[tuple[int, int, str]] = []
         # a docstring's example DDL declares nothing
         for node in strings:
-            if id(node) not in docstrings and id(node) not in pieces:
+            if id(node) not in docstrings and id(node) not in pieces and id(node) not in reverted:
                 written_ddl.append((node.lineno, node.col_offset, str(node.value)))
         # only an f-string DDL reads the parents: most modules have none, and the map cost a pass over every node
         parents = (
@@ -1949,6 +1976,8 @@ def _apply_python(catalog: SchemaCatalog, tree: ast.Module, relative: str, *, lo
             else {}
         )
         for joined, written in formatted:
+            if id(joined) in reverted:
+                continue
             # an f-string of a loop's or a function's own names, each bound to literals where it is written: one DDL a
             # binding (``f"... {table}_draft_owner_idx ON {table} ..."`` for each table its callers pass); else its
             # template, the names unknown (C4)
@@ -1961,7 +1990,7 @@ def _apply_python(catalog: SchemaCatalog, tree: ast.Module, relative: str, *, lo
                 if isinstance(call.func, ast.Attribute) and call.func.attr == "format"
                 else None
             )
-            if layout is not None and _DDL_HINT.search(layout):
+            if layout is not None and _DDL_HINT.search(layout) and id(call) not in reverted:
                 positional = [values.text(argument) or "{}" for argument in call.args]
                 named = {keyword.arg: values.text(keyword.value) or "{}" for keyword in call.keywords if keyword.arg}
                 try:
