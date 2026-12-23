@@ -11,9 +11,10 @@ cd "$REPO_ROOT"
 #
 # Real calls through the real Claude CLI on a subscription
 # (packages/models/tests/live/test_claude_cli_structured_output_live.py): a batch
-# of structured calls that must all answer in their schema, and the pool's live
-# proofs -- a reused pooled CLI shows the next call nothing of the last, and one
-# pooled CLI switches between system prompts. Every other test of the subscription
+# of structured calls that must all answer in their schema, the same shapes with
+# thinking off on a model that refuses a disabled thinking parameter
+# (claude-sonnet-5-6), and the pool's live proofs -- a reused pooled CLI shows the
+# next call nothing of the last, and one pooled CLI switches between system prompts. Every other test of the subscription
 # route and of claude_cli_pool fakes the CLI's messages, which is how 0.55.0
 # shipped with a third of one consumer's structured calls failing. The release
 # workflow runs this on the tagged commit before it builds anything (release.yml's

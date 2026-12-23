@@ -5,6 +5,13 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-23 (a no-thinking call on the Claude CLI route goes at low effort).** Asked whether metallm's cheap stages
+should run at `low` effort on the Claude CLI subscription route when they ask for no thinking (a call that passes
+`thinking={"type": "disabled"}` and names no effort), where the API route sends `high`: "yes". On a model that refuses
+disabled thinking (Sonnet 5.6), the CLI drops the parameter and the model would otherwise think at `high`; the
+cheapest effort stands in. Every other call keeps the API route's default. Lands in
+`packages/models/src/threetears/models/providers/claude_cli.py` (`_default_effort`, `_EXPLICIT_NO_THINKING_EFFORT`).
+
 **2026-12-22 (support models, don't track them: request settings come from the provider).** On the Claude Sonnet 5.5
 and 5.6 tool turns that failed every time (a thinking block bound to another conversation, a forced `tool_choice`,
 thinking disabled, and LangChain's 4,096 output cap), the owner: "we don't want to track every model in 3tears, we want

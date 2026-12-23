@@ -175,6 +175,11 @@ Read from the Agent SDK (``_internal/transport/subprocess_cli.py``) and the bund
   the API route's own parameters, in the same shapes -- are passed through instead. The effort is
   also set in ``CLAUDE_CODE_EFFORT_LEVEL``, which outranks every other source in the CLI's effort
   resolution, launch pins included.
+- One deliberate difference from the API route: a caller that passes ``thinking={"type": "disabled"}``
+  and names no effort is sent effort ``low`` (:data:`_EXPLICIT_NO_THINKING_EFFORT`). The CLI cannot be
+  asked for no thinking on a model that refuses ``disabled``: it drops the field and the model thinks,
+  at the effort sent. The cheapest effort stands in for the no thinking the caller asked for. A call
+  that gives no thinking at all keeps ``high``.
 
 """
 
@@ -318,12 +323,37 @@ _RESETS = re.compile(r"\bresets?\s+(?:at\s+)?(?P<when>[^\n]+)", re.IGNORECASE)
 
 #: Thinking when a caller asks for none. The API route sends no ``thinking`` then, and the model does
 #: not think; the CLI left unset turns adaptive thinking on. On a model that rejects a disabled
-#: thinking parameter the CLI omits it, which is what the API route sends too.
+#: thinking parameter (claude-sonnet-5-6 at every effort) the CLI omits it, which is what the API route
+#: sends too: the bundled CLI 2.1.354 sends the refused request again without the field and sends no
+#: ``disabled`` to that model again in the session. The live batch's thinking-off case proves it.
 _NO_THINKING: dict[str, Any] = {"type": "disabled"}
 
-#: Effort when a caller asks for none: what the Messages API applies when a request omits it. The
-#: CLI left unset sends each model's own launch effort instead (``xhigh`` on one current model).
+#: Effort when a caller names none: what the Messages API applies when a request omits it. The CLI
+#: left unset sends each model's own launch effort instead (``xhigh`` on one current model).
 _API_DEFAULT_EFFORT = "high"
+
+#: Effort when a caller passes ``thinking={"type": "disabled"}`` itself and names no effort: the lowest
+#: the CLI takes. A subscription-route rule, not the API route's: on a model that refuses a disabled
+#: thinking parameter (claude-sonnet-5-6) the CLI drops it and the model thinks at the effort sent, so
+#: the cheapest effort stands in for the no thinking the caller asked for. On a model that can switch
+#: thinking off, effort still bounds the reply's own spend, and a caller that wants ``high`` names it.
+#: No per-model fact is read. A call that gives no thinking at all is sent :data:`_API_DEFAULT_EFFORT`.
+_EXPLICIT_NO_THINKING_EFFORT = "low"
+
+
+def _default_effort(asked_thinking: Any) -> str:
+    """the effort a call that names none is sent, from the thinking its caller passed (before any default).
+
+    :param asked_thinking: the ``thinking`` the caller passed for this call or on the model, or ``None``
+    :ptype asked_thinking: Any
+    :return: :data:`_EXPLICIT_NO_THINKING_EFFORT` for an explicit disabled thinking, else
+        :data:`_API_DEFAULT_EFFORT`
+    :rtype: str
+    """
+    if isinstance(asked_thinking, dict) and asked_thinking.get("type") == _NO_THINKING["type"]:
+        return _EXPLICIT_NO_THINKING_EFFORT
+    return _API_DEFAULT_EFFORT
+
 
 #: The CLI's effort variable. It outranks the ``--effort`` flag, the settings and the per-model launch
 #: pins in the bundled CLI's effort resolution, so the effort sent is pinned here as well as in the flag.
@@ -710,7 +740,8 @@ def _built_subscription_model_cls() -> type:
         # ``ThinkingConfig`` is the Messages API's). Declared here for the same reason as
         # :attr:`tools`: the base class drops a field it does not declare. ``None`` means what it
         # means on the API route -- no extended thinking, the API's default effort -- not Claude
-        # Code's defaults (see :data:`_NO_THINKING` and :data:`_API_DEFAULT_EFFORT`).
+        # Code's defaults (see :data:`_NO_THINKING` and :data:`_API_DEFAULT_EFFORT`). An explicit
+        # disabled thinking with no effort named is sent ``low`` (:data:`_EXPLICIT_NO_THINKING_EFFORT`).
         thinking: dict[str, Any] | None = None
         effort: str | None = None
 
@@ -755,8 +786,10 @@ def _built_subscription_model_cls() -> type:
             for what an un-isolated CLI reads.
             """
             overrides.setdefault("tools", self.tools)
+            # The effort default reads the thinking the caller passed, before _NO_THINKING fills an unset one.
+            asked_thinking = overrides["thinking"] if "thinking" in overrides else self.thinking
             overrides.setdefault("thinking", self.thinking or _NO_THINKING)
-            overrides.setdefault("effort", self.effort or _API_DEFAULT_EFFORT)
+            overrides.setdefault("effort", self.effort or _default_effort(asked_thinking))
             # Not options of the SDK's: the CLI reads both from its environment. A per-call value
             # outranks the model's.
             cli_env: dict[str, str] = {}

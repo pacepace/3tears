@@ -67,6 +67,8 @@ class Options:
     mcp_servers: dict[str, Any] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)
     agents: dict[str, Any] | None = None
+    thinking: dict[str, Any] | None = None
+    effort: str | None = None
 
 
 # parity-exempt: records the message dicts a LentClient sends; the real client writes them to a CLI's stdin
@@ -407,6 +409,32 @@ class TestTheCliIsReused:
         async with pool.checkout(Options(), token=OTHER_TOKEN, tool_server=None):
             pass
         assert len(FakeSession.instances) == 2
+        await pool.aclose()
+
+
+class TestAStartSaysItsThinkingAndEffort:
+    async def test_each_start_logs_the_thinking_and_effort_it_launched_with_at_debug(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """so a reply shorter or slower than expected can be traced to the effort its CLI was started at."""
+        pool = _pool()
+        with caplog.at_level(logging.DEBUG, logger=claude_cli_pool.__name__):
+            async with pool.checkout(
+                Options(thinking={"type": "disabled"}, effort="low"), token=TOKEN, tool_server=None
+            ):
+                pass
+            async with pool.checkout(Options(), token=TOKEN, tool_server=None):
+                pass
+        said = [
+            (record.levelno, getattr(record, "extra_data", {}))
+            for record in caplog.records
+            if record.getMessage() == "A pooled Claude CLI's thinking and effort"
+        ]
+        pids = [session.pid for session in FakeSession.instances]
+        assert [(level, data.get("thinking"), data.get("effort"), data.get("pid")) for level, data in said] == [
+            (logging.DEBUG, {"type": "disabled"}, "low", pids[0]),
+            (logging.DEBUG, None, None, pids[1]),
+        ]
         await pool.aclose()
 
 

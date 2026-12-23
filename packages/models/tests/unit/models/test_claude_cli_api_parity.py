@@ -9,6 +9,10 @@ itself sends:
 - thinking and effort were left unset, so Claude Code's defaults applied -- adaptive thinking on,
   and each model's own launch effort -- where the API route sends neither.
 
+They agree except in one deliberate case, a subscription-route rule: a caller's own
+``thinking={"type": "disabled"}`` with no effort named goes at effort ``low`` on the CLI, because the CLI
+cannot be asked for no thinking on a model that refuses ``disabled`` and the cheapest effort stands in.
+
 Both are pinned here against the API route's actual request, captured by a scripted Messages API on
 loopback,
 and the subscription route's actual CLI options and query, captured at the Agent SDK client. What
@@ -181,14 +185,61 @@ class TestThinkingAndEffort:
         """the API's default effort is ``high``; the CLI would send each model's launch effort instead.
 
         ``CLAUDE_CODE_EFFORT_LEVEL`` outranks every other effort source in the CLI, so the pin lives
-        there as well as in the flag.
+        there as well as in the flag. A call that gives no thinking is pinned to no thinking too, and
+        still gets ``high``: only a caller's own disabled thinking moves the effort.
         """
         api = await _api_request()
         options, _query = await _cli_launch()
 
         assert "effort" not in api.get("output_config", {})
+        assert options.thinking == {"type": "disabled"}
         assert options.effort == "high"
         assert options.env["CLAUDE_CODE_EFFORT_LEVEL"] == "high"
+
+    async def test_thinking_off_asked_for_with_no_effort_is_sent_the_lowest_effort(self) -> None:
+        """the one deliberate difference from the API route: ``thinking={"type": "disabled"}`` passed as a
+        consumer passes it, and no effort, is sent ``low``. The CLI cannot be asked for no thinking on a
+        model that refuses ``disabled`` (it drops the field and the model thinks at the effort sent), so
+        the cheapest effort stands in for it."""
+        options, _query = await _cli_launch(thinking={"type": "disabled"})
+
+        assert options.thinking == {"type": "disabled"}
+        assert options.effort == "low"
+        assert options.env["CLAUDE_CODE_EFFORT_LEVEL"] == "low"
+
+    async def test_thinking_off_with_an_effort_named_keeps_that_effort(self) -> None:
+        options, _query = await _cli_launch(thinking={"type": "disabled"}, effort="high")
+
+        assert options.thinking == {"type": "disabled"}
+        assert options.effort == "high"
+        assert options.env["CLAUDE_CODE_EFFORT_LEVEL"] == "high"
+
+    async def test_thinking_on_with_no_effort_named_is_the_apis_own_default(self) -> None:
+        """the API's default effort is ``high``, which a call that asks for thinking and names no effort gets."""
+        options, _query = await _cli_launch(thinking={"type": "adaptive"})
+
+        assert options.thinking == {"type": "adaptive"}
+        assert options.effort == "high"
+        assert options.env["CLAUDE_CODE_EFFORT_LEVEL"] == "high"
+
+    async def test_thinking_off_bound_for_one_call_with_no_effort_is_sent_the_lowest_effort(self) -> None:
+        with _fake_cli():
+            model = create_chat_model(DEFAULT_CHAT_MODEL, api_key=TOKEN)
+            await model.bind(thinking={"type": "disabled"}).ainvoke(_MESSAGES)
+        [options] = _FakeSDKClient.options
+
+        assert options.effort == "low"
+        assert options.env["CLAUDE_CODE_EFFORT_LEVEL"] == "low"
+
+    async def test_an_effort_bound_for_one_call_with_no_thinking_is_kept(self) -> None:
+        with _fake_cli():
+            model = create_chat_model(DEFAULT_CHAT_MODEL, api_key=TOKEN)
+            await model.bind(effort="medium").ainvoke(_MESSAGES)
+        [options] = _FakeSDKClient.options
+
+        assert options.thinking == {"type": "disabled"}
+        assert options.effort == "medium"
+        assert options.env["CLAUDE_CODE_EFFORT_LEVEL"] == "medium"
 
     async def test_what_a_caller_sets_once_reaches_both_routes(self) -> None:
         thinking = {"type": "enabled", "budget_tokens": 2048}

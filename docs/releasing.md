@@ -95,7 +95,9 @@ An intra-family API addition ships in a MINOR bump
 4. **The live Claude CLI batch runs in the release workflow.** `release.yml`'s `live-claude-cli` job
    runs `./scripts/test-live-claude-cli.sh` on the tagged commit, and `build` waits for it, so a
    failing batch publishes nothing. Nothing is run by hand. It makes a batch of real structured calls
-   through the real CLI, six at a time, that passes only if every one answers in its schema, and runs
+   through the real CLI, six at a time, that passes only if every one answers in its schema, the same
+   shapes on the pool with thinking off on a model that refuses a disabled thinking parameter
+   (`claude-sonnet-5-6`), which must answer in their schemas too, and runs
    the session pool's live proofs: a reused pooled CLI shows the next call nothing of the last, and
    one pooled CLI switches between system prompts. Every other test of the subscription route fakes
    the CLI's messages, which is how 0.55.0 shipped with a third of one consumer's structured calls
