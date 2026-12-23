@@ -24,6 +24,13 @@ connection closed arrives at once with no WARNING; every write across the handov
 just before the renewal is neither lost nor doubled; a consumer lost another way is replaced by one whose first
 delivery is the key's latest message, not yielded twice.
 
+Unit tests (`packages/nats/tests/unit/test_kv_watch_key.py`, `TestAMoveAcrossARenewal` and
+`TestARenewalThatFailsGivesTheInboxUp`): a delivery numbered past the next one after a move, and a heartbeat naming
+an untaken delivery, each replace the consumer; a move while the caller holds the last update drops the old inbox at
+once; a watch whose move is pending is not subscribed again; a watch closed while its inbox is subscribed, or with a
+move pending, leaves nothing subscribed; a renewal that fails after subscribing the inbox gives it up, and the next
+renewal moves the watch and logs `key_watches_moved=1`.
+
 ## Consumer note
 
 None: no public name changes. A host that matched the INFO line "lost its connection to a credential renewal" on

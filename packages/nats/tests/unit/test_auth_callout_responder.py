@@ -666,6 +666,13 @@ class TestTheResponderRefusesATtlNoRenewalCanCarry:
     def test_the_first_safe_ttl_is_accepted(self) -> None:
         self._build(211, longest_request_seconds=120.0)
 
+    @pytest.mark.parametrize("ttl", [0, -1])
+    def test_a_ttl_that_is_not_positive_is_refused_naming_it(self, ttl: int) -> None:
+        """the judge passes a TTL it cannot schedule against, and a client only re-checks one; minted, it is a
+        credential expired as it is issued, so every connection the responder admits would die at once."""
+        with pytest.raises(ValueError, match=rf"will not mint a TTL of {ttl}s"):
+            self._build(ttl, longest_request_seconds=0.0)
+
     def test_the_longest_request_defaults_to_the_clients_own(self) -> None:
         """the client's ``renew_credential`` and the responder default to the same synchronous reply budget."""
         client_default = inspect.signature(NatsClient.renew_credential).parameters["longest_request_seconds"].default

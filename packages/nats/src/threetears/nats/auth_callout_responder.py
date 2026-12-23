@@ -41,6 +41,7 @@ from threetears.nats.credential_refusal import RefusedPrincipal
 from threetears.nats.credential_renewal import (
     NATS_USER_JWT_TTL_ENV,
     PLATFORM_DEFAULT_NATS_USER_JWT_TTL_SECONDS,
+    has_schedulable_ttl,
     nats_user_jwt_ttl_seconds,
     unsafe_renewal_reason,
 )
@@ -117,9 +118,16 @@ def _renewable_ttl(ttl_seconds: int, *, longest_request_seconds: float) -> int:
     :ptype longest_request_seconds: float
     :return: ``ttl_seconds``
     :rtype: int
-    :raises ValueError: naming :data:`~threetears.nats.credential_renewal.NATS_USER_JWT_TTL_ENV` and the reason,
-        when the TTL is too short
+    :raises ValueError: naming the TTL, when it is not positive; naming
+        :data:`~threetears.nats.credential_renewal.NATS_USER_JWT_TTL_ENV` and the reason, when it is too short
     """
+    if not has_schedulable_ttl(ttl_seconds):
+        # the judge below passes a TTL it cannot schedule against, which a client only re-checks; minted, it is a
+        # credential expired as it is issued (exp = iat + ttl), and every connection admitted with it dies at once
+        raise ValueError(
+            f"the auth-callout responder will not mint a TTL of {ttl_seconds!r}s: a credential minted with it is "
+            "expired as it is issued; give a positive whole number of seconds"
+        )
     unsafe = unsafe_renewal_reason(ttl_seconds, longest_request_seconds=longest_request_seconds)
     if unsafe is not None:
         raise ValueError(f"the auth-callout responder will not mint a TTL no renewal can carry: {unsafe}")

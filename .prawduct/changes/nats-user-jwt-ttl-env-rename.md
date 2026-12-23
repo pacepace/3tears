@@ -25,10 +25,13 @@ Tests: `packages/nats/tests/unit/test_auth_callout_responder.py` (one value reac
 client's renewal cadence; unset mints the default; a given TTL wins; an unusable value is refused) and
 `packages/nats/tests/unit/test_credential_renewal.py` (the exported name, and the old name no longer read); the floor's
 boundary (210 s refused and 211 s accepted at a 120 s longest request, the environment judged alike, the default
-accepted) in `TestTheResponderRefusesATtlNoRenewalCanCarry`.
+accepted, a given TTL of 0 or -1 refused naming it) in `TestTheResponderRefusesATtlNoRenewalCanCarry`.
 
 ## Consumer note
 
 Breaking: set `THREETEARS_NATS_USER_JWT_TTL_SECONDS` in place of the old name. 14-eng-ai-bot moves its
-docker-compose setting and its hub responder's reading in the same release window; 14-eng-ai-bot-agents reads the
-exported constant and needs no change. The CHANGELOG names the sites.
+docker-compose setting and its hub responder's reading in the same release window, with two smaller sites that name
+the old variable: `tests/unit/hub/security/test_auth_callout_responder.py:61` hardcodes it, and a comment at
+`src/aibots/hub/app.py:2676` names it. 14-eng-ai-bot-agents reads the exported constant and needs no change. The
+responder now refuses any TTL of 90 s or less, so scriob's short-TTL integration tests are rewritten to the shortest
+accepted TTL with a small `longest_request_seconds`. The CHANGELOG names the sites.

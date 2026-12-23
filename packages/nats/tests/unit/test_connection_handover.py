@@ -32,8 +32,6 @@ from threetears.nats.credential_refusal import CredentialRefusal, CredentialRefu
 
 from .wire_server import wire_server
 
-pytestmark = pytest.mark.asyncio
-
 
 # parity-exempt: stands in for nats-py's Msg on a subscription; the wrapper reads data, reply, subject and headers only
 class _Msg:

@@ -16,6 +16,7 @@ import logging
 import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
@@ -25,8 +26,8 @@ import pytest
 from nats.aio.msg import Msg
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
 
-from threetears.nats import KvError, NatsKvBucket
-from threetears.nats.kv import ReconnectSignal
+from threetears.nats import KvError, NatsClient, NatsClientError, NatsKvBucket
+from threetears.nats.kv import KeyWatchMove, ReconnectSignal
 from threetears.nats.kv_watch import KvKeyUpdate, KvKeyWatching
 
 _BUCKET = "3tears-dv"
@@ -34,6 +35,8 @@ _STREAM = f"KV_{_BUCKET}"
 _KEY = "019470a8b5c37def8123456789abcdef"
 _SUBJECT = f"$KV.{_BUCKET}.{_KEY}"
 _FAST = timedelta(milliseconds=20)
+#: a heartbeat far longer than any test's budget: only what the test drives replaces a consumer
+_SLOW = timedelta(seconds=30)
 
 #: stands for the name of the consumer pushing to the inbox a scripted message is delivered on;
 #: the server puts that consumer's name in the ack reply of every delivery it makes for it.
@@ -47,9 +50,15 @@ _CONSUMER_BY_INBOX: dict[str, str] = {}
 
 
 def _delivered(
-    data: bytes, *, sequence: int, operation: str | None = None, stream: str = _STREAM, consumer: str = _OWN
+    data: bytes,
+    *,
+    sequence: int,
+    operation: str | None = None,
+    stream: str = _STREAM,
+    consumer: str = _OWN,
+    delivery: int | None = None,
 ) -> Msg:
-    """a message as a push consumer delivers it, its stream sequence in the ack reply.
+    """a message as a push consumer delivers it, its stream sequence and delivery number in the ack reply.
 
     :param data: the payload
     :ptype data: bytes
@@ -61,11 +70,14 @@ def _delivered(
     :ptype stream: str
     :param consumer: the consumer the ack reply names; :data:`_OWN` is the watch's own
     :ptype consumer: str
+    :param delivery: the consumer's number for this delivery (1, 2, 3 ...); ``None`` numbers it ``sequence``
+    :ptype delivery: int | None
     :return: the message
     :rtype: Msg
     """
     headers = {"KV-Operation": operation} if operation is not None else None
-    reply = f"$JS.ACK.{stream}.{consumer}.1.{sequence}.{sequence}.1700000000000000000.0"
+    numbered = sequence if delivery is None else delivery
+    reply = f"$JS.ACK.{stream}.{consumer}.1.{sequence}.{numbered}.1700000000000000000.0"
     return Msg(_client=None, subject=_SUBJECT, reply=reply, data=data, headers=headers)  # type: ignore[arg-type]
 
 
@@ -82,13 +94,18 @@ def _forged(data: bytes, *, reply: str = "") -> Msg:
     return Msg(_client=None, subject=_SUBJECT, reply=reply, data=data, headers=None)  # type: ignore[arg-type]
 
 
-def _heartbeat() -> Msg:
+def _heartbeat(*, last_delivery: int | None = None) -> Msg:
     """an idle heartbeat: no payload, a ``Status: 100`` header.
 
+    :param last_delivery: the last delivery the consumer says it sent (``Nats-Last-Consumer``); ``None`` names none
+    :ptype last_delivery: int | None
     :return: the heartbeat
     :rtype: Msg
     """
-    return Msg(_client=None, subject="", reply="", data=b"", headers={"Status": "100", "Description": "Idle Heartbeat"})  # type: ignore[arg-type]
+    headers = {"Status": "100", "Description": "Idle Heartbeat"}
+    if last_delivery is not None:
+        headers["Nats-Last-Consumer"] = str(last_delivery)
+    return Msg(_client=None, subject="", reply="", data=b"", headers=headers)  # type: ignore[arg-type]
 
 
 # parity-exempt: stands in for a nats-py core Subscription on a deliver inbox; the watch calls only next_msg and unsubscribe
@@ -101,17 +118,24 @@ class _Inbox:
 
     async def next_msg(self, timeout: float) -> Msg:
         if self._script:
-            msg = self._script.pop(0)
-            own = f".{_OWN}."
-            if own in msg.reply:
-                consumer = _CONSUMER_BY_INBOX[self.subject]
-                reply = msg.reply.replace(own, f".{consumer}.")
-                return Msg(_client=None, subject=msg.subject, reply=reply, data=msg.data, headers=msg.headers)  # type: ignore[arg-type]
-            return msg
+            return self._as_delivered(self._script.pop(0))
         if self._closed_after:
             raise nats.errors.ConnectionClosedError
         await asyncio.sleep(timeout)
         raise nats.errors.TimeoutError
+
+    def take_queued(self) -> list[Msg]:
+        """what the inbox holds and has not handed over, taken at once, as a move takes nats-py's queue."""
+        taken = [self._as_delivered(msg) for msg in self._script]
+        self._script.clear()
+        return taken
+
+    def _as_delivered(self, msg: Msg) -> Msg:
+        own = f".{_OWN}."
+        if own not in msg.reply:
+            return msg
+        reply = msg.reply.replace(own, f".{_CONSUMER_BY_INBOX[self.subject]}.")
+        return Msg(_client=None, subject=msg.subject, reply=reply, data=msg.data, headers=msg.headers)  # type: ignore[arg-type]
 
     async def unsubscribe(self) -> None:
         self.unsubscribed = True
@@ -126,6 +150,9 @@ class _Raw:
         self.is_closed = False
         self.inboxes: list[_Inbox] = []
         self._count = 0
+        #: set by a test to hold every subscribe until it opens the gate; ``subscribing`` counts those begun
+        self.gate: asyncio.Event | None = None
+        self.subscribing = 0
 
     def new_inbox(self) -> str:
         self._count += 1
@@ -133,6 +160,9 @@ class _Raw:
 
     async def subscribe(self, subject: str) -> _Inbox:
         self._log.append(f"subscribe {subject}")
+        self.subscribing += 1
+        if self.gate is not None:
+            await self.gate.wait()
         script = self._scripts.pop(0) if self._scripts else []
         inbox = _Inbox(subject, script, closed_after=self._closed_after_scripts and not self._scripts)
         self.inboxes.append(inbox)
@@ -729,6 +759,266 @@ class TestACredentialRenewal:
         assert task.done(), "the cancelled watch ran on"
         assert task.cancelled()
         assert len(js.creates) == 1
+
+
+@pytest.fixture
+def _queued_on_the_doubles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """a move takes what the old inbox still holds from nats-py's queue (``take_queued_messages``, proved against a
+    real client in ``test_nats_py_internals.py``); a scripted inbox hands over what it has not delivered."""
+    monkeypatch.setattr("threetears.nats.kv.take_queued_messages", _Inbox.take_queued)
+
+
+@dataclass
+class _Renewal:
+    """a watch's bucket, its client's reconnect signal, and the connections a renewal moves it between."""
+
+    bucket: NatsKvBucket
+    signal: ReconnectSignal
+    client: _Client
+    old: _Raw
+    successor: _Raw
+    js: _JetStream
+    log: list[str]
+
+    async def subscribe_successor(self) -> list[KeyWatchMove]:
+        """the renewal's first half: every live watch's inbox subscribed on the successor, which becomes current."""
+        moves: list[KeyWatchMove] = []
+        await self.signal.move_watches_onto(self.successor, moves)  # type: ignore[arg-type]
+        self.client.raw = self.successor
+        return moves
+
+
+def _renewal(old: list[list[Msg]], successor: list[list[Msg]]) -> _Renewal:
+    """a bucket on ``old`` whose watches a renewal can move to ``successor``, one script per inbox on each.
+
+    :param old: what each inbox on the current connection delivers
+    :ptype old: list[list[Msg]]
+    :param successor: what each inbox on the successor delivers, a move's first
+    :ptype successor: list[list[Msg]]
+    :return: the renewal's parts
+    :rtype: _Renewal
+    """
+    log: list[str] = []
+    js = _JetStream(log)
+    client = _Client(_Raw(old, log), js)
+    signal = ReconnectSignal()
+    bucket = NatsKvBucket(
+        client=client,  # type: ignore[arg-type]
+        full_name=_BUCKET,
+        kv=_ForbiddenKv(),  # type: ignore[arg-type]
+        ttl=None,
+        reconnects=signal,
+    )
+    return _Renewal(bucket, signal, client, client.raw, _Raw(successor, log), js, log)
+
+
+@pytest.mark.usefixtures("_queued_on_the_doubles")
+class TestAMoveAcrossARenewal:
+    """a renewal subscribes each watch's inbox on its successor, then moves the watch there. Both inboxes hear every
+    delivery while the move overlaps them, and the consumer numbers its deliveries 1, 2, 3 ...: a copy is skipped,
+    and a delivery numbered past the next one is a delivery neither inbox kept."""
+
+    @staticmethod
+    async def _first(watch: AsyncGenerator[KvKeyUpdate]) -> KvKeyUpdate:
+        return await asyncio.wait_for(anext(watch), timeout=2)
+
+    async def test_a_delivery_numbered_past_the_next_after_a_move_replaces_the_consumer(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """delivery 2 reached neither inbox: the watch must not run on past it, so the consumer ends and its
+        replacement delivers the key's latest message."""
+        renewal = _renewal(
+            [[_delivered(b"3", sequence=7, delivery=1)]],
+            [[_delivered(b"4", sequence=9, delivery=3)], [_delivered(b"5", sequence=10, delivery=1)]],
+        )
+
+        with caplog.at_level(logging.INFO, logger="threetears.nats.kv"):
+            async with aclosing(renewal.bucket.watch_key(key=_KEY, heartbeat=_SLOW)) as watch:
+                assert await self._first(watch) == KvKeyUpdate(key=_KEY, value=b"3", revision=7)
+                moves = await renewal.subscribe_successor()
+                await moves[0].move_to(hold=0.0)
+                assert await self._first(watch) == KvKeyUpdate(key=_KEY, value=b"5", revision=10)
+
+        assert len(renewal.js.creates) == 2
+        lost = [r.getMessage() for r in caplog.records if "lost a delivery across" in r.getMessage()]
+        assert ["delivery 3 came after 1" in message for message in lost] == [True], caplog.text
+
+    async def test_a_heartbeat_naming_an_untaken_delivery_after_a_move_replaces_the_consumer(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """the server says it sent delivery 2, and neither inbox handed it over: only this ends the consumer, since
+        the heartbeat is far longer than the test."""
+        renewal = _renewal(
+            [[_delivered(b"3", sequence=7, delivery=1)]],
+            [[_heartbeat(last_delivery=2)], [_delivered(b"5", sequence=10, delivery=1)]],
+        )
+
+        with caplog.at_level(logging.INFO, logger="threetears.nats.kv"):
+            async with aclosing(renewal.bucket.watch_key(key=_KEY, heartbeat=_SLOW)) as watch:
+                assert await self._first(watch) == KvKeyUpdate(key=_KEY, value=b"3", revision=7)
+                moves = await renewal.subscribe_successor()
+                await moves[0].move_to(hold=0.0)
+                assert await self._first(watch) == KvKeyUpdate(key=_KEY, value=b"5", revision=10)
+
+        assert len(renewal.js.creates) == 2
+        lost = [r.getMessage() for r in caplog.records if "lost a delivery across" in r.getMessage()]
+        assert ["the server sent delivery 2, the last taken is 1" in message for message in lost] == [True], caplog.text
+
+    async def test_a_move_while_the_caller_holds_the_last_update_drops_the_old_inbox_at_once(self) -> None:
+        """the reader is not waiting, so the move switches the watch itself: the old inbox is gone before its
+        connection drains, however long the caller takes."""
+        renewal = _renewal([[_delivered(b"3", sequence=7, delivery=1)]], [[_delivered(b"4", sequence=8, delivery=2)]])
+
+        async with aclosing(renewal.bucket.watch_key(key=_KEY, heartbeat=_SLOW)) as watch:
+            assert await self._first(watch) == KvKeyUpdate(key=_KEY, value=b"3", revision=7)
+            moves = await renewal.subscribe_successor()
+            await moves[0].move_to(hold=0.0)
+            assert renewal.old.inboxes[0].unsubscribed, "the old inbox outlived the move"
+            assert await self._first(watch) == KvKeyUpdate(key=_KEY, value=b"4", revision=8)
+
+        assert len(renewal.js.creates) == 1
+
+    async def test_a_watch_whose_move_is_pending_is_not_subscribed_again(self) -> None:
+        """the earlier renewal's successor is the one it moves to; a second inbox would be one nothing reads."""
+        renewal = _renewal([[_delivered(b"3", sequence=7, delivery=1)]], [])
+        later = _Raw([], renewal.log)
+
+        async with aclosing(renewal.bucket.watch_key(key=_KEY, heartbeat=_SLOW)) as watch:
+            await self._first(watch)
+            assert len(await renewal.subscribe_successor()) == 1
+            again: list[KeyWatchMove] = []
+            await renewal.signal.move_watches_onto(later, again)  # type: ignore[arg-type]
+
+            assert again == []
+            assert later.inboxes == []
+
+    async def test_a_watch_closed_while_its_inbox_is_subscribed_keeps_nothing_on_the_successor(self) -> None:
+        """two watches close while the first one's SUB is in flight: that inbox is dropped when it lands, and the
+        second, closed by its turn, is never subscribed."""
+        renewal = _renewal([[_delivered(b"3", sequence=7, delivery=1)], [_delivered(b"3", sequence=7, delivery=1)]], [])
+        renewal.successor.gate = asyncio.Event()
+        first = renewal.bucket.watch_key(key=_KEY, heartbeat=_SLOW)
+        second = renewal.bucket.watch_key(key=_KEY, heartbeat=_SLOW)
+        await self._first(first)
+        await self._first(second)
+        moves: list[KeyWatchMove] = []
+        walk = asyncio.create_task(renewal.signal.move_watches_onto(renewal.successor, moves))  # type: ignore[arg-type]
+        for _ in range(100):
+            if renewal.successor.subscribing:
+                break
+            await asyncio.sleep(0)
+        assert renewal.successor.subscribing == 1
+
+        await first.aclose()
+        await second.aclose()
+        renewal.successor.gate.set()
+        await asyncio.wait_for(walk, timeout=2)
+
+        assert moves == []
+        assert [inbox.unsubscribed for inbox in renewal.successor.inboxes] == [True]
+
+    async def test_closing_a_watch_with_a_move_pending_drops_both_inboxes(self) -> None:
+        renewal = _renewal([[_delivered(b"3", sequence=7, delivery=1)]], [])
+
+        async with aclosing(renewal.bucket.watch_key(key=_KEY, heartbeat=_SLOW)) as watch:
+            await self._first(watch)
+            moves = await renewal.subscribe_successor()
+        await moves[0].move_to(hold=0.0)  # the watch is gone: nothing is left to move
+
+        assert [inbox.unsubscribed for inbox in renewal.old.inboxes] == [True]
+        assert [inbox.unsubscribed for inbox in renewal.successor.inboxes] == [True]
+        assert len(renewal.js.creates) == 1
+
+
+# parity-exempt: a nats-py connection a NatsClient opens and renews: the scripted inboxes of _Raw, plus the fields a round trip, a renewal's settle and retirement, and a shutdown touch
+class _Connection(_Raw):
+    def __init__(self, scripts: list[list[Msg]], log: list[str], js: _JetStream, *, connected: bool = True) -> None:
+        super().__init__(scripts, log)
+        self.is_connected = connected
+        # nats-py's connect options, which a renewal changes on the connection it replaces
+        self.options: dict[str, Any] = {"allow_reconnect": True}
+        self._js = js
+        # the fields of nats-py's own a round trip reads and writes; its transport is this connection, and every
+        # PING is answered at once
+        self._pongs: list[asyncio.Future[bool]] = []
+        self._pending: list[bytes] = []
+        self._pending_data_size = 0
+        self._transport = self
+        self._flush_queue: asyncio.Queue[asyncio.Future[None]] = asyncio.Queue()
+
+    def writelines(self, payload: list[bytes]) -> None:
+        return None
+
+    def write(self, payload: bytes) -> None:
+        self._pongs.pop(0).set_result(True)
+
+    async def publish(self, subject: str, payload: bytes, reply: str = "", headers: Any = None) -> None:
+        return None
+
+    async def drain(self) -> None:
+        self.is_closed = True
+
+    async def close(self) -> None:
+        self.is_closed = True
+
+    def jetstream(self) -> _JetStream:
+        return self._js
+
+
+async def _bound_without_jetstream(
+    *, client: Any, full_name: str, reconnects: ReconnectSignal | None, **_config: Any
+) -> NatsKvBucket:
+    """``NatsKvBucket.open`` with no JetStream to bind: the bucket over the client, on the client's own signal."""
+    return NatsKvBucket(client=client, full_name=full_name, kv=_ForbiddenKv(), ttl=None, reconnects=reconnects)  # type: ignore[arg-type]
+
+
+@pytest.mark.usefixtures("_queued_on_the_doubles")
+class TestARenewalThatFailsGivesTheInboxUp:
+    """``NatsClient.renew_connection`` subscribes each watch's inbox on its successor before the round trip that
+    proves the successor took them. When that fails, the inbox is given up -- or the watch would count its move as
+    pending at every later renewal and never be moved again."""
+
+    async def test_the_inbox_is_dropped_and_the_next_renewal_moves_the_watch(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(NatsKvBucket, "open", _bound_without_jetstream)
+        log: list[str] = []
+        js = _JetStream(log)
+        current = _Connection([[_delivered(b"3", sequence=7, delivery=1)]], log, js)
+        # takes the inbox's SUB, then fails the round trip: it is not connected
+        stranded = _Connection([], log, js, connected=False)
+        successor = _Connection([[_delivered(b"4", sequence=8, delivery=2)]], log, js)
+        connections = [current, stranded, successor]
+
+        async def _establish(servers: list[str], options: dict[str, Any], url: str) -> Any:
+            return connections.pop(0)
+
+        client = await NatsClient.connect(
+            establish_connection=_establish,
+            nats_url="nats://localhost:4222",
+            nats_subject_namespace="3tears",
+            client_name="key-watch-renewal-test",
+            verify_jetstream=False,
+        )
+        bucket = await client.kv_bucket(name="dv")
+        try:
+            async with aclosing(bucket.watch_key(key=_KEY, heartbeat=_SLOW)) as watch:
+                assert await asyncio.wait_for(anext(watch), timeout=2) == KvKeyUpdate(key=_KEY, value=b"3", revision=7)
+                with pytest.raises(NatsClientError, match="not currently connected"):
+                    await client.renew_connection(retire_after=timedelta(seconds=30))
+                assert [inbox.unsubscribed for inbox in stranded.inboxes] == [True]
+
+                with caplog.at_level(logging.INFO, logger="threetears.nats.client"):
+                    await client.renew_connection(retire_after=timedelta(seconds=0.05))
+                assert len(successor.inboxes) == 1, "the next renewal did not subscribe the watch's inbox"
+                assert await asyncio.wait_for(anext(watch), timeout=2) == KvKeyUpdate(key=_KEY, value=b"4", revision=8)
+        finally:
+            await client.shutdown()
+
+        # moved, not replaced: one consumer throughout
+        assert len(js.creates) == 1
+        handed = [r for r in caplog.records if r.getMessage().startswith("NATS connection handed over")]
+        assert [r.extra_data["key_watches_moved"] for r in handed] == [1]  # type: ignore[attr-defined]
 
 
 class TestOnlyItsOwnConsumer:

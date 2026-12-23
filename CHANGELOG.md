@@ -171,7 +171,8 @@ longest_request_seconds=...)` names, one at or below the longest request plus `R
 refused with `ValueError` naming `THREETEARS_NATS_USER_JWT_TTL_SECONDS` and the reason, whether the TTL was given or
 read from the environment. The judge is the client's own, which until now could only log an ERROR every renewal cycle
 and run on. A responder built with a TTL it now refuses, below 121 s at the 30 s default, fails to start: pass the
-longest request your clients make, or a longer TTL.
+longest request your clients make, or a longer TTL. A TTL of 0 or below is refused too, naming the value, since a
+credential minted with it is expired as it is issued.
 
 **Consumers:** set `THREETEARS_NATS_USER_JWT_TTL_SECONDS` where `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS` was set.
 - 14-eng-ai-bot `docker/docker-compose.yaml:631`: set `THREETEARS_NATS_USER_JWT_TTL_SECONDS` in place of
@@ -180,10 +181,23 @@ longest request your clients make, or a longer TTL.
   3tears responder with no `user_jwt_ttl_seconds` and with `longest_request_seconds=120` (its model-call time), and
   delete `MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS` with its own check: the 3tears responder's default and floor decide,
   by the same inequality.
+- 14-eng-ai-bot `tests/unit/hub/security/test_auth_callout_responder.py:61`: `_TTL_ENV` hardcodes
+  `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`; read the exported `NATS_USER_JWT_TTL_ENV` instead, and delete the cases
+  on `MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS` with that constant.
+- 14-eng-ai-bot `src/aibots/hub/app.py:2676`: a comment names `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`; name
+  `THREETEARS_NATS_USER_JWT_TTL_SECONDS`.
 - 14-eng-ai-bot-agents: no change; its tests (`tests/unit/runtime/test_nats_credential_ttl.py`,
   `test_data_version.py`) read the exported `NATS_USER_JWT_TTL_ENV`, which carries the new name.
 - A consumer that kept its own TTL setting or floor to keep both sides equal (scriob's `config.py`) can drop both for
   this variable and `longest_request_seconds`.
+- scriob `server/tests/integration/test_authed_nats.py` (branch `chore/3tears-0.101`): the floor refuses any TTL of
+  90 s or less, whatever `longest_request_seconds` is, so its short-TTL tests fail at construction:
+  `_callout_server(user_jwt_ttl_seconds=...)` building the responder (`:134`), `_SHORT_TTL_SECONDS = 4` (`:168`), the
+  `short_ttl_callout` fixture (`:174`) and the renewal test that uses it (around `:251`). Rewrite them as 3tears'
+  own tests do (`packages/nats/tests/integration/test_server_reported_credential_ttl_live.py`): a small longest request,
+  `longest_request_seconds=2.0`, passed to the responder and to the client's `renew_credential`, and the shortest TTL
+  the responder then accepts, `REAUTH_MARGIN_SECONDS + 2 + 1` (93 s); the renewal fires about a second after each
+  connect, and the test waits past one minted TTL rather than three.
 
 ## v0.100.1 -- 2026-12-20
 

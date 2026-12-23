@@ -1122,15 +1122,12 @@ class Subscription:
 class JetStreamPushConsumer:
     """opaque handle returned by :meth:`NatsClient.jetstream_subscribe_durable`.
 
-    fixes a type mismatch bug: :meth:`jetstream_subscribe_durable` used to
-    return nats-py's raw JetStream push-subscription object directly (see
-    ``js.subscribe(cb=...)``), which callers naturally tried to hand back
-    to :meth:`NatsClient.unsubscribe` — but that method expects a
-    :class:`Subscription` (``.is_closed`` / ``.mark_closed()``), which the
-    raw object does not have, raising ``AttributeError`` at teardown. every
-    caller following the pattern documented on :meth:`subscribe` (get a
-    handle, pass it to ``unsubscribe()``) hit this the first time they
-    actually stopped a durable push consumer.
+    :meth:`jetstream_subscribe_durable` returns this, never nats-py's raw
+    JetStream push-subscription object (``js.subscribe(cb=...)``): a caller
+    following the pattern documented on :meth:`subscribe` hands its handle
+    back to tear it down, and the raw object has none of a handle's
+    ``.is_closed`` / ``.mark_closed()``, so teardown would raise
+    ``AttributeError``.
 
     this class is NOT a :class:`Subscription` and is NOT passed to
     :meth:`NatsClient.unsubscribe` — call :meth:`stop` directly on the
@@ -4871,9 +4868,9 @@ class NatsClient:
 
         For the requests whose reply never goes through :meth:`_reply_connection`: one handed on with its
         return address (someone else answers), one still in a dropped subscription's backlog, one whose reply
-        left on a pinned run's connection. Each used to keep its entry until its connection retired, which a
-        process that never hands over never does: on the prod hub (2026-12-09, 0.96.5, up for days) the map had
-        grown so large that about 20 s of every minute went to rebuilding it in :func:`with_reply_route`.
+        left on a pinned run's connection. Each leaves the map here, not at its connection's retirement, because a
+        process that never hands over never retires one: the map would grow without bound, and every
+        :func:`with_reply_route` rebuilds it whole (the prod hub, 2026-12-09, spent about 20 s of every minute so).
 
         :param reply_subject: the request's reply subject
         :ptype reply_subject: str
@@ -5122,7 +5119,7 @@ class NatsClient:
         :ptype is_mine: Callable[[CredentialRenewalRequest], bool]
         :param admits: whether the request's bytes prove the minter sent them (the runner's
             :class:`~threetears.core.security.service_envelope.ServiceEnvelopeDoor`), asked before
-            ``is_mine``; ``None`` takes every request, as before the door existed
+            ``is_mine``; ``None`` asks nothing, and every request is taken
         :ptype admits: Callable[[bytes], Awaitable[bool]] | None
         :return: the subscription, for :meth:`unsubscribe`
         :rtype: Subscription
@@ -5242,7 +5239,7 @@ class NatsClient:
         :ptype is_mine: Callable[[CredentialRefusal], bool]
         :param admits: whether the refusal's bytes prove the hub sent them (the runner's
             :class:`~threetears.core.security.service_envelope.ServiceEnvelopeDoor`), asked before
-            ``is_mine``; ``None`` takes every refusal, as before the door existed
+            ``is_mine``; ``None`` asks nothing, and every refusal is taken
         :ptype admits: Callable[[bytes], Awaitable[bool]] | None
         :return: the subscription, for :meth:`unsubscribe`
         :rtype: Subscription
@@ -5725,7 +5722,7 @@ class NatsClient:
             else:
                 connection = await self._pinned_connection(pin)
                 # a pinned publish to a request's reply subject is that request's reply: its route is spent, as on
-                # every other reply path (the connection stays the run's, as before)
+                # every other reply path (the connection stays the run's: the reply leaves where the run started)
                 self._drop_reply_route(subject.path)
             # a publish handing the running request on with its return address carries its expectation of an
             # answer, so the responder it reaches answers a failure (failure_answer.forwarded_headers)
@@ -5800,7 +5797,7 @@ class NatsClient:
         JetStream publish's acknowledgement inbox, a raw nats-py request), a
         subscription set ``one_of_several_answerers``, and a callback
         cancelled by :meth:`unsubscribe`, send nothing. the dead letter and the log line
-        are as before; a failure answer that cannot be sent is logged.
+        are sent whether or not an answer is; a failure answer that cannot be sent is logged.
 
         :param subject: subject (point or wildcard pattern) to subscribe on
         :ptype subject: Subject
@@ -5816,7 +5813,7 @@ class NatsClient:
             request with no shared queue group (every replica hears every request, and the first answer wins). a
             failure answer from the one that failed would then race, and could beat, a real answer from a replica
             that did not fail, so this subscription sends none: the caller hears the others, or waits out its
-            timeout as before. default False: every request whose callback fails is answered (see above)
+            timeout. default False: every request whose callback fails is answered (see above)
         :ptype one_of_several_answerers: bool
         :return: opaque subscription handle for later :meth:`unsubscribe`
         :rtype: Subscription
@@ -6533,10 +6530,10 @@ class NatsClient:
     ) -> NatsKvBucket:
         """DECLARE a KV bucket's configuration, reconciling a live one.
 
-        the KV counterpart of :meth:`ensure_jetstream_stream`, and the answer to
-        the create-or-BIND defect: opening a bucket that already existed used to
-        drop the caller's whole requested config with nothing above a
-        ``log.debug`` to say so. this declares instead -- it creates the bucket
+        the KV counterpart of :meth:`ensure_jetstream_stream`. an open that only
+        creates or binds keeps a live bucket as it is, so the caller's requested
+        config would be dropped with nothing above a ``log.debug`` to say so.
+        this declares instead -- it creates the bucket
         when absent and updates the live stream in place when it carries a
         different value for one of
         :data:`threetears.nats.kv.RECONCILED_KV_STREAM_FIELDS` -- and, for a
@@ -7655,7 +7652,7 @@ class NatsClient:
         The answer is two headers and an empty body (:mod:`threetears.nats.failure_answer`): the kind, ``busy``
         only for a failure that declares a resource it waits for ran out, and ``reference``, which is on the handler's log line. It
         leaves on the connection that received the request, as any reply does (:meth:`_reply_connection`). A send
-        that fails is logged and goes no further: the caller then waits out its timeout, as before.
+        that fails is logged and goes no further: the caller then waits out its timeout.
 
         :param latch: the request's latch, ``None`` for a message with no return address
         :ptype latch: AnswerLatch | None

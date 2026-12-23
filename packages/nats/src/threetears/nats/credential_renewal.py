@@ -89,16 +89,16 @@ REAUTH_UNKNOWN_TTL_RECHECK_SECONDS: Final[float] = 60.0
 
 #: the variable a standalone connection reads its TTL from -- the same one the generic auth-callout
 #: responder mints with when it is given no TTL (:class:`~threetears.nats.AuthCalloutResponder`), so both
-#: sides agree without a handshake. Read through :func:`nats_user_jwt_ttl_seconds` alone. It was
-#: ``FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`` before 0.101.0; that name is no longer read.
+#: sides agree without a handshake. Read through :func:`nats_user_jwt_ttl_seconds` alone, and no other
+#: name is read for it: a second name could disagree with this one, and a platform setting is named ``THREETEARS_``.
 NATS_USER_JWT_TTL_ENV: Final[str] = "THREETEARS_NATS_USER_JWT_TTL_SECONDS"
 #: the TTL the platform's auth-callout mints when :data:`NATS_USER_JWT_TTL_ENV` is unset, and
 #: so the TTL a connection with no handshake assumes: 24 hours.
 #:
 #: A BACKSTOP, not the fence. nats-server takes a credential away from a live connection only at
-#: its ``exp``, so a short TTL used to be how a revoked or superseded principal was cut off -- at
-#: the price of a renewal handover on every pod every few minutes. Access is now taken away when it
-#: must be: the consumer kicks the connection (:func:`threetears.nats.kick_connection`) and its
+#: its ``exp``, so cutting off a revoked or superseded principal by a short TTL costs a renewal
+#: handover on every pod every few minutes. Access is taken away when it must be instead: the
+#: consumer kicks the connection (:func:`threetears.nats.kick_connection`) and its
 #: auth-callout refuses the reconnect. The TTL remains only to bound a kick that was lost, and to
 #: re-verify each principal once a day; the renewal it forces is the same make-before-break
 #: handover (:meth:`threetears.nats.NatsClient.renew_connection`).
