@@ -134,6 +134,18 @@ _STATEMENT: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+#: a data-modifying ``WITH`` that ends in a write and reads nothing at its top level (``WITH x AS (DELETE FROM t
+#: RETURNING id) DELETE FROM u USING x ...``): read on the masked text, so the CTE bodies' own verbs are blanked, its
+#: CTE list then an ``INSERT``, ``UPDATE`` or ``DELETE`` in the shape :data:`_STATEMENT` gives each. The write's
+#: words are upper case, as a statement's verb is (``with care (some) delete from the list`` is prose). A ``WITH``
+#: ending in a ``SELECT`` is :data:`_STATEMENT`'s
+_WITH_WRITE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?i:WITH)\b.*\)\s*(?:"
+    r"(?:INSERT\s+(?:OR\s+\w+\s+)?INTO\s)|(?:UPDATE\s+[\w.\"{}]+(?:\s+(?:AS\s+)?\w+)?\s+SET\s)|(?:DELETE\s+FROM\s)"
+    r")",
+    re.DOTALL,
+)
+
 _NAME: Final[str] = r"((?:\"[^\"]+\"|[\w{}]+)(?:\.(?:\"[^\"]+\"|[\w{}]+))*)"
 _SELECT: Final[re.Pattern[str]] = re.compile(r"\bSELECT\b", re.IGNORECASE)
 _SET_OPERATOR: Final[re.Pattern[str]] = re.compile(r"\b(UNION|INTERSECT|EXCEPT)\b", re.IGNORECASE)
@@ -377,7 +389,7 @@ def is_sql(text: str, *, run: bool = False) -> bool:
     cased = verb.isupper() or (verb.islower() and verb in {"select", "with"})
     # only a query may be written in parentheses
     query = opened is cleaned or (verb.upper() in {"SELECT", "WITH"} and (run or not _one_group(cleaned)))
-    return cased and query and _STATEMENT.match(opened) is not None
+    return cased and query and (_STATEMENT.match(opened) is not None or _WITH_WRITE.match(_mask(opened)) is not None)
 
 
 def _one_group(text: str) -> bool:

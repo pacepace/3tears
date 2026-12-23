@@ -541,7 +541,11 @@ in a subquery that has one (in a predicate, a select list, an expression such as
 a `LATERAL` item), over one relation. One declared key compared with another (`({_key_row(t, key)}) =
 ({_key_row(k, key)})`, each side a key list the code qualifies inside its own interpolation, so the walk reads both as
 `{pk}`) joins the level's relations by their keys: a relation's key equal to itself is no condition, so the two sides
-are two relations', and a staged change set or bound rows on one side key the other. A query written in parentheses with more after them (`(SELECT ...) UNION
+are two relations', and a staged change set or bound rows on one side key the other. A `WITH` whose CTEs are followed by an
+`INSERT INTO`, `UPDATE ... SET` or `DELETE FROM` and no `SELECT` (`WITH gone AS (DELETE FROM t WHERE id = $1
+RETURNING tid) DELETE FROM u WHERE owner = $2`) is SQL, judged as any write is, its CTE's write included; before,
+only a `WITH` holding a `SELECT ... FROM` was taken for SQL, so neither write was judged. The write's words must be
+upper case, as a statement's verb is, so prose stays prose. A query written in parentheses with more after them (`(SELECT ...) UNION
 (SELECT ...)`, `(SELECT ...) ORDER BY k LIMIT 9`), or handed straight to a call running it (`execute("((SELECT
 ...))")`), is SQL the gate judges and the use-the-helper rule shapes; before, it was taken for text and nothing in it
 was judged. One parenthesised group alone, not run where it is written, stays a fragment (a scalar subquery, a derived
@@ -565,7 +569,10 @@ the declared-key join above, `14-eng-ai-bot` reported its staged Arrow delete, `
 WHERE ({_key_row(request.table, key)}) = ({_key_row(_KEYS_ALIAS, key)})`, the CTE emptying its declared transient
 stage), and its caller `:3918` (`_copy_rows`, `calls-whole-read _stage_rows`); the unqualified-condition change read
 that key match as a condition on the target alone. The delete reads the target by its key, so the repo changes
-nothing. A repo whose tables each hold one partition's derived rows (scriob's engine index)
+nothing. The `WITH` ending in a write changes nothing there either: no source module in 3tears, `14-eng-ai-bot` or
+`14-eng-ai-bot-agents` writes one, and each gate's findings are the same with it (3tears 0, `14-eng-ai-bot` 3, all
+from the no-lone-fragment entry, `14-eng-ai-bot-agents` 0). A repo whose tables each hold one partition's derived
+rows (scriob's engine index)
 declares them in `partition_bounds` with the reason; an index declared on a table only through a module-level
 `DROP INDEX` after a function's `CREATE INDEX` is now dropped, as the database drops it; a downgrade's DDL is no
 longer replayed. A repo declaring a bound sees a join of the bounded table to another table read by no key reported,

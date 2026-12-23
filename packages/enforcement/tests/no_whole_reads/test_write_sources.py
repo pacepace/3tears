@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from threetears.enforcement.no_whole_reads import NoWholeReadsConfig, no_whole_reads_findings
+from threetears.enforcement.no_whole_reads.sql import is_sql
 
 _SCHEMA = """
     DDL = (
@@ -261,3 +262,56 @@ def test_a_declared_key_matched_to_another_relation_s_declared_key_joins_them(
         assert findings == [], findings
     else:
         assert [finding for finding in findings if f"in write: {symbol}" in finding.split(" -- ")[0]], findings
+
+
+#: each data-modifying ``WITH`` that reads nothing at its top level onto the finding it gives (None: it passes)
+_WRITING_WITH: dict[str, str | None] = {
+    "WITH gone AS (DELETE FROM tickets WHERE id = $1 RETURNING tid) UPDATE agents SET owner = NULL WHERE aid = $2": None,
+    "WITH gone AS (DELETE FROM tickets WHERE id = $1 RETURNING tid) INSERT INTO agents (aid, owner) VALUES ($2, $3)": (
+        None
+    ),
+    "WITH gone AS (DELETE FROM tickets WHERE id = $1 RETURNING tid) DELETE FROM agents WHERE owner = $2": (
+        "non-key-where agents"
+    ),
+    "WITH gone AS (DELETE FROM tickets WHERE v = $1 RETURNING tid) DELETE FROM agents WHERE aid = $2": (
+        "non-key-where tickets"
+    ),
+    "WITH gone AS (DELETE FROM tickets RETURNING tid) INSERT INTO agents (aid, owner) VALUES ($1, $2)": (
+        "whole-delete tickets"
+    ),
+    # a plain WITH ... SELECT, judged as before
+    "WITH k AS (SELECT id FROM tickets WHERE v = $1) SELECT id FROM k": "non-key-where tickets",
+    "WITH k AS (SELECT id FROM tickets WHERE id = $1) SELECT id FROM k": None,
+}
+
+
+@pytest.mark.parametrize(("statement", "symbol"), list(_WRITING_WITH.items()))
+def test_a_with_ending_in_a_write_is_judged_as_a_write(tmp_path: Path, statement: str, symbol: str | None) -> None:
+    """Flips if a ``WITH`` whose CTEs are followed by an ``INSERT``, ``UPDATE`` or ``DELETE`` and no ``SELECT`` is not
+    taken for SQL (so neither its CTE's write nor its own is judged), if a keyed one is reported, or if a plain ``WITH
+    ... SELECT`` is judged otherwise than before."""
+    findings = no_whole_reads_findings(_config(tmp_path, _write(statement)))
+    if symbol is None:
+        assert findings == [], findings
+    else:
+        assert [finding for finding in findings if f"in write: {symbol} -- " in finding], findings
+
+
+@pytest.mark.parametrize(
+    ("text", "sql"),
+    [
+        ("WITH gone AS (DELETE FROM t WHERE id = $1 RETURNING id) DELETE FROM u USING gone WHERE u.id = gone.id", True),
+        ("WITH x AS (DELETE FROM t WHERE id = $1 RETURNING id) UPDATE u SET v = 1 WHERE id = $2", True),
+        ("WITH x AS (DELETE FROM t WHERE id = $1 RETURNING id) INSERT INTO u (id) VALUES ($2)", True),
+        ("with x AS (DELETE FROM t WHERE id = $1 RETURNING id) DELETE FROM u WHERE id = $2", True),
+        # the CTE list alone, a write in lower case, and prose
+        ("WITH x AS (DELETE FROM t WHERE id = $1 RETURNING id)", False),
+        ("with x as (delete from t returning id) delete from u", False),
+        ("with care (a lot) delete from the list", False),
+        ("With the list (once read) DELETE FROM it", False),
+    ],
+)
+def test_a_with_is_sql_when_a_write_follows_its_ctes(text: str, sql: bool) -> None:
+    """Flips if a ``WITH`` followed by an upper-case ``INSERT INTO``, ``UPDATE ... SET`` or ``DELETE FROM`` after its
+    CTE list is not SQL, or if a CTE list alone, a lower-case write or prose is."""
+    assert is_sql(text) is sql

@@ -31,6 +31,11 @@ rows (63 findings, all in that index).
   the target it deletes from. The unqualified-condition change had read it as a condition on the target alone and
   reported 14-eng-ai-bot's staged Arrow delete (`proxy.py:3694`, `_stage_rows`, and its caller `:3918`); test
   `test_a_declared_key_matched_to_another_relation_s_declared_key_joins_them` in `test_write_sources.py`.
+- A `WITH` whose CTEs are followed by an upper-case `INSERT INTO`, `UPDATE ... SET` or `DELETE FROM` and no `SELECT`
+  is SQL (`sql._WITH_WRITE`, read on the masked text in `is_sql`) and judged as a write, its CTE's write included;
+  only a `WITH` holding a `SELECT ... FROM` was before. No source module in 3tears or the two audited consumers writes
+  one, and no gate's findings change. Tests: `test_a_with_ending_in_a_write_is_judged_as_a_write`,
+  `test_a_with_is_sql_when_a_write_follows_its_ctes` in `test_write_sources.py`.
 - A query written in parentheses with more after them (`(SELECT ...) UNION (SELECT ...)`), or run as written
   (`is_sql(run=True)` at an executing call), is SQL (`sql.is_sql`, `statement_shape`, through `_first_query`); before,
   it was never judged. One group alone, not run there, stays a fragment. `ScopeEpochs._read_changed` writes its legs'
