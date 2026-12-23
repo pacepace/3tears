@@ -165,6 +165,7 @@ from threetears.nats.errors import (
 )
 from threetears.nats.kv import (
     DEFAULT_KV_TIMINGS,
+    KeyWatchMove,
     NatsChangeLog,
     NatsKvBucket,
     ReconnectSignal,
@@ -4427,10 +4428,12 @@ class NatsClient:
            here changes nothing and raises, and the caller retries while the current credential
            is still valid;
         2. subscribe every :class:`Subscription` on it, in the same queue group it holds on the
-           current connection, and round-trip it so the server has registered them all. Both
+           current connection, and every key watch's inbox (:class:`~threetears.nats.kv.KeyWatchMove`),
+           and round-trip it so the server has registered them all. Both
            connections are now listening, and each message goes to exactly one of them (see
-           :class:`Subscription`). A failure here closes the successor and raises, again changing
-           nothing;
+           :class:`Subscription`); a key watch's consumer pushes each delivery to both inboxes, and
+           the watch takes it once, by the consumer's delivery number. A failure here closes the
+           successor and raises, again changing nothing;
         3. make it current: every publish, request, subscribe, KV operation and JetStream call
            from here on uses it -- but only once the old connection has proved that everything
            already published on it reached the server (:meth:`_settle_publishes`), so a message
@@ -4439,7 +4442,8 @@ class NatsClient:
            routing to it (:func:`_stop_routing`) -- a server drops a message matched to members that
            have all left by its delivery, so a member leaves only once no match that old remains --
            its receiver taking whatever the server had already routed to the old connection until
-           that connection is drained at its retirement, and
+           that connection is drained at its retirement; after the same hold move each key watch onto
+           its successor inbox, taking first what its old inbox holds, and drop the old inbox; and
            rebind each durable push consumer;
         5. keep the old connection open a further ``retire_after`` after its members left -- the
            longest request it may be carrying, and a message matched to a leaving member just before
@@ -4447,9 +4451,9 @@ class NatsClient:
            drops it first (see below), a request sent on it still receives its
            reply there, a reply this client owes for a request that arrived there still leaves
            there (:meth:`publish_reply`), and a JetStream message received there is acknowledged
-           there. Anything that outlives the old connection and is bound to it -- a KV handle, a
-           key watch, a result waiter, a pull consumer -- rebinds to the current connection on its
-           own the next time it is used or its connection closes.
+           there. Anything else that outlives the old connection and is bound to it -- a KV handle,
+           a result waiter, a pull consumer, a key watch the handover could not move -- rebinds to the
+           current connection on its own the next time it is used or its connection closes.
 
         The replaced connection is never reconnected: when its server drops it -- a lame-duck server
         closing it, a network fault -- it closes. Its subscriptions already moved to the successor, and
@@ -4501,21 +4505,27 @@ class NatsClient:
         self._lifecycle.begin_renewal()
         successor: _NatsPyClient | None = None
         moving: list[tuple[Subscription, Any]] = []
+        watches: list[KeyWatchMove] = []
         try:
             successor = await self._open_successor(opener)
             async with self._handover_lock:
                 for sub in [s for s in self._subscriptions if not s.is_closed]:
                     # sender-posture: primitive -- moves every caller's subscription to a successor connection
                     moving.append((sub, await sub.subscribe_on(successor)))
+                # every key watch's inbox too: its consumer pushes to whichever connections hold the inbox
+                await self._reconnect_signal.move_watches_onto(successor, watches)
                 await _round_trip(successor, timeout=REAUTH_CONNECT_TIMEOUT_SECONDS)
                 # the one step that changes the current connection, refused once the client stopped
                 # serving: an abandon or a shutdown that landed during any await above wins.
                 previous = self._lifecycle.promote(successor)
-                await self._hand_over(previous, successor, moving, retire_after=retire_after, hold=hold)
+                await self._hand_over(previous, successor, moving, watches, retire_after=retire_after, hold=hold)
         finally:
             # a candidate that never became current is closed on every path out -- an error, a
             # cancellation, an abandon or a shutdown -- because nothing else will ever reach it.
             for stranded in self._lifecycle.end_renewal():
+                if stranded is successor:
+                    for watch in watches:
+                        await watch.give_up()
                 await self._discard_candidate(
                     stranded, moving if stranded is successor else [], retire_after=retire_after
                 )
@@ -4525,6 +4535,7 @@ class NatsClient:
                 "extra_data": {
                     "client_name": self._client_name,
                     "subscriptions_moved": len(moving),
+                    "key_watches_moved": len(watches),
                     "retire_after_seconds": retire_after.total_seconds(),
                 }
             },
@@ -4599,6 +4610,7 @@ class NatsClient:
         previous: _NatsPyClient,
         successor: _NatsPyClient,
         moving: list[tuple[Subscription, Any]],
+        watches: list[KeyWatchMove],
         *,
         retire_after: timedelta,
         hold: timedelta,
@@ -4617,9 +4629,12 @@ class NatsClient:
         :ptype successor: nats.aio.client.Client
         :param moving: each subscription with its nats-py subscription on the successor
         :ptype moving: list[tuple[Subscription, Any]]
+        :param watches: each key watch with its inbox subscribed on the successor
+        :ptype watches: list[KeyWatchMove]
         :param retire_after: how long to keep ``previous`` open for the work it carries
         :ptype retire_after: timedelta
-        :param hold: how long each subscription's old half stays in its group beside its successor
+        :param hold: how long each subscription's old half stays in its group beside its successor, and each key
+            watch's old inbox beside its successor's
         :ptype hold: timedelta
         :return: nothing
         :rtype: None
@@ -4647,6 +4662,8 @@ class NatsClient:
                     sub.move_to(raw_sub, successor, hold=min(hold, retire_after).total_seconds())
                     for sub, raw_sub in moving
                 ]
+                # each key watch reads its successor's inbox once its hold is over, before the old one drains
+                handovers.extend(watch.move_to(hold=min(hold, retire_after).total_seconds()) for watch in watches)
                 self._push_consumers = tuple(consumer for consumer in self._push_consumers if not consumer.is_closed)
                 js = successor.jetstream()
                 handovers.extend(

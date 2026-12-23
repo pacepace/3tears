@@ -132,6 +132,25 @@ log: `braveapi (access denied)`; an entry with no reason names the engine alone.
 engines unresponsive, so this result set is narrower than the query: ..." instead of "searxng engines did not answer,
 ...". Hosts that match on the old wording must match on the new one; no code in this repo does.
 
+### nats: a key watch moves to the successor at a credential renewal, with no moment unwatched
+
+**Fixed:** a key watch (`NatsKvBucket.watch_key`, `watch_prefix`) stayed on the connection a credential renewal
+replaced, and noticed only once that connection had closed and its wait for a frame ran out: up to three heartbeats
+with no listener for its consumer (scriob on 0.74.0, at every 1 h renewal: five watches a pod, about 14 s each, carrying
+ACL cache invalidations). Its unsubscribe on the closed connection then logged a contained WARNING with a traceback.
+The renewal now moves each watch as it moves a plain subscription (`NatsClient.renew_connection`): it subscribes the
+watch's inbox on the successor before the successor becomes current, and after the same hold moves the watch onto it,
+taking first what the old inbox still holds. The consumer is kept, so every write reaches the watcher once and in
+order; while both inboxes are subscribed the server pushes each delivery to both, and the watch skips the copy by the
+consumer's delivery number. A delivery neither inbox kept (a gap in those numbers) ends the consumer for a replacement,
+as before. A watch lost any other way is still replaced when it notices, and its replacement's first delivery is the
+key's latest message, which the watch does not yield again when it is the one it last yielded. An unsubscribe refused
+because the connection is closed or draining is the inbox already dropped, logged at DEBUG; any other failure is still
+contained. A watch cancelled while it waited on a closed connection now ends: nats-py answers that cancel with
+`ConnectionClosedError`, which the watch took for the close and replaced its consumer, running on.
+
+**Consumers:** nothing to change. The renewal's handover logs `key_watches_moved` beside `subscriptions_moved`.
+
 ## v0.100.1 -- 2026-12-20
 
 ### core: a recreate's key work runs on a thread

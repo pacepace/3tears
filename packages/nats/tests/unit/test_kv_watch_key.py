@@ -584,6 +584,59 @@ class TestRefusals:
                 await anext(updates)
 
 
+class TestDroppingAnInbox:
+    """a consumer's inbox is dropped when its watch ends or replaces it. On a connection that is already closed or
+    draining there is nothing left to drop -- the server forgot the inbox with the connection, or the drain is
+    unsubscribing it -- so that is done, said at DEBUG; any other failure is still contained, which an operator
+    sees."""
+
+    @pytest.mark.parametrize(
+        "error", [nats.errors.ConnectionClosedError(), nats.errors.ConnectionDrainingError()], ids=type
+    )
+    async def test_an_inbox_on_a_closed_or_draining_connection_is_dropped_at_debug(
+        self, error: Exception, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        contained: list[BaseException] = []
+        monkeypatch.setattr("threetears.nats.kv.contain", lambda exc, **_kwargs: contained.append(exc))
+        bucket, raw, _js, _log = _bucket([[_delivered(b"3", sequence=7)]])
+
+        async def _refuse() -> None:
+            raise error
+
+        with caplog.at_level(logging.DEBUG, logger="threetears.nats.kv"):
+            watch = bucket.watch_key(key=_KEY, heartbeat=_FAST)
+            async with aclosing(watch) as updates:
+                assert await asyncio.wait_for(anext(updates), timeout=2) == KvKeyUpdate(
+                    key=_KEY, value=b"3", revision=7
+                )
+                raw.inboxes[0].unsubscribe = _refuse  # type: ignore[method-assign]
+
+        assert contained == []
+        dropped = [r for r in caplog.records if "already closed" in r.getMessage()]
+        assert [r.levelno for r in dropped] == [logging.DEBUG], caplog.text
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING], caplog.text
+
+    async def test_any_other_unsubscribe_failure_is_still_contained(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        contained: list[BaseException] = []
+        monkeypatch.setattr("threetears.nats.kv.contain", lambda exc, **_kwargs: contained.append(exc))
+        bucket, raw, _js, _log = _bucket([[_delivered(b"3", sequence=7)]])
+        error = nats.errors.BadSubscriptionError()
+
+        async def _refuse() -> None:
+            raise error
+
+        with caplog.at_level(logging.DEBUG, logger="threetears.nats.kv"):
+            watch = bucket.watch_key(key=_KEY, heartbeat=_FAST)
+            async with aclosing(watch) as updates:
+                await asyncio.wait_for(anext(updates), timeout=2)
+                raw.inboxes[0].unsubscribe = _refuse  # type: ignore[method-assign]
+
+        assert contained == [error]
+        assert not [r for r in caplog.records if "already closed" in r.getMessage()]
+
+
 class TestACredentialRenewal:
     """a renewal retires the watch's connection while the client lives on a successor."""
 
@@ -615,6 +668,67 @@ class TestACredentialRenewal:
 
         assert len(js.creates) == 2
         assert len(successor.inboxes) == 1
+
+    async def test_a_watch_cancelled_on_a_closed_connection_ends(self) -> None:
+        """nats-py answers the cancel of a wait on a closed connection with ``ConnectionClosedError`` rather than the
+        cancellation. A watch that took that for its connection closing replaced its consumer and ran on, and whoever
+        cancelled it -- a pod shutting down -- waited on it forever."""
+
+        # parity-exempt: as _Inbox, with nats-py's answer to a cancel while its connection is closed
+        class _ClosedOnCancel(_Inbox):
+            def __init__(self, subject: str, script: list[Msg], *, raw: _Raw) -> None:
+                super().__init__(subject, script)
+                self._raw = raw
+
+            async def next_msg(self, timeout: float) -> Msg:
+                if self._script:
+                    return await super().next_msg(timeout)
+                try:
+                    await asyncio.sleep(timeout)
+                except asyncio.CancelledError:
+                    if self._raw.is_closed:
+                        raise nats.errors.ConnectionClosedError from None
+                    raise
+                raise nats.errors.TimeoutError
+
+        log: list[str] = []
+        old_raw = _Raw([], log)
+        inbox = _ClosedOnCancel("_INBOX_pod.cancel", [_delivered(b"3", sequence=7)], raw=old_raw)
+
+        async def _subscribe(subject: str) -> _Inbox:
+            inbox.subject = subject
+            old_raw.inboxes.append(inbox)
+            return inbox
+
+        old_raw.subscribe = _subscribe  # type: ignore[method-assign]
+        js = _JetStream(log)
+        client = _Client(old_raw, js)
+        bucket = NatsKvBucket(
+            client=client,  # type: ignore[arg-type]
+            full_name=_BUCKET,
+            kv=_ForbiddenKv(),  # type: ignore[arg-type]
+            ttl=None,
+            reconnects=ReconnectSignal(),
+        )
+        first = asyncio.Event()
+
+        async def _watch() -> None:
+            async with aclosing(bucket.watch_key(key=_KEY, heartbeat=timedelta(seconds=30))) as updates:
+                async for _update in updates:
+                    first.set()
+
+        task = asyncio.create_task(_watch())
+        await asyncio.wait_for(first.wait(), timeout=2)
+        # a renewal retired the watch's connection; the client lives on a successor
+        client.raw = _Raw([], log)
+        old_raw.is_closed = True
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.wait({task}, timeout=2)
+
+        assert task.done(), "the cancelled watch ran on"
+        assert task.cancelled()
+        assert len(js.creates) == 1
 
 
 class TestOnlyItsOwnConsumer:
