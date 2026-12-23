@@ -51,24 +51,33 @@ is refused past its first page. agent-acl's own reads all end in `group_id`.
 transaction's connection and commit or roll back with the caller's own rows; the audit events and the listeners'
 events wait for the commit (`after_commit`), so a rolled-back caller announces nothing. A second answer or a
 duplicate key the database refuses there rolls back a savepoint of its own and leaves the caller's transaction
-usable. A request found overdue is still expired on the store's own connection, and a held call is refused
-`held_in_transaction` (it runs once, and its effects could not roll back with the caller).
+usable. A request found overdue is expired on the caller's transaction too, so the expiry stands only if the caller
+commits (one that rolls back leaves it to `expire_due`), and a held call is refused `held_in_transaction` (it runs
+once, and its effects could not roll back with the caller).
 
-**Added:** `NewRequest.dedupe_key` (and `ConversationRequest.dedupe_key`). While a request with a key is pending in a
-tenant, recording another with the same key is refused `duplicate_pending`, with the pending one in the new
-`RequestRefused.existing_request_id`. The key is freed when the request settles, expires or is withdrawn. A message
-is never pending, so a key on one is refused `dedupe_needs_answer`. `CollectionRequestStore.pending_with_key` finds
-the pending request for a key. The stores raise the new `DuplicatePendingError` (a `StaleRequestError`).
+**Added:** `NewRequest.dedupe_key` (and `ConversationRequest.dedupe_key`). While a request with a key is pending and
+not closed in a tenant, recording another with the same key is refused `duplicate_pending`, with that one in the new
+`RequestRefused.existing_request_id`. The key is freed when the request settles, expires, is withdrawn or is closed.
+Reopening a settled or closed question (`RequestBroker.reopen`, or `revise`) while a newer request holds its key is
+refused `duplicate_pending` the same way, naming the newer one, and changes nothing. A message is never pending, so a
+key on one is refused `dedupe_needs_answer`. `CollectionRequestStore.pending_with_key` finds the request holding a
+key. The stores raise the new `DuplicatePendingError` (a `StaleRequestError`).
+
+**Changed:** `CollectionRequestStore.insert` without `conn` writes the request and its delivery rows in one
+transaction of its own, so a refused row leaves none of them, as `RequestStore.insert` promises.
 
 **Migration:** `conversation_requests` v004 adds the nullable `dedupe_key` column and the partial unique index
-`uq_conv_requests_pending_dedupe` on `(customer_id, dedupe_key) WHERE status = 'pending' AND dedupe_key IS NOT NULL`.
-Both are `IF NOT EXISTS`; every earlier row has no key. `register_requests` registers v004 and
-`ConversationRequestsCollection`'s schema declares the column and the index, so a consumer that registers the request
-tables gets both on its next migration run and changes nothing else.
+`uq_conv_requests_pending_dedupe`; v005 replaces that index with `uq_conv_requests_unclosed_dedupe` on
+`(customer_id, dedupe_key) WHERE status = 'pending' AND dedupe_key IS NOT NULL AND closed_by IS NULL`, built before
+v004's is dropped, so the rule holds throughout. Every statement is guarded (`IF NOT EXISTS`, `IF EXISTS`); every
+earlier row has no key. `register_requests` registers both and `ConversationRequestsCollection`'s schema declares the
+column and v005's index, so a consumer that registers the request tables gets them on its next migration run.
 
-**Consumers:** nothing to change. A store of your own: `RequestStore.insert`, `get`, `replace`, `add_answer` and
-`answers` gained a keyword `conn`, but the broker passes it only when its caller passes `within`; a store without the
-parameter keeps working for every call made without `within`. `MemoryRequestStore` refuses a `conn` with
+**Consumers:** nothing to change if you use the shipped stores. A `RequestStore` of your own has two new duties: take
+a keyword `conn` on `insert`, `get`, `replace`, `add_answer` and `answers` (the broker passes it only when its caller
+passes `within`, so a store without it keeps working for every call made without `within`), and raise
+`DuplicatePendingError`, naming the holder, from `insert` and `replace` whenever the write would leave a keyed
+request pending and not closed while another such request holds the key. `MemoryRequestStore` refuses a `conn` with
 `ValueError`: it cannot roll back with a caller.
 
 ### enforcement: `index_purposes --write` keeps a generated plan test an index's DDL comment names
@@ -95,17 +104,17 @@ use it too).
   migrations add to `namespaces`;
 - `folders` and `conversations`: `to_sqlalchemy_table` of their collections' schemas, which now say the whole table.
   `Column(max_length=)` (new) declares `VARCHAR(n)`, and `TableSchema(checks=)` with `CheckDef` (new) a named
-  `CHECK`; `conversations` declares its lengths, `message_count`'s default, the folder foreign key and both pair
-  checks, `folders` its two unique indexes;
+  `CHECK`; `conversations` declares its lengths, the folder foreign key and both pair checks, `folders` its two
+  unique indexes;
 - `checkpoints` and `checkpoint_writes`: `threetears.langgraph.l3_tables.register_checkpoint_tables`;
-- `audit_events`: `threetears.agent.audit.l3_tables.audit_events_table`.
+- `audit_events`: `threetears.agent.audit.l3_tables.audit_events_table`;
+- `threetears_tenant_moves` (core's, created by agent-acl's v007): `TENANT_MOVES_SCHEMA.to_sqlalchemy_table`, now held
+  to v007's table by agent-acl's parity test. It needs no factory of its own: the schema already says the whole table.
 
-The last two take the consumer's `l1_eviction` (no 3tears collection caches their rows), and need the new `tables`
-extra of `3tears-langgraph` / `3tears-agent-audit` (SQLAlchemy). Each declaration is the table after its package's
-held contract step.
+The langgraph and audit factories take the consumer's `l1_eviction` (no 3tears collection caches their rows). Each
+declaration is the table after its package's held contract step.
 
-**Changed:** `conversations` writes a missing `message_count` as the column's default, 0, as the table always did; a
-`folders` read by owner ordered by name is now served by `uq_folders_agent_user_name`, so on YugabyteDB it carries
+**Changed:** a `folders` read by owner ordered by name is now served by `uq_folders_agent_user_name`, so on YugabyteDB it carries
 that index's hint. The no-whole-reads walk reads an SQLAlchemy index's `postgresql_where=text(...)` and accepts a
 stamped table's partial key written `col IS NOT NULL AND NOT gone`.
 

@@ -3,8 +3,10 @@
 pins what only a database can: a request recorded or answered ``within`` a caller's ``CallerTransaction``
 commits and rolls back with it, its audit and listener events are heard only once it has committed, and the
 caches hold what L3 ended with; a refused second answer or a duplicate pending key, met in a race on two
-connections, rolls back its own savepoint and leaves the caller's transaction usable; and v004's partial
-unique index keeps one pending request per key in a tenant, freed when the request stops pending.
+connections, rolls back its own savepoint and leaves the caller's transaction usable; v004's partial unique index
+keeps one pending request per key in a tenant, freed when the request stops pending and refusing a reopen that would
+take it back from a newer one (v005: a closed request holds no key); a request lands whole, its delivery rows with it;
+and a request found overdue inside a caller's transaction expires on it.
 """
 
 from __future__ import annotations
@@ -13,8 +15,8 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid7
 
@@ -30,6 +32,8 @@ from threetears.conversations.requests import (
     CollectionRequestStore,
     ConversationRequest,
     ConversationRequestsCollection,
+    DuplicatePendingError,
+    MemoryRequestStore,
     NewRequest,
     RequestAnswersCollection,
     RequestBroker,
@@ -512,15 +516,213 @@ async def test_the_key_reads_back(tiers: _Tiers) -> None:
     assert [request.dedupe_key for request in listed] == ["pair"]
 
 
+# ---------------------------------------------------------------------------------------------- dedupe, on reopen
+
+
+async def _settled_then_retaken(broker: RequestBroker) -> tuple[ConversationRequest, ConversationRequest]:
+    """a keyed question answered, then a newer one recorded with its key: the first settled, the second pending."""
+    first = await broker.record(_knock(dedupe_key="pair"))
+    await broker.answer(_CUSTOMER, first.request_id, _peer(), text="no")
+    second = await broker.record(_knock(dedupe_key="pair"))
+    return first, second
+
+
+async def test_reopen_of_a_key_a_newer_request_holds_is_refused_naming_it(tiers: _Tiers) -> None:
+    """the index refuses the reopen's write; the broker says ``duplicate_pending`` naming the holder, and every tier
+    still holds the first request settled."""
+    broker = _broker(tiers)
+    first, second = await _settled_then_retaken(broker)
+    with pytest.raises(RequestRefused) as reopened:
+        await broker.reopen(_CUSTOMER, first.request_id, _peer())
+    with pytest.raises(RequestRefused) as revised:
+        await broker.revise(_CUSTOMER, first.request_id, _peer(), text="yes after all")
+    for refused in (reopened, revised):
+        assert refused.value.code == "duplicate_pending"
+        assert refused.value.existing_request_id == second.request_id
+    stored = await tiers.store.get(_CUSTOMER, first.request_id)
+    assert stored is not None and stored.status is RequestStatus.ANSWERED
+    entity = await tiers.requests.get((_CUSTOMER, first.request_id))
+    assert entity is not None and entity.to_dict()["status"] == RequestStatus.ANSWERED.value
+    pending = await tiers.store.addressed_to(_CUSTOMER, None, [RequestStatus.PENDING])
+    assert [request.request_id for request in pending] == [second.request_id]
+    assert len(await tiers.store.answers(_CUSTOMER, first.request_id)) == 1
+
+
+async def test_a_refused_replace_on_a_callers_transaction_leaves_it_usable(tiers: _Tiers) -> None:
+    """``replace`` on ``conn`` writes a keyed pending row in a savepoint: the refusal names the holder, and the
+    caller's transaction reads on and commits."""
+    broker = _broker(tiers)
+    first, second = await _settled_then_retaken(broker)
+    settled = await tiers.store.get(_CUSTOMER, first.request_id)
+    assert settled is not None
+    async with tiers.pool.acquire() as conn:
+        async with CallerTransaction(conn) as within:
+            with pytest.raises(DuplicatePendingError) as raised:
+                await tiers.store.replace(
+                    replace(settled, status=RequestStatus.PENDING, version=datetime.now(UTC)),
+                    expected=settled.version,
+                    conn=conn,
+                )
+            assert raised.value.existing_request_id == second.request_id
+            read = await tiers.store.get(_CUSTOMER, first.request_id, conn=conn)
+            assert read is not None and read.status is RequestStatus.ANSWERED
+            other = await broker.record(_knock(dedupe_key="another pair"), within=within)
+    assert await tiers.store.get(_CUSTOMER, other.request_id) is not None
+
+
+async def test_reopen_takes_the_key_back_when_nobody_holds_it(tiers: _Tiers) -> None:
+    """with the key free the reopen goes through, and the reopened request holds the key again."""
+    broker = _broker(tiers)
+    first = await broker.record(_knock(dedupe_key="pair"))
+    await broker.answer(_CUSTOMER, first.request_id, _peer(), text="no")
+    reopened = await broker.reopen(_CUSTOMER, first.request_id, _peer())
+    assert reopened.request.status is RequestStatus.PENDING
+    with pytest.raises(RequestRefused) as refused:
+        await broker.record(_knock(asker=_PEER, to=[_AGENT], dedupe_key="pair"))
+    assert refused.value.existing_request_id == first.request_id
+
+
+# ---------------------------------------------------------------------------------------------- dedupe, on close
+
+
+def _asker() -> Answerer:
+    return Answerer(address=_AGENT, proved_by="session")
+
+
+async def test_closing_a_keyed_request_frees_its_key(tiers: _Tiers) -> None:
+    """a closed request stays pending, but the index no longer holds its key: a new knock with it is recorded."""
+    broker = _broker(tiers)
+    first = await broker.record(_knock(dedupe_key="pair"))
+    closed = await broker.close(_CUSTOMER, first.request_id, _asker(), note="talked elsewhere")
+    assert closed.status is RequestStatus.PENDING and closed.is_closed
+    second = await broker.record(_knock(dedupe_key="pair"))
+    assert second.status is RequestStatus.PENDING
+    assert await tiers.store.pending_with_key(_CUSTOMER, "pair") == second.request_id
+
+
+async def test_reopening_a_closed_request_whose_key_a_newer_one_holds_is_refused(tiers: _Tiers) -> None:
+    """the reopen would take the key back from the newer request: the index refuses it, named, and it stays closed."""
+    broker = _broker(tiers)
+    first = await broker.record(_knock(dedupe_key="pair"))
+    await broker.close(_CUSTOMER, first.request_id, _asker(), note="talked elsewhere")
+    second = await broker.record(_knock(dedupe_key="pair"))
+    with pytest.raises(RequestRefused) as refused:
+        await broker.reopen(_CUSTOMER, first.request_id, _peer())
+    assert refused.value.code == "duplicate_pending"
+    assert refused.value.existing_request_id == second.request_id
+    stored = await tiers.store.get(_CUSTOMER, first.request_id)
+    assert stored is not None and stored.is_closed
+
+
+async def test_v005_leaves_only_the_unclosed_key_index_and_reruns_as_a_no_op(
+    tiers: _Tiers, pg_schema: tuple[str, str]
+) -> None:
+    """v004's index is gone and v005's stands; running v005 again changes neither."""
+    url, schema = pg_schema
+    v005 = register_requests(MigrationRunner()).versions[5]
+    conn = await asyncpg.connect(url)
+    try:
+        await conn.execute(f'SET search_path TO "{schema}", public')
+        for _ in range(2):
+            await v005(AsyncpgStore(conn))  # type: ignore[arg-type]
+            names = await conn.fetch(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'conversation_requests'"
+                " AND indexname LIKE 'uq_conv_requests_%'",
+                schema,
+            )
+            assert [row["indexname"] for row in names] == ["uq_conv_requests_unclosed_dedupe"]
+    finally:
+        await conn.close()
+
+
+# ---------------------------------------------------------------------------------------------- a request lands whole
+
+
+async def test_a_refused_delivery_row_leaves_no_row_of_the_request(tiers: _Tiers) -> None:
+    """without ``conn`` the request and its delivery rows are one transaction: a delivery row the database refuses
+    (here a NUL character, which no text column takes) leaves no request row behind, so the same request can be
+    recorded again."""
+    memory = MemoryRequestStore()
+    request = await RequestBroker(store=memory, resolver=StaticAddressResolver(), verifier=SessionVerifier()).record(
+        _knock(to=[_PEER, _ALICE])
+    )
+    good, other = await memory.deliveries(_CUSTOMER, request.request_id)
+    with pytest.raises(asyncpg.PostgresError):
+        await tiers.store.insert(request, [good, replace(other, failure="refused\x00")])
+    assert await _rows(tiers.pool, "conversation_requests", request.request_id) == 0
+    assert await _rows(tiers.pool, "conversation_request_deliveries", request.request_id) == 0
+    assert await tiers.store.get(_CUSTOMER, request.request_id) is None
+    await tiers.store.insert(request, [good, other])
+    assert await _rows(tiers.pool, "conversation_request_deliveries", request.request_id) == 2
+
+
+# ---------------------------------------------------------------------------------------------- overdue, within
+
+
+class _Clock:
+    """a clock the test moves."""
+
+    def __init__(self) -> None:
+        self.now = datetime.now(UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+async def test_an_overdue_request_recorded_within_expires_within(tiers: _Tiers) -> None:
+    """recorded and answered past its time in one caller's transaction: the expiry is made on that transaction (the
+    store's pool cannot see the uncommitted row), refused ``not_pending``, and heard once the caller commits."""
+    heard = _Heard()
+    clock = _Clock()
+    broker = _broker(tiers, heard, clock=clock)
+    async with tiers.pool.acquire() as conn:
+        async with CallerTransaction(conn) as within:
+            request = await broker.record(_knock(expires_at=clock.now + timedelta(minutes=5)), within=within)
+            clock.now += timedelta(minutes=10)
+            with pytest.raises(RequestRefused) as refused:
+                await asyncio.wait_for(
+                    broker.answer(_CUSTOMER, request.request_id, _peer(), text="yes", within=within), 10
+                )
+            assert refused.value.code == "not_pending"
+            assert heard.events == []
+    assert heard.events == ["recorded", "expired"]
+    stored = await tiers.store.get(_CUSTOMER, request.request_id)
+    assert stored is not None and stored.status is RequestStatus.EXPIRED
+
+
+async def test_an_overdue_request_the_caller_holds_locked_expires_without_waiting(tiers: _Tiers) -> None:
+    """a committed request whose row the caller's transaction already wrote: the expiry takes no second connection,
+    so it never waits on the caller's own row lock."""
+    clock = _Clock()
+    broker = _broker(tiers, clock=clock)
+    request = await broker.record(_knock(expires_at=clock.now + timedelta(minutes=5)))
+    clock.now += timedelta(minutes=10)
+    async with tiers.pool.acquire() as conn:
+        async with CallerTransaction(conn) as within:
+            await conn.execute(
+                "UPDATE conversation_requests SET details = details WHERE customer_id = $1 AND request_id = $2",
+                _CUSTOMER,
+                request.request_id,
+            )
+            with pytest.raises(RequestRefused) as refused:
+                await asyncio.wait_for(
+                    broker.answer(_CUSTOMER, request.request_id, _peer(), text="yes", within=within), 10
+                )
+            assert refused.value.code == "not_pending"
+    stored = await tiers.store.get(_CUSTOMER, request.request_id)
+    assert stored is not None and stored.status is RequestStatus.EXPIRED
+
+
 # ---------------------------------------------------------------------------------------------- the index's plan
 
 #: requests seeded: past the size where the planner would rather scan than use an index
 _SEEDED = 6000
 
 
-async def test_uq_conv_requests_pending_dedupe(tiers: _Tiers) -> None:
-    """Flips if ``CollectionRequestStore.pending_with_key`` stops reading uq_conv_requests_pending_dedupe (it would
-    read every request of the tenant), or the index stops refusing a second pending request with one key."""
+async def test_uq_conv_requests_unclosed_dedupe(tiers: _Tiers) -> None:
+    """Flips if ``CollectionRequestStore.pending_with_key`` stops reading uq_conv_requests_unclosed_dedupe (it would
+    read every request of the tenant), or the index stops refusing a second pending, unclosed request with one key,
+    or starts refusing a closed one beside it."""
     keyed_customer = uuid7()
     async with tiers.pool.acquire() as conn:
         # three tenants; each pending row with a key of its own, every fifth row settled under the next row's key
@@ -548,8 +750,22 @@ async def test_uq_conv_requests_pending_dedupe(tiers: _Tiers) -> None:
         (sql, args), *rest = captured.asked
         assert not rest, captured.asked
         plan = await explain_statement(conn, sql, *args)
-        assert plan_uses_index(plan, "uq_conv_requests_pending_dedupe"), json.dumps(plan.plan)
-        with pytest.raises(asyncpg.UniqueViolationError, match="uq_conv_requests_pending_dedupe"):
+        assert plan_uses_index(plan, "uq_conv_requests_unclosed_dedupe"), json.dumps(plan.plan)
+        # a closed pending request with the key is outside the index, and the read still names the unclosed one
+        await conn.execute(
+            "INSERT INTO conversation_requests (customer_id, request_id, kind, status, asker, to_addresses,"
+            " recipients, policy, policy_args, allow_agent_approvers, never_skippable, answer_shape, payload,"
+            " held, auto_approved, on_timeout, date_created, date_updated, dedupe_key, closed_by, date_closed)"
+            " VALUES ($1, gen_random_uuid(), 'question', 'pending', 'agent:a', '[]', '[]', 'any', '{}', false,"
+            " false, '{\"type\": \"text\"}', '{}', false, false, 'expire', now(), now(), $2, 'agent:a', now())",
+            keyed_customer,
+            wanted["dedupe_key"],
+        )
+        assert (
+            await tiers.store.pending_with_key(keyed_customer, wanted["dedupe_key"], conn=conn)
+            == (wanted["request_id"])
+        )
+        with pytest.raises(asyncpg.UniqueViolationError, match="uq_conv_requests_unclosed_dedupe"):
             await conn.execute(
                 "INSERT INTO conversation_requests (customer_id, request_id, kind, status, asker, to_addresses,"
                 " recipients, policy, policy_args, allow_agent_approvers, never_skippable, answer_shape, payload,"

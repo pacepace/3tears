@@ -26,6 +26,7 @@ packages/agent/skills/src/threetears/agent/skills/tables.py:agent_skill_invocati
 packages/agent/skills/src/threetears/agent/skills/tables.py:agent_skills EVICTABLE
 packages/agent/tools/src/threetears/agent/tools/collections.py:context_items EVICTABLE
 packages/agent/tools/src/threetears/agent/tools/l1_cache.py:OBJECT_RESOLUTIONS_TABLE EVICTABLE
+packages/agent/tools/src/threetears/agent/tools/namespace_columns.py:namespaces PASSED_ON
 packages/agent/wake/src/threetears/agent/wake/tables.py:agent_wake_schedules EVICTABLE
 packages/agent/wake/src/threetears/agent/wake/tables.py:wake_fires EVICTABLE
 packages/agent/wake/src/threetears/agent/wake/tables.py:webhook_refusals EVICTABLE

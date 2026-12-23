@@ -10,13 +10,14 @@ The table is the one after the held contract step (v003): v001's ``idx_audit_eve
 ``idx_audit_events_customer_time`` are gone, v002's ``idx_audit_events_time_asc`` is retention's index. A consumer
 that has not applied v003 yet holds one index more than this.
 
+Each index is declared inside the ``Table``, with no notes of its own: its purpose, plan test and reason are its
+migration's (or the index ledger's), which the index walk applies to it by name, so they are written once.
+
 Nothing in 3tears caches an audit row in an L1, so the consumer whose one metadata also builds its L1 says what an L1
 table of it is (``l1_eviction``), as it does for every table of its own.
 """
 
 from __future__ import annotations
-
-from typing import Final
 
 from sqlalchemy import Column, DateTime, Index, MetaData, Table, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
@@ -26,11 +27,6 @@ from threetears.core.cache.l1_lru import L1_EVICTION_INFO
 from threetears.core.eviction import Declared
 
 __all__ = ["audit_events_table"]
-
-#: each index's reason, as the migrations that build them give it
-_REASON: Final = (
-    "audit_events carries four indexes: retention's prune, an erasure by actor, and two the hub's views read"
-)
 
 
 def audit_events_table(metadata: MetaData, *, l1_eviction: Declared) -> Table:
@@ -62,34 +58,10 @@ def audit_events_table(metadata: MetaData, *, l1_eviction: Declared) -> Table:
         Column("conversation_id", PgUUID(as_uuid=True)),
         Column("details", JSONB, nullable=False, server_default=text("'{}'")),
         Column("ip_address", Text),
+        # ascending in so many words: YugabyteDB hashes a column with no order declared, and the prune reads a range
+        Index("idx_audit_events_time_asc", text("timestamp ASC")),
+        Index("idx_audit_events_type", "event_type"),
+        Index("idx_audit_events_actor", "actor_user_id"),
         info={L1_EVICTION_INFO: l1_eviction},
-    )
-    # ascending in so many words: YugabyteDB hashes a column with no order declared, and the prune reads a range
-    Index(
-        "idx_audit_events_time_asc",
-        table.c.timestamp.asc(),
-        info={
-            "purpose": "packages/agent/audit/src/threetears/agent/audit/persist.py::prune_audit_events",
-            "plan_test": "packages/agent/audit/tests/integration/test_index_plans.py::test_audit_events_time",
-            "reason": _REASON,
-        },
-    )
-    Index(
-        "idx_audit_events_type",
-        table.c.event_type,
-        info={
-            "purpose": "src/aibots/hub/admin/audit.py::AuditEventCollection.page_events",
-            "plan_test": "tests/integration/test_index_plans_generated.py::test_idx_audit_events_type",
-            "reason": _REASON,
-        },
-    )
-    Index(
-        "idx_audit_events_actor",
-        table.c.actor_user_id,
-        info={
-            "purpose": "packages/agent/audit/src/threetears/agent/audit/persist.py::anonymize_audit_rows",
-            "plan_test": "packages/agent/audit/tests/integration/test_index_plans.py::test_audit_events_actor",
-            "reason": _REASON,
-        },
     )
     return table

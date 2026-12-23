@@ -28,7 +28,11 @@ def add_tool_columns(namespaces: Table) -> Table:
     """
     if "tool_eligible" in namespaces.columns:
         return namespaces
-    for column in (
+    # a Table("namespaces", ...) call, not append_column: the index walk reads an Index written inside one as that
+    # table's and applies v004's notes to it by name; extend_existing adds to the table register_acl_tables made
+    return Table(
+        "namespaces",
+        namespaces.metadata,
         Column("tool_eligible", Boolean(), nullable=False, server_default=text("true")),
         Column("skill_eligible", Boolean(), nullable=False, server_default=text("false")),
         Column("face_platform_tool", Boolean(), nullable=False, server_default=text("true")),
@@ -36,20 +40,9 @@ def add_tool_columns(namespaces: Table) -> Table:
         Column("face_mcp", Boolean(), nullable=False, server_default=text("false")),
         Column("face_rest", Boolean(), nullable=False, server_default=text("false")),
         Column("face_rest_declaration", JSONB()),
-    ):
-        namespaces.append_column(column)
-    Index(
-        "idx_namespaces_tool_flags",
-        namespaces.c.namespace_type,
-        postgresql_where=text("tool_eligible OR skill_eligible"),
-        # v004's notes: the walk judges this declaration as it judges the migration's
-        info={
-            "purpose": (
-                "packages/agent/acl/src/threetears/agent/acl/collections.py"
-                "::NamespaceCollection._list_tool_namespaces_filtered"
-            ),
-            "plan_test": "packages/agent/acl/tests/integration/test_index_plans.py::test_namespaces_tool_flags",
-            "reason": "the tool namespaces the default tool surface and the skills catalog list, by their flag",
-        },
+        Index("idx_namespaces_tool_flags", "namespace_type", postgresql_where=text("tool_eligible OR skill_eligible")),
+        schema=namespaces.schema,
+        # the access package's own info, its L1 eviction policy with it: the table stays what that package declared
+        info=namespaces.info,
+        extend_existing=True,
     )
-    return namespaces

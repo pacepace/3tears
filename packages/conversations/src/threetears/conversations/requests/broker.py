@@ -120,6 +120,24 @@ def _joined(within: CallerTransaction | None) -> dict[str, Any]:
     return {} if within is None else {"conn": within.conn}
 
 
+def _refused_duplicate(exc: DuplicatePendingError) -> RequestRefused:
+    """
+    ``duplicate_pending``, naming the pending request that holds the key when the store could read it back.
+
+    :param exc: the store's refusal
+    :ptype exc: DuplicatePendingError
+    :return: the refusal to raise
+    :rtype: RequestRefused
+    """
+    holder = exc.existing_request_id
+    message = (
+        f"request {holder} with the same dedupe key is still pending"
+        if holder is not None
+        else "a request with the same dedupe key was pending, and settled before it could be named; try again"
+    )
+    return RequestRefused("duplicate_pending", message, existing_request_id=holder)
+
+
 async def _once_committed(within: CallerTransaction | None, step: Callable[[], Awaitable[None]]) -> None:
     """
     run ``step`` now, or, inside a caller's transaction, once it has committed; never after a rollback.
@@ -377,11 +395,7 @@ class RequestBroker:
         try:
             await self._store.insert(request, deliveries, **_joined(within))
         except DuplicatePendingError as exc:
-            raise RequestRefused(
-                "duplicate_pending",
-                f"request {exc.existing_request_id} with the same dedupe key is still pending",
-                existing_request_id=exc.existing_request_id,
-            ) from exc
+            raise _refused_duplicate(exc) from exc
         except StaleRequestError as exc:
             raise RequestRefused("request_exists", f"request {request.request_id} is already recorded") from exc
 
@@ -615,9 +629,10 @@ class RequestBroker:
         take one answer, and settle the request if its policy says so.
 
         with ``within`` the request is read, answered and settled on the caller's transaction, and the audit and
-        listener events wait for its commit. a request found overdue is still expired on the store's own
-        connection (that stands whatever the caller does next), and a held call is refused: it runs once, and its
-        effects could not roll back with the caller.
+        listener events wait for its commit. a request found overdue is expired on the caller's transaction too
+        (it can be the caller's own uncommitted row), so the expiry stands only if the caller commits; one that
+        rolls back leaves it to :meth:`expire_due`. a held call is refused: it runs once, and its effects could not
+        roll back with the caller.
 
         give ``decisions`` (an approval's HITL decisions), ``value`` (a question's
         answer) or ``text`` (typed words, read as the shape needs). words that read
@@ -657,7 +672,7 @@ class RequestBroker:
         answerer = await self._verifier.verify(proof, request)
         now = self._clock()
         if request.is_open and request.expires_at is not None and request.expires_at <= now:
-            await self.expire(customer_id, request_id)
+            await self._expire(customer_id, request_id, within=within)
             raise RequestRefused("not_pending", "the request ran out of time")
         if request.kind is RequestKind.MESSAGE:
             raise RequestRefused("no_answer_expected", "a message takes no answer")
@@ -996,7 +1011,23 @@ class RequestBroker:
         :rtype: AnswerResult
         :raises RequestRefused: ``not_found``, or ``not_due`` before its time
         """
-        request = await self._require(customer_id, request_id)
+        return await self._expire(customer_id, request_id, within=None)
+
+    async def _expire(self, customer_id: UUID, request_id: UUID, *, within: CallerTransaction | None) -> AnswerResult:
+        """
+        :meth:`expire`, read and written on a caller's transaction when there is one.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :param within: the caller's transaction, or ``None`` for the store's own
+        :ptype within: CallerTransaction | None
+        :return: what the expiry did
+        :rtype: AnswerResult
+        :raises RequestRefused: ``not_found``, or ``not_due`` before its time
+        """
+        request = await self._require(customer_id, request_id, within=within)
         if not request.is_open:
             return AnswerResult(request=request, settled=True, resume=resume_value(request))
         if request.expires_at is None or request.expires_at > self._clock():
@@ -1006,7 +1037,7 @@ class RequestBroker:
             OnTimeout.EXPIRE: RequestStatus.EXPIRED,
             OnTimeout.APPROVE: RequestStatus.ANSWERED,
         }[request.on_timeout]
-        return await self._close(customer_id, request_id, status=status, message=_TIMEOUT_MESSAGE)
+        return await self._close(customer_id, request_id, status=status, message=_TIMEOUT_MESSAGE, within=within)
 
     async def expire_due(self, *, limit: int = 100) -> list[AnswerResult]:
         """
@@ -1029,9 +1060,12 @@ class RequestBroker:
         *,
         status: RequestStatus,
         message: str,
+        within: CallerTransaction | None = None,
     ) -> AnswerResult:
         """
         settle a pending request without an answer: withdrawn or timed out.
+
+        with ``within`` it is read and written on the caller's transaction, and announced once that commits.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
@@ -1041,17 +1075,19 @@ class RequestBroker:
         :ptype status: RequestStatus
         :param message: the reject message a paused approval resumes with
         :ptype message: str
+        :param within: the caller's transaction, or ``None`` for the store's own
+        :ptype within: CallerTransaction | None
         :return: the closed request and its resume value
         :rtype: AnswerResult
         :raises RequestRefused: ``not_pending`` when it was already settled by someone else's write
         :raises StaleRequestError: when every attempt lost its race
         """
         for _ in range(_SETTLE_ATTEMPTS):
-            request = await self._require(customer_id, request_id)
+            request = await self._require(customer_id, request_id, within=within)
             if not request.is_open:
                 raise RequestRefused("not_pending", f"the request is {request.status.value}")
             now = self._clock()
-            answers = _current(request, await self._store.answers(customer_id, request_id))
+            answers = _current(request, await self._store.answers(customer_id, request_id, **_joined(within)))
             outcome: dict[str, Any]
             if request.kind is RequestKind.APPROVAL:
                 outcome = {"decisions": [{"type": "reject", "message": message}] * request.action_count}
@@ -1062,12 +1098,18 @@ class RequestBroker:
                 request, status=status, outcome=outcome, settled_by=settled_by, date_settled=now, version=now
             )
             try:
-                stored = await self._store.replace(changed, expected=request.version)
+                stored = await self._store.replace(changed, expected=request.version, **_joined(within))
             except StaleRequestError:
                 log.info("a request changed while it closed; deciding again", extra={"request_id": str(request_id)})
                 continue
-            by = request.asker if status is RequestStatus.WITHDRAWN else None
-            await self._after_settled(stored, by=by, now=now)
+            closer = request.asker if status is RequestStatus.WITHDRAWN else None
+
+            async def announce(
+                stored: ConversationRequest = stored, now: datetime = now, by: Address | None = closer
+            ) -> None:
+                await self._after_settled(stored, by=by, now=now)
+
+            await _once_committed(within, announce)
             return AnswerResult(request=stored, settled=True, resume=resume_value(stored))
         raise StaleRequestError(f"request {request_id} kept changing while it closed")
 
@@ -1139,8 +1181,9 @@ class RequestBroker:
         :return: the request as it now stands (not settled)
         :rtype: AnswerResult
         :raises RequestRefused: ``not_found``, ``not_reopenable`` (an approval or a message), ``not_settled``
-            (pending and not closed: nothing to reopen), ``asker_cannot_answer``, ``not_an_addressee``, or the
-            verifier's ``answerer_unproved``
+            (pending and not closed: nothing to reopen), ``duplicate_pending`` (its ``dedupe_key`` is held by a
+            request recorded since it settled or closed, named in ``existing_request_id``), ``asker_cannot_answer``,
+            ``not_an_addressee``, or the verifier's ``answerer_unproved``
         :raises StaleRequestError: when every attempt lost its race
         """
         request = await self._require(customer_id, request_id)
@@ -1166,6 +1209,9 @@ class RequestBroker:
                 )
             try:
                 stored = await self._store.replace(changed, expected=request.version)
+            except DuplicatePendingError as exc:
+                # a DuplicatePendingError is a StaleRequestError, but no re-read frees the key: refuse, never retry
+                raise _refused_duplicate(exc) from exc
             except StaleRequestError:
                 log.info("a request changed while it reopened; deciding again", extra={"request_id": str(request_id)})
                 continue
@@ -1218,8 +1264,10 @@ class RequestBroker:
 
         closing is apart from settling: a settled request keeps its status and outcome,
         and is also closed. a pending request may be closed when no paused turn waits on
-        it (nothing to resume): it then takes no answer and never expires, until it is
-        reopened. a party closes it: the asker, an addressee, or one its ``closers`` name.
+        it (nothing to resume): it then takes no answer, never expires and holds no
+        ``dedupe_key``, until it is reopened (a reopen takes the key back, or is refused
+        ``duplicate_pending`` when a newer request holds it). a party closes it: the asker,
+        an addressee, or one its ``closers`` name.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
