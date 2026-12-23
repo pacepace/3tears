@@ -132,6 +132,24 @@ log: `braveapi (access denied)`; an entry with no reason names the engine alone.
 engines unresponsive, so this result set is narrower than the query: ..." instead of "searxng engines did not answer,
 ...". Hosts that match on the old wording must match on the new one; no code in this repo does.
 
+### tests: three tests that failed by host load wait for what they assert, or time what they bound
+
+**Fixed.** Nothing for a caller to change; each cause was the test's, proved before the fix.
+
+- core: `test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_read` read the copy's one ask after a
+  fixed 50 ms sleep, but the writer answers it only once its empty file is written and fsynced; at `-n 8` 75 of 400
+  runs read no answer yet, and stacks taken at a stall sat in `os.fsync` past 2 s. It now waits for the answer, then
+  for a few poll intervals in which a second ask would come. Every wait in `test_copy_follower_delta_files.py` is
+  bounded by one 60 s hang cap, `_HANG_SECONDS`, in place of 5 s caps an fsync on a shared disk outlasted.
+- core: `test_a_version_made_from_another_names_its_own_parts` asked `part_names` of a version it did not hold after a
+  newer one superseded it, racing the sweep the publish leaves on the store's thread (37 of 2,000 runs; with that
+  sweep settled first, 50 of 50). It holds the version with a lease, as `part_names` asks of its caller, and settles
+  the sweep before the asks, so the case is the same every run.
+- nats: `test_a_token_costs_within_twice_one_csprng_read` timed each side on the wall clock, one after the other; on a
+  host with every core busy a 9 ms run of tokens waited for a core in every run, and the ratio read 2.3-2.8x where the
+  thread's CPU read 1.31-1.42x. Both sides are now timed turn about on the thread's CPU clock
+  (`threetears.core.testing.calibrate.thread_cpu_seconds`), under the same 2x bound.
+
 ## v0.100.1 -- 2026-12-20
 
 ### core: a recreate's key work runs on a thread
