@@ -336,6 +336,11 @@ class ClusterBackup:
                     dump = await self._dump_database(
                         driver, admin_dsn, database, set_root=set_root, backup_id=backup_id
                     )
+                except EngineClosedError:
+                    # closed is not a sick database: the engine was closed under the run, and every remaining
+                    # database would fail the same way, each logged as FAILED to dump. The close is the run's
+                    # one error, raised once, as get_manifest raises it
+                    raise
                 except Exception as exc:  # prawduct:allow prawduct/broad-except -- see below
                     # Deliberately broad, and deliberately NOT BaseException: the dump
                     # tool fails in as many ways as the databases it reads (a catalog

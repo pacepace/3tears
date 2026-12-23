@@ -19,6 +19,8 @@ drops into any 3tears app.
   `apply_retention` and only those are judged: any other backup holds no slot
   and is never pruned, so failed nights cannot push restorable backups out.
   Deleting a failed backup is then your own `delete_backup` / `delete_set`.
+  An `eligible=` that matches none of the listed backups (keys in the wrong
+  form) logs a WARNING with both counts and a sample key of each.
 - **Restore-verified.** Backups are proven by restoring into a throwaway
   temporary database, with an optional hook to spin a stack against it.
 

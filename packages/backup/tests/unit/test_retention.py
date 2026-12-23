@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -181,6 +182,46 @@ def test_an_eligible_key_naming_no_record_is_ignored() -> None:
     assert _keys(decision.keep) == {"2026-07-08"}
     assert _keys(decision.delete) == {"2026-07-07"}
     assert decision.not_judged == ()
+
+
+def _no_match_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and r.getMessage().startswith("retention eligible matched no listed backup")
+    ]
+
+
+def test_an_eligible_matching_no_listed_backup_warns_with_counts_and_samples(caplog: pytest.LogCaptureFixture) -> None:
+    # run ids handed where object keys are wanted: every night judges nothing, so the first one says so
+    records = [_rec("2026-07-07"), _rec("2026-07-08")]
+    eligible = ["019470a8-b5c3-7def-8123-456789abcdef", "019470a8-b5c3-7def-8123-456789abcdf0"]
+    with caplog.at_level(logging.INFO, logger="threetears.backup.retention"):
+        decision = GfsRetention(daily=1, weekly=1, monthly=1).select(records, eligible=eligible)
+
+    assert decision.keep == () and decision.delete == ()
+    [warning] = _no_match_warnings(caplog)
+    assert warning.extra_data == {  # type: ignore[attr-defined]
+        "listed": 2,
+        "eligible": 2,
+        "sample_listed_key": "2026-07-08",
+        "sample_eligible_key": "019470a8-b5c3-7def-8123-456789abcdef",
+    }
+
+
+@pytest.mark.parametrize(
+    "eligible",
+    [["2026-07-08", "2026-06-01-already-gone"], []],
+    ids=["one-key-matches", "empty-judges-nothing-by-design"],
+)
+def test_an_eligible_matching_a_listed_backup_does_not_warn(
+    caplog: pytest.LogCaptureFixture, eligible: list[str]
+) -> None:
+    records = [_rec("2026-07-07"), _rec("2026-07-08")]
+    with caplog.at_level(logging.INFO, logger="threetears.backup.retention"):
+        GfsRetention(daily=1, weekly=1, monthly=1).select(records, eligible=eligible)
+
+    assert _no_match_warnings(caplog) == []
 
 
 def test_empty_eligible_judges_nothing_and_deletes_nothing() -> None:

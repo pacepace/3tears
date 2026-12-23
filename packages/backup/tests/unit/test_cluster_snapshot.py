@@ -34,6 +34,7 @@ from threetears.backup import drivers as drivers_module
 from threetears.backup.cluster import ClusterBackup
 from threetears.backup.config import BackupConfig
 from threetears.backup.manifest import BackupManifest
+from threetears.backup.store import EngineClosedError
 from threetears.object_store.filesystem import FilesystemObjectStore
 
 _PG_VERSION = "PostgreSQL 16.3 on aarch64-apple-darwin, compiled by clang"
@@ -489,6 +490,40 @@ class TestADatabaseIsLeftOutOnlyByName:
             await _backup_with(tmp_path, ["app"], excluded_databases=("absent",))
 
         assert not [r for r in caplog.records if "excluded databases" in r.getMessage()]
+
+
+class TestACloseUnderTheRunIsReportedOnce:
+    """an engine closed while its set is being taken raises its close once, never as each remaining database's dump
+    failure: the databases are not sick, the engine is closed."""
+
+    async def test_the_close_propagates_and_no_database_is_recorded_failed(
+        self, tmp_path: Any, dump_argv: list[list[str]], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        connection = _SeveralDatabases(["app", "second", "third"])
+        settings = BackupConfig(
+            passphrase=SecretStr("test-passphrase-not-a-real-one"), prefix="utest", encryption_work_factor=2**4
+        )
+        backup: ClusterBackup
+
+        async def connect(dsn: str) -> _RecordingConnection:
+            if dsn.endswith("/second"):
+                # the caller closes the engine once the first database is dumped, as a shutdown would
+                await backup.aclose()
+            return connection
+
+        backup = ClusterBackup(settings, FilesystemObjectStore(str(tmp_path)), connect)
+        with caplog.at_level(logging.INFO, logger="threetears.backup.cluster"):
+            with pytest.raises(EngineClosedError, match="ClusterBackup is closed"):
+                await backup.create_backup("postgresql://u@h/app")
+
+        dumped = [
+            vars(r)["extra_data"]["database"]
+            for r in caplog.records
+            if r.getMessage() == "cluster backup: database dumped"
+        ]
+        assert dumped == ["app"], "the close must land mid-run, after a database was dumped"
+        assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+        assert not [r for r in caplog.records if "FAILED to dump" in r.getMessage()]
 
 
 class TestTheClusterGlobalsDumpUsesTheAdminDatabase:
