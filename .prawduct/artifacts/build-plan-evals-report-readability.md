@@ -17,8 +17,9 @@ the approvals are in Discodon's `.prawduct/owner-rulings.md`, 2026-12-23; this b
 - Three chart panels were laid out in room for four. A row of panels fills its width.
 - Headings looked squeezed: the stack named a condensed face nothing ships and then Arial Narrow. Headings use the body's faces.
 - "In its favour" did not say what "it" is. The entries sit under a heading that names the subject.
-- A reader who is not on the team asked "what's an arrival". Each aspect says, in one short line saved with its eval, what it tests, with how many checks a
-  trial has to meet.
+- A reader who is not on the team asked "what's an arrival". Each aspect says in one short line what it tests, with how many checks a trial has to meet.
+  The owner: "this needs to be automatic, so tomorrow when we do a classifier test for whether a dungeon master should respond, the tests are populated int
+  he report without you or me doing it manually".
 
 Out of scope: a rewrite of any stored report, a paid write, the editor's rules and the headline rule (#1675), a merge (the owner's to approve).
 
@@ -36,9 +37,11 @@ Decided while planning, each the durable choice:
 
 - The heading and the two titles are code's, read off the comparison, so a stored report gets them without being written again. The slot keys do not move.
 - A page with neither a for nor an against entry has no heading: "What is tangled" is no answer to "what would change".
-- The reader line is presentation, as `goal_check_names` is: in `TEMPLATE_PRESENTATION_FIELDS`, in no digest, filled by the seed on a stored template that
-  lacks it, so a finished campaign's page can say it and no run is parted from another.
-- An aspect with no line saved is left out of the block, never guessed at; no line at all, no block.
+- The line is the report writer's, written from the eval's own definition, never a field somebody fills: a field would be empty on exactly the eval made
+  tomorrow. The snapshot carries each aspect's definition (its template's intent and description), so the writer reads it and the editor holds the line to it.
+- A report that lacks a line for an aspect it compares is refused by the page's own check, as any missing part is, so it cannot be left out in silence.
+- What a stored report never had, its page leaves out: no line is guessed for it.
+- The count of checks is code's, off the aspect's pass rule, whatever the eval's kind; an aspect with no countable rule states none.
 
 ## Chunks
 
@@ -52,13 +55,14 @@ Review: one cumulative over both (`cumulative-final`).
 
 Done when: a page of each shape is drawn and looked at, wide and at a phone's width, and each new test fails under the mutation it names.
 
-### Chunk 02: What each aspect tests
+### Chunk 02: What each aspect tests, for any eval
 
-- `EvalTemplate.tests_line`, a durable minor; the seed's fill; the bundle, the report input's `Aspect`, `DocPage`; the block under the headline.
-- The check count is code's, read off the aspect's pass rule.
+- The report input's `Aspect` carries the definition its template states; the analyst's tools show it.
+- `ReportDoc.tests`, one line per compared aspect; the page's check; the block under the headline in every form of the page.
+- The writer's and the editor's instructions (`analyst/skill`), with a `PROMOTIONS.toml` entry. Merge order with #1675 is agreed with that session first.
 
-Done when: a template with the line and one without it digest alike, a stored template is filled once and never overwritten, and a campaign of two aspects
-with one line saved prints that one alone.
+Done when: a persona campaign and a classifier campaign, neither with anything written for it by hand, each ask the writer for a line per aspect from its own
+definition; a draft lacking one is refused naming the aspect; and a document stored before the field still draws.
 
 ## Status
 
