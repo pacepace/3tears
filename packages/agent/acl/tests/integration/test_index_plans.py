@@ -172,6 +172,13 @@ async def test_members_reverse(conn: asyncpg.Connection) -> None:
     await conn.execute("ANALYZE group_members")
     plan = await _planned(conn, acl.GroupMemberCollection, lambda members: members.load_for_user(uuid.uuid4()))
     assert plan_uses_index(plan, "idx_group_members_reverse"), plan.plan
+    # a member's live membership in one group reads the member's rows through the same index, never the group's
+    found = await _planned(
+        conn,
+        acl.GroupMemberCollection,
+        lambda members: members.find_live_membership(groups[0], "user", uuid.uuid4()),
+    )
+    assert plan_uses_index(found, "idx_group_members_reverse"), found.plan
 
 
 async def test_assignments_group_scope(conn: asyncpg.Connection) -> None:

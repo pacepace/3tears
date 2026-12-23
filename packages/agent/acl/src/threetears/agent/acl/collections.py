@@ -1133,6 +1133,48 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
             result = sum(counted.values())
         return result
 
+    async def find_live_membership(
+        self,
+        group_id: UUID,
+        member_type: str,
+        member_id: UUID,
+    ) -> GroupMemberEntity | None:
+        """the oldest live membership of ``member_id`` (a ``member_type`` member) in ``group_id``; ``None`` when none.
+
+        ``group_members`` holds no unique key over ``(group, member)``, so a caller adding a membership idempotently
+        (unless one is live) needs the live row it would otherwise duplicate, and the same one every time where two
+        were added: the oldest by ``date_added``, its ``id`` breaking a tie. The member's live memberships are read
+        through ``idx_group_members_reverse`` (member_type, member_id) a page at a time, as the loaders read them, and
+        this group's kept: never the group's whole membership. The one found is fetched through the collection, so the
+        tiers answer it.
+
+        :param group_id: the group
+        :ptype group_id: UUID
+        :param member_type: ``user``, ``agent`` or ``group``
+        :ptype member_type: str
+        :param member_id: the member
+        :ptype member_id: UUID
+        :return: the membership, or ``None`` when the member holds no live one in the group (or there is no L3 pool)
+        :rtype: GroupMemberEntity | None
+        """
+        result: GroupMemberEntity | None = None
+        if self.l3_pool is not None:
+            rows = await keyset_rows(
+                self.l3_pool,
+                "group_members",
+                columns=("group_id", "member_id", "id", "date_added"),
+                by={"member_type": member_type, "member_id": member_id},
+                order=(Sort("member_id", "uuid"), Sort("group_id", "uuid"), Sort("id", "uuid")),
+                page=RAIL_PAGE,
+            )
+            # the member's live memberships, every group's: this group's are kept here, the read bounded by one
+            # member's memberships as the loaders' is
+            here = [row for row in rows if _coerce_uuid(row["group_id"]) == group_id]
+            if here:
+                oldest = min(here, key=lambda row: (row["date_added"], _coerce_uuid(row["id"])))
+                result = await self.get((group_id, _coerce_uuid(oldest["id"])))
+        return result
+
     async def find_by_group_and_id(
         self,
         group_id: UUID,
