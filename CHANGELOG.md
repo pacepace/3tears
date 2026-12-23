@@ -4511,6 +4511,41 @@ for a `mode_env_var=` or `*_env_var=` argument passing an old name. What each se
   lines 120 and 123 and the assertions that read them (`tests/unit/test_dev_outbound_proxy.py:268`,
   `tests/unit/test_dev_stack_services.py:105`).
 
+### tests: four tests that failed by host load wait for what they assert, or time what they bound
+
+**Fixed.** Nothing for a caller to change; each cause was the test's, proved before the fix.
+
+- core: `test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_read` read the copy's one ask after a
+  fixed 50 ms sleep, but the writer answers it only once its empty file is written and fsynced; at `-n 8` 75 of 400
+  runs read no answer yet, and stacks taken at a stall sat in `os.fsync` past 2 s. It now waits for the answer, then
+  for a few poll intervals in which a second ask would come. In `test_copy_follower_delta_files.py` one 60 s hang
+  cap, `_HANG_SECONDS`, bounds every `_until` condition (in place of 5 s caps an fsync on a shared disk outlasted),
+  every `folds.wait()`, which had no cap, and `_until_current`, which a count of 40 passes bounded.
+- core: `test_a_version_made_from_another_names_its_own_parts` asked `part_names` of a version it did not hold after a
+  newer one superseded it, racing the sweep the publish leaves on the store's thread (37 of 2,000 runs; with that
+  sweep settled first, 50 of 50). It holds the version with a lease, as `part_names` asks of its caller, and settles
+  the sweep before the asks, so the case is the same every run.
+- nats: `test_a_token_costs_within_twice_one_csprng_read` timed each side on the wall clock, one after the other; on a
+  host with every core busy a 9 ms run of tokens waited for a core in every run, and the ratio read 2.3-2.8x where the
+  thread's CPU read 1.31-1.42x. Both sides are now timed turn about on the thread's CPU clock
+  (`threetears.core.testing.calibrate.thread_cpu_seconds`), under the same 2x bound.
+- core: `test_a_duration_the_host_was_busy_for_every_time_could_not_measure` scripted a host 50 ms late with one tick
+  spanning the measured block, so the block's own wall time rode on the lateness: beside 24 CPU burners its first
+  attempt read 50.1-50.7 ms in 22 of 2,000 runs, missing the message's `50.0 ms`. The scripted host in
+  `test_loop_lateness.py` now ticks end to end across the block, each tick exactly as late as the script says, for
+  every test that scripts it.
+- core: the tests in `test_loop_lateness.py` whose host is scripted still read the process's real major page faults,
+  so a real fault during a scripted block marked the window untrusted. The scripted host now has its own fault
+  reading, scripted like its ticks (`_ScriptedHost.disk_waits`, none unless a test scripts faults), and the `scripted`
+  fixture puts it where `trusted` and `quietly` read faults on a call that names no `disk_waits=`:
+  `resource.getrusage`. The tests that script windows directly get no faults the same way (`unfaulted`). With the
+  real reading made to report 5 faults a read, every scripted-host test passes, and fails with that patch taken out;
+  the tests that time the real host keep the real reading.
+- core: `test_plans_and_calibrate.py`'s two quiet-host tests of `best_seconds_interleaved` read the real page faults
+  the same way (both failed with the real reading made to report 5 faults a read). One fixture, `quiet_host`, now
+  scripts the host's idle loop and its page faults together, for those two and the disk-wait test that already
+  scripted its faults; the two tests beside a real `HostTicker` keep the real reading.
+
 ## v0.100.1 -- 2026-12-20
 
 ### core: a recreate's key work runs on a thread
