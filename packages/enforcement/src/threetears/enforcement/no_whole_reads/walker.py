@@ -563,6 +563,30 @@ _HEAD_RELATION: Final[re.Pattern[str]] = re.compile(
 #: a partial index's predicate that one column is not NULL: a pin of that column to a value holds it
 _NOT_NULL_PREDICATE: Final[re.Pattern[str]] = re.compile(r'\s*("?\w+"?)\s+IS\s+NOT\s+NULL\s*', re.IGNORECASE)
 
+#: a stamped table's live guard as a partial index's predicate states it: every keyed read of the table adds it
+_LIVE_GUARD_TERM: Final[re.Pattern[str]] = re.compile(r'\s*NOT\s+"?gone"?\s*', re.IGNORECASE)
+
+
+def _partial_key_column(where: str, *, stamped: bool) -> str | None:
+    """the column a partial unique index's predicate says is not NULL, when that is all it says.
+
+    A stamped table's index may also say ``NOT gone`` (``customer_id IS NOT NULL AND NOT gone``): every keyed read of
+    a stamped table adds that guard itself, so the index is still a key of every row such a read can see.
+
+    :param where: the index's predicate
+    :ptype where: str
+    :param stamped: whether its table is stamped
+    :ptype stamped: bool
+    :return: the column, lower-cased and unquoted, or None
+    :rtype: str | None
+    """
+    terms = [term.strip().strip("()") for term in re.split(r"\bAND\b", where.strip().strip("()"), flags=re.IGNORECASE)]
+    if stamped:
+        terms = [term for term in terms if _LIVE_GUARD_TERM.fullmatch(term) is None]
+    held = _NOT_NULL_PREDICATE.fullmatch(terms[0]) if len(terms) == 1 else None
+    return None if held is None else held.group(1).strip('"').lower()
+
+
 #: helpers that read a whole table whatever they are passed
 _ALWAYS_WHOLE_CALLS: Final[frozenset[str]] = frozenset({"copy_table"})
 
@@ -5490,10 +5514,7 @@ class _ModuleWalk(ast.NodeVisitor):
         partial_keys = [
             index.columns
             for index in declared.indexes.values()
-            if index.unique
-            and index.partial
-            and (held := _NOT_NULL_PREDICATE.fullmatch(index.where.strip().strip("()"))) is not None
-            and held.group(1).strip('"').lower() in valued
+            if index.unique and index.partial and _partial_key_column(index.where, stamped=declared.stamped) in valued
         ]
         declared_keys = [*declared.primary_keys, *declared.unique_keys, *partial_keys]
         if any(stepped.covers(key) for key in declared_keys):

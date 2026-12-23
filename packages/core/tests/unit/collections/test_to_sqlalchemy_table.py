@@ -56,6 +56,7 @@ from threetears.core.collections.schema_backed import (
     TSVECTOR_TYPE,
     UUID_TYPE,
     VECTOR_TYPE,
+    CheckDef,
     Column,
     ForeignKey,
     Index,
@@ -1022,3 +1023,66 @@ def test_parity_helper_reads_a_textual_desc_reference_as_descending() -> None:
         info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     assert_tables_equivalent(reference, _desc_schema().to_sqlalchemy_table(sa.MetaData()))
+
+
+def test_to_sqla_max_length_emits_varchar() -> None:
+    """a string column with ``max_length`` is ``VARCHAR(n)`` in the DDL; one without stays ``TEXT``."""
+    schema = TableSchema(
+        name="t",
+        primary_key="a",
+        columns=[Column("a", UUID_TYPE), Column("status", STRING_TYPE, max_length=20), Column("note", STRING_TYPE)],
+        l1_eviction=TEST_L1_TABLE,
+    )
+    table = schema.to_sqlalchemy_table(sa.MetaData())
+    ddl = str(CreateTable(table).compile(dialect=pg_dialect()))
+    assert "status VARCHAR(20) NOT NULL" in ddl
+    assert "note TEXT NOT NULL" in ddl
+
+
+@pytest.mark.parametrize(
+    ("column", "message"),
+    [
+        (lambda: Column("n", INT_TYPE, max_length=5), "max_length only valid with column_type=STRING_TYPE"),
+        (lambda: Column("s", STRING_TYPE, max_length=0), "max_length must be positive"),
+    ],
+)
+def test_max_length_is_refused_where_it_cannot_hold(column: Any, message: str) -> None:
+    """``max_length`` belongs to a string column, and is a positive length."""
+    with pytest.raises(ValueError, match=message):
+        column()
+
+
+def test_to_sqla_check_emits_a_named_check_constraint() -> None:
+    """``checks=`` emits each as a named ``CHECK`` in the table's DDL, its expression verbatim."""
+    schema = TableSchema(
+        name="t",
+        primary_key="a",
+        columns=[Column("a", UUID_TYPE), Column("x", UUID_TYPE, nullable=True), Column("y", UUID_TYPE, nullable=True)],
+        checks=(CheckDef("t_pair_set_together", "(x IS NULL) = (y IS NULL)"),),
+        l1_eviction=TEST_L1_TABLE,
+    )
+    table = schema.to_sqlalchemy_table(sa.MetaData())
+    checks = {c.name: str(c.sqltext) for c in table.constraints if isinstance(c, sa.CheckConstraint)}
+    assert checks == {"t_pair_set_together": "(x IS NULL) = (y IS NULL)"}
+    [create, *_] = schema.create_statements(yugabyte=False)
+    assert "CONSTRAINT t_pair_set_together CHECK ((x IS NULL) = (y IS NULL))" in create
+
+
+def test_check_def_refuses_an_empty_name_or_expression() -> None:
+    """a check is named, and says something."""
+    with pytest.raises(ValueError, match="name must be non-empty"):
+        CheckDef("", "x IS NULL")
+    with pytest.raises(ValueError, match="expression must be non-empty"):
+        CheckDef("t_x", "  ")
+
+
+def test_check_names_are_one_per_table() -> None:
+    """two checks of one name on one table are refused at declaration, as two indexes of one name are."""
+    with pytest.raises(ValueError, match="duplicate check names"):
+        TableSchema(
+            name="t",
+            primary_key="a",
+            columns=[Column("a", UUID_TYPE)],
+            checks=(CheckDef("t_c", "true"), CheckDef("t_c", "false")),
+            l1_eviction=TEST_L1_TABLE,
+        )
