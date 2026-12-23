@@ -27,12 +27,16 @@ develop, and have metallm register the tables from it. A drift-guard filter in m
 ## Chunks
 1. `threetears.core.testing.catalog_parity`: build the migrations in one schema, emit factories into another,
    compare columns, constraints and named indexes. Skills and wake parity tests rewritten onto it.
-2. acl: `namespaces_table`, `groups_table`, `group_members_table`, `roles_table`, `role_assignments_table`,
-   `register_acl_tables(metadata)`; parity test.
-3. conversations `conversations_table`; langgraph `checkpoints_table`, `checkpoint_writes_table`; audit
-   `audit_events_table`; core `tenant_moves_table`; parity tests.
-   Built instead of core `tenant_moves_table`: `TENANT_MOVES_SCHEMA.to_sqlalchemy_table`, which already says the whole
-   table (no length, CHECK or array a `TableSchema` cannot say), held to the table agent-acl's v007 creates by
+2. acl: `register_acl_tables(metadata)`, the five access tables (`namespaces`, `groups`, `group_members`, `roles`,
+   `role_assignments`); the per-table factories are private to it. agent-tools: `add_tool_columns(namespaces)`, the
+   columns and index its platform migrations add to `namespaces`. Parity tests for both.
+3. langgraph `register_checkpoint_tables(metadata, l1_eviction=)` (`checkpoints`, `checkpoint_writes`; per-table
+   factories private); audit `audit_events_table(metadata, l1_eviction=)`; parity tests.
+   `folders` and `conversations` need no factory: `FolderCollection.schema` and `ConversationsCollection.schema`
+   say the whole table (`Column(max_length=)`, `TableSchema(checks=)`), so `to_sqlalchemy_table` is the
+   declaration, held to the migrations by conversations' parity test.
+   `threetears_tenant_moves` needs none either: `TENANT_MOVES_SCHEMA.to_sqlalchemy_table`, which already says the
+   whole table (no length, CHECK or array a `TableSchema` cannot say), held to the table agent-acl's v007 creates by
    `test_the_moves_table_declaration_builds_what_v007_builds` in agent-acl's parity test, on Postgres and YugabyteDB.
 4. CHANGELOG under Unreleased.
 

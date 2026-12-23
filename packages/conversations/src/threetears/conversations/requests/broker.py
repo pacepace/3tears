@@ -1182,7 +1182,7 @@ class RequestBroker:
         :rtype: AnswerResult
         :raises RequestRefused: ``not_found``, ``not_reopenable`` (an approval or a message), ``not_settled``
             (pending and not closed: nothing to reopen), ``duplicate_pending`` (its ``dedupe_key`` is held by a
-            request pending since it settled, named in ``existing_request_id``), ``asker_cannot_answer``,
+            request recorded since it settled or closed, named in ``existing_request_id``), ``asker_cannot_answer``,
             ``not_an_addressee``, or the verifier's ``answerer_unproved``
         :raises StaleRequestError: when every attempt lost its race
         """
@@ -1264,8 +1264,10 @@ class RequestBroker:
 
         closing is apart from settling: a settled request keeps its status and outcome,
         and is also closed. a pending request may be closed when no paused turn waits on
-        it (nothing to resume): it then takes no answer and never expires, until it is
-        reopened. a party closes it: the asker, an addressee, or one its ``closers`` name.
+        it (nothing to resume): it then takes no answer, never expires and holds no
+        ``dedupe_key``, until it is reopened (a reopen takes the key back, or is refused
+        ``duplicate_pending`` when a newer request holds it). a party closes it: the asker,
+        an addressee, or one its ``closers`` name.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID

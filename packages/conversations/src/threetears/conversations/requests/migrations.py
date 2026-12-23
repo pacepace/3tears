@@ -29,6 +29,14 @@ version history:
   with one key are pending in a tenant at once, however close the two inserts.
   a request that settles, expires or is withdrawn leaves the index and frees
   the key. additive: a column and an index, both ``IF NOT EXISTS``.
+- v005 -- a closed request frees its key too. a close leaves the request
+  ``pending`` (it never expires, and nobody answers it), so v004's index kept
+  its key held for good. ``uq_conv_requests_unclosed_dedupe`` is v004's index
+  with ``closed_by IS NULL`` added to its predicate; it is built first and
+  v004's dropped after, so one pending request per key is refused at every
+  moment of the run. its rows are a subset of v004's, so building it can find
+  no duplicate v004 let in. both statements are guarded (``IF NOT EXISTS``,
+  ``IF EXISTS``), so a second runner, or a rerun, changes nothing.
 
 Forward-only: 3tears migrations do not declare downgrades.
 """
@@ -224,6 +232,33 @@ async def _add_pending_dedupe(store: DataStore) -> None:
     log.info("conversation_requests v004: complete")
 
 
+_UNCLOSED_DEDUPE_SQL: tuple[str, ...] = (
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.pending_with_key\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_within.py::test_uq_conv_requests_unclosed_dedupe\n"
+    "-- reason: one request per dedupe key is pending and unclosed in a tenant at once: the database refuses the "
+    "second, however close the two writes, and the one holding the key is read back through it to be named\n"
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_conv_requests_unclosed_dedupe "
+    "ON conversation_requests (customer_id, dedupe_key) "
+    "WHERE status = 'pending' AND dedupe_key IS NOT NULL AND closed_by IS NULL",
+    "DROP INDEX IF EXISTS uq_conv_requests_pending_dedupe",
+)
+
+
+async def _free_the_key_on_close(store: DataStore) -> None:
+    """
+    build the pending-key index without closed requests, then drop v004's (v005).
+
+    :param store: DataStore bound to the target schema via search_path
+    :ptype store: DataStore
+    :return: nothing
+    :rtype: None
+    """
+    log.info("conversation_requests v005: a closed request frees its dedupe key")
+    for sql in _UNCLOSED_DEDUPE_SQL:
+        await store.execute(sql)
+    log.info("conversation_requests v005: complete")
+
+
 async def _create_conversation_request_tables(store: DataStore) -> None:
     """
     create the three request tables and their indexes.
@@ -259,5 +294,6 @@ def register_requests(runner: MigrationRunner, *, scope: MigrationScope = Migrat
     pkg.version(2)(_add_request_life)
     pkg.version(3)(_add_listing_indexes)
     pkg.version(4)(_add_pending_dedupe)
+    pkg.version(5)(_free_the_key_on_close)
     runner.register(pkg)
     return pkg

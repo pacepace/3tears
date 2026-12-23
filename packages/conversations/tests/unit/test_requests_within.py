@@ -333,3 +333,50 @@ class TestDuplicatePendingWording:
             await _broker(_HolderSettledStore()).record(_question(dedupe_key="k"))
         assert refused.value.code == "duplicate_pending" and refused.value.existing_request_id is None
         assert "None" not in str(refused.value) and "settled before it could be named" in str(refused.value)
+
+
+def _asker_proof() -> Answerer:
+    return Answerer(address=_AGENT, proved_by="session")
+
+
+class TestDedupeKeyOnClose:
+    """a closed request stays pending but is done with: it holds no key, and reopening it takes the key back."""
+
+    @pytest.mark.asyncio
+    async def test_closing_a_keyed_request_frees_its_key(self) -> None:
+        store = MemoryRequestStore()
+        broker = _broker(store)
+        first = await broker.record(_question(dedupe_key="knock:a:b"))
+        closed = await broker.close(_CUSTOMER, first.request_id, _asker_proof(), note="talked elsewhere")
+        assert closed.status is RequestStatus.PENDING and closed.is_closed
+        second = await broker.record(_question(dedupe_key="knock:a:b"))
+        assert second.status is RequestStatus.PENDING and second.request_id != first.request_id
+        # the closed one's own writes take no key, so the newer holder refuses none of them
+        changed = await broker.update_details(_CUSTOMER, first.request_id, {"note": "x"}, by=_AGENT)
+        assert changed.is_closed and changed.details == {"note": "x"}
+        await broker.close(_CUSTOMER, first.request_id, _asker_proof(), note="and again")
+
+    @pytest.mark.asyncio
+    async def test_reopening_a_closed_request_whose_key_a_newer_one_holds_is_refused(self) -> None:
+        store = MemoryRequestStore()
+        broker = _broker(store)
+        first = await broker.record(_question(dedupe_key="knock:a:b"))
+        await broker.close(_CUSTOMER, first.request_id, _asker_proof(), note="talked elsewhere")
+        second = await broker.record(_question(dedupe_key="knock:a:b"))
+        with pytest.raises(RequestRefused) as refused:
+            await broker.reopen(_CUSTOMER, first.request_id, _peer_proof())
+        assert refused.value.code == "duplicate_pending"
+        assert refused.value.existing_request_id == second.request_id
+        stored = await store.get(_CUSTOMER, first.request_id)
+        assert stored is not None and stored.is_closed
+
+    @pytest.mark.asyncio
+    async def test_reopening_a_closed_request_takes_the_key_back(self) -> None:
+        broker = _broker(MemoryRequestStore())
+        first = await broker.record(_question(dedupe_key="knock:a:b"))
+        await broker.close(_CUSTOMER, first.request_id, _asker_proof(), note="talked elsewhere")
+        reopened = await broker.reopen(_CUSTOMER, first.request_id, _peer_proof())
+        assert not reopened.request.is_closed
+        with pytest.raises(RequestRefused) as refused:
+            await broker.record(_question(dedupe_key="knock:a:b"))
+        assert refused.value.existing_request_id == first.request_id

@@ -16,9 +16,9 @@ transaction (``within``); without one the call is made exactly as before, with n
 written before the parameter existed keeps working for every caller that does not ask for one. a store that
 cannot join a transaction refuses a ``conn`` rather than ignoring it.
 
-**one pending request per key.** a write that would leave a request with a ``dedupe_key`` pending while another
-request with the same key is pending in the tenant is refused with :class:`DuplicatePendingError`: recording one, and
-moving a settled one back to pending (a reopen) alike.
+**one pending request per key.** a write that would leave a request with a ``dedupe_key`` pending and unclosed while
+another request with the same key is pending and unclosed in the tenant is refused with :class:`DuplicatePendingError`:
+recording one, and reopening a settled or closed one, alike. a closed request stays pending but holds no key.
 
 two stores implement it:
 
@@ -444,7 +444,7 @@ class MemoryRequestStore:
 
     def _refuse_a_held_key(self, request: ConversationRequest) -> None:
         """
-        refuse writing ``request`` pending while another request pending in its tenant holds its ``dedupe_key``.
+        refuse writing ``request`` pending and unclosed while another such request in its tenant holds its ``dedupe_key``.
 
         called under the lock by every write of a whole request, so the rule holds whichever write would break it,
         as the database's partial unique index holds it for the production tier.
@@ -455,7 +455,7 @@ class MemoryRequestStore:
         :rtype: None
         :raises DuplicatePendingError: naming the pending request that holds the key
         """
-        if request.dedupe_key is None or request.status is not RequestStatus.PENDING:
+        if request.dedupe_key is None or request.status is not RequestStatus.PENDING or request.is_closed:
             return
         for (customer, request_id), held in self._requests.items():
             if (
@@ -463,6 +463,7 @@ class MemoryRequestStore:
                 and request_id != request.request_id
                 and held.dedupe_key == request.dedupe_key
                 and held.status is RequestStatus.PENDING
+                and not held.is_closed
             ):
                 raise duplicate_pending(request.dedupe_key, held.request_id)
 

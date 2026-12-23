@@ -45,7 +45,7 @@ class TestRequestTablesMigration:
         assert agent.depends_on == ()
         platform = register_requests(MigrationRunner(), scope=MigrationScope.PLATFORM)
         assert platform.scope is MigrationScope.PLATFORM
-        assert set(platform.versions) == {1, 2, 3, 4}
+        assert set(platform.versions) == {1, 2, 3, 4, 5}
 
     @pytest.mark.asyncio
     async def test_v002_adds_the_life_columns_idempotently(self) -> None:
@@ -84,6 +84,18 @@ class TestRequestTablesMigration:
         assert index.endswith(
             "ON conversation_requests (customer_id, dedupe_key) WHERE status = 'pending' AND dedupe_key IS NOT NULL"
         )
+
+    @pytest.mark.asyncio
+    async def test_v005_builds_the_unclosed_key_index_before_dropping_v004s(self) -> None:
+        store = _RecordingStore()
+        await register_requests(MigrationRunner()).versions[5](store)  # type: ignore[arg-type]
+        build, drop = store.executed
+        assert "CREATE UNIQUE INDEX IF NOT EXISTS uq_conv_requests_unclosed_dedupe" in build
+        assert build.endswith(
+            "ON conversation_requests (customer_id, dedupe_key)"
+            " WHERE status = 'pending' AND dedupe_key IS NOT NULL AND closed_by IS NULL"
+        )
+        assert drop == "DROP INDEX IF EXISTS uq_conv_requests_pending_dedupe"
 
     @pytest.mark.asyncio
     async def test_creates_three_tables_idempotently_and_unqualified(self) -> None:

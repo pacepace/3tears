@@ -5,7 +5,8 @@ commits and rolls back with it, its audit and listener events are heard only onc
 caches hold what L3 ended with; a refused second answer or a duplicate pending key, met in a race on two
 connections, rolls back its own savepoint and leaves the caller's transaction usable; v004's partial unique index
 keeps one pending request per key in a tenant, freed when the request stops pending and refusing a reopen that would
-take it back from a newer one; and a request found overdue inside a caller's transaction expires on it.
+take it back from a newer one (v005: a closed request holds no key); a request lands whole, its delivery rows with it;
+and a request found overdue inside a caller's transaction expires on it.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from threetears.conversations.requests import (
     ConversationRequest,
     ConversationRequestsCollection,
     DuplicatePendingError,
+    MemoryRequestStore,
     NewRequest,
     RequestAnswersCollection,
     RequestBroker,
@@ -580,6 +582,80 @@ async def test_reopen_takes_the_key_back_when_nobody_holds_it(tiers: _Tiers) -> 
     assert refused.value.existing_request_id == first.request_id
 
 
+# ---------------------------------------------------------------------------------------------- dedupe, on close
+
+
+def _asker() -> Answerer:
+    return Answerer(address=_AGENT, proved_by="session")
+
+
+async def test_closing_a_keyed_request_frees_its_key(tiers: _Tiers) -> None:
+    """a closed request stays pending, but the index no longer holds its key: a new knock with it is recorded."""
+    broker = _broker(tiers)
+    first = await broker.record(_knock(dedupe_key="pair"))
+    closed = await broker.close(_CUSTOMER, first.request_id, _asker(), note="talked elsewhere")
+    assert closed.status is RequestStatus.PENDING and closed.is_closed
+    second = await broker.record(_knock(dedupe_key="pair"))
+    assert second.status is RequestStatus.PENDING
+    assert await tiers.store.pending_with_key(_CUSTOMER, "pair") == second.request_id
+
+
+async def test_reopening_a_closed_request_whose_key_a_newer_one_holds_is_refused(tiers: _Tiers) -> None:
+    """the reopen would take the key back from the newer request: the index refuses it, named, and it stays closed."""
+    broker = _broker(tiers)
+    first = await broker.record(_knock(dedupe_key="pair"))
+    await broker.close(_CUSTOMER, first.request_id, _asker(), note="talked elsewhere")
+    second = await broker.record(_knock(dedupe_key="pair"))
+    with pytest.raises(RequestRefused) as refused:
+        await broker.reopen(_CUSTOMER, first.request_id, _peer())
+    assert refused.value.code == "duplicate_pending"
+    assert refused.value.existing_request_id == second.request_id
+    stored = await tiers.store.get(_CUSTOMER, first.request_id)
+    assert stored is not None and stored.is_closed
+
+
+async def test_v005_leaves_only_the_unclosed_key_index_and_reruns_as_a_no_op(
+    tiers: _Tiers, pg_schema: tuple[str, str]
+) -> None:
+    """v004's index is gone and v005's stands; running v005 again changes neither."""
+    url, schema = pg_schema
+    v005 = register_requests(MigrationRunner()).versions[5]
+    conn = await asyncpg.connect(url)
+    try:
+        await conn.execute(f'SET search_path TO "{schema}", public')
+        for _ in range(2):
+            await v005(AsyncpgStore(conn))  # type: ignore[arg-type]
+            names = await conn.fetch(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'conversation_requests'"
+                " AND indexname LIKE 'uq_conv_requests_%'",
+                schema,
+            )
+            assert [row["indexname"] for row in names] == ["uq_conv_requests_unclosed_dedupe"]
+    finally:
+        await conn.close()
+
+
+# ---------------------------------------------------------------------------------------------- a request lands whole
+
+
+async def test_a_refused_delivery_row_leaves_no_row_of_the_request(tiers: _Tiers) -> None:
+    """without ``conn`` the request and its delivery rows are one transaction: a delivery row the database refuses
+    (here a NUL character, which no text column takes) leaves no request row behind, so the same request can be
+    recorded again."""
+    memory = MemoryRequestStore()
+    request = await RequestBroker(store=memory, resolver=StaticAddressResolver(), verifier=SessionVerifier()).record(
+        _knock(to=[_PEER, _ALICE])
+    )
+    good, other = await memory.deliveries(_CUSTOMER, request.request_id)
+    with pytest.raises(asyncpg.PostgresError):
+        await tiers.store.insert(request, [good, replace(other, failure="refused\x00")])
+    assert await _rows(tiers.pool, "conversation_requests", request.request_id) == 0
+    assert await _rows(tiers.pool, "conversation_request_deliveries", request.request_id) == 0
+    assert await tiers.store.get(_CUSTOMER, request.request_id) is None
+    await tiers.store.insert(request, [good, other])
+    assert await _rows(tiers.pool, "conversation_request_deliveries", request.request_id) == 2
+
+
 # ---------------------------------------------------------------------------------------------- overdue, within
 
 
@@ -643,9 +719,10 @@ async def test_an_overdue_request_the_caller_holds_locked_expires_without_waitin
 _SEEDED = 6000
 
 
-async def test_uq_conv_requests_pending_dedupe(tiers: _Tiers) -> None:
-    """Flips if ``CollectionRequestStore.pending_with_key`` stops reading uq_conv_requests_pending_dedupe (it would
-    read every request of the tenant), or the index stops refusing a second pending request with one key."""
+async def test_uq_conv_requests_unclosed_dedupe(tiers: _Tiers) -> None:
+    """Flips if ``CollectionRequestStore.pending_with_key`` stops reading uq_conv_requests_unclosed_dedupe (it would
+    read every request of the tenant), or the index stops refusing a second pending, unclosed request with one key,
+    or starts refusing a closed one beside it."""
     keyed_customer = uuid7()
     async with tiers.pool.acquire() as conn:
         # three tenants; each pending row with a key of its own, every fifth row settled under the next row's key
@@ -673,8 +750,22 @@ async def test_uq_conv_requests_pending_dedupe(tiers: _Tiers) -> None:
         (sql, args), *rest = captured.asked
         assert not rest, captured.asked
         plan = await explain_statement(conn, sql, *args)
-        assert plan_uses_index(plan, "uq_conv_requests_pending_dedupe"), json.dumps(plan.plan)
-        with pytest.raises(asyncpg.UniqueViolationError, match="uq_conv_requests_pending_dedupe"):
+        assert plan_uses_index(plan, "uq_conv_requests_unclosed_dedupe"), json.dumps(plan.plan)
+        # a closed pending request with the key is outside the index, and the read still names the unclosed one
+        await conn.execute(
+            "INSERT INTO conversation_requests (customer_id, request_id, kind, status, asker, to_addresses,"
+            " recipients, policy, policy_args, allow_agent_approvers, never_skippable, answer_shape, payload,"
+            " held, auto_approved, on_timeout, date_created, date_updated, dedupe_key, closed_by, date_closed)"
+            " VALUES ($1, gen_random_uuid(), 'question', 'pending', 'agent:a', '[]', '[]', 'any', '{}', false,"
+            " false, '{\"type\": \"text\"}', '{}', false, false, 'expire', now(), now(), $2, 'agent:a', now())",
+            keyed_customer,
+            wanted["dedupe_key"],
+        )
+        assert (
+            await tiers.store.pending_with_key(keyed_customer, wanted["dedupe_key"], conn=conn)
+            == (wanted["request_id"])
+        )
+        with pytest.raises(asyncpg.UniqueViolationError, match="uq_conv_requests_unclosed_dedupe"):
             await conn.execute(
                 "INSERT INTO conversation_requests (customer_id, request_id, kind, status, asker, to_addresses,"
                 " recipients, policy, policy_args, allow_agent_approvers, never_skippable, answer_shape, payload,"

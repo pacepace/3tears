@@ -9,6 +9,9 @@ table without this module changing with it fails there, not in a consumer's sche
 v002's trigger (``checkpoint_customer_id``, filling ``customer_id`` from the ``thread_id`` on every write) is the
 migration's alone: a ``Table`` cannot carry a trigger, and the catalogs compared are columns, constraints and indexes.
 
+Each index is declared inside its ``Table``, with no notes of its own: its purpose and plan test are v002's, which the
+index walk applies to it by name, so they are written once.
+
 Nothing in 3tears caches a checkpoint row in an L1, so the consumer whose one metadata also builds its L1 says what an
 L1 table of them is (``l1_eviction``), as it does for every table of its own.
 """
@@ -24,12 +27,6 @@ from threetears.core.cache.l1_lru import L1_EVICTION_INFO
 from threetears.core.eviction import Declared
 
 __all__ = ["register_checkpoint_tables"]
-
-#: what both customer indexes serve, as v002 gives it: a customer's erasure reads its rows by index
-_PURPOSE: Final = (
-    "packages/langgraph/src/threetears/langgraph/checkpoint.py::ThreeTierCheckpointSaver.adelete_customer_threads"
-)
-_PLAN_TEST: Final = "packages/langgraph/tests/integration/test_checkpoint_customer.py::test_the_purge_reads_its_customer_s_rows_by_index"
 
 #: v001's width of every text column
 _WIDTH: Final = 255
@@ -56,13 +53,8 @@ def _checkpoints_table(metadata: MetaData, *, l1_eviction: Declared) -> Table:
         Column("checkpoint", LargeBinary, nullable=False),
         Column("metadata_", LargeBinary),
         Column("customer_id", PgUUID(as_uuid=True)),
+        Index("idx_checkpoints_customer", "customer_id", postgresql_where=text("customer_id IS NOT NULL")),
         info={L1_EVICTION_INFO: l1_eviction},
-    )
-    Index(
-        "idx_checkpoints_customer",
-        table.c.customer_id,
-        postgresql_where=text("customer_id IS NOT NULL"),
-        info={"purpose": _PURPOSE, "plan_test": _PLAN_TEST},
     )
     return table
 
@@ -90,13 +82,8 @@ def _checkpoint_writes_table(metadata: MetaData, *, l1_eviction: Declared) -> Ta
         Column("type", String(_WIDTH)),
         Column("blob", LargeBinary, nullable=False),
         Column("customer_id", PgUUID(as_uuid=True)),
+        Index("idx_checkpoint_writes_customer", "customer_id", postgresql_where=text("customer_id IS NOT NULL")),
         info={L1_EVICTION_INFO: l1_eviction},
-    )
-    Index(
-        "idx_checkpoint_writes_customer",
-        table.c.customer_id,
-        postgresql_where=text("customer_id IS NOT NULL"),
-        info={"purpose": _PURPOSE, "plan_test": _PLAN_TEST},
     )
     return table
 

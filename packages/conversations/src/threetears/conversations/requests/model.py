@@ -526,9 +526,10 @@ class NewRequest:
     :ivar made_against: a held call's view of the value it would replace
     :ivar request_id: an id the app keeps, or ``None`` for a new one
     :ivar closers: who besides the asker and the addressees may close it (any address form)
-    :ivar dedupe_key: the app's key for "the same request": while one request with this key is pending in the tenant,
-        recording another is refused (``duplicate_pending``, naming the pending one); ``None`` for no such rule.
-        a message is never pending, so it takes none
+    :ivar dedupe_key: the app's key for "the same request": while one request with this key is pending and not
+        closed in the tenant, recording another is refused (``duplicate_pending``, naming that one); ``None`` for no
+        such rule. settling, expiring, withdrawing or closing a request frees its key. a message is never pending, so
+        it takes none
     """
 
     customer_id: UUID
@@ -593,7 +594,8 @@ class ConversationRequest:
     :ivar closed_by: who closed it (done with it, whatever its status), or ``None`` while it is not
     :ivar date_closed: when it was closed
     :ivar close_note: what was done about it, in the closer's words
-    :ivar dedupe_key: the app's key for "the same request", or ``None``: no two pending in a tenant share one
+    :ivar dedupe_key: the app's key for "the same request", or ``None``: no two pending, unclosed requests in a
+        tenant share one
     """
 
     customer_id: UUID
