@@ -1,13 +1,12 @@
 name: YugabyteDB on merge
 
 # The integration suite and its speed tests on YugabyteDB, the database the platform runs on, on every merge into
-# develop or main (a merge is a push to the branch), on the testament pool. Every push to a pull request into either
-# used to start a whole run, and four at once held the shared pool for four hours on 2026-12-23 (owner ruling that
-# day). What this leaves: a break on YugabyteDB is found after the merge, on the branch's own run; before the merge
-# only `./scripts/check-all.sh --boundary` finds it. A release merge into main runs the tree develop's run already
-# ran, and runs it whole again, since these suites are declared uncacheable. A merge that changed only documentation
-# runs neither suite and cancels no run. Reported, never a required status, as
-# the nightly is (yugabyte-nightly.yml).
+# develop or main (a merge is a push to the branch), on the testament pool. Never on a push to a pull request: a run
+# per push holds the shared pool, and several at once hold it for hours (owner ruling 2026-12-23). What this leaves:
+# a break on YugabyteDB is found after the merge, on the branch's own run; before the merge only
+# `./scripts/check-all.sh --boundary` finds it. A release merge into main runs the tree develop's run already ran,
+# and runs it whole again, since these suites are declared uncacheable. A merge that changed only documentation runs
+# neither suite and cancels no run. Reported, never a required status, as the nightly is (yugabyte-nightly.yml).
 
 on:
   push:
@@ -61,7 +60,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "latest"
 

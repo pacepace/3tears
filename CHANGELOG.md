@@ -569,8 +569,11 @@ it counted every relation there as read by key, as if compared with an outer row
 in a subquery that has one (in a predicate, a select list, an expression such as `IS DISTINCT FROM (SELECT ...)`, or
 a `LATERAL` item), over one relation. One declared key compared with another (`({_key_row(t, key)}) =
 ({_key_row(k, key)})`, each side a key list the code qualifies inside its own interpolation, so the walk reads both as
-`{pk}`) joins the level's relations by their keys: a relation's key equal to itself is no condition, so the two sides
-are two relations', and a staged change set or bound rows on one side key the other. A `WITH` whose CTEs are followed by an
+`{pk}`) joins a level of exactly two relations by their keys: a relation's key equal to itself is no condition, so the
+two sides are those two relations', and a staged change set or bound rows on one side key the other. Over three or more
+relations it cannot say which two it joins, so it joins none and keys none: a third relation joined to the stage only
+by a column that is not its key (`DELETE FROM t USING stage s, lookup o WHERE ({pk}) = ({pk}) AND o.label = s.label`)
+is reported, and so is the target. A `WITH` whose CTEs are followed by an
 `INSERT INTO`, `UPDATE ... SET` or `DELETE FROM` and no `SELECT` (`WITH gone AS (DELETE FROM t WHERE id = $1
 RETURNING tid) DELETE FROM u WHERE owner = $2`) is SQL, judged as any write is, its CTE's write included; before,
 only a `WITH` holding a `SELECT ... FROM` was taken for SQL, so neither write was judged. The write's words must be
