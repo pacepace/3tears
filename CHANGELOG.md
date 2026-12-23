@@ -6,6 +6,39 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a recording refuses a client asking for another temperature (#1659)
+
+**Changed.**
+
+- A recording holds one model at one temperature, and a client that asks for another is now refused as a
+  `RecordingRefused` on a plain replay too. A call recorded at 0.7 was served to `Model(..., temperature=0.2,
+  recording=...)` and scored as the 0.2 model's. The refusal comes as each call is asked, before a held call is served
+  and before anything is sent, and a runner that catches it still fails its cell and the run.
+- `RECORD=missing` and `RECORD=1` refuse the same client before it sends. It was sent, billed, and only then refused,
+  so a rerun paid again. The check reads what the client holds of the file (what it read when it was built, and what
+  it has written): of two `Model`s at two temperatures built on one file that holds nothing yet, the second is still
+  refused only once its first answer is appended, paid for. Give each its own file. A recording client is refused
+  on the calls it holds, so one built over a file that another client then removes or replaces is refused on the old
+  file's temperature (#1672).
+- A client that names no temperature still replays a recording whatever its calls were sent at. Recording, it is
+  refused the call the file lacks where the file's calls were sent at one, before sending: the answer would report none
+  and could not be kept.
+- A `Model` given to `Clients` as a role's settings is never refused for the temperature it states or lacks: it sends
+  nothing, and the models built from it are checked at the engine's temperature.
+- `RecordedCompletions.record`, `record_missing` and `replay` take `temperature=`, the temperature the client asks
+  for (`None`: it names none). A recorder told nothing holds its client to the file by what its answers report, as
+  before; an attribute of the client's is never read. A `Model` built with `recording=` tells its own recorder; a
+  `Model` you wrap in a recorder yourself is told nothing unless you pass it.
+- `RecordingRefused.paid` is the completion a call returned before the recording refused to keep it, or `None`.
+
+**Fixed.** A candidate's call sent through a `Model`, paid for and then refused by its recording (a client asking for
+a temperature over a file sent none, where only sending shows whether the model takes one) was missing from the run's
+spend. It is on the failed cell's record and in the run's total. A judge's call refused the same way is still not
+counted.
+
+**Hosts.** An offline run that replayed a recording through a client stating another temperature than the recording's
+now fails, naming both. Build the client at the recording's temperature, or record it into a file of its own.
+
 ### evals: a run launched in a world its host filled in can be judged again
 
 **Fixed.** A host may hand a launch its template with the world's defaults filled in, which the stored template never

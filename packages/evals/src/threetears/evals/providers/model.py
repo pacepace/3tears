@@ -1181,7 +1181,7 @@ class Model:
                 )
         if replaying:
             assert self.recording is not None
-            replay = RecordedCompletions.replay(self.recording, settings=self._settings)
+            replay = RecordedCompletions.replay(self.recording, settings=self._settings, temperature=asked.temperature)
             # A recording holds one model's calls, so one of another model's is no answer for this one.
             if replay.model_name != id:
                 raise RecordingRefused(
@@ -1224,14 +1224,18 @@ class Model:
             self._client = live
             return
         if completing:
-            self._client = RecordedCompletions.record_missing(live, self.recording, settings=self._settings)
+            self._client = RecordedCompletions.record_missing(
+                live, self.recording, settings=self._settings, temperature=asked.temperature
+            )
             return
 
         # The run's start is read whenever this run records, before the file is looked at: a file this run goes on to
         # write is then never older than it, however much later another model is built on the same file.
         started = _run_started_at() if rerecording else None
         stale = started is not None and self.recording.exists() and self.recording.stat().st_mtime < started
-        self._client = RecordedCompletions.record(live, self.recording, settings=self._settings, replace=stale)
+        self._client = RecordedCompletions.record(
+            live, self.recording, settings=self._settings, replace=stale, temperature=asked.temperature
+        )
 
     def derive(self, id: str | None = None, *, temperature: float | None, catalogue: Catalogue | None = None) -> Model:
         """This model's settings for another model id or temperature: how :class:`Clients` builds a role's client.
@@ -1267,7 +1271,13 @@ class Model:
         :raises ValueError: ``response_format`` is not a directive the client sends.
         :raises RecordingRefused: The recording holds no answer for the call.
         """
-        completion = await self._client.generate(system=system, user=user, response_format=response_format)
+        try:
+            completion = await self._client.generate(system=system, user=user, response_format=response_format)
+        except RecordingRefused as refused:
+            # Sent, paid for, and then refused by the recording: still what the runner's call spent.
+            if refused.paid is not None:
+                note_spend(refused.paid)
+            raise
         # Inside an eval's runner call, what the call spent is the runner's, reported with no Answer.
         note_spend(completion)
         return completion
