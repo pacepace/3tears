@@ -39,16 +39,19 @@ comparable in a campaign — while a different case list is a different template
 from __future__ import annotations
 
 import asyncio
+import atexit
 import inspect
 import json
 import math
 import sys
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Executor
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, cast
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from threetears.evals.kernel.offload import drain_then_cut, run_blocking, wait_through_cancellation
 from threetears.evals.kernel.candidate_kind import CALLABLE_KIND, JUDGED_CALLABLE_KIND
@@ -80,6 +83,7 @@ from threetears.evals.schema import (
     DEFAULT_LAUNCH_K_RUNS,
     ClaimEvidence,
     DocumentStore,
+    EvalResult,
     EvalRun,
     EvalTemplate,
     EvalTestCase,
@@ -148,6 +152,7 @@ from threetears.evals.run.judge import JUDGE_CALL_ATTEMPTS
 from threetears.evals.run.judge_repeat import BudgetedJudgeClient, planned_judge_call
 from threetears.evals.run.judge_service import JudgeService, judge_clients_for_run
 from threetears.evals.run.runner import judge_dims, judge_requests
+from threetears.evals.kernel.text_block import one_line
 from threetears.evals.kernel.errors import NotFoundError, RefusedInput, ValidationFailedError
 from threetears.evals.kernel.remedies import FIND_TEMPLATE
 from threetears.evals.kernel.out_of_run import OutOfRunBudget
@@ -170,7 +175,7 @@ from threetears.evals.quick.judged import Example, ExampleGrade, Judge, JudgeExa
 from threetears.evals.quick.levers import CallableLevers, levers_model
 from threetears.evals.quick.logged import Log
 from threetears.evals.quick.measures import Measure
-from threetears.evals.quick.graders import UNUSABLE_ANSWER, declares_a_check, predicted_label
+from threetears.evals.quick.graders import UNUSABLE_ANSWER, carries_field, declares_a_check, predicted_label
 from threetears.evals.quick.tools import CellTools, Tool, ToolRecording, ToolUsingCandidate
 from threetears.evals.quick.world import (
     World,
@@ -219,6 +224,9 @@ _ARM_PAYLOAD_KEY = "arm"
 
 #: Where a case rides on its stored test case: verbatim, for the candidate to be handed back.
 _CASE_KEY = "case"
+
+#: Where a result carries which graded fields its answer held, on its ``kind_payload``: each field's name, and whether.
+_FIELDS_PRESENT_KEY = "fields_present"
 
 #: Where a classifier's case carries its expected label on its stored test case.
 _EXPECTED_KEY = "expected"
@@ -277,7 +285,13 @@ JUDGED_CALLABLE_UNSEATED: frozenset[str] = frozenset(
 _JUDGE_SEATS = next(role for role in SHARED_CORE.roles if role.name == "judge")
 
 
-def _launch_settings(arms: int = 1, max_cost_usd: float | None = None) -> LaunchSettings:
+#: The refusal of a runner nothing names: it has no ``__name__`` and no arm's name was given for it.
+NO_NAME_FOR_THE_ARM = "{runner!r} has no __name__ to label its arm by; name the arm ({{'<name>': runner}})"
+
+
+def _launch_settings(
+    arms: int = 1, max_cost_usd: float | None = None, cell_timeout_s: float | None = None
+) -> LaunchSettings:
     """The launch settings of the one-call path, for a launch of ``arms`` arms, capped at ``max_cost_usd`` a run.
 
     Every arm of the launch admitted and started together (:class:`~threetears.evals.quick.contract.Eval` launches one,
@@ -292,6 +306,9 @@ def _launch_settings(arms: int = 1, max_cost_usd: float | None = None) -> Launch
     not exceed it, and the run records it as ``chosen``. The out-of-run ceiling binds nothing, since the
     callable kind declines ``n_variations`` and so never generates; no metered tools are declared
     (``max_metered_calls=None``). A judge scores one dimension at a time.
+
+    A launch naming a cell's time limit is its own ceiling on it, as its cap is: with none declared a launch may only
+    lower the engine's default, and a limit is named to raise it.
     """
     return LaunchSettings(
         max_launch_arms=arms,
@@ -300,6 +317,7 @@ def _launch_settings(arms: int = 1, max_cost_usd: float | None = None) -> Launch
         enforcement_enabled=max_cost_usd is not None,
         max_cost_usd=1.0 if max_cost_usd is None else max_cost_usd,
         max_metered_calls=None,
+        max_cell_timeout_s=cell_timeout_s,
         max_out_of_run_cost_usd=1.0 if max_cost_usd is None else max_cost_usd,
     )
 
@@ -316,6 +334,22 @@ def refuse_an_unusable_cap(max_cost_usd: float | None) -> None:
         or max_cost_usd <= 0
     ):
         raise ValueError(f"max_cost_usd= is a spend ceiling in US dollars: a positive number, not {max_cost_usd!r}")
+
+
+def refuse_an_unusable_time_limit(cell_timeout_s: float | None) -> None:
+    """Refuse a cell's time limit that is not a positive finite number of seconds.
+
+    :raises ValueError: A ``cell_timeout_s`` that is a bool, not a number, not finite, or not above 0.
+    """
+    if cell_timeout_s is not None and (
+        isinstance(cell_timeout_s, bool)
+        or not isinstance(cell_timeout_s, int | float)
+        or not math.isfinite(cell_timeout_s)
+        or cell_timeout_s <= 0
+    ):
+        raise ValueError(
+            f"cell_timeout_s= is the most one cell may take, in seconds: a positive number, not {cell_timeout_s!r}"
+        )
 
 
 def _scorer_reader_name(name: str) -> str:
@@ -895,6 +929,7 @@ class CallableKind:
         ranges: Mapping[str, tuple[float, float]] | None = None,
         positions: Mapping[str, int] | None = None,
         claims: Claims | None = None,
+        fields: Sequence[str] = (),
     ) -> None:
         """Bind the candidate and its scorers.
 
@@ -914,8 +949,11 @@ class CallableKind:
             cases it stores, in their order. ``None`` (a host's own kind, :func:`callable_kind`) names such a case by
             its stored id.
         :param claims: The claims grader whose evidence each answer carries, or ``None``.
+        :param fields: The fields the graders read off each answer, by name: whether the answer carried each is recorded
+            on its result (:data:`_FIELDS_PRESENT_KEY`). None for graders that read no field.
         """
         self._candidate = candidate
+        self._fields = tuple(fields)
         self._claims = claims
         self._positions = dict(positions or {})
         self._ranges = dict(ranges or {})
@@ -1063,6 +1101,12 @@ class CallableKind:
                 # claims-graded answer is stored with what its claims are read from.
                 return CandidateOutput(infra_errors=[str(unrenderable)], telemetry=telemetry)
         trace = [_as_stored(answer)]
+        # Read off the answer as returned: its stored form may be a ``repr``, which hides what fields it has.
+        payload: dict[str, JsonValue] | None = (
+            {_FIELDS_PRESENT_KEY: {name: carries_field(answer, name) for name in self._fields}}
+            if self._fields
+            else None
+        )
         measures: dict[str, bool | float | str] = {}
         if self._classifies:
             expected = test_case.host_payload[_EXPECTED_KEY]
@@ -1083,6 +1127,7 @@ class CallableKind:
                     judge_evidence=evidence,
                     claim_evidence=claim_evidence,
                     telemetry=telemetry,
+                    kind_payload=payload,
                 )
             # Held to its declaration first: a function grader's every value is a verdict or a reading, never a cell
             # to drop, so one its declaration cannot hold fails the run.
@@ -1102,6 +1147,7 @@ class CallableKind:
                     judge_evidence=evidence,
                     claim_evidence=claim_evidence,
                     telemetry=telemetry,
+                    kind_payload=payload,
                 )
             measures[name] = float(score)
         return CandidateOutput(
@@ -1110,6 +1156,7 @@ class CallableKind:
             judge_evidence=evidence,
             claim_evidence=claim_evidence,
             telemetry=telemetry,
+            kind_payload=payload,
         )
 
     def _contradiction(self, name: str, score: object, case: str) -> str | None:
@@ -2071,6 +2118,7 @@ def _launch_host(
     world: World | None = None,
     *,
     max_cost_usd: float | None = None,
+    cell_timeout_s: float | None = None,
     preparing: Sequence[_WiredArm] = (),
     claims: Claims | None = None,
 ) -> LaunchHost:
@@ -2199,7 +2247,7 @@ def _launch_host(
     )
     launch_host = LaunchHost(
         eval_host=replace(host, template_checks=checks),
-        settings=partial(_launch_settings, len(arms), max_cost_usd),
+        settings=partial(_launch_settings, len(arms), max_cost_usd, cell_timeout_s),
         job_timeout_factory=default_job_timeout,
         world_placements=place if declared is not None else None,
     )
@@ -2264,6 +2312,7 @@ def _kind_factory(
     ranges: Mapping[str, tuple[float, float]],
     positions: Mapping[str, int],
     claims: Claims | None = None,
+    fields: Sequence[str] = (),
 ) -> KindFactory:
     """The factory building each cell's kind: one :class:`CallableKind` for every cell, or a world cell's own kind,
     each naming a case by its index in ``positions``, the stored case list (:func:`_case_called`)."""
@@ -2279,6 +2328,7 @@ def _kind_factory(
             ranges=ranges,
             positions=positions,
             claims=claims,
+            fields=fields,
         )
         return lambda _cell: kind
     stateful = world
@@ -2293,6 +2343,7 @@ def _kind_factory(
             ranges=ranges,
             positions=positions,
             claims=claims,
+            fields=fields,
         )
 
     def cell_kind(context: CellContext) -> WorldCellKind:
@@ -2313,6 +2364,7 @@ def _logged_kind_factory(
     ranges: Mapping[str, tuple[float, float]],
     positions: Mapping[str, int],
     claims: Claims | None = None,
+    fields: Sequence[str] = (),
 ) -> KindFactory:
     """The factory building each cell's kind for a logged runner: the cell's case and repeat served from the log,
     each naming a case by its index in ``positions``, the stored case list (:func:`_case_called`)."""
@@ -2328,6 +2380,7 @@ def _logged_kind_factory(
             ranges=ranges,
             positions=positions,
             claims=claims,
+            fields=fields,
         )
 
     return cell_kind
@@ -2386,6 +2439,66 @@ class Launched:
     cancelled: bool = False
 
 
+class InterruptedFiling:
+    """One filing of what an interrupted comparison recorded: run once, on a worker thread, and said on stderr where it
+    does not complete.
+
+    **On a thread, whole.** A second Ctrl+C under ``asyncio.run`` leaves the loop and cancels every task on it, so a
+    filing that is a task is cut wherever it awaits, and beginning it again could write beside the first one's store
+    call, which its thread is still making. Nothing cancels a thread's work, and the closing loop runs until the task
+    waiting for it ends; where a further interrupt gives that wait up too, the interpreter waits for the thread itself.
+    """
+
+    def __init__(self, work: Callable[[], str | None]) -> None:
+        """Hold the filing.
+
+        :param work: Files what was recorded, and returns why it did not where it filed nothing.
+        """
+        self._work = work
+
+    async def to_its_end(self, executor: Executor | None) -> KeyboardInterrupt | None:
+        """Run the filing and wait for it to end, through every cancel and interrupt that lands meanwhile.
+
+        :param executor: Where it runs; ``None`` for the loop's default executor.
+        :return: The first ``KeyboardInterrupt`` that landed in this wait, for the caller to raise; ``None`` for none.
+        """
+        # Said as the process exits unless the filing ends first: it may never be begun, or be given up on.
+        atexit.register(self._cut_short)
+        begun = asyncio.get_running_loop().run_in_executor(executor, partial(copy_context().run, self._file))
+        interrupted: KeyboardInterrupt | None = None
+        while True:
+            try:
+                await wait_through_cancellation(begun)
+                return interrupted
+            except KeyboardInterrupt as further:
+                # NOSILENT: the filing goes on, and the caller raises this once it has ended.
+                interrupted = interrupted or further
+
+    def _file(self) -> None:
+        try:
+            unfiled = self._work()
+        except Exception as exc:
+            contain(
+                exc,
+                log=log,
+                what="a cancelled comparison's runs could not be filed; a run again starts a new comparison",
+                level="error",
+            )
+            unfiled = f"{type(exc).__name__}: {exc}"
+        atexit.unregister(self._cut_short)
+        if unfiled is not None:
+            self._say(unfiled)
+
+    def _cut_short(self) -> None:
+        self._say("the process ended first")
+
+    def _say(self, why: str) -> None:
+        sys.stderr.write(
+            f"Interrupted: the comparison was not filed ({one_line(why)}): run again, it does not count what this launch "
+            "ran, and may run cells you have already seen.\n"
+        )
+
+
 async def launch_arms(
     cases: Sequence[Mapping[str, Any]],
     arms: Sequence[CallableArm],
@@ -2403,13 +2516,15 @@ async def launch_arms(
     claims: Claims | None = None,
     k: int = DEFAULT_LAUNCH_K_RUNS,
     max_cost_usd: float | None = None,
+    cell_timeout_s: float | None = None,
+    fields: Sequence[str] = (),
     subject: str | None = None,
     margins: Mapping[str, float] | None = None,
     measure_latency: bool = False,
     earlier: EarlierComparison | None = None,
     control_index: int = 0,
     said: str | None = None,
-    on_cancel: Callable[[Launched], Awaitable[None]] | None = None,
+    on_cancel: Callable[[Launched], None] | None = None,
 ) -> Launched:
     """Run every arm over every case ``k`` times as ONE launch, and summarise each arm's run, in arm order.
 
@@ -2455,6 +2570,10 @@ async def launch_arms(
     :param k: Repeats per case, per arm.
     :param max_cost_usd: The most each arm's run may spend, in US dollars; ``None`` runs uncapped, which every summary
         states.
+    :param cell_timeout_s: The most one cell of any arm may take, in seconds, stored on every arm's run; ``None`` for the
+        engine's default. It moves no arm's identity, so it does not keep a comparison from continuing ``earlier``.
+    :param fields: The fields the graders read off each answer, by name, for each result to record whether its answer
+        carried them.
     :param subject: The subject every arm's run shares (a comparison's: its arms are variants of one subject, so the
         frontier and history rank them together); ``None`` makes each run's subject its arm's name, else its
         model.
@@ -2462,14 +2581,18 @@ async def launch_arms(
     :param measure_latency: Declare latency under test: the cases run one at a time.
     :param on_cancel: Handed what the runs recorded (:attr:`Launched.cancelled` set) when a cancel lands while they
         run, once they are settled cancelled and before the cancel goes on, for the caller to file (a comparison's:
-        the results it observed are kept); waited for to its end even through a second cancel, and then the cancel
-        that landed is re-raised. ``None`` re-raises it once the runs are settled.
+        the results it observed are kept). Called once, on a worker thread, and waited for to its end even through a
+        further interrupt (:class:`InterruptedFiling`), and then the cancel that landed is re-raised. One that raises
+        is recorded, and said on stderr. ``None`` re-raises the cancel once the runs are settled.
     :return: Each arm's finished run's summary, read back from the store, in arm order.
     :rtype: list[EvalSummary]
     :raises ValueError: The cases, the arms, the graders, the cap or the world refused, each naming why; a host of the
         caller's own declaring no callable-kind contract, or no measure for a scorer.
     :raises ValidationFailedError: The launch refused.
     """
+    # Every argument as it was given, read before any other name is bound: a comparison that cannot continue is launched
+    # afresh from these, so an argument this function comes to take reaches that launch too.
+    given: dict[str, Any] = dict(locals())
     plain_cases = _plain_cases(cases)
     names = _case_names(plain_cases)
     plain_cases, strata = _case_strata(plain_cases, names)
@@ -2478,6 +2601,7 @@ async def launch_arms(
     addressed = [{key: value for key, value in case.items() if key != WORLD_KEY} for case in plain_cases]
     stimulus = [{key: value for key, value in case.items() if key not in RESERVED_CASE_KEYS} for case in plain_cases]
     refuse_an_unusable_cap(max_cost_usd)
+    refuse_an_unusable_time_limit(cell_timeout_s)
     goal_checks = list(goal_checks)
     if not scorers and expected is None and judge is None and claims is None and not goal_checks:
         raise ValueError(
@@ -2500,9 +2624,7 @@ async def launch_arms(
         if model is None:
             model = getattr(arm.candidate, "__name__", None)
             if not model:
-                raise ValueError(
-                    f"{arm.candidate!r} has no __name__ to label its arm by; name the arm ({{'<name>': runner}})"
-                )
+                raise ValueError(NO_NAME_FOR_THE_ARM.format(runner=arm.candidate))
         models.append(model)
     graded_by = (
         "the judge and every scorer grade"
@@ -2671,6 +2793,7 @@ async def launch_arms(
                 ranges=ranges,
                 positions=positions,
                 claims=claims,
+                fields=fields,
             )
             if isinstance(arm.candidate, Log)
             else _kind_factory(
@@ -2684,6 +2807,7 @@ async def launch_arms(
                 ranges=ranges,
                 positions=positions,
                 claims=claims,
+                fields=fields,
             ),
             arm=arm.arm,
             shared_subject=subject,
@@ -2700,6 +2824,7 @@ async def launch_arms(
         judge,
         world,
         max_cost_usd=max_cost_usd,
+        cell_timeout_s=cell_timeout_s,
         preparing=preparing,
         claims=claims,
     )
@@ -2737,6 +2862,7 @@ async def launch_arms(
                 judge_model=judge.model if judge is not None else claims.model if claims is not None else None,
                 overlays=dict(arm.levers) if arm.levers else None,
                 max_cost_usd=max_cost_usd,
+                cell_timeout_s=cell_timeout_s,
                 launch_group=group,
                 margins=margins,
                 measure_latency=measure_latency,
@@ -2747,8 +2873,9 @@ async def launch_arms(
     runs: list[EvalRun] = []
     launched_in: list[LaunchGroup] = []
 
-    async def read(*, cancelled: bool) -> Launched:
-        """Each arm read over every run it reads, as :class:`Launched` says, ``cancelled`` where a cancel landed."""
+    def read(*, cancelled: bool) -> Launched:
+        """Each arm read over every run it reads, as :class:`Launched` says, ``cancelled`` where a cancel landed. Reads each
+        run and its results back from the store, so it is called off the loop."""
         by_id = {test_case.id: name for test_case, name in zip(test_cases, names, strict=True)}
         read_runs = [(*held, *((runs[index].id,) if runs else ())) for index, held in enumerate(reading)]
 
@@ -2778,9 +2905,8 @@ async def launch_arms(
                 ]
             )
 
-        # Summarizing reads each run and its results back from the store, so it runs off the loop.
-        summaries = await run_blocking(host.blocking_executor, summarized)
-        cells_again = await run_blocking(host.blocking_executor, redrawn) if continuing else RedrawnCells()
+        summaries = summarized()
+        cells_again = redrawn() if continuing else RedrawnCells()
         # What a candidate that did nothing would pass, from each case's own starting state: a quick world's template
         # names no controls, so every check is unproven, and this is the baseline its pass rate is read against.
         idle = (
@@ -2811,15 +2937,16 @@ async def launch_arms(
             ),
         )
 
-    async def differs() -> bool:
+    def differs() -> bool:
         """Whether a continuation's new runs read otherwise than their arms' earlier runs; where they do, they are
         archived. Each new run must be its arm's earlier runs measured alike: the same variant, the same measurement
-        context (the graders' and the judge's definitions among it) and the same graders' declarations."""
+        context (the graders' and the judge's definitions among it) and the same graders' declarations. Reads and writes
+        the store, so it is called off the loop."""
         if not (continuing and earlier is not None and runs):
             return False
-        found = await run_blocking(host.blocking_executor, _reads_otherwise, host, earlier, keys, runs, scope_id)
+        found = _reads_otherwise(host, earlier, keys, runs, scope_id)
         if found:
-            await run_blocking(host.blocking_executor, _archive_run_ids, host, [run.id for run in runs], scope_id)
+            _archive_run_ids(host, [run.id for run in runs], scope_id)
         return found
 
     async def drain(group: LaunchGroup | None, run_ids: list[str]) -> KeyboardInterrupt | None:
@@ -2857,19 +2984,13 @@ async def launch_arms(
             ],
         )
 
-    async def file_cancelled(deliver: Callable[[Launched], Awaitable[None]]) -> None:
+    def file_cancelled(deliver: Callable[[Launched], None]) -> str | None:
         """Hand what the cancelled runs recorded to ``deliver``, unless they were archived: then they are another
-        comparison's and nothing is left to keep. A failure is recorded, since the cancel goes on in its place."""
-        try:
-            if not await differs():
-                await deliver(await read(cancelled=True))
-        except Exception as exc:
-            contain(
-                exc,
-                log=log,
-                what="a cancelled comparison's runs could not be read to file; a run again starts a new comparison",
-                level="error",
-            )
+        comparison's, nothing is left to keep, and this returns why they were not filed."""
+        if differs():
+            return "an arm's levers, a grader's declaration or the judge changed since the comparison it continued"
+        deliver(read(cancelled=True))
+        return None
 
     if to_run:
         runs = await launch_as_group(
@@ -2895,37 +3016,19 @@ async def launch_arms(
                 await launch_host.job_manager.shutdown()
                 raise
             second = await drain(launched_in[0] if launched_in else None, [run.id for run in runs])
-            # Waited for to its end even through a further cancel.
-            await wait_through_cancellation(asyncio.ensure_future(file_cancelled(on_cancel)))
+            # Filed once, to its end, whatever interrupt lands meanwhile, or said on stderr not to have been.
+            filing = InterruptedFiling(partial(file_cancelled, on_cancel))
+            second = await filing.to_its_end(host.blocking_executor) or second
             if second is not None:
                 # The second Ctrl+C is the interrupt the person gave, so it is the one raised, after the first cancel:
                 # a host not under ``asyncio.run``'s handler, which would read a cancel as its own, still gets it.
                 raise second from first
             raise
-    if await differs():
+    if await run_blocking(host.blocking_executor, differs):
         # The comparison cannot continue: the new runs are archived, and every case runs as a new comparison.
-        return await launch_arms(
-            cases,
-            arms,
-            scorers,
-            scope_id=scope_id,
-            host=host,
-            template_name=template_name,
-            expected=expected,
-            label_field=label_field,
-            judge=judge,
-            intent=intent,
-            world=world,
-            goal_checks=goal_checks,
-            k=k,
-            max_cost_usd=max_cost_usd,
-            subject=subject,
-            margins=margins,
-            measure_latency=measure_latency,
-            said=new_comparison_sentence("an arm's levers, a grader's declaration or the judge changed"),
-            on_cancel=on_cancel,
-        )
-    return await read(cancelled=False)
+        afresh = new_comparison_sentence("an arm's levers, a grader's declaration or the judge changed")
+        return await launch_arms(**{**given, "earlier": None, "said": afresh})
+    return await run_blocking(host.blocking_executor, partial(read, cancelled=False))
 
 
 def _ended_as_newest(host: EvalHost, pooled: EvalSummary, run_ids: Sequence[str], scope_id: str) -> EvalSummary:
@@ -2991,6 +3094,7 @@ def _with_case_results(
                 case=names[index] if index is not None else result.test_case_id,
                 given=payload.get(_CASE_KEY),
                 expected=payload.get(_EXPECTED_KEY),
+                fields_present=_fields_present(result),
                 answer=_stored_answer(trace.trace if trace is not None else []),
                 stratum=strata.get(result.test_case_id),
                 catalog=catalog,
@@ -2998,6 +3102,13 @@ def _with_case_results(
             )
         )
     return summary.model_copy(update={"case_results": case_results})
+
+
+def _fields_present(result: EvalResult) -> dict[str, bool] | None:
+    """Whether the answer held each graded field, as its cell recorded it (:data:`_FIELDS_PRESENT_KEY`); ``None`` for a
+    result that recorded none."""
+    held = (result.kind_payload or {}).get(_FIELDS_PRESENT_KEY)
+    return {name: bool(carried) for name, carried in held.items()} if isinstance(held, dict) else None
 
 
 def _stored_answer(trace: list[dict[str, Any]]) -> Any:
@@ -3042,6 +3153,8 @@ __all__ = [
     "CallableKind",
     "Candidate",
     "ExpectedLabel",
+    "InterruptedFiling",
+    "NO_NAME_FOR_THE_ARM",
     "Scorer",
     "callable_host",
     "callable_kind",
@@ -3050,6 +3163,7 @@ __all__ = [
     "launch_arms",
     "launched_as_run",
     "refuse_an_unusable_cap",
+    "refuse_an_unusable_time_limit",
     "refuse_unusable_guardrails",
     "refuse_unusable_margins",
     "scorer_measure",

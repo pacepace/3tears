@@ -286,7 +286,30 @@ bounded by its own deadline (the run's `cell_timeout_s`, 600 s by default), so t
 one renewal interval plus the longest deadline of a cell in flight: size a cancel's poll, or the wait a UI shows, by
 that, not by the renewal interval alone. A second `job_cancel`, from this process or any other, cuts the cells still
 running at once (each is recorded `cancelled` and a take-up runs it again); so does a second Ctrl+C on a run awaited in
-the foreground. Two cancels of a launch or a sweep landing before its job has heard the first are one cancel.
+the foreground.
+
+Only a job that runs cells drains. Every other job stops on its first cancel, wherever it is waiting, and ends
+`cancelled` with what it had already recorded; a second cancel changes nothing:
+
+| Job | First `job_cancel` | Second |
+|---|---|---|
+| `run:`, `launch:`, `sweep:` | drains: the cells running finish and record. One with no cell running yet (a run waiting for its slot, a launch still preparing its arms) stops at once | cuts the cells still running |
+| `analysis:` | stops; the attempt keeps what its turns cost | nothing more |
+| `second-judge:`, `judge-temperature:` | stops; every result or answer already recorded is kept | nothing more |
+| `action:`: a judge or claim repeat, a claims re-grade or re-check, a blind-read review, and every host action (a drafted rubric, drafted classifier cases) | stops | nothing more |
+
+**A second cancel is a further one only once the first has been heard.** Two count as one, and the job drains, when:
+
+- both are written from other processes before the process running the job reads either, at its next lease renewal or
+  its own next write of the record;
+- both are of a launch or a sweep, in the process running it, before its job has had a turn to hear the first;
+- both carry the same store time, since a request is known by when it was made: two within one tick of a coarse
+  `StoreClock` ([Adopting the engine](adopting-a-host.md)).
+
+**To show that a cancel landed, read `cancel_requested_at` on `job_poll`** (and on what `job_cancel` returns). It is when
+the latest cancel was recorded, and it is left out when none has been asked. With `state` still `running`, the job is
+stopping. The process running it has heard the request one renewal interval later at the latest, unless a renewal
+failed, so a control that offers to cut should wait that long after it before it sends a second cancel.
 
 A job id names the durable record its work writes, so
 every process sharing the store answers it alike, and it is still answerable after a restart. Whether a job is
@@ -310,7 +333,7 @@ whose remedy names `runs_unreadable`: an answer over the runs that happened to r
 another job whose record this build cannot read (a sweep's, a launch's, an analysis attempt's) refuses with
 `UnreadableRecordError` (status 500), naming the record and why. A launch or a sweep
 written lost settles the runs it names with it. A cancel is written on the record
-too, so `job_cancel` works from any process: the job hears it within one renewal interval and drains, then ends as
+too, so `job_cancel` works from any process: the job hears it within one renewal interval, and drains or stops as
 [a cancel drains, then cuts](#a-cancel-drains-then-cuts) says. A graceful
 shutdown writes every job its process holds `lost` at once. A job is answered only in the caller's scope:
 another scope's job reads not found, on poll and on cancel.

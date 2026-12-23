@@ -391,7 +391,7 @@ if TYPE_CHECKING:
         OrdinalScale,
         Scale,
     )
-    from threetears.evals.schema.web_search import WebPage, WebSearch, WebSearchResult
+    from threetears.evals.schema.web_search import QUERY_UNIT, WebPage, WebSearch, WebSearchResult
     from threetears.evals.schema.world_events import Firings, WorldEvent, WorldEventCause, WorldEventKind
     from threetears.evals.schema.versioning import (
         CASSETTE_SCHEMA_VERSION,
@@ -694,6 +694,7 @@ __all__ = [
     "WebPage",
     "WebSearch",
     "WebSearchResult",
+    "QUERY_UNIT",
     "WebWindow",
     "JudgeRepeat",
     "JudgeRescore",
@@ -1074,6 +1075,7 @@ _LAZY_EXPORTS: Mapping[str, str] = MappingProxyType(
         "WebPage": "threetears.evals.schema.web_search",
         "WebSearch": "threetears.evals.schema.web_search",
         "WebSearchResult": "threetears.evals.schema.web_search",
+        "QUERY_UNIT": "threetears.evals.schema.web_search",
         "WebWindow": "threetears.evals.schema.models",
         "JudgeRepeat": "threetears.evals.schema.models",
         "JudgeRescore": "threetears.evals.schema.models",

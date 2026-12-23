@@ -12,18 +12,30 @@ A name the package removed while a host's recorded list still carries it is list
 by host file, with the date and the host's word that it drops each import before it moves its pin. Each listed name
 must still be in that host's file and must be gone from the snapshot, so the set empties as the host re-records its
 list. A name only a host's tests import is on no list, so nothing here holds it.
+
+**A recorded list goes stale in silence**, since the host moves on and nothing here follows it. Where ``<HOST>_CHECKOUT``
+names a checkout of a host (``DISCODON_CHECKOUT``), both its lists are recorded again from its develop and compared
+with the ones held here; unset, as in CI and on the test pool, that comparison skips. The release checklist runs it
+(``docs/releasing.md``). It is asked for by name rather than found on disk, so a host moving its develop never fails a
+run that is about something else.
 """
 
 from __future__ import annotations
 
 import importlib
+import os
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from packages.evals.tests.script_loader import load_script
 
 surface = load_script("public_surface.py")
+host_record = load_script("record_host_imports.py")
 
 HOST_IMPORTS = Path(__file__).resolve().parent / "fixtures" / "host_imports"
+HOST_TEST_IMPORTS = HOST_IMPORTS.parent / "host_test_imports"
 
 #: Names removed from the package that a host's recorded list still carries, by host file, each with the date and the
 #: host's word. None: Discodon's list, re-recorded on 2026-11-16 at the commit its header names, carries none of the
@@ -49,6 +61,88 @@ def host_imports() -> list[tuple[str, str]]:
             if line and not line.startswith("#"):
                 found.append((path.name, line))
     return found
+
+
+def _names(path: Path) -> set[str]:
+    """The names one recorded list carries, its header left out."""
+    return {line for line in path.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")}
+
+
+def moved_since_recorded(host: str, checkout: Path, *, held: tuple[Path, Path], scratch: Path) -> list[str]:
+    """What recording ``host``'s two lists again from its checkout's develop would change.
+
+    :param host: The host's name, as its lists are filed.
+    :param checkout: A git checkout of the host, read and never written.
+    :param held: The directories holding its production list and its tests' list.
+    :param scratch: Where the lists recorded now are written.
+    :return: One line per name a list would gain or lose.
+    """
+    ref = host_record.develop_ref(checkout)
+    assert ref is not None, f"{checkout} is no git checkout with a develop branch"
+    recorded = host_record.record(host, checkout, ref=ref, into=scratch / "imports", tests_into=scratch / "tests")
+    moved = []
+    for now, before in zip(recorded, (directory / f"{host}.txt" for directory in held), strict=True):
+        moved += [
+            f"{before.parent.name}/{before.name} would gain {name}" for name in sorted(_names(now) - _names(before))
+        ]
+        moved += [
+            f"{before.parent.name}/{before.name} would lose {name}" for name in sorted(_names(before) - _names(now))
+        ]
+    return moved
+
+
+@pytest.mark.parametrize("host", sorted(path.stem for path in HOST_IMPORTS.glob("*.txt")))
+def test_each_host_list_is_what_the_host_s_develop_records_today(host: str, tmp_path: Path) -> None:
+    variable = f"{host.upper()}_CHECKOUT"
+    checkout = os.environ.get(variable)
+    if not checkout:
+        pytest.skip(f"no checkout of {host} to read: {variable} is unset (docs/releasing.md says when to set it)")
+    moved = moved_since_recorded(host, Path(checkout), held=(HOST_IMPORTS, HOST_TEST_IMPORTS), scratch=tmp_path)
+    assert not moved, (
+        f"{host}'s develop has moved since its lists were recorded: record them again with "
+        f"packages/evals/scripts/record_host_imports.py {host} {checkout} --ref "
+        f"{host_record.develop_ref(Path(checkout))}\n  " + "\n  ".join(moved)
+    )
+
+
+def test_a_host_s_develop_is_read_whatever_its_checkout_has_checked_out(tmp_path: Path) -> None:
+    """The comparison reads develop: a name added there is reported, and one only on the checked-out branch is not."""
+    checkout, held = tmp_path / "host", (tmp_path / "held", tmp_path / "held_tests")
+
+    def git(*command: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *command],
+            check=True,
+        )
+
+    def commit(path: str, source: str) -> None:
+        (checkout / path).write_text(source, encoding="utf-8")
+        git("add", path)
+        git("commit", "-q", "-m", path)
+
+    for directory in ("app", "tools", "tests"):
+        (checkout / directory).mkdir(parents=True)
+    git("init", "-q", "-b", "develop")
+    commit("app/wiring.py", "from threetears.evals.kernel import extract_json\n")
+    # A tool the host's documentation points at is production; one only a test names is not.
+    commit("tools/documented.py", "from threetears.evals.kernel import confusion_of\n")
+    commit("tools/tried.py", "from threetears.evals.kernel import confusion_cell\n")
+    commit("RUNBOOK.md", "Run `python tools/documented.py`.\n")
+    commit("tests/test_tried.py", "# tools/tried.py\n")
+    host_record.record("host", checkout, into=held[0], tests_into=held[1])
+    assert _names(held[0] / "host.txt") == {
+        "threetears.evals.kernel.confusion_of",
+        "threetears.evals.kernel.extract_json",
+    }
+    assert moved_since_recorded("host", checkout, held=held, scratch=tmp_path / "same") == []
+
+    commit("app/later.py", "from threetears.evals.kernel import seed_digest\n")
+    git("switch", "-q", "-c", "feature", "HEAD~1")
+    commit("app/unmerged.py", "from threetears.evals.kernel import unmerged\n")
+
+    assert moved_since_recorded("host", checkout, held=held, scratch=tmp_path / "moved") == [
+        "held/host.txt would gain threetears.evals.kernel.seed_digest"
+    ]
 
 
 def test_there_is_a_host_import_list() -> None:

@@ -188,7 +188,7 @@ examples above state nothing more. On a host, where a template's rubric is regis
 not, naming every such dimension at once. Registration and every launch also refuse `"configured"` with no active
 config, and `"builtin"` beside an active (or launch-selected) one, so no dimension is ever scored by the built-in
 prompt in its config's place, or the reverse. A template stored before the declaration existed reads, and its
-launch is refused until `update_template` declares its dimensions. The declaration is not part of the criterion
+launch is refused until `update_template` declares its dimensions, in place, whatever runs it has. The declaration is not part of the criterion
 (`fingerprint_criterion`), so labels keep pairing across it. The two reserved axes (transcript and outcome) are
 declared by the kind, not by a rubric, and keep taking a config when one is active.
 
@@ -462,7 +462,7 @@ case.
   scenario intent, variation and goal outcomes are context the engine adds around the evidence, so they are not
   part of it.
 - **The criterion** is the dimension's definition, not its id: its name, description, scale and scoring guide
-  (`fingerprint_criterion`). Templates are edited in place, so an id outlives its wording. A label keyed by the id
+  (`fingerprint_criterion`). A template no run has used can be edited in place, and a reset rewords one under the same name, so an id outlives its wording. A label keyed by the id
   would follow an output to a dimension that now asks something else. When you reword a dimension or move it to
   another scale, you get a new criterion, and no earlier label claims it. The rubric axis is not part of the
   criterion. A reserved transcript or outcome axis is its id and its 1-5 scale.
@@ -1281,6 +1281,11 @@ excluded cell loses the extractor's spend, or the candidate's. The extractor's i
 model it was declared with, the apparatus, while the model that served each call is recorded per cell on its `judge`
 usage rows. Measures over an extracted set are in the `extracted_set` family, which is judge-graded and never ranked on;
 the host declares it on its measure registry.
+
+**A declined name can be marked.** A reply may name an entity only to rule it out. `EntityExtractor(...,
+mark_declined=True)` has the model say which names the text declines; the grade lists them in `declined_names` and
+counts them nowhere. It is off by default. On, the extractor's identity differs, so these sets never pool with sets
+listed without it.
 
 **Matching is the host's to replace.** The default matches a name or alias after folding case and Unicode
 compatibility forms (`É` is `é`, `ﬁ` is `fi`). It keeps accents (`é` is not `e`) and reads no word list, since both

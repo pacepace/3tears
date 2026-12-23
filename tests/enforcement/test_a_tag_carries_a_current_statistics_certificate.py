@@ -1,14 +1,15 @@
 """Enforcement: a tag is pushed, and a release published, only on code whose statistics are certified.
 
-Between tags the unit suite holds the certificate to the files that compute a reading or state a claim. Everything else
-the certification imports is held at the tag, by ``scripts/check-stats-certificate.py``: run by the release workflow on
-the commit it publishes, and by the pre-push hook ``scripts/install-hooks.sh`` installs on every commit a tag is pushed
-for, since a tag that publishes nothing (a consumer's pin) starts no workflow.
+A tag is held to the files the certified claims are counted over (``stats_certificate.COUNTED``, or ``DECIDES`` in a
+commit that names no more), as the unit suite holds every build, by ``scripts/check-stats-certificate.py``: run by the release workflow on the commit it publishes, and by
+the pre-push hook ``scripts/install-hooks.sh`` installs on every commit a tag is pushed for, since a tag that publishes
+nothing (a consumer's pin) starts no workflow and may be on a commit whose suite nobody ran.
 """
 
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -18,9 +19,13 @@ from typing import Any
 import pytest
 import yaml
 
+from packages.evals.tests import stats_certificate
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPT = "scripts/check-stats-certificate.py"
 _CERTIFICATE = "packages/evals/tests/fixtures/stats_certificate.json"
+_STATES = "packages/evals/tests/stats_certificate.py"
+_COMMAND = "uv run python packages/evals/scripts/certify_stats.py"
 
 
 def _run(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -40,8 +45,15 @@ def _commit(repo: Path) -> str:
 
 
 def _certify(repo: Path, **changes: Any) -> None:
-    files = {path: hashlib.sha256((repo / path).read_bytes()).hexdigest() for path in ("a.py", "deep/b.py")}
-    document = {"files": files, "claims": [{"id": "one", "holds": True}, {"id": "two", "holds": True}], **changes}
+    certified = ("a.py", "deep/b.py", "report.py", _STATES)
+    files = {path: hashlib.sha256((repo / path).read_bytes()).hexdigest() for path in certified}
+    record = "".join(f"{path}\0{files[path]}\n" for path in sorted(files))
+    document = {
+        "files": files,
+        "digest": hashlib.sha256(record.encode()).hexdigest(),
+        "claims": [{"id": "one", "holds": True}, {"id": "two", "holds": True}],
+        **changes,
+    }
     target = repo / _CERTIFICATE
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(document))
@@ -49,12 +61,15 @@ def _certify(repo: Path, **changes: Any) -> None:
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
-    """a repository with two certified files, the check script and the hook installer, all committed."""
+    """a repository with four certified files, three of which decide the claims, the check script and the hook installer, all committed."""
     where = tmp_path / "repo"
     (where / "deep").mkdir(parents=True)
     _git(where, "init", "-q", "-b", "main")
     (where / "a.py").write_text("a\n")
     (where / "deep" / "b.py").write_text("b\n")
+    (where / "report.py").write_text("r\n")
+    (where / _STATES).parent.mkdir(parents=True)
+    (where / _STATES).write_text(f'_DEEP = "deep/"\nDECIDES = ("a.py", _DEEP + "b.py", "{_STATES}")\n')
     (where / "scripts").mkdir()
     for script in (_SCRIPT, "scripts/install-hooks.sh", "scripts/check-attribution.sh"):
         shutil.copy2(_REPO_ROOT / script, where / script)
@@ -71,16 +86,101 @@ class TestTheCheck:
     def test_a_commit_of_exactly_the_certified_files_passes(self, repo: Path) -> None:
         done = _check(repo)
         assert done.returncode == 0, done.stderr
-        assert "2 claims, 2 files" in done.stdout
+        assert "2 claims, 3 files" in done.stdout
 
-    @pytest.mark.parametrize("path", ["a.py", "deep/b.py"])
-    def test_a_certified_file_that_changed_is_named(self, repo: Path, path: str) -> None:
-        (repo / path).write_text("other\n")
+    @pytest.mark.parametrize("path", ["a.py", "deep/b.py", _STATES])
+    def test_a_deciding_file_that_changed_is_named_with_the_command(self, repo: Path, path: str) -> None:
+        with (repo / path).open("a") as file:
+            file.write("other = 1\n")
         _commit(repo)
         done = _check(repo)
-        assert done.returncode == 1 and path in done.stderr
+        assert done.returncode == 1 and path in done.stderr and _COMMAND in done.stderr
 
-    def test_a_certified_file_that_is_gone_is_named(self, repo: Path) -> None:
+    def test_only_files_that_decide_nothing_changing_passes(self, repo: Path) -> None:
+        """one the certification imported changed, another went, and one it never saw came."""
+        (repo / "report.py").write_text("other\n")
+        (repo / "new.py").write_text("new\n")
+        _commit(repo)
+        assert _check(repo).returncode == 0
+        (repo / "report.py").unlink()
+        _commit(repo)
+        done = _check(repo)
+        assert done.returncode == 0, done.stderr
+
+    def test_a_deciding_file_never_certified_is_named(self, repo: Path) -> None:
+        (repo / _STATES).write_text(f'DECIDES = ("a.py", "deep/b.py", "scripts/new.py", "{_STATES}")\n')
+        (repo / "scripts" / "new.py").write_text("new\n")
+        _certify(repo)
+        _commit(repo)
+        done = _check(repo)
+        assert done.returncode == 1 and "scripts/new.py (not certified)" in done.stderr
+
+    def test_a_record_of_files_edited_since_it_was_written_is_refused(self, repo: Path) -> None:
+        _certify(repo, digest="0" * 64)
+        _commit(repo)
+        done = _check(repo)
+        assert done.returncode == 1 and "not the one it was written with" in done.stderr
+
+    @pytest.mark.parametrize(
+        "source",
+        ["", "DECIDES = (", "DECIDES = ()\n", "DECIDES = tuple(found())\n", 'DECIDES = (ELSEWHERE + "a.py",)\n'],
+    )
+    def test_a_list_of_deciding_files_it_cannot_read_is_never_a_pass(self, repo: Path, source: str) -> None:
+        (repo / _STATES).write_text(source)
+        _certify(repo)
+        _commit(repo)
+        assert _check(repo).returncode == 2
+
+    def test_a_certificate_with_no_module_to_say_what_decides_it_is_never_a_pass(self, repo: Path) -> None:
+        (repo / _STATES).unlink()
+        _commit(repo)
+        assert _check(repo).returncode == 2
+
+    def test_it_reads_the_list_the_unit_suite_holds_the_certificate_to(self) -> None:
+        spec = importlib.util.spec_from_file_location("check_stats_certificate", _REPO_ROOT / _SCRIPT)
+        assert spec is not None and spec.loader is not None
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        assert script.STATES == _STATES
+        held = getattr(stats_certificate, "COUNTED", stats_certificate.DECIDES)
+        assert script.counted((_REPO_ROOT / _STATES).read_bytes()) == list(held)
+
+    @pytest.mark.parametrize("counted", ["(*DECIDES, *FOR_A_READER)", "DECIDES + FOR_A_READER"])
+    def test_a_file_counted_that_decides_nothing_is_held_where_the_commit_names_it(
+        self, repo: Path, counted: str
+    ) -> None:
+        (repo / _STATES).write_text(
+            f'DECIDES = ("a.py", "deep/b.py", "{_STATES}")\nFOR_A_READER = ("report.py",)\nCOUNTED = {counted}\n'
+        )
+        _certify(repo)
+        _commit(repo)
+        done = _check(repo)
+        assert done.returncode == 0 and "2 claims, 4 files" in done.stdout, done.stderr
+        (repo / "report.py").write_text("other\n")
+        _commit(repo)
+        done = _check(repo)
+        assert done.returncode == 1 and "    report.py\n" in done.stderr and _COMMAND in done.stderr
+
+    @pytest.mark.parametrize(
+        ("source", "unread"),
+        [
+            ("COUNTED = DECIDES + ELSEWHERE\n", "ELSEWHERE"),
+            ("COUNTED = (*DECIDES, *found())\n", "COUNTED"),
+            ("if True:\n    COUNTED = DECIDES\n", "COUNTED"),
+            ("COUNTED = DECIDES\nCOUNTED += ('report.py',)\n", "COUNTED"),
+            ("from elsewhere import COUNTED\n", "COUNTED"),
+        ],
+    )
+    def test_a_list_of_counted_files_it_cannot_read_never_falls_back_to_the_shorter_one(
+        self, repo: Path, source: str, unread: str
+    ) -> None:
+        (repo / _STATES).write_text(f'DECIDES = ("a.py", "{_STATES}")\n{source}')
+        _certify(repo)
+        _commit(repo)
+        done = _check(repo)
+        assert done.returncode == 2 and unread in done.stderr
+
+    def test_a_deciding_file_that_is_gone_is_named(self, repo: Path) -> None:
         (repo / "a.py").unlink()
         _commit(repo)
         done = _check(repo)
@@ -153,6 +253,13 @@ class TestTheHook:
     def test_a_tag_on_certified_code_is_pushed(self, pushed: Path) -> None:
         _git(pushed, "tag", "v1.2.3")
         assert self._push(pushed, "v1.2.3").returncode == 0
+
+    def test_a_tag_on_code_changed_only_where_nothing_is_decided_is_pushed(self, pushed: Path) -> None:
+        (pushed / "report.py").write_text("other\n")
+        _commit(pushed)
+        _git(pushed, "tag", "v1.2.3")
+        done = self._push(pushed, "v1.2.3")
+        assert done.returncode == 0, done.stderr
 
     def test_a_branch_on_code_not_certified_is_pushed(self, pushed: Path) -> None:
         self._move(pushed)

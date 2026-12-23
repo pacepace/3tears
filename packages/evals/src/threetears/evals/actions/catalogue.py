@@ -57,7 +57,7 @@ from typing import Annotated, Any, Final, Literal, get_args
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from threetears.evals.actions import render
-from threetears.evals.actions.params import NullIsOmitted
+from threetears.evals.actions.params import NullIsAValue, NullIsOmitted
 from threetears.evals.kernel.errors import (
     EvalServiceError,
     RefusedInput,
@@ -657,7 +657,9 @@ def _property_meaning(schema: Mapping[str, Any]) -> dict[str, Any]:
 
     One action may require a parameter another takes optionally — a template id a launch must name and a campaign
     may — and the optional one's schema admits ``null`` for "not given". What the value IS does not differ, so a
-    nullable schema means what its one non-null branch means.
+    nullable schema means what its one non-null branch means. Where ``null`` is itself a value the parameter declares
+    so (:class:`~threetears.evals.actions.params.NullIsAValue`) and the tool publishes it, but what the value is, which
+    this compares, is the same.
     """
     meaning = {key: value for key, value in schema.items() if key not in {"title", "default"}}
     branches = meaning.get("anyOf")
@@ -1004,6 +1006,20 @@ def _null_is_omitted(params: type[BaseModel]) -> frozenset[str]:
     )
 
 
+def _null_is_a_value(params: type[BaseModel]) -> frozenset[str]:
+    """The parameters of ``params`` whose ``null`` means something leaving them out does not
+    (:class:`~threetears.evals.actions.params.NullIsAValue`).
+
+    :param params: An action's parameter model.
+    :return: Their names.
+    """
+    return frozenset(
+        name
+        for name, info in params.model_fields.items()
+        if any(isinstance(marker, NullIsAValue) for marker in info.metadata)
+    )
+
+
 def _unfitting(action: Action, given: Mapping[str, Any]) -> _DoesNotFit:
     """The refusal of arguments whose validation raised a bare ``TypeError``: each one that does not validate alone
     against its own parameter, named with the type it takes (``(the call)`` when none does alone)."""
@@ -1163,9 +1179,15 @@ class ActionCatalogue:
             raise ValueError(f"tool {spec.name!r}: help topic {', '.join(colliding)} is named as one of its actions")
         properties: dict[str, dict[str, Any]] = {}
         declared_by: dict[str, str] = {}
+        published_with_null: dict[str, dict[str, Any]] = {}
         for action in actions:
+            values = _null_is_a_value(action.params)
             for name, schema in action.params.model_json_schema().get("properties", {}).items():
                 meaning = _property_meaning(schema)
+                if name in values:
+                    published_with_null[name] = {
+                        key: value for key, value in schema.items() if key not in {"title", "default"}
+                    }
                 if name in properties and properties[name] != meaning:
                     raise ValueError(
                         f"tool {spec.name!r}: parameter {name!r} means two things — {declared_by[name]} declares "
@@ -1174,6 +1196,9 @@ class ActionCatalogue:
                     )
                 properties.setdefault(name, meaning)
                 declared_by.setdefault(name, action.name)
+        # A parameter whose null is a value is published as that action declares it, after every meaning has been
+        # compared: the flat list says null is accepted there, and each action still holds the call to its own model.
+        properties.update(published_with_null)
         return MountedTool(spec, actions, self, properties)
 
     def mount_all(self, specs: Sequence[ToolSpec]) -> tuple[MountedTool, ...]:

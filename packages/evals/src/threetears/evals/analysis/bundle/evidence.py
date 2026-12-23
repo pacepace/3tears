@@ -693,6 +693,7 @@ _RUN_NOT: Final[Mapping[str, str]] = {
     "package_version": "the build that launched it: a build is not evidence",
     "package_rev": "the build that launched it: a build is not evidence",
     "progress": "a counter written while the run is in flight; what it delivered is completeness",
+    "results_priced": "a launch pricer's index of the results' own costs, which are evidence where they are stored",
     "archived": "stated by membership: an archived member is listed by id and none of its fields is read",
     "labels": "curation: a label moves no key and no fingerprint (#648)",
     "spend_mode": "what the launch spent for: a budget's bookkeeping, which moves no measurement",
@@ -737,7 +738,8 @@ _RATING_NOT: Final[Mapping[str, str]] = {
         "a copy of what was rated, for a judge case to be frozen from: which output and criterion it was is the "
         "label key's two fingerprints, which are evidence, and no reading of a bundle reads the copy"
     ),
-    "source": "where the person gave it: provenance of the relay, not what they gave",
+    "source": "where it was given: provenance, not what was given; a model's blind read is in the rating's id",
+    "served_model": "which model served a blind read's answer: in the rating's id, and no reading of a bundle reads it",
     "collected_by": "who relayed it: provenance of the relay, not what they gave",
     "rated_at": "when it was given; a rating given again replaces the one it restates",
     "confirmed_draft": (

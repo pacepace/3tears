@@ -16,7 +16,6 @@ first draws. The full simulations, and what each shows against α, are the stati
 from __future__ import annotations
 
 import asyncio
-import time
 from dataclasses import replace
 from typing import Any
 
@@ -29,6 +28,7 @@ from threetears.evals.kernel import job_leases
 from threetears.evals.kernel.result_condition import runs_again
 from threetears.evals.ops import job_cancel, job_poll
 from threetears.evals.ops import jobs as ops_jobs
+from threetears.evals.schema import DEFAULT_JOB_LEASE_S, JOB_LEASE_RENEWAL_FRACTION
 
 from packages.evals.tests.engine_take_up import (
     Cuts,
@@ -55,7 +55,11 @@ from packages.evals.tests.engine_take_up import (
     taken_up_and_read,
     watched_over_planned_looks,
 )
+from packages.evals.tests.lease_support import driven_leases, renewed_at, until
 from packages.evals.tests.off_loop import off_loop
+
+#: How often an engine host renews its jobs' leases.
+_EVERY_S = DEFAULT_JOB_LEASE_S * JOB_LEASE_RENEWAL_FRACTION
 
 
 async def test_an_operator_s_first_cancel_of_a_launch_lets_its_cells_in_flight_finish_and_the_take_up_runs_the_rest() -> (
@@ -107,14 +111,18 @@ async def test_a_second_cancel_cuts_the_cells_in_flight_and_the_family_says_how_
     assert "ran again when its run was taken up" in family.disclosure
 
 
-async def test_a_cancel_the_lease_then_finds_on_the_record_is_the_same_cancel_and_does_not_cut() -> None:
+async def test_a_cancel_the_lease_then_finds_on_the_record_is_the_same_cancel_and_does_not_cut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An operator's ``job_cancel`` cancels the launch here at once and writes the request on its record; the launch's
     lease, renewing, finds that request and does not deliver it again, so the launch drains rather than being cut by
     its own first cancel."""
-    engine = make_engine("leased", "alike-20x", "grade", lease_s=0.3)
+    clock = driven_leases(monkeypatch)
+    engine = make_engine("leased", "alike-20x", "grade")
     job_id, launch_id = await held_launch(engine, 8)
     await job_cancel(engine.ops, job_id, SCOPE, reason="shipping a fix")
-    await asyncio.sleep(0.5)  # several renewals, each reading the request
+    for interval in (1, 2, 3):  # each renewal reads the request
+        await renewed_at(clock, interval * _EVERY_S)
     assert (await job_poll(engine.ops, job_id, SCOPE)).state == "running", "the lease delivered no second cancel"
     assert engine.landings.held is not None
     engine.landings.held.set()
@@ -129,20 +137,26 @@ async def test_a_cancel_the_lease_delivers_before_its_own_process_counts_it_is_s
     """``job_cancel`` writes its request on the launch's record, then cancels the launch here. Where the lease, renewing,
     finds the request and delivers it in between, the cancel here is that same request, read by what it wrote
     (``cancel_requested_at``), so it is no second cancel: the launch drains and nothing is cut."""
-    engine = make_engine("lease-first", "alike-20x", "grade", lease_s=0.3)
+    clock = driven_leases(monkeypatch)
+    engine = make_engine("lease-first", "alike-20x", "grade")
     job_id, launch_id = await held_launch(engine, 8)
     written = job_leases.request_job_cancel
+    loop = asyncio.get_running_loop()
+
+    async def renewed_and_delivered() -> None:
+        await renewed_at(clock, _EVERY_S)
+        await until(lambda: engine.ops.launch.job_leases.delivered(launch_id) is not None)
 
     def written_then_delivered(*args: Any, **kwargs: Any) -> Any:
-        # Off the loop: the request is on the record, and the lease renews several times (every 0.1 s) before the
-        # cancel here is made.
+        # Off the loop: the request is on the record, and the lease renews and delivers it before the cancel here is
+        # made.
         stamp = written(*args, **kwargs)
-        time.sleep(0.5)
+        asyncio.run_coroutine_threadsafe(renewed_and_delivered(), loop).result(10)
         return stamp
 
     monkeypatch.setattr(ops_jobs, "request_job_cancel", written_then_delivered)
     await job_cancel(engine.ops, job_id, SCOPE, reason="shipping a fix")
-    await asyncio.sleep(0.2)
+    await asyncio.sleep(0.05)
     assert (await job_poll(engine.ops, job_id, SCOPE)).state == "running", "one cancel drains: the held cells run on"
     assert engine.landings.held is not None
     engine.landings.held.set()

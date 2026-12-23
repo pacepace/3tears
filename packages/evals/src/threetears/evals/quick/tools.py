@@ -9,7 +9,8 @@ every arm faced the same tool answers. A world with no state (``World(tools=[sea
   :class:`~threetears.evals.kernel.cassettes.ToolLike` and records each call that succeeded, which a grader reads on
   the :class:`~threetears.evals.quick.world.WorldOutcome`.
 - **One replay rule.** Handed a recording (:class:`ToolRecording`), a file that is there is replayed and one that is
-  not is recorded; ``RECORD=1`` records it again. An answer is keyed by the case, the tool, its keyword arguments and
+  not is recorded; ``RECORD=1`` records it again, and ``RECORD=missing`` replays what it holds and records only the
+  asks it lacks. An answer is keyed by the case, the tool, its keyword arguments and
   which time the cell asked it, so every repeat of a case and every arm is served the same answers in the order they
   were first given.
 - **A miss is the rig's, even when the agent swallows it.** A replay asked something the recording does not hold
@@ -115,17 +116,18 @@ class ToolRecording:
     """A world of lookups' recording: what each tool answered, by case, tool, arguments and occurrence, in a JSONL file.
 
     One rule, as a model's recording follows it: a file that is there is replayed; a file that is not is recorded,
-    every call made live and its first answer kept; ``RECORD=1`` records it afresh. Which it does is decided when a
-    run starts (:meth:`begin`), and the run's result says which.
+    every call made live and its first answer kept; ``RECORD=1`` records it afresh. Under ``RECORD=missing`` a file
+    that is there is replayed, and an ask it does not hold is made live and appended, no held line rewritten. Which it
+    does is decided when a run starts (:meth:`begin`), and the run's result says which.
 
     :ivar path: The file.
-    :ivar mode: ``"record"`` or ``"replay"``, as the last :meth:`begin` decided.
+    :ivar mode: ``"record"``, ``"replay"`` or ``"missing"``, as the last :meth:`begin` decided.
     """
 
     def __init__(self, path: Path) -> None:
         """Name the file; nothing is read before :meth:`begin`."""
         self.path = path
-        self.mode: Literal["record", "replay"] = "replay"
+        self.mode: Literal["record", "replay", "missing"] = "replay"
         # One recording's answers (tens to hundreds), so a frozen map: read whole from the file, rebuilt whole on a
         # kept answer.
         self._answers: Mapping[tuple[str, int], Any] = MappingProxyType({})
@@ -136,8 +138,12 @@ class ToolRecording:
 
         :raises ToolRecordingMiss: A line of the file is not one this recorder writes.
         """
-        rerecord = os.environ.get(RECORD_ENV) == "1"
-        self.mode = "record" if rerecord or not self.path.is_file() else "replay"
+        asked = os.environ.get(RECORD_ENV)
+        rerecord = asked == "1"
+        if rerecord or not self.path.is_file():
+            self.mode = "record"
+        else:
+            self.mode = "missing" if asked == "missing" else "replay"
         if rerecord:
             self.path.unlink(missing_ok=True)
         self._answers = MappingProxyType({})
@@ -165,9 +171,14 @@ class ToolRecording:
         except KeyError:
             raise ToolRecordingMiss(
                 f"{self.path} holds no answer for {tool}({json.dumps(dict(params), sort_keys=True)}) asked "
-                f"{occurrence + 1} time(s) on this case; it changed since it was recorded: record it again with "
+                f"{occurrence + 1} time(s) on this case; it changed since it was recorded: record only what it lacks "
+                "with RECORD=missing, which replays every answer it holds and keeps them, or all of it again with "
                 "RECORD=1"
             ) from None
+
+    def serves(self, key: str, occurrence: int) -> bool:
+        """Whether an ask is answered from the file: every one replaying, a held one recording only what is missing."""
+        return self.mode == "replay" or (self.mode == "missing" and (key, occurrence) in self._answers)
 
     def keep(self, key: str, occurrence: int, tool: str, params: Mapping[str, Any], answer: Any) -> None:
         """Append one answer, unless that ask's answer is already kept: the first answer is the recorded one."""
@@ -245,7 +256,7 @@ class CellTools:
         occurrence = self._asked.get(key, 0)
         self._asked = MappingProxyType({**self._asked, key: occurrence + 1})
         try:
-            if self._recording is not None and self._recording.mode == "replay":
+            if self._recording is not None and self._recording.serves(key, occurrence):
                 value = self._recording.served(key, occurrence, tool, parameters)
             else:
                 answer = await self._tools[tool].act(tool, parameters)

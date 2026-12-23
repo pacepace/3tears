@@ -59,7 +59,7 @@ not a slot, counts toward no day cap and no suspension, and its runs record the 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from types import MappingProxyType
@@ -77,9 +77,11 @@ from threetears.evals.kernel.errors import (
     StorageError,
     ValidationFailedError,
 )
+from threetears.evals.kernel.list_pages import LIST_PAGE_SIZE
 from threetears.evals.kernel.metrics import is_code_graded
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.run_pages import iter_stored_results
+from threetears.evals.kernel.storage import EvalStorage, UnreadableRunError
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobsStarted, job_poll, launch_job_id
 from threetears.evals.ops.regressions import (
@@ -686,6 +688,35 @@ def _unit_order(item: tuple[tuple[str, str | None, str], list[int]]) -> tuple[st
     return role, provider or "", unit
 
 
+def _runs_since(storage: EvalStorage, scope_id: str, since: str) -> Iterator[EvalRun]:
+    """The scope's runs created at or after ``since``, archived ones included, newest first, a page at a time.
+
+    The walk stops at the page that reaches past ``since``, so what it reads grows with the window and not with the
+    scope's history, and a lapsed run older than that page is neither read nor settled.
+
+    :param storage: The host's storage.
+    :param scope_id: The scope.
+    :param since: The window's start, an ISO-8601 time as ``created_at`` is stored.
+    :return: The runs.
+    :raises UnreadableRunError: A run in the window does not read: a total without it would be wrong.
+    """
+    after: tuple[Any, str] | None = None
+    while True:
+        page = storage.query_eval_runs_page(scope_id, limit=LIST_PAGE_SIZE, after=after, include_archived=True)
+        if page.unreadable:
+            # A refused row states no time, so the rows past the window are read to tell which of them it leaves out.
+            older = storage.query_eval_runs_page(
+                scope_id, limit=LIST_PAGE_SIZE, after=(since, ""), include_archived=True
+            )
+            past = {row.row_id for row in older.unreadable}
+            if within := [row for row in page.unreadable if row.row_id not in past]:
+                raise UnreadableRunError.of_rows(scope_id, within) from within[0].refused
+        yield from (run for run in page.runs if run.created_at >= since)
+        if page.after is None or (page.after[0] or "") < since:
+            return
+        after = page.after
+
+
 def _spend_by_mode(host: OpsHost, scope_id: str, since: str | None) -> SpendByMode:
     modes = [*SPEND_MODES, "not_stated"]
     usd = dict.fromkeys(modes, 0.0)
@@ -693,9 +724,8 @@ def _spend_by_mode(host: OpsHost, scope_id: str, since: str | None) -> SpendByMo
     units: dict[str, _UnitTotals] = {mode: {} for mode in modes}
     unpriced = 0
     unknown = 0
-    for run in host.eval_host.storage.query_eval_runs(scope_id):
-        if since is not None and run.created_at < since:
-            continue
+    storage = host.eval_host.storage
+    for run in storage.query_eval_runs(scope_id) if since is None else _runs_since(storage, scope_id, since):
         key = run.spend_mode or "not_stated"
         spent, unpriced_cells, written_over = _run_spend(host, run.id, scope_id, units[key])
         usd[key] += spent
@@ -731,16 +761,19 @@ async def spend_by_mode(host: OpsHost, scope_id: str, *, since: str | None = Non
     """What a scope's runs recorded spending, totalled by the mode their launch stated: dollars, and metered units.
 
     The dollars are what each run's cost cap counts. The units (``SpendByMode.units``) are every unit a stored usage
-    row names, so a host holding an allowance of a provider's units reads them here rather than walking the results.
+    row names, so a host holding an allowance of a provider's units reads them here rather than walking the results. A
+    web search port's searches are the ``judge`` rows whose unit is :data:`~threetears.evals.schema.QUERY_UNIT`.
     Spend made outside every run (a claims re-check's searches, case generation) is in neither total: read it with
     :func:`~threetears.evals.ops.scope_out_of_run_spend`.
 
-    Reads every result of every run it counts, so it is bounded by the scope's size: name ``since`` to count a window.
+    Reads every result of every run it counts. With no ``since`` that is the scope's whole history; named, the runs are
+    paged newest first and the read stops once it is past ``since``, so it grows with the window.
 
     :param host: The host.
     :param scope_id: The scope.
     :param since: Only runs created at or after this ISO-8601 time; None counts every run.
     :return: The totals.
+    :raises UnreadableRunError: A run it would count does not read under this build's model.
     """
     return await _off(host, _spend_by_mode, host, scope_id, since)
 

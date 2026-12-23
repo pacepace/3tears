@@ -6,6 +6,180 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: an estimate says what its launch will do (#1620, #1621, #1622, #1615, #1617, #1413, #1411)
+
+**Changed:**
+
+- `launch_estimate` refuses a metered-call ceiling its launch would refuse, in the same words, and the kind reads the
+  launch's cell deadline, latency declaration and arm schedule while it is estimated (#1620).
+- An estimate given a case count reads the kind's notices and prices its largest call at that count, not at the plan's
+  own (#1621).
+- A resumed run's kind reads the spend mode and the schedule the run was launched under. It read `apparatus` before,
+  whatever the run's mode. A run stored before runs recorded a mode is still taken up as `apparatus`. A launch whose
+  runs record different modes or schedules is refused, naming each; take those runs up one at a time (#1615).
+- `spend_by_mode(since=...)` reads the runs in the window, not the scope's whole history. The figures are the same. A
+  run before the window that this build cannot read no longer fails the call; one inside it still does (#1622).
+- An unpriced estimate names every reason it found, and the closest priced run of any revision or sibling (#1413). No
+  price and no refusal moves.
+
+**Added:**
+
+- `threetears.evals.schema.QUERY_UNIT` (host contract), the unit a web search port's searches are billed in. A host
+  that counts its searches selects spend rows by this name in place of its own copy of the word (#1617).
+- `EvalRun.results_priced` (core minor 15.42, optional), whether any result the run stored carries a cost. An estimate
+  reads it to find the closest priced run without reading results. A run stored before it is counted as before, so
+  nothing needs a backfill (#1411).
+
+### evals: definitions, seeds and declarations refuse the right things (#1627, #1223, #1299, #1358, #1359, #1176, #1302, #1551, #1298, #1290, #1316)
+
+**Fixed:**
+
+- A run can still be re-judged, second-judged and judge-repeated after its template is reset. A reset stamped the
+  revision it archived as edited, and every earlier run was then refused. Revisions an earlier reset stamped read as
+  unedited again, for every run that froze its template's digest (#1627).
+- A case set over template cases the host's own older seed stored reads `current`, not `customized` (#1359).
+- The seed mints no case set over a case an operator archived. It names the set under `archived` on every boot, and
+  leaves a set already stored as it is (#1358).
+- A claims-only eval can lead with a claim or unit reading in `measure_order`, and the refusal of an unknown name lists
+  them (#1302).
+- A reference key keeps two facts that differ in any field (#1290).
+
+**Changed, for hosts:**
+
+- `update_template` refuses, with a `ConflictError`, an edit of what a template measures once a run was launched from it.
+  Change the corpus and reset the template, or create a new one. Its name, description, archive flag, presentation
+  names and each dimension's `judge` are still edited in place, and so is anything on a template no run used (#1223).
+- A rubric or unit dimension may not take the name of a measure the host or the engine describes. The clash is refused,
+  by name, where the template is written and again where it launches: rename one of the two (#1299).
+- Every host measure must declare a `family`. A registry holding one that does not is refused at startup, by name.
+  Declare `family="mechanical"` for a number code computes (#1298).
+- `primary_readings` refuses a claim, unit or derived reading with no better end, since no contrast on it could decide.
+  Campaigns already stored still read (#1551).
+
+**Added:**
+
+- `SeedOutcome.presentation_skipped` and `DefinitionReset.presentation_skipped`: each presentation name of the corpus a
+  stored template could not be given, with why (#1176).
+- `EntityExtractor(mark_declined=True)` has the model say which names a text only declines. The grade lists them in
+  `SetGrade.declined_names` and credits nothing for them. It is off by default; on, the extractor's identity differs, so
+  its sets never pool with sets listed without it (#1316).
+
+### evals: a quick eval refuses what it cannot grade, and files an interrupted comparison once (#1216, #1215, #1230, #1266, #1281)
+
+**Added:** `Eval` takes `cell_timeout_s=`, how many seconds one cell may take, 600 unless stated (#1230).
+
+**Fixed:**
+
+- A graded field no answer carried is refused even when the answers are stored as their `repr`, and the first line says
+  when every answer was `None` (#1215).
+- A runner with no name is refused when the eval is built (#1216).
+- A grader's repeated error is printed once, with its count (#1216).
+- `contrasts()` gives no advice where the print gives none (#1281).
+- An interrupted comparison is filed once, or stderr says it was not. One interrupted while its judge's examples were
+  being graded was left unfiled without a word (#1266).
+- A comparison that cannot continue its earlier runs, and so runs every case afresh, keeps its `Claims` grader. The fresh
+  launch had dropped it.
+
+### evals: a recording takes only the calls it lacks, and a replay miss always fails the run (#1227, #1222)
+
+**Added:** `RECORD=missing`, and `RecordedCompletions.record_missing` for a client a host wires itself, replay every call
+a recording holds and record only the ones it lacks. No recorded answer changes (#1227).
+
+**Changed:**
+
+- A replay miss fails its cell and the run even when the runner catches it, for recorded completions, tool turns and web
+  searches. Before, the runner's fallback was scored as the model's answer (#1227).
+- A miss names `RECORD=missing`, and says so when the missed call is one the package makes itself, such as a judge's
+  grading. Outside a run it exits 2, not 3 with a traceback (#1227).
+
+**For hosts:** a judged eval with `examples` whose recording was made before 0.95.0 lacks the calls that grade the
+examples. Run it once with `RECORD=missing` (#1227).
+
+**Maintainers only:** a stale list of what a host imports is caught before a release, given a checkout of the host;
+`docs/releasing.md` says how (#1222).
+
+### evals: two processes changing one campaign keep both changes (#1485)
+
+**Fixed:** a campaign is saved only if nothing wrote it since it was read. Otherwise it is read again and the change is
+made to what is there now. A write that keeps losing raises `ConflictError`, naming the campaign, and nothing was
+written. Before, two processes sharing a store could each save a whole campaign, and one change was lost silently.
+
+**For hosts:** a host's own `CampaignStore` or `CurationStore` adds `load_campaign_with_etag` and takes `if_match` on
+`save_campaign`. A host on `EvalStorage` changes nothing.
+
+### evals: blind reads keep what was paid for (#1590, #1573, #1484, #1234, #1233, #1235)
+
+**Upgrade order, for hosts:** upgrade every process before running another model review of a blind read, and do not
+roll back past this build once one has run. A model reviewer's rating written by this build is refused by an older
+one, and there a query that loads one fails (durable minor 17.23). People's ratings, and every rating already stored,
+are untouched (#1235).
+
+**Fixed:**
+
+- A model reviewer's rating names its blind read (`source`, `blind_read:<id>`) and the model that served it
+  (`served_model`), and a later read's rating no longer replaces an earlier one's (#1235).
+- A cancelled or timed-out `blind_read_review` keeps every answer it paid for: each is stored as it arrives (#1590).
+- A blind read or a claim read whose job record is gone, as after a core reset, can be reviewed or repeated again
+  (#1590).
+- Recorded web searches replay the pages they were graded on: two cells that search one query at once are both judged on
+  the pages recorded first, and a page holding a Unicode line separator can be read back (#1590).
+- A labels file Excel saved as "CSV UTF-8" keeps its place in the draw. A file with no `item` column is refused, naming
+  it, and a very long answer is read (#1573, #1590).
+- No cell of a blind-read sheet runs as a formula: an answer or case material that starts like one is written behind an
+  apostrophe, which `read_labels` takes off again (#1573).
+
+**Changed, for hosts:** `blind_reads_list` returns one page, 100 reads unless `limit` says otherwise, and `next`, the
+`cursor` of the page after. A caller that wants every read follows `next` until it is None. The storage call
+`query_blind_reads` still returns every read (#1233).
+
+**Added:** `blind_read_get` says, of a closed read, how many of its ratings are stored (`ratings_stored`) and names each
+missing one (`ratings_missing`). Closing the read again writes those that can be written (#1234).
+
+### evals: jobs, re-grades and schedules say what happened (#1516, #1636, #1267, #1274, #1272, #1633, #1613, #1392)
+
+**Added:** `job_poll` says why a report was refused (`refusals`) and when a cancel was asked (`cancel_requested_at`). Both
+are left out when there is nothing to say (#1633, #1274).
+
+**Fixed:**
+
+- A re-grade whose store stops answering gives up within its guard's lease (#1516).
+- A schedule stored with a bar window under 2 or a blank behaviour still reads, and a window under 2 pools 2. Before, one
+  such schedule left its whole scope unticked (#1392).
+
+**For hosts:** `schedule_create` and `schedule_update` now refuse a behaviour that is only whitespace, beside an empty one
+and a window under 2 (#1392).
+
+### evals: bars, history and watches read the right readings (#1184, #1367, #1389, #1390, #1255, #1256, #1574, #1273, #932, #1200)
+
+**Fixed:**
+
+- A proposed bar on a cost or a latency is seeded from the clustered t interval, not the wider skewed one, which on a
+  few skewed cases put the bar at many times the mean. Bars already registered do not move (#1184).
+- History and watches on a host's elapsed-time measures leave out readings taken while other cells ran, and say so
+  (#1367).
+- A watch on a rubric dimension or a dual axis skips the runs never judged on it when it reads its judges' tiers
+  (part of #1389).
+- A writer cell the package's own code broke is excluded, not scored against the candidate (#1255).
+- The published action schema shows that `control_from_run_id` accepts null (#1256).
+
+### evals: the report kit's render check draws only the pages that fail (#1541, #1532, #1531, #1494, #1535)
+
+**Changed:** `docs/eval-report-kit/scripts/check.py` writes a page picture only for a render that fails, so a passing
+check needs far less memory. `--out DIR` still writes every render's, and `--failures DIR` names where the failing ones
+go. A render that raises names its page and width.
+
+### evals: a web budget says when a wide page can stop the check (#1500)
+
+**Documentation:** `WebBudget.page_chars` says that, under a cost cap, a page in text wider than four bytes a character
+can stop the web check at the criterion's hold: the claims left are skipped, never lost.
+
+### evals: a tag is held to the files that decide the certified statistics
+
+**Changed:** a tag or consumer pin is held to the files that decide the certified statistics
+(`stats_certificate.DECIDES`), no longer to every file the certification imports. `scripts/check-stats-certificate.py`
+refuses a commit only when one of those files is not the one certified, the certificate's record of files was altered,
+or a claim does not hold. Certify again when a deciding file changes, not before every tag.
+
 ### evals: a web step cut short says so, and the statistics certificate can be trusted (#1604, #1576, #1561)
 
 **Fixed:** under `nominate = "uncited"`, the `claims_web_skipped` caveat ("resume or rerun") now also counts a claim the
@@ -12816,6 +12990,8 @@ failed at its browser install in about 30 seconds. The `unit` job in `ci.yml` an
 `ubuntu-24.04`. Every other job stays on `ubuntu-latest`. Hosts need do nothing.
 
 ## v0.95.0 -- 2026-11-29
+
+- evals, for hosts: a quick-path eval judged by a `Judge` with `examples` grades each example in its run, calls a recording made before this release lacks. On this release record the file again (`RECORD=1`); a later one with `RECORD=missing` records only the missing calls (#1227).
 
 - epoch: `RowFollower(key_reads=...)` hands a composite-key table's row read its WHOLE primary key (`tuple(message.ids)`, in the key's declared order), so a cache keyed by `(customer_id, id)` applies one row by its full key instead of re-reading its tenant; `reads` keep getting the key's first column, and a table takes one of the two.
 

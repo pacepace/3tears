@@ -28,6 +28,17 @@ class NullIsOmitted:
     """
 
 
+@dataclass(frozen=True, slots=True)
+class NullIsAValue:
+    """An optional parameter's declaration, in its ``Annotated`` metadata, that ``null`` sent for it means something
+    leaving it out does not: the tool's published schema keeps the ``null`` its type admits.
+
+    Every other optional parameter is published as its one value type, since ``null`` there says only "not given".
+    Declared parameter by parameter, beside :class:`NullIsOmitted`, which says the opposite: ``campaign_update``'s
+    ``control_from_run_id`` declares it, because a null clears the control and an omitted one leaves it.
+    """
+
+
 #: The most rows one page of a listing may ask for: a page is read into an agent's context.
 _PAGE_MAX = 200
 
@@ -46,6 +57,11 @@ ReadAspect = Annotated[
 ]
 Offset = Annotated[int, Field(ge=0, description="Skip this many rows; the previous page's next_offset.")]
 Limit = Annotated[int, Field(ge=1, le=_PAGE_MAX, description=f"The most rows to return, up to {_PAGE_MAX}.")]
+
+#: Where a listing's page starts, on every listing that pages by a cursor.
+PageCursor = Annotated[
+    str | None, Field(description="The next of the page before, to read the page after it; unset reads the first page.")
+]
 
 #: A page's size as :data:`Limit` declares it, which a caller may leave out to have the page sized to one result
 #: (:func:`~threetears.evals.actions.render.page_sizing`).
@@ -116,6 +132,7 @@ __all__ = [
     "CampaignId",
     "Limit",
     "MeasureKey",
+    "NullIsAValue",
     "NullIsOmitted",
     "Offset",
     "ReadAspect",

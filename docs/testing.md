@@ -72,6 +72,8 @@ each package runs in one worker in its usual order, and packages run side by sid
 single-package run (`./scripts/test.sh core`) stays serial. On the local route (`TESTAMENT=off`, or
 no testament) pass `-n 0` to run the whole suite serially, for a debugger or to rule out the
 parallel run; on the pool route `test.sh` refuses `-n` on anything wider than named test files.
+`packages/evals/tests/test_lease_grid.py` needs `--dist loadgroup` to honour its xdist group:
+under `-n auto` alone (`--dist load`) its widest cell can lose a healthy lease.
 
 On GitHub's runners CI runs the same thing as parallel shards, through
 `./scripts/ci-unit-tests.sh --shard <name>`: `evals-1` to `evals-8`, `core` (with datasources),
@@ -541,18 +543,22 @@ are not run on every build. Instead:
 - **`test_stats_certificate.py`**, in the unit suite, fails when a file that computes a reading or states a claim
   (`stats_certificate.DECIDES`: the statistics, what a family is made of, and the simulations themselves) has changed
   since the certificate was written, naming the files, each stale claim and the command; and fails on any claim whose
-  count does not clear its target. A change anywhere else in the closure needs no certification of its own. Every
-  package module a deciding file imports is in `DECIDES` or has its reason to be held at a tag in that test, so a
-  module split out of one, or newly imported by one, has to be placed.
-- **A tag is held to the whole closure.** `scripts/check-stats-certificate.py <commit>` refuses a commit where any file
-  the certification imported is not the one it counted, or a claim does not hold. The release workflow runs it on the
-  commit it publishes, and the pre-push hook (`./scripts/install-hooks.sh`, once per clone) on every commit a tag is
-  pushed for, a consumer's pin among them; a tag under `archive/` is not checked. **So certify once before tagging**,
-  on the code being tagged, whatever changed. A runner or engine change that skewed a comparison is found there (owner
-  ruling, 2026-12-01: the closure is some 500 files, and most of what made it stale could move no count).
+  count does not clear its target. A change anywhere else in the closure needs no certification. Every package module
+  a deciding file imports is in `DECIDES`, or listed in that test's `NOT_RECERTIFIED` under why its change asks for
+  none, so a module split out of one, or newly imported by one, has to be placed.
+  Of the two largest of those, `analysis/bundle/schema.py` and `schema/models.py`, that test pins the source of the
+  members a certified count reads (`PINNED`): when one changes, certify again, then move its pin.
+- **A tag is held to the same files.** `scripts/check-stats-certificate.py <commit>` refuses a commit where one of the
+  files the certified claims are counted over (the commit's own `COUNTED`, or `DECIDES` where it names no more) is not
+  the one certified, or a claim does not hold. The release workflow runs it on the commit it publishes, and
+  the pre-push hook (`./scripts/install-hooks.sh`, once per clone) on every commit a tag is pushed for, a consumer's pin
+  among them; a tag under `archive/` is not checked. The newcomers' seeds are fixed, so certifying again over unchanged
+  deciding files tells nothing new, and a tag needs no certification of its own (owner ruling, 2026-12-23). **What this
+  leaves unchecked:** a change to the runner, the engine or the stores that skewed a product claim makes no certificate
+  stale. After one that could drop, repeat or reorder cells, certify by choice.
 
-**Re-certify** from the repository's root when that test says the certificate is stale, and before every tag, and commit the certificate it
-writes:
+**Re-certify** from the repository's root when that test or the tag check says the certificate is stale, and commit the
+certificate it writes:
 
 ```bash
 uv run python packages/evals/scripts/certify_stats.py

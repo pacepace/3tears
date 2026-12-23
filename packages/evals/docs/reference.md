@@ -213,7 +213,7 @@ The engine's stored shapes and the ports a host implements: what is written down
   <br>`= 15`
 - **`CORE_RESET_DOC_TYPES`** · constant (frozenset) · Every `doc_type` a core baseline reset deletes: the core and every regenerable type, and never a durable one.
 - **`CORE_SCHEMA_MINOR`** · *host contract* · constant (int) · The core minor this build writes within `CORE_SCHEMA_VERSION`.
-  <br>`= 41`
+  <br>`= 42`
 - **`CORE_SCHEMA_VERSION`** · *host contract* · constant (int) · The core version this build writes. Every bump is a baseline reset, appends one line here and moves `CORE_BASELINE_VERSION` with it.
   <br>`= 15`
 - **`COST_CAP_ORIGINS`** · *host contract* · constant (tuple) · The values of `CostCapOrigin` this build knows, in the order its readers list them.
@@ -226,7 +226,7 @@ The engine's stored shapes and the ports a host implements: what is written down
   <br>`= 15`
 - **`DURABLE_DOC_TYPES`** · constant (frozenset) · What people author, by `doc_type`: the `durable` entries of `DOC_TYPE_FACTS`, derived as `CORE_DOC_TYPES` is.
 - **`DURABLE_SCHEMA_MINOR`** · *host contract* · constant (int) · The durable minor this build writes within `DURABLE_SCHEMA_VERSION`, under the core's minor rules.
-  <br>`= 22`
+  <br>`= 23`
 - **`DURABLE_SCHEMA_VERSION`** · *host contract* · constant (int) · The durable version this build writes.
   <br>`= 17`
 - **`EVAL_DOC_TYPES`** · constant (tuple) · Every `doc_type` the engine writes — the set the operator wipe sweeps.
@@ -238,6 +238,8 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`NON_TERMINAL_RUN_STATUSES`** · *host contract* · constant (frozenset) · Statuses a run can still leave under its own power — it is either queued or executing, and something in-process is expected to write its terminal status.
 - **`PROSE_SCHEMA_KEY`** · *host contract* · constant (str) · The JSON Schema keyword marking a string property as model prose, for vocabularies declared as schema rather than as Pydantic models (a world dimension's value schema).
   <br>`= 'x-model-prose'`
+- **`QUERY_UNIT`** · *host contract* · constant (str) · The unit a web search port's searches are billed in: the `provider_unit` of the `judge` rows of a run's spend that count them, and the unit a declared rate for them is keyed by (`ExternalRateTable`, `(identity, unit)`).
+  <br>`= 'query'`
 - **`REFUSAL_KINDS`** · *host contract* · constant (tuple) · The refusal kinds this build knows, one per public engine error class, in the order its readers list them.
 - **`REGENERABLE_SCHEMA_VERSION`** · *host contract* · constant (int) · The version every regenerable document is written under, the cassette apart (`CASSETTE_SCHEMA_VERSION`), and the only one a read of one accepts.
   <br>`= 13`
@@ -520,9 +522,9 @@ The engine's run package: launching and executing a run, judging it, metering it
 - **`price_subject_call_floor`** · *host contract* · async function · A floor under a subject arm's largest judge or simulator call, for its `LaunchableKind.price_largest_call`.
   <br>`price_subject_call_floor(host: EvalHost, request: LaunchRequest, *, judged_artifact: JudgedArtifact) -> CallCeiling | UnpricedCall | None`
 - **`quote_launch`** · async function · What `start_run` with the same arguments would make of its arms' prices — read-only.
-  <br>`quote_launch(host: LaunchHost, *, template_id: str, subject_id: str, models: list[str], k_runs: int = 3, n_variations: int = 0, variation_model: str | None = None, judge_model: str | None = None, judge_config_ids: dict[str, str] | None = None, simulator_model: str | None = None, cassette_mode: str | None = 'off', cassette_corpus_id: str | None = None, overlays: Mapping[str, Any] | None = None, apparatus_settings: Mapping[str, Any] | None = None, max_cost_usd: float | None = None, max_metered_calls: int | None = None, scope_id: str, case_count: int | None = None, cell_timeout_s: float | None = None, case_set: CaseSetRef | None = None, spend_mode: SpendMode = 'apparatus') -> LaunchQuote`
+  <br>`quote_launch(host: LaunchHost, *, template_id: str, subject_id: str, models: list[str], k_runs: int = 3, n_variations: int = 0, variation_model: str | None = None, judge_model: str | None = None, judge_config_ids: dict[str, str] | None = None, simulator_model: str | None = None, cassette_mode: str | None = 'off', cassette_corpus_id: str | None = None, overlays: Mapping[str, Any] | None = None, apparatus_settings: Mapping[str, Any] | None = None, max_cost_usd: float | None = None, max_metered_calls: int | None = None, scope_id: str, case_count: int | None = None, cell_timeout_s: float | None = None, case_set: CaseSetRef | None = None, spend_mode: SpendMode = 'apparatus', measure_latency: bool = False, arm_schedule: ArmSchedule | None = None) -> LaunchQuote`
 - **`rate_result`** · function · Record one rater's score for one judged dimension of one result — a person's, or an agent's.
-  <br>`rate_result(storage: RatingStore, *, result_id: str, scope_id: str, rubric_dim: str, rater: str, rater_kind: RaterKind, score: int, reason: str, source: str | None = None, collected_by: str | None = None, rated_at: str | None = None, confirmed_draft: ConfirmedDraft | None = None) -> CalibrationRating`
+  <br>`rate_result(storage: RatingStore, *, result_id: str, scope_id: str, rubric_dim: str, rater: str, rater_kind: RaterKind, score: int, reason: str, source: str | None = None, collected_by: str | None = None, rated_at: str | None = None, confirmed_draft: ConfirmedDraft | None = None, served_model: str | None = None) -> CalibrationRating`
 - **`record_witnessed_cell`** · async function · Record one cell a host observed — a session it witnessed, not one the engine ran — as a result and its trace.
   <br>`record_witnessed_cell(host: EvalHost, run: EvalRun, test_case: EvalTestCase, output: CandidateOutput, *, k_iteration: int, result_id: str, scored_at: str, judged_artifact: JudgedArtifact, external_rates: ExternalRateTable | None = None, spans: CellTrace | None = None, world_events: Sequence[WorldEvent] | None = None, end_state: Mapping[str, Any] | None = None, judging: WitnessedJudging | None = None, web_search: WebSearch | None = None) -> tuple[EvalResult, EvalTrace]`
 - **`regrade`** · async function · Grade one stored result again from what its cell stored, and report every verdict that moved.
@@ -1650,7 +1652,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `blind_read_review` | `spend`, job | `read_id` | Have a blind read's declared reviewer model answer its sheet, priced and capped, as a job. |
 | `blind_read_close` | `write` | `read_id` | Close a blind read: its answers become ratings, and what they say of the judge is read. |
 | `blind_read_get` | `read` | `read_id` | Read one blind read: what was drawn, who has answered how far, and once closed what it found. |
-| `blind_reads_list` | `read` | `campaign_id?` | List the scope's blind reads, oldest first, or those drawn over one campaign. |
+| `blind_reads_list` | `read` | `campaign_id?`, `cursor?`, `limit?` | List the scope's blind reads, oldest first, or those drawn over one campaign. |
 | `label_queue_list` | `read` | `campaign_id?`, `run_ids?`, `read_id?`, `rater?`, `criteria?`, `limit?`, `offset?` | List the items a person should label next, blind: most judge disagreement first, or a read's order. |
 | `label_queue_rate` | `write` | `campaign_id?`, `run_ids?`, `read_id?`, `handle`, `person`, `verdicts?`, `prefer?`, `skip?`, `answer_reason?`, `draft_by?` | Record a person's label of one queue item, relayed by a caller the host attests for them. |
 | `claim_read_create` | `write` | `claim_criterion`, `campaign_id?`, `run_ids?`, `read_aspect?`, `questions?`, `stratify_by?`, `claim_items?`, `per_stratum?`, `read_name?` | Draw a claim read: graded claims drawn by the grader's verdict, for people to label blind. |
@@ -1720,7 +1722,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `claim_criterion` | `string` | A claim criterion, by name, as the runs' template declares it. |
 | `claim_items` | `integer` or `null` | The claims planned in all, spread over the strata; omitted is the default plan. |
 | `claim_read_id` | `string` | The claim read, by the id claim_read_create returned. |
-| `claims_definition` | `'recorded'` \| `'current'` | Which definition its claim criteria are graded again under: `recorded` (the default), the one the cell recorded, naming only the criteria it lost; or `current`, today's, naming every criterion graded under another definition than today's, completed or lost, with its recorded and today's fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd), and every criterion the cell lost under today's definition, with what it lost and the loss (claims_lost), graded again under the same definition; each with its web step priced on the web checks the cell stored, since it searches nothing. Reading today's fingerprints and prices makes no model call; grading them again spends, and is applied through result_regrade_claims under a max_regrade_cost_usd cap. |
+| `claims_definition` | `'recorded'` \| `'current'` | Which definition its claim criteria are graded again under: `recorded` (the default), the one the cell recorded, naming only the criteria it lost; or `current`, today's, naming every criterion graded under another definition than today's, completed or lost, with its recorded and today's fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd), and every criterion the cell lost under today's definition, with what it lost and the loss (claims_lost), graded again under the same definition; each with its web step priced on the web checks the cell stored, since it searches nothing. `current` reads the criterion from the run's own template revision, so a change that landed as a later revision is never applied. Reading today's fingerprints and prices makes no model call; grading them again spends, and is applied through result_regrade_claims under a max_regrade_cost_usd cap. |
 | `column_factor` | `string` | The coordinate the columns are; a pooled ranking across the rows is checked for reversal on it. |
 | `condition_filter` | `'ok'` \| `'candidate_fail'` \| `'infra_exclude'` or `null` | List only results in this condition: ok (delivered, scored), candidate_fail (scored as a hard fail) or infra_exclude (a harness fault, in no aggregate). |
 | `confirm` | `string` | Must echo the id of what is destroyed, exactly. |

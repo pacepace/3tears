@@ -140,6 +140,11 @@ ALLOWED: dict[tuple[str, str], str] = {
         "completions: two sessions recording onto one file never interleave a line. It holds no value and "
         "nothing a host reads; a file is process-wide, so a per-host lock would let two hosts corrupt it"
     ),
+    ("threetears/evals/quick/blind.py", "_FIELD_LIMIT_LOCK"): (
+        "serialises reading a labels file under a raised csv field limit, which the csv module keeps once for the "
+        "whole process. It holds no value and nothing a host reads; a per-host lock would let one host's read put the "
+        "limit back while another's is still reading a long answer"
+    ),
     ("threetears/evals/testing/recorded_web_search.py", "_APPEND_LOCK"): (
         "serialises appends to web search recording files in the process, as recorded_completions' lock does for "
         "completions: two recorders on one file never interleave a line. It holds no value and nothing a host "
@@ -168,7 +173,8 @@ ALLOWED: dict[tuple[str, str], str] = {
     ),
     ("threetears/evals/kernel/runner_spend.py", "_SPEND"): (
         "a ContextVar, so its value is per task, never per process: the callable kind sets it around one runner "
-        "call, in that cell's own task, and resets it on leaving; it holds that call's spend ledger, never a host"
+        "call, in that cell's own task, and resets it on leaving; it holds that call's spend ledger and replay "
+        "misses, never a host"
     ),
     ("threetears/evals/kernel/eval_file.py", "_LOADING_DIR"): (
         "a ContextVar, so its value is per load and per task, never per process: loading_eval_file sets it around "

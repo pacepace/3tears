@@ -1,12 +1,17 @@
 """Render a built page at desktop, host-frame and phone widths, light and dark, and report what breaks.
 
-Usage: python3 scripts/check.py <page.html> [--out DIR] [--fonts DIR]
+Usage: python3 scripts/check.py <page.html> [--out DIR] [--failures DIR] [--fonts DIR]
 Needs: pip install playwright && playwright install chromium
 
 --fonts DIR answers the page's Google Fonts requests from a local copy instead of the network: the stylesheet request
 (fonts.googleapis.com/css2) gets DIR/fonts.css, and any other file it names, by its name, from DIR. Every other http or
 https request fails the render, named on a "blocked:" line, so a run with --fonts needs no network and says what it
 would have fetched. The package's tests run with it, over the IBM Plex faces the reference memos link.
+
+Pictures: a render that fails a check leaves a full-page PNG in --failures DIR (screenshots/ beside the page unless
+given). --out DIR asks for every render's PNG, a passing one's too, into DIR. Without --out a passing render draws
+none: a full-page picture rasterises the whole page, many screens deep at 390 px, the most memory a check asks of a
+machine. Pictures are drawn one at a time, and each render's line names its own, or "none".
 
 Each render waits for the page to draw: its web fonts loaded, then two frames. A page still loading a font after
 SETTLE_S seconds fails that render, naming the fonts it was waiting on.
@@ -28,13 +33,14 @@ rule under its header: a table is ruled with hairlines, never boxed or tinted. A
 to 43%", set in its .iv span), or a cell of figures (.figs) broken anywhere but between its figure and the bracket
 after it: its figure (.pt) and its bracket with the parentheses (.iv, or .aside for a count) each hold one line, named
 with its table's caption, heading or name. 1104 px and 688 px are the frames a host gives the page (Discodon's iframe at a 1440
-and a 1024 px window). Writes a full-page PNG per run. The eight renders run two at a time (RENDERS_AT_ONCE), each in
-a page of its own, and report together once all are drawn, in the order above; a render that raises (a screenshot past
-its timeout) fails as itself, on a FAIL line naming the error. Exit code 1 when any check fails.
+and a 1024 px window). The eight renders run two at a time (RENDERS_AT_ONCE), each in a page of its own, and report
+together once all are drawn, in the order above; a render that raises fails as itself, on a FAIL line, with an error
+line naming the page, the width, the theme and the error. A picture that cannot be drawn fails its render, whose
+findings it still reports. Exit code 1 when any check fails.
 """
 
 import asyncio, pathlib, re, sys, urllib.parse
-from playwright.async_api import async_playwright
+from playwright.async_api import Error as PlaywrightError, async_playwright
 
 # The page drawn: its web fonts loaded (the kit redraws its charts once they are), then two frames, so each chart the
 # kit sized to its box has redrawn at the width it was given; a font a redraw asks for is waited on as well. Called
@@ -350,16 +356,15 @@ CHECKS = (
 )
 
 
-#: The renders drawn at once. A full-page screenshot rasterises the whole page, and a tall page at 390 px is many
-#: screens deep: eight at once on a busy runner starved one another until a screenshot outlasted Playwright's 30 s
-#: timeout, failing a good page. Two at a time shares the browser between two renders, where eight at once shared it
-#: eight ways, and still overlaps one render's waits (its fonts, its frames) with another's work.
+#: The renders drawn at once: two overlap one render's waits (its fonts, its frames) with another's work, without
+#: sharing a busy machine's browser eight ways.
 RENDERS_AT_ONCE = 2
 
 
-async def render(browser, limit, page_path, out_dir, fonts, width, scheme):
+async def render(browser, limit, drawing, page_path, folder, every, fonts, width, scheme):
     """One render of `page_path` at `width` px in `scheme`, in a page of its own, once `limit` lets it start: whether it
-    failed, and its lines. Its page is closed however the render ends."""
+    failed, and its lines. Its picture is drawn into `folder`, holding `drawing`, when it fails or `every` render's is
+    asked for. Its page is closed however the render ends."""
     async with limit:
         pg = await browser.new_page(viewport={"width": width, "height": 900}, color_scheme=scheme)
         try:
@@ -373,44 +378,60 @@ async def render(browser, limit, page_path, out_dir, fonts, width, scheme):
             errors += await settle(pg)
             errors += [f"blocked: {url} (--fonts serves Google Fonts only)" for url in blocked]
             res = await pg.evaluate(PROBE)
-            shot = out_dir / f"{page_path.stem}-{width}-{scheme}.png"
-            await pg.screenshot(path=str(shot), full_page=True)
+            bad = bool(errors or res["scrollWidth"] > width or any(res[k] for k in CHECKS))
+            shot = "none"
+            if every or bad:
+                path = folder / f"{page_path.stem}-{width}-{scheme}.png"
+                try:
+                    folder.mkdir(parents=True, exist_ok=True)
+                    async with drawing:
+                        await pg.screenshot(path=str(path), full_page=True)
+                    shot = path
+                except (PlaywrightError, OSError) as error:
+                    # the findings are read already, so they are reported beside why the picture is missing
+                    bad = True
+                    errors.append(
+                        f"the picture of {page_path.name} at {width}px {scheme} could not be drawn: "
+                        f"{type(error).__name__}: {error}"
+                    )
         finally:
             await pg.close()
-    bad = bool(errors or res["scrollWidth"] > width or any(res[k] for k in CHECKS))
     lines = [f"{'FAIL' if bad else 'ok  '} {width}px {scheme:5}  scrollWidth={res['scrollWidth']}  screenshot={shot}"]
     lines += [f"       {k}: {line}" for k in CHECKS for line in res[k]]
     lines += [f"       error: {e}" for e in errors]
     return bad, lines
 
 
-def raised(width, scheme, error):
-    """A render that raised (a screenshot past its timeout, a page that crashed): a failed render whose lines name the
-    error, in the place its report would have had."""
+def raised(page_path, width, scheme, error):
+    """A render that raised (a page that crashed, a probe that threw): a failed render whose lines name the page, the
+    width and the error, in the place its report would have had."""
     return True, [
         f"FAIL {width}px {scheme:5}  scrollWidth=unread  screenshot=none",
-        f"       error: the render raised {type(error).__name__}: {error}",
+        f"       error: the render of {page_path.name} at {width}px {scheme} raised {type(error).__name__}: {error}",
     ]
 
 
-async def run(page_path, out_dir, fonts=None):
+async def run(page_path, folder, every=False, fonts=None):
     runs = [(width, scheme) for width in WIDTHS for scheme in SCHEMES]
     async with async_playwright() as p:
         # Chromium's shared memory goes to /tmp: in a container /dev/shm is 64 MB, too small for a full-page render
         browser = await p.chromium.launch(args=["--disable-dev-shm-usage"])
         try:
-            # RENDERS_AT_ONCE at a time, each in a page (and a context) of its own, so one page's layout, script and
-            # screenshot run beside another's rather than after it. A render that raises is returned, not thrown: it
-            # fails as itself, and every other render still finishes and reports.
-            limit = asyncio.Semaphore(RENDERS_AT_ONCE)
+            # RENDERS_AT_ONCE at a time, each in a page (and a context) of its own, so one page's layout and script
+            # run beside another's rather than after it. A render that raises is returned, not thrown: it fails as
+            # itself, and every other render still finishes and reports.
+            limit, drawing = asyncio.Semaphore(RENDERS_AT_ONCE), asyncio.Lock()
             drawn = await asyncio.gather(
-                *(render(browser, limit, page_path, out_dir, fonts, width, scheme) for width, scheme in runs),
+                *(
+                    render(browser, limit, drawing, page_path, folder, every, fonts, width, scheme)
+                    for width, scheme in runs
+                ),
                 return_exceptions=True,
             )
         finally:
             await browser.close()
     # The report keeps the order of WIDTHS, then SCHEMES, whichever render finished first.
-    renders = [raised(*at, one) if isinstance(one, BaseException) else one for at, one in zip(runs, drawn)]
+    renders = [raised(page_path, *at, one) if isinstance(one, BaseException) else one for at, one in zip(runs, drawn)]
     for _, lines in renders:
         print("\n".join(lines))
     return any(bad for bad, _ in renders)
@@ -419,7 +440,7 @@ async def run(page_path, out_dir, fonts=None):
 if __name__ == "__main__":
     args = sys.argv[1:]
     page = pathlib.Path(args[0])
-    out = pathlib.Path(args[args.index("--out") + 1]) if "--out" in args else page.parent / "screenshots"
-    fonts = pathlib.Path(args[args.index("--fonts") + 1]) if "--fonts" in args else None
-    out.mkdir(parents=True, exist_ok=True)
-    sys.exit(1 if asyncio.run(run(page, out, fonts)) else 0)
+    given = lambda flag: pathlib.Path(args[args.index(flag) + 1]) if flag in args else None
+    out = given("--out")
+    folder = out or given("--failures") or page.parent / "screenshots"
+    sys.exit(1 if asyncio.run(run(page, folder, every=out is not None, fonts=given("--fonts"))) else 0)

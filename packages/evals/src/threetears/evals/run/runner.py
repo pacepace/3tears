@@ -5822,7 +5822,8 @@ async def execute_run(
                 raise asyncio.CancelledError from failed
         finally:
             if interrupted is not None:
-                # The person's Ctrl+C leaves this cell whatever its accounting met, which it carries as its context.
+                # The person's Ctrl+C leaves this cell whatever its accounting met: a failure there is recorded above, and
+                # the interrupt does not carry it.
                 raise interrupted
         if cancelled_in_cell or cancelled_while_saving:
             raise asyncio.CancelledError
