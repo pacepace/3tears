@@ -347,12 +347,11 @@ def _luck_captions(
     )
     if beside and (reference is not None or crossing):
         several = compared_together(_drawn_families(context))
-        notes.append(
-            STRICT_INTERVAL_NOTE.format(
-                gate=STRICT_READ_ON.format(line=reference.kind) if reference is not None else "",
-                every=EVERY_COMPARISON.format(n=context.forms.count_alone(several).text) if several else "",
-            )
+        strict_note = STRICT_INTERVAL_NOTE.format(
+            gate=STRICT_READ_ON.format(line=reference.kind) if reference is not None else "",
+            every=EVERY_COMPARISON.format(n=context.forms.count_alone(several).text) if several else "",
         )
+        notes.append(strict_note)
     if any(change.shared for change in changes) and _one_base(changes) is None:
         notes.append(SHARED_CHANGES_NOTE)
     for withheld, template in ((True, LUCK_WITHHELD_NOTE), (False, NO_LUCK_NOTE)):
