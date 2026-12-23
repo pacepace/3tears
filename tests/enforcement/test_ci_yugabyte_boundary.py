@@ -86,8 +86,8 @@ def test_a_merge_into_develop_or_main_runs_both_suites_on_the_pool() -> None:
     """``yugabyte-on-merge.yml``: a push to develop or main alone, over the pushed commit.
 
     Fails if it gains another trigger (a ``pull_request`` one among them) or branch, checks out anything but the
-    pushed commit with its history, drops or reorders a suite, hands the key to another event, or lets two merges
-    into one branch each keep a run.
+    pushed commit with its history, drops or reorders a suite, hands the key to another event, lets two merges
+    into one branch each keep a run, or runs a suite for a merge the shared classifier calls documentation only.
 
     :return: nothing
     :rtype: None
@@ -110,7 +110,14 @@ def test_a_merge_into_develop_or_main_runs_both_suites_on_the_pool() -> None:
     suite, timing = _suite_steps(job)
     assert suite["env"]["TESTAMENT_KEY"] == "${{ github.event_name == 'push' && secrets.TESTAMENT_KEY || '' }}"
     assert suite["env"]["TESTAMENT_BRANCH"] == "${{ github.ref_name }}"
-    assert timing.get("if") == "!cancelled()"
+    # a merge that changed only documentation skips both, by the classifier every ci.yml job uses, fed the branch's
+    # head before the push (tests/enforcement/test_ci_doc_only_skip.py runs the script itself)
+    (scope,) = [step for step in job["steps"] if step.get("id") == "scope"]
+    assert str(scope["run"]).strip() == "./scripts/ci-scope.sh"
+    assert scope["env"] == {"EVENT_NAME": "merge", "BASE_SHA": "${{ github.event.before }}"}
+    assert job["steps"].index(scope) < job["steps"].index(suite)
+    assert suite.get("if") == "steps.scope.outputs.needed == 'true'"
+    assert timing.get("if") == "!cancelled() && steps.scope.outputs.needed == 'true'"
 
 
 def test_the_yugabyte_job_is_never_part_of_checks_verdict() -> None:

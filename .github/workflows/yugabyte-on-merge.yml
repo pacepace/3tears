@@ -5,7 +5,8 @@ name: YugabyteDB on merge
 # used to start a whole run, and four at once held the shared pool for four hours on 2026-12-23 (owner ruling that
 # day). What this leaves: a break on YugabyteDB is found after the merge, on the branch's own run; before the merge
 # only `./scripts/check-all.sh --boundary` finds it. A release merge into main runs the tree develop's run already
-# ran, and runs it whole again, since these suites are declared uncacheable. Reported, never a required status, as
+# ran, and runs it whole again, since these suites are declared uncacheable. A merge that changed only documentation
+# runs neither suite. Reported, never a required status, as
 # the nightly is (yugabyte-nightly.yml).
 
 on:
@@ -36,7 +37,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # A merge that changed only documentation runs neither suite: no integration test reads a documentation file,
+      # and nothing reads this run's result as a gate. The classifier every ci.yml job uses, fed the branch's head
+      # before the push.
+      - name: Decide whether this merge needs the suites
+        id: scope
+        env:
+          EVENT_NAME: merge
+          BASE_SHA: ${{ github.event.before }}
+        run: ./scripts/ci-scope.sh
+
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        if: steps.scope.outputs.needed == 'true'
         with:
           version: "latest"
 
@@ -44,6 +56,7 @@ jobs:
       # per event, as yugabyte-nightly.yml states it, so a trigger added here later does not inherit the key unexamined.
       - name: Test integration on YugabyteDB (testament pool)
         id: yugabyte
+        if: steps.scope.outputs.needed == 'true'
         env:
           TESTAMENT_KEY: ${{ github.event_name == 'push' && secrets.TESTAMENT_KEY || '' }}
           TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
@@ -55,7 +68,7 @@ jobs:
       # whatever the suite above ended, so one failure does not hide the other
       - name: Test integration speed tests on YugabyteDB (testament pool, each batch alone on a quiet runner)
         id: yugabyte_timing
-        if: "!cancelled()"
+        if: "!cancelled() && steps.scope.outputs.needed == 'true'"
         env:
           TESTAMENT_KEY: ${{ github.event_name == 'push' && secrets.TESTAMENT_KEY || '' }}
           TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
@@ -66,7 +79,7 @@ jobs:
 
       # the envelopes and JUnit reports, for reading a run after the fact; never the verdict
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && steps.scope.outputs.needed == 'true'
         continue-on-error: true
         with:
           name: testament-yugabyte-${{ github.ref_name }}

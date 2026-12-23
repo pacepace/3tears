@@ -364,7 +364,8 @@ They run in three places, all on the pool:
 - `./scripts/check-all.sh --boundary`, run by a change's author before a pull request into `develop`
   or `main`;
 - `.github/workflows/yugabyte-on-merge.yml`, on a merge into `develop` or `main` (a push to either).
-  A newer merge into the same branch cancels the run still going, and contains its commit. A release
+  A newer merge into the same branch cancels the run still going, and contains its commit. A merge
+  that changed only documentation runs neither suite (`scripts/ci-scope.sh`). A release
   merge into `main` runs the tree `develop`'s run already ran, whole again: the suites are declared
   uncacheable;
 - `.github/workflows/yugabyte-nightly.yml`, every night over `develop` and `evals/main`, one matrix

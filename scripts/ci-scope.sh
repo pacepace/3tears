@@ -2,6 +2,11 @@
 # Decide whether a CI run needs the suite; writes needed=true|false to $GITHUB_OUTPUT.
 #
 #   EVENT_NAME=pull_request BASE_SHA=<sha> ./scripts/ci-scope.sh
+#   EVENT_NAME=merge BASE_SHA=<the branch's head before the push> ./scripts/ci-scope.sh
+#
+# `merge` is yugabyte-on-merge.yml's: its run decides nothing a later gate reads, so a merge that changed only
+# documentation skips it, classified as a pull request's changes are. No integration test reads a documentation
+# file. A base git cannot diff against (a branch's first push) leaves the changeset empty, which runs the suite.
 #
 # One classifier for every job that skips its work on a documentation-only PR: ci.yml's `static`,
 # each `unit` shard, `unit-pool` (the testament pool route) and `loop-timing` all run it
@@ -17,7 +22,7 @@
 # `check` always reports, and a docs PR gets its green in seconds instead of minutes.
 set -uo pipefail
 
-if [ "${EVENT_NAME:-}" != "pull_request" ]; then
+if [ "${EVENT_NAME:-}" != "pull_request" ] && [ "${EVENT_NAME:-}" != "merge" ]; then
   # Every push to develop runs the full suite whatever it touched.
   # The develop -> main release PR is gated on THIS commit's stored
   # result (see ci.yml's push trigger comment), so a stamp that skipped
