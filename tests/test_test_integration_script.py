@@ -592,7 +592,7 @@ class TestEnvironmentGates:
             ("TAVILY_API_KEY", True),
             ("THREETEARS_LIVE_CLAUDE_CLI", True),
             ("THREETEARS_LIVE_price2", True),
-            ("RECORDING", False),
+            ("THREETEARS_EVALS_RECORDING", False),
             ("TAVILY_API_KEY_OLD", False),
             ("THREETEARS_LIVEX", False),
         ],

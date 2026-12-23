@@ -465,7 +465,7 @@ def test_off_the_pool_route_the_integration_step_is_not_run_and_the_gate_says_so
         pytest.param({"TESTAMENT": "OFF"}, True, True, id="testament-off-upper-case"),
         pytest.param({"THREETEARS_EVALS_RECORD": "1"}, True, False, id="record"),
         pytest.param({"THREETEARS_EVALS_RECORD": ""}, True, False, id="record-empty"),
-        pytest.param({"RECORDING": "1"}, True, True, id="recording"),
+        pytest.param({"THREETEARS_EVALS_RECORDING": "1"}, True, True, id="recording"),
         pytest.param({"THREETEARS_LIVE_CLAUDE_CLI": "1"}, True, False, id="live"),
         pytest.param({"THREETEARS_LIVEX": "1"}, True, True, id="livex"),
         pytest.param({"TAVILY_API_KEY": "a-key"}, True, False, id="tavily"),
