@@ -1256,3 +1256,10 @@ before a call were built and removed. Asked whether to ship #1659 as it stands w
 (the session's recommendation), fix two-client recording inside the branch, or park it, the owner: "yes to recs". The
 third finding ships as a known limit, stated in the changelog. The question's wording is the session's; only the quoted
 words are the owner's.
+
+**2026-12-23 (#1659 merges into evals/main).** Relayed by the Discodon session, which recorded it in its own rulings
+file. It asked the owner: "Should #1659 merge into 3tears? Recommend yes, once that session confirms its full test
+suite passed on the final version." The owner, answering three numbered questions at once: "that's all good, except the
+"in its favor" table isn't clear about what "it" is." The exception is about the report's layout. The whole unit suite
+passed on f578c25f2, the commit merged (76,922 passed, 0 failed). Not covered: a tag, a release, or a merge into develop
+or main.
