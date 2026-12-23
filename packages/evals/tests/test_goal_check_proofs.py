@@ -433,3 +433,14 @@ class TestACheckTheCurrentGrammarRefusesIsExcludedAndNamed:
         )
         assert measured_template_digest(reseeded) != measured_template_digest(template)
         assert not template_edited_since(reseeded, run)
+
+    def test_the_turns_the_world_is_disturbed_before_are_the_run_s_too(self) -> None:
+        """Flips if only the seeded state is read off the run and the perturbation turns off the template, so a host
+        that fills those in as it launches is refused its re-judge."""
+        stored = toyhost_template()
+        filled = stored.model_copy(
+            update={"world_seed": stored.world_seed.model_copy(update={"ambient_perturbation_turns": [2]})}
+        )
+        assert measured_template_digest(filled) != measured_template_digest(stored)
+        run = make_eval_run(template_digest=measured_template_digest(filled), **_world_frozen_from(filled))
+        assert not template_edited_since(stored, run)

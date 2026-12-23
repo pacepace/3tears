@@ -2,8 +2,10 @@
 
 A template is mutable and a run points at it by id, so every reader that takes a stored template for what a run's judge
 read asks first whether it still says that: a re-judge, a second judge and a judge repeat, the criterion a judge
-profile is keyed by, a run summary's intent, and a take-up of the run. :func:`template_edited_since` is that question,
-asked in one place, so no two readers answer it differently for one run.
+profile is keyed by, and a run summary's intent. :func:`template_edited_since` is that question, asked in one place, so
+no two of them answer it differently for one run, and :func:`run_template_digest` is the one digest a run is written
+with and read by. A take-up of an unfinished run asks more, since it hands candidates a world: it compares the run with
+a fresh launch (:mod:`threetears.evals.run.resume`), and asks this question only of a run that froze no digest.
 
 It lives in the kernel because its readers live in two packages that may not import each other: the run package judges
 and resumes, and the analysis package summarises.
@@ -87,6 +89,31 @@ def template_as_graded(template: EvalTemplate, refused: Mapping[str, str] | None
     )
 
 
+def run_template_digest(template: EvalTemplate, run: EvalRun) -> str:
+    """The digest ``run`` freezes of ``template`` (``EvalRun.template_digest``): its measured content as the run
+    grades it, in the world the run froze.
+
+    The one definition every writer of that field and its one reader (:func:`template_edited_since`) share, so a run
+    written any way (a launch, a copy of a run onto a copy of its template) reads as unedited against the template it
+    was written for. The goal checks the run's launch refused are left out, and the world is the run's own
+    (``resolved_world_seed``, ``resolved_ambient_perturbation_turns``), never the template's: a host may fill a
+    world's defaults in as it launches, which the stored template never states.
+
+    :param template: The template, as stored or as a launch was handed it.
+    :param run: The run, holding the checks its launch refused and the world it froze.
+    :return: A sha256 hex digest.
+    """
+    in_its_world = template_as_graded(template, run.refused_goal_checks).model_copy(
+        update={
+            "world_seed": WorldSeed(
+                namespaces=dict(run.resolved_world_seed),
+                ambient_perturbation_turns=list(run.resolved_ambient_perturbation_turns),
+            )
+        }
+    )
+    return measured_template_digest(in_its_world)
+
+
 def template_edited_since(template: EvalTemplate, run: EvalRun) -> bool:
     """Whether ``template`` may no longer say what ``run`` measured: the one rule every reader of the two asks.
 
@@ -106,15 +133,7 @@ def template_edited_since(template: EvalTemplate, run: EvalRun) -> bool:
     :return: True when what the run's judge read cannot be taken from the template.
     """
     if run.template_digest is not None:
-        launched = template_as_graded(template, run.refused_goal_checks).model_copy(
-            update={
-                "world_seed": WorldSeed(
-                    namespaces=dict(run.resolved_world_seed),
-                    ambient_perturbation_turns=list(run.resolved_ambient_perturbation_turns),
-                )
-            }
-        )
-        return run.template_digest != measured_template_digest(launched)
+        return run.template_digest != run_template_digest(template, run)
     return template.updated_at > run.created_at
 
 
@@ -122,6 +141,7 @@ __all__ = [
     "RECORD_FIELDS",
     "UNMEASURED_TEMPLATE_FIELDS",
     "measured_template_digest",
+    "run_template_digest",
     "template_as_graded",
     "template_edited_since",
 ]

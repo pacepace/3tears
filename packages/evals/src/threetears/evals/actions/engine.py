@@ -199,7 +199,7 @@ from threetears.evals.schema.models import (
 )
 from threetears.evals.schema import Segment
 from threetears.evals.kernel.claims.cuts import cut_of
-from threetears.evals.kernel.template_content import measured_template_digest, template_as_graded
+from threetears.evals.kernel.template_content import run_template_digest
 from threetears.evals.ops.jobs import AdmittedJob, start_job
 from threetears.evals.run.ceilings import CeilingRaisedError, refuse_raised_ceiling
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
@@ -2222,7 +2222,7 @@ def _lost_under_an_earlier_definition(eval_host: EvalHost, run_id: str, scope_id
         update={
             "id": str(uuid.uuid7()),
             "template_id": copied.id,
-            "template_digest": measured_template_digest(template_as_graded(copied, run.refused_goal_checks)),
+            "template_digest": run_template_digest(copied, run),
         }
     )
     storage.save_eval_run(copy)

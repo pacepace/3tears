@@ -19,6 +19,11 @@ run is now asked with the world read off the run's own frozen copy (`resolved_wo
 it: no re-judge seeds a candidate, and the run holds the world it ran in. A take-up of an unfinished run still refuses
 it, since it compares the run with a fresh launch.
 
+The jobs conformance kit's happy paths for `result_regrade_claims`, `claim_read_repeat` and `claim_recheck` copy the
+sample run onto a copy of its template, and stamped the copy with a digest of the stored template alone, so on such
+a host they were refused the same way. A run's digest now has one definition,
+`threetears.evals.kernel.template_content.run_template_digest`, which the launch, the kit and the reader share.
+
 ### evals: a written report says how likely luck is, on a short page one
 
 **Changed.**
