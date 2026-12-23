@@ -44,6 +44,9 @@ defaults, primary key, UNIQUE constraints, foreign keys + ON DELETE
 action, CHECK constraints, and indexes). The factory and the migration
 cannot diverge without that test failing.
 
+Each index is declared inside its ``Table`` with no notes of its own: its purpose, plan test and reason are its
+migration's (or the index ledger's), which the index walk applies to it by name, so they are written once.
+
 **Registration order.** ``wake_fires`` carries a composite-target FK
 on ``agent_wake_schedules(schedule_id)`` (``wake_fires_schedule_fk``)
 and a FK on ``webhook_subscriptions(subscription_id)``
@@ -116,8 +119,8 @@ def agent_wake_schedules_table(metadata: MetaData) -> Table:
     agent_wake_schedules(schedule_id) ON DELETE SET NULL``, the JSONB
     ``schedule_config`` column, the three CHECK constraints
     (``execution_mode`` / ``status`` / ``missed_fire_policy``
-    enum-by-app), every NOT NULL DEFAULT, and the four indexes
-    (including the two partial indexes).
+    enum-by-app), every NOT NULL DEFAULT, and the six indexes
+    (three of them partial).
 
     There is no DB CHECK on ``schedule_type`` (app-evolvable; validated
     in the agent-tools layer) nor on the JSONB ``schedule_config`` shape
@@ -240,40 +243,20 @@ def agent_wake_schedules_table(metadata: MetaData) -> Table:
             postgresql_where=sa_text(
                 "status = 'active' AND next_fire_at IS NOT NULL",
             ),
-            info={
-                "purpose": "packages/agent/wake/src/threetears/agent/wake/collections.py::WakeScheduleCollection.list_due_for_tick",
-                "plan_test": "packages/agent/wake/tests/integration/test_index_plans.py::test_wake_schedules_next_fire",
-                "reason": "agent_wake_schedules carries five indexes: the tick's due scan, the agent's and the user's reads",
-            },
         ),
         Index(
             "idx_wake_schedules_conv_active",
             "conversation_id",
             postgresql_where=sa_text("status = 'active'"),
-            info={
-                "purpose": "packages/agent/wake/src/threetears/agent/wake/collections.py::WakeScheduleCollection.list_active_for_conversation; packages/agent/wake/src/threetears/agent/wake/collections.py::WakeScheduleCollection.count_active_for_conversation",
-                "plan_test": "packages/agent/wake/tests/integration/test_index_plans.py::test_wake_schedules_conv_active",
-                "reason": "agent_wake_schedules carries five indexes: one conversation's active schedules, for its cap",
-            },
         ),
         Index(
             "idx_wake_schedules_user",
             "user_id",
-            info={
-                "purpose": "packages/agent/wake/src/threetears/agent/wake/rate_limit.py::_count_user_fires",
-                "plan_test": "packages/agent/wake/tests/integration/test_index_plans.py::test_wake_schedules_user",
-                "reason": "agent_wake_schedules carries five indexes: the tick's due scan, the agent's and the user's reads",
-            },
         ),
         Index(
             "idx_wake_schedules_context_from",
             "context_from_schedule_id",
             postgresql_where=sa_text("context_from_schedule_id IS NOT NULL"),
-            info={
-                "purpose": "fk:agent_wake_schedules_context_from_fk",
-                "plan_test": "packages/agent/wake/tests/integration/test_index_plans.py::test_wake_schedules_context_from",
-                "reason": "agent_wake_schedules carries five indexes: a deleted schedule's downstream wakes, set NULL",
-            },
         ),
         # v016: one conversation's schedules newest first, completed by the key (the listing's pages)
         Index(
@@ -281,21 +264,11 @@ def agent_wake_schedules_table(metadata: MetaData) -> Table:
             "conversation_id",
             sa_text("date_created DESC"),
             sa_text("schedule_id DESC"),
-            info={
-                "purpose": "packages/agent/wake/src/threetears/agent/wake/collections.py::WakeScheduleCollection.list_for_conversation",
-                "plan_test": "packages/agent/wake/tests/integration/test_index_plans.py::test_wake_schedules_conv_created",
-                "reason": "agent_wake_schedules carries six indexes: one conversation's schedules listed newest first",
-            },
         ),
         Index(
             "idx_wake_schedules_agent_status",
             "agent_id",
             "status",
-            info={
-                "purpose": "packages/agent/wake/src/threetears/agent/wake/collections.py::WakeScheduleCollection.list_for_agent; packages/agent/wake/src/threetears/agent/wake/rate_limit.py::_count_active; packages/agent/wake/src/threetears/agent/wake/rate_limit.py::_count_agent_fires",
-                "plan_test": "packages/agent/wake/tests/integration/test_index_plans.py::test_wake_schedules_agent_status",
-                "reason": "agent_wake_schedules carries five indexes: the tick's due scan, the agent's and the user's reads",
-            },
         ),
         info={
             L1_EVICTION_INFO: Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills")
@@ -320,7 +293,7 @@ def wake_fires_table(metadata: MetaData) -> Table:
     ``'dispatching'`` placeholder added in v004
     (``wake_fires_status_check``), the ``actual_fired_at`` /
     ``date_created`` server defaults, the ``display_suppressed`` boolean
-    default, and the three indexes (two partial).
+    default, and the four indexes (three partial).
 
     Register both FK target tables on the same metadata first --
     :func:`agent_wake_schedules_table` and
@@ -427,32 +400,17 @@ def wake_fires_table(metadata: MetaData) -> Table:
             "schedule_id",
             sa_text("actual_fired_at DESC"),
             postgresql_where=sa_text("schedule_id IS NOT NULL"),
-            info={
-                "purpose": "packages/agent/wake/src/threetears/agent/wake/rate_limit.py::check_fire_limits; packages/agent/wake/src/threetears/agent/wake/rate_limit.py::_count_agent_fires; packages/agent/wake/src/threetears/agent/wake/rate_limit.py::_count_user_fires; packages/agent/wake/src/threetears/agent/wake/collections.py::WakeFireCollection.list_for_schedule",
-                "plan_test": "packages/agent/wake/tests/integration/test_index_plans.py::test_wake_fires_schedule_time",
-                "reason": "wake_fires carries five indexes: one schedule's recent fires, its rate limit and its history",
-            },
         ),
         Index(
             "idx_wake_fires_webhook_time",
             "webhook_subscription_id",
             sa_text("actual_fired_at DESC"),
             postgresql_where=sa_text("webhook_subscription_id IS NOT NULL"),
-            info={
-                "purpose": "packages/agent/wake/src/threetears/agent/wake/rate_limit.py::check_fire_limits; packages/agent/wake/src/threetears/agent/wake/rate_limit.py::_count_agent_fires; packages/agent/wake/src/threetears/agent/wake/rate_limit.py::_count_user_fires; packages/agent/wake/src/threetears/agent/wake/collections.py::WakeFireCollection.list_for_subscription",
-                "plan_test": "packages/agent/wake/tests/integration/test_index_plans.py::test_wake_fires_webhook_time",
-                "reason": "wake_fires carries five indexes: one subscription's recent fires, its rate limit and its history",
-            },
         ),
         Index(
             "idx_wake_fires_conv_time",
             "conversation_id",
             sa_text("actual_fired_at DESC"),
-            info={
-                "purpose": "packages/agent/wake/src/threetears/agent/wake/collections.py::WakeFireCollection.list_for_conversation",
-                "plan_test": "packages/agent/wake/tests/integration/test_index_plans.py::test_wake_fires_conv_time",
-                "reason": "wake_fires carries five indexes: one conversation's newest fires, a page at a time",
-            },
         ),
         # v011: the fires in flight, the reaper's sweep
         Index(
@@ -460,11 +418,6 @@ def wake_fires_table(metadata: MetaData) -> Table:
             "status",
             "actual_fired_at",
             postgresql_where=sa_text("status = 'dispatching'"),
-            info={
-                "purpose": "packages/agent/wake/src/threetears/agent/wake/collections.py::WakeFireCollection.reap_stale_dispatching; packages/agent/wake/src/threetears/agent/wake/manual.py::_in_flight",
-                "plan_test": "packages/agent/wake/tests/integration/test_index_plans.py::test_wake_fires_dispatching",
-                "reason": "wake_fires carries five indexes: the reaper's in-flight sweep and the agent and user fire counts",
-            },
         ),
         info={
             L1_EVICTION_INFO: Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills")
@@ -570,18 +523,10 @@ def webhook_subscriptions_table(metadata: MetaData) -> Table:
         Index(
             "idx_webhook_subs_user",
             "user_id",
-            info={
-                "purpose": "packages/agent/wake/src/threetears/agent/wake/rate_limit.py::_count_user_fires",
-                "plan_test": "packages/agent/wake/tests/integration/test_index_plans.py::test_webhook_subs_user",
-            },
         ),
         Index(
             "idx_webhook_subs_agent",
             "agent_id",
-            info={
-                "purpose": "packages/agent/wake/src/threetears/agent/wake/collections.py::WebhookSubscriptionCollection.list_for_agent; packages/agent/wake/src/threetears/agent/wake/rate_limit.py::_count_agent_fires",
-                "plan_test": "packages/agent/wake/tests/integration/test_index_plans.py::test_webhook_subs_agent",
-            },
         ),
         info={
             L1_EVICTION_INFO: Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills")
@@ -646,10 +591,6 @@ def webhook_refusals_table(metadata: MetaData) -> Table:
             "idx_webhook_refusals_sub_time",
             "subscription_id",
             sa_text("last_refused_at DESC"),
-            info={
-                "purpose": "packages/agent/wake/src/threetears/agent/wake/collections.py::WebhookSubscriptionCollection.list_refusals",
-                "plan_test": "packages/agent/wake/tests/integration/test_index_plans.py::test_webhook_refusals_sub_time",
-            },
         ),
         info={
             L1_EVICTION_INFO: Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills")

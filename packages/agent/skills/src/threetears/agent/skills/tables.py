@@ -33,6 +33,9 @@ constraints, foreign key + ON DELETE action, CHECK constraints, and
 indexes). The factory and the migration cannot diverge without that
 test failing.
 
+Each index is declared inside its ``Table`` with no notes of its own: its purpose, plan test and reason are its
+migration's (or the index ledger's), which the index walk applies to it by name, so they are written once.
+
 **Trigger-maintained ``search_vector``.** Mirroring the agent-memory
 ``memories`` / ``media_content`` factories, the ``search_vector``
 TSVECTOR column is declared here but the FTS trigger + function DDL is
@@ -314,10 +317,6 @@ def agent_skill_invocations_table(metadata: MetaData) -> Table:
             "conversation_id",
             sa_text("invoked_at DESC"),
             sa_text("invocation_id ASC"),
-            info={
-                "purpose": "packages/agent/skills/src/threetears/agent/skills/collections.py::AgentSkillInvocationCollection.list_for_conversation",
-                "plan_test": "packages/agent/skills/tests/integration/test_index_plans.py::test_skill_invocations_conv_key",
-            },
         ),
         info={
             L1_EVICTION_INFO: Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills")
