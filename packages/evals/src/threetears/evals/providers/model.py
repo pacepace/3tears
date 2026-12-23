@@ -992,7 +992,9 @@ class Model:
     variable tried. No other failure fails over. A fallback the environment does not set is refused at construction.
 
     **Recording.** Given ``recording=``, a file that exists is replayed, offline and free, and ``RECORD=1`` in the
-    environment records it again live (started afresh by the first model built on it in the run). A file that does
+    environment records it again live (started afresh by the first model built on it in the run).
+    ``RECORD=missing`` replays every call the file holds and records only those it lacks, rewriting none (what
+    completes a recording after a release, or your code, asks something more). A file that does
     not exist yet is recorded live. A replay serves only calls recorded under the same model and request settings,
     and refuses any other by name (:class:`~threetears.evals.testing.RecordingRefused`). **A replay serves each
     recorded call once per model, so build a model per eval:** one model shared by two evals in a process, or by one
@@ -1152,8 +1154,12 @@ class Model:
             reasoning_effort=asked.reasoning_effort,
             reasoning_max_tokens=asked.reasoning_max_tokens,
         )
-        rerecording = os.environ.get("RECORD") == "1"
-        replaying = self.recording is not None and self.recording.exists() and not rerecording
+        record = os.environ.get("RECORD")
+        rerecording = record == "1"
+        held = self.recording is not None and self.recording.exists() and not rerecording
+        #: Over a file that is there: its calls replayed, and only those it lacks sent and appended.
+        completing = held and record == "missing"
+        replaying = held and not completing
         self._client: _Live | RecordedCompletions
         self._live: _Live | None = None
         self._last_price_refresh: PriceRefresh | None = None
@@ -1216,6 +1222,9 @@ class Model:
             self._turns = RecordedTurns.record(live, self.turn_recording)
         if self.recording is None:
             self._client = live
+            return
+        if completing:
+            self._client = RecordedCompletions.record_missing(live, self.recording, settings=self._settings)
             return
 
         # The run's start is read whenever this run records, before the file is looked at: a file this run goes on to

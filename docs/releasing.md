@@ -67,6 +67,18 @@ An intra-family API addition ships in a MINOR bump
         organisation `pacepace`, repository `3tears`, workflow `release.yml`.
      5. Delete the secret (`gh secret delete NPM_TOKEN`) and revoke the token. Later releases
         publish by OIDC with no secret.
+   - **The hosts' recorded evals imports** (`packages/evals/tests/fixtures/host_imports/` and `host_test_imports/`):
+     any removal of a public `3tears-evals` name re-records each host's lists first, from the host's newest develop, in
+     the same change. A list says what its host used when it was recorded, so before the release PR check that each
+     still holds, with a checkout of the host:
+     ```
+     git -C <checkout> fetch origin
+     DISCODON_CHECKOUT=<checkout> TESTAMENT=off TESTAMENT_OFF_REASON="host checkout is local" \
+       ./scripts/test.sh evals packages/evals/tests/test_host_imports_are_declared.py
+     ```
+     It fails naming each name a list would gain or lose. Record again with
+     `uv run python packages/evals/scripts/record_host_imports.py discodon <checkout> --ref origin/develop`. With no
+     `DISCODON_CHECKOUT` the comparison skips, as it does in CI.
    - **`packages/evals/MIGRATIONS.toml`:** in the same PR, rename its `version = "unreleased"`
      section to the version being tagged (keep its `since`). The tag must ship with its section named
      for it: `release_notes.py v<version>` reads it by that name, and the next release starts a new
