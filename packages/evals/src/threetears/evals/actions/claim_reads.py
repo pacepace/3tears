@@ -25,7 +25,7 @@ from threetears.evals.kernel.claims.grading import grade_tally
 from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.kernel.host.eval_host import EvalHost
 from threetears.evals.kernel.offload import run_blocking
-from threetears.evals.kernel.template_content import measured_template_digest
+from threetears.evals.kernel.template_content import measured_template_digest, template_as_graded
 from threetears.evals.ops.claim_reads import (
     CLAIM_READ_ANSWER_ACTION,
     ClaimReadLine,
@@ -387,7 +387,7 @@ def _graded_copy(eval_host: EvalHost, run_id: str, scope_id: str, fingerprint: s
         update={
             "id": str(uuid.uuid7()),
             "template_id": copied.id,
-            "template_digest": measured_template_digest(copied),
+            "template_digest": measured_template_digest(template_as_graded(copied, run.refused_goal_checks)),
         }
     )
     storage.save_eval_run(copy)

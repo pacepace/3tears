@@ -15,7 +15,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from threetears.evals.providers import Catalogue, Model
+from threetears.evals.providers import Catalogue, Clients, Model
 from threetears.evals.quick import EXIT_OK, EXIT_REFUSED, EXIT_RUN_DID_NOT_COMPLETE
 from threetears.evals.quick.files import main
 from threetears.evals.testing import RecordingRefused
@@ -118,10 +118,8 @@ def test_a_recording_without_the_judge_s_example_calls_is_refused_by_name_then_c
     assert _sent() == 0
 
 
-async def test_a_model_at_another_temperature_than_its_recording_s_is_refused_before_it_sends(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sent: list[float | None] = []
+def _provider(sent: list[float | None]) -> httpx.MockTransport:
+    """A scripted provider that notes the temperature of each request it is sent."""
 
     def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
@@ -131,7 +129,14 @@ async def test_a_model_at_another_temperature_than_its_recording_s_is_refused_be
         usage = {"prompt_tokens": 40, "completion_tokens": 12, "cost": 0.00001, "is_byok": False}
         return httpx.Response(200, json={"model": "scripted/judge", "choices": [choice], "usage": usage})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+    return httpx.MockTransport(respond)
+
+
+async def test_a_model_at_another_temperature_than_its_recording_s_is_refused_before_it_sends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[float | None] = []
+    async with httpx.AsyncClient(transport=_provider(sent)) as http:
 
         def model(temperature: float) -> Model:
             return Model(
@@ -146,10 +151,40 @@ async def test_a_model_at_another_temperature_than_its_recording_s_is_refused_be
         await model(0.7).text("held")
         monkeypatch.setenv("RECORD", "missing")
         with pytest.raises(RecordingRefused, match="at temperature 0.7, and this client asks for temperature 0.2"):
-            model(0.2)
+            await model(0.2).text("new")
         assert await model(0.7).text("new") == "said"
 
     assert sent == [0.7, 0.7]
+
+
+async def test_a_role_s_model_completes_the_recording_its_factory_made_at_the_engine_s_temperature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The model a role is given as states no temperature and sends nothing: the ones built from it do, at the engine's."""
+    sent: list[float | None] = []
+    async with httpx.AsyncClient(transport=_provider(sent)) as http:
+
+        async def judged(*asked: str, temperature: float = 0.0) -> list[str]:
+            catalogue = Catalogue(http=http)
+            judge = Model("scripted/judge", api_key="scripted", recording="judge.jsonl", http=http, catalogue=catalogue)
+            clients = Clients(judge=judge, catalogue=catalogue)
+            client = clients("judge", None, temperature=temperature)
+            return [(await client.generate(system="Grade it.", user=user)).content for user in asked]
+
+        await judged("held")
+        held = Path("judge.jsonl").read_bytes()
+        monkeypatch.setenv("RECORD", "missing")
+        assert await judged("held", "new") == ["said", "said"]
+        assert sent == [0.0, 0.0], "the held call is replayed and the new one sent once"
+        assert Path("judge.jsonl").read_bytes().startswith(held)
+
+        with pytest.raises(RecordingRefused, match="at temperature 0.0, and this client asks for temperature 0.7"):
+            await judged("another", temperature=0.7)
+        assert sent == [0.0, 0.0]
+
+        monkeypatch.delenv("RECORD")
+        assert await judged("held", "new") == ["said", "said"]
+        assert sent == [0.0, 0.0]
 
 
 def test_a_recording_refused_while_the_file_loads_is_a_refusal_too(capsys: pytest.CaptureFixture[str]) -> None:
