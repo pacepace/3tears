@@ -5,7 +5,9 @@ mean, so a verdict, a gate, a floor, a margin or a stopping rule read on it woul
 
 - **Only the readers named here import it**, anywhere in the package, however the import is written and wherever it
   sits; a module that starts to is red until someone says it decides nothing.
-- **No file a certified claim rests on is, or imports, one of those readers**, so no decision reaches luck through one.
+- **No file that decides is, or imports, luck or one of those readers**, so no decision reaches luck through one. The
+  figure's own error rate is certified (``stats_certificate.py``, ``luck.*``), which makes it a file the certificate is
+  counted on (``FOR_A_READER``) and not one that decides (``DECIDES``).
 """
 
 from __future__ import annotations

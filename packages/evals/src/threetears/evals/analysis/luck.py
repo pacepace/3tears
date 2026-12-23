@@ -4,7 +4,8 @@
 difference could be by the same reading, and :func:`luck_misled` when both are withheld. They stand apart from
 :mod:`~threetears.evals.analysis.stats`, whose tests decide: the paired sign-flip is exact for arms that are the same and
 too eager as a test of the mean on skewed values, so no verdict, gate, floor, margin or stopping rule imports this
-module (``tests/test_luck_decides_nothing.py``).
+module (``tests/test_luck_decides_nothing.py``). How often the figure reads 10% or less, and 1% or less, between identical
+arms, and that the range agrees with it, is certified (``tests/stats_certificate.py``, the ``luck.*`` claims).
 """
 
 from __future__ import annotations

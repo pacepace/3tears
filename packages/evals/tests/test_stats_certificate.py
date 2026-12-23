@@ -6,7 +6,7 @@ than simulated on every build: the certification command counts each claim and w
 of every repository file the certification imports, derived from the code. Here, in seconds,
 the certificate is held to the files that decide its claims: when any has changed since it was certified its claims are stale, and this
 fails naming the files, the claims and the command that certifies again. Those are the files that compute a reading or state a claim
-(``DECIDES``); the rest of what the certification imports is held at a tag (``tests/enforcement/test_a_tag_carries_a_current_statistics_certificate.py``). Every claim's count is
+(``COUNTED``); the rest of what the certification imports is held at a tag (``tests/enforcement/test_a_tag_carries_a_current_statistics_certificate.py``). Every claim's count is
 read again against its target, so a certificate written with a claim that fails cannot pass either.
 """
 
@@ -22,7 +22,7 @@ from packages.evals.tests.stats_certificate import (
     CERTIFICATE,
     CLAIMS,
     COMMAND,
-    DECIDES,
+    COUNTED,
     ENTRY_POINTS,
     ROOT,
     closure,
@@ -139,7 +139,7 @@ def test_every_certified_claim_clears_its_target() -> None:
 
 def test_every_file_that_decides_a_claim_is_imported_by_the_certification() -> None:
     """A path mistyped, moved or no longer imported would hold nothing while reading as a guard."""
-    assert sorted(set(DECIDES) - set(closure())) == []
+    assert sorted(set(COUNTED) - set(closure())) == []
 
 
 def test_every_simulation_module_is_one_that_decides() -> None:
@@ -156,13 +156,14 @@ def test_every_simulation_module_is_one_that_decides() -> None:
         for path in closure()
         if path.startswith("packages/evals/tests/") and "/fixtures/" not in path and path not in held_at_a_tag
     }
-    assert sorted(support - set(DECIDES)) == []
+    assert sorted(support - set(COUNTED)) == []
 
 
 _SRC = "packages/evals/src/threetears/evals/"
 
 #: The package modules a deciding file imports that are held at a tag rather than making the certificate stale, under why.
-#: A module that computes or selects a figure a claim counts belongs in ``DECIDES`` instead.
+#: A module that computes or selects a figure a claim counts belongs in ``DECIDES`` instead,
+#: or in ``FOR_A_READER`` where no decision reads it.
 HELD_AT_A_TAG = {
     "a package's front door: names re-exported, no figure computed": (
         "__init__.py",
@@ -243,17 +244,17 @@ HELD_AT_A_TAG = {
 
 def test_every_package_module_a_deciding_file_imports_is_placed() -> None:
     """Each decides, or is held at a tag for a stated reason; a module newly imported, or no longer, fails here."""
-    imported = imported_files(DECIDES)
+    imported = imported_files(COUNTED)
     package = {path for path in imported if path.startswith(_SRC)}
     held = [_SRC + path for paths in HELD_AT_A_TAG.values() for path in paths]
     assert len(held) == len(set(held)), "a module is held for two reasons"
-    unplaced = sorted(package - set(DECIDES) - set(held))
-    assert unplaced == [], f"imported by a file that decides, neither in DECIDES nor held at a tag: {unplaced}"
+    unplaced = sorted(package - set(COUNTED) - set(held))
+    assert unplaced == [], f"imported by a file that decides, in neither list nor held at a tag: {unplaced}"
     no_longer = sorted(set(held) - package)
     assert no_longer == [], f"held at a tag but imported by no file that decides: {no_longer}"
 
 
-@pytest.mark.parametrize("path", DECIDES)
+@pytest.mark.parametrize("path", COUNTED)
 def test_a_file_that_decides_makes_every_claim_stale(path: str) -> None:
     document = read()
     files = {**document["files"], path: "0" * 64}
@@ -265,11 +266,11 @@ def test_a_file_that_decides_makes_every_claim_stale(path: str) -> None:
 def test_a_file_the_engine_merely_imports_makes_none_stale() -> None:
     document = read()
     files = {**document["files"], "packages/evals/src/threetears/evals/actions/engine.py": "0" * 64}
-    current = {**files, **{path: file_digest(path) for path in DECIDES}}
+    current = {**files, **{path: file_digest(path) for path in COUNTED}}
     assert stale({**document, "files": current, "digest": sources_digest(current)}) == []
 
 
 def test_a_record_of_files_not_the_one_it_was_written_with_is_stale() -> None:
     document = read()
-    current = {**document["files"], **{path: file_digest(path) for path in DECIDES}}
+    current = {**document["files"], **{path: file_digest(path) for path in COUNTED}}
     assert len(stale({**document, "files": current, "digest": "0" * 64})) == len(document["claims"])
