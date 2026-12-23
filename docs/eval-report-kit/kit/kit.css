@@ -115,6 +115,14 @@ code,.mono{font-family:var(--f-mono)}
 [data-page="doc"]>.bluf :is(p,li){max-width:var(--one)}
 [data-page="doc"]>.bluf :is(p:not(.how),li){text-wrap:pretty}
 .sure{font-weight:600;color:var(--warn)}
+/* what each aspect tests, small, so the table's first column needs no explaining and the headline stays the largest */
+.tests{font-size:var(--t-sm);line-height:1.5;color:var(--ink-2)}
+.tests>p{font-weight:600}
+.tests dl{margin:.2rem 0 0;display:grid;grid-template-columns:fit-content(11rem) minmax(0,1fr);gap:.15rem 1rem}
+.tests dl>div{display:contents}
+.tests dt{font-weight:600;color:var(--ink);overflow-wrap:anywhere}
+.tests dd{margin:0;min-width:0;text-wrap:pretty}
+.tests .n{color:var(--muted);white-space:nowrap}
 .versus{display:grid;gap:.45rem;min-width:0}
 .versus table{font-size:var(--t-base);line-height:1.4}
 .versus .tbl :is(th,td){padding:.28rem .75rem;min-width:0;vertical-align:baseline}
@@ -181,6 +189,8 @@ section>header .body{color:var(--ink-2)}
    so the verdict is never past the edge */
 @media (max-width:560px){
   [data-page="doc"]>.bluf>h1 .id{white-space:normal}
+  .tests dl{grid-template-columns:minmax(0,1fr);gap:0}
+  .tests dd{margin-bottom:.3rem}
   .points dl>div,.caveats.weigh dl>div{grid-template-columns:minmax(0,1fr)}
   .caveats.weigh>:not(dl){margin-left:0}
   .versus table{font-size:var(--t-sm)}

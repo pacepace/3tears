@@ -24,7 +24,7 @@ Read with this file: `principles.md`, `stories.md`, `charts.md`, `statistics.md`
 | Field | Purpose |
 |---|---|
 | `story` | The dominant form (`stories.md`). It describes the report; it selects nothing. |
-| `headline`, `compare`, `also_tested`, `decision`, `lede`, `flag` | Page one (`writing.md`): the call and its one reason, what the table compares, the arms it leaves out, at most four short entries. |
+| `headline`, `tests`, `compare`, `also_tested`, `decision`, `lede`, `flag` | Page one (`writing.md`): the call and its one reason, what each aspect tests, what the table compares, the arms it leaves out, at most four short entries. |
 | `recommends` | The arms the report recommends, by id; empty for no call. |
 | `confidence` | `high`, `high_if_immaterial` or `low`, and each open caveat that bears on the whole call with its `material_if` clause (`principles.md`). |
 | `claims` | The evidence under page one. Order is page order. Each has `text` (its first sentence is the heading), `weight` (lead, support, detail), `evidence` (one block kind, a tool query, a caption) and the `caveats` said beside it. The first claim shows the headline's reason. |
@@ -42,7 +42,7 @@ One tool, `evals_analyst`; each call is `{"action": "<name>", ...}` and, but for
 | Workflow | Action | Key parameters | Use it for |
 |---|---|---|---|
 | snapshot | `report_snapshot_freeze` | `campaign_id` or `analysis_id` | Freeze the evidence, unless you were handed a `snapshot_id` |
-| facts | `campaign_overview` | | Call first: what the campaign set out to learn and what it recorded but does not compare, arms (what each was set to, a long text by what it changes in another arm's, and who served its model calls), aspects (whether each two ran the same cases, and each source's share of an arm's cost gap), measure keys, criteria (a late one names the aspects it touches), caveats, prior insights |
+| facts | `campaign_overview` | | Call first: what the campaign set out to learn and what it recorded but does not compare, arms (what each was set to, a long text by what it changes in another arm's, and who served its model calls), aspects (what each one's eval says it tests, whether each two ran the same cases, and each source's share of an arm's cost gap), measure keys, criteria (a late one names the aspects it touches), caveats, prior insights |
 | | `readings_list` | `aspect_filter`, `arm_filter` | Readings against the control, pairs, floors, bars |
 | | `contrasts_list` | `arm_filter`, `measure_filter`, `aspect_filter` | Every difference against the control (with none, against the reference arm or in pairs, each naming its `against`, untested): the corrected contrasts and their families, then every other measure and judged dimension, aspect by aspect, the least likely by luck first; each with its luck and, where the control ran twice, how far its two runs differed |
 | | `measure_read` | `measure_key`, `by` (arm, stratum, task, cell), `statistics` | One measure's figures; without `statistics`, every one held, its interval (`ci` or `half_width`) and level among them; on a cost, each arm's cost by source |

@@ -50,6 +50,7 @@ __all__ = [
     "DocCompareRow",
     "DocConfidence",
     "DocEntry",
+    "DocTest",
     "DocEvidence",
     "DocFinding",
     "DocNext",
@@ -151,6 +152,16 @@ class DocCompare(EvalDocumentModel):
         "trials each rate is over and what passes."
     )
     aside: str = Field(description="What those lines had no room for, which Method says; empty for none.")
+
+
+class DocTest(EvalDocumentModel):
+    """What one aspect tests, in the writer's line, with how many checks a trial on it has to meet."""
+
+    aspect: str = Field(description="The aspect's name, as the tables print it.")
+    text: ModelProse = Field(description="What it tests, its keys written out.")
+    checks: str = Field(
+        description="How many checks a trial has to meet, code's; empty where the input states no rule."
+    )
 
 
 class DocEntry(EvalDocumentModel):
@@ -285,6 +296,17 @@ class DocPage(EvalDocumentModel):
     headline: ModelProse
     lede: ModelProse = Field(description="One sentence under the headline; empty for none.")
     flag: ModelProse = Field(description="What a reader must know first; empty for none.")
+    # Both left out while empty, so the page of a document that says none is the page it was.
+    tests_title: str = Field(
+        default="",
+        exclude_if=lambda said: not said,
+        description="Code's line over the tests: how many, and the cases each ran.",
+    )
+    tests: list[DocTest] = Field(
+        default_factory=list,
+        exclude_if=lambda held: not held,
+        description="What each aspect tests, under the headline.",
+    )
     compare: DocCompare | None = Field(description="Page one's comparison table; None where it compares nothing.")
     also_tested: ModelProse = Field(
         description="One or two sentences on the arms the table leaves out; empty for none."

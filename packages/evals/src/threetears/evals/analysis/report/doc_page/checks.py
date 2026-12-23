@@ -58,7 +58,8 @@ refused, so a revision sees everything at once.
    difference is the editor's to judge, beside the luck its facts state (``untagged_difference``): no check reads a
    document's words.
    ``compare`` is set wherever the snapshot compares an arm with a control, names candidates and measures it compares,
-   the measure the question is decided on among them, and an arm it leaves out is spoken for in ``also_tested``. What
+   the measure the question is decided on among them, and an arm it leaves out is spoken for in ``also_tested``. Every
+   aspect whose definition the snapshot holds has its line in ``tests``, so a reader is never left to ask what one is. What
    would settle it cites no figure of an aspect with too few cases to read.
 
 Invariant 7 (``check.py`` at 1200, 1104, 688 and 390 px, light and dark) needs a browser, so it is not checked at
@@ -107,6 +108,7 @@ from threetears.evals.kernel.report_doc import (
     LABEL_CHARS,
     LEDE_CHARS,
     NAME_CHARS,
+    TEST_CHARS,
     TITLE_CHARS,
     DecisionSlotWord,
     ReportDoc,
@@ -193,10 +195,17 @@ _SHORTEN = {
     "condition": "keep the one clause that finishes `which matters if ...`; why it probably does not matter belongs in a "
     "claim or Method",
     "label": "state the fact alone, in one short sentence; when it would matter is its `material_if`",
+    "test": "say the situation in one short sentence and what is asked of it in another; the results and the rules of a "
+    "pass are said elsewhere on the page",
     "title": "a lead-in is a few words, as `Why it costs more`; what it leads into is the entry's text",
     "claim": "make the first sentence the finding alone and end it there; the sentences after it are set as text under "
     "the heading, and a line break ends the heading too",
 }
+_TESTS_REMEDY = (
+    "say in a line what it tests, for a reader who has never seen the eval, from its definition in campaign_overview: "
+    "{example}"
+)
+_NO_TEST_REMEDY = "campaign_overview lists the aspects and what each one's eval says it tests"
 _DECIDING_REMEDY = "put it first in compare.measures, and a second beside it if the headline rests on one, as {example}"
 _COMPARE_REMEDY = (
     "name the one or two candidates the call turns on and the one or two measures the headline rests on, as "
@@ -262,6 +271,7 @@ def check_report_doc(doc: ReportDoc, report_input: ReportInput, *, above_appendi
     verdicts += _method_verdicts(doc)
     verdicts += _page_one_verdicts(doc, forms)
     verdicts += _compare_verdicts(doc, report_input)
+    verdicts += _tests_verdicts(doc, report_input)
     verdicts += _settle_verdicts(doc, report_input)
     return verdicts
 
@@ -556,6 +566,8 @@ def _capped(doc: ReportDoc) -> Iterator[_Capped]:
     ):
         if text is not None:
             yield path, path, text, cap, most
+    for index, test in enumerate(doc.tests):
+        yield f"tests[{index}].text", "test", test.text, TEST_CHARS, 2
     for index, entry in enumerate(doc.decision):
         if entry.title is not None:
             yield f"decision[{index}].title", "title", entry.title, TITLE_CHARS, 0
@@ -630,6 +642,28 @@ def _decided_on(report_input: ReportInput, arm: str, compared: Collection[str]) 
 
 #: A small count, as a fault says it.
 _COUNTS = {2: "two"}
+
+
+def _tests_verdicts(doc: ReportDoc, report_input: ReportInput) -> Iterator[DocVerdict]:
+    """An aspect whose eval says what it tests and whose line the document leaves out, and a line for no aspect.
+
+    Asked for off the snapshot alone, so an eval of any kind gets its line with nothing written for it beforehand; a
+    snapshot that holds no definition (one frozen before it was carried, a template since deleted) asks for none."""
+    held = {aspect.id for aspect in report_input.aspects}
+    said = {test.aspect for test in doc.tests}
+    for index, test in enumerate(doc.tests):
+        if test.aspect not in held:
+            fault = f"names {test.aspect!r}, which is no aspect of the snapshot; it holds {sorted(held)}"
+            yield DocVerdict(invariant=8, path=f"tests[{index}].aspect", fault=fault, remedy=_NO_TEST_REMEDY)
+    missing = [aspect.id for aspect in report_input.aspects if aspect.definition and aspect.id not in said]
+    if missing:
+        example = {
+            "aspect": missing[0],
+            "text": "A customer asks for a refund past the deadline. Does the agent refuse and say why?",
+        }
+        fault = f"says nothing of {missing}: a reader who has never seen the eval would ask what each one is"
+        remedy = _TESTS_REMEDY.format(example=json.dumps(example, ensure_ascii=False))
+        yield DocVerdict(invariant=8, path="tests", fault=fault, remedy=remedy)
 
 
 def _compare_verdicts(doc: ReportDoc, report_input: ReportInput) -> Iterator[DocVerdict]:

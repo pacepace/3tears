@@ -12,7 +12,7 @@ with no class, style or script of its own:
   editor's review left findings open, as a ``.callout.warn`` (``data-part="draft"``); where part of a
   stored document no longer reads, code's note, as a ``.callout.warn`` (``data-part="degraded"``);
 - ``.bluf``, page one: the ``h1`` headline; how weak the call is, only where it is weak (``.sure``); the ``.lede`` and
-  the amber ``.flag`` where the document has one; the comparison table (``.versus``, a row group per measure, its verdict
+  the amber ``.flag`` where the document has one; what each aspect tests (``.tests``, ``data-part="tests"``); the comparison table (``.versus``, a row group per measure, its verdict
   words set stronger the less likely luck is) with the one line saying how to read luck, and the arms it leaves out
   (``.also``); the entries (``.points``), under an ``h2`` naming what they are read about, a ``dl`` of what each is and
   what it says; and the caveats (``.before``, ``data-part="confidence"``): how sure the call is where no luck figure
@@ -240,6 +240,19 @@ def _entry(entry: DocEntry) -> str:
         f'<div data-slot="{escape(entry.key)}"><dt dir="auto">{_prose(entry.title)}{_COLON}</dt>'
         f'<dd dir="auto">{_prose(entry.text)}</dd></div>'
     )
+
+
+def _tests(page: DocPage) -> list[str]:
+    """What each aspect tests, small, between the headline and the table whose rows name them."""
+    if not page.tests:
+        return []
+    rows = "".join(
+        f'<div><dt>{_said(test.aspect)}{_COLON}</dt><dd dir="auto">{_prose(test.text)}'
+        + (f' <span class="n">({escape(test.checks)})</span>' if test.checks else "")
+        + "</dd></div>"
+        for test in page.tests
+    )
+    return [f'<div class="tests" data-part="tests"><p>{escape(page.tests_title)}</p><dl>{rows}</dl></div>']
 
 
 def _entries(page: DocPage) -> list[str]:
@@ -499,6 +512,7 @@ def doc_page_html(page: DocPage, *, static: bool = False, record: Sequence[str] 
             if page.flag
             else []
         ),
+        *_tests(page),
         *([_compare(page.compare)] if page.compare is not None else []),
         *([f'<p class="also" data-part="also" dir="auto">{_prose(page.also_tested)}</p>'] if page.also_tested else []),
         *_entries(page),

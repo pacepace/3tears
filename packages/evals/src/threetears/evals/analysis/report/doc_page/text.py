@@ -192,6 +192,14 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
         yield [one_line(page.lede)]
     if page.flag:
         yield [one_line(page.flag)]
+    if page.tests:
+        yield [
+            f"{page.tests_title}:",
+            *(
+                f"- {one_line(test.aspect)}: {one_line(test.text)}{f' ({test.checks})' if test.checks else ''}"
+                for test in page.tests
+            ),
+        ]
     if page.compare is not None:
         yield [
             *pipe_table(*compare_rows(page.compare)),

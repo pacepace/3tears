@@ -78,6 +78,7 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocOmitted,
     DocPage,
     DocTerm,
+    DocTest,
 )
 from threetears.evals.analysis.report.doc_page.words import (
     RUNS_TERM,
@@ -98,6 +99,9 @@ from threetears.evals.analysis.report.doc_page.words import (
     SURE_SAID,
     SWITCH_FROM,
     SWITCH_TO,
+    TESTS_CASES,
+    TESTS_CHECKS,
+    TESTS_SAID,
     UNRESOLVED,
 )
 from threetears.evals.analysis.report.keys.names import input_check_name
@@ -125,7 +129,7 @@ from threetears.evals.analysis.report.call import (
     caveat_touches,
     every_caveat,
 )
-from threetears.evals.analysis.report_input import ReportInput
+from threetears.evals.analysis.report_input import Aspect, ReportInput
 from threetears.evals.analysis.report.doc_page.prose import reads_as_a_tag, split_sentences
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.words import label_case
@@ -416,6 +420,40 @@ def _still_unsaid(caveats: Sequence[Sequence[str]], leads: Sequence[RankedCaveat
         left.append([one for one in landed if one not in said])
         said |= set(landed)
     return left
+
+
+def _tests_title(doc: ReportDoc, report_input: ReportInput, forms: PageForms) -> str:
+    """How many tests, and on how many cases, where every arm ran as many of each; empty where the document says none."""
+    if not doc.tests:
+        return ""
+    form = "one" if len(doc.tests) == 1 else "many"
+    held = {aspect.id: aspect for aspect in report_input.aspects}
+    ran = {
+        depth.cases for test in doc.tests if test.aspect in held for depth in (held[test.aspect].depth or {}).values()
+    }
+    title = TESTS_SAID[form].format(count=forms.count(len(doc.tests)).text)
+    return title + (TESTS_CASES[form].format(cases=forms.count(ran.pop()).text) if len(ran) == 1 else "")
+
+
+def _tests(doc: ReportDoc, report_input: ReportInput, reader: _Reader, forms: PageForms) -> list[DocTest]:
+    held = {aspect.id: aspect for aspect in report_input.aspects}
+    return [
+        DocTest(
+            aspect=label_case(held[test.aspect].name or test.aspect if test.aspect in held else test.aspect),
+            text=reader.written(test.text, f"tests[{index}].text"),
+            checks=_checks_met(held.get(test.aspect), forms),
+        )
+        for index, test in enumerate(doc.tests)
+    ]
+
+
+def _checks_met(aspect: Aspect | None, forms: PageForms) -> str:
+    """How many checks a trial on the aspect has to meet: each check code runs and each judged dimension a pass counts."""
+    rule = aspect.pass_rule if aspect is not None else None
+    count = len(rule.checks) + len(rule.dimensions) if rule is not None else 0
+    if not count:
+        return ""
+    return TESTS_CHECKS["one" if count == 1 else "many"].format(count=forms.count(count).text)
 
 
 def _entries_title(doc: ReportDoc, report_input: ReportInput, look: PageLook) -> str:
@@ -752,6 +790,8 @@ def build(
         headline=reader.written(doc.headline, "headline"),
         lede=reader.written(doc.lede, "lede") if doc.lede is not None else "",
         flag=reader.written(doc.flag, "flag") if doc.flag is not None else "",
+        tests_title=_tests_title(doc, report_input, forms),
+        tests=_tests(doc, report_input, reader, forms),
         compare=compared,
         also_tested=reader.written(doc.also_tested, "also_tested") if doc.also_tested is not None else "",
         confidence=_confidence(doc, reader, labels, order, luck=compared is not None and compared.luck),

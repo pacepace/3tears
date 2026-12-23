@@ -41,6 +41,9 @@ Decided while planning, each the durable choice:
   tomorrow. The snapshot carries each aspect's definition (its template's intent and description), so the writer reads it and the editor holds the line to it.
 - A report that lacks a line for an aspect it compares is refused by the page's own check, as any missing part is, so it cannot be left out in silence.
 - What a stored report never had, its page leaves out: no line is guessed for it.
+- `REPORT_DOC_SCHEMA_VERSION` stays 15. The document has one integer and no minor, and a bump drops every stored report, the first
+  production one among them, for a field a document may lack. The cost is that an older build refuses a report carrying the lines
+  without naming a version, so the changelog gives the upgrade order.
 - The count of checks is code's, off the aspect's pass rule, whatever the eval's kind; an aspect with no countable rule states none.
 
 ## Chunks
@@ -66,4 +69,4 @@ definition; a draft lacking one is refused naming the aspect; and a document sto
 
 ## Status
 
-- 2026-12-23: planned.
+- 2026-12-23: planned; both chunks built.

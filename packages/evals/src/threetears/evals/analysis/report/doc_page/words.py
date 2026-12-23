@@ -82,6 +82,9 @@ __all__ = [
     "SLOT_TITLES",
     "SLOT_TITLES_NO_CONTROL",
     "SWITCH_FROM",
+    "TESTS_CASES",
+    "TESTS_CHECKS",
+    "TESTS_SAID",
     "SWITCH_TO",
     "SMALLER_CAVEATS",
     "SMALL_COUNTS",
@@ -110,6 +113,12 @@ SLOT_TITLES: Final[dict[str, str]] = {
     "what_is_tangled": "What is tangled",
     "known_despite_it": "What we know despite it",
 }
+
+#: Over the lines saying what each aspect tests: how many there are, with the cases each ran where every one ran as many,
+#: and after a line, how many checks a trial on it has to meet, since a rate over many checks reads lower than one over few.
+TESTS_SAID: Final = {"one": "What was tested", "many": "{count} tests"}
+TESTS_CASES: Final = {"one": ", on {cases} cases", "many": ", {cases} cases each"}
+TESTS_CHECKS: Final = {"one": "{count} check", "many": "{count} checks"}
 
 #: The two entries that say what each side of the call has for it: they head the group, whose heading says what they are
 #: read about.
