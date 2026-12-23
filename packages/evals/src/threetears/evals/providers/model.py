@@ -432,6 +432,8 @@ class _Live:
         pricer: Pricer | None,
     ) -> None:
         self.model_name = model_name
+        #: The temperature it asks for, or ``None`` for the model's own; a call is sent none where the model takes none.
+        self.temperature = asked.temperature
         self._pricer = pricer
         self._retry = retry
         self._catalogue_fetch_timeout = catalogue_fetch_timeout
@@ -1181,7 +1183,7 @@ class Model:
                 )
         if replaying:
             assert self.recording is not None
-            replay = RecordedCompletions.replay(self.recording, settings=self._settings)
+            replay = RecordedCompletions.replay(self.recording, settings=self._settings, temperature=asked.temperature)
             # A recording holds one model's calls, so one of another model's is no answer for this one.
             if replay.model_name != id:
                 raise RecordingRefused(

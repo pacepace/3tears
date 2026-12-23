@@ -70,6 +70,17 @@ hold one model under two settings (two efforts), each client replaying its own, 
 prompt was not recorded with is refused naming each setting that differs. A second model, or a second temperature,
 goes in a file of its own: recording one onto a file is refused.
 
+**One temperature.** A client that asks for another temperature than the recording's calls were sent at is refused, as
+a :class:`RecordingRefused`, whether it replays, records or records only what is missing. It is refused as each call
+is asked, before a held call is served and before anything is sent, and never as the client is built: a client may be
+built only to build others from (a role factory's template) and send nothing itself. The client's temperature is its
+``temperature`` attribute, recording, and what :meth:`RecordedCompletions.replay` is told, replaying. A client that
+names none is served the recording's calls whatever they were sent at, but is refused the call the file lacks where
+they were sent at one: its answer would report none and could not be kept. A client with no ``temperature`` attribute
+says nothing of one, and is held to the file by what its answers report; so is a client that asks for a temperature
+over a file sent none, since whether the model takes one is known only by sending. A call sent, paid for and then
+refused by the file is still noted as what the runner call in progress spent.
+
 **It stands in for any client the engine is handed.** A role factory's client is a
 :class:`~threetears.evals.schema.BoundCompletionClient`, which names its model (``model_name``) and prices a call
 before it is made (``price_ceiling``): an analysis writer and every out-of-run call need both. Recording, both are
@@ -154,7 +165,7 @@ from typing import Any, ClassVar, Final, Literal, NamedTuple, Self, get_args
 from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.eval_scope import RunningEval, running_eval
 from threetears.evals.kernel.host.apparatus import ReplayMiss
-from threetears.evals.kernel.runner_spend import noting_misses
+from threetears.evals.kernel.runner_spend import note_spend, noting_misses
 from threetears.evals.schema.logs import get_logger
 from threetears.evals.schema.call_inputs import current_call_inputs
 from threetears.evals.schema.completion import (
@@ -517,6 +528,11 @@ class RecordedCompletions:
         self._copied: frozenset[tuple[_CellLine, _Borrowed]] = frozenset()
         #: Each key's served calls, by index, with the eval run each went to (None outside every one).
         self._taken: Mapping[str, Mapping[int, RunningEval | None]] = MappingProxyType({})
+        #: Whether the client says what temperature it asks for, and that temperature (``None``: the model's own). A
+        #: client that says nothing of one (a host's own, with no ``temperature`` attribute) is held to the file by
+        #: what its answers report. Set by :meth:`record`, :meth:`record_missing` and :meth:`replay`.
+        self._states_temperature = False
+        self._stated_temperature: float | None = None
         self._lock = threading.Lock()
         # The file's size when this client last read or wrote it: a different size on disk means another client in
         # this process appended to it, or it was removed, and the indexes are read again before the next append.
@@ -559,6 +575,7 @@ class RecordedCompletions:
             _read_recording(path, _rerecord_remedy(path, None)) if path.exists() else ({}, {}, {}, {}, {})
         )
         client = cls(path, inner=inner, settings=settings, recorded=recorded)
+        client._states_temperature, client._stated_temperature = _temperature_stated(inner)
         client._cells = MappingProxyType(cells)
         return client
 
@@ -591,13 +608,21 @@ class RecordedCompletions:
             )
         client = cls(path, inner=inner, settings=settings, recorded=recorded)
         client.mode = "missing"
+        client._states_temperature, client._stated_temperature = _temperature_stated(inner)
         client._cells = MappingProxyType(cells)
         client._heads, client._inputs, client._prompt_keys = heads, inputs, prompt_keys
         client._held = MappingProxyType({key: len(calls) for key, (_, calls) in recorded.items()})
         return client
 
     @classmethod
-    def replay(cls, path: Path, *, settings: ClientRequestSettings | None, rerecord: str | None = None) -> Self:
+    def replay(
+        cls,
+        path: Path,
+        *,
+        settings: ClientRequestSettings | None,
+        rerecord: str | None = None,
+        temperature: float | None = None,
+    ) -> Self:
         """A client that serves every call from the recording at ``path``, by prompt and call index, with no network.
 
         Only calls recorded under ``settings`` are served. ``settings`` is required and has no default, as it is for
@@ -611,12 +636,17 @@ class RecordedCompletions:
             with none).
         :param rerecord: The command that re-records ``path`` (``"RECORD=1 pytest tests/test_judge.py"``), quoted in
             every refusal; ``None`` says to re-record it with the client it stands in for.
+        :param temperature: The temperature the client this one stands in for asks for, or ``None`` for one that names
+            none, which is served whatever temperature the recording's calls were sent at. One that differs from the
+            recording's is refused as a call is asked (the module docstring, "One temperature").
         :return: The replaying client.
         :raises RecordingRefused: ``path`` does not exist, holds no calls, holds a line this build cannot read, or holds
             one from a newer format.
         """
         recorded, cells, heads, inputs, prompt_keys = _readable_replay(path, _rerecord_remedy(path, rerecord))
         client = cls(path, inner=None, settings=settings, recorded=recorded, rerecord=rerecord)
+        client._states_temperature = True
+        client._stated_temperature = None if temperature is None else float(temperature)
         client._cells = MappingProxyType(cells)
         client._heads = heads
         client._inputs = inputs
@@ -752,6 +782,7 @@ class RecordedCompletions:
 
     async def _answer(self, system: str, user: str, response_format: dict[str, Any] | None) -> CompletionResult:
         """:meth:`generate`, a miss raised."""
+        self._refuse_another_temperature()
         bound = current_call_inputs()
         inputs = None if bound is None else _plain(bound)
         if self._inner is None:
@@ -763,11 +794,55 @@ class RecordedCompletions:
             held, tag = self._held_or_tag(system, user, response_format, inputs)
             if held is not None:
                 return held
+        self._refuse_unsendable()
         completion = await self._inner.generate(system=system, user=user, response_format=response_format)
-        key = self._append(system, user, response_format, completion, tag, inputs)
+        try:
+            key = self._append(system, user, response_format, completion, tag, inputs)
+        except RecordingRefused:
+            # Paid for and not kept: it is still what the runner call in progress spent.
+            note_spend(completion)
+            raise
         if self._held is not None:
             self._name_after(key, tag)
         return completion
+
+    def _file_temperature(self) -> float | None:
+        """The temperature the file's calls were sent at, or ``None`` for a file with no calls or calls sent none."""
+        with self._lock:
+            return _client_of(self._recorded)[1] if self._recorded else None
+
+    def _refuse_another_temperature(self) -> None:
+        """Refuse a call from a client that asks for another temperature than the file's calls were sent at.
+
+        Checked as each call is asked and before a held one is served, never as the client is built: a client may be
+        built only to build others from, and send nothing itself. A client asking for one over a file sent none is not
+        refused: whether the model takes a temperature is known only by sending.
+
+        :raises RecordingRefused: The client states a temperature, the file's calls were sent at one, and they differ.
+        """
+        held, asked = self._file_temperature(), self._stated_temperature
+        if self._states_temperature and asked is not None and held is not None and asked != held:
+            raise RecordingRefused(
+                self.path,
+                f"it holds calls sent at temperature {held}, and this client asks for temperature {asked}: a "
+                "recording holds one model at one temperature",
+                f"build the client at temperature {held}, or record it into a file of its own",
+            )
+
+    def _refuse_unsendable(self) -> None:
+        """Refuse to send a call whose answer the file could not take: one from a client that names no temperature,
+        over a file whose calls were sent at one. Its answer would report none, and be refused once paid for.
+
+        :raises RecordingRefused: The client states that it asks for no temperature and the file's calls were sent at one.
+        """
+        held = self._file_temperature()
+        if self._states_temperature and self._stated_temperature is None and held is not None:
+            raise RecordingRefused(
+                self.path,
+                f"it holds calls sent at temperature {held}, and this client names no temperature, so the call the "
+                "file lacks would be answered at the model's own and could not be kept",
+                f"build the client at temperature {held}, or record it into a file of its own",
+            )
 
     def _held_or_tag(
         self, system: str, user: str, response_format: dict[str, Any] | None, inputs: dict[str, Any] | None
@@ -1383,6 +1458,18 @@ def _client_of(recorded: Mapping[str, _Held]) -> _Client:
     """The one model and temperature a non-empty recording's calls hold (:func:`_read_recording` holds it to one)."""
     first = next(call for _, calls in recorded.values() for call in calls)
     return first.model, first.temperature
+
+
+def _temperature_stated(inner: CompletionClient) -> tuple[bool, float | None]:
+    """Whether ``inner`` says what temperature it asks for (a ``temperature`` attribute), and that temperature."""
+    if not hasattr(inner, "temperature"):
+        return False, None
+    stated = inner.temperature
+    if stated is None:
+        return True, None
+    if isinstance(stated, bool) or not isinstance(stated, int | float):
+        return False, None
+    return True, float(stated)
 
 
 def _lookup(

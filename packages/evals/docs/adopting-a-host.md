@@ -300,6 +300,12 @@ the recording holds, and sends to your client and appends only the ones it lacks
 the new calls are paid for. A `Model`, and a world's tool recording, do the same when the eval runs with
 `RECORD=missing`, as `RECORD=1` records them whole.
 
+**One temperature.** A recording holds one model's calls at one temperature. A client that asks for another is refused
+as each call is asked, replaying or recording, before a held call is served and before anything is sent. Tell a
+replaying client the temperature its real client asks for (`RecordedCompletions.replay(..., temperature=0.0)`); a
+recording client states it as its `temperature` attribute. A client that names none replays the recording whatever it
+was sent at.
+
 Recording onto a file that exists appends to it, and only `replace=True` starts afresh. A replayed price
 (`cost_usd`, `price_source`) is what the call cost when it was recorded, not a quote at today's rates. Every
 attribute your completion type declares beyond the ten and `sent_settings` is kept under the replayed completion's

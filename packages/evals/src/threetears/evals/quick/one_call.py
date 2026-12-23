@@ -1027,7 +1027,13 @@ class CallableKind:
             # What the candidate read, beside its answer and never in it: no grader or judge reads it as the answer.
             read = returned.documents if isinstance(returned, Answer) else None
         except ApparatusError:
-            raise  # the rig's fault under the candidate (a replay miss fails the run) is the engine's to record
+            # The rig's fault under the candidate (a replay miss fails the run) is the engine's to record, from what
+            # the cell reports here: what the runner's calls were billed before the fault is still the cell's spend,
+            # since a call sent and then refused by its recording was paid for.
+            if billed := ledger.rows():
+                paid = CandidateTelemetry(turns_delivered=0, usage=billed)
+                sink.report_progress(lambda: CandidateOutput(telemetry=paid))
+            raise
         # prawduct:ok-broad-except — the candidate is the caller's code under test: whatever it raises is its failure, recorded on the cell, unless the provider's answer says the account was refused or the provider declined the call
         except Exception as raised:
             owner = _owner_of(raised)
