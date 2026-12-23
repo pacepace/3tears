@@ -194,6 +194,7 @@ async def test_a_renewal_loses_nothing_in_flight(caplog: pytest.LogCaptureFixtur
         policy=_PodGrant(),
         account_name="$G",
         user_jwt_ttl_seconds=_TTL_SECONDS,
+        longest_request_seconds=_LONGEST_REQUEST_SECONDS,
     )
     previous_ns = get_default_namespace()
 
@@ -428,6 +429,7 @@ def _callout_off_the_loop(uri: str, account_seed: bytes) -> Iterator[None]:
             policy=_PodGrant(),
             account_name="$G",
             user_jwt_ttl_seconds=_TTL_SECONDS,
+            longest_request_seconds=_LONGEST_REQUEST_SECONDS,
         )
         callout = await nats.connect(uri, user="admin", password=_ADMIN_PW, name="callout")
 

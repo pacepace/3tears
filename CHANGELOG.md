@@ -4303,6 +4303,73 @@ backup: hand `create_backup` a dsn naming a database the role can connect to, an
 every other database it cannot, or each is recorded failed and the set is incomplete. A host whose restore role may
 not CREATE EXTENSION passes `template=` a database holding the extensions its dumps create.
 
+### nats: a key watch moves to the successor at a credential renewal, with no moment unwatched
+
+**Fixed:** a key watch (`NatsKvBucket.watch_key`, `watch_prefix`) stayed on the connection a credential renewal
+replaced, and noticed only once that connection had closed and its wait for a frame ran out: up to three heartbeats
+with no listener for its consumer (scriob on 0.74.0, at every 1 h renewal: five watches a pod, about 14 s each, carrying
+ACL cache invalidations). Its unsubscribe on the closed connection then logged a contained WARNING with a traceback.
+The renewal now moves each watch as it moves a plain subscription (`NatsClient.renew_connection`): it subscribes the
+watch's inbox on the successor before the successor becomes current, and after the same hold moves the watch onto it,
+taking first what the old inbox still holds. The consumer is kept, so every write reaches the watcher once and in
+order; while both inboxes are subscribed the server pushes each delivery to both, and the watch skips the copy by the
+consumer's delivery number. A delivery neither inbox kept (a gap in those numbers) ends the consumer for a replacement,
+as before. A watch lost any other way is still replaced when it notices, and its replacement's first delivery is the
+key's latest message, which the watch does not yield again when it is the one it last yielded. An unsubscribe refused
+because the connection is closed or draining is the inbox already dropped, logged at DEBUG; any other failure is still
+contained. A watch cancelled while it waited on a closed connection now ends: nats-py answers that cancel with
+`ConnectionClosedError`, which the watch took for the close and replaced its consumer, running on.
+
+**Consumers:** nothing to change. The renewal's handover logs `key_watches_moved` beside `subscriptions_moved`.
+
+### nats: the NATS user JWT TTL is `THREETEARS_NATS_USER_JWT_TTL_SECONDS`, and the responder reads it too
+
+**Breaking:** `NATS_USER_JWT_TTL_ENV` is now `"THREETEARS_NATS_USER_JWT_TTL_SECONDS"`, and only that name is read.
+`FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`, the name before, is no longer read: a deployment that still sets only it
+gets the 24 h default. There is no fallback.
+
+**Changed:** `AuthCalloutResponder` (and `AuthCalloutResponder.from_secret`) take `user_jwt_ttl_seconds: int | None =
+None`. With none given, the responder mints the TTL `nats_user_jwt_ttl_seconds()` reads, the same reading a client's
+`renew_credential` schedules against by default, so one setting keeps the minted `exp` and the renewal cadence equal;
+unset, both are `DEFAULT_NATS_USER_JWT_TTL_SECONDS` (86,400 s) as before. A value given still wins. A set value that is
+no positive whole number of seconds, which a client takes as an unknown TTL and only re-checks, refuses the
+responder's construction with `ValueError` naming the variable, since it cannot mint an unknown lifetime.
+
+**Added:** the responder owns the TTL floor its consumers each kept. `AuthCalloutResponder` and `from_secret` take
+`longest_request_seconds: float = SYNC_REPLY_BUDGET_SECONDS` (30 s, `renew_credential`'s own default): the longest
+request its clients carry across a renewal. At construction a TTL that `unsafe_renewal_reason(ttl,
+longest_request_seconds=...)` names, one at or below the longest request plus `REAUTH_MARGIN_SECONDS` (90 s), is
+refused with `ValueError` naming `THREETEARS_NATS_USER_JWT_TTL_SECONDS` and the reason, whether the TTL was given or
+read from the environment. The judge is the client's own, which until now could only log an ERROR every renewal cycle
+and run on. A responder built with a TTL it now refuses, below 121 s at the 30 s default, fails to start: pass the
+longest request your clients make, or a longer TTL. A TTL of 0 or below is refused too, naming the value, since a
+credential minted with it is expired as it is issued.
+
+**Consumers:** set `THREETEARS_NATS_USER_JWT_TTL_SECONDS` where `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS` was set.
+- 14-eng-ai-bot `docker/docker-compose.yaml:631`: set `THREETEARS_NATS_USER_JWT_TTL_SECONDS` in place of
+  `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`.
+- 14-eng-ai-bot `src/aibots/hub/security/auth_callout_responder.py:212-266`: stop reading the variable, build the
+  3tears responder with no `user_jwt_ttl_seconds` and with `longest_request_seconds=120` (its model-call time), and
+  delete `MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS` with its own check: the 3tears responder's default and floor decide,
+  by the same inequality.
+- 14-eng-ai-bot `tests/unit/hub/security/test_auth_callout_responder.py:61`: `_TTL_ENV` hardcodes
+  `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`; read the exported `NATS_USER_JWT_TTL_ENV` instead, and delete the cases
+  on `MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS` with that constant.
+- 14-eng-ai-bot `src/aibots/hub/app.py:2676`: a comment names `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`; name
+  `THREETEARS_NATS_USER_JWT_TTL_SECONDS`.
+- 14-eng-ai-bot-agents: no change; its tests (`tests/unit/runtime/test_nats_credential_ttl.py`,
+  `test_data_version.py`) read the exported `NATS_USER_JWT_TTL_ENV`, which carries the new name.
+- A consumer that kept its own TTL setting or floor to keep both sides equal (scriob's `config.py`) can drop both for
+  this variable and `longest_request_seconds`.
+- scriob `server/tests/integration/test_authed_nats.py` (branch `chore/3tears-0.101`): the floor refuses any TTL of
+  90 s or less, whatever `longest_request_seconds` is, so its short-TTL tests fail at construction:
+  `_callout_server(user_jwt_ttl_seconds=...)` building the responder (`:134`), `_SHORT_TTL_SECONDS = 4` (`:168`), the
+  `short_ttl_callout` fixture (`:174`) and the renewal test that uses it (around `:251`). Rewrite them as 3tears'
+  own tests do (`packages/nats/tests/integration/test_server_reported_credential_ttl_live.py`): a small longest request,
+  `longest_request_seconds=2.0`, passed to the responder and to the client's `renew_credential`, and the shortest TTL
+  the responder then accepts, `REAUTH_MARGIN_SECONDS + 2 + 1` (93 s); the renewal fires about a second after each
+  connect, and the test waits past one minted TTL rather than three.
+
 ## v0.100.1 -- 2026-12-20
 
 ### core: a recreate's key work runs on a thread
