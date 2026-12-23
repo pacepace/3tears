@@ -111,7 +111,7 @@ itself, raises the `asyncpg` exceptions Postgres raises, runs a caller's transac
 rewrites raw statements written for Postgres. Every statement is a job of seconds and a table has one writer at a
 time (docs/adoption/core-bigquery.md).
 
-**Consumers:** nothing to change. A host whose durable data is in BigQuery installs `3tears-core[bigquery]` and
+**Consumers:** nothing to change. A host whose durable data is in BigQuery installs `3tears[bigquery]` and
 names the dataset in its L3 URL.
 
 ### core: a store reads and deletes the rows a filter names, and reads the rows nearest a vector

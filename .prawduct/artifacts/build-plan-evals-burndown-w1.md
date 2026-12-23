@@ -18,6 +18,12 @@ governed_by:
     dispositions:
       - "leading underscores are a stability contract -> conforms: no public name exists for a test"
       - "an API addition ships in a minor bump -> conforms: no version is touched here; the maintainer bumps"
+      - "one family version, bounded intra-family dependencies -> inapplicable, because no package metadata changes"
+      - "a name on a public surface has a src caller -> conforms: each new name is called by the action or launch it serves"
+      - "a separately deployed receiver reads a TolerantWireModel -> inapplicable, because no wire model is added"
+      - "web packages carry the family version -> inapplicable, because no web package changes"
+      - "a runtime __version__ is read from metadata -> inapplicable, because none is touched"
+      - "model ids come only from threetears.models.defaults -> conforms: no builder adds a raw id"
 partition: "chunks 01-03 serial (integrator); 04-15 delegated in two batches of six, isolated worktrees, disjoint files; one Opus integrator holds evals/burndown-w1; the coordinator reviews and merges into evals/main"
 last_validated: 2026-12-22
 ---
@@ -42,8 +48,9 @@ last_validated: 2026-12-22
 
 - Written only by the integrator: root `CHANGELOG.md`, `packages/evals/MIGRATIONS.toml`, `api/surface.json`,
   `surface_tiers.json`, generated surface docs, `schema/versioning.py`, `llms.txt`. Delegates return the text.
-- Stored fields come from chunks 03 (#1604), 04 (#1411), 07 (#1233, #1235), 09 (#1392) and 10 (#1215). They share one core
-  minor and one durable minor.
+- Stored fields come from chunks 03 (#1604), 04 (#1411), 07 (#1233, #1235), 09 (#1392) and 10 (#1215). Chunk 03's is core minor 15.41,
+  which Discodon takes with wave 0. The later chunks share the next core minor and the next durable minor: a minor a
+  consumer has pinned is never reshaped.
 - `run/launch.py` and `run/resume.py` belong to chunk 04. Chunk 05 makes one named edit in each: the refusal of a
   dimension named like a measure, and the reader of "edited since".
 - `kernel/storage.py`: chunk 06 adds the conditional campaign save, chunk 07 the blind-read page. Neither edits the
@@ -146,6 +153,12 @@ Sent to Discodon before the wave merges, and again with the final wording.
 
 Discodon answered on 2026-12-22, from a grep of its code and tests: no objection to any row, with the two limits now in
 chunks 05 and 07. It checks the measure-name refusal for real when it moves its pin.
+
+## Owed at tagging
+
+When v0.101.0 is tagged without this work, move its notes in `packages/evals/MIGRATIONS.toml` (core minors from 15.39, durable
+minors from 17.22) out of the 0.101.0 section into a new `unreleased` one. That file refuses such a section until the tag
+exists. The CHANGELOG already has them under Unreleased.
 
 ## Done when
 

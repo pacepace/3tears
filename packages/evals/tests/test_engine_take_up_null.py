@@ -232,8 +232,10 @@ async def test_a_cell_drawn_again_takes_a_new_coin_and_the_reading_is_held_to_th
     assert "drew again" in str(read_as_standing(uncounted)), (
         "a cell that drew again with no take-up running it is a race"
     )
-    flipped = {cell: [*drew[:-1], not drew[-1]] if cell[0] == "b" else drew for cell, drew in draws.items()}
-    assert "the product read p" in str(read_as_standing(replace(outcome, draws=flipped)))
+    # Every pair a win for the one arm is the least p this many cases can read, far from what two arms alike read; draws
+    # merely flipped can read the same p, since p stops at 1.
+    decided = {cell: [*drew[:-1], cell[0] == "a"] for cell, drew in draws.items()}
+    assert "the product read p" in str(read_as_standing(replace(outcome, draws=decided)))
 
 
 @pytest.mark.parametrize(("reading", "grader"), [("fixed", "grade"), ("looks", "check")])

@@ -32,7 +32,7 @@ guide: `docs/adoption/core-bigquery.md`. Build plan, with every BigQuery behavio
   cancelled writes, migrations, a speed test at 100,000 rows) against a real dataset, listed in `HERE_FILES`.
 
 ## Consumer note
-Nothing changes for a host on Postgres, SQLite or git. A host adopting the store installs `3tears-core[bigquery]`,
+Nothing changes for a host on Postgres, SQLite or git. A host adopting the store installs `3tears[bigquery]`,
 gives the process application default credentials for the project, and names the dataset in its L3 URL. The store
 keeps labels named `tt3_*` on its tables and a table named `<table>__tt3_lock` beside each; leave both alone.
 Versioned tables, stamped row epochs, moveable columns and text-search columns are refused at registration.

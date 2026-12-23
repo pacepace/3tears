@@ -575,10 +575,11 @@ machine).
 
 The command never hangs silently. It prints, flushed as it goes: a start line with its pid; the pool request's id once
 testament accepts it; where the request stands every minute (its state, and how many shards are done, passed and
-failed); each round of the metrics read-back; and each phase's start and end. A `testament run` past an hour, a
+failed); each round of the metrics read-back; and each phase's start and end. A `testament run` past an hour (`--run-hours` sets another limit), a
 `testament metrics` past two minutes, or under `--local` a shard past 25 minutes, is stopped and fails the run, naming
-which and how long it ran. A request the coordinator lists counts as alive, queued or running, up to the run's one-hour
-limit, which stops a queued request too. The run stalls when the coordinator stops answering for ten minutes
+which and how long it ran. A request the coordinator lists counts as alive, queued or running, up to that
+limit, which stops a queued request too: on a busy pool, give it more hours before you start, since editing the script
+afterwards makes the certificate stale at a tag. The run stalls when the coordinator stops answering for ten minutes
 (`--stall-minutes`), when the request is gone from the coordinator with no verdict for as long, when the request has
 batches running and none finishes for thirty minutes, or, before the request is accepted, under `--local` and while its
 modules load, when nothing moves for ten minutes. A stall writes every thread's stack to its log, names the phase

@@ -19,9 +19,9 @@ or when the run ends, so leave the tree as it is until it does.
 
 It never hangs silently. It prints, as it goes, its start, the pool request's id once testament accepts it, the
 request's progress every minute, the metrics it reads back and the end of each phase. A ``testament run`` past
-:data:`RUN_TIMEOUT_S` or a ``testament metrics`` past :data:`METRICS_TIMEOUT_S` is stopped and fails the run, naming
+``--run-hours`` (:data:`RUN_TIMEOUT_S` unless given) or a ``testament metrics`` past :data:`METRICS_TIMEOUT_S` is stopped and fails the run, naming
 which and how long it ran. A request the pool holds queued behind others' work counts as alive up to the run's limit,
-:data:`RUN_TIMEOUT_S`, which stops it like any other run. The run stalls, writing every thread's stack, naming the phase
+which stops it like any other run, so give a busy pool more hours. The run stalls, writing every thread's stack, naming the phase
 and why, and exiting 3, when the coordinator stops answering for ``--stall-minutes``, when the request leaves the
 coordinator with no verdict for as long, when the request has batches running and none finishes for
 :data:`STUCK_MINUTES`, or, anywhere else, when nothing moves for ``--stall-minutes``. ``kill -USR1 <pid>`` writes every
@@ -354,7 +354,7 @@ def _status(testament: Sequence[str], request: str) -> Standing:
 
 class Liveness:
     """Whether the pool's request is alive, from one :class:`Standing` after another. A request the coordinator lists
-    is alive, queued or running, up to the run's limit (:data:`RUN_TIMEOUT_S`) while others' work keeps it waiting. It
+    is alive, queued or running, up to the run's limit (``--run-hours``) while others' work keeps it waiting. It
     is stalled only when the coordinator stops answering for ``stall_s``, when the request is gone from it for
     ``stall_s`` with no verdict, or when it has batches running and none finishes for ``stuck_s``."""
 

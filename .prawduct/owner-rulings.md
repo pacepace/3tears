@@ -5,6 +5,20 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-22 (one red test on `evals/main` until the shared certification).** The wave 0 review (rev-20261222T224009Z-b371facc)
+blocked on `test_stats_certificate.py::test_the_certificate_is_current`, red because wave 0 changes files that decide
+certified claims. Asked whether `evals/main` may carry that one failing test until Discodon's certified report branch
+merges, instead of certifying wave 0 alone and then again after that merge, the owner: "Yes 1 is fine". It covers this
+test only and ends when that certificate lands; any other red still stops a merge. The Critic's verify-resolutions pass
+on this work may run past this one red for the same reason (*this session's reading*, as on 2026-12-18).
+
+**2026-12-22 (#1235: a model reviewer's rating older builds cannot read).** Told that the fix for #1235 (a model
+reviewer's blind-read rating names its read and served model, and no later read replaces an earlier one's) stores ratings
+an older build refuses on their id and `source`, so a query that loads one fails there, and that a host must therefore
+upgrade everywhere before running another model review and cannot roll back past it, the owner was asked whether it may
+ship, with the upgrade order in the release notes and a direct warning to Discodon: "yes to all". A recorded exception to
+the additive-minor rule, as #1587's was on 2026-12-18. Existing ratings and people's ratings are untouched.
+
 **2026-12-22 (the eval backlog burn-down, all six waves planned).** Shown the program (`program-evals-burndown.md`) and the
 plan for waves 0 and 1 (`build-plan-evals-burndown-w1.md`), and asked three things, the owner: "Yes accepted now".
 (1) Start waves 0 and 1: merge them into `evals/main` once reviewed and once Discodon has answered, and close the 12

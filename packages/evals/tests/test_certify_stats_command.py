@@ -420,6 +420,22 @@ def test_a_testament_run_past_its_limit_is_stopped_and_named(command: ModuleType
     assert "testament run ran 1s, past its limit of 1s, and was stopped" in log, log
 
 
+def test_run_hours_sets_the_limit_a_testament_run_is_stopped_at(command: ModuleType, tmp_path: Path) -> None:
+    """The option is in hours and reaches the pool request: a run asked to stop in about a second is stopped then."""
+    testament, key_file = _stub(tmp_path, run_sleep=120)
+    code, log, stops = _run(
+        command,
+        tmp_path,
+        ["--run-hours", str(1 / 3600)],
+        testament=testament,
+        worker=_NEVER_HERE,
+        key_file=key_file,
+        pool_options={"every_s": 0.2},
+    )
+    assert code == command.FAILED and not stops
+    assert "past its limit of 1s, and was stopped" in log, log
+
+
 def test_a_testament_metrics_past_its_limit_raises_naming_it(command: ModuleType, tmp_path: Path) -> None:
     testament, _ = _stub(tmp_path, metrics_sleep=30)
     started = time.monotonic()
