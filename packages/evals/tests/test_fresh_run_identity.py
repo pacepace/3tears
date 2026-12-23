@@ -300,10 +300,14 @@ class _PricedJudge(ScriptedJudgeClient):
 
 async def test_a_judge_campaign_arm_launched_over_its_cases_records_every_coordinate() -> None:
     judge = _PricedJudge()
+
+    def clients(role: str, model: str | None, *, temperature: float | None = None) -> Any:  # Any: the toy judge
+        return judge
+
     profile = toyhost_profile()
     contract = dataclasses.replace(JUDGE_KIND_CONTRACT, seats=None)
     eval_host = dataclasses.replace(
-        toyhost_host(clients=lambda role, model, *, temperature=None: judge),
+        toyhost_host(clients=clients),
         profile=dataclasses.replace(profile, kinds=(*profile.kinds, contract)),
     )
     holder: list[LaunchHost] = []
