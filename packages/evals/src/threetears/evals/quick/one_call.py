@@ -39,11 +39,14 @@ comparable in a campaign — while a different case list is a different template
 from __future__ import annotations
 
 import asyncio
+import atexit
 import inspect
 import json
 import math
 import sys
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Executor
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, cast
@@ -148,6 +151,7 @@ from threetears.evals.run.judge import JUDGE_CALL_ATTEMPTS
 from threetears.evals.run.judge_repeat import BudgetedJudgeClient, planned_judge_call
 from threetears.evals.run.judge_service import JudgeService, judge_clients_for_run
 from threetears.evals.run.runner import judge_dims, judge_requests
+from threetears.evals.kernel.text_block import one_line
 from threetears.evals.kernel.errors import NotFoundError, RefusedInput, ValidationFailedError
 from threetears.evals.kernel.remedies import FIND_TEMPLATE
 from threetears.evals.kernel.out_of_run import OutOfRunBudget
@@ -2432,6 +2436,66 @@ class Launched:
     cancelled: bool = False
 
 
+class _Filing:
+    """One filing of what an interrupted comparison recorded: run once, on a worker thread, and said on stderr where it
+    does not complete.
+
+    **On a thread, whole.** A second Ctrl+C under ``asyncio.run`` leaves the loop and cancels every task on it, so a
+    filing that is a task is cut wherever it awaits, and beginning it again could write beside the first one's store
+    call, which its thread is still making. Nothing cancels a thread's work, and the closing loop runs until the task
+    waiting for it ends; where a further interrupt gives that wait up too, the interpreter waits for the thread itself.
+    """
+
+    def __init__(self, work: Callable[[], str | None]) -> None:
+        """Hold the filing.
+
+        :param work: Files what was recorded, and returns why it did not where it filed nothing.
+        """
+        self._work = work
+
+    async def to_its_end(self, executor: Executor | None) -> KeyboardInterrupt | None:
+        """Run the filing and wait for it to end, through every cancel and interrupt that lands meanwhile.
+
+        :param executor: Where it runs; ``None`` for the loop's default executor.
+        :return: The first ``KeyboardInterrupt`` that landed in this wait, for the caller to raise; ``None`` for none.
+        """
+        # Said as the process exits unless the filing ends first: it may never be begun, or be given up on.
+        atexit.register(self._cut_short)
+        begun = asyncio.get_running_loop().run_in_executor(executor, partial(copy_context().run, self._file))
+        interrupted: KeyboardInterrupt | None = None
+        while True:
+            try:
+                await wait_through_cancellation(begun)
+                return interrupted
+            except KeyboardInterrupt as further:
+                # NOSILENT: the filing goes on, and the caller raises this once it has ended.
+                interrupted = interrupted or further
+
+    def _file(self) -> None:
+        try:
+            unfiled = self._work()
+        except Exception as exc:
+            contain(
+                exc,
+                log=log,
+                what="a cancelled comparison's runs could not be filed; a run again starts a new comparison",
+                level="error",
+            )
+            unfiled = f"{type(exc).__name__}: {exc}"
+        atexit.unregister(self._cut_short)
+        if unfiled is not None:
+            self._say(unfiled)
+
+    def _cut_short(self) -> None:
+        self._say("the process ended first")
+
+    def _say(self, why: str) -> None:
+        sys.stderr.write(
+            f"Interrupted: the comparison was not filed ({one_line(why)}): run again, it does not count what this launch "
+            "ran, and may run cells you have already seen.\n"
+        )
+
+
 async def launch_arms(
     cases: Sequence[Mapping[str, Any]],
     arms: Sequence[CallableArm],
@@ -2457,7 +2521,7 @@ async def launch_arms(
     earlier: EarlierComparison | None = None,
     control_index: int = 0,
     said: str | None = None,
-    on_cancel: Callable[[Launched], Awaitable[None]] | None = None,
+    on_cancel: Callable[[Launched], None] | None = None,
 ) -> Launched:
     """Run every arm over every case ``k`` times as ONE launch, and summarise each arm's run, in arm order.
 
@@ -2514,8 +2578,9 @@ async def launch_arms(
     :param measure_latency: Declare latency under test: the cases run one at a time.
     :param on_cancel: Handed what the runs recorded (:attr:`Launched.cancelled` set) when a cancel lands while they
         run, once they are settled cancelled and before the cancel goes on, for the caller to file (a comparison's:
-        the results it observed are kept); waited for to its end even through a second cancel, and then the cancel
-        that landed is re-raised. ``None`` re-raises it once the runs are settled.
+        the results it observed are kept). Called once, on a worker thread, and waited for to its end even through a
+        further interrupt (:class:`_Filing`), and then the cancel that landed is re-raised. One that raises is recorded,
+        and said on stderr. ``None`` re-raises the cancel once the runs are settled.
     :return: Each arm's finished run's summary, read back from the store, in arm order.
     :rtype: list[EvalSummary]
     :raises ValueError: The cases, the arms, the graders, the cap or the world refused, each naming why; a host of the
@@ -2802,8 +2867,9 @@ async def launch_arms(
     runs: list[EvalRun] = []
     launched_in: list[LaunchGroup] = []
 
-    async def read(*, cancelled: bool) -> Launched:
-        """Each arm read over every run it reads, as :class:`Launched` says, ``cancelled`` where a cancel landed."""
+    def read(*, cancelled: bool) -> Launched:
+        """Each arm read over every run it reads, as :class:`Launched` says, ``cancelled`` where a cancel landed. Reads each
+        run and its results back from the store, so it is called off the loop."""
         by_id = {test_case.id: name for test_case, name in zip(test_cases, names, strict=True)}
         read_runs = [(*held, *((runs[index].id,) if runs else ())) for index, held in enumerate(reading)]
 
@@ -2833,9 +2899,8 @@ async def launch_arms(
                 ]
             )
 
-        # Summarizing reads each run and its results back from the store, so it runs off the loop.
-        summaries = await run_blocking(host.blocking_executor, summarized)
-        cells_again = await run_blocking(host.blocking_executor, redrawn) if continuing else RedrawnCells()
+        summaries = summarized()
+        cells_again = redrawn() if continuing else RedrawnCells()
         # What a candidate that did nothing would pass, from each case's own starting state: a quick world's template
         # names no controls, so every check is unproven, and this is the baseline its pass rate is read against.
         idle = (
@@ -2866,15 +2931,16 @@ async def launch_arms(
             ),
         )
 
-    async def differs() -> bool:
+    def differs() -> bool:
         """Whether a continuation's new runs read otherwise than their arms' earlier runs; where they do, they are
         archived. Each new run must be its arm's earlier runs measured alike: the same variant, the same measurement
-        context (the graders' and the judge's definitions among it) and the same graders' declarations."""
+        context (the graders' and the judge's definitions among it) and the same graders' declarations. Reads and writes
+        the store, so it is called off the loop."""
         if not (continuing and earlier is not None and runs):
             return False
-        found = await run_blocking(host.blocking_executor, _reads_otherwise, host, earlier, keys, runs, scope_id)
+        found = _reads_otherwise(host, earlier, keys, runs, scope_id)
         if found:
-            await run_blocking(host.blocking_executor, _archive_run_ids, host, [run.id for run in runs], scope_id)
+            _archive_run_ids(host, [run.id for run in runs], scope_id)
         return found
 
     async def drain(group: LaunchGroup | None, run_ids: list[str]) -> KeyboardInterrupt | None:
@@ -2912,19 +2978,13 @@ async def launch_arms(
             ],
         )
 
-    async def file_cancelled(deliver: Callable[[Launched], Awaitable[None]]) -> None:
+    def file_cancelled(deliver: Callable[[Launched], None]) -> str | None:
         """Hand what the cancelled runs recorded to ``deliver``, unless they were archived: then they are another
-        comparison's and nothing is left to keep. A failure is recorded, since the cancel goes on in its place."""
-        try:
-            if not await differs():
-                await deliver(await read(cancelled=True))
-        except Exception as exc:
-            contain(
-                exc,
-                log=log,
-                what="a cancelled comparison's runs could not be read to file; a run again starts a new comparison",
-                level="error",
-            )
+        comparison's, nothing is left to keep, and this returns why they were not filed."""
+        if differs():
+            return "an arm's levers, a grader's declaration or the judge changed since the comparison it continued"
+        deliver(read(cancelled=True))
+        return None
 
     if to_run:
         runs = await launch_as_group(
@@ -2950,14 +3010,15 @@ async def launch_arms(
                 await launch_host.job_manager.shutdown()
                 raise
             second = await drain(launched_in[0] if launched_in else None, [run.id for run in runs])
-            # Waited for to its end even through a further cancel.
-            await wait_through_cancellation(asyncio.ensure_future(file_cancelled(on_cancel)))
+            # Filed once, to its end, whatever interrupt lands meanwhile, or said on stderr not to have been.
+            filing = _Filing(partial(file_cancelled, on_cancel))
+            second = await filing.to_its_end(host.blocking_executor) or second
             if second is not None:
                 # The second Ctrl+C is the interrupt the person gave, so it is the one raised, after the first cancel:
                 # a host not under ``asyncio.run``'s handler, which would read a cancel as its own, still gets it.
                 raise second from first
             raise
-    if await differs():
+    if await run_blocking(host.blocking_executor, differs):
         # The comparison cannot continue: the new runs are archived, and every case runs as a new comparison.
         return await launch_arms(
             cases,
@@ -2982,7 +3043,7 @@ async def launch_arms(
             said=new_comparison_sentence("an arm's levers, a grader's declaration or the judge changed"),
             on_cancel=on_cancel,
         )
-    return await read(cancelled=False)
+    return await run_blocking(host.blocking_executor, partial(read, cancelled=False))
 
 
 def _ended_as_newest(host: EvalHost, pooled: EvalSummary, run_ids: Sequence[str], scope_id: str) -> EvalSummary:

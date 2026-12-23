@@ -47,7 +47,7 @@ from threetears.evals.kernel import CONFUSION_CELL_MEASURE, GuardrailMargin
 from threetears.evals.kernel.metrics import confusion_of
 from threetears.evals.kernel.host import CompletionClients, EvalHost
 from threetears.evals.schema import DEFAULT_LAUNCH_K_RUNS, DocumentStore
-from threetears.evals.schema.logs import contain, get_logger
+from threetears.evals.schema.logs import get_logger
 from threetears.evals.schema.models import utc_now_iso
 from threetears.evals.quick.graders import UNUSABLE_ANSWER, GraderPlan, expected_label, plan_graders
 from threetears.evals.quick.levers import refuse_unusable_lever_names
@@ -694,17 +694,9 @@ class Eval:
 
             return keyed, control, runs_of, filed
 
-        async def file_cancelled(launched: Launched) -> None:
+        def file_cancelled(launched: Launched) -> None:
             # Filed as a stopped comparison is, and nothing more is read or asked of a model: the cancel goes on.
-            try:
-                await run_blocking(host.blocking_executor, campaign(launched)[3])
-            except Exception as exc:
-                contain(
-                    exc,
-                    log=log,
-                    what="a cancelled comparison's runs could not be filed; a run again starts a new comparison",
-                    level="error",
-                )
+            campaign(launched)[3]()
 
         launched = await launch_arms(
             self.cases,
