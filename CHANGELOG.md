@@ -45,10 +45,8 @@ SSO), with that test's own config, by the walker before this change (`c32f63402^
   read: splice it from a name the walk reads as the caller's, or declare the read in the repo's ledger. The cited
   `src/aibots/hub/datasources/datasource_removal.py:134` (`_LIST_WITHOUT_DATASOURCE`) is not reported: it is judged
   where it is handed to `Fragment(...)` (line 462) and reads no table, only `jsonb_array_elements` over the row being
-  updated; the same site handing a fragment that counts a table is reported. Beside these, the gate reports two
-  findings at `src/aibots/hub/broker/proxy.py:3694` (`_stage_rows`, `unknown-schema {}`) and `:3918` (`_copy_rows`,
-  `calls-whole-read _stage_rows`) that the 0.101.0 walker before this change reports too and the v0.100.1 walker
-  does not; they are not this entry's. The relock goes red on all five.
+  updated; the same site handing a fragment that counts a table is reported. These three are all the gate reports
+  there at 0.101.0, so the relock goes red on them alone.
 - `14-eng-ai-bot-agents` develop `df08319b7`: no new findings (none before, none after). The cited
   `src/aibots_agents/cluster/yb_ops.py:635` (`SELECT count(*) FROM ({near}) q`) passes: `near` is a local the
   function binds once to an f-string the walk reads (`SELECT 1 FROM {rel} ORDER BY ... LIMIT {SEARCH_LIMIT}`), so
@@ -540,7 +538,10 @@ relation. In a write, a derived table or a CTE's body, an unqualified column-to-
 aid`) now joins that level's own relations, as it already did at a statement's top level and as an `ON` does; before,
 it counted every relation there as read by key, as if compared with an outer row. It binds an outer row's column only
 in a subquery that has one (in a predicate, a select list, an expression such as `IS DISTINCT FROM (SELECT ...)`, or
-a `LATERAL` item), over one relation. A query written in parentheses with more after them (`(SELECT ...) UNION
+a `LATERAL` item), over one relation. One declared key compared with another (`({_key_row(t, key)}) =
+({_key_row(k, key)})`, each side a key list the code qualifies inside its own interpolation, so the walk reads both as
+`{pk}`) joins the level's relations by their keys: a relation's key equal to itself is no condition, so the two sides
+are two relations', and a staged change set or bound rows on one side key the other. A query written in parentheses with more after them (`(SELECT ...) UNION
 (SELECT ...)`, `(SELECT ...) ORDER BY k LIMIT 9`), or handed straight to a call running it (`execute("((SELECT
 ...))")`), is SQL the gate judges and the use-the-helper rule shapes; before, it was taken for text and nothing in it
 was judged. One parenthesised group alone, not run where it is written, stays a fragment (a scalar subquery, a derived
@@ -557,7 +558,14 @@ what the upgrade creates does not drop it from the schema the gate judges agains
 `REFERENCES` is a foreign key, named `<table>_<column>_fkey` (or by its `CONSTRAINT` name), so an `fk:` purpose
 naming one is no longer `index-fk-unknown`.
 
-**Consumers:** nothing to change. A repo whose tables each hold one partition's derived rows (scriob's engine index)
+**Consumers:** nothing to change in the two repos that run this gate: `14-eng-ai-bot` develop `09cf82546` and
+`14-eng-ai-bot-agents` develop `df08319b7`, walked with their own test configs, report nothing from this entry. Before
+the declared-key join above, `14-eng-ai-bot` reported its staged Arrow delete, `src/aibots/hub/broker/proxy.py:3694`
+(`_stage_rows`, `unknown-schema {}`: `DELETE FROM {table} USING (SELECT DISTINCT ... FROM "L3Rows") AS "L3Keys"
+WHERE ({_key_row(request.table, key)}) = ({_key_row(_KEYS_ALIAS, key)})`, the CTE emptying its declared transient
+stage), and its caller `:3918` (`_copy_rows`, `calls-whole-read _stage_rows`); the unqualified-condition change read
+that key match as a condition on the target alone. The delete reads the target by its key, so the repo changes
+nothing. A repo whose tables each hold one partition's derived rows (scriob's engine index)
 declares them in `partition_bounds` with the reason; an index declared on a table only through a module-level
 `DROP INDEX` after a function's `CREATE INDEX` is now dropped, as the database drops it; a downgrade's DDL is no
 longer replayed. A repo declaring a bound sees a join of the bounded table to another table read by no key reported,

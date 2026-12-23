@@ -26,6 +26,11 @@ rows (63 findings, all in that index).
   level's relations, as it already was at the top level and as an `ON` is; before, it counted them as read by key. It
   binds an outer row only in a subquery that has one (`sql._has_outer_row`, placing a derived table by the enclosing
   level's FROM list), over one relation.
+- One declared key compared with another (`({_key_row(t, key)}) = ({_key_row(k, key)})`, both read as `{pk}`, each
+  qualifier inside its interpolation) joins the level's relations by key (`sql._keyed`), so a staged change set keys
+  the target it deletes from. The unqualified-condition change had read it as a condition on the target alone and
+  reported 14-eng-ai-bot's staged Arrow delete (`proxy.py:3694`, `_stage_rows`, and its caller `:3918`); test
+  `test_a_declared_key_matched_to_another_relation_s_declared_key_joins_them` in `test_write_sources.py`.
 - A query written in parentheses with more after them (`(SELECT ...) UNION (SELECT ...)`), or run as written
   (`is_sql(run=True)` at an executing call), is SQL (`sql.is_sql`, `statement_shape`, through `_first_query`); before,
   it was never judged. One group alone, not run there, stays a fragment. `ScopeEpochs._read_changed` writes its legs'
@@ -44,7 +49,8 @@ rows (63 findings, all in that index).
   `USING` / `FROM` reads) and `test_parenthesised_query.py`; each guard mutation-checked.
 
 ## Consumer note
-Nothing changes for a repo that declares no bound. A repo with a module-level `DROP INDEX` written after a migration
+14-eng-ai-bot (develop `09cf82546`) and 14-eng-ai-bot-agents (develop `df08319b7`), walked with their own test
+configs, report nothing from this change. Nothing changes for a repo that declares no bound. A repo with a module-level `DROP INDEX` written after a migration
 function's `CREATE INDEX` of the same index now sees it dropped, as the database does; a downgrade's `DROP` no longer
 drops what its upgrade creates. An `UPDATE ... FROM` or a `DELETE ... USING` whose source table is read by no key is
 now reported: key it (a join on its key to the keyed target, or to bound rows such as `unnest($1::uuid[])`), or take
