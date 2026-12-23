@@ -1191,6 +1191,11 @@ class _FakeBoundInner(_FakeInner):
 
     model_name = "acme/large"
 
+    def __init__(self, *replies: _Reply, **stated: float | None) -> None:
+        """``stated``: the ``temperature`` it says it asks for; left out, it says nothing of one."""
+        super().__init__(*replies)
+        vars(self).update(stated)
+
     def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
         return 0.25
 
@@ -1309,6 +1314,37 @@ async def test_record_missing_refuses_a_client_of_another_model_before_anything_
     with pytest.raises(RecordingRefused, match="holds calls of model 'acme/small', and this client is 'acme/large'"):
         RecordedCompletions.record_missing(inner, path, settings=BUDGETED)
     assert inner.asked == []
+
+
+@pytest.mark.parametrize(
+    ("held", "asked", "said"),
+    [
+        (0.7, 0.2, "holds calls at temperature 0.7, and this client asks for temperature 0.2"),
+        (0.7, None, "holds calls at temperature 0.7, and this client asks for no temperature"),
+    ],
+)
+async def test_record_missing_refuses_a_client_of_another_temperature_before_anything_is_sent(
+    tmp_path: Path, held: float, asked: float | None, said: str
+) -> None:
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held.", _Reply(content="a", temperature=held)))
+    inner = _FakeBoundInner(temperature=asked)
+    with pytest.raises(RecordingRefused, match=re.escape(said)) as refused:
+        RecordedCompletions.record_missing(inner, path, settings=BUDGETED)
+    assert "into a file of its own" in str(refused.value)
+    assert inner.asked == []
+
+
+@pytest.mark.parametrize(("held", "asked"), [(0.0, 0), (None, 0.2)], ids=["the-same", "the-model-takes-none"])
+async def test_record_missing_takes_a_client_whose_calls_can_be_sent_as_the_recorded_ones_were(
+    tmp_path: Path, held: float | None, asked: float
+) -> None:
+    """A model that takes no temperature is sent none whatever its client asks for, so its recording holds none."""
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held.", _Reply(content="a", temperature=held)))
+    inner = _FakeBoundInner(_Reply(content="b", temperature=held), temperature=asked)
+    client = RecordedCompletions.record_missing(inner, path, settings=BUDGETED)
+    assert [(await client.generate(system=SYSTEM, user=user)).content for user in ("Held.", "New.")] == ["a", "b"]
 
 
 async def test_record_missing_prices_a_call_as_its_inner_client_does(tmp_path: Path) -> None:

@@ -432,6 +432,8 @@ class _Live:
         pricer: Pricer | None,
     ) -> None:
         self.model_name = model_name
+        #: The temperature it asks for; a call is sent none where the model takes none.
+        self.temperature = asked.temperature
         self._pricer = pricer
         self._retry = retry
         self._catalogue_fetch_timeout = catalogue_fetch_timeout
