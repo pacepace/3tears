@@ -78,6 +78,7 @@ from threetears.interfaces.keyed.keys import (
     index_scan_hint,
     register_table_indexes,
     register_table_keys,
+    register_table_setting,
     serving_index,
 )
 from threetears.interfaces.keyed.page import (
@@ -144,6 +145,7 @@ __all__ = [
     "TableKey",
     "register_table_indexes",
     "register_table_keys",
+    "register_table_setting",
     "ANY_ROWS_CAP",
     "AnyOf",
     "Const",

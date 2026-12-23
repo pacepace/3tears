@@ -27,9 +27,16 @@ than answer whichever row the database read first; with names unique there is ne
 
 **Changed:** the `groups` keys for keyset reads follow the setting, declared by `register` and
 `register_acl_tables` from their own `group_names_unique` (`threetears.agent.acl.collections.declare_group_keys`,
-new). On, `(customer_id, name)` and `(name,)` as before; off, `(customer_id, name, group_id)` and `(name, group_id)`,
-so a page past a cursor of a read ordered by the name alone is refused rather than skip the second of two groups named
-alike. Importing `collections` now registers `(group_id,)` alone.
+new). On, the name keys `(customer_id, name)` and `(name,)`; off, none beyond `(group_id,)`, so a page past a cursor
+of a read ordered by the name alone is refused rather than skip the second of two groups named alike. Importing
+`collections` now registers `(group_id,)` alone. A process holds one setting: a second declaration with the other
+raises `ValueError` naming both, and so does `register_acl_tables` on a metadata that already declares `groups` the
+other way.
+
+**Added:** `threetears.interfaces.keyed.register_table_setting(table, name, value, keys=())` records a table's
+declared setting with the keys it gives the table, refusing another value of the same setting in the process. It is
+part of `declarations()` / `restore_declarations()`, so a harness putting back each test's declarations puts back a
+setting and its keys together. A test comparing two settings puts back the declarations between them.
 
 **Consumers:** a label deployment resolves a group by `group_id`, never `get_by_name`. A process that keyset-reads
 `groups` ordered by name alone (not ending in `group_id`) must call `register` or `register_acl_tables` before it

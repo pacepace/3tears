@@ -14,17 +14,19 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
-from uuid import uuid7
+from uuid import UUID, uuid7
 
 import pytest
 import sqlalchemy as sa
 
 from threetears.agent.acl import GroupCollection
+from threetears.agent.acl.collections import declare_group_keys
 from threetears.agent.acl.l3_tables import register_acl_tables
 from threetears.agent.acl.migrations import register
 from threetears.agent.acl.migrations.v001_create_acl_tables import ACL_TABLES_DDL, create_acl_tables
 from threetears.agent.acl.migrations.v008_names_hold_live_rows_only import names_hold_live_rows_only
 from threetears.core.data.migrations import MigrationRunner
+from threetears.interfaces.keyed.keys import TableKey, declarations, restore_declarations
 
 from .collection_support import make_collection
 
@@ -76,14 +78,31 @@ def _creates(statement: str, index: str) -> bool:
     return f"INDEX IF NOT EXISTS {index} " in statement
 
 
+def _apart(build: Callable[[], Any]) -> Any:
+    """``build``'s result as a process of its own would make it: the declaration it makes is put back afterwards, so
+    one test can compare the two settings, which one process refuses to hold together."""
+    before = declarations()
+    try:
+        built = build()
+    finally:
+        restore_declarations(before)
+    return built
+
+
 def _registered(group_names_unique: bool) -> Any:
-    return register(MigrationRunner(), group_names_unique=group_names_unique)
+    return _apart(lambda: register(MigrationRunner(), group_names_unique=group_names_unique))
+
+
+def _tables(group_names_unique: bool | None = None) -> Any:
+    if group_names_unique is None:
+        return _apart(lambda: register_acl_tables(sa.MetaData()))
+    return _apart(lambda: register_acl_tables(sa.MetaData(), group_names_unique=group_names_unique))
 
 
 def test_every_step_keeps_its_ledger_name_either_way() -> None:
     """a database migrated with the option on runs nothing again with it off, and the other way round: the runner
     compares each applied version's recorded description with the code's, and the option changes none."""
-    default = register(MigrationRunner())
+    default = _apart(lambda: register(MigrationRunner()))
     assert _registered(False).descriptions == default.descriptions
     assert _registered(True).descriptions == default.descriptions
     assert sorted(_registered(False).versions) == sorted(default.versions)
@@ -131,13 +150,13 @@ def _indexes(tables: dict[str, sa.Table]) -> dict[str, set[str]]:
 
 
 def test_the_sqlalchemy_groups_declare_no_name_uniqueness_when_off() -> None:
-    labelled = _indexes(register_acl_tables(sa.MetaData(), group_names_unique=False))
-    default = _indexes(register_acl_tables(sa.MetaData()))
+    labelled = _indexes(_tables(False))
+    default = _indexes(_tables())
     assert set(_GROUP_NAME_INDEXES) <= default["groups"]
     assert labelled["groups"] == default["groups"] - set(_GROUP_NAME_INDEXES)
     # every other table, the roles' name indexes among them, as before
     assert {k: v for k, v in labelled.items() if k != "groups"} == {k: v for k, v in default.items() if k != "groups"}
-    assert register_acl_tables(sa.MetaData(), group_names_unique=True).keys() == labelled.keys()
+    assert _tables(True).keys() == labelled.keys()
 
 
 def _group_row(customer_id: Any, name: str) -> dict[str, Any]:
@@ -154,7 +173,7 @@ def _group_row(customer_id: Any, name: str) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("customer_id", [None, uuid7()])
+@pytest.mark.parametrize("customer_id", [None, UUID("0199a3f2-7c1d-7b2e-9f4a-3c5d6e7f8a01")])
 async def test_a_name_two_live_groups_share_is_refused_not_guessed(customer_id: Any) -> None:
     """with names as labels a scope may hold two live "Editors": the lookup by name says so rather than answer
     whichever row the database returned first."""
@@ -183,3 +202,44 @@ async def test_a_customers_page_breaks_a_tie_on_a_name_by_id() -> None:
     pool.fetch.return_value = [second]
     await coll.page_by_customer(customer_id, limit=1, cursor=page.next_cursor)
     assert pool.fetch.await_args.args[-2:] == ("Editors", str(first["group_id"]))
+
+
+#: the key a keyset read by a platform group's name alone holds, registered only where names are unique
+_NAME_KEY = TableKey(("name",), null=("customer_id",))
+
+
+def _groups_keys() -> set[TableKey]:
+    return {key for relation, key in declarations().keys if relation == (None, "groups")}
+
+
+def test_a_process_declares_groups_one_way_and_refuses_the_other() -> None:
+    """a default call after a label declaration would register the name keys and let through, on a label deployment,
+    the keyset reads that skip a same-named group: the second declaration refuses, naming both settings."""
+    declare_group_keys(False)
+    with pytest.raises(ValueError, match="group_names_unique=False.*group_names_unique=True"):
+        declare_group_keys(True)
+    assert _NAME_KEY not in _groups_keys()
+
+
+def test_a_label_declaration_after_a_unique_one_refuses() -> None:
+    declare_group_keys(True)
+    with pytest.raises(ValueError, match="group_names_unique=True.*group_names_unique=False"):
+        declare_group_keys(False)
+
+
+def test_the_same_declaration_twice_is_one_declaration() -> None:
+    declare_group_keys(False)
+    declare_group_keys(False)
+    assert _NAME_KEY not in _groups_keys()
+
+
+def test_a_metadata_holding_groups_one_way_refuses_the_other() -> None:
+    """register_acl_tables' early return for a groups already on the metadata still checks the setting: a metadata
+    built with names unique, asked for labels in a process that has not declared either, refuses rather than hand back
+    indexes the database lacks."""
+    before = declarations()
+    metadata = sa.MetaData()
+    register_acl_tables(metadata, group_names_unique=True)
+    restore_declarations(before)
+    with pytest.raises(ValueError, match="this metadata already declares groups with group_names_unique=True"):
+        register_acl_tables(metadata, group_names_unique=False)

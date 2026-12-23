@@ -106,7 +106,7 @@ from threetears.core.keyed import (
 from threetears.core.namespaces import NAMESPACE_NAME_SEPARATOR, namespace_contains
 from threetears.core.tenancy import no_tenant, tenant_column
 from threetears.core.utils.serialization_retry import retry_serialization_conflicts
-from threetears.interfaces.keyed.keys import TableKey, declared_columns, register_table_keys
+from threetears.interfaces.keyed.keys import TableKey, declared_columns, register_table_keys, register_table_setting
 from threetears.observe import get_logger
 from threetears.core.eviction import Declared, Policy
 
@@ -263,29 +263,27 @@ _GROUP_NAME_KEYS: Final[tuple[TableKey, ...]] = (
     TableKey(("customer_id", "name"), not_null=("customer_id",)),
     TableKey(("name",), null=("customer_id",)),
 )
-#: the keys of ``groups`` where its names are labels (``group_names_unique=False``): a name holds no row alone, so a
-#: keyset read by name must end its order in ``group_id``
-_GROUP_LABEL_KEYS: Final[tuple[TableKey, ...]] = (
-    TableKey(("customer_id", "name", "group_id"), not_null=("customer_id",)),
-    TableKey(("name", "group_id"), null=("customer_id",)),
-)
 register_table_keys("groups", (TableKey(("group_id",)),))
 
 
 def declare_group_keys(group_names_unique: bool) -> None:
-    """register the ``groups`` keys a keyset read may hold, by the setting the deployment's ``groups`` is declared
-    with: the name keys where names are unique (the default migrations' partial unique indexes), the name-and-id keys
-    where they are labels. :func:`~threetears.agent.acl.migrations.register` and
-    :func:`~threetears.agent.acl.l3_tables.register_acl_tables` call it with their own ``group_names_unique``; nothing
-    registers the name keys otherwise, so a keyset read of ``groups`` by name alone is refused in a process that has
-    not declared its names unique.
+    """declare how this process's ``groups`` holds its names, and register the keys that follow: the name keys where
+    names are unique (the default migrations' partial unique indexes), none beyond ``(group_id,)`` where they are
+    labels, so a keyset read by name alone is refused past its first page rather than skip a same-named group.
+    :func:`~threetears.agent.acl.migrations.register` and :func:`~threetears.agent.acl.l3_tables.register_acl_tables`
+    call it with their own ``group_names_unique``; a process declares one setting, and a second call with the other
+    refuses, since name keys registered by one default call would let through, on a label deployment, the reads that
+    skip rows.
 
     :param group_names_unique: whether the deployment's group names are unique per scope
     :ptype group_names_unique: bool
     :return: nothing
     :rtype: None
+    :raises ValueError: when this process already declared ``groups`` with the other setting
     """
-    register_table_keys("groups", _GROUP_NAME_KEYS if group_names_unique else _GROUP_LABEL_KEYS)
+    register_table_setting(
+        "groups", "group_names_unique", group_names_unique, _GROUP_NAME_KEYS if group_names_unique else ()
+    )
 
 
 class GroupCollection(SchemaBackedCollection[GroupEntity]):

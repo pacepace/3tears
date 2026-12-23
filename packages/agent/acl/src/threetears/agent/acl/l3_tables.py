@@ -173,6 +173,25 @@ def _namespaces_table(metadata: MetaData) -> Table:
     )
 
 
+def _declared_alike(existing: Table, group_names_unique: bool) -> Table:
+    """the ``groups`` a metadata already holds, refused when it was declared with the other setting.
+
+    :param existing: the table already on the metadata
+    :ptype existing: Table
+    :param group_names_unique: the setting asked for now
+    :ptype group_names_unique: bool
+    :return: the table
+    :rtype: Table
+    :raises ValueError: when its name indexes say the other setting
+    """
+    if any(index.name in GROUP_NAME_INDEXES for index in existing.indexes) != group_names_unique:
+        raise ValueError(
+            f"this metadata already declares groups with group_names_unique={not group_names_unique}; it cannot "
+            f"also declare it with group_names_unique={group_names_unique}"
+        )
+    return existing
+
+
 def _groups_table(metadata: MetaData, group_names_unique: bool) -> Table:
     """``groups`` as the migrations leave it.
 
@@ -183,8 +202,11 @@ def _groups_table(metadata: MetaData, group_names_unique: bool) -> Table:
     :return: the table
     :rtype: Table
     """
+    # the keys a keyset read of groups may hold follow the same setting as its indexes; a second call with the other
+    # setting refuses here, before the metadata is read or built
+    declare_group_keys(group_names_unique)
     if "groups" in metadata.tables:
-        return metadata.tables["groups"]
+        return _declared_alike(metadata.tables["groups"], group_names_unique)
     table = Table(
         "groups",
         metadata,
@@ -214,8 +236,6 @@ def _groups_table(metadata: MetaData, group_names_unique: bool) -> Table:
         # the same table a process caches: a consumer's one metadata serves its L1 too
         info={L1_EVICTION_INFO: GroupCollection.schema.l1_eviction},
     )
-    # the keys a keyset read of groups may hold follow the same setting as its indexes
-    declare_group_keys(group_names_unique)
     if not group_names_unique:
         # names as labels: v001 creates neither name index (declared above, beside the table, as the walk reads them)
         for index in [index for index in table.indexes if index.name in GROUP_NAME_INDEXES]:

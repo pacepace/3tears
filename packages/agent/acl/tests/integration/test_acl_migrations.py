@@ -15,6 +15,7 @@ one scope may share a name and everything else holds as before.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -29,6 +30,7 @@ from threetears.core.collections import init_connection
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.data.migrations import MigrationRunner
+from threetears.interfaces.keyed.keys import declarations, restore_declarations
 
 pytestmark = pytest.mark.integration
 
@@ -49,6 +51,22 @@ class _Store:
 
 #: the two group-name unique indexes a label deployment's v001 leaves out
 _GROUP_NAME_INDEXES = ("uq_groups_platform_name", "uq_groups_customer_name")
+
+
+def _forget_the_groups_setting() -> None:
+    """take back this process's groups setting and the keys it gave, as a process that never declared it."""
+    held = declarations()
+    restore_declarations(
+        dataclasses.replace(
+            held,
+            settings=tuple(entry for entry in held.settings if entry[0] != (None, "groups")),
+            keys=tuple(
+                (relation, key)
+                for relation, key in held.keys
+                if not (relation == (None, "groups") and "name" in key.columns and "group_id" not in key.columns)
+            ),
+        )
+    )
 
 
 def _runner(group_names_unique: bool = True) -> MigrationRunner:
@@ -166,6 +184,8 @@ async def test_the_other_setting_applies_nothing_and_changes_no_index(
     """every step keeps its ledger name whatever the setting, so a schema migrated with one runs nothing again under
     the other: it keeps the group-name uniqueness it was built with."""
     before = await _name_indexes(acl_pool)
+    # the other setting as another process would declare it: one process refuses to hold both
+    _forget_the_groups_setting()
     async with acl_pool.acquire() as conn:
         assert await _runner(not group_names_unique).apply_for_platform_schema(_Store(conn)) == 0
     assert await _name_indexes(acl_pool) == before

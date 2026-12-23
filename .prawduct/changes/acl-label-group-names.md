@@ -24,12 +24,15 @@ in its scope, and v008 swaps those indexes to live-only.
   other setting; `test_sqlalchemy_table_parity.py` under both settings.
 
 - The `groups` keyset keys follow the setting, declared by `register` and `register_acl_tables` from their own
-  `group_names_unique` (`collections.declare_group_keys`, new): on, `(customer_id, name)` and `(name,)` as before;
-  off, `(customer_id, name, group_id)` and `(name, group_id)`. Importing `collections` registers `(group_id,)` alone,
-  so nothing declares a name unique that the process has not been told is. A page past a cursor of a keyset read of a
-  label deployment's `groups` by name alone is refused rather than skip the second of two groups named alike.
-  `packages/agent/acl/tests/integration/test_group_label_keys.py` (new) proves it on Postgres, and fails with the name
-  keys registered at import as before.
+  `group_names_unique` (`collections.declare_group_keys`, new): on, the name keys `(customer_id, name)` and `(name,)`;
+  off, none beyond `(group_id,)`, so a page past a cursor of a keyset read by name alone is refused rather than skip the
+  second of two groups named alike. Importing `collections` registers `(group_id,)` alone. A process declares one
+  setting: a second declaration with the other raises `ValueError` naming both, and `register_acl_tables` on a metadata
+  already holding `groups` the other way refuses too. The setting and its keys are recorded together by
+  `threetears.interfaces.keyed.register_table_setting` (new), part of `declarations()`, so a test harness that puts
+  back each test's declarations puts back both.
+  `packages/agent/acl/tests/integration/test_group_label_keys.py` (new) proves the refusal on Postgres, and fails with
+  the name keys registered at import; `test_group_names_as_labels.py` proves the refusals, each mutation-checked.
 
 ## Consumer note
 A label deployment resolves a group by `group_id`. A process that keyset-reads `groups` ordered by name alone must
