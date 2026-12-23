@@ -368,6 +368,10 @@ _BUILT_IN_FAMILY_IDENTIFYING_ALLOWED: Final[Mapping[str, frozenset[str]]] = Mapp
         "channel_realm.create": frozenset({"name"}),
         # an engagement's own name, an admin-chosen resource name, beside its engagement id (hub)
         "engagement.create": frozenset({"name"}),
+        # a tenant's own name, an admin-chosen organization name, beside its tenant id (scriob; Pace 2026-12-22);
+        # not tenant.member.* or any other tenant event, where a name may be a person's
+        "tenant.create": frozenset({"name"}),
+        "tenant.rename": frozenset({"name"}),
     }
 )
 

@@ -506,6 +506,18 @@ id = parent_id`) is now reported: qualify the columns and bind the key. A statem
 query and more after it, or run as written, is judged for the first time, and its whole reads are reported as any
 statement's are.
 
+### agent-audit: a tenant's own name is allowed in its create and rename audit details
+
+**Changed.** `tenant.create` and `tenant.rename` may carry `name` in their details: a tenant's name is an
+admin-chosen organization name beside its tenant id, no person's. No other tenant event gets it (`tenant.member.*`,
+`tenant.suspend` still refuse a `name`). A host may now write it; nothing else changes for a consumer.
+
+### core: the L1 ledger's thread holds no store
+
+**Fixed.** `L1Ledger`'s thread kept the last hand-off it settled bound while it waited for the next one, and a write
+hand-off names its store, so a `SQLiteBackend` its owner dropped stayed alive, its connection open, until another
+store handed off or the next measure (#1640). The thread now drops it after every pass. Nothing for a consumer to do.
+
 ### core: a BigQuery dataset as an L3
 
 **Added:** `threetears.core.backends.BigQueryL3Backend` (the `bigquery` extra), opened by

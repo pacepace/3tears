@@ -194,18 +194,27 @@ class TestAnonymizeDetails:
             "rbac.role.delete",
             "channel_realm.create",
             "engagement.create",
+            "tenant.create",
+            "tenant.rename",
         ],
     )
     def test_a_hub_resource_keeps_its_own_name(self, event_type: str) -> None:
-        """Flips if a hub group's, role's, realm's or engagement's own name (an admin-chosen resource name, Pace
-        2026-11-12: object names are not personal) is refused at write or masked."""
+        """Flips if a hub group's, role's, realm's, engagement's or tenant's own name (an admin-chosen resource name,
+        Pace 2026-11-12: object names are not personal; a tenant's, Pace 2026-12-22) is refused at write or masked."""
         refuse_identifying_details({"name": "Finance readers"}, event_type=event_type)
         assert anonymize_details({"name": "Finance readers"}, event_type=event_type) == {"name": "Finance readers"}
         assert "name" not in identifying_keys_for(event_type)
 
     @pytest.mark.parametrize(
         "event_type",
-        ["rbac.group.member.add", "rbac.group.member.remove", "channel_realm.delete", "engagement.transition"],
+        [
+            "rbac.group.member.add",
+            "rbac.group.member.remove",
+            "channel_realm.delete",
+            "engagement.transition",
+            "tenant.suspend",
+            "tenant.member.add",
+        ],
     )
     def test_a_hub_familys_allowance_reaches_no_other_event(self, event_type: str) -> None:
         """Flips if a resource-name allowance leaks to a sibling event, where a name may be a person's."""
