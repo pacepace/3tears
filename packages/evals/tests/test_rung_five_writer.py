@@ -126,8 +126,9 @@ def test_the_control_is_a_frozen_copy_of_a_shipped_skill_and_the_variant_differs
     assert differs == {"SKILL.md"} and variant.digest != control.digest
     # The variant shares the control's notes, so every case runs on both.
     assert variant.analyst().exemplars == control.analyst().exemplars
-    # The shipped skill may move on; the copy is what was recorded. Today they are the same.
-    assert set(control.files) == set(load_skill().files)
+    # The shipped skill moves on (it holds notes written since); the copy is what was recorded, and every file it
+    # holds the shipped skill still has.
+    assert set(control.files) <= set(load_skill().files)
 
 
 def test_writer_py_is_short_and_reaches_the_engine_only_through_public_roots() -> None:
@@ -208,7 +209,7 @@ def test_the_shipped_recordings_replay_with_no_key_and_print_the_preference_and_
     # Re-pinned 2026-12-10, the judge recorded again when the shipped rubric renamed item 1 (its prompts moved): from
     # 68 · 32 · 26 to 98, 5 of 7, a lean of 18 points, 33 cases and $0.041, to 62 · 38 · 26 to 93, void, 4 of 7, a
     # lean of 23 points, no count and $0.14.
-    assert "| lead-first | every pair | cannot tell apart (void) | 62 | 38 | 26 to 93 |" in lines
+    assert "| lead-first | every pair | undecided (void) | 62 | 38 | 26 to 93 |" in lines
     assert "| lead-first | 57% (4 of 7) | 23 | 0 | — | $0.14 of $1.95 |" in lines
     assert "not separated" not in printed
     (promotion,) = [line for line in lines if line.startswith("promotion of lead-first: ")]

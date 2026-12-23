@@ -6,7 +6,7 @@ than simulated on every build: the certification command counts each claim and w
 of every repository file the certification imports, derived from the code. Here, in seconds,
 the certificate is held to the files that decide its claims: when any has changed since it was certified its claims are stale, and this
 fails naming the files, the claims and the command that certifies again. Those are the files that compute a reading or state a claim
-(``DECIDES``), here and at a tag alike (``tests/enforcement/test_a_tag_carries_a_current_statistics_certificate.py``); the
+(``COUNTED``), here and at a tag alike (``tests/enforcement/test_a_tag_carries_a_current_statistics_certificate.py``); the
 rest of what the certification imports may change without a re-certification. Every claim's count is
 read again against its target, so a certificate written with a claim that fails cannot pass either.
 """
@@ -26,7 +26,7 @@ from packages.evals.tests.stats_certificate import (
     CERTIFICATE,
     CLAIMS,
     COMMAND,
-    DECIDES,
+    COUNTED,
     ENTRY_POINTS,
     ROOT,
     closure,
@@ -143,7 +143,7 @@ def test_every_certified_claim_clears_its_target() -> None:
 
 def test_every_file_that_decides_a_claim_is_imported_by_the_certification() -> None:
     """A path mistyped, moved or no longer imported would hold nothing while reading as a guard."""
-    assert sorted(set(DECIDES) - set(closure())) == []
+    assert sorted(set(COUNTED) - set(closure())) == []
 
 
 def test_every_simulation_module_is_one_that_decides() -> None:
@@ -160,13 +160,13 @@ def test_every_simulation_module_is_one_that_decides() -> None:
         for path in closure()
         if path.startswith("packages/evals/tests/") and "/fixtures/" not in path and path not in runs_the_shards
     }
-    assert sorted(support - set(DECIDES)) == []
+    assert sorted(support - set(COUNTED)) == []
 
 
 _SRC = "packages/evals/src/threetears/evals/"
 
 #: The package modules a deciding file imports whose change makes no certificate stale, here or at a tag, under why.
-#: A module that computes, draws or selects what a claim counts belongs in ``DECIDES`` instead.
+#: A module that computes, draws or selects what a claim counts belongs in ``DECIDES`` instead, or in ``FOR_A_READER`` where no decision reads it.
 NOT_RECERTIFIED = {
     "a package's front door: names re-exported, no figure computed": (
         "__init__.py",
@@ -189,12 +189,26 @@ NOT_RECERTIFIED = {
         "ops/jobs.py",
         "quick/one_call.py",
     ),
-    # Named one by one, so none passes for a shape or a wording: DECIDES is where each belongs.
-    "a value or rule here reaches a certified count, and no certification is asked for when it changes": (
-        "kernel/candidate_kind.py",  # the kinds read by the bet over the committed order
-        "kernel/claims/grading.py",  # the evidence digest that seeds a claim read's draw
-        "kernel/declaration.py",  # which measures a question's family holds
-        "schema/claim_read.py",  # the most claims a draw takes from one cell, and the strata
+    "which measures and bars a declaration may name, no part of which measures a family holds": (
+        "kernel/carried_measures.py",
+        "kernel/host/bars.py",
+    ),
+    "what a candidate runs through, before any result": (
+        "kernel/cassettes.py",
+        "kernel/world_session.py",
+        "schema/call_ledger.py",
+        "schema/subject.py",
+    ),
+    "how a claim is graded, its calls and its failures: the certified claim draws are given their grades": (
+        "kernel/claims/call_sink.py",
+        "kernel/claims/cuts.py",
+        "kernel/claims/failures.py",
+        "kernel/claims/verification.py",
+        "kernel/claims/web.py",
+        "kernel/host/apparatus.py",
+        "schema/completion.py",
+        "schema/reference.py",
+        "schema/web_search.py",
     ),
     "mostly shapes; the members that decide a certified count are pinned by test_the_members_that_decide_are_the_ones_pinned": (
         "analysis/bundle/schema.py",  # whether an aspect asks a question, and on time, which the bet's lean follows
@@ -211,6 +225,7 @@ NOT_RECERTIFIED = {
         "schema/campaign_upgrade.py",
         "schema/reading_states.py",
         "schema/values.py",
+        "schema/versioning.py",
     ),
     "what a host declares, and how it is resolved": (
         "kernel/analysis_measures.py",
@@ -256,15 +271,15 @@ NOT_RECERTIFIED = {
 def test_every_package_module_a_deciding_file_imports_is_placed() -> None:
     """Each decides, or is listed under why its change asks for no re-certification; a module newly imported, or no
     longer, fails here."""
-    imported = imported_files(DECIDES)
+    imported = imported_files(COUNTED)
     package = {path for path in imported if path.startswith(_SRC)}
     listed = [_SRC + path for paths in NOT_RECERTIFIED.values() for path in paths]
     assert len(listed) == len(set(listed)), "a module is listed for two reasons"
-    unplaced = sorted(package - set(DECIDES) - set(listed))
-    assert unplaced == [], f"imported by a file that decides, neither in DECIDES nor NOT_RECERTIFIED: {unplaced}"
+    unplaced = sorted(package - set(COUNTED) - set(listed))
+    assert unplaced == [], f"imported by a file that decides, in neither counted list nor NOT_RECERTIFIED: {unplaced}"
     no_longer = sorted(set(listed) - package)
     assert no_longer == [], f"in NOT_RECERTIFIED but imported by no file that decides: {no_longer}"
-    assert sorted(set(listed) & set(DECIDES)) == [], "a module that decides is listed as one that does not"
+    assert sorted(set(listed) & set(COUNTED)) == [], "a module that decides is listed as one that does not"
 
 
 #: The members a certified count reads of modules too large to certify again whenever they change, each by its source's
@@ -384,7 +399,7 @@ class Evidence:
     assert moved_by("def decides", "def renamed") == ["decides"]
 
 
-@pytest.mark.parametrize("path", DECIDES)
+@pytest.mark.parametrize("path", COUNTED)
 def test_a_file_that_decides_makes_every_claim_stale(path: str) -> None:
     document = read()
     files = {**document["files"], path: "0" * 64}
@@ -396,11 +411,11 @@ def test_a_file_that_decides_makes_every_claim_stale(path: str) -> None:
 def test_a_file_the_engine_merely_imports_makes_none_stale() -> None:
     document = read()
     files = {**document["files"], "packages/evals/src/threetears/evals/actions/engine.py": "0" * 64}
-    current = {**files, **{path: file_digest(path) for path in DECIDES}}
+    current = {**files, **{path: file_digest(path) for path in COUNTED}}
     assert stale({**document, "files": current, "digest": sources_digest(current)}) == []
 
 
 def test_a_record_of_files_not_the_one_it_was_written_with_is_stale() -> None:
     document = read()
-    current = {**document["files"], **{path: file_digest(path) for path in DECIDES}}
+    current = {**document["files"], **{path: file_digest(path) for path in COUNTED}}
     assert len(stale({**document, "files": current, "digest": "0" * 64})) == len(document["claims"])

@@ -511,7 +511,11 @@ def test_a_uniform_shift_on_a_measure_with_no_range_is_not_separated_and_says_wh
     report = build_code_only_report(bundle, assembled_at="2026-10-06T00:00:00Z")
     table = _table(report, "comparisons")
     (row,) = [row for row in table.values() if row["reading"] == "Field accuracy"]
-    assert _text(row["verdict"]).startswith("cannot tell apart (") and "declare value_range" in _text(row["verdict"])
+    assert _text(row["verdict"]) == "clearly better"
+    (strict,) = [
+        row["strict"] for row in _table(report, "comparison_statistics").values() if row["reading"] == "Field accuracy"
+    ]
+    assert _text(strict).startswith("No call: ") and "declaring value_range" in _text(strict)
 
 
 @pytest.mark.parametrize(("threshold", "expected"), [(0.05, "immaterial"), (0.01, "material"), (None, "material")])
@@ -542,7 +546,7 @@ def test_the_report_and_the_bundle_hold_an_immaterial_verdict_labelled() -> None
 
     # A margin on a share is stated in points, as the change it bounds is.
     assert (
-        " better than " in _text(row["verdict"])
+        _text(row["verdict"]).startswith("clearly better")
         and "immaterial: the observed delta is inside the margin of ±30 pts on Field accuracy, which does not show"
         in _text(row["verdict"])
     )
@@ -566,7 +570,7 @@ def test_an_equivalent_row_does_not_carry_the_caveat_that_contradicts_it() -> No
     table = _table(report, "comparisons")
     (row,) = [row for row in table.values() if row["reading"] == "Field accuracy"]
 
-    assert " equivalent, within the measure's margin (margin ±25 pts)" in _text(row["verdict"])
+    assert _text(row["verdict"]).endswith("within the margin (margin ±25 pts)")
     assert "does not show" not in _text(row["verdict"])
 
 
@@ -676,8 +680,8 @@ def test_the_report_states_each_contrast_s_means_cases_interval_and_effect_size(
     assert row["cases"] == "9 paired; 3 of the control's left out, not run by the other side"
     # A share's mean is on the percent ruler, its interval in points; the level sits once in the column's header.
     assert stats["control_mean"] == pytest.approx(50.0)
-    assert isinstance(row["interval"], str) and row["interval"].endswith(" pts")
-    assert next(column.header for column in table.columns if column.key == "interval") == "95% interval"
+    assert isinstance(stats["interval"], str) and stats["interval"].endswith(" pts")
+    assert next(column.header for column in folded.columns if column.key == "interval") == "Stricter 95% interval"
     hedges_g = stats["hedges_g"]
     assert isinstance(hedges_g, float) and hedges_g > 0
 

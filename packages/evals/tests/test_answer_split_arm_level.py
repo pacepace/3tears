@@ -329,7 +329,9 @@ def test_the_aspect_page_gives_an_arm_answered_by_two_models_no_count_no_cost_no
         f"{_ALIAS} is not compared with {_CONTROL}: its trials were answered by more than one model, or by one no "
         "response named, so they are read per model."
     ) in first
-    assert "cannot tell" not in first and "more often" not in first, "a split arm is neither undecided nor ranked"
+    assert "undecided" not in first and "luck alone" not in first and "more often" not in first, (
+        "a split arm is neither undecided nor ranked"
+    )
     # Ran, usable, passed, failed by check, failed by judge, cost: what ran stays; what two models answered does not.
     assert _scoreboard_row(first, _ALIAS)[1:] == ["12", "12", "— (read per model)", "—", "—", "—"]
     assert _scoreboard_row(first, _CONTROL)[3] == "5", "the control, answered by one model, keeps its count"
@@ -349,7 +351,7 @@ def test_an_arm_answered_by_two_models_that_cost_differently_is_not_compared_and
     }
     assert separated == {"production_replicating_cost"}, "only cost reads apart, or this asserts nothing"
 
-    assert "cannot tell" not in first, first
+    assert "undecided" not in first and "luck alone" not in first, first
     assert (
         f"{_ALIAS} is not compared with {_CONTROL}: its trials were answered by more than one model, or by one no "
         "response named, so they are read per model."
@@ -361,7 +363,7 @@ def test_the_aspect_page_says_no_candidate_is_compared_with_a_control_answered_b
 
     # (The candidate's label is the readings', which name no arm a split control leaves unread: issue draft.)
     assert f" is not compared with {_CONTROL}: {_CONTROL}'s trials were answered by more than one model" in first
-    assert "cannot tell" not in first
+    assert "undecided" not in first and "luck alone" not in first
     assert _scoreboard_row(first, _CONTROL)[3] == "— (read per model)"
 
 

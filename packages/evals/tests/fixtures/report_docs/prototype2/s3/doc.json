@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "status",
-  "headline": "Don't rely on {arm:solo} for the clarity cases yet: it is judged correct on only {aspects.clarity.bar.answer.correct.solo.value} of them against a {aspects.clarity.bar.answer.correct.solo.bar} bar; its accuracy pass is unsettled.",
-  "lede": "The clarity-case shortfall is clear: its whole interval ({aspects.clarity.bar.answer.correct.solo.interval|interval}) sits below the bar. A calibration showing the judge marks right answers wrong on those cases would change the answer.",
+  "headline": "Don't rely on {arm:solo} for the clarity cases yet: it is judged correct on only {aspects.clarity.bar.answer.correct.solo.value} of them",
+  "lede": "The clarity-case shortfall is clear: its whole interval ({aspects.clarity.bar.answer.correct.solo.interval|interval}) sits below the bar.",
   "flag": "One arm, no control: both bars warn and never gate, so nothing here blocks a release by rule, and the judge behind every figure has no human calibration.",
+  "compare": null,
+  "also_tested": null,
   "recommends": [],
   "confidence": {
     "form": "high_if_immaterial",
@@ -11,19 +13,19 @@
       {
         "id": "judge_uncalibrated",
         "label": null,
-        "material_if": "only if the judge marks right answers wrong on the clarity cases: the fix-first call rests entirely on its correctness grading, and every figure here is an absolute judged rate",
+        "material_if": "the judge marks right answers wrong on the clarity cases: the fix-first call rests entirely on its correctness grading",
         "checked": null
       },
       {
         "id": "nothing_declared",
         "label": null,
-        "material_if": "only if the owner's real line for correctness sits below the top of the clarity cases' interval: the declared bars warn and never gate, so no rule says what is good enough to ship",
+        "material_if": "the owner's real line for correctness sits below the top of the clarity cases' interval: the declared bars warn and never gate",
         "checked": null
       },
       {
         "id": "unreported:judge_temperature",
         "label": null,
-        "material_if": "only if the judge sampled differently between the accuracy and clarity runs, which would make the gap between the two case sets partly the judge's",
+        "material_if": "the judge sampled differently between the accuracy and clarity runs, which would make the gap between the two case sets partly the judge's",
         "checked": null
       }
     ]
@@ -31,25 +33,29 @@
   "decision": [
     {
       "slot": "recommendation",
-      "text": "Not ready on the clarity cases. {arm:solo} answers them correctly {aspects.clarity.bar.answer.correct.solo.value} of the time, clearly under its {aspects.clarity.bar.answer.correct.solo.bar} bar, and more cases will not change that. Whether the cause is the model, the judge or the run setup stays open until the case check and the judge calibration come back."
+      "title": null,
+      "text": "Not ready on the clarity cases. {arm:solo} answers them correctly {aspects.clarity.bar.answer.correct.solo.value} of the time, clearly under its {aspects.clarity.bar.answer.correct.solo.bar} bar, and more cases will not change that."
     },
     {
       "slot": "what_is_tangled",
+      "title": null,
       "text": "How clear {arm:solo}'s answers are has no answer yet. The clarity aspect's bar reads correctness, not clarity, and the clarity score has no declared line and no stated scale."
     },
     {
       "slot": "watch",
-      "text": "The accuracy bar is the nearest line: {aspects.accuracy.bar.answer.correct.solo.value} against {aspects.accuracy.bar.answer.correct.solo.bar}, with an interval of {aspects.accuracy.bar.answer.correct.solo.interval|interval} that reaches below it. It passes on its point estimate only. Settling it takes at least {settle.criteria.accuracy/bar/answer.correct.solo.overall.cases_needed_two_sided_80|int} trials drawn from new cases; that sizing treats trials as independent, so it is a lower bound."
+      "title": null,
+      "text": "The accuracy bar is the nearest line: {aspects.accuracy.bar.answer.correct.solo.value} against {aspects.accuracy.bar.answer.correct.solo.bar}, with an interval of {aspects.accuracy.bar.answer.correct.solo.interval|interval} that reaches below it. It passes on its point estimate only."
     },
     {
       "slot": "next",
+      "title": null,
       "text": "First confirm whether the two aspects ran the same cases; that decides whether the judge calibration or a fix to the model comes next."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "On the clarity cases, {arm:solo} is judged correct {aspects.clarity.bar.answer.correct.solo.value} of the time, and its whole interval sits below the {aspects.clarity.bar.answer.correct.solo.bar} bar.",
+      "text": "On the clarity cases, {arm:solo} is judged correct {aspects.clarity.bar.answer.correct.solo.value} of the time, and its whole interval sits below the {aspects.clarity.bar.answer.correct.solo.bar} bar. Don't rely on {arm:solo} for the clarity cases yet: it is judged correct on only {aspects.clarity.bar.answer.correct.solo.value} of them against a {aspects.clarity.bar.answer.correct.solo.bar} bar; its accuracy pass is unsettled. A calibration showing the judge marks right answers wrong on those cases would change the answer. Whether the cause is the model, the judge or the run setup stays open until the case check and the judge calibration come back. Settling it takes at least {settle.criteria.accuracy/bar/answer.correct.solo.overall.cases_needed_two_sided_80|int} trials drawn from new cases; that sizing treats trials as independent, so it is a lower bound.",
       "weight": "lead",
       "evidence": [
         {
@@ -76,7 +82,7 @@
     },
     {
       "id": "c2",
-      "text": "On the accuracy cases, {arm:solo} is judged correct {aspects.accuracy.bar.answer.correct.solo.value} of the time: above the {aspects.accuracy.bar.answer.correct.solo.bar} bar on its point estimate, with an interval that reaches below it.",
+      "text": "On the accuracy cases, {arm:solo} is judged correct {aspects.accuracy.bar.answer.correct.solo.value} of the time: above the {aspects.accuracy.bar.answer.correct.solo.bar} bar on its point estimate. With an interval that reaches below it.",
       "weight": "support",
       "evidence": [
         {
@@ -103,7 +109,7 @@
     },
     {
       "id": "c3",
-      "text": "The clarity score is somewhat lower on the clarity cases than on the accuracy cases, a gap near its noise on a score with no stated scale, and no line says what score is clear enough.",
+      "text": "The clarity score is somewhat lower on the clarity cases than on the accuracy cases. A gap near its noise on a score with no stated scale, and no line says what score is clear enough.",
       "weight": "support",
       "evidence": [
         {
@@ -148,7 +154,7 @@
     },
     {
       "id": "c4",
-      "text": "On the accuracy run a single case fails, on both its repeats; the clarity failures the snapshot keeps fall on other case ids, which pass every accuracy trial if the ids name the same cases.",
+      "text": "On the accuracy run a single case fails, on both its repeats. The clarity failures the snapshot keeps fall on other case ids, which pass every accuracy trial if the ids name the same cases.",
       "weight": "detail",
       "evidence": [
         {

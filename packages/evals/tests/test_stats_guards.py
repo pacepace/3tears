@@ -8,7 +8,7 @@ only see when certified again (``stats_certificate.py``; ``docs/testing.md`` nam
 - **Pinned outputs.** Golden p values (staked toward the asked side, evenly, and the other way), e-values and intervals
   at 90% and 95% for fixed samples, read through the statistics functions and through ``Eval.run``'s primary.
 - **Small seeded runs.** The first shard of each restated claim, pinned at the counts the product gave for it when it
-  ran through ``Eval.run`` shard by shard.
+  ran through ``Eval.run`` shard by shard; and the first comparisons of each luck claim, as the luck figure counts them.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from threetears.evals import Eval
+from threetears.evals.analysis.report.luck_words import luck_band
 from threetears.evals.analysis.stats import (
     DECLARED_DIRECTION_SHARE,
     SIGNIFICANCE_ALPHA,
@@ -30,6 +31,7 @@ from threetears.evals.analysis.stats import (
     bounded_separation_p,
 )
 
+from packages.evals.tests import luck_nulls
 from packages.evals.tests.null_newcomers import (
     PLANNED_ADD,
     PLANNED_READS,
@@ -292,3 +294,58 @@ def test_the_first_shards_of_the_planned_onramp_claim_count_as_restated() -> Non
         assert all(len(each) == 2 and each[1].cases == 32 for each in reads if not each[0].decided), shard
         counts.append(sum(came_to(each).separated for each in reads))
     assert counts == [0, 0, 2, 0]
+
+
+# --- the luck figure --------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("family", "cases", "pinned"),
+    [
+        ("passfail", 12, (400, 12, 1)),
+        ("passfail", 40, (60, 4, 0)),
+        ("shares", 12, (400, 13, 0)),
+        ("shares", 40, (60, 4, 0)),
+        ("scores", 12, (400, 27, 3)),
+        ("scores", 40, (60, 4, 0)),
+        ("costs", 12, (400, 43, 2)),
+        ("costs", 40, (60, 5, 1)),
+        ("shares-lost", 12, (233, 18, 1)),
+        ("shares-lost", 40, (39, 5, 0)),
+        ("costs-lost", 12, (221, 22, 3)),
+        ("costs-lost", 40, (35, 0, 0)),
+    ],
+)
+def test_the_first_comparisons_of_each_luck_claim_count_as_pinned(
+    family: luck_nulls.Family, cases: int, pinned: tuple[int, int, int]
+) -> None:
+    """The first comparisons of each luck row (400 over twelve cases, 60 over forty), identical arms: how many are shown
+    a figure, read 10% or less, and read 1% or less."""
+    counted = luck_nulls.count(family, cases, range(400 if cases == 12 else 60))
+    assert (counted["n"], counted["likely"], counted["clear"]) == pinned
+
+
+def test_the_first_ranges_of_the_luck_claims_agree_with_the_luck_beside_them_and_hold_a_shift() -> None:
+    """Over twelve cases of each family the range holds zero exactly where luck is over 10%, twenty times; and over 400
+    comparisons a known shift apart it leaves the shift out 27 times (scores) and 43 (costs)."""
+    for family in luck_nulls.RANGED:
+        assert luck_nulls.count_ranges(family, 12, range(20)) == {"n": 20, "held": 20}
+    missed = [luck_nulls.count_shifted(family, 12, range(400))["missed"] for family in luck_nulls.SHIFTS]
+    assert missed == [27, 43]
+
+
+def test_a_range_that_parts_from_its_luck_is_seen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The exact claim can fail: a range that leaves zero out where luck is high, or is left out where cases moved
+    apart, does not agree."""
+    apart = [0.0] * 8, [0.5, -0.5, 0.25, -0.25, 0.5, -0.5, 0.25, 0.0]
+    assert luck_nulls.range_agrees(*apart)
+    monkeypatch.setattr(luck_nulls, "luck_range", lambda *_, **__: (0.1, 0.2))
+    assert not luck_nulls.range_agrees(*apart)
+    monkeypatch.setattr(luck_nulls, "luck_range", lambda *_, **__: None)
+    assert not luck_nulls.range_agrees(*apart)
+    assert luck_nulls.range_agrees([0.0] * 8, [0.5] * 8)
+
+
+def test_the_luck_claims_edges_are_a_pages_own() -> None:
+    assert luck_band(luck_nulls.CLEAR_EDGE) == "likely" and luck_band(luck_nulls.CLEAR_EDGE * 0.999) == "clear"
+    assert luck_band(luck_nulls.LIKELY_EDGE) == "likely" and luck_band(luck_nulls.LIKELY_EDGE * 1.001) == "chance"

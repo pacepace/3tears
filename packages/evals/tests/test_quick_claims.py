@@ -493,8 +493,8 @@ async def test_a_doubted_claim_is_checked_on_the_search_given_and_a_skipped_one_
     }
     assert caveats["claims_web_skipped:answer.claims"] == "B", "a claim the web budget skipped is said"
     assert (
-        "The web budget of answer.claims skipped claims in 2 cells of two_claims: each reads unverifiable, never false, "
-        "so its false claims there may be undercounted."
+        "The web check of answer.claims left claims unchecked in 2 cells of two_claims: each reads unverifiable, never "
+        "false, so its false claims there may be undercounted."
     ) in page_text, "and the page says so under its scoreboard"
     assert caveats["judge_uncalibrated"] == "C", "a claims grader checked against nothing yet is said"
 

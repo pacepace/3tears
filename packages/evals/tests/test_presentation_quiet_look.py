@@ -40,7 +40,7 @@ from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.html_parts import KIT_JS, check_header_links, escape, table_html
 from threetears.evals.analysis.report.model import TableCell, TableColumn
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.style import CANNOT_TELL_APART, CHECK_LINK_TITLE
+from threetears.evals.analysis.style import UNDECIDED_TERM, CHECK_LINK_TITLE
 from threetears.evals.kernel.report_doc import ReportDoc
 
 from packages.evals.tests.campaign_page_support import kairo_page
@@ -325,16 +325,13 @@ def test_a_code_page_s_title_is_a_label_at_twenty_px() -> None:
     assert _top_rules(_style(_page("doc")))["h1"]["font-size"] == "var(--t-hero)"
 
 
-def test_a_headline_over_ninety_characters_sets_in_at_twenty_px() -> None:
-    """Production, 0.94: a 40-word writer headline was set at the hero size and ran six lines at 1104 px, the size a
-    one-word campaign id got too. A headline over 90 characters is classed ``long``, which sets at the scale's 20 px
-    step; one of 90 keeps the hero size."""
-    assert '<h1 class="long">' in _page("doc"), "the control: Kairo's 148-character headline"
-    for length, opened in ((90, "<h1>"), (91, '<h1 class="long">')):
-        page = doc_page_html(_doc().model_copy(update={"headline": "a" * length}))
-        assert f"{opened}{'a' * length}</h1>" in page, (length, page.split("<h1", 1)[1][:120])
-    long = _top_rules(_style(_page("doc")))["h1.long"]
-    assert long["font-size"] == "var(--t-lg)", long
+def test_a_written_page_s_headline_sets_at_the_hero_size_whatever_it_says() -> None:
+    """Production, 0.94: a 40-word writer headline ran six lines at the hero size, so a long one was set smaller. A
+    headline past 90 characters is refused where it is written, so a page has one headline size and none for a
+    paragraph."""
+    rules = _top_rules(_style(_pages()["doc"]))
+    assert '<h1 dir="auto">' in _pages()["doc"] and "h1.long" not in rules
+    assert rules["h1"]["font-size"] == "var(--t-hero)"
 
 
 def _diff_heatmap() -> ChartBlock:
@@ -553,23 +550,23 @@ def test_the_undecided_reading_is_linked_once_inline_else_after_the_line() -> No
     """The verdict line links the undecided reading in its sentence form where that form stands whole in one piece of
     the line; where it does not (cut by the bold, or longer than the form allows), the line links the term after its
     words, so it is never left unlinked."""
-    bracketed = "(cannot tell apart)</a>"
+    bracketed = "(undecided)</a>"
     inline = _verdict_line(
         _lead(
-            "Pass rate: the evidence cannot tell v2 and production apart. Of 3.",
-            ["Pass rate: the evidence cannot tell v2 and production apart"],
-            CANNOT_TELL_APART,
+            "Pass rate: the evidence leaves v2 and production undecided. Of 3.",
+            ["Pass rate: the evidence leaves v2 and production undecided"],
+            UNDECIDED_TERM,
         )
     )
-    assert re.findall(r"<a\b[^>]*>(.*?)</a>", inline) == ["cannot tell v2 and production apart"], inline
+    assert re.findall(r"<a\b[^>]*>(.*?)</a>", inline) == ["leaves v2 and production undecided"], inline
     cut = _verdict_line(
         _lead(
-            "Pass rate: the evidence cannot tell v2 and production apart. Of 3.",
-            ["Pass rate: the evidence cannot tell v2"],
-            CANNOT_TELL_APART,
+            "Pass rate: the evidence leaves v2 and production undecided. Of 3.",
+            ["Pass rate: the evidence leaves v2"],
+            UNDECIDED_TERM,
         )
     )
-    long = _verdict_line(_lead(f"The evidence cannot tell {'v2, ' * 50}and production apart.", [], CANNOT_TELL_APART))
+    long = _verdict_line(_lead(f"The evidence leaves {'v2, ' * 50}and production undecided.", [], UNDECIDED_TERM))
     for line in (cut, long):
         assert line.endswith(bracketed) and len(re.findall(r"<a\b", line)) == 1, line
 
@@ -593,15 +590,15 @@ def test_the_campaign_lead_sets_its_decisions_in_bold_in_its_rows_and_pairs_form
     )
     assert bold[:2] == [
         "Pass rate on billing: v2 against production shown worse",
-        "Pass rate on billing: v3 against production unclear",
+        "Pass rate on billing: v3 is 5 points lower than production, no sign of a difference",
     ]
-    assert len(bold) == 9 and "Of 20 cases each, production passed 18 and v2 6." in regular, (bold, regular)
+    assert len(bold) == 9 and ": luck alone would do this almost always" in regular, (bold, regular)
     pairs = s2_choice()
     bold, regular = _bold_and_regular(
         campaign_report_html(build_campaign_report(pairs.campaign, pairs.readings, pairs.reports))
     )
     assert bold == [
-        "The evidence cannot tell alpha and beta apart, alpha ahead of gamma, the evidence cannot tell beta and gamma apart"
+        "The evidence leaves alpha and beta undecided, alpha ahead of gamma, the evidence leaves beta and gamma undecided"
     ], bold
     assert regular.strip() == ".", regular
 
@@ -618,7 +615,7 @@ _HYPHENATED_MODEL = "qwen3.8-flash"
 @cache
 def _doc5() -> DocPage:
     """Kairo round 2's written report (prototype 5): Method terms carrying caveats, a made line, and a hyphenated
-    model's name in its headline, lede and decision cards."""
+    model's name in its entries, its table and its claims."""
     name = "prototype5/kairo"
     with frozen_clock():
         return build(
@@ -628,12 +625,13 @@ def _doc5() -> DocPage:
         )
 
 
-def test_a_model_s_name_in_the_headline_lede_and_cards_is_held_whole() -> None:
+def test_a_model_s_name_in_the_headline_table_entries_and_claims_is_held_whole() -> None:
     """Discodon's acceptance page broke ``qwen3.8-`` / ``flash`` across its headline's lines: a table's cell held a
     hyphenated word whole, running text did not. Every place the written page's body prints the name above its
-    appendix (headline, lede, cards, claims, captions, code's lines, chart values) holds it as one word
+    appendix (headline, comparison table, entries, claims, captions, code's lines, chart values) holds it as one word
     (``span.id``); the masthead, a row of labelled parts, is left flat."""
-    page = doc_page_html(_doc5())
+    headed = _doc5().model_copy(update={"headline": f"Keep September: {_HYPHENATED_MODEL} costs more"})
+    page = doc_page_html(headed)
     first = page[page.index("<body") : page.index('data-part="appendix"')]
     # The masthead is a flat row of labelled spans a host reads part by part, not running text.
     first = re.sub(r'<div class="mast">.*?</div>', "", first, count=1, flags=re.S)

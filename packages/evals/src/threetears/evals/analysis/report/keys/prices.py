@@ -15,7 +15,7 @@ from threetears.evals.analysis.cell_mean import CellMeanInterval, NoCellMean, ce
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.cost_unit import per_noun
 from threetears.evals.analysis.report.keys.counts import _spelled_cell
-from threetears.evals.analysis.report.keys.figure import Figure, Scale, _count
+from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT, Figure, Scale, _count
 from threetears.evals.analysis.report.keys.names import _measure_reader_name
 from threetears.evals.analysis.report.keys.reads import (
     _cell_spelling,
@@ -37,7 +37,7 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     on_lead_aspect,
 )
 from threetears.evals.analysis.report_input import Contrast, Judged, Measure, ReportInput, Stat, Unanswered
-from threetears.evals.analysis.report_margins import aspect_board, surviving_arms, undecided_arms
+from threetears.evals.analysis.report_margins import aspect_board, higher_is_better, surviving_arms, undecided_arms
 from threetears.evals.kernel.numbers import group_thousands
 
 
@@ -337,8 +337,8 @@ def _overall_interval(report_input: ReportInput, values: tuple[str, ...], path: 
 
 def _gain_axes(report_input: ReportInput, _: tuple[str, ...] = ()) -> list[str]:
     """Every measure or judged dimension a gain can be read on: a judged dimension, or a measure with a direction."""
-    measures = [key for key, measure in report_input.measures.items() if measure.higher_is_better is not None]
-    return list(dict.fromkeys([*report_input.judged, *measures]))
+    keys = dict.fromkeys([*report_input.judged, *report_input.measures])
+    return [key for key in keys if higher_is_better(report_input, key) is not None]
 
 
 def _gain_table(report_input: ReportInput, key: str) -> Measure | Judged:
@@ -370,8 +370,7 @@ def _direction(report_input: ReportInput, key: str, path: str) -> bool:
     """Whether higher is better on a gain axis; a key naming nothing, or a measure stating no direction, refused."""
     if key not in report_input.judged and key not in report_input.measures:
         raise _refuse(path, f"names {key!r}, which the input holds as no measure or judged dimension")
-    table = _gain_table(report_input, key)
-    higher = True if isinstance(table, Judged) else table.higher_is_better
+    higher = higher_is_better(report_input, key)
     if higher is None:
         raise _refuse(path, f"reads a gain on {key!r}, which states no direction (higher or lower is better)")
     return higher
@@ -980,9 +979,6 @@ def _aspect_unanswered(report_input: ReportInput, values: tuple[str, ...], path:
 #: What two arms' costs apart read: the first's cost per 1,000 of what the cost counts minus the second's, the same per
 #: month at the declared volume, and the first's cost as a multiple of the second's.
 _COST_GAP_FIELDS = ("per_1k", "monthly", "multiple")
-
-#: The unit a cost multiple is written in.
-MULTIPLE_UNIT = "times"
 
 #: The units a figure keeps under every filter, rounding included: a multiple's ``times`` is what makes it one, and
 #: ``21`` alone reads as a count. A multiple's own spelling rounds to the figures a ratio supports

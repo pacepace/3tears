@@ -47,7 +47,6 @@ from threetears.evals.analysis.report.model import (
 from threetears.evals.analysis.report.verdict import arm_exclusions, cause_short, loss_words
 from threetears.evals.analysis.style import judged_name
 from threetears.evals.analysis.style import (
-    CANNOT_TELL_APART,
     GOAL_CHECK,
     ArmName,
     code,
@@ -235,8 +234,8 @@ def _no_margin_blocks(bundle: AnalysisContextBundle) -> list[ReportBlock]:
             section="not_tested",
             source="not_tested",
             text=(
-                f"No margin is declared on these, so none can read equivalent: {CANNOT_TELL_APART} never means the "
-                "arms are alike."
+                "No margin is declared on these, so none can read equivalent: a change luck could easily give never "
+                "means the arms are alike."
             ),
         ),
         _readings_table("no_margin", "No margin", rows),

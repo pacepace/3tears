@@ -285,7 +285,8 @@ async def test_a_loop_out_of_revisions_with_round_one_should_fix_findings_open_s
     assert page is not None and not page.draft
     text = doc_page_text(page)
     assert "Draft" not in text
-    assert [line for line in text.splitlines() if line][1].endswith("open, listed at the end.")
+    said = next(line for line in text.splitlines() if line.endswith("open, listed at the end."))
+    assert text.index("\n# ") < text.index(said), "page one's last line, never above the headline"
     assert [finding.finding for finding in page.findings] == [SHOULD_FIX["finding"], other["finding"]]
 
 
@@ -325,7 +326,7 @@ async def test_a_new_should_fix_in_round_two_gets_one_more_revision_and_stays_op
     assert [finding.finding for finding in page.findings] == [LATE["finding"]], "listed open where open findings are"
     text = doc_page_text(page)
     assert "Draft" not in text
-    assert [line for line in text.splitlines() if line][1] == "1 review finding open, listed at the end."
+    assert text.index("\n# ") < text.index("\n1 review finding open, listed at the end.\n")
 
 
 async def test_a_new_should_fix_in_round_two_that_its_revision_resolves_stores_a_clean_report() -> None:

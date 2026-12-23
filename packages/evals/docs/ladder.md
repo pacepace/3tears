@@ -418,7 +418,7 @@ Where its runs are kept in a store that outlives the run (a file, or a host's), 
 What its report said of `total`:
 
 ```text
-| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | -13 to +13 pts | v2 level with v1, undecided (a secondary reading, which the question leaves open); immaterial: the observed delta is inside the margin of ±20 pts on Total score, which does not show the true difference is that small | 30 paired |
+| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | almost always | v2 level with v1, undecided (a secondary reading, which the question leaves open); immaterial: the observed delta is inside the margin of ±20 pts on Total score, which does not show the true difference is that small | -3 to +3 pts | 30 paired |
 ```
 
 **The lesson: a margin comes from the decision, and equivalence costs cases.** The margin is the largest difference
@@ -475,8 +475,8 @@ guardrail's row, and the trials' census:
 v1 vs v2
 **Advice: keep v1. v2 is behind it. Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2.**
 **v2 may do worse than v1 on the No invented total score guardrail on invoices, by more than its 2-point margin. Of the 30 cases that could fail it, v2 failed 1 and v1 failed 1, too few to settle it.**
-| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | -1 to +26 | — | cannot tell apart |
-| Number score | 83% (67 to 93) | 100% (88 to 100) | +17 pts | -1 to +38 pts | v2 ahead of v1, undecided (a secondary reading, which the question leaves open) | 30 paired |
+| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | 2% of the time | likely better | +6 to +27 | -1 to +26 | — | No call |
+| Number score | 83% (67 to 93) | 100% (88 to 100) | +17 pts | 3% of the time | v2 ahead of v1, undecided (a secondary reading, which the question leaves open) | +6 to +28 pts | 30 paired |
 | No invented total score | v2 | 99% | 99% | 30 paired | 0 pts | -13 to +13 pts | 2 pts | undecided: v2 may be worse than v1 by more than the margin (the interval reaches both sides of -2 pts, the declared margin, so the arm is shown neither within it nor beyond it) |
 180 trials ran. Of them 161 passed and 19 failed.
 ```
@@ -571,7 +571,7 @@ exit 4: ... The gate failed on Production cost: Prompt v1, effort high worse tha
 and the report's row for v2 at high effort:
 
 ```text
-| grid | Prompt v2, effort high | 30 | 73 of 90 trials | 90 of 90 trials | +19 pts | +1 to +30 | — | shown better, a lead |
+| grid | Prompt v2, effort high | 30 | 73 of 90 trials | 90 of 90 trials | +19 pts | 0.8% of the time | clearly better | +8 to +30 | +1 to +30 | — | shown better, a lead |
 ```
 
 **The lesson: a lever has a price, and the gate reads it.** v2 at high effort is the one cell whose pass rate is shown
@@ -784,8 +784,8 @@ writer: lead-first against shipped, 7 held-out case(s) x 1, judged by google/gem
 ...
 | Candidate | Pairs | Reads | Candidate's share (%) | Control's share (%) | 95% interval (%) |
 |---|---|---|---|---|---|
-| lead-first | every pair | cannot tell apart (void) | 62 | 38 | 26 to 93 |
-| lead-first | both pages finished | cannot tell apart (too few cases) | 50 | 50 | 0 to 100 |
+| lead-first | every pair | undecided (void) | 62 | 38 | 26 to 93 |
+| lead-first | both pages finished | undecided (too few cases) | 50 | 50 | 0 to 100 |
 
 | Candidate | Order consistency | First-slot lean (pts) | Can't tell | Held-out cases to settle | Spent |
 |---|---|---|---|---|---|
@@ -807,8 +807,8 @@ sentence, and the same two side-by-side tables head its Scorecard:
 Further down it reads the two code measures that moved most:
 
 ```text
-| Report finished | 43% (16 to 75) | 86% (49 to 97) | +43 pts | -49 to +100 pts | cannot tell apart | 7 paired |
-| Must-fix findings open | 0.43 (0 to 0.92) | 0.29 (0 to 0.98) | -0.14 | -1.31 to +1.03 | cannot tell apart | 7 paired |
+| Report finished | 43% (16 to 75) | 86% (49 to 97) | +43 pts | 25% of the time | only 7 cases, too few to tell | 0 to +100 pts | 7 paired |
+| Must-fix findings open | 0.43 (0 to 0.92) | 0.29 (0 to 0.98) | -0.14 | almost always | only 7 cases, too few to tell | -0.67 to +0.33 | 7 paired |
 ```
 
 | What | Recorded |
@@ -828,8 +828,8 @@ arms: the writer revises each page until the editor passes it on the same rubric
 cannot tell the arms apart. Read side by side, the same judge gave lead-first 62% of its preference (50% is even), but
 its two orders agreed on only 4 of 7 cases: which page it read first moved its answer as much as the pages did, so the
 reading is void. Recorded again and again on the same seven cases, a few lines of the pages
-apart each time, the judge has read between 43% and 73%, which is why seven cases decide nothing. Two code measures differ, and the evidence cannot
-tell the arms apart on either: 6 of 7 lead-first reports finished against 3 of 7, with fewer must-fix findings left
+apart each time, the judge has read between 43% and 73%, which is why seven cases decide nothing. Two code measures differ, and luck could easily
+give either: 6 of 7 lead-first reports finished against 3 of 7, with fewer must-fix findings left
 open (0.29 a report against 0.43). That preference is the promotion read's primary reading, fixed before the run: it
 reads `promote` only when the preference favours the candidate on enough held-out cases, no gated reading regressed
 and every guardrail held, and it counts only while the judge's two orders agree on at least 0.7 of the cases. Here

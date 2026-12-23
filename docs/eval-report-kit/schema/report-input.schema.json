@@ -57,6 +57,21 @@
   },
   "primary_judged": {"type": ["string", "null"]},
   "contrasts": {"type": "array", "items": {"$ref": "#/$defs/Contrast"}},
+  "exploratory": {
+   "type": "array",
+   "items": {"$ref": "#/$defs/Contrast"},
+   "description": "Every other measure and judged dimension of each arm against the control, aspect by aspect, the least likely by luck first: leads for the analyst, never what the question is decided on. In a campaign with no control, each arm against the reference arm, untested; with no reference either, every pair of up to eight arms (of more, each against the first listed) on the pass rate, cost per reply and the primary judged dimension."
+  },
+  "descriptive": {
+   "type": "array",
+   "items": {"$ref": "#/$defs/Contrast"},
+   "description": "Each arm against the control, or with none the reference arm, on each measure with no better direction (how often it called a tool), aspect by aspect, the least likely by luck first: what may explain a result, never one itself. No test ran on any, so each reads untested, and its reason says so."
+  },
+  "cost_sources": {
+   "type": "object",
+   "additionalProperties": {"type": "object", "additionalProperties": {"$ref": "#/$defs/CostSources"}},
+   "description": "What each arm's production cost per reply is made of, by aspect, then arm; an aspect or an arm absent here is not held, never one that spent nothing."
+  },
   "contrast_families": {"type": "array", "items": {"$ref": "#/$defs/ContrastFamily"}},
   "strata": {"type": "array", "items": {"$ref": "#/$defs/Stratum"}},
   "examples": {"type": "array", "items": {"$ref": "#/$defs/Example"}},
@@ -76,6 +91,11 @@
    "type": "object",
    "additionalProperties": {"type": "string"},
    "description": "What a reader calls each lever an arm's settings key, by its id: the name the campaign stores for it, else the one its host declares. The one source every name of a lever reads (an arm's name computed from its levers, a setting, a factor, a lever-effect row); a lever absent here is printed as its id in words."
+  },
+  "unset_means": {
+   "type": "object",
+   "additionalProperties": {"type": "string"},
+   "description": "What stayed in place where an arm left a setting unset, by the setting, as the host declares it (`the persona's own directives`). A setting absent here has no declaration."
   },
   "configs": {
    "type": "array",
@@ -183,7 +203,12 @@
     "settings": {
      "type": "object",
      "additionalProperties": {"type": ["string", "number", "null"]},
-     "description": "Model plus every lever that differs from the control (the control lists every lever); a lever an arm leaves out has the control's value."
+     "description": "Model plus every lever that differs from the control (the control lists every lever); a lever an arm leaves out has the control's value. `(none)` is a lever the arm's run did not set, so its own setting applied, and `(empty)` one it set to nothing."
+    },
+    "setting_texts": {
+     "type": "object",
+     "additionalProperties": {"type": "string"},
+     "description": "The whole text of each setting whose value above is cut short, by the setting, where the bundle holds it: a string as it was set, anything else as JSON. A cut setting absent here is not held whole."
     },
     "reasoning_ratio": {
      "type": ["number", "null"],
@@ -385,6 +410,48 @@
    "additionalProperties": false,
    "description": "One arm against one absolute bar: met, missed or unclear, as the pipeline read it."
   },
+  "CostSource": {
+   "type": "object",
+   "required": ["usd"],
+   "properties": {
+    "usd": {
+     "type": ["number", "null"],
+     "description": "Its dollars per reply; none where it made calls and none was priced (not known, never zero)."
+    },
+    "unpriced": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "Replies in which it made a call nobody priced: above 0, usd is at least this much. On tools, the larger of its two parts' counts."
+    },
+    "gap_share": {
+     "type": ["number", "null"],
+     "description": "Its share of the arm's cost gap against the control (with none, the reference arm), 1 for all of it: a source that moved the other way by no more than a twentieth of the gap counts 0, and the shares are of what the rest moved. None on the control, where luck could easily give the whole gap or is withheld on the cost, where a source moved the other way by more, and where either arm made a call nobody priced."
+    },
+    "change": {
+     "type": ["number", "null"],
+     "description": "Its dollars per reply less the control's, or with none the reference arm's. None on that arm, and where either is not known."
+    },
+    "luck": {
+     "type": ["number", "null"],
+     "description": "How often two identical arms would differ on this source by at least this much, 0 to 1. None on the control, where the arms share too few cases, where either arm made a call nobody priced, and where the luck of the arm's whole cost is withheld, the two arms having run too different numbers of repeats."
+    }
+   },
+   "additionalProperties": false,
+   "description": "What one source of an arm's production cost spends per reply, and how much of the arm's cost gap it is."
+  },
+  "CostSources": {
+   "type": "object",
+   "required": ["replies", "candidate", "inner_agent", "external", "tools"],
+   "properties": {
+    "replies": {"type": "integer", "minimum": 1, "description": "The replies every part is a mean over, the same the arm's cost is."},
+    "candidate": {"$ref": "#/$defs/CostSource", "description": "The arm's own model calls."},
+    "inner_agent": {"$ref": "#/$defs/CostSource", "description": "The calls of the models its tools ran."},
+    "external": {"$ref": "#/$defs/CostSource", "description": "The paid tools it called, such as a web search."},
+    "tools": {"$ref": "#/$defs/CostSource", "description": "inner_agent and external together: everything but the arm's own calls."}
+   },
+   "additionalProperties": false,
+   "description": "What one arm's production cost per reply is made of on one aspect: candidate, inner_agent and external sum to it."
+  },
   "CaseOverlap": {
    "type": "object",
    "required": ["aspects", "shared", "only_first", "only_second"],
@@ -440,10 +507,25 @@
      "items": {"type": "string"},
      "description": "Observations recorded but not reported."
     },
+    "not_compared": {
+     "type": "array",
+     "items": {"$ref": "#/$defs/NotCompared"},
+     "description": "Each unreported observation that is a measure somebody declared, by its reader name and with why no arm is compared on it: what the campaign recorded and no figure here can answer."
+    },
+    "knobs": {
+     "type": "object",
+     "additionalProperties": {"type": "string"},
+     "description": "For each confound that is a resolved setting folded into the one written into it, that one: the two are one change, said once."
+    },
     "unfinished": {
      "type": "array",
      "items": {"type": "string"},
      "description": "What stopped each run that did not finish, a sentence each in code's words, then what the readings cover: what a page opens with in place of a verdict. Empty where every run completed."
+    },
+    "stopped": {
+     "type": "array",
+     "items": {"$ref": "#/$defs/StoppedRuns"},
+     "description": "The same runs counted, by aspect: what a written report says of them. Empty where every run completed, and on an input built before they were counted."
     }
    },
    "additionalProperties": false,
@@ -511,7 +593,7 @@
    "required": ["arm", "measure", "verdict"],
    "properties": {
     "arm": {"type": "string", "description": "The arm's id."},
-    "control": {"type": ["string", "null"], "description": "The control's id."},
+    "control": {"type": ["string", "null"], "description": "The id of the arm it is compared with: the control's; in a campaign with none, its reference arm's, or, with no arm marked, that of the earlier listed of the two."},
     "kind": {"type": ["string", "null"], "description": "measure or judged."},
     "measure": {"type": "string", "description": "The measure or judged dimension, by key."},
     "aspect": {"type": ["string", "null"], "description": "The aspect it is read on."},
@@ -557,6 +639,36 @@
     "pairing_r": {
      "type": ["number", "null"],
      "description": "The arms' correlation across the paired cases: how much pairing narrowed the interval."
+    },
+    "luck": {
+     "type": ["number", "null"],
+     "description": "How often two identical arms would differ by at least the delta, either way, 0 to 1: a figure for a reader, uncorrected, never the verdict's test. None where the test did not pair the arms."
+    },
+    "luck_range": {
+     "anyOf": [
+      {
+       "type": "array",
+       "prefixItems": [{"type": "number"}, {"type": "number"}],
+       "minItems": 2,
+       "maxItems": 2
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "How big the change could be by the same reading luck takes, low then high, in the measure's units: it holds zero exactly where luck is over 10%. A range for a reader, never one a decision is read on. None where luck is, where every case moved alike, and under five paired cases."
+    },
+    "luck_withheld": {
+     "anyOf": [
+      {
+       "const": "repeats",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "Why luck is not given for arms compared case by case: repeats, the two arms' values average too different numbers of repeats of a case, which would make identical arms look different too often."
     },
     "state": {
      "anyOf": [
@@ -618,7 +730,7 @@
        "type": "null"
       }
      ],
-     "description": "Why the delta is not the difference of the two means printed beside it, where it is not."
+     "description": "Why the delta is not the difference of the two means the measure states, where it is not: over its paired cases, each counted once, where a measure's mean counts every trial of every case. There the pair to print beside the delta is baseline, and baseline plus the delta."
     },
     "corrected": {
      "anyOf": [
@@ -955,6 +1067,10 @@
      "additionalProperties": {"type": "integer"},
      "description": "On a claim reading: the cells it lost, by arm, where any did: its criterion's, and on a groundedness reading (the grounded and unresolved shares) its ground step's alone too, which its mean leaves out, so it is a share over fewer cells than were graded. On a unit dimension's rate: the cells a unit's failed call lost, by arm, which its mean leaves out."
     },
+    "higher_is_better": {
+     "type": ["boolean", "null"],
+     "description": "On a claim reading or a unit dimension's rate: which way is better, since a rate of false claims is better down. None on a rubric's score, where a higher one is always the better, and on a claim reading built before it was held, whose direction is then unknown."
+    },
     "unit_dim": {
      "type": ["string", "null"],
      "description": "The unit dimension this reading is the rate of: the share of each cell's units its judge passed, a mean over cells on 0 to 1, never a score of the trial."
@@ -1027,6 +1143,11 @@
     "reading": {
      "type": ["string", "null"],
      "description": "The reading a floor names; none for a floor on every pass rate."
+    },
+    "aspects": {
+     "type": "array",
+     "items": {"type": "string"},
+     "description": "The aspects whose results came before it, by id: it is late on these alone. Empty where the input does not say."
     }
    },
    "additionalProperties": false,
@@ -1506,6 +1627,22 @@
    },
    "additionalProperties": false,
    "description": "How one arm's trials came out."
+  },
+  "NotCompared": {
+   "type": "object",
+   "required": ["measure", "name", "aspects", "why"],
+   "properties": {
+    "measure": {"type": "string", "description": "The measure's key, as the results carry it. `not_compared.<measure>` reads its name; no key reads a figure of it."},
+    "name": {"type": "string", "description": "What a reader calls it."},
+    "aspects": {
+     "type": "array",
+     "items": {"type": "string"},
+     "description": "The aspects whose runs recorded it."
+    },
+    "why": {"type": "string", "description": "Why no arm is compared on it."}
+   },
+   "additionalProperties": false,
+   "description": "A measure the runs recorded and the report compares no arm on."
   },
   "ShortRun": {
    "type": "object",
@@ -2709,6 +2846,17 @@
      ],
      "description": "Its adjusted p."
     },
+    "luck": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "How often luck alone would give a difference between identical arms at least this big, 0 to 1. None where the check held no per-case values, or did not pair them."
+    },
     "reading": {
      "anyOf": [
       {
@@ -2976,6 +3124,18 @@
     }
    },
    "title": "FirstScreen",
+   "type": "object"
+  },
+  "StoppedRuns": {
+   "additionalProperties": false,
+   "description": "The runs of one aspect that did not finish, and what is missing because of it.",
+   "properties": {
+    "aspect": {"type": "string", "description": "The aspect, by id."},
+    "runs": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/GateRun"}, "description": "Each, with its status and why it ended."},
+    "planned": {"type": ["integer", "null"], "description": "The results every run of the aspect was launched to produce, finished runs included; none where a run's record does not say."},
+    "missing": {"type": ["integer", "null"], "description": "How many of those left no usable measurement; none where a run's record does not say."}
+   },
+   "required": ["aspect", "runs"],
    "type": "object"
   },
   "Gate": {

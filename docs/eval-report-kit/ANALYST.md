@@ -8,8 +8,9 @@ Every campaign report is written this way. [GENERATOR.md](GENERATOR.md) holds th
 
 A campaign report is written by an **expert analyst**: an agent on the host's analyst model (Opus or Sonnet so far) with tools, a skill and a feedback loop. It reads the whole campaign, works out what it means, and writes the report as one story, led by the single most important takeaway for the reader's decision (`.prawduct/artifacts/information-architecture.md` §3.4; owner, 2026-12-10).
 
-- The analyst chooses that takeaway and its words by judgment: a call, a trade, a gain with its price, "no difference" when that is the news, or what is unresolved. Cost leads when it is the takeaway.
-- Five truth lines bind every takeaway (`writing.md`, What must hold): every figure through a figure key; nothing stronger than its evidence; words agree with their figures; a caveat that could reverse the takeaway travels with it; arms named as the reader knows them. Every other writing rule is a consideration with its reason.
+- The analyst chooses that takeaway and its words by judgment: a call, a trade, a gain with its price, "no clear gain" when that is the news, or what is unresolved. Cost leads when it is the takeaway.
+- Page one is a decision a busy reader who is no statistician takes in under a minute: the answer, why, how sure, and what could overturn it. How sure is said once, by code, as how often luck alone would give each gap; after that a finding carries a tag ("10 points lower (likely)").
+- Five truth lines bind every takeaway (`writing.md`, What must hold): every figure through a figure key; nothing stronger or weaker than its evidence; words agree with their figures; a caveat that could reverse the call on page one; arms named as the reader knows them. Every other writing rule is a consideration with its reason.
 - What doesn't matter is left out of the body; the appendix still has everything.
 
 Code is the analyst's toolbox and its editor's checklist. **Code computes and verifies. It never chooses structure, emphasis or framing.**
@@ -37,14 +38,15 @@ A skill made of modular prompt files, loaded together. They carry expertise, not
 ```
 packages/evals/src/threetears/evals/analysis/analyst/skill/
   SKILL.md            role, the workflow (§4), the output format (§5), tool overview
-  principles.md       what a report is for (the takeaway), honest emphasis, elision, confounds, confidence, next steps
+  principles.md       what a report is for, reading both sides, explaining a gap before a confound, elision, caveats and confidence, next steps
   stories.md          story forms: decision, tradeoff, diagnosis, status, exploratory, and mixing them
   charts.md           the block catalog: each kind, what question it answers, when it misleads
-  statistics.md       reading intervals, margins, corrected vs. uncorrected, small strata, zero counts
-  writing.md          the truth lines T1 to T5, the considerations with their reasons, the takeaway, reader names
+  statistics.md       the luck figure and its three bands, a finding against a lead, margins and gates on the strict interval, small strata, zero counts
+  writing.md          the truth lines T1 to T5, page one's parts and caps, claims, plain words, reader names
   exemplars/
     INDEX.md          one line per exemplar: the eval, the story, the trap, and its structure
     kairo-round2.md   reasoning note for Kairo round 2 (Appendix A points at it)
+    kairo-round-b.md  reasoning note for a control, one candidate and an arm nobody would pick
     r1 … r4.md        reasoning notes for the four synthetic references
   editor.md           the report editor's system text: the rubric (§7) and the review it returns
   README.md           for the skill's maintainers: what each role reads, adding a note
@@ -69,13 +71,13 @@ Reports can mix forms: for example, a decision on cost with a diagnosis on the j
 ## 4. Workflow
 
 1. **Understand.** What the eval tried to learn, who decides, what was declared before the run and what was decided after it. Read prior insights.
-2. **Investigate.** Use the tools until the story is clear, or until it's clear there isn't a clean one. Typical probes:
+2. **Investigate.** First read every aspect's differences for each compared arm, in both directions, and sort findings from leads; then explain each gap that matters by what it is made of and what the arm did, before any confound. Then use the tools until the story is clear, or until it's clear there isn't a clean one. Typical probes:
    - Is the call sensitive to the margin?
    - Where is the loss concentrated?
    - What do the failures look like?
    - Is a confound large enough to matter?
    - What would settle an open question?
-3. **Outline.** The takeaway, then the claims in reading order, each with the evidence it needs. Decide what to omit and why.
+3. **Outline.** Page one first (the headline, what its table compares, at most four entries), then the claims that add evidence, in reading order. Decide what to omit and why; "exploratory" is never a reason to omit a clear loss.
 4. **Draft.** Write the report document (§5) with figure keys, never typed numbers.
 5. **Render and check.** Draw each claim's block with `block_render` and read its values table. Then send the whole draft to `report_check`: it returns every mechanical verdict the store would refuse it for, then the page as a reader and the editor will read it, as text. Fix every verdict, reread the page as a reader and fix what's unclear, crowded or misleading, and check again. No browser runs at storage time; `check.py` holds the rendered pages in the package's browser tests.
 6. **Submit.** A submission that fails a mechanical check comes straight back with each fault and its remedy (a bounce), and costs no review. One that passes goes to the editor. If the editor returns findings, address them and resubmit, at most two revisions. Unresolved findings are stored with the report and shown in Method.
@@ -88,14 +90,16 @@ What the analyst writes, and what is stored: `report-doc/1`. It replaces the slo
 {
   "schema": "report-doc/1",
   "story": "decision | tradeoff | diagnosis | status | exploratory",
-  "headline": "{figure-keyed prose}, at most 240 characters",
-  "lede": "…, at most 420 characters",
-  "flag": "… (optional), at most 300 characters",
+  "headline": "{figure-keyed prose}: the call and its one reason",
+  "lede": "… (optional): one sentence the table cannot show",
+  "flag": "… (optional): one sentence to read before the table",
+  "compare": {"arms": ["<candidate id>"], "measures": ["passed", "<measure key>"]},
+  "also_tested": "… (optional): what became of the arms the table leaves out",
   "recommends": ["<arm id>"],
   "confidence": {"form": "high | high_if_immaterial | low",
-                 "caveats": [{"id": "<code caveat id> | analyst:<slug>", "label": "…", "material_if": "…"},
+                 "caveats": [{"id": "<code caveat id> | analyst:<slug>", "label": "…", "material_if": "<finishes `which matters if`>"},
                              {"id": "late:margin", "checked": "immaterial"}]},
-  "decision": [{"slot": "recommendation | why_not | watch | next | the_trade | where_it_flips | our_lean | what_settles_it | what_is_tangled | known_despite_it", "text": "…"}],
+  "decision": [{"slot": "recommendation | what_explains_it | in_its_favour | against_it | why_not | watch | next | the_trade | where_it_flips | our_lean | what_settles_it | what_is_tangled | known_despite_it", "title": "… (optional): its own lead-in", "text": "…"}],
   "claims": [
     {"id": "c1", "text": "…", "weight": "lead | support | detail",
      "evidence": [{"block": "<block kind>", "query": {"source": "…", "…": "…"}, "reference": "margin", "emphasis": "<arm id>", "caption": "…"}],
@@ -111,11 +115,14 @@ What the analyst writes, and what is stored: `report-doc/1`. It replaces the slo
 | Field | Bounds | What it is |
 |---|---|---|
 | `story` | one of five | The analyst's label for its story (§3). No code reads it: the page and the checks are the same whatever it says. |
-| `headline`, `lede`, `flag` | ≤240, ≤420, ≤300 characters; `flag` optional | The first screen. `flag` sits above the decision, for what a reader must know first. |
-| `recommends` | 0 or more arm ids, each once | The call as data. The options table marks these arms. Code reads the call; it never chooses it. It holds only arms the report recommends: a tradeoff's lean stays in its prose, and an empty list is valid. |
-| `confidence` | one form; each caveat once | How sure the call is, read from the method and the variance of the evidence (its design, criteria set late, the judge's standing, confounds, how well the evidence separates the arms), never from the result alone. Each caveat is open, with `material_if`, or `checked: "immaterial"`, never both. A lead's risk of reading the wrong way is stated beside the lead and does not lower the form by itself. |
-| `decision` | 1–8 entries; a slot may repeat | Titled by the slot word, in list order. The analyst picks the words that fit the story. A diagnosis uses *What is tangled*, *Known despite it*, *What settles it* and *Next*. |
-| `claims` | 1–12, unique ids | The story, in page order. `weight` sets type size and nothing else. `durable` marks a claim later campaigns should read as an insight. |
+| `headline` | ≤90 characters as printed | The call and its one reason. |
+| `lede`, `flag` | optional; one sentence, ≤180 as printed | Under the headline. Null is usual: the table and the caveats say most of what either would. |
+| `compare` | 1–2 arms, 1–2 measures; null only where the snapshot compares nothing with a control | Page one's table. Code draws it: a row per aspect, arm and measure, with what each scored, how often luck alone would give the gap, and what that comes to. |
+| `also_tested` | 1–2 sentences, ≤180 as printed; required where `compare` leaves an arm out | One line under the table. |
+| `recommends` | 0 or more arm ids, each once | The call as data. The options table, in the appendix, marks these arms. Code reads the call; it never chooses it. It holds only arms the report recommends: a tradeoff's lean stays in its prose, and an empty list is valid. |
+| `confidence` | one form; each caveat once | How sure the call is, read from the method and the variance of the evidence (its design, criteria set late, the judge's standing, confounds, how well the evidence separates the arms), never from the result alone. Each caveat is open, with `material_if` (one clause, ≤140 as printed, finishing the page's "which matters if"), or `checked: "immaterial"`, never both. A lead's risk of reading the wrong way is stated beside the lead and does not lower the form by itself. |
+| `decision` | 1–4 entries, each 1–2 sentences and ≤180 as printed | Page one's lines, each opened by its own `title` (≤40) or its slot word's, in list order. The analyst picks the words that fit the story. A diagnosis uses *What is tangled*, *Known despite it*, *What settles it* and *Next*. |
+| `claims` | 1–12, unique ids; first sentence ≤120 as printed | The story, in page order. A claim's first sentence is its heading, and the rest is text under it. `weight` sets type size and nothing else. `durable` marks a claim later campaigns should read as an insight. |
 | `claims[].evidence` | 1 or 2 blocks | A block kind over a query, as `block_render` draws it, with every query field filled. `reference` and `emphasis` sit beside the query. |
 | `explore` | 0–3 rows | What a reader could change, and what it would do, in prose. |
 | `omitted` | any | What the analyst saw and left out, and why. |
@@ -125,9 +132,10 @@ What the analyst writes, and what is stored: `report-doc/1`. It replaces the slo
 - **`claims` is the story.** Its order is the page order. The first claim is whatever best carries the headline, chosen by the analyst and judged by the editor. Code never checks what kind of block it is.
 - **`omitted` makes elision accountable.** Anything substantial the analyst saw and chose not to show gets a one-line reason. The editor checks those reasons. The appendix still holds the omitted data.
 - **`evidence.query`** names data through the tools' query language (§6). The renderer resolves it, so a block can never show data that doesn't exist.
-- **Caveats** are named by the id code assigns (`caveats_list` lists them), or `analyst:<slug>` for one code doesn't assign. Code labels its own caveats, so their `label` is optional. An analyst caveat carries its own `label` and is declared once in `confidence`; a claim or a method item names it by id.
+- **Caveats are ranked by code** (`doc_page/caveats.py`): one that could reverse the call first, then one that touches the deciding evidence, then the rest, read off the arms and measures each touches. Page one says at most two; the rest fold under their count. Caveats of one cause read as one line. The list order in the document decides nothing else. An `analyst:` caveat ranks as able to reverse the call where a claim it is named beside rests on a compared arm and measure, so name it on the claim it threatens.
+- **Caveats** are named by the id code assigns (`caveats_list` lists them), or `analyst:<slug>` for one code doesn't assign. Code words its own caveats, so their `label` is optional. An analyst caveat carries its own `label`, the fact in one short sentence, and is declared once in `confidence`; a claim or a method item names it by id.
 - **Validity comes before the invariants.** The document must name only arms and caveats its snapshot holds, or `analyst:` caveats.
-- **The renderer adds the rest:** the masthead, the arms key, the options table (every arm, with `recommends` marked), the form words and the checked lines, each block's level, unit, axis and reference key, the full-results appendix, the omitted list, unresolved editor findings in Method, and the made line.
+- **The renderer adds the rest:** the masthead, the comparison table and its how-to-read line, the caveats' order, the arms key, the options table (every arm, with `recommends` marked), the form words and the checked lines, each block's level, unit, axis and reference key, the full-results appendix, the omitted list, unresolved editor findings in Method, and the made line.
 - **Stored** as `eval_report_doc`, beside the snapshot it reads, how the writing ended, the editor's unresolved findings, the cost tally per role, round and turn, and a reference to each session's transcript. It is derived and regenerable, like its snapshot. A stored document is never edited: regenerating writes a new one.
 - **Sessions are kept whole.** The analyst's session and each editor round are stored in transcript storage, apart from the record, so listing reports reads none of them. A session holds the skill's identity, every message in order, thinking exactly as returned, and every tool call with its result, so it can be read back for an audit and resumed with one more turn, sending exactly what an uninterrupted session would.
 - **Reads are strict.** A stored document is read whole or refused, never half-read. Report documents and their sessions carry a version of their own, and every change to the document's shape moves it: the store refuses a document from before it by its version, before its body is read; the page shows the code-only page with the line to regenerate; and regenerating (`analysis_generate`, a deliberate act) writes a new one from a fresh snapshot.
@@ -173,6 +181,7 @@ This list is fixed. It doesn't grow with new eval types.
 4. The confidence form matches: no plain `high` while caveats are open.
 5. No internal id, hash or measure key appears above the appendix.
 6. The full-results appendix and Method are present.
+8. Page one is short and compares what was compared: each part within its cap as printed (§5), and `compare` set wherever the snapshot compares an arm with a control.
 7. `check.py` passes at 1200, 1104, 688 and 390 px, in light and dark. Held by the package's browser tests, not at storage: no browser runs when a report is stored.
 
 ### Editor rubric (each item scored 0–2 with a reason)
@@ -184,6 +193,8 @@ This list is fixed. It doesn't grow with new eval types.
 5. **Confounds handled.** Each one is either shown not to matter or carried into the story and the next steps.
 6. **Actionable next steps.** Each names an experiment or a declaration and says what it would settle.
 7. **Evidence fits claims.** Each block is the clearest way to show its claim, and the counterfactual holds: if the values flipped, the claim would have to change.
+
+The item lines are fixed, since the scoring judge's recordings are keyed by them; `editor.md` says how they are read on this page: item 1 on page one, a difference between arms as strong as its luck figure supports (only a gate, floor or margin is held to the interval), and emphasis and elision both ways, so a hidden finding costs as much as a promoted lead. The editor never asks for a hedge: an overclaim is fixed by the right strength word or tag.
 
 Each finding carries a severity, and a `must_fix` sends the report back whatever the scores. Code adds the scores and decides the pass, never the model: a report passes when no item scores 0, the total is at least 11 of 14, and no finding is a must-fix. A report is stored finished only when its review passes with no blocking finding open, and one stored with a blocking finding open is a draft, which its page says first (owner rulings 2026-10-29). Every `must_fix` blocks, and so does a finding first raised in the first review as a `must_fix` while a later review marks it still open at `should_fix` (each finding names the earlier finding it continues, or says `new`): downgraded is not resolved. Any other `should_fix` never blocks, a first-review one included, new or carried: it is sent back for one more revision while a revision remains, then listed open on a finished page, whose top line counts the findings left open (owner rulings 2026-10-31 and 2026-11-09). Where a revision a cleared review sent ends on the budget, on its faults or on an unreadable review, the cleared report is stored finished. These thresholds are starting points; the calibration dataset sets them.
 

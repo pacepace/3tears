@@ -75,12 +75,20 @@ from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.quantities import MONEY, POINTS
-from threetears.evals.analysis.report.charts import ChartReference, KitChart, LegendItem, ScatterPoint
-from threetears.evals.analysis.report.cost_unit import REPLIES, per_noun
+from threetears.evals.analysis.report.charts import (
+    BarsChart,
+    ChartReference,
+    DotIntervalChart,
+    ForestChart,
+    KitChart,
+    LegendItem,
+    ScatterPoint,
+)
+from threetears.evals.analysis.report.cost_unit import REPLIES, per_count, per_noun
 from threetears.evals.analysis.report.keys.figure import Figure
-from threetears.evals.analysis.report.keys.names import input_check_name, reader_name
+from threetears.evals.analysis.report.keys.names import input_check_name, reader_name, known_capitals
 from threetears.evals.analysis.report.keys.resolve import figure_unit, held_kind, resolve
-from threetears.evals.analysis.report.parts.look import PageLook, Quantity, quantity, series_token
+from threetears.evals.analysis.report.parts.look import ArmLook, PageLook, Quantity, quantity, series_token
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.style import judged_name
 from threetears.evals.analysis.report.parts.model import WRITER_SECTION
@@ -94,6 +102,7 @@ from threetears.evals.analysis.report.parts.words import (
     MISSING_TEMPLATE,
     REFERENCE_TEMPLATE,
     MONEY_DRAWN_NOTE,
+    MONEY_UNIT,
 )
 from threetears.evals.analysis.report_input import (
     Cell,
@@ -181,6 +190,12 @@ class ChartContext:
         """The report input the plan was written against (a configs chart's, its grid): the forms', so the chart never
         reads one input in another's forms."""
         return self.forms.report_input
+
+    @property
+    def base(self) -> ArmLook | None:
+        """The arm a change is drawn from: the control, else the campaign's reference arm; None where it names neither."""
+        base = self.report_input.base_arm
+        return self.look.arm(base.id) if base is not None else None
 
     @property
     def query(self) -> ChartQuery:
@@ -281,8 +296,8 @@ def money_drawn(
     table_unit: str | None = None,
 ) -> Drawn:
     """A chart that draws money, as a resolver returns it: its block (:func:`chart_block`) and code's lines under it,
-    then a line for each money figure saying what its dollars are per where its figures do not say it themselves
-    (:func:`money_notes`, the one owner of money's words), so no chart draws money a thousand times over unstated.
+    what its dollars are per in its head where that is one thing (:func:`money_units`), else a line for each money figure
+    saying it (:func:`money_notes`), so no chart draws money a thousand times over unstated.
 
     :param context: The chart being resolved.
     :param data: The kit's chart data.
@@ -292,8 +307,12 @@ def money_drawn(
     :param table_unit: As :func:`chart_block` reads it.
     :return: The drawn chart.
     """
-    lines = tuple(notes)
+    lines, money = tuple(notes), list(money)
     per = tuple(line for line in money_notes(context.report_input, money) if line not in lines)
+    units = money_units(context.report_input, money)
+    if per and len(units) == 1 and isinstance(data, BarsChart | ForestChart | DotIntervalChart):
+        # One unit for everything drawn is the chart's own, said once in its head, never in a caption of its own.
+        data, per = data.model_copy(update={"unit_head": units[0]}), ()
     return Drawn(chart_block(context, data, read_at=read_at, table_unit=table_unit), (*lines, *per))
 
 
@@ -356,7 +375,8 @@ def _reader_name(report_input: ReportInput, key: str, *, kind: str | None) -> st
             return check
         return measure_name(key) if label is None else label
     if key in report_input.judged:
-        return judged_name(key, report_input.judged[key].label)
+        label = report_input.judged[key].label
+        return label or known_capitals(judged_name(key), report_input)
     return measure_name(key)
 
 
@@ -440,6 +460,21 @@ def money_notes(report_input: ReportInput, drawn: Iterable[tuple[str, Quantity]]
         if line not in lines:
             lines.append(line)
     return lines
+
+
+def money_units(report_input: ReportInput, drawn: Iterable[tuple[str, Quantity]]) -> list[str]:
+    """What each money figure a chart draws is in, where its figures do not say it themselves (``$ per 1,000 replies``),
+    each once: what :func:`money_notes` says in a line a figure.
+
+    :param report_input: The report input.
+    :param drawn: Each money figure the chart draws, by key, with its quantity.
+    :return: The units.
+    """
+    found: dict[str, None] = {}
+    for key, amount in drawn:
+        if amount.unit == MONEY and amount.money is not None and amount.counted and amount.counted != amount.own:
+            found[MONEY_UNIT.format(per=per_count(money_noun(report_input, key), amount.counted))] = None
+    return list(found)
 
 
 @dataclass(frozen=True)
@@ -1189,7 +1224,7 @@ def point_labels(context: ChartContext, arm: str, name: str, count: int) -> tupl
     :param name: What the point is called.
     :param count: How many points the panel it sits in draws.
     :return: ``(label, narrow_label)``: its name where the panel draws few points or it is stressed, else None;
-        narrow, the arm's tag where it is labelled.
+        narrow, where the names would lie across each other, the arm's tag where it is labelled.
     """
     if count > _LABEL_ALL_UP_TO and arm != context.emphasis:
         return None, None

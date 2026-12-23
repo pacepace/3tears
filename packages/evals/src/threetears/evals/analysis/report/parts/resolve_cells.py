@@ -377,7 +377,6 @@ def _heatmap(context: ChartContext) -> Drawn:
                 HeatmapPanel(
                     title=matrix.title,
                     subtitle=matrix.subtitle,
-                    tag=context.look.arm(matrix.arm).tag if matrix.arm in context.look.arms else None,
                     color=context.look.arm(matrix.arm).token if matrix.arm in context.look.arms else None,
                     columns=[ChartColumn(label=label) for label in matrix.columns],
                     rows=_heat_rows(matrix),
@@ -409,9 +408,9 @@ def _compared(context: ChartContext) -> tuple[str, str]:
     named = list(context.query.arms)
     if len(named) >= 2:
         return named[0], named[1]
-    control = context.look.control
+    control = context.base
     if control is None:
-        raise context.refuse("it names fewer than two arms, and the input names no control to draw an arm less")
+        raise context.refuse("it names fewer than two arms, and the input names no control or reference arm to draw an arm less")
     if named:
         return control.id, named[0]
     candidates = [arm for arm in context.look.order if arm != control.id]
@@ -590,7 +589,6 @@ def _confusion(context: ChartContext) -> Drawn:
             ConfusionPanel(
                 title=look.name if look is not None else _axis_name(context, axis),
                 subtitle=_axis_name(context, axis) if look is not None else None,
-                tag=look.tag if look is not None else None,
                 color=look.token if look is not None else None,
                 labels=_label_names(context, axis, table.labels),
                 matrix=matrix,

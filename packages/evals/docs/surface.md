@@ -35,7 +35,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 
 - `Answer`: What a candidate returns to report its own spend beside its answer. Taught in [cost-and-budgets](cost-and-budgets.md).
 
-## The host's contract: 107 names a host implements or hands the engine
+## The host's contract: 108 names a host implements or hands the engine
 
 ### Ports a host implements (20)
 
@@ -60,7 +60,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `run.KindFactory`: Builds the candidate kind for one cell.
 - `providers.Pricer`: What a call is billed at, as the host knows it: the port a `Model` is handed (`pricer=`), or `AnthropicPublishedRates` by default (the module docstring says when).
 
-### What a host builds and hands the engine (87)
+### What a host builds and hands the engine (88)
 
 - `schema.CellTrace`: What one cell's tracing yielded — filled by the sink, read by the engine.
 - `schema.Clock`: What returns the current instant, timezone-aware (UTC).
@@ -100,6 +100,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `kernel.host.SweepableRegistry`: The declared inputs for one host, validated at construction.
 - `kernel.host.TemplateChecks`: The questions about a template, and about one of its own cases, that only the host can answer, and the kinds it launches, read wherever a template or a template case is admitted.
 - `kernel.host.Triggered`: State that arrives on a condition rather than at t=0.
+- `kernel.host.UnsetMeans`: Say what applies where a launch leaves an overlay knob unset (`None`) — its lever's `unset_means`.
 - `kernel.host.WebSearchFactory`: Builds the host's web search port (`WebSearch`) for one unit of the engine's work that searches the web after a run: a claims re-check calls it once per job, before it prices anything, and that one port makes every search of the job and prices its worst case.
 - `kernel.host.WorldRegistry`: One host's world declarations, its resolution table, and the algebra over them.
 - `run.ArmPlan`: What one arm of a launch will run, as its kind says before its launcher runs.
@@ -418,7 +419,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 
 - `campaign_overview`: Read what a snapshot holds first: its campaign, arms, aspects, measures, criteria and caveats.
 - `readings_list`: List each aspect's readings against the control, pair readings, floors and bars, by their keys.
-- `contrasts_list`: List the corrected contrasts of each arm against the control, and the families correcting them.
+- `contrasts_list`: List each arm's contrasts against the control, corrected and exploratory, and the correcting families.
 - `measure_read`: Read one measure's or judged dimension's statistics, by arm or within each stratum, task or cell.
 - `examples_list`: List the failed trials the snapshot froze: each trial's reply, reason and stored result.
 - `caveats_list`: List every caveat, stated or implied: where it may land, whether it matters, and what it touches.
@@ -879,12 +880,12 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | Kind | Names | Who meets it |
 |---|---|---|
 | `typed` | 12 | a newcomer writes it in an eval file |
-| `bound` | 113 | a host implements it or hands it to the engine |
+| `bound` | 114 | a host implements it or hands it to the engine |
 | `action` | 20 | the function behind a catalogue action, which an agent or operator invokes by name |
 | `invoked` | 111 | a function a host's own code calls, to make the engine act or do one step its way |
 | `received` | 292 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 567 | |
+| all | 568 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.

@@ -7,14 +7,14 @@
 the document: every figure key is already written out, every block already drawn.
 
 **Who wrote what.** A field the analyst wrote, its figure keys written out, is typed model prose; a line code wrote
-(the form words, a caveat's code label and checked line, the slot titles, a block's notes, the masthead) is plain
-text. The parts it shares with the analyst's blocks (the masthead, a drawn chart, the arms key, a decision entry)
+(the comparison table, a caveat's sentence and checked line, the slot titles, a block's notes, the masthead) is plain
+text. The parts it shares with the analyst's blocks (the masthead, a drawn chart, the arms key)
 are :mod:`~threetears.evals.analysis.report.parts.model`'s models.
 
 **Above the appendix, then the appendix.** The masthead, code's line where the campaign's evidence has moved since the
 document was written (on the page the campaign is served alone), a draft's line or a finished page's open-findings line, the
-first screen (headline, lede, flag, confidence, decision, options), the claims with their evidence, explore and next steps are what a reader reads first;
-the appendix is the record under them: the arms key, every table the input holds, what was left out and why, Method,
+page one (headline, how weak the call is where it is weak, lede, flag, the comparison table, its entries, the caveats),
+the claims with their evidence, explore and next steps are what a reader reads first; the appendix is the record under them: the arms key, every table the input holds, what was left out and why, Method,
 the editor's findings left open, and the made line.
 """
 
@@ -26,9 +26,16 @@ from typing import Literal
 from pydantic import Field
 
 from threetears.evals.analysis.report.blocks import TableBlock
-from threetears.evals.analysis.report.doc_page.words import CAVEATS_TEMPLATE, DRAFT_OPEN, DRAFT_UNCLEARED, FINDINGS_OPEN
+from threetears.evals.analysis.report.doc_page.words import (
+    CAVEATS_TEMPLATE,
+    CONDITION_TEMPLATE,
+    DRAFT_OPEN,
+    DRAFT_UNCLEARED,
+    FINDINGS_OPEN,
+    SMALLER_CAVEATS,
+)
 from threetears.evals.analysis.report.md_parts import one_line
-from threetears.evals.analysis.report.parts.model import PageArmsKey, PageChart, PageMasthead, PageSlot
+from threetears.evals.analysis.report.parts.model import PageArmsKey, PageChart, PageMasthead
 from threetears.evals.analysis.report.parts.words import RUN_TEMPLATE, SYNTHETIC
 from threetears.evals.analysis.style import page_date
 from threetears.evals.schema.base import EvalDocumentModel
@@ -38,17 +45,24 @@ __all__ = [
     "DocCaveatLine",
     "DocCheck",
     "DocClaim",
+    "DocCompare",
+    "DocCompareGroup",
+    "DocCompareRow",
     "DocConfidence",
+    "DocEntry",
     "DocEvidence",
     "DocFinding",
     "DocNext",
     "DocOmitted",
     "DocPage",
     "DocTerm",
+    "caveat_parts",
+    "caveats_said",
     "caveats_line",
     "draft_line",
     "masthead_parts",
     "open_findings_line",
+    "smaller_caveats",
 ]
 
 
@@ -60,22 +74,91 @@ class DocCheck(EvalDocumentModel):
 
 
 class DocCaveatLine(EvalDocumentModel):
-    """One caveat the confidence carries, as the page states it: its label, then the analyst's clause (open) or
-    code's checked line (immaterial)."""
+    """One caveat the confidence carries, or several of one cause: its sentence, then the clause saying when it matters
+    (open) or code's checked line (immaterial)."""
 
-    label: str = Field(description="The caveat's name: code's for a caveat code assigns, else the analyst's.")
+    label: str = Field(
+        description="The caveat as a sentence with no full stop: code's for a caveat code assigns, else the analyst's."
+    )
     text: str = Field(
-        description="What would make it material (the analyst's, keys written out), or code's checked line."
+        description="When it matters, as the clause after `which matters if` (the analyst's, keys written out), or "
+        "code's checked line."
     )
     checked: bool = Field(description="Whether code proved it immaterial, so the text is code's checked line.")
 
 
 class DocConfidence(EvalDocumentModel):
-    """How sure the call is: the form in code's words, then each caveat in the document's order."""
+    """How sure the call is, in code's words, and its caveats in code's order: the ones page one says, then the rest."""
 
     form: Literal["high", "high_if_immaterial", "low"] = Field(description="The document's confidence form.")
-    words: str = Field(description="The form, in code's words.")
-    caveats: list[DocCaveatLine] = Field(description="Each caveat, in the document's order.")
+    words: str = Field(description="The form, in code's words, as a sentence.")
+    leads: list[DocCaveatLine] = Field(description="The at most two caveats page one says, the weightiest first.")
+    rest: list[DocCaveatLine] = Field(description="Every other caveat, folded under its count, in rank order.")
+    weighty: bool = Field(
+        default=False, description="Whether one of the rest could reverse the call, so the fold calls none smaller."
+    )
+    sure: str = Field(
+        default="",
+        description="How sure the call is as a line of its own, where the page has no luck figure to say it; empty "
+        "otherwise.",
+    )
+
+
+class DocCompareRow(EvalDocumentModel):
+    """One comparison on page one's table: an arm against the control on one aspect and one measure."""
+
+    aspect: str = Field(description="The aspect, by its reader name.")
+    arm: str = Field(description="The arm, by its name.")
+    over: str = Field(
+        default="",
+        description="What its two values are over, where they are not the arms' own figures; empty where they are.",
+    )
+    control_value: str = Field(description="What the control scored, or why it has no figure.")
+    value: str = Field(description="What the arm scored, or why it has no figure.")
+    luck: str = Field(
+        description="How often luck alone would give the gap, in words; empty where an arm has no figure."
+    )
+    so: str = Field(description="What the gap comes to, in words.")
+    strength: Literal["clear", "likely", "chance", "none"] = Field(
+        description="The luck's band, which sets how strongly the words are set and nothing else; none with no luck."
+    )
+    quiet: bool = Field(default=False, description="Whether luck gives the gap at least as often as not.")
+    too_few: bool = Field(default=False, description="Whether its cases are too few to say anything either way.")
+
+
+class DocCompareGroup(EvalDocumentModel):
+    """Page one's rows on one measure, under its name."""
+
+    measure: str = Field(description="The measure's reader name, with the unit its values share.")
+    rows: list[DocCompareRow] = Field(description="A row per aspect and arm, in the input's order of aspects.")
+    quiet: str = Field(
+        default="",
+        description="The rows of a long table that show no sign of a difference, in one line; empty for none.",
+    )
+
+
+class DocCompare(EvalDocumentModel):
+    """Page one's comparison table, every value read by code."""
+
+    control: str = Field(description="The control's name, over its values.")
+    arm: str = Field(description="The compared arm's name, over its values; empty where it compares several.")
+    several: bool = Field(description="Whether it compares more than one arm, so each row names its own.")
+    groups: list[DocCompareGroup] = Field(description="The rows by measure, in the document's order of measures.")
+    luck: bool = Field(description="Whether any row states a luck figure, which then says how sure each gap is.")
+    notes: list[str] = Field(
+        description="The small lines under it, at most three with the document's own: how to read luck; what the arm "
+        "the others are read against is, and what was not read; how far one version run twice read apart, how many "
+        "trials each rate is over and what passes."
+    )
+    aside: str = Field(description="What those lines had no room for, which Method says; empty for none.")
+
+
+class DocEntry(EvalDocumentModel):
+    """One entry of page one: a bold lead-in, then one or two sentences."""
+
+    key: str = Field(description="The slot's word, as the document names it.")
+    title: ModelProse = Field(description="Its lead-in: the analyst's own, else the slot word's title; no colon.")
+    text: ModelProse = Field(description="What it says, its keys written out.")
 
 
 class DocEvidence(EvalDocumentModel):
@@ -96,14 +179,15 @@ class DocEvidence(EvalDocumentModel):
 
 
 class DocClaim(EvalDocumentModel):
-    """One claim, in page order: its text, the type size its weight sets, and its evidence."""
+    """One claim, in page order: its heading, what it says under it, the type size its weight sets, and its evidence."""
 
     id: str = Field(
         description="The claim's id, as the document and the editor's findings name it; never printed above the "
         "appendix."
     )
     place: int = Field(description="Its place on the page, from 1.")
-    text: ModelProse = Field(description="The claim, its keys written out.")
+    text: ModelProse = Field(description="The claim's first sentence, its keys written out: its heading.")
+    body: ModelProse = Field(default="", description="The claim's other sentences, set as text; empty for none.")
     weight: Literal["lead", "support", "detail"] = Field(description="Its weight, which sets its type size alone.")
     evidence: list[DocEvidence] = Field(description="The one or two blocks that show it.")
     caveats: list[str] = Field(
@@ -177,9 +261,9 @@ class DocPage(EvalDocumentModel):
         default="",
         exclude_if=lambda said: not said,
         description=(
-            "Code's line where a run the document was written over did not finish: what stopped it, and that there is "
-            "no verdict. The page's first line under its masthead, before anything the document says; empty where "
-            "every run completed."
+            "Code's line where a run the document was written over did not finish: what stopped, and how many results "
+            "are missing because of it. The page's first line under its masthead, before anything the document says; "
+            "empty where every run completed, or stopped with nothing missing, which Method then says."
         ),
     )
     # Left out of the document while empty, so the page of a report over the campaign's current evidence is the page
@@ -199,16 +283,20 @@ class DocPage(EvalDocumentModel):
         default="", description="Code's one note where part of a stored document no longer reads; empty where all does."
     )
     headline: ModelProse
-    lede: ModelProse
+    lede: ModelProse = Field(description="One sentence under the headline; empty for none.")
     flag: ModelProse = Field(description="What a reader must know first; empty for none.")
+    compare: DocCompare | None = Field(description="Page one's comparison table; None where it compares nothing.")
+    also_tested: ModelProse = Field(
+        description="One or two sentences on the arms the table leaves out; empty for none."
+    )
+    decision: list[DocEntry] = Field(description="Page one's entries, in the document's order.")
     confidence: DocConfidence
-    decision: list[PageSlot] = Field(description="The decision entries, in the document's order, titled by slot word.")
-    options: TableBlock = Field(description="Every arm, with its settings, served model and cost, the call marked.")
-    recommended_rows: list[int] = Field(description="The options table's rows the document recommends, by position.")
     claims: list[DocClaim] = Field(description="The claims, in the document's order.")
     explore: TableBlock | None = Field(description="What a reader could change, as prose rows; None for none.")
     next: list[DocNext] = Field(description="The next steps, after the claims; may be empty.")
-    arms_key: PageArmsKey = Field(description="Each arm's full configuration once, first in the appendix.")
+    arms_key: PageArmsKey = Field(
+        description="Each arm's full configuration and cost once, the recommended marked, first in the appendix."
+    )
     full_results: list[TableBlock] = Field(description="Every table the input holds a row of.")
     omitted: list[DocOmitted] = Field(description="What was left out of the body, and why.")
     method: list[DocTerm] = Field(description="The method's terms, each with the caveats landed on it.")
@@ -222,6 +310,50 @@ class DocPage(EvalDocumentModel):
     )
     findings: list[DocFinding] = Field(description="The editor's findings left unresolved.")
     made: str = Field(default="", description="How the page was made, in one line; empty for none.")
+
+
+def caveat_parts(line: DocCaveatLine) -> tuple[str, str]:
+    """A caveat's line as every writer prints it: its fact, then the quieter part after it.
+
+    :param line: The caveat.
+    :return: For an open caveat, its sentence and ``, which matters if ...``, which together read as one sentence with
+        its full stop; for a checked one, its sentence with its full stop, then code's checked line.
+    """
+    if line.checked:
+        return f"{one_line(line.label)}.", f" {one_line(line.text)}"
+    if not line.text:
+        return f"{one_line(line.label)}.", ""
+    return one_line(line.label), f"{CONDITION_TEMPLATE.format(condition=one_line(line.text))}."
+
+
+#: The words a caveat may open on that are no name, so that after a colon they read in lower case.
+_OPENERS = frozenset(
+    "a an another each every few most no nobody none not nothing one only some the these this those two three four five "
+    "six seven eight".split()
+)
+
+
+def caveats_said(confidence: DocConfidence) -> str:
+    """The caveats page one says, run in after its lead-in as its entries are: the first in lower case where it opens on
+    a word that is no name.
+
+    :param confidence: The page's confidence.
+    :return: The sentences; empty for none.
+    """
+    said = " ".join("".join(caveat_parts(line)) for line in confidence.leads)
+    return said[:1].lower() + said[1:] if said.partition(" ")[0].lower() in _OPENERS else said
+
+
+def smaller_caveats(confidence: DocConfidence) -> str:
+    """The summary of the fold holding the caveats page one does not say in full.
+
+    :param confidence: The page's confidence.
+    :return: How many there are; empty for none.
+    """
+    count = len(confidence.rest)
+    if not count:
+        return ""
+    return SMALLER_CAVEATS[confidence.weighty]["one" if count == 1 else "many"].format(count=count)
 
 
 def caveats_line(labels: Sequence[str]) -> str:
@@ -253,7 +385,7 @@ def draft_line(page: DocPage) -> str:
 
 
 def open_findings_line(page: DocPage) -> str:
-    """A finished page's line near its top, as every writer prints it: how many findings its editor left open.
+    """A finished page's line at the end of page one, as every writer prints it: how many findings its editor left open.
 
     A draft says as much in its :func:`draft_line`, so it gets none; nor does a page with no finding open. The count
     is the page's findings, the ones its appendix lists under

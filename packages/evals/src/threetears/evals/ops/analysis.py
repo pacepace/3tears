@@ -74,7 +74,7 @@ from threetears.evals.analysis.campaign_title import (
     declared_title,
     title_arm_name,
 )
-from threetears.evals.analysis.style import CANNOT_TELL_APART, arm_name
+from threetears.evals.analysis.style import UNDECIDED_TERM, arm_name
 from threetears.evals.analysis.report.campaign.answer_blocks import NO_LONGER_READS, retired_generation
 from threetears.evals.kernel.report_doc import EvalReportDoc, ReportDoc
 from threetears.evals.schema.base import EvalBaseModel, VerbatimText
@@ -302,11 +302,11 @@ class CampaignLine(EvalBaseModel):
             "What the evidence says in a few words, read by code off its report's frozen readings and never from the "
             "writer's prose or by cutting the headline; distinct from verdict_short, which is the decision. Arms are "
             "named by their short names (else labels). The answer leads and a warning only qualifies it. A change: "
-            "`<arm> improved` or `<N> candidates improved` where a candidate is shown better, else `Cannot tell "
-            "apart` where some candidate's reading is undecided and none is shown worse, else `No candidate "
+            "`<arm> improved` or `<N> candidates improved` where a candidate is shown better, else "
+            "`Undecided` where some candidate's reading is undecided and none is shown worse, else `No candidate "
             "improved` (a candidate shown worse, or every one shown within its margin). A choice: `<arm> ahead` "
-            "where one arm is shown ahead of another and behind none, else `Arms differ` where any pair separates, else `Cannot "
-            "tell apart` where the evidence tells no pair apart. A measurement: `Measured`. `No readings yet` where the readings hold no row of their kind. "
+            "where one arm is shown ahead of another and behind none, else `Arms differ` where any pair separates, else "
+            "`Undecided` where the evidence separates no pair. A measurement: `Measured`. `No readings yet` where the readings hold no row of their kind. "
             "`Did not finish` where a run the report was written over did not finish and still has not, whatever "
             "its readings: its headline says what stopped it. None once that run has finished or left the campaign: "
             "the report needs regeneration. "
@@ -854,9 +854,9 @@ FINISHED_SINCE = (
 #: (:attr:`CampaignLine.outcome_short`): no reading in a few words, since a verdict over such a run is none.
 DID_NOT_FINISH = "Did not finish"
 
-#: The undecided reading as a listing line says it: the glossary's phrase
-#: (:data:`~threetears.evals.analysis.style.CANNOT_TELL_APART`), capitalised.
-_UNDECIDED = CANNOT_TELL_APART.capitalize()
+#: The undecided reading as a listing line says it: the glossary's word
+#: (:data:`~threetears.evals.analysis.style.UNDECIDED_TERM`), capitalised.
+_UNDECIDED = UNDECIDED_TERM.capitalize()
 
 
 def _outcome(readings: CampaignReadings, arms: Sequence[CampaignArm]) -> str:

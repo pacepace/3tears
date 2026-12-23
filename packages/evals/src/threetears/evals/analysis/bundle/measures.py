@@ -780,13 +780,13 @@ class _Slot(NamedTuple):
     #: What a surface does with it when the result is in its population.
     verdict: _Verdict
     #: Why it is dropped, where the drop is named with its reason: how its value contradicts its descriptor's data type
-    #: (:func:`measure_value_misfit`), or that a host's judge grades it (:data:`_JUDGED_HOST_DROP`). None for a leaf
+    #: (:func:`measure_value_misfit`), or that a host's judge grades it (:data:`JUDGED_HOST_DROP`). None for a leaf
     #: that pools, or one left unreported or quiet for another reason.
     reason: str | None
 
 
 #: The reason a measure in a host's judge-graded family is dropped, as its unreported-observation entry names it.
-_JUDGED_HOST_DROP = "a judge-graded host measure: only an engine claim criterion or rubric dim ranks"
+JUDGED_HOST_DROP = "a judge-graded host measure: only an engine claim criterion or rubric dim ranks"
 
 
 def _judged_host_measure(descriptor: MetricDescriptor, measures: MeasureRegistry) -> bool:
@@ -822,7 +822,7 @@ def _verdict(
     """
     if not _is_reportable(descriptor, measures):
         if _judged_host_measure(descriptor, measures) and not isinstance(value, str):
-            return "unreported", _JUDGED_HOST_DROP
+            return "unreported", JUDGED_HOST_DROP
         # An undescribed NUMBER from a telemetry source is the loss worth reporting: a
         # measurement the code emits that the registry cannot explain. Three things stay
         # quiet, each for its own reason — an undescribed string (almost always an

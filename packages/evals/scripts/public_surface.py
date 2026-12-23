@@ -634,6 +634,10 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         # checks (TemplateChecks) beside the engine's gates without a stored scope or a full valid create.
         "threetears.evals.run.admit_template",
         "threetears.evals.kernel.host.default_cell_timeout",
+        # What a host's overlay model is declared with: the base its fields' model inherits, and the words a page prints
+        # for a field left unset, so a report says what an arm ran in place of the override it did not make.
+        "threetears.evals.kernel.host.UnsetMeans",
+        "threetears.evals.schema.EvalBaseModel",
         "threetears.evals.kernel.EvalStorage",
         "threetears.evals.kernel.withhold_failure_detail",
         # What a host builds a judge case on a unit dimension from: its own join of the case and unit material would drift
@@ -1262,7 +1266,6 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.schema.DOC_TYPE_FACTS",
         "threetears.evals.schema.DURABLE_DOC_TYPES",
         "threetears.evals.schema.EVAL_DOC_TYPES",
-        "threetears.evals.schema.EvalBaseModel",
         "threetears.evals.schema.ExternalSpend",
         "threetears.evals.schema.JudgeConfig",
         "threetears.evals.schema.OutOfRunSpend",

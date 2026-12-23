@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from threetears.evals.analysis import latency_partition, quantities, references, significance
 from threetears.evals.analysis.report import forms as report_forms
+from threetears.evals.analysis.report.number_forms import fixed
 from threetears.evals.kernel import numbers
 from threetears.evals.kernel.numbers import (
     ABSENT,
@@ -316,7 +317,7 @@ class TestAShare:
         assert printed.text == numbers.spell_share(value)
 
     def test_the_forms_hold_the_rule_s_own_function(self) -> None:
-        assert vars(report_forms)["spell_share"] is numbers.spell_share
+        assert vars(fixed)["spell_share"] is numbers.spell_share
 
 
 class TestLedgerDollars:

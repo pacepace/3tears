@@ -540,12 +540,17 @@ are not run on every build. Instead:
   above 99.9% over the engine's 7,800 drained comparisons together. Each end of the primary's interval is certified
   on 4,000 newcomers: a count passes at most 172 misses, so an end that missed 6% of the time (one point past the 5%
   it states) would pass with chance about one in a million.
+  The luck figure a page prints is certified too (`luck.*`, counted by `luck_nulls.py`), on paired identical arms only:
+  it reads 10% or less, and 1% or less, no more often than that (within a stated tolerance on costs, whose values never
+  tie), and the likely range beside it holds zero exactly where it is over 10%. It decides nothing, so `luck.py` is in
+  `stats_certificate.FOR_A_READER`, whose change makes the certificate stale as one to `DECIDES` does.
 - **`test_stats_certificate.py`**, in the unit suite, fails when a file that computes a reading or states a claim
-  (`stats_certificate.DECIDES`: the statistics, what a family is made of, and the simulations themselves) has changed
-  since the certificate was written, naming the files, each stale claim and the command; and fails on any claim whose
-  count does not clear its target. A change anywhere else in the closure needs no certification. Every package module
-  a deciding file imports is in `DECIDES`, or listed in that test's `NOT_RECERTIFIED` under why its change asks for
-  none, so a module split out of one, or newly imported by one, has to be placed.
+  (`stats_certificate.COUNTED`: `DECIDES`, which is the statistics, what a family is made of and the simulations
+  themselves, and `FOR_A_READER`, the luck figure a page prints and its simulations) has changed since the certificate
+  was written, naming the files, each stale claim and the command; and fails on any claim whose count does not clear
+  its target. A change anywhere else in the closure needs no certification. Every package module one of these files
+  imports is in one of the two lists, or listed in that test's `NOT_RECERTIFIED` under why its change asks for none,
+  so a module split out of one, or newly imported by one, has to be placed.
   Of the two largest of those, `analysis/bundle/schema.py` and `schema/models.py`, that test pins the source of the
   members a certified count reads (`PINNED`): when one changes, certify again, then move its pin.
 - **A tag is held to the same files.** `scripts/check-stats-certificate.py <commit>` refuses a commit where one of the

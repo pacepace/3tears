@@ -27,6 +27,7 @@ __all__ = [
     "snapshot_arms",
     "snapshot_caveats",
     "snapshot_of",
+    "strict_only",
 ]
 
 #: Where the prototype records live.
@@ -93,6 +94,21 @@ def snapshot_of(name: str) -> EvalReportSnapshot:
     """
     directory = name.split("/", 1)[1]
     return _snapshots()[_SNAPSHOT_NAMES.get(directory, directory)]
+
+
+def strict_only(report_input: ReportInput) -> ReportInput:
+    """An input whose contrasts hold no likely range, so its change charts draw the strict intervals: what a stored
+    input reads as, and what a test of those intervals' level and words is about.
+
+    :param report_input: The input.
+    :return: A copy, every contrast's ``luck_range`` out.
+    """
+    return report_input.model_copy(
+        update={
+            field: [contrast.model_copy(update={"luck_range": None}) for contrast in getattr(report_input, field)]
+            for field in ("contrasts", "exploratory", "descriptive")
+        }
+    )
 
 
 def _input(name: str) -> ReportInput:

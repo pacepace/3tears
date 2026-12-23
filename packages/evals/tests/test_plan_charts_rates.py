@@ -642,14 +642,12 @@ def test_a_dot_strip_draws_changes_floors_and_slices(name: str, source: str) -> 
 # --- small multiples -----------------------------------------------------------------------------------------------
 
 
-def test_a_heatmap_of_cells_is_a_panel_per_arm_each_with_its_chip() -> None:
+def test_a_heatmap_of_cells_is_a_panel_per_arm_each_by_its_name() -> None:
     arms = [arm.id for arm in _input("r3").arms[:3]]
     data = _data(_draw("r3", _spec("heatmap", _query("cells", arms=arms, measures=["accuracy"]))))
     assert isinstance(data, HeatmapChart) and data.panels is not None
     look = _look("r3")
-    assert [(panel.title, panel.tag) for panel in data.panels] == [
-        (look.arm(arm).name, look.arm(arm).tag) for arm in arms
-    ]
+    assert [(panel.title, panel.tag) for panel in data.panels] == [(look.arm(arm).name, None) for arm in arms]
 
 
 def test_confusion_is_a_panel_per_axis_for_one_arm_and_per_arm_for_several() -> None:
@@ -662,7 +660,7 @@ def test_confusion_is_a_panel_per_axis_for_one_arm_and_per_arm_for_several() -> 
     two = [arm.id for arm in report_input.arms[:2]]
     data = _data(_draw("r3", _spec("confusion", _query("confusion", arms=two, measures=[axes[0]]))))
     assert isinstance(data, ConfusionChart) and data.panels is not None
-    assert [panel.tag for panel in data.panels] == [_look("r3").arm(arm).tag for arm in two]
+    assert [(panel.title, panel.tag) for panel in data.panels] == [(_look("r3").arm(arm).name, None) for arm in two]
 
 
 def test_a_dot_strip_of_tasks_by_arm_is_a_panel_per_arm_a_row_per_task() -> None:
@@ -834,7 +832,7 @@ def test_markup_in_input_names_is_text_where_a_page_lays_out_this_modules_kinds(
 
 
 def test_range_bars_label_each_row_by_its_arm_with_no_legend_and_name_a_bar_over_its_budget() -> None:
-    """Each bar is labelled beside it by its arm's tag and name, in its colour and mark, so no legend is needed to
+    """Each bar is labelled beside it by its arm's name, in its colour and mark, so no legend is needed to
     tell the rows apart (and none is drawn); a bar ending past its budget is hollow, its tooltip saying so."""
     report_input = _input("r1")
     data = _data(_draw("r1", _spec("range_bars", _query("tasks", measures=["latency_s"]))))
@@ -844,9 +842,9 @@ def test_range_bars_label_each_row_by_its_arm_with_no_legend_and_name_a_bar_over
     for group in data.groups:
         rows = [(row.label, row.color, row.shape) for row in group.rows]
         assert rows == [
-            (look.arm(arm).label, look.arm(arm).token, look.arm(arm).shape)
+            (look.arm(arm).name, look.arm(arm).token, look.arm(arm).shape)
             for arm in drawn
-            if look.arm(arm).label in {row.label for row in group.rows}
+            if look.arm(arm).name in {row.label for row in group.rows}
         ]
     assert data.reference is not None and data.reference.kind == "budget"
     over = [row for group in data.groups for row in group.rows if row.to > data.reference.value]

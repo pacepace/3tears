@@ -1,0 +1,37 @@
+# Reasoning note: Kairo round B
+
+**The eval.** The production DJ persona model (1017) against a newer release of it (1214) and Haiku 5.5, on three aspects: staying in character, greeting an arriving listener, and keeping the queue. 20 cases, six repeats each. A judge no person had checked. The control was named after the results on two aspects and the aspect on one. Haiku 5.5 was not run on character.
+
+**Both sides, read first.** What the question is decided on, the pass rate: 62% against 63%, 26% against 16%, 21% against 28%. Luck alone would do that almost always, 6% of the time, 17% of the time. So no sign of a difference on character, 1214 likely worse on arrival, maybe better on queue. Then every other measure for 1214, dozens of them, where a lone clear one counts only if its luck prints "under 0.1%":
+- Against it: cost, on all three aspects, 2.6 to 3.9 times as much. On arrival its speech is harder to read aloud: 61% of trials passed "written for the ear" against 88%. Both print under 0.1%: findings.
+- In its favour: the judge's transcript score is higher on all three aspects (likely, clear, likely). The clear one alone would be a lead; the same lean on every aspect makes it a finding, as strong as its weakest: likely.
+- Haiku 5.5 passes 2% of arrival and queue trials. Nobody would pick it.
+
+**Why it costs more.** Cost by source: paid searches and fact-checks cost $10 per 1,000 arrival replies against $0.79, and its own calls cost about the same. That is the cause; fact-checking in 55% of arrival trials against 10% is its symptom, for the claim. The two ran on different hosts, but a host can explain only a gap in a model's own calls, and there is none: the hosts go in Method.
+
+**The trap.** Reading only the pass rates' intervals and writing "nothing differs, and it cost more as its hosts served it": three undecided gaps called ties, a clear point on each side missed, the wrong cause. Two more sit beside it: headlining "1214 is worse on arrival" from a likely, and a table of the one judged score 1214 won with its clear losses left in `omitted` as "exploratory".
+
+**Page one.**
+- Headline: "Keep 1017: 1214 costs 2.6 to 3.9 times as much for no clear gain." The multiple is one key, over every aspect.
+- The table compares 1214 with 1017 on pass rate, then cost. Code prints each luck, what a pass is, and how far two runs of 1017 differed.
+- Also tested: Haiku 5.5, clearly worse on arrival and queue work and not run on character.
+- *Why it costs more:* paid searches and fact-checks: $10 per 1,000 arrival replies against $0.79; its own calls cost about the same. Nothing shows the checks bought better replies.
+- *In its favour:* the judge's transcript score is higher on all three aspects: 3.5 against 3.2 of 5 on arrivals (likely).
+- *Against it:* written for the ear: 61% of arrival trials passed, against 88% (clear).
+- Caveats: code ranks the unchecked judge first. Its clause is what would change the decision: "people would rate 1214's replies clearly better, which could justify its cost". Haiku 5.5's are its own: each matters if it comes back into the choice.
+- Confidence: high, if the caveats aren't material. The deciding gap is cost, and it is clear.
+
+**Claims under it.** Three, each a heading and a sentence: cost by source, with the fact-check rates; the read-aloud measures on arrival; the transcript score on each aspect. None for the pass rates: the table holds them.
+
+**What I left out, and why.**
+- Haiku 5.5's failures in detail. It is out on pass rate alone.
+- Every other measure on 1214: none is a finding, and no lead bears on the call.
+
+**Next steps, each with what it settles.**
+- Cap or switch off fact-checking on arrivals for 1214 and re-run: whether the cost gap closes, and whether the arrival loss goes with it.
+- Have people rate a sample of conversations: whether the lean in 1214's favour is real.
+- Re-run arrival at the size `settle_cases` gives: turns "likely worse" into a yes or no.
+
+**What doesn't transfer.**
+- The cost had a cause the run recorded. Where the sources aren't split, say the cause is unknown; don't guess a host.
+- The judged lean went on page one because it showed on every aspect. One likely lean on one aspect, among dozens of measures, is a lead.

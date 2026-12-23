@@ -47,7 +47,7 @@ OVERVIEW: Final = "OVERVIEW: arms September, control; aspects late"
 DOC: Final[dict[str, Any]] = json.loads(
     (Path(__file__).parent / "fixtures" / "report_docs" / "prototype3" / "kairo" / "doc.json").read_text()
 )
-ARMS: Final = frozenset({"September", "control"})
+ARMS: Final = frozenset({"September", *DOC["compare"]["arms"]})
 CAVEATS: Final = frozenset(
     caveat["id"] for caveat in DOC["confidence"]["caveats"] if not caveat["id"].startswith("analyst:")
 )

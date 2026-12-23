@@ -46,7 +46,7 @@ from packages.evals.tests.writer_promotion_support import (
     WriterMeasures,
     promotion_campaign,
 )
-from threetears.evals.analysis.style import CANNOT_TELL_APART
+from threetears.evals.analysis.style import UNDECIDED_TERM
 from threetears.evals.actions import eval_catalogue, read_only_tools, standard_tools
 from threetears.evals.analysis.report.verdict import MIN_CASES
 from threetears.evals.analysis.stats import (
@@ -347,7 +347,7 @@ async def test_a_primary_reading_not_separated_is_undecided_however_the_gated_re
     assert read.primary is not None and (read.primary.outcome, read.primary.reason) == ("not_separated", "no_margin")
     assert read.decision == "undecided", read.why
     # The undecided reading in the glossary's sentence (owner ruling).
-    assert "the evidence cannot tell " in read.why and " apart" in read.why
+    assert "the evidence leaves " in read.why and " undecided" in read.why
     assert read.cases_to_settle is None, "an estimate of zero is settled by no count of cases"
 
 
@@ -364,7 +364,7 @@ async def test_a_primary_reading_on_too_few_cases_is_undecided_and_named_by_its_
     detail = f"{len(_TOLD)} cases, under the {MIN_CASES} a rate needs"
     assert read.primary.reason_detail == detail
     assert f"too few cases to decide ({detail})" in read.why
-    reads = CANNOT_TELL_APART if outcome == "not_separated" else outcome.replace("_", " ")  # owner ruling
+    reads = UNDECIDED_TERM if outcome == "not_separated" else outcome.replace("_", " ")  # owner ruling
     assert f"| primary | {reads} (too few cases) |" in read.readout
 
 
@@ -523,7 +523,7 @@ def _read_editors(host: EvalHost, campaign_id: str, status: JobStatus, *, one_ed
 
 
 async def test_with_two_editors_a_keep_only_an_editors_own_reading_decides_names_the_primary_instead() -> None:
-    """Run 5's shape: the primary cannot tell the arms apart, and only must-fix findings open, which each arm's own
+    """Run 5's shape: the primary leaves the arms undecided, and only must-fix findings open, which each arm's own
     editor decides, regressed. The rule keeps the control; its sentence says what the primary came to and never names
     the reading the criterion's table reports not compared."""
     assert _computed(ties) == ("not_separated", "no_margin")
@@ -535,7 +535,7 @@ async def test_with_two_editors_a_keep_only_an_editors_own_reading_decides_names
     assert read.decision == "keep" and not read.one_editor
     assert read.why == (
         f"Keep the control: {CANDIDATE} was not shown better than {read.control}; on the primary reading the evidence "
-        "cannot tell them apart."
+        "leaves them undecided."
     )
     uncompared = uncompared_readings(one_editor=False)
     assert MUST_FIX_OPEN_MEASURE in uncompared

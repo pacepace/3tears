@@ -32,6 +32,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from packages.evals.tests.analyst_support import KAIRO, TEXT_BUDGET, fixture_inputs, fixture_snapshots
+from packages.evals.tests.report_doc_support import strict_only
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import CALLER, TOYHOST_SCOPE, OpsFixture, ops_fixture
 from threetears.evals.actions import ActionOutcome, MountedTool, analyst_tools, eval_catalogue
@@ -127,7 +128,8 @@ def _points(held: ReportInput, key: str) -> bool:
 
 def test_a_compare_chart_in_points_prints_each_change_and_its_ends_as_their_keys_read_them() -> None:
     seen = 0
-    for name, held in _inputs().items():
+    for name, ranged in _inputs().items():
+        held = strict_only(ranged)
         arms = [arm.id for arm in held.arms]
         for key in dict.fromkeys([*held.measures, *held.judged]):
             if len(arms) < 2 or not _points(held, key):
@@ -352,7 +354,7 @@ def test_a_compare_blocks_paired_interval_is_called_corrected_only_where_its_fam
     """r4's family says its correction is none, so its paired interval is not corrected; a family naming a method
     corrects. Both the chart's note and the table's basis column read the family, never assert the correction."""
     kinds: set[str] = set()
-    for held in _inputs().values():
+    for held in map(strict_only, _inputs().values()):
         for arm, control, measure, correction in _paired_reads(held):
             query = _query("compare", arms=[arm, control], measures=[measure], strata=["overall"])
             chart, table = _drawn(held, "diverging_bars", query), _drawn(held, "table", query)
@@ -709,7 +711,7 @@ async def test_an_empty_listing_ends_on_its_own_fields_and_says_nothing_of_pagin
 
 async def test_a_complete_overview_says_all_of_it_is_shown() -> None:
     fixture, snapshots = off_loop(_seeded)
-    snapshot = snapshots[KAIRO]
+    snapshot = snapshots["r1 without its gates"]
     overview = await _call(fixture, {"action": "campaign_overview", "snapshot_id": snapshot.id})
     assert overview.structured is not None and overview.structured.get("next_offset") is None, overview.text
     assert overview.text.splitlines()[-1] == f"all {overview.structured['total']} rows shown"

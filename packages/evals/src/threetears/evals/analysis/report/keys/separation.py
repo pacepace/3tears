@@ -11,6 +11,7 @@ from typing import Literal
 
 from threetears.evals.analysis.cell_mean import NoCellMean, cell_mean_interval
 from threetears.evals.analysis.report.keys.figure import Figure, Scale
+from threetears.evals.analysis.report.keys.luck import printed_change
 from threetears.evals.analysis.report.keys.prices import _apart
 from threetears.evals.analysis.report.keys.reads import _cell_spelling, _reading_arms, _scale_of
 from threetears.evals.analysis.report.keys.vocabulary import (
@@ -25,7 +26,13 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     on_lead_aspect,
 )
 from threetears.evals.analysis.report_input import Contrast, Criterion, ReportInput, Stat
-from threetears.evals.analysis.report_margins import aspect_board, aspect_of, criterion_figures, criterion_other_aspect
+from threetears.evals.analysis.report_margins import (
+    aspect_board,
+    aspect_of,
+    criterion_figures,
+    criterion_other_aspect,
+    higher_is_better,
+)
 from threetears.evals.analysis.separation import (
     POWER,
     NoSpread,
@@ -586,7 +593,7 @@ def _read_difference(report_input: ReportInput, arm_id: str, other: str, key: st
         sign = 1.0 if contrast.arm == arm_id else -1.0
         low, high = sorted((sign * float(contrast.interval[0]), sign * float(contrast.interval[1])))
         return _Difference(
-            difference=sign * float(contrast.delta),
+            difference=sign * (printed_change(report_input, contrast) or 0.0),
             low=low,
             high=high,
             level=_family_level(report_input, contrast),
@@ -790,10 +797,8 @@ def _settle_criterion_figure(report_input: ReportInput, values: tuple[str, ...],
 
 
 def _directed(report_input: ReportInput, key: str) -> bool | None:
-    """Which way a measure or judged dimension is better: a judged dimension higher; None where a measure states none."""
-    if key in report_input.judged:
-        return True
-    return report_input.measures[key].higher_is_better
+    """Which way a measure or judged dimension is better; None where nothing says."""
+    return higher_is_better(report_input, key)
 
 
 def _settle_hypothetical_figure(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:

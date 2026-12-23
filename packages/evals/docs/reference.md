@@ -114,7 +114,7 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`ConversationStopCause`** · enum · Why a conversation trial's turn loop stopped — one structural signal, never a reading of prose.
   <br>values: `'max_turns'`, `'user_done'`, `'participants_ended'`, `'simulator_error'`, `'apparatus_error'`, `'candidate_error'`, `'budget_stopped'`
 - **`DocumentStore`** · *host contract* · protocol · A narrow document store over one `(scope_id, doc_type, id)`-keyed collection.
-- **`EvalBaseModel`** · model · Base model for the eval engine's own Pydantic models.
+- **`EvalBaseModel`** · *host contract* · model · Base model for the eval engine's own Pydantic models.
 - **`EvalResult`** · *host contract* · model · One test case x one model x one k-iteration.
 - **`EvalRun`** · *host contract* · model · One execution of a template (or explicit test case set) against one candidate model.
 - **`EvalSchedule`** · *host contract* · model · One schedule, as stored: its declaration at its current version, and whether it may launch.
@@ -435,6 +435,7 @@ The host contract — what a consuming product declares, and what the engine nev
 - **`TemplateCaseFields`** · *host contract* · protocol · What a host's check over a template case reads of it: the fields of a seed corpus's `threetears.evals.run.SeedTemplateCase`, which is what the check is handed.
 - **`TemplateChecks`** · *host contract* · dataclass · The questions about a template, and about one of its own cases, that only the host can answer, and the kinds it launches, read wherever a template or a template case is admitted.
 - **`Triggered`** · dataclass · State that arrives on a condition rather than at t=0.
+- **`UnsetMeans`** · *host contract* · dataclass · Say what applies where a launch leaves an overlay knob unset (`None`) — its lever's `unset_means`.
 - **`UnsupportedSchemaError`** · exception · A schema uses a construct outside `HONOURED_KEYWORDS` — a gap to extend, never a value to pass.
 - **`WorldConformanceError`** · exception · An ENGINE gap: a check the kit cannot run, or a record its own vocabulary forbids.
 - **`WorldConformanceReport`** · dataclass · Every verdict from one run of the kit over one registry.
@@ -1235,6 +1236,8 @@ Its top-level fields, in declaration order; each one's type is described in the 
 | `goal_check_names` | `dict[str, str]` | `{}` | What a page prints for a goal check, by its expression, as the member runs' templates declare it (`EvalTemplate.goal_check_names`). |
 | `stratum_names` | `dict[str, str]` | `{}` | What a page prints for a stratum, by the stratum id a case declares, as the member runs' templates declare it (`EvalTemplate.stratum_names`). |
 | `lever_names` | `dict[str, str]` | `{}` | What every page calls each lever this bundle names, by its id, by one rule across the campaign: the name the first of the campaign's declared axes to name it stores (`SweptAxis.reader_name`, in aspect order), else the one the host declares for it (`Sweepable.reader_name`, a kind field's title, an open family's member name), so every aspect of a campaign names a lever alike. |
+| `lever_facts` | `dict[str, LeverFacts]` | `{}` | What a page says of a lever's levels that their displays cannot, by lever id: what an unset level leaves in place, the knob a resolved surface was written from, and each cut level's whole text. |
+| `unreported_names` | `dict[str, str]` | `{}` | What a reader calls each measure the results carry and the bundle does not compare (`telemetry.measures.unreported_observations`), by its key, as its registry declares it; those measures are in no catalogue. |
 | `template_id` | `str \| None` | `None` | Referenced eval_template (the Behavior), or None. |
 | `scope_id` | `str` | required | Storage scope the member runs were loaded from. |
 | `run_ids` | `list[str]` | `[]` | Resolved member-run ids (sorted). |
@@ -1276,7 +1279,7 @@ Its top-level fields, in declaration order; each one's type is described in the 
 | `judge_change` | `JudgeChange` | `JudgeChange(levels=[], drift_links=[], sentence=None)` | Each judge the judged member runs were scored by (model pin, configs, temperature), the runs and arms under each, and the drift readings that span a change. |
 | `goal_check_proofs` | `list[GoalCheckProofReading]` | `[]` | Per goal check the member runs graded: whether it was shown, at launch, to tell its outcomes apart (`proven`), or not (`unproven`: no control, or a proof recorded under an earlier rule (`stale`); `refuted`: a control it does not beat, or a check the grammar refused at launch (`refused`)). |
 | `floor_contrasts` | `list[FloorContrast]` | `[]` | Each arm against the control under each rig, on the overall pass rate and on the cost per reply, with the per-case values a floor reads: carried whatever the family compares, so neither a floor nor the aspect's pass-rate reading depends on which readings the question asked about. |
-| `multiple_comparisons` | `MultipleComparisons` | `MultipleComparisons(families=[], withheld=None, exploratory=None)` | Each contrast tested against the control on every reading the aspect's question asks about, per rig, with Holm correction inside the family: the family's size, each comparison's adjusted p and the verdict read off it. |
+| `multiple_comparisons` | `MultipleComparisons` | `MultipleComparisons(families=[], withheld=None, exploratory=None, descriptive=[], arm_cases=[])` | Each contrast tested against the control on every reading the aspect's question asks about, per rig, with Holm correction inside the family: the family's size, each comparison's adjusted p and the verdict read off it. |
 | `guardrails` | `GuardrailReadings` | `GuardrailReadings(measures=[], dimensions=[], checks=[], withheld=None)` | The guardrails — boundary judged dimensions and measures declared `guardrail`, what the candidate must not get worse on — each decided for every arm against the control on its own 95% interval: `held` (shown no worse than its margin), `breached` (shown worse) or `undecided`. |
 | `run_margins` | `dict[str, float]` | `{}` | Margins on core rate measures (`accuracy`) that every member run declared alike at launch (`EvalRun.declared_margins`), by measure. |
 | `launch_declarations` | `list[str]` | `[]` | One sentence per host measure that is read here otherwise than the reading host now declares it. |

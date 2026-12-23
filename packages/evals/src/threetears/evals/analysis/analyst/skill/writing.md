@@ -1,43 +1,52 @@
 # Writing
 
-Reports may be written in any language a host wants: French, Arabic, English. This guidance is about how the text works, not about particular words. Apply it in the report's language.
+Reports may be written in any language a host wants. This guidance is about how the text works, not about particular words. Apply it in the report's language.
 
 ## What must hold
 
 A broken line misleads a reader whatever the emphasis, so these hold without exception.
 
 - **T1. Every figure comes from the campaign's data, through a figure key, never typed,** so prose can't drift from the tables. A figure no tool returns isn't written; record the gap. A count in words is a number too: `{count.…|words}`.
-- **T2. Nothing is stated stronger than its evidence supports.** A difference the evidence leaves undecided is stated neither as a difference nor as sameness.
-- **T3. Words agree with their figures.** A direction goes with its sign; a saving reads as a saving, its size through `abs` and its direction in words ("saves {gap|abs} a month"). A change is cited by its gap (a `price.*` step, a `compare.*` difference, a contrast's delta), never one arm's level, which a reader takes for what the move costs.
-- **T4. A caveat that could reverse the takeaway travels with it, on the first screen,** so a reader who stops there doesn't act on a call it could overturn.
-- **T5. Every arm is named as its reader knows it, and the arm compared against is identifiable:** the tools' short names, the same everywhere, never a configuration string.
+- **T2. Nothing is stated stronger or weaker than its evidence.** A finding is as strong as its luck band (`statistics.md`): a likely difference is neither a fact nor nothing, and a gap that could be chance is neither a difference nor sameness.
+- **T3. Words agree with their figures.** A direction goes with its sign; a saving reads as a saving, its size through `abs` and its direction in words. A change is cited by its gap (a contrast's delta, a `compare.*` difference, a `price.*` step), never one arm's level.
+- **T4. A caveat that could reverse the call is on page one.** Code puts the two it ranks first there, so land each where it applies (`principles.md`).
+- **T5. Every arm is named as its reader knows it:** in prose its name alone (`{arm:<id>}`), the same everywhere the table's column uses it, never a configuration string and never a description standing in for the name. The page says once, near the table, what the arm the others are read against is: code prints it under the table where it knows, and you say what the others are where you first need them. Code prints the letter tag in tables and charts.
 
 Code also refuses an internal id, hash or measure key above the appendix; example cards may cite trial and case ids.
 
-## Considerations
+## Page one
 
-These come from the owner's review of earlier reports. Each serves the reader for the reason it gives; when this reader is clearly better served otherwise, depart from it, and if that could read as a slip, say why once.
+Page one is a decision, not a summary. Code lays it out. You fill these parts, each capped as printed, its keys written out.
 
-- **Numbers live in tables;** a sentence carries the figure its claim turns on, since prose makes figures hard to compare.
-- **One sentence of commentary per block;** the block shows the rest.
-- **A section header names a place or a question** ("Cost", "Where the loss lives"), short enough for one line at phone width, because readers scan headers as contents; the finding goes in the claim's sentence.
-- **No meta-commentary** ("this report shows"); it delays the thing itself.
-- **Human text:** "cost per 1,000 requests", never `cost_per_1k=0.42`, and nothing about the tools, blocks or review rounds, which change nothing the reader does.
-- **Define a term of art once, or replace it:** "may be up to 15 points worse" needs no definition. Never "not separated", "nothing separated" or "separated from zero": they read as their opposite; say the evidence cannot tell the arms apart.
-- **Statistics as one clause:** "clearly worse (the interval excludes zero)"; method and correction go in Method.
-- **Measured facts stated flatly:** "costs 28% more". Uncertainty lives in the interval; "seems" reads as doubt about the measuring.
-- **A volume says what it counts** (calls, conversations, tasks), or that the input doesn't say, since a unit can change a monthly figure by any factor.
+| Part | What it says | Cap |
+|---|---|---|
+| `headline` | The call and its one reason: "Keep v1: v2 costs twice as much for no clear gain". One idea, as strong as its evidence. No hedging clause, no caveat, no list of aspects, no host. A figure in it is one key: `{multiples.<arm>.<measure>}` prints a cost as a multiple of the control's over every aspect ("2.6 to 3.9 times"), so type "as much" after it, never "times" or "×". | 90 |
+| `compare` | The one or two candidates the call turns on, never the control, and the one or two measures it rests on: what the question is decided on first (`passed` is the pass rate), then cost when the headline rests on it. Code draws the table, a row per aspect with its luck and what it comes to (a cost as a multiple), and says beside it how to read the luck, what a pass is, how far two runs of the control differed, and, with no control, what the reference is. With no control the table reads against the campaign's reference arm, or the arm you name in `against`; `passed` still comes first. Null only where no two arms are compared. | |
+| `also_tested` | One sentence on each arm the table leaves out: what it is and why it is out. Null when the table holds every arm, or with no control, where code says what each came to. | 180 |
+| `decision` | At most four entries, each one or two short sentences answering what a decider asks next: what explains the result (`what_explains_it`, under your own lead-in in `title`, such as "Why it costs more"), what favours each side (`in_its_favour`, `against_it`), then whichever of the trade, where it flips, what to watch or what settles it this decision needs. What settles it rests on an aspect with enough cases to read; a small one gets a step in `next`. Each entry can be looked up: it names its measure by the page's own name for it and carries both numbers or the one gap ("transcript score 3.5 against 3.2 of 5"). No entry restates the headline or a row of the table. | 180; `title` 40 |
+| `lede`, `flag` | Null, usually. One sentence for what the table can't show, such as the measures that would have answered the question and were not compared. | 180 |
 
-## The takeaway and the claims
+The caveats under them are code's to rank and print (`principles.md`). Nothing else belongs on page one.
 
-The headline is the takeaway (`principles.md`): something true, with a subject and a direction, its length and form yours to choose. A restated question is not a takeaway. Each claim is a finding too, not a topic: "Refund requests, the largest slice, carry most of the candidate's loss", never "Failure analysis". The claim sentences alone should carry the argument.
+## Claims
+
+Under page one, each claim adds evidence page one doesn't hold. Its first sentence is its heading (120 as printed): the finding in one short line, "The newer model's greeting is harder to read aloud", never a topic ("Failure analysis"). Then at most two sentences; the block shows the rest. Cut a claim that only repeats page one.
+
+## Plain words
+
+- **Uncertainty is a tag, not a clause.** After page one, how sure a finding is rides in its tag (`statistics.md`), printed through `|tag`: "10 points lower (likely)". A sentence that already says it in words takes no tag: one or the other, never "could be chance (could be chance)". Never type one: a typed "(clear)" goes on saying it when the figure moves, and the editor sends it back. No sentence above the appendix explains luck, an interval, a correction or a test. That is Method's.
+- **Say it as the decider would.** "No person has checked the judge's scoring yet", not "the judge is uncalibrated"; "the two ran on different hosts", not "a routing confound". Interval, corrected, confound, exploratory, paired and apparatus are Method's words.
+- **Never write** "cannot tell apart", "not separated" or "separated from zero", in any form: readers take them for "the same", and the editor sends them back. Say the direction and its tag, or "no sign of a difference".
+- **Numbers live in tables;** a sentence carries the figure its claim turns on.
+- **Measured facts are stated flatly:** "costs 28% more". "Seems" reads as doubt about the measuring.
+- **No meta-commentary** ("this report shows"), and nothing about the tools, blocks or review rounds.
+- **Human text:** "cost per 1,000 requests", never `cost_per_1k=0.42`. A cost key takes `|usd_per_1k`, the unit the page's table and charts use. A volume says what it counts (calls, conversations, tasks), or that the input doesn't say.
 
 ## Names
 
 - Reader names, not identifiers: "off-lane asks", not the stratum's id.
 - **One measure, one name:** the reader name its key gives (`.label`, `.name`), the same everywhere, since a synonym reads as a second measure. A judged rate and a pass rate on one aspect need visibly different names.
 - **A gate is named as a gate on its measure** ("the 90% gate on balanced accuracy"), never by the measure's name, or a reader takes the line for the result.
-- A column the same in every row usually moves into the heading.
 
 ## Sentences
 
@@ -45,16 +54,15 @@ Short sentences, active voice, one idea each. The subject is the thing measured 
 
 ## Example cards
 
-Cards show what failures look like. They never count them. Pick them from where the loss concentrates and say how many there are in all (`kept_from`, `count.failures.*`). Two things keep them honest:
+Cards show what failures look like; they never count them. Pick them from where the loss concentrates and say how many there are in all (`kept_from`, `count.failures.*`).
 
-- **When the control shows the same failure, show one of its cards too.** Cards of candidate failures alone imply the failure is the candidates'. If the control shares it, one of its cards belongs beside theirs, and that sharing is often what a next step rests on.
-- **A pattern on the cards is your reading, not a count.** No key counts the cards that show a pattern, so don't write one as a count. Name the cards that show it and any that doesn't ("the first and last cards …; the second fails another way"). How many failures were kept, and of how many, are counts: cite `count.examples.*` and `count.failures.*` (every trial its pass rule failed, for any cause). When `examples_list`'s `pool` says the cards are noughts on one judged dimension, they are no sample of the failures: a trial a check failed is never a card, so say which failures the cards cannot show. A claim about the pattern's share of all failures needs a count of all of them, which no tool gives; log a `capability_gap` and leave the share out.
+- **When the control shows the same failure, show one of its cards too.** Cards of candidate failures alone imply the failure is the candidates'.
+- **A pattern on the cards is your reading, not a count.** Name the cards that show it and any that doesn't. No tool counts a pattern's share of all failures: log a `capability_gap` and leave the share out. When `examples_list`'s `pool` says the cards are noughts on one judged dimension, say which failures the cards cannot show.
 
 ## Before you submit
 
-Run `figure_keys_check` over every key in the draft. Read the first screen alone: is its takeaway the one that matters most to this reader, and is it true? Then, for the headline and each claim:
+Run `figure_keys_check` over every key in the draft. Read page one alone, as the decider, in under a minute: the call, why, how sure, what could overturn it. Cut every sentence that repeats one above it and every qualifier a tag already carries. Then, for the headline and each claim:
 
-- **Read it against its block's values table, row by row.** Find each row that would make the sentence false ("every option undercuts the baseline") and rewrite; a page its own chart contradicts loses the reader's trust in every line.
+- **Read it against its block's values table, row by row.** Find each row that would make the sentence false and rewrite; a page its own chart contradicts loses the reader's trust in every line.
 - **Would it change if the values flipped?** If not, cut it.
-- **Every caveat on the deciding evidence is carried** with its direction (`statistics.md`), and nothing is called immune while one is attached.
-- **The headline's action and Next's first step agree;** "ship" beside "confirm first" leaves two instructions. Say which: ship and confirm in parallel, or confirm, then ship.
+- **The headline's action and Next's first step agree;** "ship" beside "confirm first" leaves two instructions.

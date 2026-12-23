@@ -11,8 +11,8 @@ document itself, the input's arms, the figure keys and code's caveats.
 - **Every block is the block the analyst saw**: each evidence block's values table on the page is ``block_render``'s
   for the same kind, query, reference line and emphasis, row for row; a claim of two blocks draws both, in order; a
   reference line is code's, at the figure its key reads; emphasis is drawn.
-- **The options table** holds every arm of the input in its order, the ones ``recommends`` names marked and set apart,
-  no other; the four tradeoff documents recommend nothing, so none is.
+- **The arms key** opens the appendix: every arm of the input in its order, the ones ``recommends`` names marked, no
+  other; the four tradeoff documents recommend nothing, so none is. No table of configurations stands above it.
 - **The appendix and Method** are always on the page, in every form, after every claim.
 - **No internal id above the appendix**: no caveat id, measure key, claim id or arm id (where its name differs) is in
   the text above the appendix, which holds each block's values and every string its drawn chart shows a reader.
@@ -34,6 +34,7 @@ import pytest
 
 from packages.evals.tests.plan_charts_support import PLAN_CHARTS
 from packages.evals.tests.report_doc_support import LATER_DOCS, PROTOTYPE1_DOCS, converted_doc, snapshot_of
+from threetears.evals.analysis.report.html_parts import check_anchor
 from threetears.evals.analysis.analyst.blocks import block_render, values_table
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.blocks import ChartBlock
@@ -44,15 +45,13 @@ from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.doc_page.text import above_appendix_text, doc_page_text
 from threetears.evals.analysis.report.doc_page.words import (
     APPENDIX_TITLE,
-    CAVEAT_LABELS,
-    CAVEAT_REPEATED,
-    CAVEAT_REPEATED_ON,
     CAVEATS_TEMPLATE,
     DEGRADED_PAGE,
     FINDINGS_TITLE,
     METHOD_TITLE,
     OMITTED_TITLE,
     SEVERITY_WORDS,
+    TANGLED_NOWHERE,
 )
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.figure_keys import format_figure, render, resolve
@@ -273,24 +272,21 @@ def test_emphasis_is_drawn() -> None:
     assert kit(_page(name)) != kit(build(plain, _input(name), strict=True))
 
 
-# --- the options table -----------------------------------------------------------------------------------------------
+# --- the arms key -----------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("name", _ALL)
-def test_every_arm_is_in_the_options_table_and_only_the_recommended_are_marked(name: str) -> None:
-    """A row per arm of the input, in its order, each named by its arm; the recommended rows are set apart and say so."""
+def test_every_arm_is_in_the_arms_key_and_only_the_recommended_are_marked(name: str) -> None:
+    """A row per arm of the input, in its order, each named by its arm; the recommended rows say so. What an
+    arm ran and who priced it are nowhere above the appendix."""
     doc, page, held = _doc(name), _page(name), _input(name)
-    options = page.options
-    marked = [index for index, row in enumerate(options.rows) if (row["role"].flag or "") == "recommended"]
+    rows = page.arms_key.table.rows
+    marked = [index for index, row in enumerate(rows) if (row["role"].flag or "") == "recommended"]
 
-    assert [row["option"].tag for row in options.rows] == [row["arm"].tag for row in page.arms_key.table.rows]
-    assert len(options.rows) == len(held.arms)
-    assert page.recommended_rows == marked == [i for i, arm in enumerate(held.arms) if arm.id in doc.recommends]
-    highlighted = re.findall(
-        r"<tr( class=\"hl\")?>",
-        doc_page_html(page).split('data-table="options"')[1].split("<tbody>")[1].split("</tbody>")[0],
-    )
-    assert [index for index, css in enumerate(highlighted) if css] == marked
+    assert [row["arm"].tag for row in rows] == [arm.tag for arm in fact_arms(held)]
+    assert marked == [i for i, arm in enumerate(held.arms) if arm.id in doc.recommends]
+    above = doc_page_html(page).split('data-part="appendix"')[0]
+    assert "Priced by" not in above and "Configuration" not in above, "page one and the claims hold no settings"
 
 
 def test_the_four_tradeoff_documents_recommend_nothing_and_mark_no_arm() -> None:
@@ -298,7 +294,7 @@ def test_the_four_tradeoff_documents_recommend_nothing_and_mark_no_arm() -> None
     tradeoffs = [name for name in _ALL if _doc(name).story == "tradeoff"]
 
     assert len(tradeoffs) == 4
-    assert all(_page(name).recommended_rows == [] for name in tradeoffs)
+    assert all(row["role"].flag is None for name in tradeoffs for row in _page(name).arms_key.table.rows)
 
 
 # --- the appendix and Method ---------------------------------------------------------------------------------------
@@ -321,8 +317,8 @@ def test_the_appendix_and_method_are_always_on_the_page_after_every_claim(name: 
     assert text.index(last) < text.index(f"# {APPENDIX_TITLE}") < text.index(f"- {page.method[0].term}")
     assert f"# {APPENDIX_TITLE}" not in above_appendix_text(page)
     for form, heading in (
-        (written, f"<h3>{METHOD_TITLE}</h3><dl"),
-        (markdown, f"### {METHOD_TITLE}\n\n- **"),
+        (written, f"<h3>{METHOD_TITLE}</h3>"),
+        (markdown, f"### {METHOD_TITLE}\n\n_"),
         (text, f"## {METHOD_TITLE}\n- "),
     ):
         assert form.index(f"{APPENDIX_TITLE}") < form.index(heading)
@@ -410,31 +406,65 @@ def test_the_findings_left_open_and_the_made_line_close_the_appendix_in_every_fo
     assert not any(said in above for said in (FINDINGS_TITLE, must, should, _MADE))
 
 
+def _fold(written: str, part: str) -> str:
+    """One closed fold of the appendix, whole."""
+    start = written.index(f'<details class="record" data-part="{part}">')
+    after = written.find('<details class="record" data-part="', start + 1)
+    return written[start : after if after > 0 else len(written)]
+
+
+def test_the_appendix_opens_as_a_list_of_closed_folds_and_a_link_s_target_sits_inside_its_own() -> None:
+    """Each part is a closed fold whose summary says what is inside and how much; an id a link lands on is in the fold's
+    body, never on the fold, since a browser opens a fold for a target within it and leaves a targeted fold shut."""
+    page = build(_doc("prototype3/kairo"), _input("prototype3/kairo"), strict=True, findings=_FINDINGS, made=_MADE)
+    written = doc_page_html(page)
+    appendix = written[written.index('<div class="part" data-part="appendix"') : written.rindex('data-part="made"')]
+    parts = re.findall(
+        r'<details class="record" data-part="([^"]+)"><summary><h3>[^<]+</h3> <span class="said">', appendix
+    )
+    assert parts == [
+        "arms",
+        *(table.name for table in page.full_results if table.name != "pass_rules"),
+        *(["omitted"] if page.omitted else []),
+        "method",
+        *(["checks"] if page.checks else []),
+        "findings",
+    ]
+    assert "<details open" not in appendix and "<section" not in appendix
+    assert not re.search(r'<details class="record[^>]* id=', appendix)
+    for check in page.checks:
+        assert f'id="{check_anchor(check.name)}"' in _fold(written, "checks")
+
+
 def test_the_findings_left_open_read_at_the_appendix_s_type_size_and_measure() -> None:
     """Discodon's re-shoot of host pass 5: "Review findings left open" printed its list at the body's size across the
     page's full width, beside Method and Checks at the appendix's. Its list is set as theirs are (the kit's
     ``.method``: the appendix's small type, at the prose column's measure)."""
     name = "prototype3/kairo"
     written = doc_page_html(build(_doc(name), _input(name), strict=True, findings=_FINDINGS, made=_MADE))
-    found = written[written.index('<section data-part="findings"') :]
-    assert found.startswith(f'<section data-part="findings" id="findings"><h3>{FINDINGS_TITLE}</h3><ul class="method">')
-    method = written[written.index('<section data-part="method"') :]
-    assert method.startswith(f'<section data-part="method"><h3>{METHOD_TITLE}</h3><dl class="method">'), "the control"
+    found = _fold(written, "findings")
+    assert FINDINGS_TITLE in found and '<div class="record-body" id="findings"><ul class="method">' in found
+    assert '<div class="record-body"><dl class="method">' in _fold(written, "method"), "the control"
 
 
-def test_a_finished_page_with_findings_open_counts_them_near_its_top_in_every_form() -> None:
-    """Under the masthead, before the headline: how many findings are open, from the page's findings, the HTML line
-    linked to where Method's list of them is; the list itself stays last in the appendix."""
+def test_a_finished_page_with_findings_open_counts_them_at_the_end_of_page_one_in_every_form() -> None:
+    """After page one's caveats, before the first claim, and never above the headline: how many findings are open, from
+    the page's findings, the HTML line linked to where their list is, which stays last in the appendix."""
     name = "prototype3/kairo"
     page = build(_doc(name), _input(name), strict=True, findings=_FINDINGS, made=_MADE)
     line = "2 review findings open, listed at the end."
     written, markdown, text = doc_page_html(page), doc_page_markdown(page), doc_page_text(page)
 
-    assert f'<p class="callout" data-part="open"><a href="#findings">{line}</a></p>' in written
-    assert '<section data-part="findings" id="findings">' in written
-    assert written.index('class="mast"') < written.index(line) < written.index("<h1")
-    assert markdown.splitlines()[2] == f"_{line}_" and markdown.index(line) < markdown.index("\n# ")
-    assert [said for said in text.splitlines() if said][1] == line
+    link = f'<p class="open" data-part="open"><a href="#findings">{line}</a></p>'
+    assert link in written and "callout" not in written[written.index("<body>") : written.index("<h1")]
+    assert '<div class="record-body" id="findings">' in _fold(written, "findings")
+    written = written[written.index("<body>") :]
+    assert written.index("<h1") < written.index('data-part="decision"') < written.index(link)
+    assert written.index(link) < written.index('data-part="claim"')
+    first = page.claims[0].text
+    for form in (markdown, text):
+        assert form.index(page.decision[-1].title) < form.index(line) < form.index(first)
+    assert f"\n_{line}_\n" in markdown
     for form in (written, markdown, text):
         assert form.count(line) == 1 and form.index(line) < form.index(FINDINGS_TITLE)
     one = build(_doc(name), _input(name), strict=True, findings=_FINDINGS[1:])
@@ -471,11 +501,12 @@ def test_a_caveat_landed_on_a_claim_or_a_method_term_is_printed_beside_it_by_its
     """Code's label for a code caveat, the analyst's for its own, beside the claim and the term in every form."""
     name = "prototype3/kairo"
     page = build(_landed(_doc(name)), _input(name), strict=True)
-    on_claim = CAVEATS_TEMPLATE.format(labels=CAVEAT_LABELS["confound"].format(name="model"))
+    alone = TANGLED_NOWHERE.format(settings="Model")
+    on_claim = CAVEATS_TEMPLATE.format(labels=alone)
     on_term = CAVEATS_TEMPLATE.format(labels="Case mix differs from traffic")
     written, markdown, text = html.unescape(doc_page_html(page)), doc_page_markdown(page), doc_page_text(page)
 
-    assert page.claims[1].caveats == [CAVEAT_LABELS["confound"].format(name="model")]
+    assert page.claims[1].caveats == [alone]
     assert page.method[0].caveats == ["Case mix differs from traffic"]
     claim = written[written.index('id="claim-2"') : written.index('id="claim-3"')]
     assert on_claim in claim and on_claim not in written.replace(claim, "")
@@ -487,36 +518,24 @@ def test_a_caveat_landed_on_a_claim_or_a_method_term_is_printed_beside_it_by_its
     assert "confound:model" not in above_appendix_text(page)
 
 
-def test_a_label_two_caveats_share_is_printed_once_naming_what_tells_them_apart_in_every_form() -> None:
-    """Kairo's character claim lands two short runs, both of qwen3.8-flash, which code labels alike: the line beside it
-    says the label once, how many caveats carry it (in words) and the arm their records name, in HTML, Markdown and
-    text alike. A claim landing one of them prints its label alone."""
+def test_two_runs_that_lost_measurements_are_one_label_counting_them_in_every_form() -> None:
+    """Kairo's character claim lands two short runs of one arm: the line beside it counts them and names the arm once,
+    in HTML, Markdown and text alike, and names no arm where their records name none. A claim landing one says one."""
     name = "prototype4/kairo"
-    doc = _doc(name)
+    doc, held = _doc(name), _input(name)
     runs = doc.claims[1].caveats
-    label = CAVEAT_LABELS["short_run"]
-    said = CAVEAT_REPEATED_ON.format(label=label, count="two", arms="qwen3.8-flash (A)")
-    page = build(doc, _input(name), strict=True)
+    said = "Two runs on qwen3.8-flash lost part of their measurements"
+    page = build(doc, held, strict=True)
 
     assert len(runs) == 2 and all(run.startswith("short_run:") for run in runs)
     assert page.claims[1].caveats == [said]
-    _printed_once(page, CAVEATS_TEMPLATE.format(labels=said), label)
+    _printed_once(page, CAVEATS_TEMPLATE.format(labels=said), "lost part of their measurements")
     one = doc.model_copy(update={"claims": [doc.claims[0], doc.claims[1].model_copy(update={"caveats": runs[:1]})]})
-    assert build(one, _input(name), strict=True).claims[1].caveats == [label]
-
-
-def test_a_shared_label_whose_records_name_no_arm_says_only_how_many() -> None:
-    """The same two short runs with no arm recorded on either: the line says the label once and how many, no arm."""
-    name = "prototype4/kairo"
-    held = _input(name)
-    runs = [run.model_copy(update={"arm": None}) for run in held.caveats.short_runs]
-    armless = held.model_copy(update={"caveats": held.caveats.model_copy(update={"short_runs": runs})})
-    label = CAVEAT_LABELS["short_run"]
-    said = CAVEAT_REPEATED.format(label=label, count="two")
-    page = build(_doc(name), armless, strict=True)
-
-    assert page.claims[1].caveats == [said]
-    _printed_once(page, CAVEATS_TEMPLATE.format(labels=said), label)
+    (alone,) = build(one, held, strict=True).claims[1].caveats
+    assert alone == "A run on qwen3.8-flash lost part of its measurements"
+    unnamed = [run.model_copy(update={"arm": None}) for run in held.caveats.short_runs]
+    armless = held.model_copy(update={"caveats": held.caveats.model_copy(update={"short_runs": unnamed})})
+    assert build(doc, armless, strict=True).claims[1].caveats == ["Two runs lost part of their measurements"]
 
 
 #: Why a measure in a host's judge-graded family is dropped, as its unreported observation names it: a reason holding a
@@ -622,25 +641,31 @@ def _two_late_floors(name: str) -> tuple[ReportDoc, ReportInput]:
     return ReportDoc.model_validate(data), second
 
 
-def test_two_aspects_late_floors_each_print_one_line_naming_its_aspect() -> None:
-    """Two aspects whose floors were both set late print two lines, each naming its aspect, never the same line twice."""
+def test_two_aspects_late_floors_are_one_checked_line_naming_each_aspect_once() -> None:
+    """Two aspects whose floors were both set late, each proved immaterial, read in the one line the late criteria
+    share, each named by its aspect; the open late criteria are a line of their own."""
     name = "prototype3/kairo"
     doc, held = _two_late_floors(name)
     page = build(doc, held, strict=True)
-    floors = [line.label for line in page.confidence.caveats if line.label.startswith("The floor")]
-    assert floors == [
-        CAVEAT_LABELS["late"].format(name="floor on character adherence (v2)"),
-        CAVEAT_LABELS["late"].format(name="floor on arrival"),
-    ]
-    assert all(line.checked for line in page.confidence.caveats if line.label in floors)
-    markdown = doc_page_markdown(page)
-    assert all(markdown.count(f"**{label}.**") == 1 for label in floors)
+    lates = {line.label: line.checked for line in page.confidence.rest if "after the results were in" in line.label}
+    lead = "character adherence (v2)"
+    said = (
+        f"Three choices were made after the results were in: how much worse is still acceptable ({lead}), how low a "
+        f"result may go ({lead}) and how low a result may go (arrival)"
+    )
+    opened = (
+        f"Two choices were made after the results were in: which aspects to test ({lead}) and what to compare against "
+        f"({lead})"
+    )
+    assert lates == {opened: False, said: True}
+    assert doc_page_markdown(page).count(f"**{said}.**") == 1
 
 
 def test_a_single_aspects_one_late_floor_keeps_its_bare_label() -> None:
-    """One aspect and one late floor: nothing to tell apart, so the line names the floor alone, as before."""
+    """One aspect and one late floor: nothing to tell apart, so the line names the floor alone."""
     page = _page("prototype3/kairo")
-    assert CAVEAT_LABELS["late"].format(name="floor") in [line.label for line in page.confidence.caveats]
+    said = "Two choices were made after the results were in: how much worse is still acceptable and how low a result may go"
+    assert said in [line.label for line in page.confidence.rest]
 
 
 #: A goal check whose text holds a slash, as a floor's reading names it: its key is ``arrival/rate_drop/<check>``.
@@ -683,5 +708,5 @@ def test_a_late_floor_on_a_check_holding_a_slash_names_its_own_aspect_and_check(
     assert late_subject(held, late) == ("arrival", _SLASHED_CHECK)
 
     page = build(doc, held, strict=True)
-    (label,) = [line.label for line in page.confidence.caveats if "arrival" in line.label]
+    (label,) = [line.label for line in page.confidence.rest if "arrival" in line.label]
     assert "arrival/" not in label and "total >= 0.5" in label and "ratio" in label

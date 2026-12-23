@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
+from threetears.evals.analysis.report.keys.names import arms_shown
 from threetears.evals.analysis.report.keys.figure import Figure, Scale, _count
 from threetears.evals.analysis.report.keys.reads import _cell_spelling, _scale_of, _slice_figure
 from threetears.evals.analysis.report.keys.vocabulary import (
@@ -315,7 +316,9 @@ def _pair(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figu
         if pair.ahead is None:
             raise _unstated(path, "names the arm shown ahead, which the input does not state: neither is shown ahead")
         return Figure(path=path, kind="arm", value=pair.ahead)
-    return _text(path, pair.why, "why the pair reads as it does")
+    return _text(
+        path, arms_shown(pair.why, report_input) if pair.why is not None else None, "why the pair reads as it does"
+    )
 
 
 _FLOOR_FIELDS = (
@@ -403,7 +406,8 @@ def _bar(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figur
     if field in ("low", "high"):
         end = _end(path, read.interval, field, "the bar's interval")
         return _number(path, end, f"the interval's {field} end", scale, unit=unit)
-    return _text(path, getattr(read, field), f"the bar's {field}")
+    said = getattr(read, field)
+    return _text(path, arms_shown(said, report_input) if said is not None else None, f"the bar's {field}")
 
 
 # --- target-matrix cells -------------------------------------------------------------------------------------------

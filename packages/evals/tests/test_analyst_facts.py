@@ -56,6 +56,7 @@ from threetears.evals.analysis.report.call import (
     unsettled_arms,
 )
 from threetears.evals.analysis.report.figure_keys import reader_names, resolve
+from threetears.evals.analysis.report.keys.luck import contrast_said, printed_change, reading_said
 from threetears.evals.analysis.report_input import Aspect, BarRead, Criterion, FloorRead, ReportInput, Stat
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.report_margins import CriterionFigure, criterion_figures
@@ -413,7 +414,7 @@ def test_readings_list_every_reading_pair_floor_and_bar_by_its_aspect(name: str)
         assert [row.arm.value for row in group.readings] == [reading.arm for reading in aspect.readings]
         for row, reading in zip(group.readings, aspect.readings, strict=True):
             figures = _by_stat(row.figures)
-            assert figures["change"] == reading.change and figures["verdict"] == reading.reading
+            assert figures["change"] == reading.change and figures["verdict"] == reading_said(held, aspect.id, reading)
             assert figures.get("interval") == _pair(reading.within_interval)
             assert all(figure.key.startswith(f"aspects.{aspect.id}.reading.{reading.arm}.") for figure in row.figures)
         assert [[arm.value for arm in row.arms] for row in group.pairs] == [list(pair.arms) for pair in aspect.pairs]
@@ -485,7 +486,10 @@ def test_contrasts_list_every_contrast_its_confounds_by_caveat_id_and_the_famili
     ]
     for row, contrast in zip(listing.contrasts, held.contrasts, strict=True):
         figures = _by_stat(row.figures)
-        assert (figures.get("delta"), figures["verdict"]) == (contrast.delta, contrast.verdict)
+        assert (figures.get("delta"), figures["verdict"]) == (
+            printed_change(held, contrast),
+            contrast_said(held, contrast),
+        )
         assert figures.get("interval") == _pair(contrast.interval)
         assert (figures.get("n_cases"), figures.get("control_n_cases"), figures.get("pairing_r")) == (
             contrast.n_cases,

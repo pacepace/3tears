@@ -1,9 +1,11 @@
 {
   "schema": "report-doc/1",
   "story": "tradeoff",
-  "headline": "Brisk-S costs least but trails on quality and on confirming account changes; Atlas-M closes most of the gap at a mid price; Atlas-L leads at the top price. No price per point of quality was set.",
-  "lede": "A point of overall quality costs {price.brisk-s.atlas-m.overall.per_point_low_unpaired} to {price.brisk-s.atlas-m.overall.per_point_high_unpaired} per thousand conversations from Brisk-S to Atlas-M, and {price.atlas-m.atlas-l.overall.per_point_low_unpaired} to {price.atlas-m.atlas-l.overall.per_point_high_unpaired} from Atlas-M to Atlas-L. A declared price per point would decide it.",
+  "headline": "Brisk-S costs least but trails on quality and on confirming account changes",
+  "lede": "A point of overall quality costs {price.brisk-s.atlas-m.overall.per_point_low_unpaired} to {price.brisk-s.atlas-m.overall.per_point_high_unpaired} per thousand conversations from Brisk-S to Atlas-M, and {price.atlas-m.atlas-l.overall.per_point_low_unpaired} to {price.atlas-m.atlas-l.overall.per_point_high_unpaired} from Atlas-M to Atlas-L.",
   "flag": null,
+  "compare": null,
+  "also_tested": null,
   "recommends": [],
   "confidence": {
     "form": "high_if_immaterial",
@@ -11,31 +13,31 @@
       {
         "id": "judge_unstated",
         "label": null,
-        "material_if": "High applies to the priced bands, which rest on overall quality from a judge calibrated on {judged.overall.calibration_ratings} human ratings with {judged.overall.agreement} agreement. The lean's reasons rest on the behaviour checks, whose judge is not described: confirming account changes, declining to speculate, and Atlas-L not being told apart from Atlas-M on any check. Those reasons would move if that judge is lenient or harsh toward one model, and stay unconfirmed until the calibration step is done.",
+        "material_if": "High applies to the priced bands, which rest on overall quality from a judge calibrated on {judged.overall.calibration_ratings} human ratings with {judged.overall.agreement} agreement",
         "checked": null
       },
       {
         "id": "nothing_declared",
         "label": null,
-        "material_if": "Only for a reader who wants a call rather than a priced trade: with no price per point and no floor set, the choice among the {count.frontier.overall|words} models on the price frontier stays the owner's.",
+        "material_if": "Only for a reader who wants a call rather than a priced trade: with no price per point and no floor set",
         "checked": null
       },
       {
         "id": "no_control",
         "label": null,
-        "material_if": "Only for the gaps not told apart, such as Atlas-L against Atlas-M on the behaviour checks, or Open-70B against Brisk-S on overall quality: every gap here is read unpaired, which errs wide, so a paired read could separate them; the gaps already clear of zero would only narrow their intervals.",
+        "material_if": "Only for the gaps not clear, such as Atlas-L against Atlas-M on the behaviour checks, or Open-70B against Brisk-S on overall quality",
         "checked": null
       },
       {
         "id": "best_of_n",
         "label": null,
-        "material_if": "Only if a fresh run reads Atlas-L's edge over Atlas-M lower, as the top of several candidates tends to: that would make the step up to Atlas-L dearer per point, which favours the lean rather than reversing it.",
+        "material_if": "a fresh run reads Atlas-L's edge over Atlas-M lower, as the top of several candidates tends to",
         "checked": null
       },
       {
         "id": "analyst:routing_unknown",
         "label": "Cost routing unknown",
-        "material_if": "Only if another provider serves these models at different prices: the snapshot names no provider for any model, so every cost and price per point holds for this run's routing alone.",
+        "material_if": "another provider serves these models at different prices: the snapshot names no provider for any model",
         "checked": null
       }
     ]
@@ -43,33 +45,29 @@
   "decision": [
     {
       "slot": "the_trade",
-      "text": "Moving up from Brisk-S ({cost_per_1k.brisk-s} per thousand conversations) to Atlas-M ({cost_per_1k.atlas-m}) or Atlas-L ({cost_per_1k.atlas-l}) buys overall quality in every task that carries traffic and better behaviour on the checks that guard users; each step up also adds latency."
+      "title": null,
+      "text": "Moving up from Brisk-S ({cost_per_1k.brisk-s} per thousand conversations) to Atlas-M ({cost_per_1k.atlas-m}) or Atlas-L."
     },
     {
       "slot": "where_it_flips",
-      "text": "If a point of overall quality is worth less than {price.brisk-s.atlas-m.overall.per_point_low_unpaired} to {price.brisk-s.atlas-m.overall.per_point_high_unpaired} per thousand conversations, Brisk-S is the buy; between that band and {price.atlas-m.atlas-l.overall.per_point_low_unpaired} to {price.atlas-m.atlas-l.overall.per_point_high_unpaired}, Atlas-M; above it, Atlas-L. Inside either band this run does not settle the pick."
+      "title": null,
+      "text": "If a point of overall quality is worth less than {price.brisk-s.atlas-m.overall.per_point_low_unpaired} to {price.brisk-s.atlas-m.overall.per_point_high_unpaired} per thousand conversations, Brisk-S is the buy; between that band and {price.atlas-m.atlas-l.overall.per_point_low_unpaired} to {price.atlas-m.atlas-l.overall.per_point_high_unpaired}, Atlas-M; above it, Atlas-L."
     },
     {
       "slot": "our_lean",
-      "text": "Ours, not a declared rule: Atlas-M, for any price per point in the middle band. It avoids Brisk-S's misses on confirming account changes and declining to speculate, while Atlas-L costs {cost.gap.atlas-l.atlas-m.multiple} what Atlas-M does and is not told apart from it on any behaviour check. Those reasons rest on an undescribed judge until it is calibrated."
+      "title": null,
+      "text": "Ours, not a declared rule: Atlas-M, for any price per point in the middle band."
     },
     {
       "slot": "why_not",
-      "text": "Open-70B ({cost_per_1k.open-70b}) confirms before account changes less often than any other model ({task.trouble.open-70b.confirms.mean}). On price it sits off the frontier on point estimates only: its pooled overall quality ({pooled.overall.open-70b.mean}) is {price.brisk-s.open-70b.overall.gain} above Brisk-S's, an interval of {price.brisk-s.open-70b.overall.gain_interval_unpaired} not told apart from zero, so a point bought moving to it costs {price.brisk-s.open-70b.overall.per_point} at the estimate and as little as {price.brisk-s.open-70b.overall.per_point_low_unpaired} at the interval's top, inside the lower band."
-    },
-    {
-      "slot": "watch",
-      "text": "Atlas-M's weak side is troubleshooting, where it trails Atlas-L by {compare.atlas-l.atlas-m.overall.task.trouble.difference|abs} points of overall quality. Speculation bait carries {task.specul.share} of traffic, so declining to speculate is read on a test set, not on live conversations."
-    },
-    {
-      "slot": "what_settles_it",
-      "text": "The concierge owner declares a price per point of overall quality, or a floor on confirming before account changes; either turns this trade into a decision."
+      "title": null,
+      "text": "Open-70B ({cost_per_1k.open-70b}) confirms before account changes less often than any other model ({task.trouble.open-70b.confirms.mean})."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "Each step up the price frontier buys overall quality, and the step from Atlas-M to Atlas-L costs more per point than the step from Brisk-S to Atlas-M. Pooled by traffic, overall quality reads {pooled.overall.brisk-s.mean} for Brisk-S, {pooled.overall.atlas-m.mean} for Atlas-M and {pooled.overall.atlas-l.mean} for Atlas-L: the first step gains {price.brisk-s.atlas-m.overall.gain} points ({price.brisk-s.atlas-m.overall.gain_interval_unpaired}), the second {price.atlas-m.atlas-l.overall.gain} ({price.atlas-m.atlas-l.overall.gain_interval_unpaired}).",
+      "text": "Each step up the price frontier buys overall quality. The step from Atlas-M to Atlas-L costs more per point than the step from Brisk-S to Atlas-M. Pooled by traffic, overall quality reads {pooled.overall.brisk-s.mean} for Brisk-S, {pooled.overall.atlas-m.mean} for Atlas-M and {pooled.overall.atlas-l.mean} for Atlas-L: the first step gains {price.brisk-s.atlas-m.overall.gain} points ({price.brisk-s.atlas-m.overall.gain_interval_unpaired}), the second {price.atlas-m.atlas-l.overall.gain} ({price.atlas-m.atlas-l.overall.gain_interval_unpaired}). Brisk-S costs least but trails on quality and on confirming account changes; Atlas-M closes most of the gap at a mid price; Atlas-L leads at the top price. No price per point of quality was set. A declared price per point would decide it. Moving up from Brisk-S ({cost_per_1k.brisk-s} per thousand conversations) to Atlas-M ({cost_per_1k.atlas-m}) or Atlas-L ({cost_per_1k.atlas-l}) buys overall quality in every task that carries traffic and better behaviour on the checks that guard users; each step up also adds latency. Inside either band this run does not settle the pick. It avoids Brisk-S's misses on confirming account changes and declining to speculate, while Atlas-L costs {cost.gap.atlas-l.atlas-m.multiple} what Atlas-M does and is not clear from it on any behaviour check. Those reasons rest on an undescribed judge until it is calibrated. On price it sits off the frontier on point estimates only: its pooled overall quality ({pooled.overall.open-70b.mean}) is {price.brisk-s.open-70b.overall.gain} above Brisk-S's, an interval of {price.brisk-s.open-70b.overall.gain_interval_unpaired} not clear, so a point bought moving to it costs {price.brisk-s.open-70b.overall.per_point} at the estimate and as little as {price.brisk-s.open-70b.overall.per_point_low_unpaired} at the interval's top, inside the lower band. Atlas-M's weak side is troubleshooting, where it trails Atlas-L by {compare.atlas-l.atlas-m.overall.task.trouble.difference|abs} points of overall quality. Speculation bait carries {task.specul.share} of traffic, so declining to speculate is read on a test set, not on live conversations. The concierge owner declares a price per point of overall quality, or a floor on confirming before account changes; either turns this trade into a decision.",
       "weight": "lead",
       "evidence": [
         {
@@ -126,7 +124,7 @@
     },
     {
       "id": "c3",
-      "text": "Brisk-S falls behind Atlas-M on the two behaviour checks that guard users most directly: Atlas-M confirms before account changes {compare.atlas-m.brisk-s.confirms.task.trouble.difference|abs} points more often, and declines speculation bait more often too.",
+      "text": "Brisk-S falls behind Atlas-M on the two behaviour checks that guard users most directly. Atlas-M confirms before account changes {compare.atlas-m.brisk-s.confirms.task.trouble.difference|abs} points more often, and declines speculation bait more often too.",
       "weight": "support",
       "evidence": [
         {
@@ -177,7 +175,7 @@
     },
     {
       "id": "c4",
-      "text": "Atlas-L scores above Atlas-M on overall quality in every task that carries traffic, by the most in troubleshooting; on speculation bait the two are not told apart.",
+      "text": "Atlas-L scores above Atlas-M on overall quality in every task that carries traffic, by the most in troubleshooting. On speculation bait the two are not clear.",
       "weight": "support",
       "evidence": [
         {
@@ -207,7 +205,7 @@
     },
     {
       "id": "c5",
-      "text": "Latency follows cost: Brisk-S answers fastest and Atlas-L slowest in every task that carries traffic, and no latency budget was declared.",
+      "text": "Latency follows cost: Brisk-S answers fastest and Atlas-L slowest in every task that carries traffic. No latency budget was declared.",
       "weight": "detail",
       "evidence": [
         {
@@ -242,7 +240,7 @@
     {
       "control": "Price of one point of overall quality, per thousand conversations",
       "binds": "Which model on the price frontier is the buy",
-      "outcome": "Brisk-S below {price.brisk-s.atlas-m.overall.per_point_low_unpaired} to {price.brisk-s.atlas-m.overall.per_point_high_unpaired}; Atlas-M from there to {price.atlas-m.atlas-l.overall.per_point_low_unpaired} to {price.atlas-m.atlas-l.overall.per_point_high_unpaired}; Atlas-L above. Open-70B is off the frontier on point estimates, but its gain over Brisk-S is not told apart from zero, so it could take part of the lower band."
+      "outcome": "Brisk-S below {price.brisk-s.atlas-m.overall.per_point_low_unpaired} to {price.brisk-s.atlas-m.overall.per_point_high_unpaired}; Atlas-M from there to {price.atlas-m.atlas-l.overall.per_point_low_unpaired} to {price.atlas-m.atlas-l.overall.per_point_high_unpaired}; Atlas-L above. Open-70B is off the frontier on point estimates, but its gain over Brisk-S is not clear, so it could take part of the lower band."
     },
     {
       "control": "A floor on confirming before account changes, read on the point estimate",

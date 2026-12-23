@@ -305,8 +305,9 @@ async def test_a_campaign_stating_no_grader_order_and_asking_no_question_leads_o
     (row,) = result.page.readings.readings
     lead, _ = _bold(build_campaign_report(unstated, result.page.readings, reports))
     assert lead == (
-        f"**Pass rate: same against current {READING_WORDS[row.reading]}. Of 30 cases each, current passed 20 and same "
-        "26. The interval puts same between 0.01 and 43 points better.**"
+        f"**Pass rate: same against current {READING_WORDS[row.reading]}. The stricter test calls it; luck alone would do this "
+        "3% of the time. Of 30 cases each, current passed 20 and same 26. The likely range puts same between 7 and 33 "
+        "points better.**"
     )
     led, _ = _bold(build_campaign_report(stated, result.page.readings, reports))
     assert led.startswith(f"**{_ADVICE}Right score: ") and led.endswith(".**") and ", a lead" not in led
@@ -379,8 +380,9 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
     assert row.confirmatory
     lead, warning = _bold(page)
     assert lead == (
-        f"**Pass rate: v2 against production {READING_WORDS[row.reading]}. Of 20 cases each, production passed 6 and "
-        "v2 19. The interval puts v2 between 28 and 88 points better.**"
+        f"**Pass rate: v2 against production {READING_WORDS[row.reading]}. The stricter test calls it; luck alone would "
+        "do this under 0.1% of the time. Of 20 cases each, production passed 6 and v2 19. The interval puts v2 between "
+        "28 and 88 points better.**"
     )
     assert warning == "**v2 may do worse than production on the reply polite (judged) guardrail on billing.**"
     html = header_html(page)
@@ -390,19 +392,28 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
 @pytest.mark.parametrize(
     ("passing", "words", "interval"),
     [
-        (19, "v2 against production shown better", "The interval puts v2 between 28 and 88 points better."),
-        (0, "v2 against production shown worse", "The interval puts v2 between 1 and 63 points worse."),
+        (
+            19,
+            "v2 against production shown better. The stricter test calls it; luck alone would do this under 0.1% of the "
+            "time",
+            "The likely range puts v2 between 45 and 83 points better.",
+        ),
+        (
+            0,
+            "v2 against production shown worse. The stricter test calls it; luck alone would do this 3% of the time",
+            "The likely range puts v2 between 11 and 50 points worse.",
+        ),
         (
             7,
-            "the evidence cannot tell v2 and production apart",
-            "The interval allows v2 to be as much as 16 points worse or 29 better.",
+            "v2 is 5 points higher than production, no sign of a difference: luck alone would do this almost always",
+            "The likely range puts v2 between 0 and 12 points better.",
         ),
     ],
     ids=["shown-better", "shown-worse", "undecided"],
 )
 def test_a_question_with_no_margin_leads_on_the_superiority_verdict(passing: int, words: str, interval: str) -> None:
     """A superiority question (asked, no margin, owner 2026-11-06): the lead reads the pass rate against zero, shown
-    better, shown worse or that the evidence cannot tell the two apart, decided rather than a lead, and never "no
+    better, shown worse or by its luck, decided rather than a lead, and never "no
     worse than the margin". The undecided arm passes one case more than the control: a rate both arms tie on is never
     the lead (owner, 2026-12-09)."""
     shape = shape_of(
@@ -506,13 +517,13 @@ def test_a_choice_every_arm_ties_on_leads_on_the_plain_conclusion_never_its_pair
     the lead and the aspect's fold say so plainly, never each tied pair, which stays in the scorecard."""
     shape = _three_arms((0, 0, 0), control=False, question="")
     pairs = pairs_words(shape.readings, "grounding", marked=False)
-    assert pairs is not None and "cannot tell C and R-ground apart" in pairs, "the control: the pairs say a tie"
+    assert pairs is not None and "leaves C and R-ground undecided" in pairs, "the control: the pairs say a tie"
 
     page = shape.page()
     (lead,) = _warned(page.blocks, "verdict")
 
-    assert lead == "The evidence cannot tell C, R-ground and Bad apart."
-    assert page.aspects[0].shows == "the evidence cannot tell C, R-ground and Bad apart"
+    assert lead == "The evidence leaves C, R-ground and Bad undecided."
+    assert page.aspects[0].shows == "the evidence leaves C, R-ground and Bad undecided"
 
 
 def test_a_pass_rate_one_arm_differs_on_keeps_the_pass_rate_lead() -> None:
@@ -521,7 +532,7 @@ def test_a_pass_rate_one_arm_differs_on_keeps_the_pass_rate_lead() -> None:
 
     (lead,) = _warned(shape.page().blocks, "verdict")
 
-    assert lead.startswith("Pass rate: R-ground against C ")
+    assert lead.startswith("Pass rate: R-ground is level with C, no sign of a difference: luck alone would do this ")
 
 
 def test_a_tie_a_margin_settles_is_no_tie() -> None:
@@ -584,7 +595,7 @@ def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_and_keeps_the_row_s_lead()
 async def test_arms_nothing_separates_lead_on_the_plain_conclusion_naming_nothing_compared() -> None:
     """Both arms answer alike, so they tie on the first grader's check (20 of 30 each) and on the pass rate, and
     nothing separates them: under the advice, which keeps the control and says its action alone, the page's lead and
-    the quick print's line say plainly that the evidence cannot tell them apart, naming no measure or check compared
+    the quick print's line say plainly that the evidence leaves them undecided, naming no measure or check compared
     (owner, 2026-12-10)."""
     result = await Eval(
         _THIRTY,
@@ -597,10 +608,10 @@ async def test_arms_nothing_separates_lead_on_the_plain_conclusion_naming_nothin
 
     (lead,) = _warned(result.page.blocks, "verdict")
 
-    assert lead == "Advice: keep current. The evidence cannot tell same and current apart on any reading."
+    assert lead == "Advice: keep current. The evidence leaves same and current undecided on any reading."
     assert result.render().splitlines()[:2] == [
         "current vs same: Advice: keep current.",
-        "current vs same: Exploratory: the evidence cannot tell same and current apart on any reading.",
+        "current vs same: Exploratory: the evidence leaves same and current undecided on any reading.",
     ]
 
 

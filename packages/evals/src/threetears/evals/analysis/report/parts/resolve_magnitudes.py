@@ -15,7 +15,9 @@ a caption says the axis is logarithmic, and that an open mark has no interval:
   1,000 of what the cost counts) from zero, its interval's ends where both are stated; named by its options, and on
   a narrow chart, where that does not fit, by their tags;
 - *settle*: a row per arm, criterion and place ``settle_cases`` reads: how often a fresh run of today's size reads the
-  figure on the other side of its line, if the truth is today's estimate, a caption naming the level it is sized at.
+  figure on the other side of its line, if the truth is today's estimate, a caption naming the level it is sized at;
+- *cost_sources*: a row per arm under each source of its cost
+  (:mod:`~threetears.evals.analysis.report.parts.cost_sources`).
 
 Bars share one axis, so the measures a chart reads are in one unit, each at its own scale; in panels by slice or by
 measure, where the plan asks for them, each panel is its measure's own, in its unit
@@ -95,6 +97,7 @@ from threetears.evals.analysis.report.parts.words import (
     STATISTIC_NOTE,
 )
 from threetears.evals.analysis.analyst.settle import SettleRow
+from threetears.evals.analysis.report.parts.cost_sources import cost_source_bars
 from threetears.evals.analysis.report.rows import PriceStep
 from threetears.evals.analysis.style import humanize
 from threetears.evals.analysis.report_input import (
@@ -127,12 +130,10 @@ class _Bar:
     interval: tuple[float, float] | None = None
     open_from: float | None = None
     color: str | None = None
-    tag: str | None = None
     group: str | None = None
     arm: str = ""
     tip: tuple[str, ...] = ()
     drawn: Quantity | None = None
-    short_label: str | None = None
     key: str = ""
 
 
@@ -144,7 +145,7 @@ def _statistic_note(statistics: set[str]) -> tuple[str, ...]:
 def _arm_bar(
     context: ChartContext, arm: str, value: float, interval: tuple[float, float] | None, *, group: str = ""
 ) -> _Bar:
-    """One arm's bar, in its colour and with its tag; a row naming no arm of the input by its id alone."""
+    """One arm's bar, in its colour; a row naming no arm of the input by its id alone."""
     if arm in context.look.arms:
         look = context.look.arm(arm)
         return _Bar(
@@ -153,7 +154,6 @@ def _arm_bar(
             value=value,
             interval=interval,
             color=look.token,
-            tag=look.tag,
             arm=arm,
             group=group,
         )
@@ -323,14 +323,10 @@ def _price_bars(context: ChartContext) -> tuple[list[_Bar], Quantity, set[str]]:
     def name(arm: str) -> str:
         return context.look.arm(arm).name if arm in context.look.arms else arm
 
-    def tag(arm: str) -> str:
-        return context.look.arm(arm).tag if arm in context.look.arms else arm
-
     bars = [
         _Bar(
             id=f"{step.first}→{step.second}",
             label=PRICE_STEP_TEMPLATE.format(first=name(step.first), second=name(step.second)),
-            short_label=PRICE_STEP_TEMPLATE.format(first=tag(step.first), second=tag(step.second)),
             value=step.value * drawn.factor,
             interval=(interval[0] * drawn.factor, interval[1] * drawn.factor) if interval is not None else None,
             open_from=step.open_from * drawn.factor if step.open_from is not None else None,
@@ -387,9 +383,7 @@ def _settle_bars(context: ChartContext) -> tuple[list[_Bar], Quantity, set[str]]
                 label=label,
                 value=figure.value * drawn.factor,
                 color=look.token if look is not None else None,
-                tag=look.tag if look is not None else None,
                 arm=row.arm,
-                short_label=look.tag if look is not None else None,
             )
         )
     return bars, drawn, {"mean"}
@@ -468,8 +462,6 @@ def _bar_row(context: ChartContext, bar: _Bar, drawn: Quantity) -> BarRow:
     return BarRow(
         id=bar.id,
         label=bar.label,
-        short_label=bar.short_label,
-        tag=bar.tag,
         value=bar.value,
         lo=interval[0] if interval is not None else open_from,
         hi=interval[1] if interval is not None else None,
@@ -512,7 +504,6 @@ def _panels(
         return [
             BarsPanel(
                 title=context.look.arm(arm).name if arm in context.look.arms else arm,
-                tag=context.look.arm(arm).tag if arm in context.look.arms else None,
                 color=context.look.arm(arm).token if arm in context.look.arms else None,
                 rows=[_bar_row(context, bar, drawn) for bar in rows],
             )
@@ -567,6 +558,8 @@ def _bar_spans(
 
 def _bars(context: ChartContext) -> Drawn:
     source = context.query.source
+    if source == "cost_sources":
+        return cost_source_bars(context)
     refusal = unit_refusal(context.spec.kind, context.query, context.report_input)
     if refusal:
         raise context.refuse(refusal)
@@ -584,7 +577,8 @@ def _bars(context: ChartContext) -> Drawn:
         bars, drawn, statistics = _settle_bars(context)
     else:
         raise context.refuse(
-            "bars draw measures, judged, scoreboard, strata, tasks, configs, human preference, prices or settle rows"
+            "bars draw measures, judged, scoreboard, strata, tasks, configs, human preference, prices, settle or cost "
+            "source rows"
         )
     if not bars:
         raise context.refuse("it selects no figure to draw")
@@ -608,7 +602,7 @@ def _bars(context: ChartContext) -> Drawn:
         ticks=log_ticks(domain) if drawn in logged else None,
         log=True if drawn in logged else None,
         dots=True if drawn in logged else None,
-        level=context.level or None,
+        level=context.level if any(bar.interval is not None or bar.open_from is not None for bar in bars) else None,
         reference=reference,
         emphasis=context.emphasis,
     )

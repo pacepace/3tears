@@ -20,10 +20,11 @@ tasks       each task, a cross-cutting one  the arms                   the check
                                                                        on a routable task. A task no gate is read in
                                                                        has no status: its cell is neutral, with the
                                                                        query's figures there
-readings    each aspect with readings       the candidates             GENERATOR §3 by the direction of the change
-                                                                       (worse bad, better good, not separated
+readings    each aspect with readings       the candidates             what the change comes to by its luck, in its
+                                                                       band's colour (with no luck held, GENERATOR §3
+                                                                       by its direction: worse bad, better good, else
                                                                        neutral), the margin verdict in the words; the
-                                                                       change and its interval, and each floor on it
+                                                                       change, its interval and its luck, and each floor on it
                                                                        that reads another rate than the pass rate
 floors      each floor                      the candidates             held good, unclear borderline, broken bad; the
                                                                        worst drop against the floor's margin
@@ -57,6 +58,7 @@ Dot strips, range bars and the frontier scatter, which draw rates against the sa
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from itertools import product
@@ -81,8 +83,10 @@ from threetears.evals.analysis.report.charts import (
 )
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.report.cost_unit import priced_in_part, per_count, per_noun
+from threetears.evals.analysis.report.keys.luck import reading_luck
 from threetears.evals.analysis.report.keys.reads import cost_basis
 from threetears.evals.analysis.report.keys.resolve import figure_unit, resolve
+from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, UNDECIDED_NO_LUCK, luck_said
 from threetears.evals.analysis.report.parts.charting import (
     ChartContext,
     Drawn,
@@ -127,6 +131,10 @@ from threetears.evals.analysis.report.parts.words import (
     REGION_LABEL,
     TASK_DETAIL_TEMPLATE,
     TASK_SHARE_TEMPLATE,
+    LUCK_REASON,
+    MARGIN_READ_ON,
+    change_words,
+    luck_status,
     reading_words,
 )
 from threetears.evals.analysis.report.gates import GateCheck, gate_check, routing_picks, task_costs
@@ -368,7 +376,7 @@ def _priced(context: ChartContext, cell: GateCell, priced: Quantity, unit: str |
 
 
 def _direction(reading: Reading) -> str:
-    """GENERATOR §3: worse where the interval lies under zero, better where above, else not separated."""
+    """GENERATOR §3: worse where the interval lies under zero, better where above, else empty: undecided."""
     if reading.within_interval is None:
         return ""
     low, high = (float(end) for end in reading.within_interval)
@@ -386,7 +394,7 @@ def _reading_aspects(context: ChartContext) -> list[Aspect]:
 def _reading_cell(context: ChartContext, aspect: Aspect, reading: Reading | None) -> GateCell:
     if reading is None:
         return GateCell(status="neutral", label=NO_READING)
-    direction = _direction(reading)
+    direction, luck = _direction(reading), reading_luck(context.report_input, aspect.id, reading)
     margin = reading.margin if reading.margin is not None else aspect.margin
     flip = flip_margin(reading)
     # Within the margin by the decision's own rule: the reading flips at its worst drop, never below zero.
@@ -395,20 +403,37 @@ def _reading_cell(context: ChartContext, aspect: Aspect, reading: Reading | None
     forms, rate = context.forms, TRIAL_PASS_NAME
     points = forms.chart_quantity("points", change=True, measure=rate, kind="trial")
     said = forms.chart_note(float(reading.change), points, measure=rate, kind="trial").text
-    if reading.within_interval is not None:
-        low, high = (float(end) for end in reading.within_interval)
-        interval = forms.chart_interval(low, high, points, measure=rate, kind="trial").beside
-        said += f" ({interval})"
+
+    def ends(interval: tuple[float, float]) -> str:
+        return forms.chart_interval(float(interval[0]), float(interval[1]), points, measure=rate, kind="trial").beside
+
+    # The change with its likely range, which agrees with the luck beside it; the stricter interval only where the
+    # margin is read on it, said as that.
+    likely = luck.range if luck is not None else None
+    strict = reading.within_interval
+    if likely is not None:
+        said += f" ({LIKELY_RANGE} {ends(likely)})"
+    elif strict is not None:
+        said += f" ({ends(strict)})"
+    # The reading said by its luck where the input holds one, in the band's colour; else in the interval's direction.
+    status, comes_to = _READING_STATUS[direction], change_words(direction)
     reasons = [said]
+    if luck is not None:
+        status, comes_to = luck_status(luck.luck, luck.better), dataclasses.replace(luck, within=False).said
+        reasons.append(LUCK_REASON.format(said=luck_said(luck.luck)))
+        if likely is not None and strict is not None and margin is not None:
+            reasons.append(MARGIN_READ_ON.format(interval=ends(strict)))
+    elif not direction:
+        comes_to = UNDECIDED_NO_LUCK
     for floor in context.report_input.floors:
         if floor.aspect == aspect.id and floor.arm == reading.arm and floor.reading:
-            status = FLOOR_WORDS.get(floor.status, floor.status)
+            held = FLOOR_WORDS.get(floor.status, floor.status)
             reasons.append(
                 FLOOR_ON_TEMPLATE.format(
-                    rate=measure_words(context.report_input, floor.reading, prose=True), status=status
+                    rate=measure_words(context.report_input, floor.reading, prose=True), status=held
                 )
             )
-    return GateCell(status=_READING_STATUS[direction], label=reading_words(direction, within), reasons=reasons)
+    return GateCell(status=status, label=reading_words(comes_to, within), reasons=reasons)
 
 
 def _reading_matrix(context: ChartContext) -> Drawn:

@@ -73,6 +73,7 @@ if TYPE_CHECKING:
         MemberActsOn,
         Ordinal,
         ResolvesInto,
+        UnsetMeans,
         freeze,
     )
     from threetears.evals.kernel.host.measures import (
@@ -205,6 +206,7 @@ __all__ = [
     "ToolActionReader",
     "TriggerKind",
     "Triggered",
+    "UnsetMeans",
     "UnsupportedSchemaError",
     "VariantLeverReader",
     "ViewedClaim",
@@ -295,6 +297,7 @@ _LAZY_EXPORTS: Mapping[str, str] = MappingProxyType(
         "ToolActionReader": "threetears.evals.kernel.host.profile",
         "TriggerKind": "threetears.evals.kernel.host.world",
         "Triggered": "threetears.evals.kernel.host.world",
+        "UnsetMeans": "threetears.evals.kernel.host.kinds",
         "UnsupportedSchemaError": "threetears.evals.kernel.host.world_schema",
         "VariantLeverReader": "threetears.evals.kernel.host.profile",
         "ViewedClaim": "threetears.evals.kernel.host.measures",

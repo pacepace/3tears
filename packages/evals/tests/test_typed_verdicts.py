@@ -87,14 +87,15 @@ class TestTheReportCarriesTypedVerdicts:
         comparison = await _compare({"current": 0, "worse": 30, "same": 0})
         table = next(b for b in comparison.report.blocks if isinstance(b, TableBlock) and b.name == "comparisons")
         typed = comparison.verdicts(kind="contrast")
-        # Each cell is its verdict's words; an undecided one the bet read says where the arm stands, in the cell too.
+        # A decided contrast's cell says it by its luck, as the luck column beside it does, then when it was decided; an
+        # undecided one the bet read says where the arm stands, in the cell too.
         assert [(verdict.arm, verdict.words) for verdict in typed] == [
             ("same", "same level with current, undecided"),
             ("worse", "worse worse than current, decided at 13 cases when the evidence reached 132"),
         ]
         assert [row["verdict"] for row in table.values()] == [
             "same level with current, undecided",
-            "worse worse than current, decided at 13 cases when the evidence reached 132",
+            "clearly worse, decided at 13 cases when the evidence reached 132",
         ]
         by_arm = {verdict.arm: verdict for verdict in typed}
         assert (by_arm["worse"].outcome, by_arm["worse"].reason) == ("regressed", "separated")

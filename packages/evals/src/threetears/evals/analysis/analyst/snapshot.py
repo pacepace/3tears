@@ -26,6 +26,7 @@ from collections.abc import Mapping
 from pydantic import ValidationError
 
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
+from threetears.evals.analysis.report.readable_arms import readable_arms
 from threetears.evals.analysis.report_input import ReportInput, report_input_document_digest
 from threetears.evals.analysis.report_input_build import report_input as built_input
 from threetears.evals.kernel.errors import RefusedInput
@@ -118,7 +119,9 @@ def _example_result_ids(report_input: ReportInput, bundle: CampaignBundle) -> di
 
 
 def frozen_input(snapshot: EvalReportSnapshot) -> ReportInput:
-    """The report input a snapshot froze, checked against its digest and read under this build's model.
+    """The report input a snapshot froze, checked against its digest and read under this build's model, an arm nobody
+    labelled named by what it changed (:func:`~threetears.evals.analysis.report.readable_arms.readable_arms`): every
+    tool, page and check reads a snapshot through here, so each takes and prints the one name.
 
     The digest is checked on the raw document first, so an input changed in the store is refused as the input the
     snapshot does not hold, before any model reads it.
@@ -136,7 +139,7 @@ def frozen_input(snapshot: EvalReportSnapshot) -> ReportInput:
             remedy=FREEZE_AGAIN_REMEDY,
         )
     try:
-        return ReportInput.model_validate(snapshot.report_input)
+        return readable_arms(ReportInput.model_validate(snapshot.report_input))
     except ValidationError as unread:
         raise RefusedInput(
             f"snapshot {snapshot.id}'s report input does not read as this build's report input "

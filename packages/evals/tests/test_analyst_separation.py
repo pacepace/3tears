@@ -40,6 +40,7 @@ from threetears.evals.analysis.analyst.compare import arms_compare, mean_key
 from threetears.evals.analysis.analyst.settle import SettleRow, settle_cases
 from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.errors import UnstatedFigure
+from threetears.evals.analysis.report.keys.luck import printed_change
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.figure_keys import (
     figure_key_grammar,
@@ -237,7 +238,9 @@ def test_every_comparison_key_is_the_difference_of_the_means_and_its_interval_th
                     ]
                     sign = 1.0 if contrast.arm == first else -1.0
                     assert contrast.delta is not None
-                    assert difference == pytest.approx(sign * contrast.delta * _points(held, key))
+                    assert difference == pytest.approx(
+                        sign * (printed_change(held, contrast) or 0.0) * _points(held, key)
+                    )
                     continue
                 points = _points(held, key)
                 mine, theirs = _stat(held, first, key, where), _stat(held, second, key, where)

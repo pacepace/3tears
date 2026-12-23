@@ -100,7 +100,8 @@ V0701_BLOCKS = [
     ("not_tested", "disclosure", 3),
     ("not_tested", "table", 1),
     ("methods", "table", 1),
-    ("methods", "disclosure", 6),
+    # How to read the luck figure closes it, once.
+    ("methods", "disclosure", 7),
 ]
 
 QUESTION = "Does the candidate answer support requests as well as production?"

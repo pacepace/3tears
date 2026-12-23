@@ -43,7 +43,7 @@ from threetears.evals.analysis.cells import CELL_MODEL_VERSION
 from threetears.evals.analysis.report.campaign.names import AspectNames, aspect_name, legend
 from threetears.evals.analysis.report.serialize_html import campaign_report_html
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
-from threetears.evals.analysis.report.words import reason_words
+from threetears.evals.analysis.report.words import reason_words, written_reason
 from threetears.evals.analysis.stats import (
     EQUIVALENCE_NEEDS_RANGE,
     GUARDRAIL_HELD_NEEDS_RANGE,
@@ -294,6 +294,18 @@ def _less_case_places(document: dict[str, Any]) -> dict[str, Any]:
     return {**document, "trials": trials}
 
 
+#: What a bundle holds so a report can say how often luck alone would give a gap, and what an arm's cost is made of:
+#: values the bundle's trials already decide, beside readings none of them move.
+_LUCK_EVIDENCE = frozenset({"paired_values", "case_observations", "descriptive", "cost_sources"})
+
+
+def _less_luck_evidence(node: Any) -> Any:
+    """A bundle's document without :data:`_LUCK_EVIDENCE`, at any depth: less it each bundle is written as before."""
+    if isinstance(node, dict):
+        return {key: _less_luck_evidence(value) for key, value in node.items() if key not in _LUCK_EVIDENCE}
+    return [_less_luck_evidence(value) for value in node] if isinstance(node, list) else node
+
+
 def documents() -> dict[str, str]:
     """The stored documents of the fixture as written, named nothing: the template and the campaign byte for byte,
     and each bundle in its identity form (:func:`~threetears.evals.schema.hashing.identity_json`)."""
@@ -309,10 +321,12 @@ def documents() -> dict[str, str]:
                 identity_json(
                     {
                         k: v
-                        for k, v in _less_case_places(bundle.to_dict()).items()
+                        for k, v in _less_luck_evidence(_less_case_places(bundle.to_dict())).items()
                         # `evidence`: the manifest a bundle carries since fingerprint version 3 (#1062), the one
                         # field added; less it each bundle is written as before.
-                        if k not in ("package_version", "lever_names", "evidence")
+                        # `lever_facts`, `unreported_names`: words a page says of a lever and of a measure not
+                        # compared, declared by the host beside `lever_names`.
+                        if k not in ("package_version", "lever_names", "lever_facts", "unreported_names", "evidence")
                     }
                 ).encode()
             ).hexdigest()
@@ -510,7 +524,9 @@ class TestAStoredReasonIsNeverReworded:
         assert said is not None and "can tell that from no move" in said and "not separated" not in said
         _, page = _page(named=False)
         markdown = campaign_report_markdown(page)
-        assert said in markdown
+        # Beside a luck figure, why the stricter test made no call is that test's, and says nothing is undecided.
+        beside_luck = written_reason(UNIFORM_MOVE_NEEDS_RANGE)
+        assert beside_luck is not None and beside_luck in markdown
         assert UNIFORM_MOVE_NEEDS_RANGE not in markdown
 
     def test_a_reading_s_stored_unseparated_sentence_says_the_evidence_cannot_tell_its_arms_apart(self) -> None:
@@ -518,9 +534,9 @@ class TestAStoredReasonIsNeverReworded:
         analysis's readings (test_campaign_readings holds the stored words); a page says it in the glossary's
         sentence (owner ruling), the arms as stored."""
         stored = "its interval reaches zero, so v2 and production are not separated"
-        assert reason_words(stored) == "its interval reaches zero, so the evidence cannot tell v2 and production apart"
+        assert reason_words(stored) == "its interval reaches zero, so the evidence leaves v2 and production undecided"
         assert reason_words(f"{stored}; more") == (
-            "its interval reaches zero, so the evidence cannot tell v2 and production apart; more"
+            "its interval reaches zero, so the evidence leaves v2 and production undecided; more"
         )
 
     def test_any_other_reason_reads_as_stored(self) -> None:

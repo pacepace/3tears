@@ -895,7 +895,12 @@ the third-party quota of every corpus again.
 #:   catalogue row's), and every sum carries ``admitted_on_estimate`` (how many such turns) and ``unpriced_reasons``
 #:   (each distinct reason a pricer gave), which the made line reads. A v13 report document is refused on read by its
 #:   version; no host stores report documents yet, so the bump drops nothing in production.
-REPORT_DOC_SCHEMA_VERSION: int = 14
+#: - **v15** — a document says its answer on a short page one: ``compare`` (the arms and measures page one's table
+#:   compares with the control), ``also_tested``, an entry's own ``title`` and three slot words
+#:   (``what_explains_it``, ``in_its_favour``, ``against_it``); ``lede`` may be null, and at most four entries stand
+#:   where eight did. A v14 document names nothing to compare, so it is refused by its version and its report written
+#:   again; the analyses, snapshots and insights beside it are untouched.
+REPORT_DOC_SCHEMA_VERSION: int = 15
 """The version every report document and report session is written under, and the only one a read of one accepts.
 
 A bump is a drop: a report document or session written under the old version is refused on read and the report is

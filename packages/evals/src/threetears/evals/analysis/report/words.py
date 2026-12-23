@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 import typing
+from types import MappingProxyType
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -32,13 +33,13 @@ from threetears.evals.analysis.stats import UNIFORM_MOVE_NEEDS_RANGE
 from threetears.evals.analysis.style import (
     named_arm_labels,
     printed_arm_labels,
-    cannot_tell_apart,
+    left_undecided,
     lever_reader_name,
     humanize,
     judged_name,
     measure_name,
 )
-from threetears.evals.kernel.host.kinds import EMPTY_VALUE_DISPLAY, NO_VALUE_DISPLAY
+from threetears.evals.analysis.report.level_words import EMPTY, NOT_CHANGED, is_empty, is_unset
 from threetears.evals.kernel.campaign import (
     ConfidenceTier,
 )
@@ -104,7 +105,7 @@ COMPARISON_VERDICT_WORDS = worded(
         "improved": "{arm} better than {control}{better_end}",
         "regressed": "{arm} worse than {control}{better_end}",
         "equivalent": "{arm} and {control} equivalent, within the measure's margin",
-        "not_separated": cannot_tell_apart(["{arm}"], "{control}"),
+        "not_separated": left_undecided(["{arm}"], "{control}"),
         "untested": "untested",
     },
     ComparisonVerdict,
@@ -123,14 +124,20 @@ _STORED_REASON_WORDS: dict[str, str] = {
         "declare value_range on this measure for a uniform move to be tested: every case moved by the same amount, "
         "and with no declared range no test of a mean can tell that from no move (the exact sign-flip test asks "
         "whether the move is symmetric about zero, not whether the mean moved, and an unbounded value can hide a rare "
-        "large move the other way), so the evidence cannot tell the two apart, and nothing here says they are alike"
+        "large move the other way), so this change is undecided, and nothing here says they are alike"
     ),
 }
+
+#: The same reason in a written report, which says how likely luck is and never that two arms cannot be told apart.
+_UNIFORM_MOVE_WRITTEN = (
+    "every case moved by the same amount, and the measure declares no range, so the strict test cannot rule out a rare "
+    "large move the other way; declaring value_range on the measure lets it be tested"
+)
 
 
 #: A campaign reading's stored reason for a superiority row whose interval reaches zero
 #: (``its interval reaches zero, so v2 and v1 are not separated``), stored with an analysis's readings (its frame):
-#: the arms it names, ``{arm} and {control}``, are kept and said in the glossary's sentence (:func:`cannot_tell_apart`).
+#: the arms it names, ``{arm} and {control}``, are kept and said in the glossary's sentence (:func:`left_undecided`).
 _STORED_UNSEPARATED = re.compile(r"its interval reaches zero, so (?P<arms>.+?) are not separated")
 
 #: A stored reason naming the level a corrected family read a row at (``clears zero at 95%, not at the 97.5% its gains
@@ -162,7 +169,7 @@ def disclosure_words(disclosure: str) -> str:
 def reason_words(reason: str | None) -> str | None:
     """A reason a bundle stores, as a page says it: each stored text :data:`_STORED_REASON_WORDS` rewords in the
     reader's words wherever it appears, a reading's stored "are not separated" sentence (:data:`_STORED_UNSEPARATED`)
-    says the evidence cannot tell its arms apart, and any other reason reads unchanged.
+    says the evidence leaves its arms undecided, and any other reason reads unchanged.
 
     :param reason: The reason as the bundle stores it, or None where it stores none.
     :return: The reason in the page's words, or None.
@@ -172,12 +179,27 @@ def reason_words(reason: str | None) -> str | None:
     for stored, said in _STORED_REASON_WORDS.items():
         reason = reason.replace(stored, said)
     reason = _STORED_CORRECTED_LEVEL.sub(r"clears zero at \g<nominal> on its own, not once corrected across ", reason)
-    return _STORED_UNSEPARATED.sub(r"its interval reaches zero, so the evidence cannot tell \g<arms> apart", reason)
+    return _STORED_UNSEPARATED.sub(r"its interval reaches zero, so the evidence leaves \g<arms> undecided", reason)
+
+
+def written_reason(reason: str | None) -> str | None:
+    """A reason a bundle stores, as a written report's figures say it: as :func:`reason_words`, but where the reason is
+    that a pass rate's interval reaches zero, that much alone, never that its two arms cannot be told apart: the report
+    says how likely luck is, and the interval is a stricter test's.
+
+    :param reason: The reason as the bundle stores it, or None where it stores none.
+    :return: The reason in the report's words, or None.
+    """
+    if reason is None:
+        return None
+    reason = _STORED_UNSEPARATED.sub("its interval, a stricter test's, reaches zero", reason)
+    reason = reason.replace(UNIFORM_MOVE_NEEDS_RANGE, _UNIFORM_MOVE_WRITTEN)
+    return reason_words(reason)
 
 
 def comparison_words(verdict: ComparisonVerdict, arm: str, control: str, *, higher_is_better: bool = True) -> str:
     """A contrast's verdict in words, each arm by its label: ``v2 better than v1``, ``v2 worse than v1 (lower is
-    better)``, ``the evidence cannot tell v2 and v1 apart``.
+    better)``, ``the evidence leaves v2 and v1 undecided``.
 
     :param verdict: What the contrast's test came to.
     :param arm: The arm read against the control, as the page names it.
@@ -190,7 +212,7 @@ def comparison_words(verdict: ComparisonVerdict, arm: str, control: str, *, high
 
 
 #: Where an arm stands against the control on a reading the bet read and did not decide: the lead's direction, said
-#: before its estimate, its interval and its evidence, never "cannot tell apart", which a reader takes for "the same".
+#: before its estimate, its interval and its evidence, never a bare "undecided", which a reader takes for "the same".
 _StandingSide = Literal["ahead", "behind", "level"]
 
 #: Filled by :func:`standing_words`.
@@ -714,33 +736,57 @@ def campaign_arm_tags(
 # A computed arm name is spelled from its levels (:func:`~threetears.evals.analysis.arms.arm_names`), and that spelling
 # is frozen with the evidence: a derived arm's label, the bundle's arms and the census order read it, so it never
 # changes. What a reader is shown is decided here, at render time only (owner ruling, 2026-11-07): a level too long
-# to print whole is never shown cut, and the engine's placeholder for an empty text level never shows at all.
-
-#: The engine's placeholders for an empty level (:mod:`~threetears.evals.kernel.host.kinds`).
-_PLACEHOLDERS = frozenset({NO_VALUE_DISPLAY, EMPTY_VALUE_DISPLAY})
+# to print whole is never shown cut, and the engine's placeholders never show at all. A level the arm did not set and
+# one it set to nothing are two facts, told apart by :mod:`~threetears.evals.analysis.report.level_words`: an arm that left
+# its directives alone is not one with no directives.
 
 #: What tells two arms that would read alike apart in a computed name: a digest (``(arm 0123456789ab)``, or the bare
 #: ``(0123456789ab)`` a page adds) or a taken label's number (``(2)``). A lettered name needs neither.
 _TELL_APART = re.compile(r"^(?P<name>.*?)(?P<apart> \((?:arm )?[0-9a-f]{12,64}\)| \(\d+\))?$")
 
-#: How an empty text level reads.
+#: How a text lever set to nothing reads in a name; any other lever so set reads its name, then ``empty``.
 EMPTY_LEVEL = "no {lever}"
+
+
+def _placeholder_part(lever: str, display: str, *, text: bool) -> str | None:
+    """A level with no text of its own as a name's part: ``directives not changed`` for one the arm did not set, ``no
+    system prompt`` for a text it set to nothing; None for any other level."""
+    if is_unset(display):
+        return f"{lever} {NOT_CHANGED}"
+    if is_empty(display):
+        return EMPTY_LEVEL.format(lever=lever) if text else f"{lever} {EMPTY}"
+    return None
 
 
 def _whole(display: str) -> str:
     return " ".join(display.split())
 
 
-def _too_long(display: str) -> bool:
-    """Whether a level cannot be printed whole in a name: past the cut, or cut already by its host."""
+def cut_level(display: str) -> bool:
+    """Whether a level cannot be printed whole in a name: past the cut, or cut already by its host.
+
+    :param display: The level, as it is displayed.
+    :return: Whether a name says it by its lever alone.
+    """
     shown = _whole(display)
     return len(shown) > LABEL_LEVEL_CHARS or shown.endswith(ELISION)
 
 
+def joined_change(cut: Sequence[str], whole: Sequence[str]) -> str:
+    """What an arm changed, as its name: ``changed directives and goals, temperature 0.7``.
+
+    :param cut: The levers whose levels are too long to print, by reader name; one named twice is one change.
+    :param whole: Each other level, its lever's name before it.
+    :return: The name, opening in lower case.
+    """
+    *first, last = list(dict.fromkeys(cut)) or [""]
+    changed = f"changed {', '.join(first)} and {last}" if first else f"changed {last}" if last else ""
+    return ", ".join(part for part in (changed, *dict.fromkeys(whole)) if part)
+
+
 def text_levers(levels: Iterable[Mapping[str, object]]) -> frozenset[str]:
     """The levers that hold text among some arms' levels: one some arm carries at a level that reads as words (a
-    prompt, instructions), never a number or a single token. Only such a lever's empty level means the arm carries
-    nothing on it; an empty ``temperature`` is the provider's default, which ``no temperature`` would misstate.
+    prompt, instructions), never a number or a single token. Only such a lever set to nothing reads ``no <lever>``.
 
     :param levels: Each arm's levels, lever to display.
     :return: The text levers.
@@ -749,15 +795,15 @@ def text_levers(levels: Iterable[Mapping[str, object]]) -> frozenset[str]:
         axis
         for held in levels
         for axis, display in held.items()
-        if isinstance(display, str) and _whole(display) not in _PLACEHOLDERS and " " in _whole(display)
+        if isinstance(display, str) and not is_unset(display) and not is_empty(display) and " " in _whole(display)
     )
 
 
 def _read_part(
     part: str, levels: Mapping[str, object], text: Collection[str], declared: Mapping[str, str] | None
 ) -> tuple[str, bool] | None:
-    """One part of a computed name as a reader reads it, and whether it was a cut: a cut level as its lever alone, an
-    empty text level as ``no <lever>``, each lever by its stored reader name (``declared``); None for a part no level of
+    """One part of a computed name as a reader reads it, and whether it was a cut: a cut level as its lever alone, a
+    placeholder in words (:func:`_placeholder_part`), each lever by its stored reader name (``declared``); None for a part no level of
     ``levels`` spells, and for one several levels spell (two long settings cut to one text): which lever it names
     cannot be told, so it keeps its level's text rather than take one lever's name."""
     matched: list[tuple[str, str]] = []
@@ -773,11 +819,10 @@ def _read_part(
         return None
     ((axis, shown),) = matched
     reader = lever_reader_name(axis, declared)
-    if _too_long(shown):
+    if cut_level(shown):
         return reader, True
-    if shown in _PLACEHOLDERS and axis in text:
-        return EMPTY_LEVEL.format(lever=reader), False
-    return None
+    said = _placeholder_part(reader, shown, text=axis in text)
+    return (said, False) if said is not None else None
 
 
 def _spelled_reader_name(
@@ -787,11 +832,12 @@ def _spelled_reader_name(
     *,
     text: Collection[str],
     declared: Mapping[str, str] | None = None,
+    knobs: Mapping[str, str] = MappingProxyType({}),
 ) -> str:
     """What a page prints for a derived arm code spelled from several levers, read from its spelling lever by lever,
     never from its printed name's text: :func:`reader_arm_name`'s rule, each part matched by position. A level too long
-    to print whole is printed as its lever alone, and then the suffix that told the arm from another spelled alike goes
-    (:func:`told_apart` tells such arms apart by their tags); an empty level of a text lever reads ``no <lever>``.
+    to print whole is said as what changed, its lever's name alone (:func:`joined_change`), and then the suffix that told the arm from another spelled alike goes
+    (:func:`told_apart` tells such arms apart by their tags); a placeholder reads in words (:func:`_placeholder_part`).
     Where no level reads otherwise, ``name`` is printed as it is.
 
     :param name: The name the page would print (:func:`printed_arm_labels`).
@@ -800,25 +846,31 @@ def _spelled_reader_name(
     :param levels: The arm's levels, whole, by lever id.
     :param text: The campaign's text levers.
     :param declared: Each lever's stored reader name, by id (:func:`~threetears.evals.analysis.style.lever_reader_name`).
+    :param knobs: For each resolved setting, the one written into it; the two are one change.
     :return: The name a reader is shown.
     """
     parts: list[str] = []
-    cut = moved = False
+    cut: list[str] = []
+    moved = False
     for lever, level in zip(spelling.levers, spelling.levels, strict=True):
+        if knobs.get(lever) in spelling.levers:
+            # What a setting resolved into is that setting's change, which the name says.
+            moved = True
+            continue
         reader = lever_reader_name(lever, declared)
         display = levels.get(lever)
         shown = _whole(display) if isinstance(display, str) else None
-        if shown is not None and _too_long(shown):
-            parts.append(reader)
-            cut = moved = True
-        elif shown is not None and shown in _PLACEHOLDERS and lever in text:
-            parts.append(EMPTY_LEVEL.format(lever=reader))
+        if cut_level(shown if shown is not None else level) or ELISION in level:
+            cut.append(reader)
+            moved = True
+        elif shown is not None and (said := _placeholder_part(reader, shown, text=lever in text)) is not None:
+            parts.append(said)
             moved = True
         else:
             parts.append(f"{reader} {level}")
     if not moved:
         return name
-    words = ", ".join(parts)
+    words = joined_change(cut, parts)
     # A computed name opens upper case, as every page prints it (``arm_display_name``).
     words = words[:1].upper() + words[1:]
     return words if cut else words + spelling.suffix()
@@ -830,10 +882,11 @@ def reader_arm_name(
     """What a page prints for an arm whose name code computed from its levels, at render time only.
 
     A level too long to print whole (past :data:`~threetears.evals.analysis.arms.LABEL_LEVEL_CHARS`, or cut by its
-    host) is printed as its lever alone, ``Extractor instructions``, never as a cut of itself; the digest or number a
+    host) is said as what changed, ``Changed extractor instructions``, never as a cut of itself; the digest or number a
     frozen name carried to tell it from another arm cut alike goes, and :func:`told_apart` tells such arms apart by
-    their tags. An empty level of a text lever (:func:`text_levers`) reads ``no <lever>``: ``no system prompt``, never
-    ``(none)``. Any other name, and a name a person gave, is printed as it is.
+    their tags. A level the arm did not set reads ``<lever> not changed``, and one of a text lever (:func:`text_levers`)
+    it set to nothing ``no <lever>``; neither placeholder is shown. Any other name, and a name a person gave, is printed
+    as it is.
 
     :param name: The name as the page would print it (a frozen label through
         :func:`~threetears.evals.analysis.style.arm_display_name`).
@@ -849,8 +902,11 @@ def reader_arm_name(
     read = [_read_part(part, levels, text, declared) for part in parts]
     if all(one is None for one in read):
         return name
-    cut = any(one is not None and one[1] for one in read)
-    words = ", ".join(one[0] if one is not None else part for part, one in zip(parts, read, strict=True))
+    cut = [one[0] for one in read if one is not None and one[1]]
+    words = joined_change(
+        cut,
+        [one[0] if one is not None else part for part, one in zip(parts, read, strict=True) if not (one and one[1])],
+    )
     # A name opening on a lever's reader name opens upper case, as every computed name does (``arm_display_name``).
     if name[:1].isupper() or (read[0] is not None and read[0][1]):
         words = words[:1].upper() + words[1:]
@@ -863,7 +919,7 @@ TOLD_APART = "{name} ({tag})"
 
 def told_apart(names: Mapping[str, str], tags: Mapping[str, str], read: Collection[str]) -> dict[str, str]:
     """Names with every one of ``read`` that another arm also prints told apart by its tag (:data:`TOLD_APART`,
-    ``Extractor instructions (B)``), the tag the page prints that arm by; keys of one arm share a tag, and are one arm.
+    ``Changed extractor instructions (B)``), the tag the page prints that arm by; keys of one arm share a tag, and are one arm.
 
     :param names: Each arm's name, by key (a variant key, or a report input's arm id).
     :param tags: Each arm's tag on the page, by the same key.
@@ -904,12 +960,13 @@ def reader_arm_labels(bundle: CampaignBundle, tags: Mapping[str, str]) -> dict[s
         if (spelling := bundle.arm_spellings.get(arm.variant_key)) is not None
         for key in bundle.arm_keys(arm)
     }
+    knobs = {lever: facts.knob for lever, facts in bundle.lever_facts.items() if facts.knob is not None}
     names = dict(printed)
     for key, name in printed.items():
         if key not in given and key in entries:
             levels = {level.axis_id: level.display for level in naming_levels(entries[key], distinguishing)}
             names[key] = (
-                _spelled_reader_name(name, spellings[key], levels, text=text, declared=bundle.lever_names)
+                _spelled_reader_name(name, spellings[key], levels, text=text, declared=bundle.lever_names, knobs=knobs)
                 if key in spellings
                 else reader_arm_name(name, levels, text=text, declared=bundle.lever_names)
             )
@@ -1011,5 +1068,6 @@ __all__ = [
     "reading_verb",
     "reading_name",
     "reason_words",
+    "written_reason",
     "worded",
 ]

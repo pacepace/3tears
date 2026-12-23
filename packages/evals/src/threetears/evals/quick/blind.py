@@ -45,6 +45,7 @@ from threetears.evals.analysis.blind_read import (
 from threetears.evals.analysis.report.blind_rates import BlindRates, blind_rates
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.words import judged_heading
+from threetears.evals.analysis.style import UNDECIDED_TERM
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from threetears.evals.kernel.out_of_run import AdmittedCall, OutOfRunBudget
 from threetears.evals.run.blind_review import answer_score
@@ -802,7 +803,7 @@ def _preference_line(preference: BlindPreference, shown: Mapping[str, str], *, s
     said = {
         "improved": f"{candidate} preferred",
         "regressed": f"{control} preferred",
-        "not_separated": "cannot tell apart",
+        "not_separated": UNDECIDED_TERM,
     }[preference.verdict]
     p = PageForms.off_page().p(preference.p).text
     return f"{head}: {counted}{notes}, {test} p {p}: {said}"

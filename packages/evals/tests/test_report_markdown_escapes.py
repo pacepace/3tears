@@ -303,8 +303,9 @@ async def test_a_campaign_page_of_hostile_fields_holds_no_element_the_package_di
 async def test_a_report_document_s_page_and_the_record_after_it_hold_no_element_the_package_did_not_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every free-text field of a written report's page (masthead, headline, lede, flag, confidence, decision, options,
-    claims with their captions and notes, explore, next steps, the appendix's tables, omitted, Method, Checks and
+    """Every free-text field of a written report's page (masthead, headline, lede, flag, the comparison table and the
+    arms it leaves out, the entries, the caveats said and folded, claims with their captions and notes, explore, next
+    steps, the appendix's tables, omitted, Method, Checks and
     findings) holds a hostile string naming the field; each prints as the text it was."""
     doc = _hostile_doc_page()
     markdown = doc_page_markdown(doc)
@@ -396,6 +397,7 @@ _STRUCTURE = frozenset(
         "id",
         "ref",
         "status",
+        "strength",
         "block",
         "unit",
         "run_date",
@@ -407,6 +409,7 @@ _STRUCTURE = frozenset(
         "domain",
         "reference",
         "tag",
+        "better",
     }
 )
 
@@ -434,11 +437,19 @@ _PRINTED = [
     "lede",
     "flag",
     "confidence.words",
-    "confidence.caveats[0].label",
-    "confidence.caveats[0].text",
+    "confidence.leads[0].label",
+    "confidence.leads[0].text",
+    "confidence.rest[0].label",
+    "confidence.rest[0].text",
+    "compare.groups[0].measure",
+    "compare.groups[0].rows[0].aspect",
+    "compare.groups[0].rows[0].so",
+    "compare.notes[0]",
+    "also_tested",
     "decision[0].title",
     "decision[0].text",
     "claims[0].text",
+    "claims[0].body",
     "claims[0].evidence[0].caption",
     "next[0].text",
     "next[0].settles",
@@ -456,7 +467,7 @@ def _hostile_doc_page() -> DocPage:
     name = "prototype3/kairo"
     with frozen_clock():
         page = build(
-            ReportDoc.model_validate(converted_doc(name)),
+            ReportDoc.model_validate({**converted_doc(name), "also_tested": "Another arm was also tested."}),
             ReportInput.model_validate(snapshot_of(name).report_input),
             strict=True,
         )

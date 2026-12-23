@@ -50,9 +50,15 @@ from typing import ClassVar, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from threetears.evals.analysis.analyst.cited import CitedFigure, cite, cite_if, contrast_key
+from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, TRIAL_PASS_NAME
+from threetears.evals.analysis.caveats import late_on
 from threetears.evals.analysis.cell_mean import NoCellMean, cell_mean_interval
 from threetears.evals.analysis.errors import UnstatedFigure
-from threetears.evals.analysis.report.keys.names import NamedKind, reader_names
+from threetears.evals.analysis.report.doc_page.words import PASS_RATE_NAME
+from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES, cost_source_keys, set_rate_said
+from threetears.evals.analysis.report.keys.names import NamedKind, page_arm_names, reader_names
+from threetears.evals.analysis.report.level_words import is_unset
+from threetears.evals.analysis.report.setting_words import arm_is_said, setting_changes
 from threetears.evals.analysis.report.call import (
     Caveat,
     CaveatReach,
@@ -113,6 +119,17 @@ __all__ = [
 ]
 
 #: What every unknown-id refusal tells the analyst to do: read the ids the snapshot holds.
+#: What a long text is read against, in a row of the overview.
+OTHERS_READ_AGAINST = "Nothing: the other arms' texts are read against this one, the closest to all of them."
+READ_WHOLE = "Nothing: it is given as it is."
+UNREAD_BASE = (
+    "{base} left this setting as it was, and what that says was not recorded, so how this text differs from {base}'s "
+    "own is not known."
+)
+CHANGED_TEXT = "{base}'s text, with the changes listed here and no other."
+TEXT_CUT = "The text goes on past what is shown; the page's arms fold holds it whole."
+SENTENCES_CUT = "Not every changed sentence is shown; the page's arms fold holds them all."
+
 _OVERVIEW_REMEDY = "campaign_overview lists every arm, aspect, measure key, stratum, task and cell this snapshot holds"
 
 #: Each listing's default page: as many rows as keep its text within what one tool result may take of an analyst's
@@ -177,6 +194,8 @@ _CONTRAST = (
     "interval",
     "verdict",
     "p_adjusted",
+    "luck",
+    "range",
     "level",
     "materiality",
     "reason",
@@ -184,6 +203,8 @@ _CONTRAST = (
     "control_n_cases",
     "paired",
     "pairing_r",
+    "aa_delta",
+    "aa_luck",
 )
 
 #: A contrast family's figures.
@@ -277,15 +298,88 @@ def _known(value: str | None, held: Iterable[str], what: str) -> None:
 # --- campaign_overview ----------------------------------------------------------------------------------------------
 
 
+class SettingTextRow(_Fact):
+    """One long text an arm was set to: what it changes in the text it is read against, or the text itself."""
+
+    setting: str = Field(description="The setting, by its reader name.")
+    read_against: str = Field(
+        description="What it is read against: another arm's text, and how much of it this one keeps; or that nothing is, "
+        "and why."
+    )
+    adds: list[str] = Field(
+        default_factory=list, exclude_if=lambda held: not held, description="The sentences it adds to that text."
+    )
+    leaves_out: list[str] = Field(
+        default_factory=list, exclude_if=lambda held: not held, description="The sentences it leaves out of that text."
+    )
+    text: str | None = Field(
+        default=None,
+        exclude_if=lambda held: held is None,
+        description="The text, where it is read against none: the entries the arms differ in first, each by its number.",
+    )
+    cut: str | None = Field(
+        default=None,
+        exclude_if=lambda said: said is None,
+        description="What was cut from this row, where anything was.",
+    )
+
+
+class NotComparedRow(_Fact):
+    """Measures the runs recorded and no figure here compares an arm on, those not compared for one reason together."""
+
+    names: dict[str, str] = Field(
+        description="Each measure's reader name, by its figure key (`not_compared.<measure>`): name it on the page by "
+        "the key."
+    )
+    aspects: list[str] = Field(description="The aspects whose runs recorded them.")
+    why: str = Field(description="Why no arm is compared on them.")
+
+
+class SetOutToLearn(_Fact):
+    """What the campaign was run to learn, and what it recorded that no figure here can answer it with."""
+
+    asked: CitedFigure | None = Field(
+        description="Its question (`meta.question`), else the behaviour it was run on (`meta.behavior`); none where it "
+        "states neither."
+    )
+    # Listed only beside measures not compared: read alone, that list looks like all there is that bears on the question.
+    compared: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda held: not held,
+        description="Where `not_compared` holds any: every measure the arms are compared on, by the key `compare` takes, "
+        "with its reader name. Read these against `asked` first: one that measures what it asks about is the closest read "
+        "of the question, and page one answers with it.",
+    )
+    not_compared: list[NotComparedRow] = Field(
+        default_factory=list,
+        exclude_if=lambda held: not held,
+        description="Measures recorded and not compared. Read these against `asked` after `compared`: where what the "
+        "campaign asks about is measured only here, page one's first job is to say the question can't be answered.",
+    )
+
+
 class ArmRow(_Fact):
     """One arm: who it is, how it is set up, and how its trials came out."""
 
-    arm: CitedFigure = Field(description="The arm, as `arm:<id>`: its short name and letter tag.")
+    arm: CitedFigure = Field(description="The arm, as `arm:<id>`: its short name.")
     role: str = Field(description="control, or challenger: a candidate measured against the control.")
     short_name: str | None = Field(description="The arm's short name, where the input gives one.")
     served_model: str | None = Field(description="The model that served its replies.")
+    what_it_is: str = Field(
+        default="",
+        exclude_if=lambda said: not said,
+        description="What it is, from what it was set to: code's words, for you to name it by once.",
+    )
     settings: list[CitedFigure] = Field(
-        description="Its settings (`settings.<arm>.<setting>`): a number where the input holds one, else its text."
+        description="Its settings (`settings.<arm>.<setting>`): a number where the input holds one, else its words. `not "
+        "changed` is a setting its run left alone, so what the subject or its provider already had applied: never "
+        "write that the arm ran without it."
+    )
+    # Left out when empty, so an arm set to short values alone reads as it did before the field existed.
+    texts: list[SettingTextRow] = Field(
+        default_factory=list,
+        exclude_if=lambda rows: not rows,
+        description="Each long text it was set to, by what it changes in another arm's.",
     )
     scoreboard: list[CitedFigure] = Field(description="How its trials came out (`scoreboard.<arm>.<count>`).")
     # Left out when empty, so an arm whose calls all came back reads as it did before the field existed.
@@ -365,6 +459,23 @@ class AspectRow(_Fact):
         description="Each arm's cases, trials and mean repeats on it (`aspects.<aspect>.depth.<arm>.<field>`), where "
         "its arms ran it to different depths."
     )
+    # Left out where the input holds no split, so an older snapshot's overview reads as it did.
+    cost_gap: list[CitedFigure] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="What each candidate's cost gap against the control is made of "
+        "(`aspects.<aspect>.cost_source.<arm>.<source>.gap_share`: candidate its own calls, inner_agent models its tools "
+        "call, external paid tools, tools the last two together); an arm is absent where its gap has no such shares (luck "
+        "could easily give it or is not measured, or its sources moved opposite ways). Read it before naming a cause for a cost gap; "
+        f"measure_read on {FLOOR_COST_MEASURE} holds each source's dollars and luck. Where cost_at_set_rate says a price was set, "
+        "`external.times_without` is here too: the arm's cost over the control's with paid tools left out of both.",
+    )
+    cost_at_set_rate: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="By arm, which part of its production cost is priced at a rate the team set, not at what a "
+        "provider charged. A multiple of cost that rests on it says so, or cites `external.times_without` beside it.",
+    )
     holds: list[str] = Field(
         description="The rows the input holds on it: readings, pairs, floors, bars, contrasts, strata, scoreboard."
     )
@@ -426,6 +537,13 @@ class LateRow(_Fact):
     criterion: str = Field(description="What was set: aspect, control, margin, floor, gate.")
     name: str | None = Field(description="Which one, where several could be.")
     set_at: CitedFigure = Field(description="When it was set (`late_criteria.<late>.set_at`).")
+    # Left out while empty, so a snapshot frozen before the input said it reads as it did.
+    aspects: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="The aspects it is late on, by id: their results came before it. On any other aspect it was set in "
+        "time, so a page never calls it late there.",
+    )
 
 
 #: What a caveat's kind is, as a row's field describes it: the kinds the input states, then the kinds its figures imply.
@@ -522,6 +640,9 @@ class CampaignOverview(_Fact):
 
     snapshot: str = Field(description="The snapshot every figure here is read from.")
     meta: list[CitedFigure] = Field(description="The campaign's own words (`meta.<field>`), each it states.")
+    set_out_to_learn: SetOutToLearn = Field(
+        description="What the campaign was run to learn, beside what it recorded about it and does not compare."
+    )
     n_candidates: CitedFigure = Field(description="How many candidates ran.")
     cases: CitedFigure | None = Field(description="The cases the asked aspect ran, where its arms agree on one count.")
     repeats: CitedFigure | None = Field(description="The repeats each case ran, where the arms agree.")
@@ -574,6 +695,78 @@ def _unanswered(report_input: ReportInput, arm_id: str) -> list[CitedFigure]:
     # The bare count is not counted where a role counted one kind only, so it is cited where it reads.
     keys = [f"calls.unanswered.{arm_id}", *(f"calls.unanswered.{arm_id}.{field}" for field in _UNANSWERED)]
     return _figures(keys, report_input)
+
+
+#: The most characters of one arm's text, or of what it changes in another's, an overview carries: a standing prompt's
+#: differing entries fit, and five arms' whole prompts do not crowd out the evidence.
+_TEXT_CHARS = 3_000
+
+
+def _setting_texts(report_input: ReportInput, arm_id: str) -> list[SettingTextRow]:
+    """Each long text an arm was set to (:func:`~threetears.evals.analysis.report.setting_words.setting_changes`): what
+    it changes in another arm's, or, for the text the others are read against, the text."""
+    base = report_input.base_arm
+    names = page_arm_names(report_input)
+    rows = []
+    for change in setting_changes(report_input)[arm_id]:
+        if not change.text:
+            continue
+        # The arm the others are read against ran a text of its own that no run recorded, so no change from it is known.
+        unread = base is not None and change.setting in base.settings and is_unset(base.settings[change.setting])
+        unknown = UNREAD_BASE.format(base=names[base.id]) if base is not None and unread else ""
+        if change.base is None:
+            read_by = any(
+                other.base == arm_id and other.setting == change.setting
+                for held in setting_changes(report_input).values()
+                for other in held
+            )
+            said = OTHERS_READ_AGAINST if read_by else READ_WHOLE
+            rows.append(
+                SettingTextRow(
+                    setting=change.name,
+                    read_against=" ".join(part for part in (said, unknown) if part),
+                    text=change.text[:_TEXT_CHARS],
+                    cut=TEXT_CUT if len(change.text) > _TEXT_CHARS else None,
+                )
+            )
+            continue
+        left = _TEXT_CHARS
+        kept: dict[str, list[str]] = {"adds": [], "leaves_out": []}
+        dropped = False
+        for field, sentences in (("adds", change.adds), ("leaves_out", change.leaves_out)):
+            for sentence in sentences:
+                if len(sentence) > left:
+                    dropped = True
+                    continue
+                left -= len(sentence)
+                kept[field].append(sentence)
+        rows.append(
+            SettingTextRow(
+                setting=change.name,
+                read_against=" ".join(part for part in (CHANGED_TEXT.format(base=names[change.base]), unknown) if part),
+                adds=kept["adds"],
+                leaves_out=kept["leaves_out"],
+                cut=SENTENCES_CUT if dropped else None,
+            )
+        )
+    return rows
+
+
+def _set_out_to_learn(report_input: ReportInput) -> SetOutToLearn:
+    alike: dict[tuple[tuple[str, ...], str], dict[str, str]] = {}
+    for held in report_input.caveats.not_compared:
+        named = cite(f"not_compared.{held.measure}", report_input)
+        alike.setdefault((tuple(held.aspects), held.why), {})[named.key] = named.reads
+    kinds = reader_names(report_input)
+    names = {**kinds.get("measure", {}), **kinds.get("judged", {}), TRIAL_PASS_NAME: PASS_RATE_NAME}
+    contrasts = [*report_input.contrasts, *report_input.exploratory] if alike else []
+    return SetOutToLearn(
+        asked=cite_if("meta.question", report_input) or cite_if("meta.behavior", report_input),
+        compared={one.measure: names.get(one.measure, one.measure) for one in contrasts},
+        not_compared=[
+            NotComparedRow(names=names, aspects=list(aspects), why=why) for (aspects, why), names in alike.items()
+        ],
+    )
 
 
 def _late_name(late: LateCriterion) -> str:
@@ -662,7 +855,7 @@ def _measure_row(
     if isinstance(table, Measure):
         unit, higher, axis, grade = table.unit, table.higher_is_better, table.merit_axis, table.grade
     else:
-        unit, higher, axis, grade = None, None, None, table.scale
+        unit, higher, axis, grade = None, table.higher_is_better, None, table.scale
     return MeasureRow(
         key=key,
         source=source,
@@ -707,12 +900,15 @@ def campaign_overview(
     """
     reaches = report_caveats(report_input)
     late = report_input.caveats.late_criteria
+    control = next((arm.id for arm in report_input.arms if arm.role == "control"), None)
     arms = [
         ArmRow(
             arm=cite(f"arm:{arm.id}", report_input),
             role=arm.role,
             short_name=arm.short_name,
             served_model=arm.served_model,
+            what_it_is=arm_is_said(report_input, arm, values=False),
+            texts=_setting_texts(report_input, arm.id),
             settings=_figures((f"settings.{arm.id}.{name}" for name in arm.settings), report_input),
             scoreboard=(
                 _figures((f"scoreboard.{arm.id}.{count}" for count in _SCOREBOARD), report_input)
@@ -740,6 +936,22 @@ def campaign_overview(
             cases=cite_if(f"aspects.{aspect.id}.cases", report_input),
             repeats=cite_if(f"aspects.{aspect.id}.repeats", report_input),
             depth=_depths(report_input, aspect),
+            cost_gap=_figures(
+                (
+                    f"aspects.{aspect.id}.cost_source.{arm}.{field}"
+                    for arm in report_input.cost_sources.get(aspect.id, {})
+                    for field in (
+                        *(f"{source}.gap_share" for source in COST_SOURCE_NAMES),
+                        *(["external.times_without"] if set_rate_said(report_input, aspect.id, arm) else []),
+                    )
+                ),
+                report_input,
+            ),
+            cost_at_set_rate={
+                arm: said
+                for arm in report_input.cost_sources.get(aspect.id, {})
+                if arm != control and (said := set_rate_said(report_input, aspect.id, arm)) is not None
+            },
             holds=_aspect_holds(report_input, aspect),
             same_cases=[
                 cite(f"overlap.{aspect.id}.{other.id}.same", report_input)
@@ -776,6 +988,7 @@ def campaign_overview(
             criterion=criterion.criterion,
             name=criterion.name,
             set_at=cite(f"late_criteria.{_late_name(criterion)}.set_at", report_input),
+            aspects=list(criterion.aspects),
         )
         for criterion in late
     ]
@@ -799,6 +1012,7 @@ def campaign_overview(
     return CampaignOverview(
         snapshot=snapshot_id,
         meta=_figures((f"meta.{field}" for field in _META_FIELDS), report_input),
+        set_out_to_learn=_set_out_to_learn(report_input),
         n_candidates=cite("n_candidates", report_input),
         cases=cite_if("cases", report_input),
         repeats=cite_if("repeats", report_input),
@@ -1046,15 +1260,31 @@ def readings_list(
 
 
 class ContrastRow(_Fact):
-    """One corrected contrast of an arm against the control."""
+    """One contrast of an arm against the control: corrected, or exploratory; in a campaign with none, against another
+    arm, and untested."""
 
+    standing: Literal["corrected", "exploratory", "descriptive"] = Field(
+        description="corrected: one the question is decided on. exploratory: every other measure on the aspect, a lead. "
+        "descriptive: a measure with no better direction (how often the arm called a tool), which can explain a result "
+        "and is never one."
+    )
     arm: CitedFigure = Field(description="The arm contrasted.")
+    against: CitedFigure | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="In a campaign with no control, the arm it is compared with, and no test ran: a lead, never a finding.",
+    )
     measure: str = Field(description="The measure or judged dimension, by key.")
     aspect: str | None = Field(description="The aspect it is read on, where it names one.")
     confounds: list[str] = Field(description="Its confounds, by caveat id (caveats_list says what each touches).")
     figures: list[CitedFigure] = Field(
-        description="Its delta, interval, verdict, adjusted p, level, materiality, why, and where the input states them, "
-        "the cases its test read, whether it paired them and the arms' correlation across them."
+        description="Its delta, interval, verdict (what the delta comes to by its luck: `likely worse`), adjusted p, "
+        "luck (how often two identical arms would differ this much; its key takes `|said` and `|tag`), range (how big "
+        "the delta could be by the same reading), level, "
+        "materiality, why, and where the input states them, "
+        "the cases its test read, whether it paired them and the arms' correlation across them; and, where an arm was "
+        "run twice, how far its two copies read apart on the measure (aa_delta, and aa_luck where known): what a delta "
+        "of that size is worth here."
     )
 
 
@@ -1069,7 +1299,10 @@ class FamilyRow(_Fact):
 class ContrastListing(_Fact):
     """A page of the contrasts, and every contrast family."""
 
-    contrasts: list[ContrastRow] = Field(description="The page's contrasts, in the input's order.")
+    contrasts: list[ContrastRow] = Field(
+        description="The page's contrasts: every corrected one, then the exploratory ones, then the descriptive, aspect by aspect, the least "
+        "likely by luck first."
+    )
     families: list[FamilyRow] = Field(description="The contrast families, on the filtered aspect where one is.")
     #: What its total counts, one and many: its page says how much of the whole it holds in it.
     page_unit: ClassVar[tuple[str, str]] = ("contrast", "contrasts")
@@ -1101,7 +1334,7 @@ def contrasts_list(
     limit: int = CONTRASTS_LIMIT,
     offset: int = 0,
 ) -> ContrastListing:
-    """A page of the corrected contrasts, each by its figure keys, and the contrast families correcting them.
+    """A page of the contrasts, corrected, exploratory then descriptive, each by its figure keys, and their families.
 
     :param report_input: The snapshot's frozen report input.
     :param arm_filter: Only this arm's contrasts.
@@ -1112,7 +1345,13 @@ def contrasts_list(
     :return: The page.
     :raises RefusedInput: A filter names an arm, measure or aspect the snapshot does not hold.
     """
-    contrasts = report_input.contrasts
+    corrected = len(report_input.contrasts)
+    contrasts = report_input.every_contrast
+    described = corrected + len(report_input.exploratory)
+    standing: dict[int, Literal["corrected", "exploratory", "descriptive"]] = {
+        id(contrast): "corrected" if place < corrected else "exploratory" if place < described else "descriptive"
+        for place, contrast in enumerate(contrasts)
+    }
     _known(arm_filter, _arm_ids(report_input), "arm_filter")
     measures = [*report_input.measures, *report_input.judged, *(c.measure for c in contrasts)]
     _known(measure_filter, measures, "measure_filter")
@@ -1126,10 +1365,12 @@ def contrasts_list(
         and aspect_filter in (None, contrast.aspect)
     ]
     page, next_offset = _page(kept, limit, offset)
-    caveats = report_caveats(report_input)
+    caveats, uncontrolled = report_caveats(report_input), _control(report_input) is None
     rows = [
         ContrastRow(
+            standing=standing[id(contrast)],
             arm=cite(f"arm:{contrast.arm}", report_input),
+            against=cite(f"arm:{contrast.control}", report_input) if uncontrolled and contrast.control else None,
             measure=contrast.measure,
             aspect=contrast.aspect,
             confounds=[confound_caveat_id(caveats, dimension) for dimension in contrast.confounds],
@@ -1164,6 +1405,19 @@ class FigureRow(_Fact):
     derived: list[CitedFigure] = Field(
         description="The interval code derived for an overall figure that states none and is the plain mean of its "
         "target-matrix cells (overall_interval.<measure>.<arm>.*), each marked derived; empty where none is."
+    )
+    # Left out where empty: only the arm's production cost is made of anything.
+    cost_sources: list[CitedFigure] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="On the arm's production cost, what it is made of (`aspects.<aspect>.cost_source.<arm>.<source>`): "
+        "each source's dollars, its change from the control's with how often luck alone would give it, its share of the "
+        "gap, and any replies with a call nobody priced.",
+    )
+    set_rate: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="On the arm's production cost, which part of it is priced at a rate the team set, not billed.",
     )
 
 
@@ -1296,6 +1550,21 @@ def _derived_overall(report_input: ReportInput, measure_key: str, arm: str) -> l
     return [cite(f"overall_interval.{measure_key}.{arm}.{field}", report_input) for field in _DERIVED_OVERALL]
 
 
+def _made_of(report_input: ReportInput, measure_key: str, aspect: str | None, arm: str) -> list[CitedFigure]:
+    """What an arm's production cost on one aspect (None: the lead) is made of; none for any other measure."""
+    on = aspect if aspect is not None else lead_aspect(report_input)
+    if measure_key != FLOOR_COST_MEASURE or on is None:
+        return []
+    return _figures(cost_source_keys(report_input, on, arm), report_input)
+
+
+def _set_rate(report_input: ReportInput, measure_key: str, aspect: str | None, arm: str) -> str | None:
+    """What of an arm's production cost on one aspect (None: the lead) is priced at a rate the team set; None for any
+    other measure."""
+    on = aspect if aspect is not None else lead_aspect(report_input)
+    return set_rate_said(report_input, on, arm) if measure_key == FLOOR_COST_MEASURE and on is not None else None
+
+
 def _slices_held(report_input: ReportInput, by: MeasureBy) -> bool:
     """Whether the input holds any slice of the kind a read is by (every input holds arms)."""
     held: dict[MeasureBy, bool] = {
@@ -1402,6 +1671,8 @@ def measure_read(
                 report_input,
             ),
             derived=_derived_overall(report_input, measure_key, arm) if interval_asked and aspect in overall else [],
+            cost_sources=_made_of(report_input, measure_key, aspect, arm) if by == "arm" else [],
+            set_rate=_set_rate(report_input, measure_key, aspect, arm) if by == "arm" else None,
         )
         for arm, aspect, slice_id, prefix, _stem in page
     ]
@@ -1668,20 +1939,25 @@ def _distinct(values: Iterable[str | None]) -> list[str]:
 
 
 def _late_touch(report_input: ReportInput, late: LateCriterion) -> _Touch:
-    """What a late criterion touches (the asked aspects, the control, the margined aspects, its floor's or bar's reads,
-    or the measure it names), and when it was set."""
+    """What a late criterion touches (the aspects it is late on, else the asked ones, the control, the margined aspects,
+    its floor's or bar's reads, or the measure it names), and when it was set."""
     criterion, name = late.criterion, late.name
     # Named by what it applies to, never by its key alone: two aspects' floors would otherwise read alike.
     on = " in ".join(part for part in reversed(late_subject(report_input, late)) if part) or name
-    said = f"the {criterion.replace('_', ' ')}{' on ' + on if on else ''} was set after the results"
+    some = late_on(report_input, late)
+    apart = f" on {' and '.join(some)} only" if some else ""
+    said = f"the {criterion.replace('_', ' ')}{' on ' + on if on else ''} was set after the results{apart}"
     keys = [f"late_criteria.{_late_name(late)}.set_at"]
     if criterion == "aspect":
-        return _Touch(aspects=[a.id for a in report_input.aspects if a.asked], says=said, keys=keys)
+        return _Touch(aspects=late.aspects or [a.id for a in report_input.aspects if a.asked], says=said, keys=keys)
     if criterion == "control":
-        return _Touch(arms=_distinct([_control(report_input)]), says=said, keys=keys)
+        return _Touch(arms=_distinct([_control(report_input)]), aspects=list(late.aspects), says=said, keys=keys)
     if criterion == "margin":
         margined = [
-            a.id for a in report_input.aspects if a.margin is not None or any(r.margin is not None for r in a.readings)
+            a.id
+            for a in report_input.aspects
+            if (a.margin is not None or any(r.margin is not None for r in a.readings))
+            and (not late.aspects or a.id in late.aspects)
         ]
         return _Touch(aspects=margined, says=said, keys=keys)
     if criterion == "floor":
@@ -1699,7 +1975,12 @@ def _late_touch(report_input: ReportInput, late: LateCriterion) -> _Touch:
             keys=keys,
         )
     named = next((c for c in report_input.criteria if c.id == name), None)
-    return _Touch(measures=_distinct([named.measure if named is not None else name]), says=said, keys=keys)
+    return _Touch(
+        aspects=list(late.aspects),
+        measures=_distinct([named.measure if named is not None else name]),
+        says=said,
+        keys=keys,
+    )
 
 
 def _confound_touch(report_input: ReportInput, dimension: str, says: str | None) -> _Touch:

@@ -17,6 +17,7 @@ from threetears.evals.analysis.costs import (
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.report.cost_unit import REPLIES, CostBasis, MoneyRuler, money_ruler, per_count, per_noun
 from threetears.evals.analysis.report.keys.figure import (
+    MULTIPLE_UNIT,
     DIRECTION_WORDS,
     Figure,
     Scale,
@@ -24,7 +25,9 @@ from threetears.evals.analysis.report.keys.figure import (
     _count,
     _listed,
 )
-from threetears.evals.analysis.report.keys.names import _measure_reader_name, reader_name
+from threetears.evals.analysis.report.keys.luck import contrast_said, printed_change, reading_said
+from threetears.evals.analysis.report.keys.multiples import cost_multiple
+from threetears.evals.analysis.report.keys.names import _measure_reader_name, arms_shown, reader_name
 from threetears.evals.analysis.report.keys.vocabulary import (
     _LedgerAs,
     _arm,
@@ -51,7 +54,8 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _unstated,
 )
 from threetears.evals.analysis.report.number_forms.kinds import Role
-from threetears.evals.analysis.report.words import given_name
+from threetears.evals.analysis.report.setting_words import arm_setting_said
+from threetears.evals.analysis.report.words import given_name, written_reason
 from threetears.evals.analysis.report_input import (
     Arm,
     Aspect,
@@ -109,6 +113,15 @@ def _the_page_s_cost(*statistics: str) -> _LedgerAs:
         return (*measure, "money")
 
     return held
+
+
+def _the_page_s_cost_change(
+    report_input: ReportInput, _values: tuple[str, ...], figure: Figure
+) -> tuple[str, str, Role] | None:
+    """Two arms' costs apart per 1,000 is the change the page's tables print on its cost (:func:`cost_measure`); a
+    month's total and a multiple are no table's change."""
+    measure = cost_measure(report_input)
+    return (*measure, "change") if measure is not None and figure.statistic == "per_1k" else None
 
 
 #: An arm's cost per reply, on its scoreboard: the page's cost.
@@ -264,7 +277,8 @@ _READING_STATISTICS = (
 )
 
 
-def _reading_figure(reading: Reading, statistic: str, path: str) -> Figure:
+def _reading_figure(report_input: ReportInput, aspect: Aspect, arm_id: str, statistic: str, path: str) -> Figure:
+    reading = _reading(aspect, arm_id)
     if statistic == "change":
         return _number(path, reading.change, "the change", "points", change=True)
     if statistic == "interval":
@@ -280,7 +294,9 @@ def _reading_figure(reading: Reading, statistic: str, path: str) -> Figure:
         stated = INTERVAL_LEVEL if reading.within_interval is not None else None
         return _level(path, stated, "the interval's level")
     if statistic == "verdict":
-        return _text(path, reading.reading, "the reading")
+        return _text(path, reading_said(report_input, aspect.id, reading), "the reading")
+    if statistic == "why":
+        return _text(path, _reason(report_input, reading.why), "the reading's why")
     return _text(path, getattr(reading, statistic), f"the reading's {statistic}")
 
 
@@ -290,12 +306,12 @@ def _reading_arms(aspect: Aspect | None) -> list[str]:
 
 def _asked_reading(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
     arm_id, statistic = values
-    return _reading_figure(_reading(_asked_or_refuse(report_input, path), arm_id), statistic, path)
+    return _reading_figure(report_input, _asked_or_refuse(report_input, path), arm_id, statistic, path)
 
 
 def _named_reading(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
     aspect_id, arm_id, statistic = values
-    return _reading_figure(_reading(aspect_of(report_input, aspect_id), arm_id), statistic, path)
+    return _reading_figure(report_input, aspect_of(report_input, aspect_id), arm_id, statistic, path)
 
 
 _CONTRAST_STATISTICS = (
@@ -305,6 +321,10 @@ _CONTRAST_STATISTICS = (
     "high",
     "verdict",
     "p_adjusted",
+    "luck",
+    "range",
+    "range_low",
+    "range_high",
     "level",
     "materiality",
     "reason",
@@ -312,6 +332,9 @@ _CONTRAST_STATISTICS = (
     "control_n_cases",
     "paired",
     "pairing_r",
+    "aa_delta",
+    "aa_luck",
+    "multiple",
 )
 
 
@@ -319,19 +342,49 @@ def _contrasted(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
     return list(dict.fromkeys(c.measure for c in report_input.contrasts if c.arm == prior[0]))
 
 
+def _reason(report_input: ReportInput, reason: str | None) -> str | None:
+    """A stored reason as the page says it, its arms by the names the page prints."""
+    said = written_reason(reason)
+    return arms_shown(said, report_input) if said is not None else None
+
+
 def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: str, path: str) -> Figure:
     scale, unit = _contrast_scale(report_input, contrast.measure, contrast.kind)
     if statistic == "delta":
-        return _number(path, contrast.delta, "the delta", scale, unit=unit, change=True)
+        # The difference of the two figures the page prints for the arms, so no sentence states another.
+        return _number(path, printed_change(report_input, contrast), "the delta", scale, unit=unit, change=True)
     if statistic == "interval":
         return _interval(path, contrast.interval, "the interval", scale, unit=unit, change=True)
     if statistic in ("low", "high"):
         end = _end(path, contrast.interval, statistic, "the interval")
         return _number(path, end, f"the interval's {statistic} end", scale, unit=unit, change=True)
     if statistic == "verdict":
-        return _text(path, contrast.verdict, "the verdict")
+        return _text(path, contrast_said(report_input, contrast), "the verdict")
     if statistic == "p_adjusted":
         return _number(path, contrast.p_adjusted, "the adjusted p", "plain")
+    if statistic == "luck":
+        return replace(_number(path, contrast.luck, "how often luck alone would give the delta", "share"), luck=True)
+    if statistic in ("aa_delta", "aa_luck"):
+        # Another arm's figures beside this contrast: the control (or the arm) run twice, read on the same measure.
+        apart = "how far identical arms read apart on the measure"
+        if contrast.aa is None:
+            raise _unstated(path, f"names {apart}, and no arm behind the contrast was set up twice")
+        if statistic == "aa_delta":
+            return _number(path, contrast.aa.delta, apart, scale, unit=unit, change=True)
+        return replace(_number(path, contrast.aa.luck, "how often luck alone would give that", "share"), luck=True)
+    if statistic == "range":
+        return _interval(path, contrast.luck_range, "how big the delta could be", scale, unit=unit, change=True)
+    if statistic in ("range_low", "range_high"):
+        end = _end(path, contrast.luck_range, statistic.removeprefix("range_"), "the likely range")
+        return _number(
+            path, end, f"the likely range's {statistic.removeprefix('range_')} end", scale, unit=unit, change=True
+        )
+    if statistic == "multiple":
+        # The arm's cost over the control's, which only money spent has (keys/multiples.py).
+        multiple = cost_multiple(report_input, contrast)
+        if multiple is None:
+            raise _unstated(path, "names a cost as a multiple of the control's, and the two are no money both spent")
+        return Figure(path=path, kind="number", value=multiple, scale="plain", unit=MULTIPLE_UNIT)
     if statistic == "level":
         return _text(path, contrast.level, "the interval's level")
     if statistic in ("n_cases", "control_n_cases"):
@@ -345,7 +398,15 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
         return _text(path, paired, "whether the contrast's test paired the arms")
     if statistic == "pairing_r":
         return _number(path, contrast.pairing_r, "the arms' correlation across the paired cases", "plain")
+    if statistic == "reason":
+        return _text(path, _reason(report_input, contrast.reason), "the contrast's reason")
     return _text(path, getattr(contrast, statistic), f"the contrast's {statistic}")
+
+
+def _every_contrast(report_input: ReportInput) -> list[Contrast]:
+    """The corrected contrasts, then the exploratory and the descriptive ones: a key naming its aspect reads either, and a key naming none
+    reads a corrected one, so what the question is decided on keeps the short form."""
+    return report_input.every_contrast
 
 
 def _contrast(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
@@ -362,19 +423,52 @@ def _contrast(report_input: ReportInput, values: tuple[str, ...], path: str) -> 
 
 
 def _aspect_contrast_arms(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
-    return list(dict.fromkeys(c.arm for c in report_input.contrasts if c.aspect == prior[0]))
+    if _in_pairs(report_input):
+        return []
+    return list(dict.fromkeys(c.arm for c in _every_contrast(report_input) if c.aspect == prior[0]))
 
 
 def _aspect_contrasted(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
     aspect_id, arm_id = prior
-    return list(dict.fromkeys(c.measure for c in report_input.contrasts if c.aspect == aspect_id and c.arm == arm_id))
+    held = _every_contrast(report_input)
+    return list(dict.fromkeys(c.measure for c in held if c.aspect == aspect_id and c.arm == arm_id))
 
 
 def _aspect_contrast(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
     aspect_id, arm_id, measure, statistic = values
-    held = [c for c in report_input.contrasts if (c.aspect, c.arm, c.measure) == (aspect_id, arm_id, measure)]
+    held = [c for c in _every_contrast(report_input) if (c.aspect, c.arm, c.measure) == (aspect_id, arm_id, measure)]
     if len(held) > 1:
         raise _refuse(path, f"names {arm_id}'s contrast on {measure}, which aspect {aspect_id} holds {len(held)} times")
+    return _contrast_figure(report_input, held[0], statistic, path)
+
+
+def _in_pairs(report_input: ReportInput) -> bool:
+    """Whether the input compares its arms in pairs, no one of them the arm the rest are read against: an arm and a
+    measure then name several contrasts, and a key names both arms (:func:`_pair_contrast`)."""
+    return report_input.base_arm is None and any(c.control is not None for c in _every_contrast(report_input))
+
+
+def _pair_arms(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
+    if not _in_pairs(report_input):
+        return []
+    return list(dict.fromkeys(c.arm for c in _every_contrast(report_input) if c.aspect == prior[0]))
+
+
+def _pair_others(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
+    held = _every_contrast(report_input)
+    return list(dict.fromkeys(c.control for c in held if (c.aspect, c.arm) == prior and c.control is not None))
+
+
+def _pair_contrasted(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
+    held = _every_contrast(report_input)
+    return list(dict.fromkeys(c.measure for c in held if (c.aspect, c.arm, c.control) == prior))
+
+
+def _pair_contrast(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
+    *place, statistic = values
+    held = [c for c in _every_contrast(report_input) if [c.aspect, c.arm, c.control, c.measure] == place]
+    if len(held) > 1:
+        raise _refuse(path, f"names a contrast the aspect holds {len(held)} times")
     return _contrast_figure(report_input, held[0], statistic, path)
 
 
@@ -856,6 +950,17 @@ def _late_criterion_set_at(report_input: ReportInput, values: tuple[str, ...], p
     return _text(path, when[0], f"when {named} was set")
 
 
+def _not_compared_measures(report_input: ReportInput, _: tuple[str, ...]) -> list[str]:
+    return [held.measure for held in report_input.caveats.not_compared]
+
+
+def _not_compared(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
+    """A measure recorded and not compared, by its reader name."""
+    (measure,) = values
+    held = next(one for one in report_input.caveats.not_compared if one.measure == measure)
+    return _text(path, held.name, "a measure recorded and not compared")
+
+
 def _setting_arms(report_input: ReportInput, _: tuple[str, ...]) -> list[str]:
     return [arm.id for arm in report_input.arms if arm.settings]
 
@@ -865,13 +970,16 @@ def _setting_names(report_input: ReportInput, prior: tuple[str, ...]) -> list[st
 
 
 def _setting(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
-    """One of an arm's settings as the input holds it: a number where it holds a number, else its text."""
+    """One of an arm's settings: a number where the input holds a number, else its words
+    (:func:`~threetears.evals.analysis.report.setting_words.setting_said`), so one the arm did not set never reads as one
+    it runs without."""
     arm_id, name = values
-    value = _arm(report_input, arm_id).settings[name]
+    arm = _arm(report_input, arm_id)
+    value = arm.settings[name]
     # The lever by its stored reader name, as every page names it, never its id.
     what = f"the arm's {lever_reader_name(name, report_input.lever_names)} setting"
     if isinstance(value, str) or value is None:
-        return _text(path, value, what)
+        return _text(path, arm_setting_said(report_input, arm, name), what)
     return _number(path, value, what, "plain")
 
 

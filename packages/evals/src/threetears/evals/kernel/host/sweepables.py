@@ -426,6 +426,12 @@ class Sweepable:
     (:attr:`~threetears.evals.kernel.declaration.SweptAxis.reader_name`), filled from here when its author gives none.
     """
 
+    unset_means: str | None = None
+    """What applies where a run leaves this input unset, in the few words a page puts in a parenthesis: ``the subject's
+    own directives``, printed ``not changed (the subject's own directives)``. None reads ``not changed (its own)``. An unset
+    input is never an absent one, and only the host knows what stayed in place. Presentation, like :attr:`reader_name`.
+    """
+
     member_reader_name: Callable[[str], str] | None = field(default=None, hash=False)
     """What a reader calls one member of this open family, by the member's lever name: :attr:`reader_name` for each
     member, since a family's members cannot be listed at registration.
@@ -935,6 +941,11 @@ class SweepableRegistry(HostAttributed):
                 f"{declared.name} declares a blank reader_name — a page would print nothing for it; give it the words "
                 "a reader calls it"
             )
+        if declared.unset_means is not None and not declared.unset_means.strip():
+            defects.append(
+                f"{declared.name} declares a blank unset_means — a page would print an empty parenthesis for it; say "
+                "what applies where a run leaves it unset, or leave it out"
+            )
         if declared.open_family is not None:
             if declared.member_reader_name is None:
                 defects.append(
@@ -1158,6 +1169,17 @@ class SweepableRegistry(HostAttributed):
                 )
             return given
         return None
+
+    def unset_means_of(self, name: str) -> str | None:
+        """What applies where a run leaves the lever ``name`` unset, as this host declares it
+        (:attr:`~Sweepable.unset_means`); None where it declares nothing, as for a family's member, which a launch
+        leaves unset by not naming it.
+
+        :param name: A lever's name, as a variant's levers key it.
+        :return: The words, or None.
+        """
+        declared = self._by_name.get(name)
+        return declared.unset_means if declared is not None else None
 
     def refuse_as_axis(self, name: str) -> str | None:
         """Why a campaign may not declare it swept ``name``, or None when it may.

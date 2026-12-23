@@ -300,6 +300,10 @@ OBSERVED_MECHANISM_PREFIX = "observed:"
 #: it, it is named there as a confound of its own with its own reason, which a bare name would overwrite.
 UNVERIFIED_FOLD_PREFIX = "unverified_fold:"
 
+#: The longest text of one level a bundle keeps whole (:attr:`LeverFacts.texts`): a standing prompt fits, and a corpus
+#: pasted into a setting does not weigh down every read of the bundle.
+LEVEL_TEXT_CHARS: Final[int] = 40_000
+
 #: The prefix a served-model confound's dimension carries — the role whose served model it names follows it.
 #: Prefixed for the reason the two above are: it shares ``confound_catalog`` with lever names, and a host
 #: may name a lever anything.
@@ -1024,8 +1028,8 @@ class JudgedArm(EvalDocumentModel):
         description=(
             "On a claim reading: cells where the web check skipped a claim the judge doubted past its budget. Each "
             "claim skipped reads unverifiable, never false, so a cell's truth readings count fewer claims checked than "
-            "its suspicion asked. A claim only a criterion's opt-in to uncited claims nominated is not counted here: "
-            "skipping it past the budget is the opt-in's designed reach, read in the undetermined_skipped reading."
+            "its suspicion asked. A claim only a criterion's opt-in nominated is counted where the cost cap or the "
+            "deadline cut it, not where it was past the budget."
         ),
     )
     n_web_unstored: int = Field(
@@ -1587,6 +1591,22 @@ class RunSummary(EvalDocumentModel):
             "bundle was assembled before the field existed."
         ),
     )
+    # Left out of the document when unset, so a bundle of runs that all finished reads as it did.
+    n_planned: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "On an aspect a run of which did not finish: how many results this run was launched to produce. None where "
+            "every run finished, or the run's record does not say."
+        ),
+    )
+    n_missing: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description="Beside `n_planned`: how many of those left no usable measurement, for any cause.",
+    )
 
 
 class DeclaredLevelCoverage(EvalDocumentModel):
@@ -2109,6 +2129,25 @@ class FamilyComparison(EvalDocumentModel):
             "is None, and in a bundle before shape 58."
         ),
     )
+    # The two below are left out of the document while unset, so a comparison assembled before them reads as it did.
+    paired_values: tuple[list[float], list[float]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The same per-case values, aligned case by case, on a paired comparison where `case_values` holds none (the "
+            "reading declares no range, so no bounded test read them): what a report's luck figure is read from. None "
+            "where `case_values` holds them, where the arms share too few cases to pair, and where not recorded."
+        ),
+    )
+    case_observations: tuple[list[int], list[int]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "How many observations of this reading each case's value is the mean of, the control's and the contrast's, "
+            "aligned with the values: fewer than the case's trials where only some carried the reading. None where not "
+            "recorded."
+        ),
+    )
     hedges_g: float | None = Field(
         default=None,
         description=(
@@ -2314,6 +2353,13 @@ class FamilyComparison(EvalDocumentModel):
         ),
     )
 
+    @property
+    def sample(self) -> tuple[list[float], list[float]] | None:
+        """The paired per-case values, wherever this comparison holds them; None where unpaired or not held."""
+        if self.paired_values is not None:
+            return self.paired_values
+        return self.case_values if self.test == "paired" else None
+
 
 class ComparisonFamily(EvalDocumentModel):
     """Every comparison the aspect's question could draw a verdict from, corrected as one family.
@@ -2483,6 +2529,13 @@ class FloorContrast(EvalDocumentModel):
             "is its passed over its trials. Carried with `case_trials`, None without them."
         ),
     )
+    # Left out of the document while unset, so a contrast assembled before it reads as it did.
+    case_observations: tuple[list[int], list[int]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How many observations each value in `case_values` is the mean of, aligned with it. None where not "
+        "recorded.",
+    )
 
     @model_validator(mode="after")
     def _trials_line_up(self) -> FloorContrast:
@@ -2504,6 +2557,49 @@ class FloorContrast(EvalDocumentModel):
         ):
             raise ValueError("case_passed must line up with case_trials, each case passing at most its trials")
         return self
+
+
+class DescriptiveContrast(EvalDocumentModel):
+    """One arm against the control under one rig on a measure with no better end, held case by case and never tested.
+
+    How often an arm calls a tool is neither good nor bad, so it is in no family and can win or lose nothing; it can
+    still be what explains a difference that was tested. So the figures are held here for a reader, apart from every
+    family: no verdict, correction, gate, floor or call reads them.
+    """
+
+    name: str = Field(min_length=1, description="The measure's key.")
+    control: ComparedCell = Field(description="The control arm's cell under this rig.")
+    contrast: ComparedCell = Field(description="The other arm's cell under the same rig.")
+    test: Literal["paired", "unpaired"] = Field(
+        description="How the two samples line up: `paired` over the cases both cells ran when they share at least two."
+    )
+    case_values: tuple[list[float], list[float]] = Field(
+        description="The control's and the arm's per-case values, in the measure's own units, aligned when paired."
+    )
+    case_observations: tuple[list[int], list[int]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How many observations each value is the mean of, aligned with `case_values`. None where not "
+        "recorded.",
+    )
+
+
+class ArmCases(EvalDocumentModel):
+    """One arm's figures under one rig case by case, on an aspect no control resolved for: held, never tested.
+
+    With no control no family compares the arms, though they ran the same cases. What a reader is told of two arms is
+    read from these; no verdict, correction, gate, floor or call reads them.
+    """
+
+    variant_key: str = Field(min_length=1, description="The arm.")
+    apparatus_class_id: str = Field(min_length=1, description="The rig its results were measured under.")
+    cases: list[str] = Field(
+        description="The cases it ran, by id, in order: what each list of `values` is aligned with."
+    )
+    values: dict[Literal["trial", "measure", "judged"], dict[str, list[tuple[float, int] | None]]] = Field(
+        description="By kind of reading, then its key: for each case, its value and how many observations that is the mean "
+        "of, or None where the case holds none."
+    )
 
 
 class MultipleComparisons(EvalDocumentModel):
@@ -2535,6 +2631,26 @@ class MultipleComparisons(EvalDocumentModel):
             "reading the question's family would have held, each contrast against the control, corrected by Holm's "
             "method as a family of its own at the same alpha. Reported as exploratory, a lead and never a decision: "
             "no verdict, gate or call reads it. None where none are declared."
+        ),
+    )
+    # Left out of the document while empty, so a bundle whose measures all have a better end reads as it did.
+    descriptive: list[DescriptiveContrast] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Each arm against the control on each measure with no better end, held for a reader and read by no family, "
+            "verdict, gate or call. Empty where no measure is one, no control resolved, or the bundle was assembled "
+            "before they were compared."
+        ),
+    )
+    # Left out of the document while empty, so a bundle with a control reads as it did.
+    arm_cases: list[ArmCases] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Where no control resolved, each arm's figures case by case on every reading a comparison with one would "
+            "read, held for a reader and read by no family, verdict, gate or call. Empty where a control resolved, or "
+            "the bundle was assembled before they were held."
         ),
     )
 
@@ -3218,6 +3334,43 @@ class ArmPricing(EvalDocumentModel):
     )
 
 
+class CostSourceSpend(EvalDocumentModel):
+    """What one source of an arm's production cost spent, over the replies the arm's cost per reply reads."""
+
+    usd: float | None = Field(
+        description=(
+            "Its dollars per reply, over every one of those replies: one it made no call in counts nothing. None where "
+            "it made calls and no price was observed for any of them: not known, never zero."
+        )
+    )
+    unpriced: int = Field(
+        default=0,
+        ge=0,
+        description="Replies in which it made a call no price was observed for. Above 0, `usd` is at least this much.",
+    )
+
+
+class ArmCostSources(EvalDocumentModel):
+    """What an arm's production cost per reply is made of, so a page can say why one arm costs more than another.
+
+    The three parts are means over the same replies `ArmScoreboard.reply_cost_usd` is the mean over, so they sum to it.
+    """
+
+    replies: int = Field(ge=1, description="The replies the parts, and the cost per reply, are means over.")
+    candidate: CostSourceSpend = Field(description="The arm's own model calls (the judge under test's, for a judge).")
+    inner_agent: CostSourceSpend = Field(description="The calls of the models its tools ran.")
+    external: CostSourceSpend = Field(description="The metered tools it called, such as a web search.")
+    by_case: dict[str, tuple[float, float, float]] = Field(
+        description="Each case's dollars per reply by source, in the three's order, by case id: the independent draws a "
+        "contrast of a source is read on. A call nobody priced counts nothing here, as in the source's own figure."
+    )
+
+    @property
+    def total(self) -> float:
+        """The parts' sum: the arm's cost per reply."""
+        return math.fsum(part.usd or 0.0 for part in (self.candidate, self.inner_agent, self.external))
+
+
 class ArmScoreboard(EvalDocumentModel):
     """One arm's census: how many trials it ran, lost, could use, passed and failed, and what it cost."""
 
@@ -3270,6 +3423,15 @@ class ArmScoreboard(EvalDocumentModel):
             "no row of a production role was recorded."
         ),
     )
+    # Left out of the document while unset, so an arm assembled before the field existed reads as not held.
+    cost_sources: ArmCostSources | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "What `reply_cost_usd` is made of, by who spent it. None = not held: no reply was priced, or the bundle was "
+            "assembled before the split was read; never that a source spent nothing."
+        ),
+    )
 
     @field_validator("lost", "failed")
     @classmethod
@@ -3296,6 +3458,45 @@ class ArmScoreboard(EvalDocumentModel):
                 f"arm {self.variant_key}: {self.passed} passed + {sum(self.failed.values())} failed != {self.usable} usable"
             )
         return self
+
+    @model_validator(mode="after")
+    def _the_sources_make_the_cost(self) -> ArmScoreboard:
+        """Refuse a cost split that is not of the cost beside it.
+
+        :raises ValueError: The sources do not sum to the cost per reply, or there is no cost for them to sum to.
+        """
+        if self.cost_sources is None:
+            return self
+        total = self.cost_sources.total
+        if self.reply_cost_usd is None or not math.isclose(total, self.reply_cost_usd, rel_tol=1e-9, abs_tol=1e-15):
+            raise ValueError(
+                f"arm {self.variant_key}: cost sources sum to {total}, not {self.reply_cost_usd} per reply"
+            )
+        return self
+
+
+class LeverFacts(EvalDocumentModel):
+    """What a page needs to say what an arm was set to on one lever, beyond the level it is joined on."""
+
+    unset_means: str | None = Field(
+        default=None,
+        exclude_if=lambda words: words is None,
+        description="What applies where a run leaves the lever unset, as its host declares it "
+        "(`Sweepable.unset_means`): `the subject's own directives`. None = the host declares nothing.",
+    )
+    knob: str | None = Field(
+        default=None,
+        exclude_if=lambda lever: lever is None,
+        description="For a resolved surface, the fixed lever written into it (`Sweepable.resolves_into`): the two are one "
+        "change under two ids, so a page says it once. None = the lever is no knob's surface.",
+    )
+    texts: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda texts: not texts,
+        description="The whole text of each level the arms differ on whose display is cut short, by the level's content "
+        "hash: a string as it was set, anything else as its canonical JSON. One longer than `LEVEL_TEXT_CHARS` characters is "
+        "cut there and ends on `…`. A cut level absent here is not held whole.",
+    )
 
 
 class AnalysisContextBundle(EvalDocumentModel):
@@ -3417,6 +3618,8 @@ class AnalysisContextBundle(EvalDocumentModel):
     # in the variant index, the coverage or the declared design (`LEVEL_PRESENTATION_FIELDS`), nor a trial's
     # `case_label` (`_TRIAL_PRESENTATION_FIELDS`): a bundle naming nothing is this shape byte for byte, and naming or
     # renaming a measure, a lever, a level or a test case moves no fingerprint.
+    # Unmoved by what a page says of a level: `lever_facts` and `unreported_names` are additive and optional, top-level
+    # fields outside `_V2_FIELDS`, written only where they hold something.
     # Unmoved by the run apparatus and the unanswered calls: each run summary's `apparatus` and each arm's
     # `scoreboard[].unanswered` are written only when the run recorded one or a usage row counted them, so a bundle over
     # runs that recorded neither is this shape byte for byte and its fingerprint stays put. A run recording either moves
@@ -3425,6 +3628,8 @@ class AnalysisContextBundle(EvalDocumentModel):
     # Unmoved by pricing: each arm's `scoreboard[].pricing` (its price sources, providers and priced calls) is written
     # only when a production usage row was recorded, and is no part of the fingerprint whether written or not (owner
     # ruling, 2026-10-28), so a bundle over unchanged runs fingerprints as it did.
+    # Unmoved by cost sources: each arm's `scoreboard[].cost_sources` is additive and optional, a split of a cost the
+    # bundle already states, and no part of a version 2 pre-image (`_ADDED_SINCE_V2`).
     # Unmoved by case places: each trial's `case_place` (#1209) is additive and optional, read off the member runs'
     # frozen case lists, which the evidence already holds, and no part of a version 2 pre-image (`_ADDED_SINCE_V2`).
     # Nor is `case_lists_differ`, written only when those lists differ, a top-level field outside `_V2_FIELDS`.
@@ -3494,6 +3699,27 @@ class AnalysisContextBundle(EvalDocumentModel):
             "production check and a lever-effect row read, when a page is rendered. A lever absent here has no declaration at all "
             "and is printed as its id read as words. Presentation only: written only when a lever is named and no part "
             "of the bundle's fingerprint, so renaming a lever stales no analysis."
+        ),
+    )
+    lever_facts: dict[str, LeverFacts] = Field(
+        default_factory=dict,
+        exclude_if=lambda facts: not facts,
+        description=(
+            "What a page says of a lever's levels that their displays cannot, by lever id: what an unset level leaves in "
+            "place, the knob a resolved surface was written from, and each cut level's whole text. A lever absent here "
+            "has none of the three. Presentation only: the levels themselves are joined on their content hashes, so this "
+            "is written only where it holds something and is no part of the bundle's fingerprint. A bundle assembled "
+            "before the field holds none, and a page then says a cut level's text is not held."
+        ),
+    )
+    unreported_names: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda names: not names,
+        description=(
+            "What a reader calls each measure the results carry and the bundle does not compare "
+            "(`telemetry.measures.unreported_observations`), by its key, as its registry declares it; those measures are "
+            "in no catalogue. A measure absent here is named by its key in words. Presentation only, and no part of the "
+            "bundle's fingerprint."
         ),
     )
     template_id: str | None = Field(default=None, description="Referenced eval_template (the Behavior), or None.")
@@ -4482,9 +4708,10 @@ class AnalysisContextBundle(EvalDocumentModel):
 
 #: The bundle fields a version 2 fingerprint leaves out: what built the bundle, when its results
 #: were written, and how a page prints its aspect, its checks and its levers (the presentation fields of the aspect and
-#: the template, which the bundle carries under their own names, and ``lever_names``), not what it read.
+#: the template, which the bundle carries under their own names, ``lever_names``, ``lever_facts`` and
+#: ``unreported_names``), not what it read.
 _NOT_EVIDENCE: frozenset[str] = (
-    frozenset({"package_version", "first_result_at", "lever_names"})
+    frozenset({"package_version", "first_result_at", "lever_names", "lever_facts", "unreported_names"})
     | ASPECT_PRESENTATION_FIELDS
     | TEMPLATE_PRESENTATION_FIELDS
 )
@@ -4624,6 +4851,15 @@ _ADDED_SINCE_V2: Final[frozenset[str]] = frozenset(
     }
     # #1209: each trial's case's place in its runs' case lists (`trials[].case_place`), which only names a case.
     | {"case_place"}
+    # What each arm's cost per reply is made of (`scoreboard[].cost_sources`), which says where a cost comes from.
+    | {"cost_sources"}
+    # What a report's luck figure is read from (`FamilyComparison.paired_values`, `case_observations`), and the measures
+    # with no better end (`multiple_comparisons.descriptive`) or of arms with no control to compare them with
+    # (`multiple_comparisons.arm_cases`): held for a reader, and no statistic reads them.
+    | {"paired_values", "case_observations", "descriptive", "arm_cases"}
+    # How many results each run of an aspect with an unfinished one was launched to produce, and how many are missing
+    # (`run_summaries[]`), which a page says of what stopped.
+    | {"n_planned", "n_missing"}
 )
 
 
@@ -5052,10 +5288,14 @@ def host_declarations_digest(profile: HostProfile) -> str:
 
 
 __all__ = [
+    "LEVEL_TEXT_CHARS",
+    "LeverFacts",
     "ASPECT_BUNDLE_SHAPE",
     "AliasedFactors",
     "AnalysisContextBundle",
     "ArmMechanismReading",
+    "ArmCases",
+    "ArmCostSources",
     "ArmPricing",
     "ArmServedModel",
     "BundleInspection",
@@ -5070,6 +5310,7 @@ __all__ = [
     "DeclaredCellCoverage",
     "DeclaredCrossing",
     "DeclaredLevelCoverage",
+    "DescriptiveContrast",
     "DesignArm",
     "FINGERPRINT_PREFIX",
     "FLOOR_COST_MEASURE",
@@ -5088,6 +5329,7 @@ __all__ = [
     "JudgeIdentityLevel",
     "JudgedArm",
     "JudgedMeasure",
+    "CostSourceSpend",
     "LateCriterion",
     "LeverCoverageInput",
     "MeasureMovement",

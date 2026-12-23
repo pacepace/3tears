@@ -180,7 +180,8 @@ CLASS_OF_KIND: Final[Mapping[str, CaveatClass | None]] = MappingProxyType(
         "claims_unread": "B",  # the host's claim reader could not read some cells: its derived readings rest on fewer
         "claims_silent": "B",  # the candidate said nothing in some cells: the readings rest on the cells it spoke in,
         # and an arm silent on a different share of cells is withheld as a lopsided loss is
-        "claims_web_skipped": "B",  # some cells' web checks skipped doubted claims past their budget: unverifiable
+        "claims_web_skipped": "B",  # some cells' web checks left claims unchecked (the budget, the cost cap, the
+        # criterion's hold or the deadline): unverifiable
         "claims_web_unstored": "B",  # a re-grade had no stored web check for some claims: read unverifiable
         "claims_web_lost": "B",  # some cells' web steps failed, a cause apart from the budget: read unverifiable
         "claims_web_replayed": "B",  # some cells' web checks read a recording, never a live search
@@ -465,6 +466,28 @@ def late_subject(report_input: ReportInput, late: LateCriterion) -> tuple[str | 
     return None, None
 
 
+def late_on(report_input: ReportInput, late: LateCriterion) -> list[str]:
+    """The aspects a late criterion is late on, where it is late on some of them and not on others: what every surface
+    names beside it, since each aspect's results came at their own time and a criterion one of them saw first may have
+    been set before another's began.
+
+    :param report_input: The input the criterion is in.
+    :param late: The criterion.
+    :return: Those aspects, by id; empty where it is late on every aspect, or the input does not say.
+    """
+    every = {aspect.id for aspect in report_input.aspects}
+    return list(late.aspects) if set(late.aspects) < every else []
+
+
+def _late_readings(report_input: ReportInput, late: LateCriterion) -> list[str]:
+    """The readings a late criterion bears on, as a caveat names them: a floor's own, else the one it names (or the
+    pass rate) on each aspect it is late on (:func:`late_on`); empty where it bears on the whole report."""
+    aspect, measure = late_subject(report_input, late)
+    if late.criterion == "floor":
+        return [f"{aspect}/{measure}"] if aspect is not None and measure is not None else []
+    return [f"{on}/{measure or _PASSED}" for on in late_on(report_input, late)]
+
+
 def _touches_every_comparison(report_input: ReportInput, arms: set[str] | None) -> bool:
     """Whether a caveat on ``arms`` (None: on every arm) touches every comparison the report makes."""
     if arms is None:
@@ -536,9 +559,7 @@ def from_legacy(report_input: ReportInput) -> list[CaveatEntry]:
     for late in caveats.late_criteria:
         lates.setdefault(late_id(late), []).append(late)
     for caveat_id, held_lates in lates.items():
-        subjects = [late_subject(report_input, late) for late in held_lates]
-        readings = [f"{aspect}/{measure}" for aspect, measure in subjects if aspect is not None and measure is not None]
-        whole = len(readings) < len(subjects)
+        read = [_late_readings(report_input, late) for late in held_lates]
         immaterial = True if all(late_immaterial(report_input, late) for late in held_lates) else None
         add(
             _entry(
@@ -546,7 +567,8 @@ def from_legacy(report_input: ReportInput) -> list[CaveatEntry]:
                 caveat_id,
                 "late",
                 "report",
-                readings=[] if whole else list(dict.fromkeys(readings)),
+                # One part on the whole report puts the caveat on it.
+                readings=list(dict.fromkeys(reading for held in read for reading in held)) if all(read) else [],
                 immaterial=immaterial,
             )
         )
@@ -1554,8 +1576,8 @@ def _with_control(report_input: ReportInput, arms: Iterable[str]) -> tuple[str, 
 
 def _late_plan(report_input: ReportInput, caveat: CaveatEntry) -> Plan:
     """A criterion set after the results, confirmed on fresh cases: the design that settles what it reads, on every
-    surviving option: a declared gate's, guardrail's or bar's figures, else the readings of the aspect it is on, else
-    of every asked aspect."""
+    surviving option: a declared gate's, guardrail's or bar's figures, else the readings of the aspects it is on or
+    late on, else of every asked aspect."""
     late = next((held for held in report_input.caveats.late_criteria if late_id(held) == caveat.id), None)
     if late is None:
         return _NOTHING_TO_SETTLE
@@ -1564,8 +1586,8 @@ def _late_plan(report_input: ReportInput, caveat: CaveatEntry) -> Plan:
     if criteria:
         return _criteria_plan(report_input, criteria, survivors, fresh=True)
     aspect_id, _measure = late_subject(report_input, late)
-    on = aspect_id or late.aspect
-    aspects = [aspect for aspect in report_input.aspects if aspect.id == on] or asked_aspects(report_input)
+    on = {aspect_id or late.aspect} - {None} or set(late_on(report_input, late))
+    aspects = [aspect for aspect in report_input.aspects if aspect.id in on] or asked_aspects(report_input)
     return _readings_plan(aspects, survivors, fresh=True)
 
 

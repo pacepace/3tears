@@ -771,7 +771,7 @@ async def test_a_model_answers_the_blind_read_and_is_read_as_a_model_never_as_a_
     # It chose output A every time, whatever was in it: the slots are balanced, so that reads as no preference, said.
     assert (
         "preference of a model (scripted/reviewer), not a person: wordy over terse on 4 of 8, output A chosen on 8 "
-        "of 8, sign test p 1.00: cannot tell apart"
+        "of 8, sign test p 1.00: undecided"
     ) in lines
     # Its calls are spend: on the ledger under their own purpose, and on the print with what they cost.
     assert (

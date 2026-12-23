@@ -30,6 +30,7 @@ from threetears.evals.analysis.arms import arm_names, short_digest
 from threetears.evals.analysis.bundle.evidence import campaign_fingerprint
 from threetears.evals.analysis.bundle.schema import (
     AnalysisContextBundle,
+    LeverFacts,
     refuse_a_bundle_of_another_shape,
     unnamed_axes,
 )
@@ -495,6 +496,22 @@ class CampaignBundle(EvalDocumentModel):
         return dict(
             sorted({lever: name for bundle in self.aspects for lever, name in bundle.lever_names.items()}.items())
         )
+
+    @property
+    def lever_facts(self) -> dict[str, LeverFacts]:
+        """What a page says of each lever's levels, over every aspect's bundle
+        (:attr:`~threetears.evals.analysis.bundle.schema.AnalysisContextBundle.lever_facts`): one host declares what an
+        unset level means and which knob a surface was written from, so the aspects agree, and each adds the texts its
+        own runs held.
+
+        :return: Lever id to its facts, sorted by id.
+        """
+        held: dict[str, LeverFacts] = {}
+        for bundle in self.aspects:
+            for lever, facts in bundle.lever_facts.items():
+                known = held.get(lever, facts)
+                held[lever] = known.model_copy(update={"texts": {**facts.texts, **known.texts}})
+        return dict(sorted(held.items()))
 
     def label_of(self, variant_key: str) -> str:
         """What a reader calls the arm a variant key names: its arm's label, else the name its levels give it.

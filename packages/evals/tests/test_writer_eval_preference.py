@@ -57,10 +57,7 @@ def test_the_side_by_side_table_prints_both_shares_and_no_difference(rung5: Writ
     every = side.values()[0]
     # The two shares as printed sum to 100, and the interval is on the candidate's share, the scale the reader sees.
     assert (every["share"], every["control_share"], every["interval"]) == (62, 38, "26 to 93")
-    assert (
-        "| lead-first | every pair | cannot tell apart (void) | 62 | 38 | 26 to 93 |"
-        in rung5.pairwise_text().splitlines()
-    )
+    assert "| lead-first | every pair | undecided (void) | 62 | 38 | 26 to 93 |" in rung5.pairwise_text().splitlines()
     written = rung5.write(tmp_path / "report")
     for role in ("markdown", "html"):
         page = written[role].read_text(encoding="utf-8")
@@ -84,7 +81,7 @@ def test_the_scorecard_opens_on_the_preference_drawn_against_even(rung5: WriterR
     assert figure.title == "Share of the judge's preference against shipped"
     # Under the figure, one line: the candidate's share, the control's, the even point, the interval and the reading.
     assert isinstance(line, DisclosureBlock)
-    assert line.text == "lead-first 62% · shipped 38% (50% is even), 95% interval 26 to 93%; cannot tell apart (void)."
+    assert line.text == "lead-first 62% · shipped 38% (50% is even), 95% interval 26 to 93%; undecided (void)."
     html = rung5.write(tmp_path / "report")["html"].read_text(encoding="utf-8")
     assert "even (50%)" in html and "lead-first 62% · shipped 38% (50% is even)" in html
 

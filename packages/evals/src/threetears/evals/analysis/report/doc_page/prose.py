@@ -10,6 +10,8 @@ Each check reads prose as ``(field path, text)`` pairs, so it holds for whatever
   a caller allows.
 - :func:`unit_faults`: prose writing a unit right after a key that prints it, and money per reply under one cent keyed
   per reply on a page that states its costs per 1,000.
+- :func:`split_sentences`: prose as its sentences, by which a claim's heading is told from its body and a page-one part's
+  sentences are counted.
 - :func:`internal_ids` and :func:`typed_ids`: the ids that read as ids and differ from their reader names (an arm's
   id where it differs from the name the page prints for the arm, a hyphen or a digit marking it too), and where a text
   types one outside its keys and outside every name a reader is shown (:func:`reads_as_id` is the rule).
@@ -24,7 +26,7 @@ from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.quantities import MONEY, UNIT_NAMES
 from threetears.evals.analysis.report.cost_unit import per_count
 from threetears.evals.analysis.report.keys.figure import Figure, FigureKey, PERCENTILE_NAMES
-from threetears.evals.analysis.report.keys.names import page_arm_names, printed_arm_name, reader_names
+from threetears.evals.analysis.report.keys.names import internal_arm_ids, reader_names
 from threetears.evals.analysis.report.keys.reads import cost_basis
 from threetears.evals.analysis.report.keys.resolve import format_figure, keys_in, literal_numbers, resolve
 from threetears.evals.analysis.report.forms import PageForms
@@ -35,12 +37,46 @@ __all__ = [
     "internal_ids",
     "literal_faults",
     "reads_as_id",
+    "split_sentences",
     "typed_ids",
     "unit_faults",
 ]
 
 #: One fault: the field path it sits at and why it is refused.
 _Fault = tuple[str, str]
+
+
+# --- sentences -----------------------------------------------------------------------------------------------------
+
+#: What a stop ends without ending a sentence: an abbreviation prose writes mid-sentence, a title, a lone initial
+#: (``J. Smith``) or a dotted one (``U.S.``).
+_ABBREVIATED = re.compile(
+    r"(?:\b(?:vs|etc|cf|No|approx|Dr|Mr|Mrs|Ms|Prof|St)|\be\.g|\bi\.e|(?:^|[.!?]\s|\b[A-Z][\w.]*\s)[A-Z]|\b(?:[A-Za-z]\.)+[A-Za-z])\.$"
+)
+
+#: Where a sentence may end: a stop, then space, or a full-width or Indic stop, which takes none; and a line break. What
+#: follows is any character, since a sentence may open on an arm named by a number or in lower case
+#: (``qwen3.8-flash``); past a closing quote or bracket only a capital or a number opens one, since a stop inside
+#: brackets often abbreviates (``Few-shot (12 ex.) for the turn router``).
+_SENTENCE_END = re.compile(
+    r"(?<=[.!?…؟])(?:\s+(?=\S)|[\"'”’)\]]+\s+(?=[A-Z0-9“\"]))|(?<=[。！？।॥])[」』”’）]*\s*(?=\S)|\n+(?=\S)"
+)
+
+
+def split_sentences(text: str) -> tuple[str, str, int]:
+    """Prose as its first sentence and the rest.
+
+    :param text: The prose, its figure keys written out.
+    :return: The first sentence, everything after it (empty for none), and how many sentences there are.
+    """
+    said = text.strip()
+    ends = [end for end in _SENTENCE_END.finditer(said) if not _ABBREVIATED.search(said[: end.start()])]
+    if not ends:
+        return said, "", 1 if said else 0
+    first = ends[0]
+    gap = first.group(0)
+    closing = len(gap) - len(gap.lstrip("\"'”’)]」』）"))
+    return said[: first.start() + closing], said[first.end() :], len(ends) + 1
 
 
 # --- typed digits --------------------------------------------------------------------------------------------------
@@ -229,29 +265,6 @@ def reads_as_a_tag(identifier: str) -> bool:
     )
 
 
-#: A character that marks an arm's id as an id where the page prints the arm by another name: every id mark, and a
-#: hyphen or a digit. Prose joins words with a hyphen ("cost-per-reply"), so a hyphen alone marks nothing in an
-#: aspect's or a measure's id; an arm's id is the campaign's label for a run (``fanout-1``), and where the page prints
-#: the arm otherwise (``fanout 1``), that label is never a reader's word.
-_ARM_ID_MARKS = re.compile(r"[-\d_.:/=()\[\]\"]")
-
-
-def _internal_arm_ids(report_input: ReportInput) -> dict[str, str]:
-    """Each arm's id a reader is never shown: one that differs, case-folded, from the name the page prints for its arm
-    (:func:`~threetears.evals.analysis.report.figure_keys.page_arm_names`), its alias and its served model, and holds
-    an id mark, a hyphen or a digit. A model arm, whose id is its served model's name, is the reader's word; a lever
-    arm's id is not. The alias exempts nothing beyond the printed name it falls back to: an input built from a run
-    sets every arm's alias to its id."""
-    found: dict[str, str] = {}
-    page = page_arm_names(report_input)
-    for arm in report_input.arms:
-        printed = page[arm.id]
-        names = {name.casefold() for name in (printed, printed_arm_name(arm), arm.served_model) if name}
-        if arm.id.casefold() not in names and _ARM_ID_MARKS.search(arm.id):
-            found[arm.id] = printed
-    return found
-
-
 def internal_ids(report_input: ReportInput) -> dict[str, tuple[str, str]]:
     """Every id a reader is never shown: id, then its kind and the name a reader is shown for it.
 
@@ -271,7 +284,7 @@ def internal_ids(report_input: ReportInput) -> dict[str, tuple[str, str]]:
                 continue
             if reads_as_id(identifier):
                 found.setdefault(identifier, (kind, name))
-    for identifier, printed in _internal_arm_ids(report_input).items():
+    for identifier, printed in internal_arm_ids(report_input).items():
         found.setdefault(identifier, ("arm", printed))
     return found
 

@@ -1172,7 +1172,7 @@ only, since a family that wide cannot separate on a small held-out set.
 |---|---|
 | promote | The primary reads improved on 5 cases or more, no gated reading reads regressed, and every guardrail is held. |
 | keep | The primary reads regressed, a gated reading reads regressed (on too few cases too), or a guardrail is breached. |
-| undecided | Anything else: the evidence cannot tell the primary's arms apart, it improved on too few cases, it is untested, void or not read; or a guardrail not shown held. |
+| undecided | Anything else: the evidence leaves the primary's arms undecided, it improved on too few cases, it is untested, void or not read; or a guardrail not shown held. |
 
 A pass its rule stopped is read as any other: its primary at the stop, the gated readings and guardrails on every
 case run.

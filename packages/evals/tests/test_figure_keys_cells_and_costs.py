@@ -42,7 +42,7 @@ from threetears.evals.analysis.report.figure_keys import (
     render,
     resolve,
 )
-from threetears.evals.analysis.report.keys.prices import MULTIPLE_UNIT
+from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT
 from threetears.evals.analysis.report_input import ReportInput
 
 

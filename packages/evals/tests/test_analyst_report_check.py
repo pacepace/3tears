@@ -592,7 +592,18 @@ _EVALS_BYTES = "1917a5a7ad63bd88c62dc92b2c8aed05caf211798a6ed1d7069e8756d5cc1051
 #: The editor's and the analyst's moved again when ``count.failures`` came to count the trials the pass rule failed, the
 #: scoreboard's ``failed``: the counts family's line reads "the examples kept and the trials the pass rule failed", and,
 #: in the editor's, the count and scoreboard keys say the two count the same trials.
-_EDITOR_BYTES = "16e8efd95dafa7510f5bfc8347c236b2c7e0b511aa8a6f4f477f10ac9a4da955"
+#: The editor's and the analyst's moved again when the grammar came to teach how likely luck is (a contrast's `luck`,
+#: `range` and `verdict`, the `said` and `tag` filters), an arm's key to print its name alone, and ``contrasts_list`` and
+#: ``arms_compare`` to say which question the luck answers and which the interval.
+#: The editor's and the analyst's moved again when the grammar came to teach what an arm's cost is made of, a cost as a
+#: multiple of the control's, a contrast's likely `range` and its A/A check, and ``contrasts_list`` to list the
+#: exploratory comparisons beside the corrected ones.
+#: The editor's and the analyst's moved again when the grammar came to name a measure recorded and compared on no arm
+#: (``not_compared.<measure>``).
+#: The editor's alone moved again when a cost source's luck and share of the gap came to be withheld with the luck of the
+#: whole cost: the grammar's line on them says a share is stated only where luck "is measured and" would not easily give
+#: the gap. Diffed against the text served before: nothing else moved.
+_EDITOR_BYTES = "41ef543aa9d3d8368f4962f2a168034cb5e7f3686abd80701849863b4469e3a6"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -620,7 +631,10 @@ _ANALYST_ACTIONS_BEFORE = [
 #: only when a writer asks (``{criteria.p95.fast.v2.gap|signed}`` reads "+520 ms").
 #: Moved again when ``count.failures`` came to count the trials the pass rule failed: the counts family's line reads
 #: "the examples kept and the trials the pass rule failed".
-_ANALYST_BYTES = "11151f9914ade36847c126d994e5f5195196e00b2d490fd82a64b31e2902a39e"
+#: Moved again when the grammar and the two contrast actions came to say how likely luck is, and again for
+#: the keys of cost sources, multiples and likely ranges, and a contrast between two arms where neither is the control
+#: (see _EDITOR_BYTES).
+_ANALYST_BYTES = "3d6a1b0af8b4e63bea8988410e1f07b59cb3350328d9447892ef387657a4454d"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

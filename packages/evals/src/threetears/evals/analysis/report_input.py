@@ -135,8 +135,15 @@ class Arm(_Part):
     settings: dict[str, SettingValue] = Field(
         description=(
             "Model plus every lever that differs from the control (the control lists every lever); a lever an arm "
-            "leaves out has the control's value."
+            "leaves out has the control's value. `(none)` is a lever the arm's run did not set, so its own setting "
+            "applied, and `(empty)` one it set to nothing."
         )
+    )
+    setting_texts: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda texts: not texts,
+        description="The whole text of each setting whose value above is cut short, by the setting, where the bundle "
+        "holds it: a string as it was set, anything else as JSON. A cut setting absent here is not held whole.",
     )
     reasoning_ratio: Number | None = Field(default=None, description="The share of output spent reasoning.")
     description: str | None = Field(default=None, description="What kind of candidate the arm is, in a few words.")
@@ -645,6 +652,13 @@ class Judged(_Part):
         "out, so it is a share over fewer cells than were graded. On a unit dimension's rate: the cells a unit's "
         "failed call lost, by arm, which its mean leaves out.",
     )
+    higher_is_better: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="On a claim reading or a unit dimension's rate: which way is better, since a rate of false claims is "
+        "better down. None on a rubric's score, where a higher one is always the better, and on a claim reading built "
+        "before it was held, whose direction is then unknown.",
+    )
     # A unit dimension's rate's alone, and left out of the document while unset, as a claim reading's fields are.
     unit_dim: str | None = Field(
         default=None,
@@ -685,8 +699,8 @@ class Judged(_Part):
         default_factory=dict,
         exclude_if=lambda value: not value,
         description="On a claim reading: the cells whose web check skipped a claim the judge doubted past its budget, "
-        "by arm; each skipped claim reads unverifiable, never false. A claim only a criterion's opt-in to uncited "
-        "claims nominated is not counted.",
+        "by arm; each skipped claim reads unverifiable, never false. A claim only a criterion's opt-in nominated is "
+        "counted where the cost cap or the deadline cut it, not where it was past the budget.",
     )
     web_unstored: dict[str, int] = Field(
         default_factory=dict,
@@ -715,10 +729,15 @@ class Judged(_Part):
 
 
 class Contrast(_Part):
-    """One multiple-comparison-corrected contrast of an arm against the control on one measure."""
+    """One contrast of an arm against the control on one measure, multiple-comparison-corrected where a test ran; in a
+    campaign with no control, against the arm it names, and untested."""
 
     arm: str = Field(description="The arm's id.")
-    control: str | None = Field(default=None, description="The control's id.")
+    control: str | None = Field(
+        default=None,
+        description="The id of the arm it is compared with: the control's; in a campaign with none, its reference arm's, "
+        "or, with no arm marked, that of the earlier listed of the two.",
+    )
     kind: str | None = Field(default=None, description="measure or judged.")
     measure: str = Field(description="The measure or judged dimension, by key.")
     aspect: str | None = Field(default=None, description="The aspect it is read on.")
@@ -778,6 +797,25 @@ class Contrast(_Part):
         exclude_if=lambda value: value is None,
         description="The family the contrast was corrected in, by id.",
     )
+    luck: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How often two identical arms would differ by at least the delta, either way, 0 to 1: a figure for a "
+        "reader, uncorrected, never the verdict's test. None where the test did not pair the arms.",
+    )
+    luck_range: tuple[Number, Number] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How big the change could be by the same reading luck takes, low then high, in the measure's units: "
+        "it holds zero exactly where luck is over 10%. A range for a reader, never one a decision is read on. None "
+        "where luck is, where every case moved alike, and under five paired cases.",
+    )
+    luck_withheld: Literal["repeats"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Why luck is not given for arms compared case by case: repeats, the two arms' values average too "
+        "different numbers of repeats of a case, which would make identical arms look different too often.",
+    )
     delta_note: Literal["paired_cases", "adjusted"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -793,6 +831,29 @@ class Contrast(_Part):
         exclude_if=lambda value: value is None,
         description="The A/A check covering the contrast: identical arms read on the same reading.",
     )
+
+    def turned(self) -> Contrast:
+        """The same comparison read from its other side: the arm the change was from, against the arm it was of. For two
+        arms neither of which is the control, where either can be the one a table reads the other against."""
+        flipped = {"improved": "regressed", "regressed": "improved"}
+
+        def other_way(ends: tuple[Number, Number] | None) -> tuple[Number, Number] | None:
+            return None if ends is None else (-ends[1], -ends[0])
+
+        baseline = None if self.baseline is None or self.delta is None else self.baseline + self.delta
+        return self.model_copy(
+            update={
+                "arm": self.control,
+                "control": self.arm,
+                "delta": None if self.delta is None else -self.delta,
+                "interval": other_way(self.interval),
+                "luck_range": other_way(self.luck_range),
+                "baseline": baseline,
+                "verdict": flipped.get(self.verdict, self.verdict),
+                "n_cases": self.control_n_cases if self.control_n_cases is not None else self.n_cases,
+                "control_n_cases": self.n_cases if self.control_n_cases is not None else None,
+            }
+        )
 
 
 #: The contrast fields only an analyst's input states: what its test counted. An uncounted input leaves each unset.
@@ -862,6 +923,51 @@ class FailedTrials(_Part):
     failed: int = Field(ge=0, description="The trials of the slice its pass rule failed, for any cause.")
 
 
+class CostSource(_Part):
+    """What one source of an arm's production cost spends per reply, and how much of the arm's cost gap it is."""
+
+    usd: Number | None = Field(
+        description="Its dollars per reply; none where it made calls and none was priced (not known, never zero)."
+    )
+    unpriced: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description="Replies in which it made a call nobody priced: above 0, usd is at least this much. On tools, the "
+        "larger of its two parts' counts.",
+    )
+    gap_share: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Its share of the arm's cost gap against the control (with none, the reference arm), 1 for all of it: a source that moved the other way "
+        "by no more than a twentieth of the gap counts 0, and the shares are of what the rest moved. None on the control, "
+        "where luck could easily give the whole gap or is withheld on the cost, where a source moved the other way by more, and where either arm made "
+        "a call nobody priced.",
+    )
+    change: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Its dollars per reply less the control's, or with none the reference arm's. None on that arm, and where either is not known.",
+    )
+    luck: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How often two identical arms would differ on this source by at least this much, 0 to 1. None on the "
+        "control, where the arms share too few cases, where either arm made a call nobody priced, and where the luck of "
+        "the arm's whole cost is withheld, the two arms having run too different numbers of repeats.",
+    )
+
+
+class CostSources(_Part):
+    """What one arm's production cost per reply is made of on one aspect: candidate, inner_agent and external sum to it."""
+
+    replies: int = Field(ge=1, description="The replies every part is a mean over, the same the arm's cost is.")
+    candidate: CostSource = Field(description="The arm's own model calls.")
+    inner_agent: CostSource = Field(description="The calls of the models its tools ran.")
+    external: CostSource = Field(description="The paid tools it called, such as a web search.")
+    tools: CostSource = Field(description="inner_agent and external together: everything but the arm's own calls.")
+
+
 class CaseOverlap(_Part):
     """Whether two aspects ran the same cases: the distinct cases each ran, by their stored ids, shared or not."""
 
@@ -886,6 +992,12 @@ class LateCriterion(_Part):
         exclude_if=lambda value: value is None,
         description="The reading a floor names; none for a floor on every pass rate.",
     )
+    aspects: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="The aspects whose results came before it, by id: it is late on these alone. Empty where the input "
+        "does not say.",
+    )
 
 
 class ApparatusConfound(_Part):
@@ -906,6 +1018,43 @@ class ShortRun(_Part):
     note: str = Field(description="What it lost, and what that does to its rates.")
 
 
+class GateRun(_Part):
+    """One run a gate names."""
+
+    run: str = Field(description="The run's id.")
+    status: str = Field(description="Its stored status.")
+    ended_because: str | None = Field(
+        default=None, description="Why it ended, in its record's own words; never one of the shared reasons."
+    )
+
+
+class StoppedRuns(_Part):
+    """The runs of one aspect that did not finish, and what is missing because of it."""
+
+    aspect: str = Field(description="The aspect, by id.")
+    runs: list[GateRun] = Field(min_length=1, description="Each, with its status and why it ended.")
+    planned: int | None = Field(
+        default=None,
+        description="The results every run of the aspect was launched to produce, finished runs included; none where a "
+        "run's record does not say.",
+    )
+    missing: int | None = Field(
+        default=None,
+        description="How many of those left no usable measurement; none where a run's record does not say.",
+    )
+
+
+class NotCompared(_Part):
+    """A measure the runs recorded and the report compares no arm on."""
+
+    measure: str = Field(
+        description="The measure's key, as the results carry it. `not_compared.<measure>` reads its name; no key reads a figure of it."
+    )
+    name: str = Field(description="What a reader calls it.")
+    aspects: list[str] = Field(description="The aspects whose runs recorded it.")
+    why: str = Field(description="Why no arm is compared on it.")
+
+
 class Caveats(_Part):
     """Every disclosure the flag and the method section may need."""
 
@@ -916,6 +1065,19 @@ class Caveats(_Part):
     latency: str | None = Field(default=None, description="Why latency is not compared, when it is not.")
     short_runs: list[ShortRun] = Field(default_factory=list, description="Runs short of usable measurements.")
     unreported: list[str] = Field(default_factory=list, description="Observations recorded but not reported.")
+    # The two below are left out of the document while empty, so an input built before them is keyed as it was.
+    not_compared: list[NotCompared] = Field(
+        default_factory=list,
+        exclude_if=lambda held: not held,
+        description="Each unreported observation that is a measure somebody declared, by its reader name and with why no "
+        "arm is compared on it: what the campaign recorded and no figure here can answer.",
+    )
+    knobs: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda held: not held,
+        description="For each confound that is a resolved setting folded into the one written into it, that one: the two "
+        "are one change, said once.",
+    )
     # Left out of the document while empty, so an input over runs that all finished reads, and is keyed, as one did
     # before the field existed.
     unfinished: list[str] = Field(
@@ -925,6 +1087,12 @@ class Caveats(_Part):
             "What stopped each run that did not finish, a sentence each in code's words, then what the readings "
             "cover: what a page opens with in place of a verdict. Empty where every run completed."
         ),
+    )
+    stopped: list[StoppedRuns] = Field(
+        default_factory=list,
+        exclude_if=lambda held: not held,
+        description="The same runs counted, by aspect: what a written report says of them. Empty where every run "
+        "completed, and on an input built before they were counted.",
     )
 
 
@@ -1244,16 +1412,6 @@ class CaveatEntry(_Part):
         if self.cls == "A" and self.state not in _CHANGES_THE_ANSWER:
             raise ValueError("a class A caveat is a reading set aside or withheld, and carries that state")
         return self
-
-
-class GateRun(_Part):
-    """One run a gate names."""
-
-    run: str = Field(description="The run's id.")
-    status: str = Field(description="Its stored status.")
-    ended_because: str | None = Field(
-        default=None, description="Why it ended, in its record's own words; never one of the shared reasons."
-    )
 
 
 class Gate(_Part):
@@ -1576,6 +1734,28 @@ class ReportInput(_Part):
     judged: dict[str, Judged] = Field(description="Each judged dimension, by key.")
     primary_judged: str | None = None
     contrasts: list[Contrast]
+    exploratory: list[Contrast] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="Every other measure and judged dimension of each arm against the control, aspect by aspect, the "
+        "least likely by luck first: leads for the analyst, never what the question is decided on. In a campaign with no "
+        "control, each arm against the reference arm, untested; with no reference either, every pair of up to eight arms "
+        "(of more, each against the first listed) on the pass rate, cost per reply and the primary judged dimension.",
+    )
+    descriptive: list[Contrast] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="Each arm against the control, or with none the reference arm, on each measure with no better direction "
+        "(how often it called a tool), "
+        "aspect by aspect, the least likely by luck first: what may explain a result, never one itself. No test ran on "
+        "any, so each reads untested, and its reason says so.",
+    )
+    cost_sources: dict[str, dict[str, CostSources]] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="What each arm's production cost per reply is made of, by aspect, then arm; an aspect or an arm "
+        "absent here is not held, never one that spent nothing.",
+    )
     contrast_families: list[ContrastFamily] = Field(default_factory=list)
     strata: list[Stratum] = Field(default_factory=list)
     examples: list[Example] = Field(default_factory=list)
@@ -1592,6 +1772,12 @@ class ReportInput(_Part):
             "else the one its host declares. The one source every name of a lever reads (an arm's name computed from "
             "its levers, a setting, a factor, a lever-effect row); a lever absent here is printed as its id in words."
         ),
+    )
+    unset_means: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda means: not means,
+        description="What stayed in place where an arm left a setting unset, by the setting, as the host declares it "
+        "(`the subject's own directives`). A setting absent here has no declaration.",
     )
     configs: list[Config] = Field(default_factory=list, description="Each arm's level of each factor.")
     target_matrix: TargetMatrix | None = Field(default=None, description="A classifier's target matrix.")
@@ -1633,6 +1819,20 @@ class ReportInput(_Part):
         exclude_if=lambda value: value is None,
         description="The first screen's slots, as shown when the input was frozen; never part of the input's digest.",
     )
+
+    @property
+    def every_contrast(self) -> list[Contrast]:
+        """Every contrast the input holds: the corrected ones, then the exploratory, then the descriptive. For a surface
+        that looks one up; what a question is decided on is :attr:`contrasts` alone."""
+        return [*self.contrasts, *self.exploratory, *self.descriptive]
+
+    @property
+    def base_arm(self) -> Arm | None:
+        """The arm the others are read against: the control, else the arm the campaign marks its reference; None where it
+        names neither, and each contrast says which two arms it compares. Only the control is one a question is decided
+        against, so a surface that speaks of the control, or of what was decided, reads the arm's role."""
+        control = next((arm for arm in self.arms if arm.role == "control"), None)
+        return control if control is not None else next((arm for arm in self.arms if arm.reference), None)
 
 
 #: The keys of the document no digest reads: each a function of the rest of the input, of the bundle the input was

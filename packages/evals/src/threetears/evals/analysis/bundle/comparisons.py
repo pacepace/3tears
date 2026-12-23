@@ -75,6 +75,7 @@ from threetears.evals.kernel.declaration import (
 )
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.metrics import (
+    MEASURING_SPEND_MEASURES,
     ACCURACY_MEASURE,
     MATCH_MEASURE,
     MeritAxis,
@@ -98,6 +99,7 @@ from threetears.evals.kernel.surface import (
 )
 from threetears.evals.analysis.bundle.schema import (
     TRIAL_PASS_NAME,
+    ArmCases,
     ComparedCell,
     ComparisonFamily,
     ComparisonReading,
@@ -105,6 +107,7 @@ from threetears.evals.analysis.bundle.schema import (
     exploratory_disclosure,
     FLOOR_COST_MEASURE,
     FamilyComparison,
+    DescriptiveContrast,
     FloorContrast,
     PairingCorrelation,
     JudgedMeasure,
@@ -164,9 +167,20 @@ _NO_CONTROL_TO_COMPARE_AGAINST = (
 )
 
 
+#: Each reading's figure per case: its value, or how many observations that value is the mean of.
+type _PerCase[T: (int, float)] = dict[tuple[ReadingKind, str], dict[str, T]]
+
+
 def _per_case_values(
     members: list[ResultView], judged_rows: dict[str, list[ScoreRecord]], *, profile: HostProfile
-) -> dict[tuple[ReadingKind, str], dict[str, float]]:
+) -> _PerCase[float]:
+    """Every reading's per-case values alone (:func:`_per_case`), for a caller that reads one result at a time."""
+    return _per_case(members, judged_rows, profile=profile)[0]
+
+
+def _per_case(
+    members: list[ResultView], judged_rows: dict[str, list[ScoreRecord]], *, profile: HostProfile
+) -> tuple[_PerCase[float], _PerCase[int]]:
     """Every numeric or boolean reading of one cell, as one value per case — the unit a family comparison tests.
 
     A case is the independent draw (rule: count cases, not attempts), so repeats of one case are
@@ -179,12 +193,15 @@ def _per_case_values(
     :param members: One cell's results, faulted ones included.
     :param judged_rows: Projected judged-score rows by result id.
     :param profile: The host whose vocabulary this reads.
-    :return: ``{(reading, name): {test_case_id: per-case value}}`` for every reading with a per-case value.
+    :return: ``{(reading, name): {test_case_id: per-case value}}`` for every reading with a per-case value, and the
+        same with how many observations each value is the mean of: a reading taken on some trials alone is a mean of
+        fewer than its case ran, and two arms' values over different counts do not vary alike.
     """
     by_case: dict[str, list[ResultView]] = defaultdict(list)
     for result in members:
         by_case[result.test_case_id].append(result)
-    values: dict[tuple[ReadingKind, str], dict[str, float]] = defaultdict(dict)
+    values: _PerCase[float] = defaultdict(dict)
+    observed: _PerCase[int] = defaultdict(dict)
     for case_id in sorted(by_case):
         # The candidate's own spend among them (``production_replicating_cost``, which the walk yields over the
         # turns the candidate took and only where a result measured it): a contrast on cost tests it, never
@@ -197,6 +214,8 @@ def _per_case_values(
         # ``rate`` over that case alone (:func:`pooled_rates`), as the pass rate is a case's share of trials passed.
         for name, rate in pooled_rates(pooled).items():
             values[("measure", name)][case_id] = rate
+        for name, (_descriptor, observations, _cases) in pooled.pooled.items():
+            observed[("measure", name)][case_id] = len(observations)
     scores: dict[tuple[str, str], list[float]] = defaultdict(list)
     for result in non_faulted(members):
         for dimension, record in judged_values(judged_rows.get(result.id, [])):
@@ -204,7 +223,8 @@ def _per_case_values(
                 scores[(dimension, result.test_case_id)].append(float(record.value))
     for (dimension, case_id), case_scores in sorted(scores.items()):
         values[("judged", dimension)][case_id] = sum(case_scores) / len(case_scores)
-    return values
+        observed[("judged", dimension)][case_id] = len(case_scores)
+    return values, observed
 
 
 class PlanningReading(NamedTuple):
@@ -404,6 +424,51 @@ def _family_readings(
     return readings
 
 
+def described_measures(catalog: Mapping[str, MetricDescriptor]) -> list[str]:
+    """The measures no family or guardrail can hold because neither end of them is better, by key: a number or a yes or
+    no per result, never a text, a category or a per-label statistic, which have no value per case to compare."""
+    return sorted(
+        name
+        for name, descriptor in catalog.items()
+        if descriptor.higher_is_better is None
+        and descriptor.data_type not in ("text", "categorical")
+        and classifier_label_of(name) is None
+        and name not in MEASURING_SPEND_MEASURES
+    )
+
+
+def _descriptive_contrast(
+    name: str,
+    control: tuple[CellKey, dict[str, float]],
+    contrast: tuple[CellKey, dict[str, float]],
+    *,
+    observed: tuple[Mapping[str, int], Mapping[str, int]],
+) -> DescriptiveContrast:
+    """One arm against the control on a measure with no better end, its samples as a comparison's are
+    (:func:`_test_samples`)."""
+    a, b, paired = _test_samples(control[1], contrast[1])
+    return DescriptiveContrast(
+        name=name,
+        control=_compared_cell(control, a),
+        contrast=_compared_cell(contrast, b),
+        test="paired" if paired else "unpaired",
+        case_values=(list(a), list(b)),
+        case_observations=_observations(control[1], contrast[1], observed),
+    )
+
+
+def _compared_cell(side: tuple[CellKey, dict[str, float]], sample: Sequence[float]) -> ComparedCell:
+    """One side of a contrast whose sample is some of its cases' values."""
+    (variant_key, apparatus_class_id), values = side
+    return ComparedCell(
+        variant_key=variant_key,
+        apparatus_class_id=apparatus_class_id,
+        n_cases=len(sample),
+        mean=sum(sample) / len(sample),
+        n_left_out=len(values) - len(sample),
+    )
+
+
 #: The overall pass rate's range: a share of a case's usable trials.
 _TRIAL_PASS_RANGE = (0.0, 1.0)
 
@@ -470,6 +535,21 @@ def _test_samples(
     return contrast_samples(control_values, contrast_values)
 
 
+def _observations(
+    control_values: Mapping[str, float],
+    contrast_values: Mapping[str, float],
+    observed: tuple[Mapping[str, int], Mapping[str, int]] | None,
+) -> tuple[list[int], list[int]] | None:
+    """How many observations each value of the two samples (:func:`_test_samples`) is the mean of, aligned with them;
+    None where they were not counted for some case the samples read."""
+    if observed is None:
+        return None
+    cases_a, cases_b, _ = contrast_cases(control_values, contrast_values)
+    if not (set(cases_a) <= set(observed[0]) and set(cases_b) <= set(observed[1])):
+        return None
+    return [observed[0][case] for case in cases_a], [observed[1][case] for case in cases_b]
+
+
 class _Tested(NamedTuple):
     """One comparison before its family's correction: the comparison, the p's it carries, and its samples."""
 
@@ -505,6 +585,7 @@ def _compare(
     contended: tuple[str, ...] = (),
     places: Mapping[str, int] | None = None,
     silent: tuple[str, ...] = (),
+    observed: tuple[Mapping[str, int], Mapping[str, int]] | None = None,
 ) -> _Tested:
     """Test one contrast against the control on one reading, before correction.
 
@@ -544,6 +625,8 @@ def _compare(
     :param silent: Which sides (``"control"``, ``"arm"``) answered nothing (:func:`_answered_none`): every trial of
         theirs a grader read was a failure to answer, stored as a miss, so a test would read the raises as a drop. No
         test runs; the comparison is ``untested``, saying so, and states no delta, no p and no mean of a silent side.
+    :param observed: How many observations each side's value per case is the mean of (:func:`_per_case`), which the
+        comparison carries beside its values; None where the caller does not hold them. No test reads them.
     :return: The comparison with its adjusted p's, interval and verdict still unset, its raw p's (None where no
         test produced one) for the family's correction, and the samples the test read, for the interval.
     """
@@ -660,6 +743,10 @@ def _compare(
         untested_reason=untested_reason,
         not_separated_reason=separation.refusal if untested_reason is None else None,
         materiality=None if delta is None else materiality(threshold, delta),
+        # Held for the luck figure a report says, which needs no range and no test: the family's correction takes the
+        # values back out where its bounded interval carries them (`case_values`).
+        paired_values=(list(a), list(b)) if paired and not silent else None,
+        case_observations=None if silent else _observations(control_values, contrast_values, observed),
     )
     if bet is not None and p_raw is not None and value_range is not None:
         # The graded evidence the bet holds now, each side by name: always shown, never a verdict.
@@ -1226,6 +1313,7 @@ def _primary_family(
             "interval_basis": None if interval is None else ("bounded" if on_bounded else "t"),
             "bounded_interval": bounded,
             "case_values": None if bounded is None else (list(control_sample), list(contrast_sample)),
+            "paired_values": comparison.paired_values if bounded is None else None,
         }
         if is_primary:
             p_raw = tilted[id(one)]
@@ -1576,6 +1664,7 @@ def _corrected_family(
                     "bounded_interval": bounded,
                     # What the bounded interval read, so a projection can read it again at more cases.
                     "case_values": None if bounded is None else (list(control_sample), list(contrast_sample)),
+                    "paired_values": comparison.paired_values if bounded is None else None,
                     "verdict": verdict,
                 }
             )
@@ -1802,6 +1891,10 @@ def multiple_comparisons(
     it, it is one of the question's leads (``MultipleComparisons.exploratory``). Each case's value is the share of its usable trials that passed
     (:func:`_trial_pass_counts`), tested and bounded as a check's pass rate is, on its 0-1 range.
 
+    **A measure with no better end is compared too, apart from every family** (:class:`DescriptiveContrast`): how often
+    an arm checks a fact can be what explains a difference that was tested, so each arm's figure is held case by case
+    against the control's, with no verdict, no p and no part in any correction, gate, floor or call.
+
     **The floors read their own values, whatever the family compares** (:class:`FloorContrast`): each arm against the
     control under each rig, on the overall pass rate and on the cost per reply, per case, so a floor's interval, read
     at its own level, never depends on which readings the question asked about.
@@ -1839,12 +1932,25 @@ def multiple_comparisons(
         ``exploratory``); the exploratory family over every reading when no question is asked; or none, with the
         reason, when no control resolved. Beside it, every guardrail decided for each arm
         against the control, and the floors' per-case values; with no control, each pair of arms' pass rate per case
-        instead (:func:`_choice_contrasts`), what a choice reads.
+        instead (:func:`_choice_contrasts`), what a choice reads, and each arm's figures case by case
+        (:func:`_arm_cases`), what a reader of a report is told of two of them.
     """
     guardrail_readings = _guardrail_readings(catalog, measures_judged, declared.design if declared else None)
     if realized.control_arm is None:
         return (
-            MultipleComparisons(withheld=_NO_CONTROL_TO_COMPARE_AGAINST),
+            MultipleComparisons(
+                withheld=_NO_CONTROL_TO_COMPARE_AGAINST,
+                arm_cases=_arm_cases(
+                    results_by_cell,
+                    records,
+                    catalog=catalog,
+                    measures_judged=measures_judged,
+                    guardrails=guardrail_readings,
+                    contended=contended,
+                    rubric_threshold=rubric_threshold,
+                    profile=profile,
+                ),
+            ),
             _guardrails_of(
                 guardrail_readings,
                 [],
@@ -1865,19 +1971,18 @@ def multiple_comparisons(
     # control they would read the control against itself under another digest, so they are in no pair.
     not_contrasts = {control_variant} | ({realized.earlier_control.variant_key} if realized.earlier_control else set())
 
-    judged_rows: dict[str, list[ScoreRecord]] = {}
-    for record in records:
-        judged_rows.setdefault(record.result_id, []).append(record)
+    judged_rows = _by_result(records)
     values: dict[CellKey, dict[tuple[ComparisonReading, str], dict[str, float]]] = {}
     # Each cell's usable trials per case on the overall pass rate, carried beside its shares so a reading states each
     # side's depth case by case.
     trials: dict[CellKey, dict[str, tuple[int, int]]] = {}
+    observed: dict[CellKey, dict[tuple[ComparisonReading, str], dict[str, int]]] = {}
     for key, members in results_by_cell.items():
-        values[key] = {
-            reading: by_case for reading, by_case in _per_case_values(members, judged_rows, profile=profile).items()
-        }
+        by_reading, counted = _per_case(members, judged_rows, profile=profile)
+        values[key], observed[key] = dict(by_reading.items()), dict(counted.items())
         counts = _trial_pass_counts(members, rubric_threshold=rubric_threshold, catalog=catalog)
         values[key][("trial", TRIAL_PASS_NAME)] = {case: passed / usable for case, (passed, usable) in counts.items()}
+        observed[key][("trial", TRIAL_PASS_NAME)] = {case: usable for case, (_passed, usable) in counts.items()}
         trials[key] = counts
     # The cells that answered nothing: no comparison or guardrail reads one against another, since its readings are its
     # raises stored as misses (:func:`_answered_none`).
@@ -1956,6 +2061,7 @@ def multiple_comparisons(
                     silent=tuple(
                         side for side, key in (("control", control_key), ("arm", contrast_key)) if key in silent_cells
                     ),
+                    observed=(observed[control_key].get(reading, {}), observed[contrast_key].get(reading, {})),
                 )
                 confounds = pair_confounds[(control_key, contrast_key)]
                 tested.append(
@@ -2041,13 +2147,31 @@ def multiple_comparisons(
             (control_key, values[control_key].get(reading, {})),
             (contrast_key, values[contrast_key].get(reading, {})),
             trials=(trials[control_key], trials[contrast_key]) if reading[0] == "trial" else None,
+            observed=(observed[control_key].get(reading, {}), observed[contrast_key].get(reading, {})),
         )
         for reading in (("trial", TRIAL_PASS_NAME), ("measure", FLOOR_COST_MEASURE))
         for control_key, contrast_key in sorted(pairs, key=lambda pair: (pair[0][1], pair[1][0]))
         if values[control_key].get(reading) and values[contrast_key].get(reading)
     ]
+    descriptive = [
+        _descriptive_contrast(
+            name,
+            (control_key, values[control_key].get(("measure", name), {})),
+            (contrast_key, values[contrast_key].get(("measure", name), {})),
+            observed=(
+                observed[control_key].get(("measure", name), {}),
+                observed[contrast_key].get(("measure", name), {}),
+            ),
+        )
+        for name in described_measures(catalog)
+        for control_key, contrast_key in sorted(pairs, key=lambda pair: (pair[0][1], pair[1][0]))
+        if values[control_key].get(("measure", name))
+        and values[contrast_key].get(("measure", name))
+        and not {control_key, contrast_key} & silent_cells
+        and not _contended_sides(("measure", name), (control_key, contrast_key), catalog, contended)
+    ]
     return (
-        MultipleComparisons(families=families, exploratory=exploratory),
+        MultipleComparisons(families=families, exploratory=exploratory, descriptive=descriptive),
         _guardrails_of(guardrail_readings, checks),
         [contrast for contrast in floor_contrasts if contrast is not None],
     )
@@ -2061,6 +2185,11 @@ class IdenticalArmsReadings(NamedTuple):
     """
 
     tested: tuple[_Tested, ...]
+
+    @property
+    def samples(self) -> list[tuple[list[float], list[float]]]:
+        """Each reading's per-case values, the first set-up's and the second's, in reading order."""
+        return [one.samples for one in self.tested]
 
 
 def identical_arms_readings(
@@ -2103,14 +2232,14 @@ def identical_arms_readings(
     for record in records:
         judged_rows.setdefault(record.result_id, []).append(record)
     values: list[dict[tuple[ComparisonReading, str], dict[str, float]]] = []
+    observed: list[dict[tuple[ComparisonReading, str], dict[str, int]]] = []
     for _key, members in (first, again):
-        by_reading: dict[tuple[ComparisonReading, str], dict[str, float]] = {
-            reading: by_case
-            for reading, by_case in _per_case_values(list(members), judged_rows, profile=profile).items()
-        }
+        by_reading, counted = _per_case(list(members), judged_rows, profile=profile)
+        values.append(dict(by_reading.items()))
+        observed.append(dict(counted.items()))
         counts = _trial_pass_counts(list(members), rubric_threshold=rubric_threshold, catalog=catalog)
-        by_reading[("trial", TRIAL_PASS_NAME)] = {case: passed / usable for case, (passed, usable) in counts.items()}
-        values.append(by_reading)
+        values[-1][("trial", TRIAL_PASS_NAME)] = {case: passed / usable for case, (passed, usable) in counts.items()}
+        observed[-1][("trial", TRIAL_PASS_NAME)] = {case: usable for case, (_passed, usable) in counts.items()}
     judged_ranges = {judged.name: judged.value_range for judged in measures_judged if judged.value_range is not None}
 
     def range_of(reading: tuple[ComparisonReading, str]) -> tuple[float, float] | None:
@@ -2143,6 +2272,7 @@ def identical_arms_readings(
             threshold=threshold,
             margin_source=margin_source,
             value_range=range_of(reading),
+            observed=(observed[0].get(reading, {}), observed[1].get(reading, {})),
         )
         tested.append(one._replace(rate=_is_rate(reading, catalog, judged_ranges)))
     return IdenticalArmsReadings(tuple(tested))
@@ -2170,6 +2300,63 @@ def identical_arms_family(pairs: Sequence[IdenticalArmsReadings]) -> list[list[F
 def _rig(key: CellKey, rigs: Mapping[str, str] | None) -> str:
     """The rig a cell was measured under: its class's rig where the class is split on the answering model."""
     return (rigs or {}).get(key[1], key[1])
+
+
+def _by_result(records: Iterable[ScoreRecord]) -> dict[str, list[ScoreRecord]]:
+    """The projected judged scores of each result, by its id."""
+    rows: dict[str, list[ScoreRecord]] = {}
+    for record in records:
+        rows.setdefault(record.result_id, []).append(record)
+    return rows
+
+
+def _arm_cases(
+    results_by_cell: Mapping[CellKey, list[ResultView]],
+    records: Iterable[ScoreRecord],
+    *,
+    catalog: dict[str, MetricDescriptor],
+    measures_judged: list[JudgedMeasure],
+    guardrails: Collection[tuple[ComparisonReading, str]],
+    contended: Collection[CellKey],
+    rubric_threshold: int,
+    profile: HostProfile,
+) -> list[ArmCases]:
+    """With no control, each cell's figures case by case on the readings a comparison with one would read: the pass rate,
+    every reading a family or a guardrail holds, and the measures with no better end (:func:`described_measures`).
+
+    What the families leave out is left out here: a cell that answered nothing, and a time read under concurrency.
+
+    :return: One entry per cell holding any, in cell order.
+    """
+    readings = sorted(
+        {
+            ("trial", TRIAL_PASS_NAME),
+            *_family_readings([], catalog, measures_judged),
+            *guardrails,
+            *(("measure", name) for name in described_measures(catalog)),
+        }
+    )
+    judged_rows = _by_result(records)
+    held: list[ArmCases] = []
+    for key, members in sorted(results_by_cell.items()):
+        if _answered_none(members, rubric_threshold=rubric_threshold, catalog=catalog):
+            continue
+        by_reading, counted = _per_case(members, judged_rows, profile=profile)
+        passes = _trial_pass_counts(members, rubric_threshold=rubric_threshold, catalog=catalog)
+        found: dict[tuple[ComparisonReading, str], dict[str, tuple[float, int]]] = {
+            ("trial", TRIAL_PASS_NAME): {case: (passed / usable, usable) for case, (passed, usable) in passes.items()}
+        }
+        for reading in readings:
+            if reading in by_reading and not _contended_sides(reading, (key, key), catalog, contended):
+                found[reading] = {case: (value, counted[reading][case]) for case, value in by_reading[reading].items()}
+        cases = sorted({case for by_case in found.values() for case in by_case})
+        values: dict[ComparisonReading, dict[str, list[tuple[float, int] | None]]] = {}
+        for (kind, name), by_case in sorted(found.items()):
+            if by_case:
+                values.setdefault(kind, {})[name] = [by_case.get(case) for case in cases]
+        if values:
+            held.append(ArmCases(variant_key=key[0], apparatus_class_id=key[1], cases=cases, values=values))
+    return held
 
 
 def _choice_contrasts(
@@ -2214,11 +2401,13 @@ def _floor_contrast(
     contrast: tuple[CellKey, dict[str, float]],
     *,
     trials: tuple[Mapping[str, tuple[int, int]], Mapping[str, tuple[int, int]]] | None = None,
+    observed: tuple[Mapping[str, int], Mapping[str, int]] | None = None,
 ) -> FloorContrast | None:
     """One arm against the control under one rig on a reading a floor reads, its samples as a comparison's would be
     (:func:`_test_samples`), and, where ``trials`` gives each side's passed and usable trials per case, both case for
-    case beside them; None where a side has fewer than two cases, which no interval reads."""
-    (control_key, control_values), (contrast_key, contrast_values) = control, contrast
+    case beside them, with how many observations each value is the mean of where ``observed`` says; None where a side has
+    fewer than two cases, which no interval reads."""
+    control_values, contrast_values = control[1], contrast[1]
     a, b, paired = _test_samples(control_values, contrast_values)
     if len(a) < 2 or len(b) < 2:
         return None
@@ -2231,24 +2420,13 @@ def _floor_contrast(
     return FloorContrast(
         reading="trial" if kind == "trial" else "measure",
         name=name,
-        control=ComparedCell(
-            variant_key=control_key[0],
-            apparatus_class_id=control_key[1],
-            n_cases=len(a),
-            mean=sum(a) / len(a),
-            n_left_out=len(control_values) - len(a),
-        ),
-        contrast=ComparedCell(
-            variant_key=contrast_key[0],
-            apparatus_class_id=contrast_key[1],
-            n_cases=len(b),
-            mean=sum(b) / len(b),
-            n_left_out=len(contrast_values) - len(b),
-        ),
+        control=_compared_cell(control, a),
+        contrast=_compared_cell(contrast, b),
         test="paired" if paired else "unpaired",
         case_values=(list(a), list(b)),
         case_trials=case_trials,
         case_passed=case_passed,
+        case_observations=_observations(control_values, contrast_values, observed),
     )
 
 
@@ -2715,6 +2893,7 @@ __all__ = [
     "IdenticalArmsReadings",
     "identical_arms_family",
     "identical_arms_readings",
+    "described_measures",
     "multiple_comparisons",
     "read_by_bet",
     "undo_lowering_ignored",

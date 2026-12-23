@@ -31,8 +31,11 @@ from threetears.evals.analysis.bundle.assemble import assemble_aspects
 from threetears.evals.analysis.caveats import REMEDY_OF_REASON
 from threetears.evals.analysis.answer import shown_better
 from threetears.evals.analysis.checks import Check
+from threetears.evals.analysis.errors import UnstatedFigure
+from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.analysis.luck import luck_p
 from threetears.evals.kernel import CampaignArm
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.host import HostProfile, MeasureRegistry
@@ -237,6 +240,16 @@ class TestTheControlRunTwiceIsAnAACheckBesideTheQuestion:
                 assert check.interval == pytest.approx(rule.interval, rel=1e-9, abs=1e-12), name
         assert _on(bundle, "field_accuracy")[0].result == "not_met", "the seeded drift reaches its branch"
 
+    def test_each_check_says_how_often_luck_alone_would_set_its_two_copies_that_far_apart(self) -> None:
+        bundle, written = seeded_aa_campaign(cases=12, seed="luck")
+        for name in READINGS:
+            first, again = written[("first", name)], written[("again", name)]
+            cases = sorted(first)
+            expected = luck_p([first[case] for case in cases], [again[case] for case in cases], paired=True)
+            (check,) = _on(bundle, name)
+            assert check.luck == pytest.approx(expected), name
+            assert check.luck is not None and 0.0 < check.luck <= 1.0
+
 
 class TestEachResult:
     def test_two_set_ups_that_separated_are_not_met_for_identical_arms_separated(self) -> None:
@@ -416,6 +429,18 @@ class TestASeparatedCheckSetsTheCoveredImprovementsAside:
         assert contrast.state is None
         assert not [caveat for caveat in read.caveat_list or () if caveat.reason == "identical_arms_separated"]
         assert shown_better(read, contrast.arm)
+
+    def test_a_contrast_s_keys_read_the_check_beside_it_and_none_where_no_arm_ran_twice(self) -> None:
+        read = self._read(cases=40, seed="quiet")
+        contrast = self._accuracy(read)
+        assert contrast.aa is not None and contrast.aa.luck is not None
+        stem = f"contrast.{contrast.arm}.field_accuracy"
+        assert resolve(f"{stem}.aa_delta", read).value == contrast.aa.delta
+        assert resolve(f"{stem}.aa_luck", read).value == contrast.aa.luck
+
+        once = self._read(control_again=False)
+        with pytest.raises(UnstatedFigure, match="set up twice"):
+            resolve(f"contrast.{self._accuracy(once).arm}.field_accuracy.aa_delta", once)
 
     def test_a_contrast_the_check_does_not_cover_is_never_set_aside_by_it(self) -> None:
         read = self._read(drift=0.25, groups=("launch-1", "launch-1", "launch-2"))

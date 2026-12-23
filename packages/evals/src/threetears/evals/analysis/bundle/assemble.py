@@ -54,7 +54,7 @@ from threetears.evals.analysis.judge_drift import judge_drift
 from threetears.evals.analysis.judge_noise import with_rescore_noise
 from threetears.evals.analysis.revisions import refuse_pooled_revisions
 from threetears.evals.analysis.judge_profiles import judged_ratings, judged_unit_ratings, judges_tiers
-from threetears.evals.analysis.arms import arm_names
+from threetears.evals.analysis.arms import ELISION, arm_names
 from threetears.evals.analysis.contention import (
     withheld_latency,
     withhold_contended_latency,
@@ -84,7 +84,7 @@ from threetears.evals.analysis.lenses.program_budget import compute_program_budg
 from threetears.evals.analysis.completeness import completeness_disclosure
 from threetears.evals.analysis import reads as read_tier
 from threetears.evals.analysis.reads import hold_to_read_budget
-from threetears.evals.kernel.analysis_measures import MeasureCollection, MeasureSummary
+from threetears.evals.kernel.analysis_measures import MeasureCollection, MeasureSummary, observed_name
 from threetears.evals.kernel.campaign import EvalInsight, derive_window
 from threetears.evals.kernel.build_stamp import package_version
 from threetears.evals.kernel.judge_cases import JUDGE_KIND
@@ -93,6 +93,7 @@ from threetears.evals.kernel.declaration import aware_instant, lever_names_of, r
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.metrics import (
     MetricDescriptor,
+    describe_measure,
     declaration_of,
 )
 from threetears.evals.schema.logs import get_logger
@@ -109,6 +110,9 @@ from threetears.evals.analysis.bundle.caps import (
     MAX_REFUSED_MERGES,
 )
 from threetears.evals.analysis.bundle.schema import (
+    LEVEL_TEXT_CHARS,
+    LeverFacts,
+    RunSummary,
     AnalysisContextBundle,
     ClaimCheckReading,
     ClaimQuestionCheck,
@@ -478,6 +482,22 @@ def assemble_aspects(
     return [bundle for bundle, _pairs in assembled]
 
 
+def _with_shortfall(summaries: list[RunSummary], runs: Sequence[EvalRun], paused: Collection[str]) -> list[RunSummary]:
+    """The run summaries, each with how many results it was launched to produce and how many are missing, where a run of
+    them did not finish; as they are where every run did. What a taken-up run (``paused``) left undone a later launch
+    ran, so it was launched, as it turned out, for what it delivered."""
+    if all(run.status == "completed" or run.id in paused for run in runs):
+        return summaries
+    counted: list[RunSummary] = []
+    for summary, run in zip(summaries, runs, strict=True):
+        if (record := run.completeness) is not None:
+            delivered = record.measured_cells
+            planned = delivered if run.id in paused else max(record.expected_cells, delivered)
+            summary = summary.model_copy(update={"n_planned": planned, "n_missing": planned - delivered})
+        counted.append(summary)
+    return counted
+
+
 def _assembled(
     campaign: EvalCampaign,
     *,
@@ -793,7 +813,9 @@ def _assembled(
         archived_run_ids=archived,
         model_versions=model_versions(runs, projection.records),
         window=derive_window([run.created_at for run in runs]),
-        run_summaries=[digest_run(run, results_by_run[run.id], reportable, profile=profile) for run in runs],
+        run_summaries=_with_shortfall(
+            [digest_run(run, results_by_run[run.id], reportable, profile=profile) for run in runs], runs, paused
+        ),
         # WITH the results, because the pinned-role badge reads result-level declarations
         # (``judge_config_ids`` is observed ACROSS a run's results, not declared on the run).
         # Called without them, this surface was blind to exactly the difference a judge A/B is
@@ -964,6 +986,12 @@ def _assembled(
     bundle.lever_names = _lever_names(
         bundle, [aspect.design for aspect in campaign.aspects if aspect.design is not None], profile=profile
     )
+    bundle.lever_facts = _lever_facts(bundle, runs, profile=profile)
+    bundle.unreported_names = {
+        name: descriptor.reader_name
+        for name in (observed_name(one) for one in bundle.telemetry.measures.unreported_observations)
+        if (descriptor := describe_measure(name, profile.measures)).reader_name
+    }
     # The decision surface, over the same grouping and the same population the bars were read over,
     # and before the catalog: its collections are measure collections like any other here, so the
     # catalog has to describe their names too. Laid out in the surface's one row order (the control as
@@ -1353,6 +1381,43 @@ def _lever_names(
         for name in (*footing.moved, *footing.unchecked)
     }
     return lever_names_of(levers, designs, profile)
+
+
+def _lever_facts(
+    bundle: AnalysisContextBundle, runs: Sequence[EvalRun], *, profile: HostProfile
+) -> dict[str, LeverFacts]:
+    """What a page says of a lever's levels that their displays cannot (:attr:`AnalysisContextBundle.lever_facts`).
+
+    A cut level's whole text is kept for a lever the arms differ on alone: a level every arm shares explains no
+    difference, and a prompt's whole text beside every bundle would outweigh the evidence. It is read off
+    the runs' frozen overlays, and kept under the hash the index joins the level on, so a text is never shown for
+    another level.
+
+    :param bundle: The bundle, assembled but for its lever facts.
+    :param runs: Its member runs.
+    :param profile: The host it was assembled under.
+    :return: Lever id to its facts, sorted by id; a lever with none is left out.
+    """
+    levels: dict[str, set[str]] = {}
+    for entry in bundle.variant_index:
+        for lever, level in entry.levers.items():
+            levels.setdefault(lever, set()).add(level.content_hash)
+    texts: dict[str, dict[str, str]] = {}
+    for run in runs:
+        for lever, (digest, text) in profile.kind_contract(run.candidate_kind).level_texts(run).items():
+            if len(levels.get(lever, ())) > 1 and digest in levels[lever]:
+                kept = text if len(text) <= LEVEL_TEXT_CHARS else f"{text[: LEVEL_TEXT_CHARS - 1]}{ELISION}"
+                texts.setdefault(lever, {})[digest] = kept
+    surfaces = profile.sweepables.resolution_surfaces
+    facts = {
+        lever: LeverFacts(
+            unset_means=profile.sweepables.unset_means_of(lever),
+            knob=surfaces[lever].name if lever in surfaces and surfaces[lever].open_family is None else None,
+            texts=dict(sorted(texts.get(lever, {}).items())),
+        )
+        for lever in sorted(levels)
+    }
+    return {lever: held for lever, held in facts.items() if held != LeverFacts()}
 
 
 def _stratum_names(runs: Sequence[EvalRun], templates: Mapping[str, EvalTemplate]) -> dict[str, str]:

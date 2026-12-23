@@ -128,7 +128,7 @@ def _fold_lines(report: CampaignReport) -> list[str]:
 
 def _opened(shows: str) -> str:
     """What code read on an aspect as the line opening its fold: a sentence, its first word capitalized where it is
-    an article (``The evidence cannot tell…``); a line opening on a name keeps the name as given."""
+    an article (``The evidence leaves…``); a line opening on a name keeps the name as given."""
     return shows[:1].upper() + shows[1:] if shows.startswith("the ") else shows
 
 
