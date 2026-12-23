@@ -173,6 +173,13 @@ go. A render that raises names its page and width.
 **Documentation:** `WebBudget.page_chars` says that, under a cost cap, a page in text wider than four bytes a character
 can stop the web check at the criterion's hold: the claims left are skipped, never lost.
 
+### evals: a tag is held to the files that decide the certified statistics
+
+**Changed:** a tag or consumer pin is held to the files that decide the certified statistics
+(`stats_certificate.DECIDES`), no longer to every file the certification imports. `scripts/check-stats-certificate.py`
+refuses a commit only when one of those files is not the one certified, the certificate's record of files was altered,
+or a claim does not hold. Certify again when a deciding file changes, not before every tag.
+
 ### evals: a web step cut short says so, and the statistics certificate can be trusted (#1604, #1576, #1561)
 
 **Fixed:** under `nominate = "uncited"`, the `claims_web_skipped` caveat ("resume or rerun") now also counts a claim the

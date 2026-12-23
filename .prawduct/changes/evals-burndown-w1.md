@@ -26,9 +26,10 @@ watched dimension, and a writer cell the package broke is excluded (#1184, #1367
 #1574, #1273, #932, #1200). The quick path refuses a graded field no answer carried, takes a cell's time limit and files
 an interrupted comparison once (#1216, #1224, #1215, #1230, #1266, #1277, #1281, #1229). `RECORD=missing` records only
 the calls a recording lacks, and a replay miss fails the run even when the runner catches it (#1227, #1222). The claims
-steps bill a call through one function (part of #1575, #1500, #1483). Stored shapes: core minor 15.42
-(`EvalRun.results_priced`) and durable minor 17.23 (`BlindRead.earlier_reads`, `served_model` on the ratings, and no
-read-time bound on `ScheduleBars.window` and `behavior`).
+steps bill a call through one function (part of #1575, #1500, #1483). A tag is held to the files that decide the
+certified statistics, not to everything the certification imports (owner ruling, 2026-12-23). Stored shapes: core minor
+15.42 (`EvalRun.results_priced`) and durable minor 17.23 (`BlindRead.earlier_reads`, `served_model` on the ratings, and
+no read-time bound on `ScheduleBars.window` and `behavior`).
 
 ## Consumer note
 
