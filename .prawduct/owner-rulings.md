@@ -1,9 +1,11 @@
 # Owner Rulings
 
-<!-- The owner's own words, each time they decided something about this product, newest first.
-     Each entry says where the decision landed; the governing text lives there. A ruling that
-     reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
-     parses this file. -->
+<!-- The owner's own words, each time they decided something about this product, newest first
+     by the date that opens each entry; entries of one date are in no promised order. Each entry
+     says where the decision landed; the governing text lives there. A ruling that reverses an
+     earlier one is a new entry naming the one it replaces, by its date and subject, never by
+     "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
+     entry dated after the one before it and on a paragraph that appears twice. -->
 
 **2026-12-23 (every 3tears setting is named `THREETEARS_`; relayed).** Relayed by the scriob session, not heard
 directly in the session that recorded it: 3tears defines its settings and reads them only under `THREETEARS_` names.
@@ -79,10 +81,11 @@ previous flake PR was correct. We must never allow models to ship by declaring a
 what the pr did. Blocking on flakes doesn't help, a flake that fails 1/10 of the time will just pass the first try the
 second time". So `flaky_policy` stays `warn`, and no agent may clear a red test by calling it a flake: only a recorded
 rerun that passes says so. *Reading (this session's, not the owner's words):* the PR meant is #1379 (`--retry-failed`),
-so the reason for the 2026-12-21 "no retry of failed tests" ruling below no longer holds. Whether the retry goes back
+so the reason for the 2026-12-21 "no retry of failed tests" ruling no longer holds. Whether the retry goes back
 into #1558 and `evals/main` was put to the owner the same day; until answered, nothing is restored.
 
-**2026-12-21 (#1618 reaches evals/main).** Asked whether #1618, which the ruling above kept to the Discodon tag, should
+**2026-12-21 (#1618 reaches evals/main).** Asked whether #1618, which the 2026-12-21 ruling "#1618 upstream, tagged as `.34`" kept to the Discodon
+tag, should
 go into `evals/main` so the two lines don't drift apart, the owner: "yes to all". Its own commits only; the rest of
 that tag's line (#1597's work) lands through #1597.
 
@@ -109,7 +112,7 @@ taking #1618 (tagged in discodon-search-extract.34) into `evals/main`. Not grant
 
 **2026-12-21 (the search-billing verify pass runs past the version checks, under the 2026-12-18 ruling).** Applied,
 not asked again: the whole run of the base tree (evals/search-billing-base with the Critic's fixes, a70ca5345 + the
-change) is 74,692 passed in the default suite, and the release suite fails only
+change) passes the default suite, and the release suite fails only
 `test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads`, the two
 the 2026-12-18 ruling covers. The recorder refuses that run as evidence, so verify-resolutions of
 rev-20261221T153902Z-130e42a7 runs with `--force` under the ruling; any other red still stops the merge.
@@ -130,7 +133,7 @@ moves its pin past d1bb5f0fe. The `spend_by_mode` units read rode along at Disco
 again: the owner's 2026-12-18 ruling ("Yes those fails are normal... please continue", recorded on
 evals/claims-nominate-1587) covers `test_the_workspace_declares_an_honest_version` and
 `test_the_check_reads_the_ledger_the_caller_gate_reads` until the evals line takes v0.98.0. Both fail on merge-base
-a70ca5345 too; the whole run of 38e590f17 (2026-12-21T14:45Z) is 74,742 passed and those two failed. The
+a70ca5345 too; in the whole run of 38e590f17 (2026-12-21T14:45Z) those two alone failed. The
 verify-resolutions review runs with `--force` under it; any other red still stops the merge.
 
 **2026-12-21 (#1485 part 1 stays in the burn-down).** Asked whether #1485 part 1 (`campaign_disposition` replies with
@@ -160,7 +163,7 @@ runs with `--force` for those three alone; any other failing test still blocks.
 
 **2026-12-17 (#1447's last review runs past the version check).** Asked whether #1447's verify-resolutions review may run
 with `--force` while `test_api_growth_requires_a_minor_bump` is red, and the branch then be pushed, the owner: "yes to 1".
-It covers that one failure, the only one in the recorded run of the fixes (74,704 passed); any other red still stops the
+It covers that one failure, the only one in the recorded run of the fixes; any other red still stops the
 push, and a blocking finding is fixed first. The 0.98.0 bump stays the maintainer's (2026-10-19), and the owner tells them
 that #1447's required check waits on it.
 
@@ -204,7 +207,8 @@ naming what is still owed (a 2.0x on brooks-nas or markpace-mbp, and the review 
 enforcement-scan memo declaration (64c0ad50e) reaches develop through #1558, the test-speed PR, not on its own;
 (3) brooks-nuc's runner drops its `exclusive` label, taking it off the timing suites (done by the owner on that host).
 
-**2026-12-16 (#1555's backport is a pull request).** Refining item (3) of the ruling above, the owner: "Just a pr open
+**2026-12-16 (#1555's backport is a pull request).** Refining item (3) of the 2026-12-16 ruling ".27 past the same two timing reds", the
+owner: "Just a pr open
 for the backport, will get maintainer review". The fix goes to release/0.96.x as an open pull request, not merged by
 this session; the maintainers' review decides it. The PR states what is proven and what is still owed.
 
@@ -223,8 +227,7 @@ or markpace-mbp run shows the 2.0x and the Critic has cleared it.
 the .26 integration tree (`integrate/discodon-search-extract` at e563f1f28) is green except `integration_timing`: the
 same two filed reds as .25, #1555 (`test_rebuild_streams_speed_at_real_size`, measured 0.73x: six streams slower than
 one) and #1549 (`test_a_walked_change_applies_as_fast_as_a_bare_keyed_read`, measured 2.6x over its 2.0x bound), in code
-.26 does not change. Lint, typecheck, unit (71,366 passed), release, the pinned-version suites, integration (2,487
-passed) and the statistics certificate (223 of 223) are green. Asked whether to tag `.26` past them and whether to
+.26 does not change. Lint, typecheck, unit, release, the pinned-version suites, integration and the statistics certificate (223 of 223) are green. Asked whether to tag `.26` past them and whether to
 investigate and fix them, the owner: "Yes to tag, and yes to investigate and fix". Covers these two filed reds on this
 tag only; the next tag needs them fixed or a new ruling.
 
@@ -245,8 +248,8 @@ gets its own backlog item. Separately, Discodon's pin move to .25 is the owner's
 (`integrate/discodon-search-extract` at 67fbac904) came back green except `integration_timing`: two failures,
 `test_rebuild_streams_speed_at_real_size` (#1555, core delta-fold) and
 `test_multi_pod_rbac.py::test_a_walked_change_applies_as_fast_as_a_bare_keyed_read` (#1549, MCP RBAC). Both are filed,
-sit in code .25 does not change, and failed on `evals/main` before any .25 branch merged in. Lint, typecheck, unit
-(71,314 passed), release, the pinned-version suites, integration (2,487 passed) and the statistics certificate
+sit in code .25 does not change, and failed on `evals/main` before any .25 branch merged in. Lint, typecheck, unit,
+release, the pinned-version suites, integration and the statistics certificate
 (223 of 223) are green. Asked whether to tag `.25` with the two recorded in the tag message and pin notes, or to hold
 the tag until #1555 and #1549 are fixed, the owner: "Yes to all". This covers these two filed reds on this tag only.
 #1555, which has failed every run on 2026-12-15, is to be looked at as a real failure under load, not retried as a flake.
@@ -273,7 +276,7 @@ Not granted: a paid run on Discodon's behalf, merging into develop or main.
 **2026-12-15 (test-speed review past develop's release-record reds).** The Critic's verify-resolutions round on
 `chore/test-speed-develop` refused to start: the recorded test evidence carries 3 failures (test_api_surface x2,
 test_changelog_names_consumer_changes), red on develop itself until main's v0.96.7 records reach it with #1447, and
-the gate cannot mark a failure as outside the branch (unit suite 64,705 passed, 0 failed). Asked whether to run the
+the gate cannot mark a failure as outside the branch (the unit suite passed whole). Asked whether to run the
 round with `--force`, the 3 reds recorded as develop's, or hold the PR until #1447 or a records-only PR, the owner:
 "1 yes force". Not granted: forcing any later round past reds this branch causes.
 
@@ -404,7 +407,8 @@ follows, so memo-keyed results accrue toward the memo class's gate; from then on
 refuses the manifest on evals/main. (3) The memo class keeps the suite's 400,000-result target; it is not lowered.
 Owner: "1 yes ... 3. Yes 4. Yes".
 
-**2026-12-15 (one evals PR into develop).** Amends the ruling above: #1509 is merged into `evals/main`, and #1447 is
+**2026-12-15 (one evals PR into develop).** Amends the 2026-12-15 ruling "evals/main is the core branch": #1509 is merged into
+`evals/main`, and #1447 is
 updated to carry the whole evals line so there is one single evals PR into `develop` (opened and kept current, not
 merged by us). Done by retargeting #1509 at `evals/main` before evals/main takes the prep branch (GitHub then records
 #1509 merged), and by pushing evals/main's tip to #1447's branch `merge/main-0966-into-develop` (a fast-forward: its
@@ -476,7 +480,7 @@ check sweep over testament's uncacheable-test causes, with its before-and-after 
 *Reading (this session's, not the owner's words), for item (3):* the ask put to the owner was "Should I start the
 test-caching cleanup now, or leave it? 20 causes stop testament caching tests, the biggest being the clock read in
 `core/ddl/row_epoch.py`. I'd measure before and after." "Yes to all recs" therefore approves phase 1 of test
-cacheability now, measured before and after, under the 2026-12-03 and 2026-12-10 rulings below: testament's per-test
+cacheability now, measured before and after, under the 2026-12-03 and 2026-12-10 rulings: testament's per-test
 pin turned on in `.testament.toml`, the tests made to pass pinned and on the real clock, and no package or product
 structure added for the test tool. It lands in `build-plan-test-cacheability-p1.md` on `chore/test-cacheability-p1`
 (stacked on #1410), with the `packages/evals` part on `chore/test-cacheability-p1-evals` for the evals line. Items (1)
@@ -493,7 +497,8 @@ Postgres alone: "1". Landed in `threetears.enforcement.no_whole_reads.walker` (`
 `packages/enforcement/tests/no_whole_reads/test_walker_store_nearest.py`) and
 `threetears.core.backends.row_filter.nearest_checked`. Plan: `build-plan-filtered-store-contracts.md`.
 
-**2026-12-13 (later).** Replaces the part of the entry below that says the keyed helpers run on BigQuery. Shown that
+**2026-12-13 (later).** Replaces the part of the 2026-12-13 entry on BigQuery as a durable store that says the
+keyed helpers run on BigQuery. Shown that
 every keyed helper sends Postgres-only SQL, that none runs on the SQLite store either, and asked whether to (A) port
 the keyed helpers to BigQuery and SQLite now or (B) add only the shared optional contracts and leave the keyed helpers
 on Postgres, as they are for SQLite: "B". Asked after that for an issue saying the keyed helpers need support on the
@@ -589,7 +594,7 @@ merges), ahead of the maintainer's review.
 worktrees (the git-tidy list plus the text-reference branches and their worktrees, all contained in `evals/main`).
 
 **2026-12-12 (text reference: merge).** After the boundary review's fixes (verify-resolutions clean at `31e0495be`,
-suite 68869 passed, statistics claims re-certified 223 of 223 over the text map), the owner said "yes" to merging
+the whole suite passed, statistics claims re-certified 223 of 223 over the text map), the owner said "yes" to merging
 `evals/text-reference` into `evals/main`.
 
 **2026-12-11 (claims: .14 boundary).** After the cumulative review and its fixes (verify-resolutions clean, suite 68799
@@ -648,7 +653,8 @@ document of a provenance the criterion allows (for the ground step, one the cand
 any number of shown ids. **Whether the cited sentences support the claim is the grader's judgement**, stored for audit
 (its ids and the words it says it relied on, never checked) and measured by calibration with known answers (nicknames,
 initials, homonyms, references, relative values, date and number formats and locales, other languages), with the Bad
-arm reading below C as acceptance. This supersedes, in the entries above: the subject and value word checks, the
+arm reading below C as acceptance. This supersedes, in the 2026-12-11 entries "claims citation format", "claims
+citations: code parses no language" and "claims citations: word edges": the subject and value word checks, the
 adjacency limit, the subject id and linking words, and word-boundary matching for citations. It keeps: citing by id,
 the unresolved backstop (now for malformed replies), stored replies, and the extractor's excerpt match, which locates a
 claim in the candidate's own output.
@@ -678,7 +684,8 @@ the passage cannot occur; (2) the check that a value stands in the cited text is
 (casefold, whitespace, quote and dash characters, numbers against number words); (3) a citation may span a short run of
 adjacent ids, so a subject named in one sentence and its value in the next can be cited together. No classifier or
 second model judges whether a claim is present: code checks the structure of LLM output, never its prose (ruling
-2026-09-22). The unresolved path of the ruling above stays as the backstop, and the stored failure texts and replies
+2026-09-22). The unresolved path of the 2026-12-11 ruling "claims ground step" stays as the
+backstop, and the stored failure texts and replies
 are how the fix is confirmed.
 
 **2026-12-11 (claims ground step).** Discodon reported that one claim whose citation cannot be repaired loses the ground
@@ -814,7 +821,7 @@ discodon". Fast-forwarded and pushed. Not granted: merging #1163, a release.
 
 **2026-12-09 (05:50Z).** Asked (1) to file the host-dependent unit failures (copy-follower loop stall on markpace-mbp, evals render check, and #1447's CI failures on brooks-14th-mbp) as one issue, and (2) to record #1447's suite evidence as degraded, naming that issue, since both failing tests are main's 0.96.6 code unchanged by the merge, the owner said yes to both.
 
-**2026-12-09 (later still).** Item 2 above came back as a fresh question: since a patch-level sibling floor breaks the lockstep rule, is relying on the exact family pins consumers already use, with 0.97.0 as the clean line, enough for the 0.96.x mixed-install risk (#1451)? Recommendation: yes, and no new cross-package API in 0.96.x patches from here on. The owner said "yes to all". So no 0.96.8 for floors, the sibling bounds stay `>=X.Y.0,<X.Y+1.0`, and a 0.96.x patch adds no API another family package imports. Same answer: file the paired review's findings on v0.96.7's nats reply-route aging (two that can drop a reply across a handover, four nits) as ONE issue. Not granted: merging any PR, a tag, a yank.
+**2026-12-09 (later still).** Item 2 of the 2026-12-09 (later) entry (ship 0.96.8 with `>=0.96.7` floors) came back as a fresh question: since a patch-level sibling floor breaks the lockstep rule, is relying on the exact family pins consumers already use, with 0.97.0 as the clean line, enough for the 0.96.x mixed-install risk (#1451)? Recommendation: yes, and no new cross-package API in 0.96.x patches from here on. The owner said "yes to all". So no 0.96.8 for floors, the sibling bounds stay `>=X.Y.0,<X.Y+1.0`, and a 0.96.x patch adds no API another family package imports. Same answer: file the paired review's findings on v0.96.7's nats reply-route aging (two that can drop a reply across a handover, four nits) as ONE issue. Not granted: merging any PR, a tag, a yank.
 
 **2026-12-09 (later).** Asked (1) to refresh #1447 with `main`'s 0.96.7 and push, (2) to ship 0.96.8 from `release/0.96.x` with sibling floors raised to `>=0.96.7` and yank 0.96.6, (3) to file one issue each for the released-code bugs the #1447 review found (NATS size check ignoring the expects-answer header, urgent; `ProcessWorkers` and `functools.partial`; stale `NatsChangeLog.declare(anchor=...)`; cross-module private imports; hand-rolled cancels in `parked_writes.py`) plus the `test_keep_record_live` read-bound failure, and (4) to hold the evals cumulative review until #1447 merges, so one review covers both develop merges, the owner said "yes to all". Item 2 is held: a `>=0.96.7` floor breaks CLAUDE.md's lockstep rule, which `test_intra_family_version_bounds` enforces as `>=X.Y.0,<X.Y+1.0`, so it went back to the owner as a fresh question. Not granted: merging any PR, a tag, a yank.
 
@@ -980,7 +987,8 @@ pool's wait: "let's separate rate limiting from quota exhaustion. Assume all rat
 means retry. Quota exhaustion means move to next key. Hopefully we can tell the two apart." So a rate limit never
 moves the active key and is never a per-key state. It is retried on the same key, as the provider SDK retries it
 today, honouring `retry-after`. After those retries it reaches the caller unchanged. Only quota or credit
-exhaustion (and revoked or forbidden keys) moves to the next key. This replaces the Q4 ruling above (wait for the
+exhaustion (and revoked or forbidden keys) moves to the next key. This replaces the Q4 ruling of the 2026-11-26 entry on the model key pool's open
+questions (wait for the
 earliest `until`, cap default 0), which no longer has a case, and the rate-limit parts of KP-C2, C3, D3, H4 and K1.
 Lands in `docs/model-key-pool-requirements.md` and the build plan.
 
@@ -1002,7 +1010,7 @@ steady-state and no tracking issue was filed. Landed in `security-model.md` § D
 - Keep the force-push why as ratified on 2026-11-26.
 - From `CLAUDE.md` § Conventions, ratify only "uv only, no poetry"; the rest stays descriptive, held by config.
 - Do not ratify "consumers pin the whole family to one exact version" here: it binds downstream repos.
-- Record and ratify two earlier rulings that lived only in a session's notes (below, at their own dates).
+- Record and ratify two earlier rulings that lived only in a session's notes (at their own dates, 2026-10-28 and 2026-10-19).
 - Migrate the markdown backlog to GitHub Issues in `pacepace/3tears` with the approved batch (MOD-7R2K, MOD-4QW9),
   the cutover landing on #1305's branch.
 Landed in the `## Direction` sections of the strategy artifacts, the `project-preferences.md` Enforcement table,
