@@ -200,7 +200,12 @@ async def test_a_process_waiting_on_the_disk_in_every_window_could_not_measure()
 
 
 class _ScriptedHost:
-    """a :class:`HostTicker` whose idle loop is as late as the script says, once over each block it ticks beside."""
+    """a :class:`HostTicker` whose idle loop is exactly as late as the script says over each block it ticks beside.
+
+    Its ticks run end to end from the block's start past its end, each asking the host loop's 1 ms and waking ``late``
+    past it, so whatever window inside the block is judged, every tick it meets is ``late`` late and no more. Never
+    one tick spanning the block: its lateness would then carry the block's own wall time, which a busy host stretches
+    (beside 24 CPU burners a scripted 50 ms read 50.1-50.7 ms in 22 of 2,000 runs, 2026-12-23)."""
 
     script: Iterator[float] = iter(())
 
@@ -212,9 +217,15 @@ class _ScriptedHost:
         return self
 
     def __exit__(self, *exc: object) -> None:
-        late = next(_ScriptedHost.script)
         ended = time.perf_counter()
-        self.ticks = [(self._began, ended + 0.001 + late), (ended + 0.001 + late, ended + 0.002 + late)]
+        late = next(_ScriptedHost.script)
+        asked = self._began
+        ticks: list[Tick] = []
+        while asked <= ended:
+            woke = asked + 0.001 + late
+            ticks.append((asked, woke))
+            asked = woke
+        self.ticks = ticks
 
 
 @pytest.fixture
