@@ -14,10 +14,10 @@ with no class, style or script of its own:
 - ``.bluf``, page one: the ``h1`` headline; how weak the call is, only where it is weak (``.sure``); the ``.lede`` and
   the amber ``.flag`` where the document has one; the comparison table (``.versus``, a row group per measure, its verdict
   words set stronger the less likely luck is) with the one line saying how to read luck, and the arms it leaves out
-  (``.also``); the entries (``.points``), each a line opened by its bold lead-in; and the caveats (``.before``,
-  ``data-part="confidence"``): how sure the call is where no luck figure says it, the ones page one says run in after
-  their bold lead-in, then the rest in one closed ``<details>`` on the same line under their count, a checked one as
-  ``li.checked``; and on a finished page with review findings open, how many (``.open``, ``data-part="open"``), linked
+  (``.also``); the entries (``.points``), under an ``h2`` naming what they are read about, a ``dl`` of what each is and
+  what it says; and the caveats (``.before``, ``data-part="confidence"``): how sure the call is where no luck figure
+  says it, the ones page one says as an entry in a box of its own (``.weigh``), then the rest in one closed
+  ``<details>`` under their count, a checked one as ``li.checked``; and on a finished page with review findings open, how many (``.open``, ``data-part="open"``), linked
   to where they are listed;
 - each claim a ``section`` (``data-part="claim"``, ``id="claim-<place>"``) headed by its first sentence at its weight's
   size (an ``h2`` for a lead claim, an ``h3`` for support, a ``.takeaway`` paragraph for detail), what else it says as a
@@ -231,8 +231,23 @@ def _compare(compare: DocCompare) -> str:
     )
 
 
+#: The colon after a lead-in set in a column of its own: read aloud and copied, never drawn.
+_COLON = '<span class="colon">:</span>'
+
+
 def _entry(entry: DocEntry) -> str:
-    return f'<p dir="auto" data-slot="{escape(entry.key)}"><b>{_prose(entry.title)}:</b> {_prose(entry.text)}</p>'
+    return (
+        f'<div data-slot="{escape(entry.key)}"><dt dir="auto">{_prose(entry.title)}{_COLON}</dt>'
+        f'<dd dir="auto">{_prose(entry.text)}</dd></div>'
+    )
+
+
+def _entries(page: DocPage) -> list[str]:
+    """Page one's entries, a label column and a text column, under the heading that says what they are read about."""
+    if not page.decision:
+        return []
+    title = f"<h2>{_said(page.decision_title)}</h2>" if page.decision_title else ""
+    return [f'<div class="points" data-part="decision">{title}<dl>{"".join(map(_entry, page.decision))}</dl></div>']
 
 
 def _caveat_said(line: DocCaveatLine) -> str:
@@ -240,12 +255,16 @@ def _caveat_said(line: DocCaveatLine) -> str:
 
 
 def _confidence(confidence: DocConfidence, opened: str) -> str:
-    """How sure the call is where the page's table cannot say, then page one's caveats after their bold lead-in, set as
-    the entries above them are, and every other in one closed fold on the same line under their count, then how many review findings are
-    ``opened``, linked to their list; nothing where there is none of it."""
+    """How sure the call is where the page's table cannot say, then page one's caveats in the entries' two columns, boxed
+    apart from them (they qualify the call, where an entry supports it), every other in one closed fold under their
+    count, then how many review findings are ``opened``, linked to their list; nothing where there is none of it."""
     parts = [f'<p class="how-sure">{escape(confidence.sure)}</p>'] if confidence.sure else []
-    said = _prose(caveats_said(confidence))
-    lead = f'<p dir="auto"><b>{escape(BEFORE_RELYING)}:</b> {said}</p>' if said else ""
+    said = _prose(caveats_said(confidence, run_in=False))
+    lead = (
+        f'<dl><div><dt dir="auto">{escape(BEFORE_RELYING)}{_COLON}</dt><dd dir="auto">{said}</dd></div></dl>'
+        if said
+        else ""
+    )
     fold = ""
     if confidence.rest:
         words = "" if confidence.sure or confidence.form == "low" else f"<p>{escape(confidence.words)}</p>"
@@ -256,7 +275,8 @@ def _confidence(confidence: DocConfidence, opened: str) -> str:
     link = f'<p class="open" data-part="open"><a href="#findings">{escape(opened)}</a></p>' if opened else ""
     if lead or fold or link:
         # Spaces between them, so a part that wraps starts its line flush with the text above it.
-        parts.append(f'<div class="caveats">{" ".join(part for part in (lead, fold, link) if part)}</div>')
+        weigh = " weigh" if lead else ""
+        parts.append(f'<div class="caveats{weigh}">{" ".join(part for part in (lead, fold, link) if part)}</div>')
     if not parts:
         return ""
     return f'<div class="before" data-part="confidence" data-form="{escape(confidence.form)}">{"".join(parts)}</div>'
@@ -481,7 +501,7 @@ def doc_page_html(page: DocPage, *, static: bool = False, record: Sequence[str] 
         ),
         *([_compare(page.compare)] if page.compare is not None else []),
         *([f'<p class="also" data-part="also" dir="auto">{_prose(page.also_tested)}</p>'] if page.also_tested else []),
-        '<div class="points" data-part="decision">' + "".join(_entry(entry) for entry in page.decision) + "</div>",
+        *_entries(page),
         _confidence(page.confidence, open_findings_line(page)),
     ]
     parts = [

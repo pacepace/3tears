@@ -89,10 +89,15 @@ from threetears.evals.analysis.report.doc_page.words import (
     DEGRADED_TABLE,
     EXPLORE_HEADERS,
     EXPLORE_TITLE,
+    FOR_AND_AGAINST,
+    OPTIONS_DIFFER,
     PAGE_WORD,
     SEVERITY_WORDS,
     SLOT_TITLES,
+    SLOT_TITLES_NO_CONTROL,
     SURE_SAID,
+    SWITCH_FROM,
+    SWITCH_TO,
     UNRESOLVED,
 )
 from threetears.evals.analysis.report.keys.names import input_check_name
@@ -413,10 +418,42 @@ def _still_unsaid(caveats: Sequence[Sequence[str]], leads: Sequence[RankedCaveat
     return left
 
 
-def _lead_in(entry: DecisionEntry, index: int, reader: _Reader) -> str:
+def _entries_title(doc: ReportDoc, report_input: ReportInput, look: PageLook) -> str:
+    """The heading over page one's entries, which names what they are read about; empty where none says what is gained or
+    lost, since a heading that promises a change over "What is tangled" promises what is not there."""
+    if not any(entry.slot in FOR_AND_AGAINST for entry in doc.decision):
+        return ""
+    base = report_input.base_arm
+    if base is None or base.role != "control":
+        return OPTIONS_DIFFER
+    arms = doc.compare.arms if doc.compare is not None else [arm.id for arm in report_input.arms if arm.id != base.id]
+    if len(arms) == 1:
+        return SWITCH_TO.format(arm=look.arm(arms[0]).name)
+    return SWITCH_FROM.format(control=look.arm(base.id).name)
+
+
+def _entries(doc: ReportDoc, report_input: ReportInput, reader: _Reader) -> list[DocEntry]:
+    """Page one's entries, what is gained and what is lost first: the headline's own reasons, straight under it."""
+    base = report_input.base_arm
+    titles = SLOT_TITLES if base is not None and base.role == "control" else SLOT_TITLES | SLOT_TITLES_NO_CONTROL
+    said = [
+        DocEntry(
+            key=entry.slot,
+            title=_lead_in(entry, index, reader, titles),
+            text=reader.written(entry.text, f"decision[{index}].text"),
+        )
+        for index, entry in enumerate(doc.decision)
+    ]
+    return sorted(
+        said,
+        key=lambda entry: FOR_AND_AGAINST.index(entry.key) if entry.key in FOR_AND_AGAINST else len(FOR_AND_AGAINST),
+    )
+
+
+def _lead_in(entry: DecisionEntry, index: int, reader: _Reader, titles: Mapping[str, str]) -> str:
     """An entry's bold lead-in: the analyst's own, less a colon it wrote (the page writes it), else its slot word's."""
     if entry.title is None:
-        return SLOT_TITLES[entry.slot]
+        return titles[entry.slot]
     return reader.written(entry.title, f"decision[{index}].title").rstrip(" :.")
 
 
@@ -718,14 +755,8 @@ def build(
         compare=compared,
         also_tested=reader.written(doc.also_tested, "also_tested") if doc.also_tested is not None else "",
         confidence=_confidence(doc, reader, labels, order, luck=compared is not None and compared.luck),
-        decision=[
-            DocEntry(
-                key=entry.slot,
-                title=_lead_in(entry, index, reader),
-                text=reader.written(entry.text, f"decision[{index}].text"),
-            )
-            for index, entry in enumerate(doc.decision)
-        ],
+        decision_title=_entries_title(doc, report_input, look),
+        decision=_entries(doc, report_input, reader),
         claims=_explained_once(claims),
         explore=_explore(doc, reader),
         next=[

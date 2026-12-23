@@ -289,7 +289,15 @@ class DocPage(EvalDocumentModel):
     also_tested: ModelProse = Field(
         description="One or two sentences on the arms the table leaves out; empty for none."
     )
-    decision: list[DocEntry] = Field(description="Page one's entries, in the document's order.")
+    decision_title: str = Field(
+        default="",
+        exclude_if=lambda said: not said,
+        description="The heading over page one's entries, code's: what the gains and losses under it are read about. "
+        "Empty where no entry says either.",
+    )
+    decision: list[DocEntry] = Field(
+        description="Page one's entries: what gets better, then what gets worse, then the rest in the document's order."
+    )
     confidence: DocConfidence
     claims: list[DocClaim] = Field(description="The claims, in the document's order.")
     explore: TableBlock | None = Field(description="What a reader could change, as prose rows; None for none.")
@@ -333,14 +341,18 @@ _OPENERS = frozenset(
 )
 
 
-def caveats_said(confidence: DocConfidence) -> str:
+def caveats_said(confidence: DocConfidence, *, run_in: bool = True) -> str:
     """The caveats page one says, run in after its lead-in as its entries are: the first in lower case where it opens on
     a word that is no name.
 
     :param confidence: The page's confidence.
+    :param run_in: Whether they follow their lead-in on its line; False where they stand in a column of their own, and
+        so open as a sentence does.
     :return: The sentences; empty for none.
     """
     said = " ".join("".join(caveat_parts(line)) for line in confidence.leads)
+    if not run_in:
+        return said
     return said[:1].lower() + said[1:] if said.partition(" ")[0].lower() in _OPENERS else said
 
 

@@ -199,6 +199,8 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
             yield [inert(f"_{note}_")]
     if page.also_tested:
         yield [inert(one_line(page.also_tested))]
+    if page.decision_title:
+        yield [f"## {escaped(one_line(page.decision_title))}"]
     for entry in page.decision:
         yield [inert(f"**{one_line(entry.title)}:** {one_line(entry.text)}")]
     if caveats := _confidence(page.confidence):

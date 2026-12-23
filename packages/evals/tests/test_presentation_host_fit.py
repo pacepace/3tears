@@ -306,6 +306,8 @@ def test_every_face_is_the_host_s_else_a_local_stack_ending_in_a_generic_family(
     ):
         value = faces[variable]
         assert value.startswith(f"var({token},") and value.endswith(f"{generic})"), (variable, value)
+        # A condensed face the page does not ship falls back to a squeezed one on a reader's machine.
+        assert not re.search(r"Condensed|Narrow", value), (variable, value)
     assert not any(name.startswith("--f-") for name in (*by_scheme.declarations(), *by_attribute.declarations()))
 
 

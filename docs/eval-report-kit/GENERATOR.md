@@ -261,8 +261,8 @@ The renderer applies the kit (`kit/kit.css`, `kit/kit.js`). Don't restyle per re
 
 - **Host theming.** A host sets the seven `--host-*` tokens on the page's `<html>` tag (faces, text, muted text, surface, link, accent; `kit/API.md`). Series, status and sequential ramps are fixed so a brand color can never make a fail look like a pass.
 - **Both themes** are designed: tokens on `:root`, dark values under `prefers-color-scheme` and under `[data-theme="dark"]`. Heatmap cell text uses `--seq-tN` tokens because the dark ramp runs the other way.
-- **Type.** IBM Plex Sans Condensed for headlines, IBM Plex Sans for body and charts, IBM Plex Mono for ids and payloads, each as a local stack ending in a generic family. Tabular figures in tables and on axes.
-- **Layout.** A 44rem prose column; figures and tables break out to 68rem. Small multiples use auto-fill grids that collapse to one column. A table fits its frame first (cells of words wrap; numbers and ids hold their line); one still wider scrolls in its own container, its right edge fading while more lies past it and its first column staying in view; the page never scrolls sideways.
+- **Type.** IBM Plex Sans for headings, body and charts (a condensed face the page does not ship falls back to a squeezed one), IBM Plex Mono for ids and payloads, each as a local stack ending in a generic family. Tabular figures in tables and on axes.
+- **Layout.** A 44rem prose column; figures and tables break out to 68rem. Small multiples use auto-fit grids: a row of panels fills the width, and they collapse to one column. A table fits its frame first (cells of words wrap; numbers and ids hold their line); one still wider scrolls in its own container, its right edge fading while more lies past it and its first column staying in view; the page never scrolls sideways.
 - **Restraint.** Borders only on figures. No shadows or gradients but a scrolling table's edge fade. One emphasis per chart.
 
 ---

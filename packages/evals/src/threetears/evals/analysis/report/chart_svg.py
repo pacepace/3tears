@@ -2070,7 +2070,7 @@ def _panels(chart: Any, draw: _Drawer, title: str) -> str:
     model = _PANEL_MODELS[type(chart)]
     width = max(_PANEL_WIDTH, (chart.panel_min_rem or 0) * 16)
     style = (
-        f' style="grid-template-columns:repeat(auto-fill,minmax(min(100%,{_n(chart.panel_min_rem)}rem),1fr))"'
+        f' style="grid-template-columns:repeat(auto-fit,minmax(min(100%,{_n(chart.panel_min_rem)}rem),1fr))"'
         if chart.panel_min_rem is not None
         else ""
     )

@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: page one of a written report reads at a glance
+
+**Changed.**
+
+- Page one's entries are a label column and a text column with a rule between two, in place of same-size paragraphs, and the
+  caveat to weigh first stands in a box of its own. On a phone a label stands over its text.
+- The entries sit under a heading that says what they are read about: `What switching to <candidate> would change` for one
+  candidate against the control, `What switching from <control> would change` for more, `How the options differ` with no control. It
+  is code's, read off the comparison, so a stored report shows it without being written again (`DocPage.decision_title`,
+  empty where no entry says a gain or a loss).
+- The `in_its_favour` and `against_it` entries are titled `What gets better` and `What gets worse` (`In favour` and `Against` with
+  no control), and come first. The slot keys are unchanged, and so is a title the writer gave.
+- Headings use the body's faces. The stack named IBM Plex Sans Condensed, which no page ships, then Arial Narrow, so most
+  readers saw squeezed headings.
+- A row of chart panels fills its width: three panels no longer leave room for a fourth. A panel per aspect is titled with a
+  capital, as the tables name it.
+
 ### evals: a recording refuses a client asking for another temperature (#1659)
 
 **Changed.**
