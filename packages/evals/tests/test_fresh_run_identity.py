@@ -355,7 +355,9 @@ def test_every_candidate_kind_the_package_declares_is_held_to_the_fresh_run_inva
     assert {rung for rung, _ in _EXAMPLE_KINDS} == set(RUNGS), "a rung has no example held to the invariant"
 
 
-@pytest.mark.parametrize(("rung", "example"), sorted(_EXAMPLE_KINDS), ids=[f"{r}/{e}" for r, e in sorted(_EXAMPLE_KINDS)])
+@pytest.mark.parametrize(
+    ("rung", "example"), sorted(_EXAMPLE_KINDS), ids=[f"{r}/{e}" for r, e in sorted(_EXAMPLE_KINDS)]
+)
 def test_every_run_a_shipped_example_stores_records_every_coordinate(
     rung: str, example: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -253,9 +253,7 @@ class TestWhatAProposalReads:
         dear = {five[4]: 2.0}
         kept = [
             result.model_copy(
-                update={
-                    "host_measures": {**result.host_measures, "review_spend": dear.get(result.test_case_id, 0.002)}
-                }
+                update={"host_measures": {**result.host_measures, "review_spend": dear.get(result.test_case_id, 0.002)}}
             )
             for result in results
             if result.test_case_id in five

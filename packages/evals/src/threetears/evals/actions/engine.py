@@ -586,9 +586,9 @@ class CampaignUpdateParams(EvalBaseModel):
     arm_short_names: Annotated[dict[str, str | None] | None, CampaignChanges.model_fields["arm_short_names"]] = None
     campaign_arms: Annotated[list[dict[str, Any]] | None, CampaignChanges.model_fields["arms"]] = None
     exploratory: Annotated[bool, CampaignChanges.model_fields["exploratory"]] = False
-    control_from_run_id: Annotated[
-        str | None, CampaignChanges.model_fields["control_from_run_id"], NullIsAValue()
-    ] = None
+    control_from_run_id: Annotated[str | None, CampaignChanges.model_fields["control_from_run_id"], NullIsAValue()] = (
+        None
+    )
 
 
 class CampaignRunsParams(EvalBaseModel):
