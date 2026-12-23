@@ -1232,3 +1232,9 @@ withhold the luck figure at exactly one and a half times uneven trials (6 agains
 certification; and a subset option in `certify_stats.py` so the product claims can be rerun when runner, engine or
 store files move. The owner: "Yes to all, including flaky test". Landed on `evals/luck-uneven`
 (`build-plan-evals-luck-uneven.md`). Nothing here grants a merge, a pin move or a tag.
+
+**2026-12-23 (the luck follow-ups merge into evals/main).** Relayed by the Discodon session, which recorded it in its
+own rulings file: asked "Merge evals/luck-uneven into 3tears evals/main?", the owner: "1 yes". The merge is of
+fa37e2d19 (certificate 257 of 257, whole unit suite green, review clean, as that session reports). Not covered: a
+merge into develop or main, a tag, or Discodon's pin move. The owner gave the same answer in this session, to the same
+question: "1 yes".
