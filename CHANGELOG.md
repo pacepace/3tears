@@ -4189,6 +4189,29 @@ where the cgroup is not the limit; testament's runners set it to 4, so no test r
 **Consumers:** none unless the variable is set. A set value that is not a whole number of at least 1 (an empty one
 included) raises `ValueError` where the count is first read, at a tool pod's boot or a pool's first sizing.
 
+### backup: the globals dump connects to the dsn's own database
+
+**Fixed:** `PostgresDriver.dump_globals_argv` and `YugabyteDriver.dump_globals_argv` pass `--database=<the dsn's
+database>` to `pg_dumpall` / `ysql_dumpall`. Both tools ignore the database named in `--dbname` and connect to
+`postgres`, then `template1`, unless `--database` names one, so a backup role with no CONNECT on those two failed
+every `ClusterBackup.create_backup` at its first step ("User does not have CONNECT privilege"). The database is read
+from either dsn form libpq takes: a URI (its path, or a `dbname` query parameter) or `key=value` pairs. A dsn naming
+no database, or a name libpq would expand as a connection string (one holding `=` or starting `postgres://` /
+`postgresql://`), gets the argv it got before.
+
+**Added:** `make_temp_db_provisioner(..., template=None)`: a name makes the temp database `CREATE DATABASE ...
+TEMPLATE "<name>"`, for a restore role that may not CREATE EXTENSION and needs a template already holding them.
+`BackupConfig.excluded_databases` (default empty; a tuple or list of names, anything else raises `ValueError`):
+databases a cluster backup leaves out by exact name. Each one present in the cluster is logged at WARNING and
+recorded in the new `BackupManifest.excluded_databases`; a manifest written before reads it as empty, and an
+exclusion does not make a set incomplete. A database the role cannot connect to is still recorded failed in the
+manifest unless it is named here; nothing is left out on its own.
+
+**Consumers:** nothing to change. A host whose backup role may connect only to its own databases now gets a
+backup: hand `create_backup` a dsn naming a database the role can connect to, and name in `excluded_databases`
+every other database it cannot, or each is recorded failed and the set is incomplete. A host whose restore role may
+not CREATE EXTENSION passes `template=` a database holding the extensions its dumps create.
+
 ## v0.100.1 -- 2026-12-20
 
 ### core: a recreate's key work runs on a thread

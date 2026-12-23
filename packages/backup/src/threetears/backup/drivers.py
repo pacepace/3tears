@@ -16,6 +16,7 @@ import os
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping
 from typing import ClassVar, Protocol, runtime_checkable
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from threetears.backup.process import feed_stdin, pipe_through, stream_stdout
 
@@ -167,7 +168,7 @@ class PostgresDriver(DbDumpDriver):
         return ["pg_restore", "--no-owner", "--no-privileges", "--file=-"]
 
     def dump_globals_argv(self, dsn: str) -> list[str]:
-        return ["pg_dumpall", "--dbname", dsn, "--globals-only", "--no-role-passwords"]
+        return _globals_argv("pg_dumpall", dsn)
 
     def restore_sql_argv(self, dsn: str) -> list[str]:
         return ["psql", "--dbname", dsn, "--quiet", "--set", "ON_ERROR_STOP=1"]
@@ -240,10 +241,116 @@ class YugabyteDriver(DbDumpDriver):
     def dump_globals_argv(self, dsn: str) -> list[str]:
         # Yugabyte ships its own dumpall fork; role passwords are deliberately excluded on both
         # drivers — a backup must not become a credential store.
-        return ["ysql_dumpall", "--dbname", dsn, "--globals-only", "--no-role-passwords"]
+        return _globals_argv("ysql_dumpall", dsn)
 
     def restore_sql_argv(self, dsn: str) -> list[str]:
         return ["ysqlsh", "--dbname", dsn, "--quiet", "--set", "ON_ERROR_STOP=1"]
+
+
+_URI_SCHEMES = ("postgresql://", "postgres://")
+
+
+def _globals_argv(tool: str, dsn: str) -> list[str]:
+    """Argv for ``tool`` (pg_dumpall or its ysql_dumpall fork) dumping globals over ``dsn``.
+
+    The dumpall tools IGNORE the database named in ``--dbname``: they connect to ``postgres``,
+    then ``template1``, unless ``--database`` names one. A backup role with no CONNECT on either
+    therefore failed the whole set at its first step ("User does not have CONNECT privilege"),
+    though the dsn it was handed named a database it could read. So the dsn's own database is
+    passed as ``--database``; a dsn naming none keeps the tool's own default.
+
+    A name containing ``=`` or starting ``postgresql://`` / ``postgres://`` is NOT passed: the
+    tools hand ``--database`` to libpq as a ``dbname``, and libpq expands such a value as a whole
+    connection string, so the dump would connect somewhere other than the database named. For
+    that rare name the argv stays as it was before ``--database`` existed.
+
+    :param tool: the dumpall executable
+    :ptype tool: str
+    :param dsn: the connection string, URI or key=value
+    :ptype dsn: str
+    :return: the argv
+    :rtype: list[str]
+    """
+    argv = [tool, "--dbname", dsn]
+    database = _dsn_database(dsn)
+    if database and not _is_conninfo(database):
+        argv.append(f"--database={database}")
+    argv += ["--globals-only", "--no-role-passwords"]
+    return argv
+
+
+def _dsn_database(dsn: str) -> str | None:
+    """The database a libpq connection string names, or None when it names none.
+
+    Both forms libpq takes: a URI, whose path names the database and whose ``dbname`` query
+    parameter overrides it (libpq applies the query after the path), and ``key=value`` pairs.
+    The value is returned as written, never expanded: the dumpall tools read ``--dbname`` with
+    ``PQconninfoParse``, which does not expand a nested ``dbname`` either, and a value that would
+    be expanded when it is used is screened out by the caller (:func:`_is_conninfo`).
+
+    :param dsn: the connection string
+    :ptype dsn: str
+    :return: the database name, or None
+    :rtype: str | None
+    """
+    if dsn.startswith(_URI_SCHEMES):
+        parts = urlsplit(dsn)
+        database = unquote(parts.path[1:]) if parts.path.startswith("/") else ""
+        query = parse_qs(parts.query, keep_blank_values=True).get("dbname")
+        if query:
+            database = query[-1]
+        return database or None
+    return _conninfo_pairs(dsn).get("dbname") or None
+
+
+def _is_conninfo(value: str) -> bool:
+    """Whether libpq would expand ``value``, given as a ``dbname``, as a connection string."""
+    return "=" in value or value.startswith(_URI_SCHEMES)
+
+
+def _conninfo_pairs(conninfo: str) -> dict[str, str]:
+    """Parse ``key=value`` conninfo as libpq does: optional spaces around ``=``, single-quoted
+    values, and backslash escapes for a quote or a backslash. A later key wins over an earlier one.
+
+    :param conninfo: the key=value connection string
+    :ptype conninfo: str
+    :return: each keyword's value
+    :rtype: dict[str, str]
+    """
+    pairs: dict[str, str] = {}
+    i, end = 0, len(conninfo)
+    while i < end:
+        while i < end and conninfo[i].isspace():
+            i += 1
+        start = i
+        while i < end and conninfo[i] != "=" and not conninfo[i].isspace():
+            i += 1
+        key = conninfo[start:i]
+        while i < end and conninfo[i].isspace():
+            i += 1
+        if not key or i >= end or conninfo[i] != "=":
+            # not key=value at all; libpq refuses it, and the dump tool will say so in its own words
+            break
+        i += 1
+        while i < end and conninfo[i].isspace():
+            i += 1
+        value: list[str] = []
+        quoted = i < end and conninfo[i] == "'"
+        if quoted:
+            i += 1
+        while i < end:
+            char = conninfo[i]
+            if char == "\\" and i + 1 < end:
+                value.append(conninfo[i + 1])
+                i += 2
+                continue
+            if (quoted and char == "'") or (not quoted and char.isspace()):
+                i += 1
+                break
+            value.append(char)
+            i += 1
+        pairs[key] = "".join(value)
+    return pairs
 
 
 _EXTENSION_COMMENT = b"COMMENT ON EXTENSION "

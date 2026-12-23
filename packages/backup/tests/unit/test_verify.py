@@ -259,3 +259,37 @@ async def test_a_failing_drop_does_not_mask_the_body_s_own_error(monkeypatch: py
     with pytest.raises(RuntimeError, match="the real failure"):
         async with provision():
             raise RuntimeError("the real failure")
+
+
+async def _create_statement(**kwargs: Any) -> str:
+    """the CREATE DATABASE the provisioner sends, given ``make_temp_db_provisioner`` options."""
+    log: list[str] = []
+
+    async def connect(dsn: str) -> _FakeAdmin:
+        return _FakeAdmin(log)
+
+    provision = make_temp_db_provisioner("postgresql://admin@h/postgres", connect=connect, name_prefix="vr_", **kwargs)
+    async with provision() as temp_dsn:
+        database = temp_dsn.rsplit("/", 1)[1]
+    [create] = [s for s in log if s.startswith("CREATE DATABASE")]
+    return create.replace(database, "<db>")
+
+
+class TestTheTempDatabaseTemplate:
+    """a restore role that may not CREATE EXTENSION needs a template already holding the extensions."""
+
+    async def test_no_template_keeps_the_plain_statement(self) -> None:
+        assert await _create_statement() == 'CREATE DATABASE "<db>"'
+
+    async def test_an_explicit_none_is_the_same_as_none_given(self) -> None:
+        assert await _create_statement(template=None) == 'CREATE DATABASE "<db>"'
+
+    async def test_a_template_is_named_as_a_quoted_identifier(self) -> None:
+        assert (
+            await _create_statement(template="restore_template") == 'CREATE DATABASE "<db>" TEMPLATE "restore_template"'
+        )
+
+    async def test_a_double_quote_in_the_template_name_is_doubled(self) -> None:
+        """the name is an identifier, so a quote inside it cannot end it and start SQL."""
+        statement = await _create_statement(template='odd"name')
+        assert statement == 'CREATE DATABASE "<db>" TEMPLATE "odd""name"'
