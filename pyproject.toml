@@ -465,6 +465,10 @@ filterwarnings = [
     # discord.py 2.7.1, the newest release, calls ``asyncio.iscoroutinefunction`` inside its own
     # ``Client.event``; nothing on our side can change the call. Remove when discord.py does.
     "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:discord.client",
+    # langchain-claude-code 0.1.0, the only release, declares a pydantic v1 ``class Config`` on ``ClaudeChatModel``,
+    # which pydantic 2 warns about when threetears.models.providers.claude_cli imports it; nothing on our side can
+    # change the class. Remove when langchain-claude-code moves to ``model_config = ConfigDict(...)``.
+    "ignore:Support for class-based `config` is deprecated:pydantic.warnings.PydanticDeprecatedSince20:langchain_claude_code.claude_chat_model",
 ]
 markers = [
     "integration: marks tests that require docker-backed services; run with -m integration",
