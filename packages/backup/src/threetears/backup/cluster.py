@@ -43,7 +43,7 @@ import asyncio
 import hashlib
 import os
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Protocol, cast, runtime_checkable
@@ -516,33 +516,60 @@ class ClusterBackup:
 
     # ------------------------------------------------------------------ retention / delete
 
-    async def plan_retention(self) -> RetentionDecision:
+    async def plan_retention(self, *, eligible: Collection[str] | None = None) -> RetentionDecision:
         """Compute (without deleting) which SETS the GFS policy would keep vs prune.
 
         The unit of retention is the whole set — a manifest and every dump it names live and
         die together, because a set missing one database is not a smaller backup, it is a
-        broken one.
+        broken one. Each set's record key is its ``backup_id`` in canonical string form.
+
+        :param eligible: the record keys (each set's ``backup_id`` as a string) of the sets retention may judge --
+            the ones that passed restore verification -- or ``None`` to judge every listed set. A
+            listed set not named here holds no slot and is reported in ``not_judged``, never in
+            ``delete``; a key naming no listed set is ignored. The listing cannot tell a set that
+            restores from one that does not, so without this a run of failed nights can push the
+            restorable ones out.
+        :ptype eligible: Collection[str] | None
+        :return: the decision: ``keep`` and ``delete`` over the judged sets, ``not_judged`` the rest
+        :rtype: RetentionDecision
+        :raises TypeError: when ``eligible`` is a ``str`` or ``bytes``, or holds a key that is not a
+            ``str`` (a ``UUID`` included: pass each id as a string)
         """
         manifests = await self.list_manifests()
         records = [
             BackupRecord(key=str(m.backup_id), created_at=m.created_at, size_bytes=m.total_size_bytes)
             for m in manifests
         ]
-        return GfsRetention.from_config(self._config).select(records)
+        return GfsRetention.from_config(self._config).select(records, eligible=eligible)
 
-    async def apply_retention(self) -> RetentionDecision:
-        """Prune whole sets outside the GFS policy. Requires ``allow_delete``.
+    async def apply_retention(self, *, eligible: Collection[str] | None = None) -> RetentionDecision:
+        """Prune the judged sets outside the GFS policy, each whole. Requires ``allow_delete``.
 
+        Only ``decision.delete`` is deleted. A set in ``not_judged`` (listed, not in ``eligible``)
+        is never deleted here: removing a set that failed verification is the caller's own
+        :meth:`delete_set`.
+
+        :param eligible: as :meth:`plan_retention` takes it; ``None`` judges every listed set
+        :ptype eligible: Collection[str] | None
+        :return: the decision that was applied
+        :rtype: RetentionDecision
         :raises SetDeleteNotAllowedError: when ``config.allow_delete`` is False.
+        :raises TypeError: when ``eligible`` is a ``str`` or ``bytes``, or holds a key that is not a ``str``
         """
         if not self._config.allow_delete:
             raise SetDeleteNotAllowedError("retention prune requires config.allow_delete=True")
-        decision = await self.plan_retention()
+        decision = await self.plan_retention(eligible=eligible)
         for record in decision.delete:
             await self.delete_set(UUID(record.key))
         log.info(
             "set retention pruned",
-            extra={"extra_data": {"deleted": len(decision.delete), "kept": len(decision.keep)}},
+            extra={
+                "extra_data": {
+                    "deleted": len(decision.delete),
+                    "kept": len(decision.keep),
+                    "not_judged": len(decision.not_judged),
+                }
+            },
         )
         return decision
 

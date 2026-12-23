@@ -4444,6 +4444,29 @@ app start, plus one per build in tests and scripts. At the relock: pass `owns_st
 `await engine.aclose()` for each engine at shutdown. 14-eng-ai-bot builds neither engine any more (its hub backup
 engine is retired), so nothing to change there.
 
+### backup: retention judges only the backups the caller names as verified
+
+**Fixed:** `BackupEngine.plan_retention` / `apply_retention` and `ClusterBackup.plan_retention` / `apply_retention`
+ran GFS retention over every backup listed under the prefix, and a listing cannot tell a backup that restores from one
+that does not. After nights whose backups failed restore verification, the next prune kept the newest backup of each
+daily, weekly and monthly slot, the unverified ones included, and deleted the older backups that restore.
+
+**Added:** `eligible: Collection[str] | None = None`, keyword-only, on all four methods and on `GfsRetention.select`,
+which both engines call. `None` judges every listed backup, as before. Given, the policy judges only the listed
+backups whose key is in it: any other listed backup holds no slot, pushes no judged backup out, and is never deleted
+by retention. A key naming no listed backup is ignored, and an empty `eligible` judges nothing and deletes nothing. A
+`str` or `bytes` `eligible`, or one holding a key that is not a `str`, raises `TypeError` before anything is
+deleted: a string is a collection of its characters, and a `UUID` never equals a record's key, so either would judge
+nothing silently. A `BackupEngine` backup's key is its object key; a `ClusterBackup` set's is `str(backup_id)`, the
+key its decision records already carry. `RetentionDecision.not_judged` (a tuple of `BackupRecord`, default empty, so
+every existing construction still works) lists the backups retention was told not to judge, newest first; `keep` and
+`delete` hold judged backups only. The `gfs retention evaluated`, `retention pruned` and `set retention pruned` log
+lines carry its count as `not_judged`.
+
+**Consumers:** with `eligible` unset nothing changes. scriob passes the keys of the runs its `backup_runs` catalogue
+records as verified. Retention never prunes an unverified backup, so a caller that passes `eligible` deletes its failed
+backups itself, with `BackupEngine.delete_backup(key)` or `ClusterBackup.delete_set(backup_id)`.
+
 ### backup: the globals dump connects to the dsn's own database
 
 **Fixed:** `PostgresDriver.dump_globals_argv` and `YugabyteDriver.dump_globals_argv` pass `--database=<the dsn's

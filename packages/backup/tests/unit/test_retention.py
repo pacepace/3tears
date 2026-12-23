@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from uuid import UUID
 
 import pytest
 from pydantic import SecretStr
 
 from threetears.backup.config import BackupConfig
-from threetears.backup.retention import BackupRecord, GfsRetention
+from threetears.backup.retention import BackupRecord, GfsRetention, RetentionDecision
 
 
 def _rec(iso: str) -> BackupRecord:
@@ -113,3 +114,101 @@ def test_from_config() -> None:
 def test_rejects_zero_retention(field: str) -> None:
     with pytest.raises(ValueError, match=field):
         GfsRetention(**{field: 0})
+
+
+# ---------------------------------------------------------------------- eligible: judge only verified backups
+
+
+def test_eligible_none_judges_every_record_as_before() -> None:
+    records = [_rec(f"2026-07-{d:02d}") for d in range(1, 21)]
+    policy = GfsRetention(daily=3, weekly=2, monthly=1)
+
+    unset = policy.select(records)
+    explicit = policy.select(records, eligible=None)
+
+    assert explicit == unset
+    assert explicit.not_judged == ()
+    assert _keys(explicit.keep) | _keys(explicit.delete) == _keys(tuple(records))
+
+
+def test_failed_nights_keep_the_older_verified_backup_and_delete_none_of_themselves() -> None:
+    # the 1st and 2nd restored; the 3rd..9th failed verification. Judged over everything, daily=3
+    # keeps the 7th..9th and deletes both backups that restore.
+    verified = ["2026-07-01", "2026-07-02"]
+    failed = [f"2026-07-{d:02d}" for d in range(3, 10)]
+    records = [_rec(iso) for iso in verified + failed]
+    policy = GfsRetention(daily=3, weekly=1, monthly=1)
+
+    everything = policy.select(records)
+    assert _keys(everything.delete) >= set(verified), "the defect: judging every listing prunes the verified"
+
+    decision = policy.select(records, eligible=verified)
+
+    assert _keys(decision.keep) == set(verified)
+    assert decision.delete == ()
+    assert _keys(decision.not_judged) == set(failed)
+
+
+def test_an_unjudged_record_never_occupies_a_slot() -> None:
+    # daily=1: the newest JUDGED day keeps its backup. The unjudged 9th is newer and the same week
+    # and month, so if it took a slot the 8th would be pushed to delete.
+    records = [_rec("2026-07-07"), _rec("2026-07-08"), _rec("2026-07-09")]
+    decision = GfsRetention(daily=1, weekly=1, monthly=1).select(records, eligible={"2026-07-07", "2026-07-08"})
+
+    assert _keys(decision.keep) == {"2026-07-08"}
+    assert _keys(decision.delete) == {"2026-07-07"}
+    assert _keys(decision.not_judged) == {"2026-07-09"}
+
+
+def test_keep_delete_and_not_judged_partition_the_input() -> None:
+    records = [_rec(f"2026-07-{d:02d}") for d in range(1, 21)]
+    eligible = {f"2026-07-{d:02d}" for d in range(1, 21, 2)}
+    decision = GfsRetention(daily=3, weekly=2, monthly=1).select(records, eligible=eligible)
+
+    keep, delete, not_judged = _keys(decision.keep), _keys(decision.delete), _keys(decision.not_judged)
+    assert keep | delete == eligible
+    assert not_judged == _keys(tuple(records)) - eligible
+    assert len(decision.keep) + len(decision.delete) + len(decision.not_judged) == len(records)
+    assert [r.key for r in decision.not_judged] == sorted(not_judged, reverse=True), "newest first, like keep"
+
+
+def test_an_eligible_key_naming_no_record_is_ignored() -> None:
+    records = [_rec("2026-07-07"), _rec("2026-07-08")]
+    decision = GfsRetention(daily=1, weekly=1, monthly=1).select(
+        records, eligible=["2026-07-07", "2026-07-08", "2026-06-01-already-gone"]
+    )
+
+    assert _keys(decision.keep) == {"2026-07-08"}
+    assert _keys(decision.delete) == {"2026-07-07"}
+    assert decision.not_judged == ()
+
+
+def test_empty_eligible_judges_nothing_and_deletes_nothing() -> None:
+    records = [_rec(f"2026-07-{d:02d}") for d in range(1, 11)]
+    decision = GfsRetention(daily=1, weekly=1, monthly=1).select(records, eligible=())
+
+    assert decision.keep == ()
+    assert decision.delete == ()
+    assert _keys(decision.not_judged) == _keys(tuple(records))
+
+
+@pytest.mark.parametrize("eligible", ["2026-07-08", b"2026-07-08"])
+def test_a_string_eligible_is_refused(eligible: object) -> None:
+    # a str is a Collection[str] of its characters: accepted, it would judge nothing and say nothing.
+    records = [_rec("2026-07-08")]
+    with pytest.raises(TypeError, match="not one"):
+        GfsRetention().select(records, eligible=eligible)  # type: ignore[arg-type]
+
+
+def test_a_non_str_eligible_key_is_refused() -> None:
+    # a UUID never equals the str key a ClusterBackup set's record carries, so it would judge nothing.
+    backup_id = UUID("019470a8-b5c3-7def-8123-456789abcdef")
+    records = [BackupRecord(key=str(backup_id), created_at=datetime(2026, 7, 8, tzinfo=UTC))]
+    with pytest.raises(TypeError, match="must be str"):
+        GfsRetention().select(records, eligible=[backup_id])  # type: ignore[list-item]
+
+
+def test_a_decision_built_without_not_judged_still_constructs() -> None:
+    record = _rec("2026-07-08")
+    decision = RetentionDecision(keep=(record,), delete=())
+    assert decision.not_judged == ()

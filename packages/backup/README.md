@@ -14,6 +14,11 @@ drops into any 3tears app.
 - **Postgres *and* Yugabyte.** A pluggable `DbDumpDriver` wraps the right dump
   tool; the engine autodetects the target from `version()`.
 - **GFS retention.** Keep N daily / weekly / monthly backups; prune the rest.
+  Pass `eligible=` (the keys of the backups that passed restore verification;
+  a cluster set's key is `str(backup_id)`) to `plan_retention` /
+  `apply_retention` and only those are judged: any other backup holds no slot
+  and is never pruned, so failed nights cannot push restorable backups out.
+  Deleting a failed backup is then your own `delete_backup` / `delete_set`.
 - **Restore-verified.** Backups are proven by restoring into a throwaway
   temporary database, with an optional hook to spin a stack against it.
 

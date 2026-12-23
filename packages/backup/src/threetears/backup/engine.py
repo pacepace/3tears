@@ -10,7 +10,7 @@ gated on ``config.allow_delete``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
 from uuid import uuid7
 
@@ -147,23 +147,50 @@ class BackupEngine:
         records.sort(key=lambda r: r.created_at, reverse=True)
         return records
 
-    async def plan_retention(self) -> RetentionDecision:
-        """Compute (without deleting) which backups GFS retention would keep vs prune."""
+    async def plan_retention(self, *, eligible: Collection[str] | None = None) -> RetentionDecision:
+        """Compute (without deleting) which backups GFS retention would keep vs prune.
+
+        :param eligible: the keys of the backups retention may judge -- the ones that passed restore
+            verification -- or ``None`` to judge every listed backup. A listed backup not named here
+            holds no slot and is reported in ``not_judged``, never in ``delete``; a key naming no
+            listed backup is ignored. The listing cannot tell a backup that restores from one that
+            does not, so without this a run of failed nights can push the restorable ones out.
+        :ptype eligible: Collection[str] | None
+        :return: the decision: ``keep`` and ``delete`` over the judged backups, ``not_judged`` the rest
+        :rtype: RetentionDecision
+        :raises TypeError: when ``eligible`` is a ``str`` or ``bytes``, or holds a key that is not a ``str``
+        """
         records = await self.list_backups()
-        return GfsRetention.from_config(self._config).select(records)
+        return GfsRetention.from_config(self._config).select(records, eligible=eligible)
 
-    async def apply_retention(self) -> RetentionDecision:
-        """Prune backups outside the GFS policy. Requires ``allow_delete``.
+    async def apply_retention(self, *, eligible: Collection[str] | None = None) -> RetentionDecision:
+        """Prune the judged backups outside the GFS policy. Requires ``allow_delete``.
 
+        Only ``decision.delete`` is deleted. A backup in ``not_judged`` (listed, not in ``eligible``)
+        is never deleted here: removing a backup that failed verification is the caller's own
+        :meth:`delete_backup`.
+
+        :param eligible: as :meth:`plan_retention` takes it; ``None`` judges every listed backup
+        :ptype eligible: Collection[str] | None
+        :return: the decision that was applied
+        :rtype: RetentionDecision
         :raises DeleteNotAllowedError: when ``config.allow_delete`` is False.
+        :raises TypeError: when ``eligible`` is a ``str`` or ``bytes``, or holds a key that is not a ``str``
         """
         if not self._config.allow_delete:
             raise DeleteNotAllowedError("retention prune requires config.allow_delete=True")
-        decision = await self.plan_retention()
+        decision = await self.plan_retention(eligible=eligible)
         if decision.delete:
             await self._store.delete_many([r.key for r in decision.delete])
         log.info(
-            "retention pruned", extra={"extra_data": {"deleted": len(decision.delete), "kept": len(decision.keep)}}
+            "retention pruned",
+            extra={
+                "extra_data": {
+                    "deleted": len(decision.delete),
+                    "kept": len(decision.keep),
+                    "not_judged": len(decision.not_judged),
+                }
+            },
         )
         return decision
 
