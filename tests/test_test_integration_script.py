@@ -58,12 +58,12 @@ _RECORD_CALL = (
 )
 
 #: a stand-in executable: appends one line to ``calls`` (``_RECORD_CALL``), and one to ``gates``, its name and then
-#: every variable it was given named like one of test.sh's environment gates (starting RECORD, TAVILY or
+#: every variable it was given named like one of test.sh's environment gates (starting THREETEARS_EVALS_RECORD, TAVILY or
 #: THREETEARS_LIVE); then exits ``code``
 _RECORDER = (
     "#!/bin/sh\n"
     + _RECORD_CALL
-    + 'line="$(basename "$0")"; for gate in $(env | cut -d= -f1 | grep -E "^(RECORD|TAVILY|THREETEARS_LIVE)" | sort); '
+    + 'line="$(basename "$0")"; for gate in $(env | cut -d= -f1 | grep -E "^(THREETEARS_EVALS_RECORD|TAVILY|THREETEARS_LIVE)" | sort); '
     'do line="$line$tab$gate"; done\n'
     'printf "%s\\n" "$line" >> "{gates}"\n'
     "exit {code}\n"
@@ -569,7 +569,7 @@ class TestWhenThePoolRouteIsNotTaken:
 class TestEnvironmentGates:
     """test.sh keeps a run local under an environment gate; the integration suite's pool call must not be kept."""
 
-    _GATES = {"RECORD": "1", "TAVILY_API_KEY": "a-key", "THREETEARS_LIVE_CLAUDE_CLI": "1"}
+    _GATES = {"THREETEARS_EVALS_RECORD": "1", "TAVILY_API_KEY": "a-key", "THREETEARS_LIVE_CLAUDE_CLI": "1"}
 
     def test_the_pool_call_runs_without_the_gates(self, repo: Path) -> None:
         """with every kind of gate set, the suite still goes to the pool, which sees none of them.
@@ -588,7 +588,7 @@ class TestEnvironmentGates:
     @pytest.mark.parametrize(
         ("name", "is_a_gate"),
         [
-            ("RECORD", True),
+            ("THREETEARS_EVALS_RECORD", True),
             ("TAVILY_API_KEY", True),
             ("THREETEARS_LIVE_CLAUDE_CLI", True),
             ("THREETEARS_LIVE_price2", True),

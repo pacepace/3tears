@@ -121,7 +121,7 @@ def _spent_id(key: tuple[str, str]) -> tuple[str, str]:
 
 @dataclass(frozen=True, slots=True)
 class _KeyChain:
-    """The keys a model sends on, in order: its provider's variable, then each variable ``<VARIABLE>_FALLBACKS`` names.
+    """The keys a model sends on, in order: its provider's variable, then each variable ``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` names.
 
     One key (one passed as ``api_key=``, or a variable with no fallbacks) never fails over. Every model whose chain
     holds a key reads the same :data:`_SPENT_KEYS`, and marking a key spent is idempotent and runs without an
@@ -161,7 +161,7 @@ class _KeyChain:
 
 
 def _keys_from_environment(variable: str) -> _KeyChain | None:
-    """The chain ``variable`` and ``<variable>_FALLBACKS`` name (:func:`fallback_key_variables`, which refuses a list
+    """The chain ``variable`` and ``THREETEARS_EVALS_<variable>_FALLBACKS`` name (:func:`fallback_key_variables`, which refuses a list
     naming an unset variable, ``variable`` itself or one twice), read from the environment; ``None`` when ``variable``
     itself is unset, which the caller refuses as a missing key."""
     primary = os.environ.get(variable)
@@ -173,9 +173,9 @@ def _keys_from_environment(variable: str) -> _KeyChain | None:
 
 @cache
 def _run_started_at() -> float:
-    """When this run first built a model to record under ``RECORD=1``, read once and kept.
+    """When this run first built a model to record under ``THREETEARS_EVALS_RECORD=1``, read once and kept.
 
-    Under ``RECORD=1`` a recording last written before it is from an earlier run and is started afresh; one written
+    Under ``THREETEARS_EVALS_RECORD=1`` a recording last written before it is from an earlier run and is started afresh; one written
     since is this run's, and is added to. The clock is read on the first call, never at import, so importing the
     module is a pure definition. A file system stamps a write with a clock coarser than ``time.time()``, so the
     instant is taken one second early: a recording written just after the first call is never read as older than it.
@@ -982,7 +982,7 @@ class Model:
     (``Completion.maybe_billed_sends``), which its usage row counts in turn (``RoleUsage.maybe_billed_sends``).
 
     **Keys.** A model handed no ``api_key=`` reads its provider's variable (``ANTHROPIC_API_KEY``), then the
-    variables ``<VARIABLE>_FALLBACKS`` names, a comma list tried in order
+    variables ``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` names, a comma list tried in order
     (``ANTHROPIC_API_KEY_LUMENS,ANTHROPIC_API_KEY_3``).
     When the provider says a key's credit is spent (:attr:`ProviderError.credit_spent
     <threetears.evals.providers.ProviderError>`), the same request is sent again on the next key, which the refused
@@ -990,7 +990,7 @@ class Model:
     WARNING naming the two variables, never a key. When every key is spent, the account failure is raised naming every
     variable tried. No other failure fails over. A fallback the environment does not set is refused at construction.
 
-    **Recording.** Given ``recording=``, a file that exists is replayed, offline and free, and ``RECORD=1`` in the
+    **Recording.** Given ``recording=``, a file that exists is replayed, offline and free, and ``THREETEARS_EVALS_RECORD=1`` in the
     environment records it again live (started afresh by the first model built on it in the run). A file that does
     not exist yet is recorded live. A replay serves only calls recorded under the same model and request settings,
     and refuses any other by name (:class:`~threetears.evals.testing.RecordingRefused`). **A replay serves each
@@ -1006,7 +1006,7 @@ class Model:
     :class:`~threetears.evals.schema.ToolTurnClient` port) and :meth:`turn_price_ceiling` bounds it; any other route
     is refused, naming the one that works. ``turn_recording=`` records or replays them per named session
     (:meth:`turn_session`, through :class:`~threetears.evals.testing.RecordedTurns`): a file that exists is always
-    replayed, whatever ``RECORD`` says, and one that does not is recorded live; a turn recording is never recorded
+    replayed, whatever ``THREETEARS_EVALS_RECORD`` says, and one that does not is recorded live; a turn recording is never recorded
     again. With one set, :meth:`turn` itself refuses and names :meth:`turn_session`.
 
     **Pricing.** Every call, a completion and a tool turn alike, is bounded before it is sent and priced after it
@@ -1061,7 +1061,7 @@ class Model:
         :param provider: ``"openrouter"``, ``"anthropic"`` or ``"openai"``; required for a bare id with no ``base_url``.
         :ptype provider: Provider | None
         :param api_key: The key, or ``None`` to read the provider's variable and the fallback keys
-            ``<VARIABLE>_FALLBACKS`` names (the class docstring's **Keys**). A key passed here never fails over:
+            ``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` names (the class docstring's **Keys**). A key passed here never fails over:
             which key a call spends is then the host's choice.
         :ptype api_key: str | None
         :param base_url: An OpenAI-compatible endpoint's root (``https://api.deepseek.com/v1``), or ``None``.
@@ -1083,7 +1083,7 @@ class Model:
             file being loaded (``python -m threetears.evals FILE``), else in the working directory.
         :ptype recording: str | os.PathLike[str] | None
         :param turn_recording: A tool-turn recording, per session (:meth:`turn_session`): replayed when the file exists,
-            whatever ``RECORD`` says, else recorded live; read where ``recording`` is. Anthropic only. A model replaying
+            whatever ``THREETEARS_EVALS_RECORD`` says, else recorded live; read where ``recording`` is. Anthropic only. A model replaying
             one still sends its completions live, so it still needs a key unless ``recording`` replays those.
         :ptype turn_recording: str | os.PathLike[str] | None
         :param catalogue: The price catalogue to share with other models, or ``None`` for one of its own.
@@ -1121,7 +1121,7 @@ class Model:
             beside a ``catalogue`` prices every call from that catalogue, as before.
         :ptype pricer: Pricer | None
         :raises ValueError: A bare id with no provider, an unknown provider, no key for a live model (naming the
-            variable), a ``<VARIABLE>_FALLBACKS`` naming a variable the environment does not set, the primary itself
+            variable), a ``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` naming a variable the environment does not set, the primary itself
             or one variable twice, ``transport``, ``timeout`` or ``headers`` beside ``http``, ``own_http`` without it,
             or a setting that is the caller's error (an effort that is neither a word nor a budget, a budget not below
             ``max_tokens``, an Anthropic budget below 1024), or a ``catalogue_fetch_timeout`` that is not above zero;
@@ -1169,7 +1169,7 @@ class Model:
             reasoning_effort=asked.reasoning_effort,
             reasoning_max_tokens=asked.reasoning_max_tokens,
         )
-        rerecording = os.environ.get("RECORD") == "1"
+        rerecording = os.environ.get("THREETEARS_EVALS_RECORD") == "1"
         replaying = self.recording is not None and self.recording.exists() and not rerecording
         self._client: _Live | RecordedCompletions
         self._live: _Live | None = None
@@ -1181,7 +1181,7 @@ class Model:
             self._refuse_turns_off_anthropic()
             if (refused := turn_settings_refusal(id, asked)) is not None:
                 raise ValueError(refused)
-            # A turn recording that exists is only ever replayed, whatever RECORD says: it is never recorded again.
+            # A turn recording that exists is only ever replayed, whatever THREETEARS_EVALS_RECORD says: it is never recorded again.
             if self.turn_recording.exists():
                 self._turns = RecordedTurns.replay(self.turn_recording)
                 self._turns_replay = True

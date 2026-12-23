@@ -745,7 +745,7 @@ async def test_a_judge_recorded_over_stored_pages_replays_in_a_fresh_store_with_
 ) -> None:
     arms = _kairo_arms(tmp_path)
     recording = tmp_path / "recordings" / "judge.jsonl"
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     recorder = Model(
         JUDGE,

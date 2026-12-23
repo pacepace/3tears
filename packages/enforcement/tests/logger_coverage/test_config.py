@@ -14,7 +14,7 @@ class TestDefaults:
         assert config.repo_root == tmp_path
         assert config.src_roots is None
         assert config.exemptions_path is None
-        assert config.mode_env_var == "LOGGER_COVERAGE_ENFORCEMENT_MODE"
+        assert config.mode_env_var == "THREETEARS_LOGGER_COVERAGE_ENFORCEMENT_MODE"
         assert config.exempt_files == {}
         assert config.logger_factory_names == frozenset({"get_logger"})
         assert config.expected_var_names == frozenset({"log", "_logger"})

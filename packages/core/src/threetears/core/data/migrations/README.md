@@ -157,7 +157,7 @@ the configured migration directories and applies five rules:
 - **M-5 (HIGH)**: TRUNCATE TABLE in migrations (pre-GA exemptions
   with rationale allowed)
 
-Mode controlled by `MIGRATION_ENFORCEMENT_MODE` env var. Defaults to
+Mode controlled by `THREETEARS_MIGRATION_ENFORCEMENT_MODE` env var. Defaults to
 `strict` (sub-task 7 flip). Set to `report` during cleanup windows.
 
 Each repo carries a per-repo invocation in

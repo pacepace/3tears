@@ -49,7 +49,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.docker]
 #: The image the sidecar's own compose file and bake target both write. Overridable, because a
 #: verification run against a stale image is a verification run against code that is not the code
 #: under test.
-_IMAGE = os.environ.get("SCRAPE_SIDECAR_IMAGE", "aibots/nodriver-sidecar:latest")
+_IMAGE = os.environ.get("THREETEARS_SCRAPE_SIDECAR_IMAGE", "aibots/nodriver-sidecar:latest")
 
 #: The sidecar's API port, which is what mints sessions and starts the display.
 _API_PORT = 8088
@@ -113,7 +113,7 @@ def _docker_or_skip() -> None:
         pytest.skip(
             f"the sidecar image {_IMAGE!r} is not present ({exc}). Build it with "
             f"`docker compose -f packages/scrape/sidecar/docker-compose.yml build`, or point "
-            f"SCRAPE_SIDECAR_IMAGE at one."
+            f"THREETEARS_SCRAPE_SIDECAR_IMAGE at one."
         )
 
 

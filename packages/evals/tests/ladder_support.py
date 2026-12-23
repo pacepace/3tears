@@ -3,7 +3,7 @@
 A rung names its cases, its recording and its store by paths relative to the directory it is run from, as a reader
 runs it (``cd examples/3-invoices && python compare.py``). A test copies the rung into its own temporary directory
 and runs it there, so the run's store, report and ``__pycache__`` never land in the checkout, and takes every
-provider key and ``RECORD`` out of the environment, so a model built on a recording can only replay it.
+provider key and ``THREETEARS_EVALS_RECORD`` out of the environment, so a model built on a recording can only replay it.
 
 A rung's files import their siblings by name (``from invoice import Invoice``, ``from guardrail import invoices``), and
 a module once imported is the process's: a sibling an earlier test imported would serve this test's run from its own
@@ -28,7 +28,7 @@ import pytest
 from packages.evals.tests.example_loader import EXAMPLES
 
 #: Every variable a model reads a key from, and the switch that asks for a recording to be made again.
-_LIVE_VARIABLES = ("OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "RECORD")
+_LIVE_VARIABLES = ("OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "THREETEARS_EVALS_RECORD")
 
 
 def offline_copy(rung: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:

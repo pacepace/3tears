@@ -246,13 +246,13 @@ if [ -n "$pool_route" ] && [ -z "$PACKAGE" ] && [ ${#TEST_PATHS[@]} -eq 0 ]; the
 fi
 
 if [ -n "$pool_route" ]; then
-    # test.sh keeps a run local while an environment gate (RECORD, THREETEARS_LIVE_*, TAVILY_API_KEY) is set,
+    # test.sh keeps a run local while an environment gate (THREETEARS_EVALS_RECORD, THREETEARS_LIVE_*, TAVILY_API_KEY) is set,
     # since on the pool those tests would skip. The integration suite deselects `secrets` and ships no
     # environment to its runners, so the gates mean nothing to it: the pool call runs without them.
     GATES=()
     while IFS= read -r name; do
         case "$name" in
-            RECORD | TAVILY_API_KEY | THREETEARS_LIVE_*) GATES+=(-u "$name") ;;
+            THREETEARS_EVALS_RECORD | TAVILY_API_KEY | THREETEARS_LIVE_*) GATES+=(-u "$name") ;;
         esac
     done < <(compgen -e)
     CMD=()

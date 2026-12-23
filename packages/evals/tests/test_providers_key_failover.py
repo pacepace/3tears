@@ -1,4 +1,4 @@
-"""A provider key whose credit is spent fails over to the next key ``<VARIABLE>_FALLBACKS`` names, over scripted HTTP.
+"""A provider key whose credit is spent fails over to the next key ``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` names, over scripted HTTP.
 
 Every test sends through ``httpx.MockTransport``, answering by the key each request carries, so which key a call went
 out on is read off the request itself. Each test's keys are fresh values: a key spent in one test is spent for the
@@ -27,7 +27,7 @@ from threetears.evals.schema import TurnMessage, TurnToolSpec
 PRIMARY: Final = "ANTHROPIC_API_KEY"
 LUMENS: Final = "ANTHROPIC_API_KEY_LUMENS"
 THIRD: Final = "ANTHROPIC_API_KEY_3"
-FALLBACKS: Final = "ANTHROPIC_API_KEY_FALLBACKS"
+FALLBACKS: Final = "THREETEARS_EVALS_ANTHROPIC_API_KEY_FALLBACKS"
 
 #: Anthropic's answer when an account's prepaid credit is spent: a 400, not a 402.
 CREDIT_SPENT: Final = (
@@ -268,7 +268,7 @@ async def test_a_tool_turn_fails_over_as_a_completion_does(monkeypatch: pytest.M
 
 async def test_no_key_and_no_variable_name_enters_a_recording(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     key = keys(monkeypatch, PRIMARY, LUMENS)
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
     server = KeyedServer({key[PRIMARY]: CREDIT_SPENT, key[LUMENS]: reply("recorded")})
     completions, turns = tmp_path / "completions.jsonl", tmp_path / "turns.jsonl"
     model = opus(server, recording=completions, turn_recording=turns)
@@ -323,7 +323,7 @@ def chain(monkeypatch: pytest.MonkeyPatch, primary: str, fallback: str) -> dict[
     values = {name: f"sk-{name.lower()}-{uuid.uuid4().hex}" for name in (primary, fallback)}
     for name, value in values.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setenv(f"{primary}_FALLBACKS", fallback)
+    monkeypatch.setenv(f"THREETEARS_EVALS_{primary}_FALLBACKS", fallback)
     return values
 
 

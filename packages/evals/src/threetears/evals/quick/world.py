@@ -253,7 +253,7 @@ class World:
             functions of their keyword arguments returning JSON.
         :ptype tools: Sequence[Callable[..., Any]]
         :param recording: For a world of lookups: a file their answers are recorded to on the first run and replayed
-            from after (``RECORD=1`` records it again). A world with state takes none: its tools move the state
+            from after (``THREETEARS_EVALS_RECORD=1`` records it again). A world with state takes none: its tools move the state
             they are graded on, so they run in every cell. A relative path is read beside the eval file being
             loaded, else in the working directory.
         :ptype recording: str | os.PathLike[str] | None

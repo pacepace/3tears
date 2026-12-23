@@ -28,7 +28,7 @@ implements the migration-helpers-task-01 walker spec. five rules:
   cases that legitimately use TRUNCATE; every future migration must
   prefer a more surgical alternative
 
-mode is controlled by ``MIGRATION_ENFORCEMENT_MODE`` env var. defaults
+mode is controlled by ``THREETEARS_MIGRATION_ENFORCEMENT_MODE`` env var. defaults
 to ``report`` during the retro-rewrite window; flips to ``strict``
 once every migration has been reshaped onto helpers or carries a
 rationale-tagged exemption.
@@ -837,14 +837,14 @@ def get_enforcement_mode() -> str:
     """
     return the current walker mode (``strict`` / ``report``).
 
-    consults the ``MIGRATION_ENFORCEMENT_MODE`` env var. the default is
+    consults the ``THREETEARS_MIGRATION_ENFORCEMENT_MODE`` env var. the default is
     ``strict`` (sub-task 7 flip) so any new migration that introduces
     a walker-flagged anti-pattern fails CI from the first commit.
-    explicitly set ``MIGRATION_ENFORCEMENT_MODE=report`` to surface
+    explicitly set ``THREETEARS_MIGRATION_ENFORCEMENT_MODE=report`` to surface
     violations without blocking the build during a cleanup window.
 
     :return: lower-cased mode string
     :rtype: str
     """
-    result = os.environ.get("MIGRATION_ENFORCEMENT_MODE", "strict").lower()
+    result = os.environ.get("THREETEARS_MIGRATION_ENFORCEMENT_MODE", "strict").lower()
     return result

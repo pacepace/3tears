@@ -49,7 +49,7 @@ class PrintLogLinesConfig:
     repo_root: Path
     src_roots: tuple[Path, ...] | None = None
     exemptions_path: Path | None = None
-    mode_env_var: str = "PRINT_LOG_LINES_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_PRINT_LOG_LINES_ENFORCEMENT_MODE"
     exempt_files: dict[str, str] = field(default_factory=dict)
     line_marker: str = "# print-log: ok"
     scope_import_roots: tuple[str, ...] = ("threetears",)

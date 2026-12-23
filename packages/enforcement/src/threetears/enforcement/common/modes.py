@@ -37,7 +37,7 @@ def resolve_mode(env_var: str, default: str = MODE_STRICT) -> str:
     turn validated against the same set).
 
     :param env_var: environment variable name to read
-        (e.g. ``CACHE_ENFORCEMENT_MODE``)
+        (e.g. ``THREETEARS_CACHE_ENFORCEMENT_MODE``)
     :ptype env_var: str
     :param default: fallback value when the env var is unset
     :ptype default: str

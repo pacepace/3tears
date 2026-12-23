@@ -18,14 +18,14 @@ on 2026-08-12 -- against a live instance plus ``calculate_score`` itself -- and
 one residue remains: the unbounded claim rests on the formula rather than on a
 capture, because the instance that answered had a single healthy engine. This
 test surfaces the weights it sees so a run against healthy engines discharges
-that, and ``SEARXNG_REQUIRE_RESULTS`` makes an empty run fail rather than pass
+that, and ``THREETEARS_LIVE_SEARXNG_REQUIRE_RESULTS`` makes an empty run fail rather than pass
 having checked nothing. The Tavily live test is the same shape behind
 explicit credentials instead of a self-hosted base URL -- it proves a real
 Tavily response still decodes into typed candidates and bills real credits,
 without pinning any content a live provider could change query to query.
 
 **The package never reads the environment** (SR-K1). A *test* may, and both
-of these do -- the SearXNG base URL travels from ``SEARXNG_BASE_URL`` and the
+of these do -- the SearXNG base URL travels from ``THREETEARS_LIVE_SEARXNG_BASE_URL`` and the
 Tavily API key from ``TAVILY_API_KEY``, each into the adapter's own
 constructor argument, which is exactly the path a host takes.
 """
@@ -57,11 +57,11 @@ from packages.search.tests.searxng_payloads import TWO_RESULTS_BODY
 #: the host-supplied base URL for the live tier. Read by the TEST, never by
 #: the package: SR-K1 forbids the package reading ambient config, and the
 #: value travels from here into a constructor argument like any other.
-LIVE_BASE_URL_VAR = "SEARXNG_BASE_URL"
+LIVE_BASE_URL_VAR = "THREETEARS_LIVE_SEARXNG_BASE_URL"
 
 #: set when the live instance is on the host's own network, which a
 #: self-hosted SearXNG usually is (D21 makes that deployment config).
-LIVE_ALLOW_PRIVATE_VAR = "SEARXNG_ALLOW_PRIVATE"
+LIVE_ALLOW_PRIVATE_VAR = "THREETEARS_LIVE_SEARXNG_ALLOW_PRIVATE"
 
 #: set to require the live instance to actually return candidates.
 #:
@@ -73,7 +73,7 @@ LIVE_ALLOW_PRIVATE_VAR = "SEARXNG_ALLOW_PRIVATE"
 #: nothing. Set this where the instance is known healthy -- which is what
 #: discharging Gate B's SR-A4 line requires -- and the empty run becomes a
 #: failure instead of a silent pass.
-LIVE_REQUIRE_RESULTS_VAR = "SEARXNG_REQUIRE_RESULTS"
+LIVE_REQUIRE_RESULTS_VAR = "THREETEARS_LIVE_SEARXNG_REQUIRE_RESULTS"
 
 #: the spellings :func:`_flag` accepts, beyond the documented ``1``.
 FLAG_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})

@@ -605,7 +605,7 @@ class _OtherModelJudge(_ScriptedJudge):
 
 class _RecordsALookupKind(ToyExtractorKind):
     """A toy extractor that, before it extracts, asks a model a lookup through a recording client in record mode
-    (what ``RECORD=1`` runs), after a first call it has already paid for and reported through the sink."""
+    (what ``THREETEARS_EVALS_RECORD=1`` runs), after a first call it has already paid for and reported through the sink."""
 
     def __init__(self, *args: Any, recorder: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -624,7 +624,7 @@ class _RecordsALookupKind(ToyExtractorKind):
 
 
 async def test_a_refusal_while_recording_fails_the_run_with_its_cell_and_spend_recorded(tmp_path: Path) -> None:
-    """A recording run (``RECORD=1``) whose recording refuses a call it was sent (here: the file holds another
+    """A recording run (``THREETEARS_EVALS_RECORD=1``) whose recording refuses a call it was sent (here: the file holds another
     model's calls) fails at the refusal, as a replay miss does (the #1162 ruling, extended to recording runs): a
     recording missing that call would fail its first replay anyway, and every cell after the refusal would be spend
     the recording cannot keep. The cell is recorded apparatus_failed naming the refusal, with what it had spent."""

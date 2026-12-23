@@ -133,7 +133,7 @@ class ProviderError(Exception):
         ``model_not_found``. ``candidate``: everything else, a 500 and a 502 among it.
     :ivar credit_spent: Whether the answer says the key's prepaid credit is spent: Anthropic's 400 credit-balance
         notice, or a 402 (OpenRouter's insufficient credits). An ``account`` failure that another key may not meet,
-        so it is the one answer a model fails over to a fallback key on (``<VARIABLE>_FALLBACKS``).
+        so it is the one answer a model fails over to a fallback key on (``THREETEARS_EVALS_<VARIABLE>_FALLBACKS``).
     """
 
     def __init__(

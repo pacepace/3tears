@@ -59,7 +59,7 @@ of its prompt. Nothing is sent and the verdict carries no signal. A live run is 
 candidate, with the stopping rule on, under the monthly envelope recorded in ``PROMOTIONS.toml``. It reads
 ``ANTHROPIC_API_KEY`` (the writer) and ``OPENROUTER_API_KEY`` (a ``vendor/model`` judge) from the environment, and
 records every writer turn and judge call under ``--out``. Each key fails over, when its credit is spent, to the keys
-its ``<variable>_FALLBACKS`` names (``ANTHROPIC_API_KEY_FALLBACKS=ANTHROPIC_API_KEY_LUMENS``); a name there the
+its ``THREETEARS_EVALS_<variable>_FALLBACKS`` names (``THREETEARS_EVALS_ANTHROPIC_API_KEY_FALLBACKS=ANTHROPIC_API_KEY_LUMENS``); a name there the
 environment does not set is refused before launch, and the launch line counts each key's fallbacks. A run over fewer
 than 10 held-out cases (design §4), the default seven included, runs, and its floor line says it is under them: a
 floor is a disclosure, never a refusal.
@@ -1007,7 +1007,7 @@ def judge_provider(model: str) -> Provider:
 
 def refuse_missing_keys(judge: str) -> str:
     """Refuse a live run, by variable, when the writer's key or the judge's is not in the environment, or when its
-    ``<variable>_FALLBACKS`` is a list the client refuses (a variable the environment does not set, the key's own, or
+    ``THREETEARS_EVALS_<variable>_FALLBACKS`` is a list the client refuses (a variable the environment does not set, the key's own, or
     one named twice); else the launch line, counting each key's fallbacks and naming no key.
 
     The list is read by the client's own reader, :func:`~threetears.evals.providers.wire.fallback_key_variables`, so

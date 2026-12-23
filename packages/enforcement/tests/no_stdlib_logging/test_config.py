@@ -14,7 +14,7 @@ class TestDefaults:
         assert config.repo_root == tmp_path
         assert config.src_roots is None
         assert config.exemptions_path is None
-        assert config.mode_env_var == "STDLIB_LOGGING_ENFORCEMENT_MODE"
+        assert config.mode_env_var == "THREETEARS_STDLIB_LOGGING_ENFORCEMENT_MODE"
         assert config.exempt_files == {}
         assert config.line_marker == "# stdlib-logging: ok"
 

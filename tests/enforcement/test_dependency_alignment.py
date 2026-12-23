@@ -5,7 +5,7 @@ workspace package and injects only the per-repo configuration. the
 walkers, exemption parser, mode resolver, and report emitter live in
 the package; this file declares the knobs and calls the runner.
 
-mode is controlled by ``DEPENDENCY_ALIGNMENT_ENFORCEMENT_MODE`` —
+mode is controlled by ``THREETEARS_DEPENDENCY_ALIGNMENT_ENFORCEMENT_MODE`` —
 defaults to ``strict``. catches the drift class where the uv workspace
 masks undeclared (or stale) cross-package dependencies until a
 standalone ``pip install`` of one package ImportErrors in a consumer.

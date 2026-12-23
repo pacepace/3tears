@@ -15,7 +15,7 @@ class TestDefaults:
         assert config.src_roots is None
         assert config.tests_root is None
         assert config.exemptions_path is None
-        assert config.mode_env_var == "NATS_ENFORCEMENT_MODE"
+        assert config.mode_env_var == "THREETEARS_NATS_ENFORCEMENT_MODE"
         assert config.forbidden_module == "nats"
 
     def test_is_frozen(self, tmp_path: Path) -> None:

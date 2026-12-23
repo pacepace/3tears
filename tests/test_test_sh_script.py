@@ -204,7 +204,7 @@ class TestNamedTestPathsRunAlone:
         :return: nothing
         :rtype: None
         """
-        run = _run(repo, [_EVALS_FILE], env={"RECORD": "1"})
+        run = _run(repo, [_EVALS_FILE], env={"THREETEARS_EVALS_RECORD": "1"})
         assert run.argv == ["uv", "run", "pytest", _EVALS_FILE]
         assert "running locally, not via testament: an environment gate is set" in run.stderr
 
@@ -298,7 +298,7 @@ class TestAnotherSuite:
         ("env", "testament"),
         [
             pytest.param({"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging"}, True, id="off-with-reason"),
-            pytest.param({"RECORD": "1"}, True, id="env-gate"),
+            pytest.param({"THREETEARS_EVALS_RECORD": "1"}, True, id="env-gate"),
             pytest.param({"CI": "true"}, True, id="ci"),
             pytest.param({}, False, id="no-testament"),
         ],
@@ -861,7 +861,7 @@ class TestTestamentOffNeedsAReason:
     @pytest.mark.parametrize(
         ("args", "env", "testament"),
         [
-            pytest.param(["core"], {"RECORD": "1"}, True, id="env-gate"),
+            pytest.param(["core"], {"THREETEARS_EVALS_RECORD": "1"}, True, id="env-gate"),
             pytest.param(["core"], {"CI": "true"}, True, id="ci"),
             pytest.param(["core"], {}, False, id="no-testament"),
         ],
@@ -970,7 +970,7 @@ class TestAreasGoToTestament:
         [
             pytest.param(["--not-area", "evals"], {}, False, id="no-testament"),
             pytest.param(["--not-area", "evals"], {"CI": "true"}, True, id="ci"),
-            pytest.param(["--not-area", "evals"], {"RECORD": "1"}, True, id="env-gate"),
+            pytest.param(["--not-area", "evals"], {"THREETEARS_EVALS_RECORD": "1"}, True, id="env-gate"),
             pytest.param(
                 ["--not-area", "evals"], {"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging"}, True, id="off"
             ),
@@ -1158,7 +1158,7 @@ class TestFlagsThatNeedOneLocalProcess:
         ("env", "testament"),
         [
             pytest.param({"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging"}, True, id="off-with-reason"),
-            pytest.param({"RECORD": "1"}, True, id="env-gate"),
+            pytest.param({"THREETEARS_EVALS_RECORD": "1"}, True, id="env-gate"),
             pytest.param({"CI": "true"}, True, id="ci"),
             pytest.param({}, False, id="no-testament"),
         ],

@@ -70,7 +70,7 @@ class ReplayMiss(ApparatusError):
     Any other rig fault excludes its one cell, since a later cell may meet a working rig. This one does not stay one
     cell's: the next cell reads the same recording. So wherever the engine meets one (a candidate's call, a scoring
     judge's, a judge kind's judge under test), the runner records the cell ``apparatus_failed`` naming the call and
-    then fails the run with it (owner ruling, #1162). A recording run (``RECORD=1``) fails the same way: a recording
+    then fails the run with it (owner ruling, #1162). A recording run (``THREETEARS_EVALS_RECORD=1``) fails the same way: a recording
     missing a call would fail its first replay anyway, and every cell after the refusal is spend it cannot keep. A run
     that records nothing and replays nothing never meets one. A host whose own recording cannot serve its run raises
     this, or a subclass of it.

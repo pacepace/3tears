@@ -191,7 +191,7 @@ async def test_replay_serves_repeats_in_order_and_refuses_the_call_past_the_reco
     message = str(refused.value)
     assert "'Roll a die.'" in message and "recorded 2 time(s)" in message and "call 2" in message
     assert f"re-record {path} with the client it stands in for" in message, "no command given: the generic remedy"
-    assert "RECORD=1" not in message, "no convention is named that the caller did not pass"
+    assert "THREETEARS_EVALS_RECORD=1" not in message, "no convention is named that the caller did not pass"
     assert refused.value.remedy in message
 
 
@@ -498,14 +498,16 @@ async def test_a_call_another_eval_s_run_took_is_refused_naming_that_eval_and_ne
 async def test_a_prompt_the_recording_does_not_hold_is_refused_by_name(tmp_path: Path) -> None:
     path = tmp_path / "rec.jsonl"
     await _record(path, ("My order never came.", _Reply(content="Refund it.")))
-    client = RecordedCompletions.replay(path, settings=BUDGETED, rerecord="RECORD=1 python llm_judge.py")
+    client = RecordedCompletions.replay(
+        path, settings=BUDGETED, rerecord="THREETEARS_EVALS_RECORD=1 python llm_judge.py"
+    )
 
     long_user = "My parcel never came. " * 10
     with pytest.raises(RecordingRefused) as refused:
         await client.generate(system=SYSTEM, user=long_user)
     message = str(refused.value)
     assert repr(long_user[:80] + "…") in message, "the prompt is named by its first 80 characters"
-    assert "call 0" in message and "`RECORD=1 python llm_judge.py`" in message
+    assert "call 0" in message and "`THREETEARS_EVALS_RECORD=1 python llm_judge.py`" in message
     assert isinstance(refused.value, ReplayMiss), "a replay miss is the rig's fault, so the run fails naming it"
 
     changes: tuple[dict[str, Any], ...] = ({"system": "Another system prompt."}, {"response_format": SCHEMA})
@@ -692,13 +694,15 @@ async def test_check_covers_names_every_prompt_the_recording_no_longer_covers(tm
                 RecordedPrompt(SYSTEM, "Pick a card, any card."),
             ],
             settings=BUDGETED,
-            rerecord="RECORD=1 python dice.py",
+            rerecord="THREETEARS_EVALS_RECORD=1 python dice.py",
         )
     message = str(refused.value)
     assert "no longer covers 2 prompt(s)" in message
     assert "'Roll a die.' is asked 2 time(s) and recorded 1" in message
     assert "'Pick a card, any card.' is asked 1 time(s) and recorded 0" in message
-    assert message.endswith("re-record " + str(path) + " with `RECORD=1 python dice.py`, the provider's key set")
+    assert message.endswith(
+        "re-record " + str(path) + " with `THREETEARS_EVALS_RECORD=1 python dice.py`, the provider's key set"
+    )
 
 
 async def test_check_covers_counts_prompts_that_carry_a_response_format(tmp_path: Path) -> None:
@@ -969,14 +973,16 @@ async def test_a_recording_replays_under_the_settings_it_was_made_with_and_refus
         ),
     ]
     for settings, drift in asked_other:
-        client = RecordedCompletions.replay(path, settings=settings, rerecord="RECORD=1 python llm_judge.py")
+        client = RecordedCompletions.replay(
+            path, settings=settings, rerecord="THREETEARS_EVALS_RECORD=1 python llm_judge.py"
+        )
         with pytest.raises(RecordingRefused) as refused:
             await client.generate(system=SYSTEM, user="Score this answer.")
         message = str(refused.value)
         assert "'Score this answer.' is recorded only under other request settings" in message
         assert f"({drift})" in message, message
         assert message.endswith(
-            "re-record " + str(path) + " with `RECORD=1 python llm_judge.py`, the provider's key set"
+            "re-record " + str(path) + " with `THREETEARS_EVALS_RECORD=1 python llm_judge.py`, the provider's key set"
         )
 
     with pytest.raises(RecordingRefused, match="no call is recorded for the prompt 'Another answer.'"):

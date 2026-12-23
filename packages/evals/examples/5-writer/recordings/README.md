@@ -11,7 +11,7 @@
 | Total | $7.18 |
 
 The judge reads each report's page as the package lays it out, so a change to what that page prints (its words, its
-figures' precision) moves every judge call's key: the judge's calls are recorded again with the `RECORD=1` command
+figures' precision) moves every judge call's key: the judge's calls are recorded again with the `THREETEARS_EVALS_RECORD=1` command
 below, and the writer's turns replay free.
 
 **When the page text moves, the replay says so.** A call whose prompt moved is no longer found, and it is never
@@ -19,7 +19,7 @@ dropped in silence. A scoring call the recording does not hold fails that arm's 
 The pairwise pass stops at the first call it does not hold and ends `failed`, so the run prints no share and exits 1.
 Either way the message names `judge.jsonl`, the prompt's
 opening, its key, and where it parts from the nearest recorded prompt. If you meant to change the page, record the
-judge again with the `RECORD=1` command below, and re-pin the tests that read its shares, saying why. If you did not,
+judge again with the `THREETEARS_EVALS_RECORD=1` command below, and re-pin the tests that read its shares, saying why. If you did not,
 the message names the prompt that moved.
 
 A file deleted or gone stale is refused by name, with the key that would record it: `judge.jsonl` and
@@ -32,7 +32,7 @@ A file deleted or gone stale is refused by name, with the key that would record 
 ANTHROPIC_API_KEY=... OPENROUTER_API_KEY=... uv run python -m threetears.evals examples/5-writer/writer.py
 ```
 
-No `RECORD=1`: a recording that is missing is made when its key is set, and one that exists is replayed. The run
+No `THREETEARS_EVALS_RECORD=1`: a recording that is missing is made when its key is set, and one that exists is replayed. The run
 writes:
 
 | File | What it holds | Key |
@@ -72,14 +72,14 @@ file is never recorded again over itself, so delete it by hand (the path matches
 `recordings/turns/<arm>-<skill12>-claude-sonnet-5-5-medium-r<revisions>/<case>-<snapshot12>.jsonl`), then run the
 record command again: every finished report replays free, and the deleted one is written and paid for again.
 
-**`judge.jsonl`.** Without `RECORD=1` a judge file that exists is replayed, and every call it lacks is refused. Once
+**`judge.jsonl`.** Without `THREETEARS_EVALS_RECORD=1` a judge file that exists is replayed, and every call it lacks is refused. Once
 the turn files are whole, record it again from the start, from `packages/evals/`:
 
 ```bash
-RECORD=1 ANTHROPIC_API_KEY=... OPENROUTER_API_KEY=... uv run python -m threetears.evals examples/5-writer/writer.py
+THREETEARS_EVALS_RECORD=1 ANTHROPIC_API_KEY=... OPENROUTER_API_KEY=... uv run python -m threetears.evals examples/5-writer/writer.py
 ```
 
-`RECORD=1` starts a judge file written before this run afresh and makes every judge call again, the pass's included.
+`THREETEARS_EVALS_RECORD=1` starts a judge file written before this run afresh and makes every judge call again, the pass's included.
 It never records over a turn file, so the reports replay free. The judge's settings (`temperature`, `max_tokens`) are
 part of what each call is matched on: change one after recording, and record the judge again with this command.
 

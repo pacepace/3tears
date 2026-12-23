@@ -340,7 +340,7 @@ def test_a_world_refuses_a_state_field_with_no_reason_or_a_tool_with_no_types() 
 async def test_a_world_of_lookups_records_its_answers_once_and_replays_them_after(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
     asked: list[str] = []
 
     def search(query: str) -> dict[str, int]:
@@ -431,7 +431,7 @@ async def test_a_single_arm_s_first_line_says_what_its_page_says_of_the_trials_l
 async def test_a_runner_calling_model_reports_its_spend_with_no_answer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
     path = tmp_path / "recordings" / "label.jsonl"
     await record_model(path, "scripted/labeller", [str(t["text"]) for t in TICKETS], lambda _: "billing", repeats=2)
     model = Model("scripted/labeller", recording=path)

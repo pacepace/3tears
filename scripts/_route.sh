@@ -18,12 +18,12 @@ testament_route_off() {
     fi
 }
 
-# env_gate_set: whether one of test.sh's environment gates is set (RECORD, THREETEARS_LIVE_*, TAVILY_API_KEY), which
+# env_gate_set: whether one of test.sh's environment gates is set (THREETEARS_EVALS_RECORD, THREETEARS_LIVE_*, TAVILY_API_KEY), which
 # keeps its run here, since on runners without the variable its tests would skip (test.sh says more).
 # scripts/test-integration.sh clears the same names for its pool call (tests/test_test_integration_script.py holds the
 # two lists to each other).
 env_gate_set() {
-    env | grep -E '^(RECORD|THREETEARS_LIVE_[A-Za-z0-9_]*|TAVILY_API_KEY)=' >/dev/null
+    env | grep -E '^(THREETEARS_EVALS_RECORD|THREETEARS_LIVE_[A-Za-z0-9_]*|TAVILY_API_KEY)=' >/dev/null
 }
 
 # unit_route_off: why test.sh's run stays here, or nothing when it goes to the pool: testament_route_off's reasons, then

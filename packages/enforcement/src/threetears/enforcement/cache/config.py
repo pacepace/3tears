@@ -93,7 +93,7 @@ class CacheEnforcementConfig:
         rationale-required ``file:line:symbol`` format parsed by
         :func:`~threetears.enforcement.common.exemptions.parse_exemptions_with_rationale`.
     :ivar mode_env_var: environment variable controlling strict vs
-        report mode. defaults to ``CACHE_ENFORCEMENT_MODE``.
+        report mode. defaults to ``THREETEARS_CACHE_ENFORCEMENT_MODE``.
     :ivar allowed_sqlite_construction_sites: forward-slash relative
         paths (relative to ``repo_root``) where bare
         :class:`SQLiteBackend(...)` construction is sanctioned. files
@@ -126,7 +126,7 @@ class CacheEnforcementConfig:
     scan_roots: tuple[Path, ...] | None = None
     inheritance_roots: tuple[Path, ...] | None = None
     exemptions_path: Path | None = None
-    mode_env_var: str = "CACHE_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_CACHE_ENFORCEMENT_MODE"
     allowed_sqlite_construction_sites: frozenset[str] = frozenset()
     collection_table_allowlist: dict[str, str] = field(default_factory=dict)
     migration_table_allowlist: frozenset[str] = frozenset()

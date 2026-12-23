@@ -90,7 +90,9 @@ def test_each_recording_covers_every_call_its_file_makes(triage_dir: Path) -> No
         path = triage_dir / "recordings" / recording
         directive = strict_response_format(schema_name, module.Triage.model_json_schema() | {"title": schema_name})
         calls = [RecordedPrompt("", prompt, directive) for prompt in prompts for _ in range(3)]
-        RecordedCompletions.check_covers(path, calls, settings=recorded_settings(path), rerecord="RECORD=1")
+        RecordedCompletions.check_covers(
+            path, calls, settings=recorded_settings(path), rerecord="THREETEARS_EVALS_RECORD=1"
+        )
         assert {json_at(line, "result", "model") for line in recorded(path)} == {"deepseek/deepseek-v4-flash"}
 
 
