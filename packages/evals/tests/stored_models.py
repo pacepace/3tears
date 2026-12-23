@@ -16,7 +16,7 @@ import json
 import pkgutil
 from pathlib import Path
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import threetears.evals
 from packages.evals.tests.clock_support import frozen_clock
@@ -33,6 +33,7 @@ from packages.evals.tests.factories import (
     make_rubric_dim,
     make_template,
     make_test_case,
+    make_unit_rating,
     minimal_aspect_design,
 )
 from threetears.evals.kernel.declaration import Aspect, CampaignArm, CampaignCall, CostLower, Floor, RateDrop
@@ -43,11 +44,51 @@ from threetears.evals.kernel.judge_profiles import EvalJudgeProfile, JudgeProfil
 from threetears.evals.kernel.campaign import EvalReportPlan, ReportPlanProvenance, report_plan_id
 from threetears.evals.kernel.analyst_gap import EvalAnalystGap, GapToolCall
 from threetears.evals.kernel.report_doc import EvalReportDoc, EvalReportSession, report_session_id
+from threetears.evals.kernel.stored_parts import EvalAnalysisPart, EvalReportSnapshotPart, stored_part_id
 from packages.evals.tests.report_doc_support import converted_doc
 from packages.evals.tests.fixtures.report_inputs.dataset import report_input_of
 from threetears.evals.analysis.analyst.snapshot import report_snapshot
 from threetears.evals.run import EvalActionJob, EvalJudgeTemperatureCheck, EvalLaunch, EvalSecondJudgePass
 from threetears.evals.schema.base import EvalBaseModel
+from threetears.evals.schema.blind_read import (
+    BlindAgreement,
+    BlindAnswer,
+    BlindArm,
+    BlindSlot,
+    BlindDraw,
+    BlindItem,
+    BlindOutput,
+    BlindPreference,
+    BlindRead,
+    BlindReadReport,
+    BlindReview,
+    BlindReviewerCheck,
+    BlindVerdict,
+    BlindVerdictTable,
+)
+from threetears.evals.schema.job_lease import JobLease
+from threetears.evals.schema.regrade_guard import EvalRegradeGuard, regrade_guard_doc_id
+from threetears.evals.schema.schedule import (
+    EvalSchedule,
+    EvalScheduleFire,
+    ScheduleCadence,
+    ScheduleDeclaration,
+    ScheduleWatch,
+    ScheduledLaunch,
+    schedule_doc_id,
+)
+from threetears.evals.schema.claim_read import (
+    ClaimAnswer,
+    ClaimDraw,
+    ClaimItem,
+    ClaimRead,
+    ClaimReadArm,
+    ClaimStratumDraw,
+    ClaimVerdict,
+    ClaimItemView,
+    ShownEvidence,
+    item_view_digest,
+)
 from threetears.evals.schema.models import (
     builtin_judge_config_id,
     CaseSet,
@@ -87,14 +128,21 @@ def stored_models() -> list[type[EvalBaseModel]]:
             if sub not in seen:
                 seen.add(sub)
                 stack.append(sub)
-    return sorted(
-        (
-            model
-            for model in seen
-            if model.__module__.startswith("threetears.evals.") and "doc_type" in model.model_fields
-        ),
-        key=lambda model: model.__name__,
-    )
+    declaring = {
+        model for model in seen if model.__module__.startswith("threetears.evals.") and "doc_type" in model.model_fields
+    }
+    # A private base two stored types share declares the field and names no type, so nothing is ever stored as one. It is
+    # left out only where every model built on it is in the set; any other model with no ``doc_type`` default stays, and
+    # fails by name in :func:`doc_type_of`.
+    bases = {
+        model
+        for model in declaring
+        if model.__name__.startswith("_")
+        and model.model_fields["doc_type"].is_required()
+        and (built := set(model.__subclasses__()))
+        and built <= declaring
+    }
+    return sorted(declaring - bases, key=lambda model: model.__name__)
 
 
 def doc_type_of(model: type[EvalBaseModel]) -> str:
@@ -160,6 +208,32 @@ _RATED_CRITERION = RubricDim(name="conversation.tone", description="Warm and on 
 #: off one rendered output on the tone dimension's definition.
 _LABEL_KEY = label_key_of(_RATED_EVIDENCE, _RATED_CRITERION)
 
+#: What the unit rating's sample rated: one unit, its tags heading its text, over the case material and what the host
+#: gave the judge beside it.
+_RATED_UNIT_EVIDENCE = JudgeEvidence(
+    case_material="the summer timetable: first 06:40, last 22:10\n\nResearch: the 22:10 is a night boat.",
+    artifact="[question=When is the last ferry?]\nThe last ferry leaves at 22:10.",
+)
+_RATED_UNIT_CRITERION = RubricDim(
+    name="ferry.answers_the_question",
+    description="The answer says when the ferry asked about leaves.",
+    scale="pass_fail",
+)
+_UNIT_LABEL_KEY = label_key_of(_RATED_UNIT_EVIDENCE, _RATED_UNIT_CRITERION)
+
+#: A claim as a claim read shows it: the claim, its excerpt in its segment, a case passage and a web window.
+_CLAIM_VIEW = ClaimItemView(
+    claim="The Lantern Almanac was first printed in 1921.",
+    excerpt="first printed in 1921",
+    start=24,
+    end=45,
+    segment="The Lantern Almanac was first printed in 1921.",
+    evidence=[
+        ShownEvidence(ref="S1", provenance="case", title="Catalogue", text="Lantern Almanac, first printing 1921."),
+        ShownEvidence(ref="W1", provenance="web", title="The Lantern Almanac", text="It was first printed in 1921."),
+    ],
+)
+
 
 #: The lease fault every job record's sample carries, so the frozen core corpus from v13 holds a record with one.
 _LEASE_FAULT = (
@@ -174,6 +248,47 @@ _CONTROL_LEVERS = {CANDIDATE_MODEL_LEVER: SweepableValue.of("glm", display="GLM"
 #: stored model added without a row here fails :func:`test_every_stored_model_has_a_sample` rather
 #: than slipping past both refusals and the core's frozen fixtures.
 _SAMPLES: dict[str, Callable[[], EvalBaseModel]] = {
+    "EvalSchedule": lambda: EvalSchedule(
+        id=schedule_doc_id("nightly"),
+        scope_id="uni-1",
+        version=2,
+        declaration=ScheduleDeclaration(
+            name="nightly",
+            launch=ScheduledLaunch(
+                template_id="t-1",
+                subject_id="s-1",
+                models=["m"],
+                case_set_name="monitor",
+                case_set_version=1,
+                max_cost_usd=1.0,
+                max_metered_calls=10,
+            ),
+            cadence=ScheduleCadence(kind="daily", at="06:00", time_zone="Europe/Lisbon"),
+            environment="prod",
+            watch=ScheduleWatch(measures=["cost_usd"], min_absolute_change=0.01),
+        ),
+        active_since="2026-07-20T00:00:00+00:00",
+        created_by="ops",
+        created_at="2026-07-20T00:00:00+00:00",
+        updated_at="2026-07-21T00:00:00+00:00",
+    ),
+    "EvalScheduleFire": lambda: EvalScheduleFire(
+        id="schedule:nightly:daily:2026-07-20",
+        scope_id="uni-1",
+        schedule_id=schedule_doc_id("nightly"),
+        schedule_version=1,
+        slot="daily:2026-07-20",
+        due_at="2026-07-20T05:00:00+00:00",
+        decided_at="2026-07-20T05:00:01+00:00",
+        day="2026-07-20",
+        state="settled",
+        outcome="completed",
+        launch_id="launch-1",
+        run_ids=["run-1"],
+        reserved_usd=1.0,
+        settled_at="2026-07-20T06:00:00+00:00",
+        reported=True,
+    ),
     "CalibrationRating": lambda: make_calibration_rating(
         output_fingerprint=_LABEL_KEY.output_fingerprint,
         criterion_fingerprint=_LABEL_KEY.criterion_fingerprint,
@@ -188,6 +303,22 @@ _SAMPLES: dict[str, Callable[[], EvalBaseModel]] = {
             evidence=_RATED_EVIDENCE,
         ),
     ),
+    "UnitRating": lambda: make_unit_rating(
+        unit=2,
+        rubric_dim=_RATED_UNIT_CRITERION.name,
+        output_fingerprint=_UNIT_LABEL_KEY.output_fingerprint,
+        criterion_fingerprint=_UNIT_LABEL_KEY.criterion_fingerprint,
+        source="label_queue:c-1",
+        collected_by="agent:test",
+        rated=RatedOutput(
+            dim=_RATED_UNIT_CRITERION.name,
+            scale="pass_fail",
+            criterion=_RATED_UNIT_CRITERION,
+            intent="Answer timetable questions.",
+            judged_artifact=JudgedArtifact.DOCUMENT,
+            evidence=_RATED_UNIT_EVIDENCE,
+        ),
+    ),
     "EvalSweep": lambda: EvalSweep(
         scope_id="uni-1",
         campaign_id="c-1",
@@ -199,6 +330,13 @@ _SAMPLES: dict[str, Callable[[], EvalBaseModel]] = {
     ),
     "EvalGenerationSlot": lambda: EvalGenerationSlot(
         id=generation_slot_id("c-1"), scope_id="uni-1", campaign_id="c-1", attempt_id="a-1"
+    ),
+    "EvalRegradeGuard": lambda: EvalRegradeGuard(
+        id=regrade_guard_doc_id("result-1"),
+        scope_id="uni-1",
+        result_id="result-1",
+        holding=JobLease(holder="0190a5c2-0000-7000-8000-000000000001", expires_at="2026-07-20T00:01:00+00:00"),
+        taken_at="2026-07-20T00:00:00+00:00",
     ),
     "EvalJudgeProfile": lambda: EvalJudgeProfile(
         scope_id="uni-1",
@@ -316,6 +454,187 @@ _SAMPLES: dict[str, Callable[[], EvalBaseModel]] = {
         generation={"turns": [{"role": "analyst", "round": 1, "cost_usd": None}], "bounces": 0},
         created_by="agent:test",
     ),
+    # A pair read closed early: one person's answer, a declared reviewer's review, the judge's scores against the person
+    # and against the reviewer as one served model (counts only), the reviewer against the person, and a preference
+    # too few to read, stored as its shares and its stakes' planned pair items with no p, verdict or state (#1236).
+    # One claim drawn from the supported stratum of a draw by truth verdict, its view holding a case passage and a web
+    # window, and one person's answer to both questions asked.
+    "ClaimRead": lambda: ClaimRead(
+        id="claimread-0b5b9abb32a0",
+        scope_id="uni-1",
+        name="almanac claims",
+        created_by="agent:test",
+        campaign_id="c-1",
+        criterion="almanac.claims",
+        criterion_fingerprint="7" * 64,
+        questions=["true", "is_claim"],
+        arms=[ClaimReadArm(key="k-control", run_ids=["run-a"])],
+        draw=ClaimDraw(
+            seed=7,
+            stratify_by="truth",
+            per_cell=2,
+            population_digest="9" * 64,
+            strata=[
+                ClaimStratumDraw(stratum="contradicted", population=0, cells=0, planned=0, drawn=0),
+                ClaimStratumDraw(stratum="true_ungrounded", population=0, cells=0, planned=0, drawn=0),
+                ClaimStratumDraw(stratum="unverifiable", population=0, cells=0, planned=0, drawn=0),
+                ClaimStratumDraw(
+                    stratum="supported", population=3, cells=2, planned=1, drawn=1, by_arm={"k-control": 3}
+                ),
+            ],
+            excluded={"restatement": 1},
+        ),
+        items=[
+            ClaimItem(
+                item="0b5b9abb32a0",
+                stratum="supported",
+                arm="k-control",
+                run_id="run-a",
+                result_id="res-a",
+                case_id="case-1",
+                claim=0,
+                verdict="supported",
+                grounded=None,
+                inclusion=0.25,
+                view_digest=item_view_digest(_CLAIM_VIEW),
+                view=_CLAIM_VIEW,
+            )
+        ],
+        answers=[
+            ClaimAnswer(
+                item="0b5b9abb32a0",
+                rater="ana@example.com",
+                collected_by="agent:test",
+                verdicts=[
+                    ClaimVerdict(question="true", score=1, reason="The catalogue says 1921."),
+                    ClaimVerdict(question="is_claim", score=1),
+                ],
+            )
+        ],
+    ),
+    "BlindRead": lambda: BlindRead(
+        id="blind-0b5b9abb32a0",
+        scope_id="uni-1",
+        name="tone, blind",
+        created_by="agent:test",
+        campaign_id="c-1",
+        arms=[
+            BlindArm(key="k-control", role="control", run_ids=["run-a"]),
+            BlindArm(key="k-candidate", role="candidate", run_ids=["run-b"]),
+        ],
+        criteria=[_RATED_CRITERION],
+        ask=["verdicts", "preference"],
+        draw=BlindDraw(
+            seed=7, population=1, population_digest="9" * 64, planned_items=1, excluded={"identical outputs": 1}
+        ),
+        items=[
+            BlindItem(
+                item="0b5b9abb32a0",
+                case_id="case-1",
+                outputs=[
+                    BlindOutput(
+                        slot=cast(BlindSlot, slot),
+                        arm=arm,
+                        run_id=run_id,
+                        result_id=result_id,
+                        output_fingerprint=_LABEL_KEY.output_fingerprint,
+                        criterion_fingerprints={"conversation.tone": _LABEL_KEY.criterion_fingerprint},
+                        evidence=_RATED_EVIDENCE,
+                    )
+                    for slot, arm, run_id, result_id in (
+                        ("A", "k-candidate", "run-b", "res-b"),
+                        ("B", "k-control", "run-a", "res-a"),
+                    )
+                ],
+            )
+        ],
+        answers=[
+            BlindAnswer(
+                item="0b5b9abb32a0",
+                rater="ana@example.com",
+                collected_by="agent:test",
+                verdicts=[BlindVerdict(slot="A", dim="conversation.tone", score=4)],
+                prefer="A",
+            )
+        ],
+        reviews=[BlindReview(reviewer="reviewer/model", asked=1, calls=1, cost_usd=0.01)],
+        reviewer="reviewer/model",
+        review_job_id="0193a1b2-job",
+        closed_at="2026-11-15T12:00:00+00:00",
+        closed_by="agent:test",
+        closed_early=True,
+        report=BlindReadReport(
+            cases=1,
+            agreement=[
+                BlindAgreement(
+                    dim="conversation.tone",
+                    scale="ordinal",
+                    judge_model="judge/served-1",
+                    anchor="person",
+                    anchor_names=["ana@example.com"],
+                    pairs=1,
+                    results=1,
+                    cases=1,
+                    blind_pairs=1,
+                    random_pairs=1,
+                    table=BlindVerdictTable(
+                        scores=[1, 2, 3, 4, 5],
+                        counts=[[0] * 5, [0] * 5, [0] * 5, [0, 0, 1, 0, 0], [0] * 5],
+                    ),
+                ),
+                BlindAgreement(
+                    dim="conversation.tone",
+                    scale="ordinal",
+                    judge_model="judge/served-1",
+                    anchor="model",
+                    anchor_names=["reviewer/model"],
+                    served_model="reviewer/model-0613",
+                    pairs=1,
+                    results=1,
+                    cases=1,
+                    blind_pairs=1,
+                    random_pairs=1,
+                    table=BlindVerdictTable(
+                        scores=[1, 2, 3, 4, 5],
+                        counts=[[0] * 5, [0] * 5, [0, 0, 1, 0, 0], [0] * 5, [0] * 5],
+                    ),
+                ),
+            ],
+            reviewer_checks=[
+                BlindReviewerCheck(
+                    dim="conversation.tone",
+                    reviewer="reviewer/model",
+                    served_model="reviewer/model-0613",
+                    outputs=1,
+                    table=BlindVerdictTable(
+                        scores=[1, 2, 3, 4, 5],
+                        counts=[[0] * 5, [0] * 5, [0] * 5, [0, 0, 1, 0, 0], [0] * 5],
+                    ),
+                )
+            ],
+            preferences=[
+                BlindPreference(
+                    anchor="person",
+                    anchor_names=["ana@example.com"],
+                    random=True,
+                    control="k-control",
+                    candidate="k-candidate",
+                    planned=1,
+                    answered=1,
+                    items=1,
+                    prefer_candidate=1,
+                    prefer_control=0,
+                    ties=0,
+                    test="anytime",
+                    shares=[1.0],
+                    stake_items=1,
+                    slot_a_share=1.0,
+                    slot_a=1,
+                    slot_choices=1,
+                )
+            ],
+        ),
+    ),
     # A suspect gap the analyst noted during a write, with what reproduces it and where it came from.
     "EvalAnalystGap": lambda: EvalAnalystGap(
         id="gap:0b5b9abb32a03ae7",
@@ -334,6 +653,22 @@ _SAMPLES: dict[str, Callable[[], EvalBaseModel]] = {
         model="report-writer-model",
         transcript_digest="8" * 64,
         created_by="agent:test",
+    ),
+    # The first part of an analysis too large for one row, as storage writes it before the analysis's head.
+    "EvalAnalysisPart": lambda: EvalAnalysisPart(
+        id=stored_part_id("01a180c7-821a-73b1-88ea-98d87dc63523", "8" * 64, 0),
+        scope_id="uni-1",
+        head_id="01a180c7-821a-73b1-88ea-98d87dc63523",
+        ordinal=0,
+        text='{"aspects":[{"label":"conversation"',
+    ),
+    # The second part of a snapshot too large for one row.
+    "EvalReportSnapshotPart": lambda: EvalReportSnapshotPart(
+        id=stored_part_id("report-snapshot:0b5b9abb32a03ae7801253cf2df6cfeb", "8" * 64, 1),
+        scope_id="uni-1",
+        head_id="report-snapshot:0b5b9abb32a03ae7801253cf2df6cfeb",
+        ordinal=1,
+        text='"trials":[]}]}',
     ),
     # The analyst's session of a report, as the store gate writes it beside its report document.
     "EvalReportSession": lambda: EvalReportSession(

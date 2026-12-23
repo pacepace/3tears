@@ -12,7 +12,7 @@ the planning session's local `.prawduct/`, which was not tracked at the time, so
 
 | Document | Carries |
 |---|---|
-| [`family-convergence.md` §4.14](family-convergence.md#414-web-search--one-contract-staged-pipeline-searxng-from-metallm-budgets-from-discodon) | the **direction** |
+| [`family-convergence.md` §4.14](family-convergence.md#414-web-search----one-contract-staged-pipeline-searxng-from-metallm-budgets-from-discodon) | the **direction** |
 | [`search-requirements.md`](search-requirements.md) | the **need** -- evidence, requirement IDs (`G*`, `P*`, `SR-*`), success checks |
 | [`search-architecture.md`](search-architecture.md) | the **shape** -- six layers, the seams, what each consumer does |
 | **this document** | the **spec** -- the buildable statement |
@@ -1626,7 +1626,7 @@ hit: `discodon/eval/models.py` still describes `max_cost_usd` as capping "the
 run's LLM cost", written before `external` joined the blend.
 
 **Step 6's reshape is still owed, and for the reason already recorded** at
-[`convergence-sequencing.md` Phase 1](convergence-sequencing.md#phase-1--foundations):
+[`convergence-sequencing.md` Phase 1](convergence-sequencing.md#phase-1----foundations):
 `EvalRunCostCap.check()` takes no estimate and reports `accumulated > ceiling`,
 so it can only stop a run *after* the ceiling is crossed. Same names as
 `BudgetPort`, post-hoc semantics. Re-verified today, unchanged.

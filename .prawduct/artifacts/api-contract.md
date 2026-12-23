@@ -144,12 +144,12 @@ The growth gate cannot see a new field on an existing model, a route without a d
 ## Deprecation & Compatibility
 
 - **Library, family-wide.** Alpha: until `1.0.0` the public API can change between minor versions (`README.md` "Status"). No deprecation window beyond that is recorded (`.prawduct/owner-rulings.md`, 2026-11-22).
-- **`3tears-evals`.** `host-contract` names move only with a deprecation cycle: the old name works beside the new one for one minor release and is dropped in the next. `stable` names may move in any release with a record. `provisional` names promise nothing (`packages/evals/MIGRATIONS.toml`).
+- **`3tears-evals`.** `host-contract` names move in a single cut-over, with a `MIGRATIONS.toml` record whose `why` names what replaces them, and no shim beside the new name (owner ruling, 2026-11-15). `stable` names may move in any release with a record. `provisional` names promise nothing (`packages/evals/MIGRATIONS.toml`).
 - **Wire.** Senders and receivers upgrade on their own schedules: expand, migrate, contract (owner ruling 2026-10-07, `packages/core/src/threetears/core/wire.py`). Receivers ignore unknown fields and refuse named authority-steering fields. A grant the current code stopped using stays, dated, until no supported release uses it (`tests/enforcement/test_subject_grants_match_the_code.py`). A broker that predates an `l3.*` subject answers it with an error, so the broker upgrades first (`docs/integration-guide.md` §3).
 - **Tool error codes.** A new code ships together with its face in the platform's error map (`packages/agent/tools/README.md`).
 - **Sidecar.** Adding a route, a response field, an optional request field or an error code needs no bump. Unknown request fields are ignored (`docs/sidecar-http-contract.md` §3).
 
-Retention: none family-wide before 1.0.0; removal may ship in any minor release (README Status). `3tears-evals` host-contract names keep a one-minor deprecation cycle (packages/evals/MIGRATIONS.toml).
+Retention: none family-wide before 1.0.0; removal may ship in any minor release (README Status). `3tears-evals` host-contract names move in a single cut-over with a migration record and no shim (owner ruling 2026-11-15, packages/evals/MIGRATIONS.toml).
 
 ## Surface Inventory & Stability Tiers
 
@@ -294,6 +294,6 @@ Ratified 2026-11-26 from declarations the owner already made; each Why cites whe
 - No error-model decision is recorded (`api_error_model_approach: null`). The tool-result vocabulary is closed and the sidecar's is open (`packages/agent/tools/README.md`; `docs/sidecar-http-contract.md` §2). Should the family record one rule?
 - Wire changes are outside the growth gate (`growth.py`, "What it cannot see"). Should a new wire field or subject also require a minor bump?
 - `AuditEvent` subclasses `TolerantWireModel` (`extra="ignore"`), while its module docstring and `packages/agent/audit/README.md` say `extra='forbid'`. Which is the intended contract?
-- Should the family adopt a deprecation window like evals' host-contract cycle, or stay with the alpha notice until 1.0.0?
+- Should the family adopt a deprecation window, or stay with the alpha notice until 1.0.0? (Evals' host contract has none: it moves in a single cut-over, owner ruling 2026-11-15.)
 - Is the call-path code set on `ProxyCallResponse.error_code` closed, like `TOOL_RESULT_ERROR_CODES`, or open? No declared vocabulary for it was found in `proxy.py`.
 - Is each package listed `stable` above meant to be? Only evals declares its own tiers; the others inherit the family's alpha notice.

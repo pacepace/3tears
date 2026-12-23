@@ -11,9 +11,9 @@
 #
 # The same tests `./scripts/ci-unit-tests.sh` runs on GitHub's runners: .testament.toml's unit suite
 # (`default`) selects packages/ and tests/ with -m "not integration and not loop_timing and not docker
-# and not secrets and not release_tags", and the pool spreads them over its runners, so GitHub's job only
-# waits. The loop_timing tests run apart, in the manifest's `loop_timing` suite (THE LOOP_TIMING RUN,
-# below), and the release_tags tests in its `release` suite (THE RELEASE RUN, below).
+# and not secrets and not long_simulation and not release_tags", and the pool spreads them over its runners, so GitHub's
+# job only waits. The loop_timing tests run apart, in the manifest's `loop_timing` suite (THE LOOP_TIMING RUN, below),
+# and the release_tags tests in its `release` suite (THE RELEASE RUN, below).
 # docs/testing.md, "CI on the testament pool", lists every difference.
 #
 # THE ROUTE (`route`, writes pool=true|false and why=<text> to $GITHUB_OUTPUT). The shards run,

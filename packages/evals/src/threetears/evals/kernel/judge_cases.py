@@ -78,6 +78,7 @@ __all__ = [
     "JudgeTrialOutcome",
     "judge_case_of",
     "judge_case_payload",
+    "asked_per_unit",
     "judge_criterion_digest",
     "judge_trial_of",
 ]
@@ -352,6 +353,11 @@ class AuthoredJudgeCase(EvalBaseModel):
             raise ValueError("an authored judge case's output is one a judge reads: a document or a transcript")
         return self
 
+    per_unit: bool = Field(
+        default=False,
+        description="Whether the criterion is a unit dimension's and the output one unit, as its judge reads it.",
+    )
+
     @property
     def expected_score(self) -> int:
         """The verdict as the stored score it stands for: 1 (pass) or 0 (fail), or the 1-5 score."""
@@ -396,6 +402,15 @@ class JudgeCase(EvalBaseModel):
         default_factory=list, description="Person ratings of the output on the criterion; empty for an unlabelled case."
     )
     source: JudgeCaseSource
+    per_unit: bool = Field(
+        default=False,
+        exclude=True,
+        description=(
+            "Whether the criterion is asked of one unit of an output. Fixed when the case is written and part of "
+            "what it is (its content digest, and so its test case id, where True). Stored beside the case, on its "
+            "test case (`EvalTestCase.judged_per_unit`), and in no dump of the case itself."
+        ),
+    )
 
     @model_validator(mode="after")
     def _an_authored_case_is_labelled_by_its_verdict(self) -> Self:
@@ -426,10 +441,8 @@ class JudgeCase(EvalBaseModel):
         """The case a hand-written calibration case freezes into, read from no run.
 
         :param authored: The case as its author wrote it, its verdict already held to its criterion's scale.
-        :ptype authored: AuthoredJudgeCase
         :return: The case: the criterion and scenario as written, the output judged as the authored artifact declares,
             no variation and no goal outcomes, and the expected verdict as its one label.
-        :rtype: Self
         """
         return cls(
             dim=authored.criterion.name,
@@ -450,6 +463,7 @@ class JudgeCase(EvalBaseModel):
                     author=authored.author, note=authored.note, collected_by=authored.collected_by
                 )
             ),
+            per_unit=authored.per_unit,
         )
 
     @classmethod
@@ -458,13 +472,9 @@ class JudgeCase(EvalBaseModel):
 
         :param rated: What the label's rater read (``CalibrationRating.rated``), proven against its label key when
             the rating was written.
-        :ptype rated: RatedOutput
         :param labels: The person labels on that output and criterion.
-        :ptype labels: list[JudgeCaseLabel]
         :param source: Where the content came from, as provenance (a label's run and result, which may be gone).
-        :ptype source: JudgeCaseSource
         :return: The case, its content field for field the rated content's.
-        :rtype: Self
         """
         return cls(
             dim=rated.dim,
@@ -483,12 +493,11 @@ class JudgeCase(EvalBaseModel):
         """A digest of the criterion as the case asks it: its id, scale and wording.
 
         Two cases of one dim worded differently are two criteria, so a readout never pools a judge's answers to
-        two questions under one name.
+        two questions under one name; and so are two worded alike, one asked of a whole output and one of a unit.
 
         :return: The digest.
-        :rtype: str
         """
-        return judge_criterion_digest(self.dim, self.scale, self.criterion)
+        return judge_criterion_digest(self.dim, self.scale, self.criterion, per_unit=self.per_unit)
 
     def content_digest(self) -> str:
         """A digest of everything the case freezes, its labels included — what makes two freezes the same case.
@@ -496,12 +505,12 @@ class JudgeCase(EvalBaseModel):
         ``source.first_judge_sent_settings`` and ``source.authored`` are left out of the pre-image while they are
         None, so a case whose first score recorded no sent settings, and every case frozen from a stored result,
         digests as it did before the field existed (the digest-default rule of
-        :mod:`~threetears.evals.schema.versioning`). ``source.authored.collected_by`` is always left out: who relayed
+        :mod:`~threetears.evals.schema.versioning`). ``per_unit`` is in it only where True, by the same rule: one text
+        judged whole and judged as a unit are two cases, and a whole output's digests as it always did. ``source.authored.collected_by`` is always left out: who relayed
         a case is not what it is, so a seeded case and the same case authored through an action digest alike, as
         does every authored case stored before the field existed.
 
         :return: The digest.
-        :rtype: str
         """
         frozen = self.model_dump(mode="json")
         for added in ("first_judge_sent_settings", "authored"):
@@ -509,28 +518,44 @@ class JudgeCase(EvalBaseModel):
                 del frozen["source"][added]
         if "authored" in frozen["source"]:
             del frozen["source"]["authored"]["collected_by"]
+        if self.per_unit:
+            frozen["per_unit"] = True
         return canonical_digest(frozen)
 
 
-def judge_criterion_digest(dim: str, scale: RubricScale, criterion: RubricDim | None) -> str:
-    """A digest of one criterion as a judge is asked it: its id, scale and wording (#628).
+#: What marks a criterion's digest as asked per unit; no digest of a whole output's criterion holds a colon. In the digest
+#: and not in a field beside it, because a judge profile and a judge trial already store a criterion by its digest: so the
+#: two are told apart in documents whose shape does not change, which an older build reads, and wherever one is shown.
+_PER_UNIT = "unit:"
+
+
+def judge_criterion_digest(dim: str, scale: RubricScale, criterion: RubricDim | None, *, per_unit: bool = False) -> str:
+    """A digest of one criterion as a judge is asked it: its id, scale and wording (#628), and whether of one unit.
 
     The one derivation behind :meth:`JudgeCase.criterion_digest` and the stored judge profile's criterion, so a
     campaign whose judge read a template's rubric dimension finds the profile measured on cases frozen from it, and
     a dimension reworded since is another criterion whose profile it never reads.
 
     :param dim: The criterion's id: a rubric dim's name, or a reserved axis id.
-    :ptype dim: str
     :param scale: The scale it is answered on.
-    :ptype scale: RubricScale
     :param criterion: The rubric dimension as the template words it; None for a reserved axis, whose criterion is
         the engine's own.
-    :ptype criterion: RubricDim | None
+    :param per_unit: Whether it is asked of one unit of an output (a unit dimension): another question than the same
+        words asked of the whole, so a profile measured on one is never found for the other.
     :return: The digest.
-    :rtype: str
     """
     wording = None if criterion is None else criterion.model_dump(mode="json")
-    return canonical_digest({"dim": dim, "scale": scale, "criterion": wording})
+    digest = canonical_digest({"dim": dim, "scale": scale, "criterion": wording})
+    return _PER_UNIT + digest if per_unit else digest
+
+
+def asked_per_unit(criterion_digest: str) -> bool:
+    """Whether a criterion's digest is of one asked of one unit of an output, and not of the whole.
+
+    :param criterion_digest: The digest (:func:`judge_criterion_digest`).
+    :return: True for a unit dimension's.
+    """
+    return criterion_digest.startswith(_PER_UNIT)
 
 
 def judge_case_payload(case: JudgeCase) -> dict[str, Any]:
@@ -545,9 +570,7 @@ def judge_case_payload(case: JudgeCase) -> dict[str, Any]:
     ``host_payload`` is opaque, so no newer-minor tolerance reaches it. Only a relayed case carries the key.
 
     :param case: The case to store.
-    :ptype case: JudgeCase
     :return: The payload.
-    :rtype: dict[str, Any]
     """
     frozen = case.model_dump(mode="json")
     authored = frozen["source"]["authored"]
@@ -560,18 +583,17 @@ def judge_case_of(test_case: EvalTestCase) -> JudgeCase | None:
     """The judge case a test case carries, or ``None`` when it carries none.
 
     :param test_case: A stored case.
-    :ptype test_case: EvalTestCase
     :return: The case, or ``None`` when its ``host_payload`` holds nothing under :data:`JUDGE_CASE_KEY`.
-    :rtype: JudgeCase | None
     :raises ValueError: It holds something there that is not a judge case this build can read.
     """
     payload = test_case.host_payload
     if not isinstance(payload, dict) or JUDGE_CASE_KEY not in payload:
         return None
     try:
-        return JudgeCase.model_validate(payload[JUDGE_CASE_KEY])
+        case = JudgeCase.model_validate(payload[JUDGE_CASE_KEY])
     except ValidationError as exc:
         raise ValueError(f"test case {test_case.id!r} carries an unreadable judge case: {exc}") from exc
+    return case.model_copy(update={"per_unit": True}) if test_case.judged_per_unit else case
 
 
 class JudgeTrial(EvalBaseModel):
@@ -636,9 +658,7 @@ def judge_trial_of(kind_payload: object) -> JudgeTrial | None:
     """The judge trial a result's ``kind_payload`` carries, or ``None`` when it carries none.
 
     :param kind_payload: A result's ``kind_payload``.
-    :ptype kind_payload: object
     :return: The trial, or ``None`` when the result carries no ``kind_payload`` object at all.
-    :rtype: JudgeTrial | None
     :raises ValueError: It carries one that is not a judge trial this build can read — named apart from carrying none,
         as :func:`judge_case_of` names an unreadable case, so a reader can say why it left the result out.
     """

@@ -25,7 +25,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from threetears.evals.analysis import assemble_context_bundle, build_campaign_report, build_code_only_report
+from threetears.evals.analysis import assemble_context_bundle, build_code_only_report
+from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.campaign_readings import CampaignReadings, campaign_readings
 from threetears.evals.analysis.report.model import CampaignReport, Report
@@ -93,6 +94,8 @@ class ArmTrials:
     :ivar cost: What each reply costs, in US dollars; None leaves the arm unpriced.
     :ivar latency_ms: Each reply's turn time at the first case, rising ten milliseconds a case; None leaves it untimed.
     :ivar scores: Each judged dimension's score per case, by the dimension; empty judges nothing.
+    :ivar unanswered: The last cases on which every attempt fails to answer, its runner's own code raising: a candidate
+        failure no grader read; none by default.
     """
 
     label: str
@@ -103,6 +106,7 @@ class ArmTrials:
     cost: float | None = 0.002
     latency_ms: float | None = None
     scores: Mapping[str, Sequence[int]] = field(default_factory=dict)
+    unanswered: int = 0
 
 
 @dataclass(frozen=True)
@@ -211,6 +215,11 @@ def _results(run: EvalRun, aspect: AspectTrials, arm: ArmTrials) -> list[EvalRes
                     latency=None
                     if arm.latency_ms is None
                     else LatencyMetrics(total_ms=arm.latency_ms + 10.0 * index + 3.0 * attempt),
+                    **(
+                        {"candidate_error": "the candidate raised KeyError: 'opened'", "candidate_code_raised": True}
+                        if index >= CASES - arm.unanswered
+                        else {}
+                    ),
                 )
             )
     return results
@@ -244,11 +253,12 @@ def _assembled(
             id=f"campaign-{name}",
             label=aspect.label,
             run_ids=[run.id for run in runs],
+            # An empty question asks none: an exploratory campaign, its design scoped to no question and dated never.
             design=minimal_aspect_design(
-                merit_axes=[], bars=list(aspect.bars), measure_order=list(aspect.measure_order)
+                merit_axes=[] if question else None, bars=list(aspect.bars), measure_order=list(aspect.measure_order)
             ),
             question=question,
-            asked_at=ASKED_AT,
+            asked_at=ASKED_AT if question else None,
             control=arms[0] if control else None,
             margin=aspect.margin,
             floors=aspect.floors,
@@ -277,7 +287,7 @@ def _assembled(
 
 def shape_of(name: str, aspects: Sequence[AspectTrials], *, control: bool, question: str = QUESTION) -> Shape:
     """One shape assembled, its readings read and each aspect's own page built with the campaign's labels: the four
-    shapes below, or a test's own of the same parts."""
+    shapes below, or a test's own of the same parts. An empty ``question`` asks none, an exploratory campaign."""
     campaign, bundles, arms, runs, results = _assembled(name, aspects, control=control, question=question)
     readings = campaign_readings(campaign, bundles, arms=arms)
     # Tagged as the service tags a campaign's page: its declared arms first.

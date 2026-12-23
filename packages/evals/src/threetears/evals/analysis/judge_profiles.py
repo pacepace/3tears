@@ -7,7 +7,7 @@ Two halves, both pure:
   evidence tiers read them, parse validity, the cases and runs it was measured on, and when. A reading whose judge's
   served model or temperature was not recorded is skipped with why: an unobserved judge cannot be shown to be the
   judge another campaign used.
-- :func:`tiers_with_judge_profiles` — a campaign's evidence tiers, each one its own evidence left ``undetermined``
+- :func:`_tiers_with_judge_profiles` — a campaign's evidence tiers, each one its own evidence left ``undetermined``
   replaced by the stored profile of the very same judge and criterion when that profile decides a tier. Which
   criterion a campaign's judge was asked is read off the template its runs were judged against
   (:func:`judged_criteria`).
@@ -25,6 +25,10 @@ A campaign whose own ratings or repeats decided a tier keeps it, even against a 
 profile that decides nothing either is not read. The tier read is flagged on the entry
 (:class:`~threetears.evals.kernel.JudgeTierFromProfile`): which profile, when and on which cases it was measured,
 and the campaign's own two criteria it was read in place of — never presented as the campaign's own.
+
+**A profile measured on whole outputs is never read for a unit dimension, nor the reverse.** The criterion's digest, which
+the profile is found by, says whether it was asked per unit
+(:func:`~threetears.evals.kernel.judge_cases.judge_criterion_digest`).
 
 **A profile of another judge is never read.** The profile is looked up by its id, which derives from the whole judge
 (dim, scale, served model, config, temperature) and the criterion's wording, so a judge whose model, prompt (a new
@@ -49,6 +53,8 @@ from threetears.evals.analysis.agreement import (
     judge_key,
     judge_key_of,
     judge_self_agreement,
+    unit_judge_agreement,
+    unit_judge_keys,
 )
 from threetears.evals.analysis.judge_kind_readings import JudgeKindReading, JudgeKindReadings
 from threetears.evals.kernel.evidence_tiers import (
@@ -65,17 +71,17 @@ from threetears.evals.schema.models import OUTCOME_DIM_ID, TRANSCRIPT_DIM_ID, ut
 
 if TYPE_CHECKING:
     from threetears.evals.kernel.result_reading import ResultView
-    from threetears.evals.schema.models import CalibrationRating, EvalRun, EvalTemplate
+    from threetears.evals.schema.models import CalibrationRating, EvalRun, EvalTemplate, UnitRating
 
 __all__ = [
     "JudgeProfileDrafts",
     "TierReadStore",
     "judged_ratings",
+    "judged_unit_ratings",
     "judges_tiers",
     "SkippedJudgeProfile",
     "judge_profiles_of",
     "judged_criteria",
-    "tiers_with_judge_profiles",
 ]
 
 
@@ -144,14 +150,10 @@ def judge_profiles_of(
     """The profiles a judge campaign's readout records: one per judge and criterion whose judge can be named.
 
     :param readings: The judge campaign's readout (:func:`~threetears.evals.analysis.judge_kind_readings`).
-    :ptype readings: JudgeKindReadings
     :param scope_id: The scope the campaign's runs live in, which the profiles are stored in.
-    :ptype scope_id: str
     :param recorded_at: When the profiles are recorded; now when omitted.
-    :ptype recorded_at: str | None
     :return: The profiles, and every reading skipped with why: a judge whose responses named no served model, or whose
         calls' temperature was not recorded, is a judge nothing could match to the judge another campaign used.
-    :rtype: JudgeProfileDrafts
     """
     stamp = recorded_at or utc_now_iso()
     drafts = JudgeProfileDrafts()
@@ -187,10 +189,12 @@ def _criterion_of(template: EvalTemplate, key: JudgeKey) -> str | None:
     if key.rubric_dim in (TRANSCRIPT_DIM_ID, OUTCOME_DIM_ID):
         # A reserved axis's criterion is the engine's own, asked on 1-5 (as a judge case freezes it).
         return judge_criterion_digest(key.rubric_dim, key.scale, None) if key.scale == "ordinal" else None
-    criteria = [dim for dim in template.rubric if dim.name == key.rubric_dim]
+    criteria = [
+        dim for dim in (template.unit_rubric if key.per_unit else template.rubric) if dim.name == key.rubric_dim
+    ]
     if len(criteria) != 1 or criteria[0].scale != key.scale:
         return None  # not in the rubric, named twice, or moved to another scale since the score was given
-    return judge_criterion_digest(key.rubric_dim, key.scale, criteria[0])
+    return judge_criterion_digest(key.rubric_dim, key.scale, criteria[0], per_unit=key.per_unit)
 
 
 def judged_criteria(
@@ -205,13 +209,9 @@ def judged_criteria(
     judges' criterion is unknown. A judge whose scores were asked two wordings across the runs is unknown too.
 
     :param runs: The campaign's resolved runs.
-    :ptype runs: Sequence[EvalRun]
     :param results_by_run: Each run's results.
-    :ptype results_by_run: Mapping[str, Sequence[ResultView]]
     :param templates: The runs' templates by id, as loaded; a template absent here did not load.
-    :ptype templates: Mapping[str, EvalTemplate]
     :return: Every judge behind a judged score, mapped to its criterion's digest, or None when it cannot be told.
-    :rtype: dict[JudgeKey, str | None]
     """
     criteria: dict[JudgeKey, str | None] = {}
     for run in runs:
@@ -226,10 +226,18 @@ def judged_criteria(
                     criteria[key] = None
                 else:
                     criteria.setdefault(key, digest)
+            # A unit dimension's judges, one per judge that scored any of its units, asked the dimension's criterion.
+            for dim in result.unit_scores:
+                for key in unit_judge_keys(result, dim):
+                    digest = _criterion_of(template, key) if readable and template is not None else None
+                    if key in criteria and criteria[key] != digest:
+                        criteria[key] = None
+                    else:
+                        criteria.setdefault(key, digest)
     return criteria
 
 
-def tiers_with_judge_profiles(
+def _tiers_with_judge_profiles(
     tiers: Iterable[JudgeEvidenceTier],
     profiles: Iterable[EvalJudgeProfile],
     criteria: Mapping[JudgeKey, str | None],
@@ -240,13 +248,9 @@ def tiers_with_judge_profiles(
     from a profile carries the profile's two criteria and tier, and names the profile in ``from_profile``.
 
     :param tiers: The campaign's own tiers (:func:`~threetears.evals.analysis.judge_evidence_tiers`).
-    :ptype tiers: Iterable[JudgeEvidenceTier]
     :param profiles: The stored profiles of the campaign's scope.
-    :ptype profiles: Iterable[EvalJudgeProfile]
     :param criteria: The criterion each judge was asked (:func:`judged_criteria`).
-    :ptype criteria: Mapping[JudgeKey, str | None]
     :return: The tiers, in the order given.
-    :rtype: list[JudgeEvidenceTier]
     """
     by_id = {profile.id: profile for profile in profiles}
     read: list[JudgeEvidenceTier] = []
@@ -299,6 +303,7 @@ def tiers_with_judge_profiles(
                 judge_config_id=tier.judge_config_id,
                 judge_temperature=tier.judge_temperature,
                 judge_sent_settings=tier.judge_sent_settings,
+                per_unit=tier.per_unit,
                 tier=decided,
                 calibration=calibration,
                 separation=separation,
@@ -328,6 +333,10 @@ class TierReadStore(Protocol):
         """Calibration ratings in a scope, oldest first, optionally of the results of any of several runs, in one read."""
         ...
 
+    def query_unit_ratings(self, scope_id: str, /) -> list[UnitRating]:
+        """Every unit rating in a scope, oldest first, in one read: asked only where a unit dimension scored a unit."""
+        ...
+
     def query_judge_profiles(self, scope_id: str, /) -> list[EvalJudgeProfile]:
         """Every stored judge profile in a scope."""
         ...
@@ -349,15 +358,10 @@ def judged_ratings(
     store is asked twice at most however many runs there are.
 
     :param storage: The store.
-    :ptype storage: TierReadStore
     :param scope_id: The scope.
-    :ptype scope_id: str
     :param runs: The runs, in order.
-    :ptype runs: Sequence[EvalRun]
     :param results: Their results.
-    :ptype results: Sequence[ResultView]
     :return: The ratings, each once.
-    :rtype: list[CalibrationRating]
     """
     order = {run.id: index for index, run in enumerate(runs)}
     # Stable, so each run's ratings keep the store's oldest-first order, as a read per run returned them.
@@ -382,6 +386,30 @@ def judged_ratings(
     return ratings
 
 
+def judged_unit_ratings(storage: TierReadStore, scope_id: str, results: Sequence[ResultView]) -> list[UnitRating]:
+    """The unit ratings a unit dimension's agreement over ``results`` reads: of their units, and of any byte-identical
+    unit of another result, as :func:`judged_ratings` reads a result's.
+
+    :param storage: The store, asked once, and only where a unit of ``results`` was scored.
+    :param scope_id: The scope.
+    :param results: The results.
+    :return: The ratings, oldest first.
+    """
+    keys = {
+        key
+        for result in results
+        for scores in result.unit_scores.values()
+        for unit in scores.units
+        if unit.score is not None and (key := unit.score.label_key) is not None
+    }
+    if not keys:
+        return []
+    ids = {result.id for result in results}
+    return [
+        rating for rating in storage.query_unit_ratings(scope_id) if rating.result_id in ids or rating.label_key in keys
+    ]
+
+
 def judges_tiers(
     storage: TierReadStore,
     scope_id: str,
@@ -389,38 +417,33 @@ def judges_tiers(
     results: Sequence[ResultView],
     *,
     ratings: Sequence[CalibrationRating] | None = None,
+    unit_ratings: Sequence[UnitRating] | None = None,
     templates: Mapping[str, EvalTemplate] | None = None,
 ) -> list[JudgeEvidenceTier]:
     """The evidence tier of every judge behind ``runs``' judged scores, decided as a campaign's bundle decides them.
 
     The two agreements over these results (with people's ratings, :func:`judged_ratings`, and with the judges' own
-    repeats), and, for a judge they leave undetermined, its stored profile (:func:`tiers_with_judge_profiles`). What
+    repeats), and, for a judge they leave undetermined, its stored profile (:func:`_tiers_with_judge_profiles`). What
     reads a judged figure outside a campaign — a scope's frontier — reads its judges' tiers here, so it says the tier
     a campaign over the same runs would.
 
     :param storage: The store.
-    :ptype storage: TierReadStore
     :param scope_id: The scope.
-    :ptype scope_id: str
     :param runs: The runs, in order.
-    :ptype runs: Sequence[EvalRun]
     :param results: Their results.
-    :ptype results: Sequence[ResultView]
     :param ratings: What :func:`judged_ratings` reads over the same runs and results, when the caller has already
         read it; read here otherwise.
-    :ptype ratings: Sequence[CalibrationRating] | None
+    :param unit_ratings: What :func:`judged_unit_ratings` reads over the same results, likewise.
     :param templates: The runs' templates by id, when the caller has already read them; read here otherwise, in one
         call.
-    :ptype templates: Mapping[str, EvalTemplate] | None
     :return: One tier per judge and dimension.
-    :rtype: list[JudgeEvidenceTier]
     """
     keys = {
         key
         for result in results
         for score in (*result.rubric_scores, result.transcript_score, result.outcome_score)
         if score is not None and (key := judge_key(result, score.dim)) is not None
-    }
+    } | {key for result in results for dim in result.unit_scores for key in unit_judge_keys(result, dim)}
     results_by_run: dict[str, list[ResultView]] = {}
     for result in results:
         results_by_run.setdefault(result.eval_run_id, []).append(result)
@@ -429,11 +452,14 @@ def judges_tiers(
         templates = {template.id: template for template in storage.load_templates(template_ids, scope_id)}
     if ratings is None:
         ratings = judged_ratings(storage, scope_id, runs, results)
-    return tiers_with_judge_profiles(
+    if unit_ratings is None:
+        unit_ratings = judged_unit_ratings(storage, scope_id, results)
+    return _tiers_with_judge_profiles(
         judge_evidence_tiers(
             judge_agreement(list(ratings), results),
             judge_self_agreement(results),
             keys,
+            units=unit_judge_agreement(unit_ratings, results),
         ),
         storage.query_judge_profiles(scope_id),
         judged_criteria(runs, results_by_run, templates),

@@ -9,6 +9,7 @@ member lives, and that a group cancelled while it waits for a slot never takes o
 from __future__ import annotations
 
 import asyncio
+import functools
 
 import pytest
 from threetears.evals.run.jobs import EvalJobManager, ProgressFn, WorkFn
@@ -100,6 +101,32 @@ async def test_a_group_cancelled_while_queued_takes_no_slot() -> None:
 
     await asyncio.wait_for(outsider_started.wait(), timeout=2)
     assert all(storage.runs[run.id].status == "cancelled" for run in queued)
+    await manager.shutdown()
+
+
+async def test_a_run_waiting_for_its_slot_is_cancelled_at_once_and_one_that_started_is_drained() -> None:
+    """Flips if the first cancel of a run still waiting for its slot only asks it to start no further cell: it has none
+    to finish, and read as running until every run ahead of it ended."""
+    storage = InMemoryRunStore()
+    manager = EvalJobManager(storage, max_concurrent=1)
+    running, queued = make_eval_run(), make_eval_run()
+    blocker, blocker_started, release_blocker = _released_work()
+    drained: list[str] = []
+    drains = {run.id: functools.partial(drained.append, run.id) for run in (running, queued)}
+    (first,) = await start_tracked(manager, [(running, blocker, None)], drains=drains)
+    await asyncio.wait_for(blocker_started.wait(), timeout=2)
+    (waiting,) = await start_tracked(manager, [(queued, blocked_work()[0], None)], drains=drains)
+    await asyncio.sleep(0)
+
+    manager.cancel_job(queued.id, reason="not wanted")
+    manager.cancel_job(running.id, reason="enough")
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(waiting, timeout=2)
+    assert storage.runs[queued.id].status == "cancelled"
+    assert drained == [running.id] and not first.done(), "the run that started finishes its cells"
+    release_blocker.set()
+    await asyncio.wait([first], timeout=2)
     await manager.shutdown()
 
 

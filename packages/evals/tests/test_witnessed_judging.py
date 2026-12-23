@@ -24,6 +24,7 @@ import pytest
 
 from threetears.evals.kernel import CandidateOutput, CandidateTelemetry, LeverCoordinateError, ValidationFailedError
 from threetears.evals.schema import (
+    ClaimEvidence,
     CompletionProtocolDefect,
     RoleUsage,
     ConversationStopCause,
@@ -33,6 +34,7 @@ from threetears.evals.schema import (
     JudgedArtifact,
     JudgeEvidence,
     RubricDim,
+    Segment,
 )
 from threetears.evals.kernel import run_pages
 from threetears.evals.kernel.host import EvalHost
@@ -46,7 +48,7 @@ from threetears.evals.run import (
 )
 from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
 from packages.evals.tests.bound_client_support import BoundClientDouble
-from packages.evals.tests.factories import make_eval_result, make_eval_run
+from packages.evals.tests.factories import make_eval_result, make_eval_run, make_judge_config
 from threetears.evals.kernel import EvalStorage
 from threetears.evals.schema.completion import StopReason
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
@@ -56,6 +58,7 @@ _SCOPE = "toy"
 _KIND = "table-session"
 _JUDGE = "judge/scripted"
 _DIM = "play.fair_rulings"
+_UNIT_DIM = "play.ruling_follows_the_roll"
 _TEMPLATE_EDITED = "2026-10-01T09:00:00+00:00"
 _SESSION_CAPTURED = "2026-10-05T12:00:00+00:00"
 
@@ -103,12 +106,17 @@ class _ScriptedJudge(BoundClientDouble):
     model_name: str = _JUDGE
     #: Answer with a completion whose type carries no ``temperature``: the host's protocol defect.
     temperatureless: bool = False
+    #: The dimensions answered pass or fail, which pass.
+    pass_fail: set[str] = field(default_factory=set)
 
     async def generate(self, *, system: str, user: str, response_format: Any = None) -> _Completion:
         match = re.search(r'the single key "(.+?)"', system)
         dim = match.group(1) if match else "?"
         self.calls.append((dim, user))
-        reply = {"reasoning": "the ruling followed the dice", "criteria_scores": {dim: 4}}
+        reply = {
+            "reasoning": "the ruling followed the dice",
+            "criteria_scores": {dim: "pass" if dim in self.pass_fail else 4},
+        }
         content = "not json" if dim in self.failing else json.dumps(reply)
         if self.temperatureless:
             return _TemperaturelessCompletion(content=content)  # type: ignore[return-value]
@@ -215,6 +223,28 @@ async def test_a_judged_witnessed_cell_is_scored_from_the_evidence_through_the_r
     ((_, user),) = judge.calls
     assert user.endswith(f"# Output under review\n{_EVIDENCE.artifact}")
     assert trace.judge_evidence == _EVIDENCE
+
+
+async def test_a_witnessed_cells_unit_dimension_is_judged_by_the_config_its_run_recorded() -> None:
+    """Its units are asked in the same judge phase as the rubric, each by the recorded config, never the built-in
+    prompt in its place."""
+    judge = _ScriptedJudge(pass_fail={_UNIT_DIM})
+    host, template, run, case = off_loop(_setup, judge)
+    unit = RubricDim(name=_UNIT_DIM, description="the ruling follows the roll", scale="pass_fail", judge="configured")
+    template = template.model_copy(update={"unit_rubric": [unit]})
+    off_loop(host.storage.save_template, template)
+    config = make_judge_config(scope_id=_SCOPE, rubric_dim_id=_UNIT_DIM, prompt_template="Judge one ruling, strictly.")
+    off_loop(host.storage.save_judge_config, config)
+    stamped = off_loop(_stamped, host, template, run)
+    assert stamped.judge_config_ids == {_UNIT_DIM: config.id}
+    cut = ClaimEvidence(segmentation="rulings", segments=(Segment(text="Roll Perception.", unit=0),))
+
+    result, _trace = await _record(host, stamped, case, _output(claim_evidence=cut))
+
+    scores = result.unit_scores[_UNIT_DIM]
+    assert [unit.score.score for unit in scores.units if unit.score] == [1]
+    assert scores.judge_config_id.startswith(config.id)
+    assert [score.dim for score in result.rubric_scores] == [_DIM]
 
 
 async def test_a_judged_witnessed_cell_whose_judge_failed_is_rejudged_like_any_run_s() -> None:

@@ -78,7 +78,7 @@ memo = [".cache/enforcement-scans/**"]
 # packages/ and tests/, split by marker) runs here, as do options with no path (`-- -k foo`).
 [suites.default]
 adapter = "pytest"
-command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loop_timing and not docker and not secrets and not release_tags"]
+command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loop_timing and not docker and not secrets and not long_simulation and not release_tags"]
 default_selection = ["packages/", "tests/"]
 default_for_paths = true
 
@@ -236,13 +236,13 @@ adapter = "pytest"
 command = ["uv", "run", "--frozen", "pytest", "-m", "loop_timing and not integration and not docker and not secrets and not release_tags"]
 default_selection = ["packages/", "tests/"]
 exclusive = true
-uncacheable = "a wall-clock or CPU bound: its verdict measures how quiet the host was, which no tree or input keys, so a result is never reused"
 # `docker-heavy`: the capacity label the pool's big machines declare. The suite holds
 # test_copy_start_prod_shape.py, which builds a start at cobalt prod's shape and refuses under 12 GiB free. On
 # markpace-mbp (no such label; its Docker had 6.0 to 6.6 GiB free) it refused 10 runs of 10, 2026-12-03 to 12-04; on
 # brooks-14th-mbp and brooks-nas (both labelled) it passed 7 of 7. With no labelled quiet runner the suite ends
 # unavailable, as above, never a pass.
 requires = ["docker-heavy"]
+uncacheable = "a wall-clock or CPU bound: its verdict measures how quiet the host was, which no tree or input keys, so a result is never reused"
 
 [suites.loop_timing.areas]
 evals = ["packages/evals/**"]
@@ -437,6 +437,32 @@ uncacheable = "its subject is outside the tree: each test process starts its dat
 # Its areas, and the other three integration suites', are generated from the package graph and live at the end of
 # this file (scripts/integration_areas.py): `testament time --suite integration --by area` reports by them, and
 # scripts/test-integration.sh runs only those a change reaches (`--changed-since`).
+
+# The statistics certification's shards (packages/evals/tests/test_certified_simulations.py), every one of them: the
+# restated shards and the product shards alike, marked `long_simulation` so the unit suite leaves them out. Never run
+# this suite on its own: the one command `uv run python packages/evals/scripts/certify_stats.py` sends it as one
+# request, reads each shard's counts back from the metrics it records, and writes
+# packages/evals/tests/fixtures/stats_certificate.json (docs/testing.md, "Statistical simulations"); nothing runs on
+# the submitting machine but the request. Run that command when packages/evals/tests/test_stats_certificate.py says
+# the certificate is stale (a file that computes a reading or states a claim moved: stats_certificate.DECIDES), and once
+# before every tag, which is held to the whole import closure of the certification's entry points, derived from the
+# code (stats_certificate.closure()): the bet and its reading, the quick read path, the runner's launch, cut and drain
+# path, the engine's operator path, the simulations themselves, and anything they come to
+# import. Otherwise the certificate is current and nothing here needs to run.
+# The command prints its pid first and the request's id once accepted. A request queued behind others' work is alive;
+# it exits 3 naming the phase and why, with every thread's stack in its log, when the coordinator stops answering for
+# ten minutes, the request leaves it with no verdict, or batches run thirty minutes with none finishing. On a stall,
+# take the stacks before stopping it:
+# `kill -USR1 <pid>` (into its log) or `py-spy dump --pid <pid>`, and attach them.
+# `--dist loadgroup` gives each shard its own unit (each is an xdist group of its own), so the pool runs them side by
+# side even where it has no recorded duration for them; without -n, pytest runs in one process as before.
+[suites.simulation]
+adapter = "pytest"
+command = ["uv", "run", "--frozen", "pytest", "--dist", "loadgroup", "-m", "long_simulation and not loop_timing and not integration and not docker and not secrets and not release_tags"]
+default_selection = ["packages/evals/tests/test_certified_simulations.py"]
+
+[suites.simulation.areas]
+evals = ["packages/evals/**"]
 
 # The integration suite's speed tests (`loop_timing`: a speed ratio, a loop's lateness, against a real database), apart
 # from the rest of it as `loop_timing` is from the unit suite, and for the same reason. Run beside the integration

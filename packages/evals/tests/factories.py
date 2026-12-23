@@ -56,6 +56,7 @@ from threetears.evals.schema.models import (
     TRANSCRIPT_DIM_ID,
     ActorPolicy,
     CalibrationRating,
+    UnitRating,
     CatalogRubricDim,
     ClientRequestSettings,
     ConversationSpec,
@@ -242,6 +243,9 @@ def make_eval_run(**overrides: Any) -> EvalRun:
         test_case_ids=["tc-1"],
         rubric_scales={},
         world_placements={},
+        # What the launch path stamps on a host that declares no measure of its own: a recording, so a factory run
+        # pools as a launched one does. A test about a run that recorded none passes ``measure_definitions=None``.
+        measure_definitions={},
         # What the launch path stamps; a witnessed run is the one a test names.
         apparatus_provenance="commissioned",
     )
@@ -778,6 +782,32 @@ def make_calibration_rating(**overrides: Any) -> CalibrationRating:
     if "rated" in overrides and "rated_withheld" not in overrides:
         defaults.pop("rated_withheld")
     return CalibrationRating(**defaults)
+
+
+def make_unit_rating(**overrides: Any) -> UnitRating:
+    """Create a ``UnitRating``: one person's pass for unit 0 of a unit dimension on ``make_eval_result``'s result.
+
+    Bound to a label key of no stored text, and carrying no rated content (``rated_withheld`` says so), unless given.
+    """
+    defaults: dict[str, Any] = {
+        "scope_id": "uni-1",
+        "run_id": "run-1",
+        "result_id": "r-1",
+        "rubric_dim": "ferry.answers_the_question",
+        "unit": 0,
+        "rater": "host",
+        "rater_kind": "person",
+        "scale": "pass_fail",
+        "score": 1,
+        "reason": "it says when",
+        "output_fingerprint": "a" * 64,
+        "criterion_fingerprint": "b" * 64,
+        "rated_withheld": "a factory rating of no stored result",
+    }
+    defaults.update(overrides)
+    if "rated" in overrides and "rated_withheld" not in overrides:
+        defaults.pop("rated_withheld")
+    return UnitRating(**defaults)
 
 
 def make_insight(**overrides: Any) -> EvalInsight:

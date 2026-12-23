@@ -314,6 +314,52 @@ CORE_PINNED: tuple[tuple[tuple[int, int], frozenset[str]], ...] = (
             "simulator_sent_settings",
         },
     ),
+    # 66/15 (#1187): the pooling rule moved and no declaration did. A cell holds one answering candidate model and one
+    # definition of each host measure, read off what each run recorded (its usage rows, `EvalRun.measure_definitions`),
+    # and a silence in either matches nothing. Neither is a declared sweepable, so the set holds; the bundle's shape
+    # holds too, since a stored bundle is read as stored and a fingerprint is over evidence, which the rule is not.
+    # The first cell-model-only bump.
+    (
+        (66, 15),
+        (_CORE_V24 - {"max_cost_usd"})
+        | {
+            "judge_request_settings",
+            "simulator_request_settings",
+            "judge_temperature",
+            "judge_sent_settings",
+            "simulator_sent_settings",
+        },
+    ),
+    # 66/16 (#1439): the pooling rule moved again and no declaration did. The cut a run's cells were counted under
+    # (`EvalResult.claim_cut`) joins the definitions a cell holds one of, and a claim tally stored before cuts were
+    # recorded matches nothing. It is no declared sweepable, so the set holds, and the bundle's shape holds. A cell-model-only
+    # bump.
+    (
+        (66, 16),
+        (_CORE_V24 - {"max_cost_usd"})
+        | {
+            "judge_request_settings",
+            "simulator_request_settings",
+            "judge_temperature",
+            "judge_sent_settings",
+            "simulator_sent_settings",
+        },
+    ),
+    # 66/17 (owner, 2026-12-11): the pooling rule moved again and no declaration did. The definitions a run's claim
+    # criteria were graded under (`EvalResult.claim_fingerprints`) join the definitions a cell holds one of; a run
+    # graded under two, or holding a lost criterion that recorded none, matches nothing. No declared sweepable, so the
+    # set holds, and the bundle's shape holds. A cell-model-only bump.
+    (
+        (66, 17),
+        (_CORE_V24 - {"max_cost_usd"})
+        | {
+            "judge_request_settings",
+            "simulator_request_settings",
+            "judge_temperature",
+            "judge_sent_settings",
+            "simulator_sent_settings",
+        },
+    ),
 )
 
 
@@ -325,15 +371,24 @@ class TestTheCoresApparatusSetIsPinnedToTheVersionsThatNameIt:
         assert CORE_PINNED[-1][0] == current
 
     def test_the_cores_apparatus_declarations_are_the_pinned_set(self) -> None:
-        """The pinned set is what a cell id digests: every core apparatus dimension of the rig."""
-        rig = frozenset(d.name for d in CORE_SWEEPABLES if d.role == "apparatus" and d.no_rig_coordinate is None)
+        """The pinned set is what a cell id digests: every core apparatus dimension of the rig.
+
+        A coordinate no confound scan reads (``no_confound``: the engine's ``replicate``) is no dimension of the rig and
+        joins this set never: it enters a class only on a run that recorded it above its first level, so no stored
+        cell or bundle digests it and no version moves. It is pinned on its own, so a second one is a diff too."""
+        rig = frozenset(d.name for d in CORE_SWEEPABLES if d.rig_dimension)
         assert rig == CORE_PINNED[-1][1]
+        apparatus = frozenset(d.name for d in CORE_SWEEPABLES if d.role == "apparatus" and d.no_rig_coordinate is None)
+        assert apparatus - rig == {"replicate"}
 
     def test_a_set_change_moves_both_versions(self) -> None:
-        """Every row after the baseline moves the bundle version, and the cell model too when the set moved."""
+        """Every row after the baseline moves a version and takes neither back, and a set change moves both: the
+        bundle's, since every bundle applying the set moves, and the cell model's. A pooling rule that moves with no
+        declaration (66/15) moves the cell model alone."""
         for ((schema_before, cell_before), set_before), ((schema_after, cell_after), set_after) in zip(
             CORE_PINNED, CORE_PINNED[1:], strict=False
         ):
-            assert schema_after > schema_before
+            assert schema_after >= schema_before and cell_after >= cell_before
+            assert (schema_after, cell_after) != (schema_before, cell_before)
             if set_after != set_before:
-                assert cell_after > cell_before
+                assert schema_after > schema_before and cell_after > cell_before

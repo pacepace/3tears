@@ -109,11 +109,14 @@ from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
 from threetears.evals.analysis.report.blocks import Verdict
 from threetears.evals.analysis.style import CANNOT_TELL_APART
 from threetears.evals.kernel.numbers import spell_count
-from threetears.evals.harness import Writer, WriterCaseFile, WriterEval, WriterResult, read_writer_cases
+from threetears.evals.harness import Writer, WriterEval, WriterResult
+from threetears.evals.harness.writer_cases import WriterCaseFile
+from threetears.evals.harness.writer_cases import read_writer_cases
 from threetears.evals.harness.writer_host import WriterJudge
 from threetears.evals.harness.writer_turns import writer_turns
 from threetears.evals.ops import OpsHost, job_poll
 from threetears.evals.ops.report_writer.loop import MOST_REVISIONS
+from threetears.evals.ops.report_writer.rubric import editor_rubric
 from threetears.evals.ops.report_writer.tally import ReportBudget
 from threetears.evals.ops.report_writer.writer_bank import writer_group_side
 from threetears.evals.ops.report_writer.writer_contract import (
@@ -442,15 +445,21 @@ def accepted_documents() -> dict[str, dict[str, Any]]:
 
 
 def dry_sessions(
-    document: Mapping[str, Any] | None, *, model: str, editor_model: str | None = None
+    document: Mapping[str, Any] | None,
+    *,
+    model: str,
+    editor_model: str | None = None,
+    skill: AnalystSkill | None = None,
 ) -> dict[str, list[TurnReply]]:
     """One dry report's sessions: the analyst submits ``document`` and the editor (on ``editor_model``, else
-    ``model``) clears it, or, with no document, the analyst writes none and the loop gives up on it."""
+    ``model``) clears it, naming each item as ``skill``'s editor text does (the shipped skill's by default), or,
+    with no document, the analyst writes none and the loop gives up on it."""
     if document is None:
         return {"analyst": [reply(TurnText("I have no report yet."), model=model) for _ in range(_SILENT_TURNS)]}
+    rubric = editor_rubric((skill if skill is not None else load_skill()).editor().text)
     return {
         "analyst": [reply(submitted(document), model=model)],
-        "editor-1": [reply(review(), model=editor_model or model)],
+        "editor-1": [reply(review(names=[item.name for item in rubric.items]), model=editor_model or model)],
     }
 
 
@@ -480,7 +489,12 @@ def lay_dry_recordings(
         )
         effort = next((word for word in get_args(EffortWord) if word == writer.effort), None)
         for snapshot in named:
-            sessions = dry_sessions(documents.get(snapshot), model=writer.model_id, editor_model=writer.editor_model)
+            sessions = dry_sessions(
+                documents.get(snapshot),
+                model=writer.model_id,
+                editor_model=writer.editor_model,
+                skill=writer.analyst_skill,
+            )
             if writer.editor_model is None:
                 lay_recording(routed.path(writer.model_id, effort, snapshot), sessions)
                 continue

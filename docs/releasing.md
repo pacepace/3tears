@@ -86,6 +86,10 @@ An intra-family API addition ships in a MINOR bump
      fails while `RELEASED_AT` lags the section's `since`, and
      `test_the_released_table_is_the_one_the_release_shipped` fails while the table differs from the
      tag's.
+   - **The evals statistics are certified on what is tagged.** Run
+     `uv run python packages/evals/scripts/certify_stats.py` on the release's code and commit the certificate with it;
+     `release.yml` refuses a commit whose certificate is not of its own code, and the pre-push hook refuses the tag
+     (`docs/testing.md`, "Statistical simulations"). Nothing that certificate read may change after it.
 2. PR into `develop`.
 3. PR `develop` into `main`, with no version bump on that second PR.
 4. **The live Claude CLI batch runs in the release workflow.** `release.yml`'s `live-claude-cli` job

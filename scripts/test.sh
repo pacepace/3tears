@@ -186,8 +186,11 @@ fi
 # the manifest's unit suite, `--suite default`, so it stays that suite whatever other suites the
 # manifest declares, and an `--area` resolves against it; a `--suite` given here names another
 # instead (one suite per run, the last one given). The unit suite's command carries
-# `-m "not integration and not loop_timing and not docker and not secrets and not release_tags"`, so a
-# run there skips those (the `release_tags` ones run in the `release` suite after it, below). A `-m` given here narrows that expression (testament sends `-m "(<manifest's>) and (<yours>)"`).
+# `-m "not integration and not loop_timing and not docker and not secrets and not long_simulation and not release_tags"`,
+# so a run there skips those (the long_simulation shards are the statistics certification's, which only
+# packages/evals/scripts/certify_stats.py runs, as the manifest's `simulation` suite; the `release_tags` ones run in
+# the `release` suite after it, below). A `-m` given here narrows that expression (testament sends
+# `-m "(<manifest's>) and (<yours>)"`).
 #
 # A run gated by an environment variable (RECORD, THREETEARS_LIVE_*, TAVILY_API_KEY) stays local,
 # because it would reach runners that do not have it, so its tests would skip -- and a skip reads
@@ -459,10 +462,16 @@ if [ ${#TEST_PATHS[@]} -gt 0 ]; then
     # the caller named its tests: run exactly those, serially, as a single-package run does
     uv run pytest ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
 elif [ -n "$PACKAGE" ]; then
-    uv run pytest "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
+    if [ -n "$user_marks" ]; then
+        uv run pytest "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
+    else
+        # less the statistics certification's shards, hours of them in evals, which only its own command counts
+        uv run pytest "$TEST_PATH" -m "not long_simulation" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
+    fi
 else
     # Mirror the CI workflow's invocation (`packages/ tests/` with
-    # ``-m "not integration"``). The agent-namespace move
+    # ``-m "not integration"``, less the statistics certification's ``long_simulation`` shards, as the pool's unit
+    # suite leaves them out). The agent-namespace move
     # (agent-memory -> agent/memory, etc.) means hard-coded per-
     # package paths drift; pointing at ``packages/`` lets pytest's
     # rootdir + collection rules pick up every package's tests.
@@ -472,7 +481,7 @@ else
     # under a debugger.
     if [ -n "$local_only" ] || [ -n "$user_marks" ]; then
         # the caller selects with -m or sets an environment gate: run exactly what was asked
-        uv run pytest packages/ tests/ -m "not integration" -n 4 --dist loadgroup ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
+        uv run pytest packages/ tests/ -m "not integration and not long_simulation" -n 4 --dist loadgroup ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
     else
         # the event loop's wall-clock tests run apart and serially, as scripts/ci-unit-tests.sh runs
         # them: beside four busy workers the kernel preempts the thread holding the interpreter lock,
@@ -480,7 +489,7 @@ else
         # second file for the serial run, so the parallel run's report is not overwritten.
         options_for_suite loop_timing ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
         status=0
-        uv run pytest packages/ tests/ -m "not integration and not loop_timing" -n 4 --dist loadgroup \
+        uv run pytest packages/ tests/ -m "not integration and not loop_timing and not long_simulation" -n 4 --dist loadgroup \
             ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} || status=$?
         timing=0
         uv run pytest packages/ tests/ -m "loop_timing and not integration" -n 0 \

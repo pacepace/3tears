@@ -69,6 +69,9 @@ dev-dependencies = [
     # own docker/ directory (a namespace package) and saw no `from_env`. Stubs here rather than a
     # `# type: ignore[attr-defined]` at each use, so the daemon probes stay checked.
     "types-docker>=7.1",
+    # regex ships no inline types, and 3tears-evals' claims grading reads Unicode word boundaries and properties
+    # through it. Stubs here rather than an ignore, so its patterns and matches stay checked.
+    "types-regex>=2024.11",
     "ruff>=0.15.18,<0.16",  # 0.16 reformats 56 files: its own PR after 0.75, not mixed into one
     # the same floors and ceilings as 3tears-observe's `otel` extra (see the comment there); the
     # dev install must never resolve below what the package itself declares it needs, nor past
@@ -495,6 +498,10 @@ markers = [
     # on it. scripts/ci-unit-tests.sh runs these apart, one process, after every parallel session.
     "loop_timing: asserts a wall-clock bound that needs a quiet host (a loop's lateness, a speed ratio); runs apart and serially (tests/timing_suite.py)",
     "memory_probe: measures a run's peak heap with tracemalloc; deselect with -m 'not memory_probe' if slow",
+    # The statistics certification's product shards (packages/evals/tests/test_certified_simulations.py). The unit
+    # suite leaves them out; the certification command sends them to the pool as .testament.toml's `simulation` suite:
+    # `uv run python packages/evals/scripts/certify_stats.py` (docs/testing.md, "Statistical simulations").
+    "long_simulation: a shard of the statistics certification; left out of the unit suite, run only by its command",
 ]
 # Note on the `allowed_objects` warning:
 # `langgraph.checkpoint.serde.jsonplus` instantiates a module-level

@@ -333,6 +333,7 @@ async def test_campaign_update_is_a_write_with_a_help_page_and_an_example(evals:
         "floors",
         "short_names",
         "arm_short_names",
+        "campaign_arms",
         "exploratory",
         "control_from_run_id",
     }

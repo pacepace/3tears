@@ -1021,3 +1021,61 @@ def test_sixty_thousand_writes_take_well_under_a_second() -> None:
     took = time.perf_counter() - began
     assert len(store.documents) == 60_000
     assert took < 1.0, f"60,000 writes took {took:.2f}s"
+
+
+def test_a_typed_read_stays_right_across_put_replace_and_delete_in_insertion_order() -> None:
+    """The typed read answers from an index kept on every write; it must match a scan of ``documents`` through
+    writes, replaces (one that changes the type among them), merges, deletes and a write after a delete."""
+    store = InMemoryDocumentStore()
+
+    def scanned(doc_type: str, scope: str = _SCOPE) -> list[str]:
+        return [
+            doc["id"]
+            for (held_scope, _), doc in store.documents.items()
+            if held_scope == scope and doc["doc_type"] == doc_type
+        ]
+
+    def read(doc_type: str, scope: str = _SCOPE) -> list[str]:
+        return [doc["id"] for doc in store.by_doc_type(doc_type, scope)]
+
+    def swept(doc_type: str) -> list[str]:
+        return list(store.iter_by_doc_type(doc_type, _SCOPE))
+
+    def agrees() -> None:
+        for doc_type in ("eval_run", "eval_template", "nothing"):
+            assert read(doc_type) == scanned(doc_type) == swept(doc_type), doc_type
+        assert read("eval_run", "other") == scanned("eval_run", "other")
+
+    for doc_id in ("a", "b", "c", "d"):
+        store.upsert(_doc(doc_id))
+    store.upsert({"id": "x", "scope_id": "other", "doc_type": "eval_run"})
+    agrees()
+    assert read("eval_run") == ["a", "b", "c", "d"] and read("eval_run", "other") == ["x"]
+
+    store.upsert(_doc("b", n=2))  # a replace keeps its place
+    assert read("eval_run") == ["a", "b", "c", "d"]
+    agrees()
+
+    store.upsert(_doc("b", doc_type="eval_template"))  # a replace into another type leaves the first bucket
+    assert read("eval_run") == ["a", "c", "d"] and read("eval_template") == ["b"]
+    agrees()
+
+    store.upsert(_doc("a", doc_type="eval_template"))  # a document that keeps its earlier place in the new bucket
+    assert read("eval_template") == ["a", "b"]
+    agrees()
+
+    assert store.delete("c", _SCOPE) is True
+    assert read("eval_run") == ["d"]
+    agrees()
+
+    store.upsert(_doc("c"))  # written again after its deletion: last
+    store.upsert(_doc("e"))
+    assert read("eval_run") == ["d", "c", "e"]
+    agrees()
+
+    assert store.merge_fields("d", _SCOPE, {"n": 3}) is True
+    assert read("eval_run") == ["d", "c", "e"] and store.by_doc_type("eval_run", _SCOPE, n=3)[0]["id"] == "d"
+    for doc_id in ("d", "c", "e", "a", "b"):
+        store.delete(doc_id, _SCOPE)
+    assert read("eval_run") == read("eval_template") == [] and store.by_doc_type("eval_run", "other")[0]["id"] == "x"
+    agrees()

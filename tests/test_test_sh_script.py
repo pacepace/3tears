@@ -334,7 +334,7 @@ class TestAnotherSuite:
         """
         run = _run(repo, ["core", "--suite", "default"], testament=False)
         assert run.returncode == 0, run.stderr
-        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/"]
+        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/", "-m", "not long_simulation"]
 
     def test_a_local_flag_with_a_suite_is_refused(self, repo: Path) -> None:
         """named files with ``-x`` would run here, outside the suite named, so the pair is refused.
@@ -763,7 +763,16 @@ class TestAnOptionsValueIsNotATestPath:
         :rtype: None
         """
         run = _run(repo, ["core", "--cov", "packages/core/src"], testament=False)
-        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/", "--cov", "packages/core/src"]
+        assert run.argv == [
+            "uv",
+            "run",
+            "pytest",
+            "packages/core/tests/",
+            "-m",
+            "not long_simulation",
+            "--cov",
+            "packages/core/src",
+        ]
 
     def test_an_option_after_cov_is_not_its_value(self, repo: Path) -> None:
         """``--cov``'s value is optional: ``--cov -q <file>`` still names the file.
@@ -856,7 +865,7 @@ class TestTestamentOffNeedsAReason:
         run = _run(repo, ["core"], env={"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging under pdb"})
         assert run.returncode == 0, run.stderr
         assert "test.sh: running locally, not via testament: debugging under pdb" in run.stderr
-        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/"]
+        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/", "-m", "not long_simulation"]
 
     @pytest.mark.parametrize(
         ("args", "env", "testament"),
@@ -1032,6 +1041,8 @@ class TestDashMGoesToThePool:
         :return: nothing
         :rtype: None
         """
+        one = _run(repo, ["core", "-m", "slow"], env={"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging"})
+        assert one.argv == ["uv", "run", "pytest", "packages/core/tests/", "-m", "slow"]
         run = _run(repo, ["-m", "slow"], env={"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging"})
         assert run.returncode == 0, run.stderr
         assert run.argv[:4] == ["uv", "run", "pytest", "packages/"]
@@ -1177,7 +1188,7 @@ class TestFlagsThatNeedOneLocalProcess:
         """
         run = _run(repo, ["core", "-x"], testament=testament, env=env)
         assert run.returncode == 0, run.stderr
-        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/", "-x"]
+        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/", "-m", "not long_simulation", "-x"]
 
 
 class TestTheManifest:
