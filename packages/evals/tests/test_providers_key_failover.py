@@ -135,7 +135,7 @@ async def test_a_spent_key_fails_over_to_the_next_and_the_same_request_is_resent
     assert server.keys == [key[PRIMARY], key[LUMENS]]
     assert server.sent[0][1] == server.sent[1][1], "the refused request is resent unchanged"
     [switch] = switches(caplog)
-    assert PRIMARY in switch and LUMENS in switch
+    assert PRIMARY in switch and LUMENS in switch and f"listed={FALLBACKS}" in switch
     assert all(value not in caplog.text for value in key.values()), "a log line names variables, never a key"
 
 
