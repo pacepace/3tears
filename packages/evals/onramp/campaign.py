@@ -2,8 +2,8 @@
 
 ``python -m packages.evals.onramp`` (``scripts/onramp-agent.sh`` builds today's wheel and runs it) measures one or
 more docs builds. ``--scripted`` runs the harness offline with the fixed transcripts and spends nothing. A live run
-spends money, so it is refused unless ``ONRAMP_LIVE=1`` is set and ``--cap`` states the most it may spend; it quotes
-its cost before anything runs, and holds each run to its share of the cap.
+spends money, so it is refused unless ``THREETEARS_EVALS_ONRAMP_LIVE=1`` is set and ``--cap`` states the most it may
+spend; it quotes its cost before anything runs, and holds each run to its share of the cap.
 
 Every command an agent's run causes, and every re-run of its work, runs in a trial container with no network
 (:mod:`.isolation`). A run that cannot have one (no Docker, no image) is refused before anything is sent: there is no
@@ -76,14 +76,15 @@ TRANSCRIPTS = HERE / "transcripts"
 #: The commit today's wheel, the control arm, is built from: the docs and messages before any on-ramp fix.
 CONTROL_REF = "f9ab6f74d"
 #: Set to 1 to let a run spend money.
-LIVE_ENV = "ONRAMP_LIVE"
+LIVE_ENV = "THREETEARS_EVALS_ONRAMP_LIVE"
 #: The turn profile an expected cost assumes: turns a run, prompt tokens a turn, output tokens a turn.
 PROFILE = (25, 15_000, 1_500)
 #: The engine's budget for one cell (one agent run and its regrade), in seconds: ``DEFAULT_CELL_TIMEOUT_S`` in
 #: ``threetears.evals.run.runner``. ``Eval`` takes no other, so a run's wall cap and its regrade's fit inside it.
 CELL_BUDGET_S = 600.0
-#: Key variables whose fallbacks would let one call be resent on a second key after a drop, past the bound a run holds.
-FALLBACK_VARIABLES = ("OPENROUTER_API_KEY_FALLBACKS", "ANTHROPIC_API_KEY_FALLBACKS")
+#: Key variables whose fallback lists (``THREETEARS_EVALS_<VARIABLE>_FALLBACKS``) would let one call be resent on a
+#: second key after a drop, past the bound a run holds.
+FALLBACK_KEYS = ("OPENROUTER_API_KEY", "ANTHROPIC_API_KEY")
 
 Runner = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]  # Any: a case, and a trial's record
 
@@ -214,8 +215,9 @@ def live_refusal(environment: Mapping[str, str], cap_usd: float | None) -> str |
         return f"a live run spends money: set {LIVE_ENV}=1 to say it may"
     if cap_usd is None or cap_usd <= 0:
         return "a live run states the most it may spend: pass --cap DOLLARS"
-    if fallbacks := [name for name in FALLBACK_VARIABLES if name in environment]:
-        return f"a live run sends on one key, so its cap bounds what it is billed: unset {', '.join(fallbacks)}"
+    if held := [key for key in FALLBACK_KEYS if f"THREETEARS_EVALS_{key}_FALLBACKS" in environment]:
+        named = ", ".join(f"THREETEARS_EVALS_{key}_FALLBACKS" for key in held)
+        return f"a live run sends on one key, so its cap bounds what it is billed: unset {named}"
     return None
 
 
@@ -584,8 +586,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         for name in tiers
     }
     # A replay serves only calls it holds and refuses any other by name: it never sends one, so it spends nothing.
-    # RECORD=1 records the files again, live, so it is no replay.
-    replay = os.environ.get("RECORD") != "1" and all(
+    # THREETEARS_EVALS_RECORD=1 records the files again, live, so it is no replay.
+    replay = os.environ.get("THREETEARS_EVALS_RECORD") != "1" and all(
         (recordings[name] / f"{slug(arm)}.jsonl").is_file() for name in tiers for arm in wheels
     )
     if replay:

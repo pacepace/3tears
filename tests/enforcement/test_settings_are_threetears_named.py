@@ -66,7 +66,6 @@ THIRD_PARTY: dict[str, str] = {
     "CLAUDE_CODE_MAX_RETRIES": "the Claude CLI's retry count, set in the CLI's environment",
     "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "the Claude CLI's output cap, set in the CLI's environment",
     "MAX_STRUCTURED_OUTPUT_RETRIES": "the Claude CLI's structured-answer attempts, set in the CLI's environment",
-    "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK": "the Claude Agent SDK's switch, named by the SDK",
     # libraries a pool worker bounds before they load
     "OPENBLAS_NUM_THREADS": "OpenBLAS's thread count",
     "OMP_NUM_THREADS": "OpenMP's thread count, which sizes Arrow's CPU pool",
@@ -74,6 +73,7 @@ THIRD_PARTY: dict[str, str] = {
     # the network stack, the OS, the toolchain and CI
     "HTTPS_PROXY": "the HTTP proxy every HTTP client honours",
     "https_proxy": "the lower-case spelling of HTTPS_PROXY, honoured by the same clients",
+    "OPENAI_PROXY": "langchain-openai's proxy for ChatOpenAI (from_env('OPENAI_PROXY')), read as ChatOpenAI reads it",
     "PGOPTIONS": "libpq's server options, merged into the restore tool's environment",
     "PATH": "the OS's executable search path",
     "PYTHONPATH": "the interpreter's module search path",

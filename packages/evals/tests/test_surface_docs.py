@@ -73,7 +73,7 @@ def test_the_agent_file_is_short_true_and_sufficient() -> None:
     flat = " ".join(" ".join(lines).split())
     for needed in (
         "calls nothing and costs nothing",
-        "`RECORD=1` with `OPENROUTER_API_KEY` set records it again",
+        "`THREETEARS_EVALS_RECORD=1` with `OPENROUTER_API_KEY` set records it again",
         "git sparse-checkout set packages/evals/examples",
         "python -m threetears.evals 1-triage/triage.py",
         "The first line printed is the answer",

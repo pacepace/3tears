@@ -50,7 +50,7 @@ EXAMPLE = PACKAGE / "examples" / "5-writer"
 RECORDING = Path("recordings") / "judge.jsonl"
 
 #: The environment a replay must run without, so nothing can reach a provider.
-_LIVE = ("RECORD", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
+_LIVE = ("THREETEARS_EVALS_RECORD", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
 
 
 @dataclass(frozen=True, slots=True)

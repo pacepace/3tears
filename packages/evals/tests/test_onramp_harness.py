@@ -564,19 +564,21 @@ def test_the_quote_bounds_every_run_at_its_share_of_the_cap() -> None:
 
 def test_a_live_run_is_refused_without_its_switch_and_its_cap() -> None:
     assert live_refusal({}, 4.5) is not None
-    assert live_refusal({"ONRAMP_LIVE": "1"}, None) is not None
-    assert live_refusal({"ONRAMP_LIVE": "1"}, 0.0) is not None
-    assert live_refusal({"ONRAMP_LIVE": "1"}, 4.5) is None
+    assert live_refusal({"THREETEARS_EVALS_ONRAMP_LIVE": "1"}, None) is not None
+    assert live_refusal({"THREETEARS_EVALS_ONRAMP_LIVE": "1"}, 0.0) is not None
+    assert live_refusal({"THREETEARS_EVALS_ONRAMP_LIVE": "1"}, 4.5) is None
     # A fallback key would let one call be resent on a second key, past the sends the cap reserves.
-    refused = live_refusal({"ONRAMP_LIVE": "1", "OPENROUTER_API_KEY_FALLBACKS": "X"}, 4.5)
-    assert refused is not None and "OPENROUTER_API_KEY_FALLBACKS" in refused
+    refused = live_refusal(
+        {"THREETEARS_EVALS_ONRAMP_LIVE": "1", "THREETEARS_EVALS_OPENROUTER_API_KEY_FALLBACKS": "X"}, 4.5
+    )
+    assert refused is not None and "THREETEARS_EVALS_OPENROUTER_API_KEY_FALLBACKS" in refused
 
 
 def test_a_live_run_refuses_to_start_where_no_trial_container_can_run(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("ONRAMP_LIVE", "1")
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.setenv("THREETEARS_EVALS_ONRAMP_LIVE", "1")
+    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
     monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
     wheel = tmp_path / "never-built.whl"
     assert main(["--arm", f"docs@control={wheel}", "--cap", "4.5", "--workdir", str(tmp_path)]) == 2
@@ -604,14 +606,14 @@ async def test_a_model_driven_run_never_runs_its_commands_on_this_machine(tmp_pa
 def test_the_command_quotes_first_and_refuses_to_spend_unless_told(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    monkeypatch.delenv("ONRAMP_LIVE", raising=False)
+    monkeypatch.delenv("THREETEARS_EVALS_ONRAMP_LIVE", raising=False)
     wheel = f"docs@control={tmp_path / 'never-built.whl'}"
     assert main(["--arm", wheel, "--dry-run", "--workdir", str(tmp_path)]) == 0
     said = capsys.readouterr().out
     assert "at most: $4.50" in said and "deepseek/deepseek-v4-flash" in said
     assert main(["--arm", wheel, "--cap", "4.5", "--workdir", str(tmp_path)]) == 2
-    assert "ONRAMP_LIVE=1" in capsys.readouterr().err
-    monkeypatch.setenv("ONRAMP_LIVE", "1")
+    assert "THREETEARS_EVALS_ONRAMP_LIVE=1" in capsys.readouterr().err
+    monkeypatch.setenv("THREETEARS_EVALS_ONRAMP_LIVE", "1")
     assert main(["--arm", wheel, "--workdir", str(tmp_path)]) == 2
     assert "--cap" in capsys.readouterr().err
     assert not (tmp_path / "venvs").exists(), "nothing was built: every refusal came first"
@@ -703,14 +705,14 @@ async def test_a_recorded_agent_run_replays_offline_turn_for_turn_in_another_san
 def test_a_run_whose_every_arm_is_recorded_replays_and_needs_no_switch(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    monkeypatch.delenv("ONRAMP_LIVE", raising=False)
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv("THREETEARS_EVALS_ONRAMP_LIVE", raising=False)
+    monkeypatch.delenv("THREETEARS_EVALS_RECORD", raising=False)
     (tmp_path / "docs-control.jsonl").write_text("", encoding="utf-8")
     argv = ["--arm", f"docs@control={tmp_path / 'w.whl'}", "--recordings", str(tmp_path), "--dry-run"]
     assert main(argv) == 0 and "nothing spent" in capsys.readouterr().out
-    monkeypatch.setenv("RECORD", "1")  # records them again, live
+    monkeypatch.setenv("THREETEARS_EVALS_RECORD", "1")  # records them again, live
     assert main(argv) == 0 and "nothing spent" not in capsys.readouterr().out
-    assert main(argv[:-1]) == 2 and "ONRAMP_LIVE=1" in capsys.readouterr().err
+    assert main(argv[:-1]) == 2 and "THREETEARS_EVALS_ONRAMP_LIVE=1" in capsys.readouterr().err
 
 
 class _Failing:
