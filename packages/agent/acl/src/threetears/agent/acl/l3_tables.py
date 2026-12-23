@@ -51,7 +51,10 @@ from threetears.agent.acl.collections import (
     NamespaceCollection,
     RoleAssignmentCollection,
     RoleCollection,
+    GROUP_NAME_INDEXES,
+    declare_group_names,
 )
+from threetears.agent.acl.migrations.v008_names_hold_live_rows_only import LIVE_LABEL_INDEXES
 from threetears.agent.acl.migrations.v006_access_tables_carry_their_epoch import STAMPED_TABLES
 from threetears.agent.acl.migrations.v007_namespaces_keyed_by_id import NAMESPACES
 
@@ -171,17 +174,40 @@ def _namespaces_table(metadata: MetaData) -> Table:
     )
 
 
-def _groups_table(metadata: MetaData) -> Table:
-    """``groups`` as the migrations leave it.
+def _declared_alike(existing: Table, group_names_unique: bool) -> Table:
+    """the ``groups`` a metadata already holds, refused when it was declared with the other setting.
+
+    :param existing: the table already on the metadata
+    :ptype existing: Table
+    :param group_names_unique: the setting asked for now
+    :ptype group_names_unique: bool
+    :return: the table
+    :rtype: Table
+    :raises ValueError: when its name indexes say the other setting
+    """
+    if any(index.name in GROUP_NAME_INDEXES for index in existing.indexes) != group_names_unique:
+        raise ValueError(
+            f"this metadata already declares groups with group_names_unique={not group_names_unique}; it cannot "
+            f"also declare it with group_names_unique={group_names_unique}"
+        )
+    return existing
+
+
+def _groups_table(metadata: MetaData, group_names_unique: bool) -> Table:
+    """``groups`` as the migrations leave it: its name indexes unique, or (names as labels) the live-only indexes by
+    name that are not unique, which v001 and v008 build in their place.
 
     :param metadata: the metadata to register it on
     :ptype metadata: MetaData
+    :param group_names_unique: whether a group's name is unique in its scope, as the schema was built
+    :ptype group_names_unique: bool
     :return: the table
     :rtype: Table
+    :raises ValueError: when the metadata already holds ``groups`` declared with the other setting
     """
     if "groups" in metadata.tables:
-        return metadata.tables["groups"]
-    return Table(
+        return _declared_alike(metadata.tables["groups"], group_names_unique)
+    table = Table(
         "groups",
         metadata,
         Column("row_scope", String(20), nullable=False),
@@ -206,10 +232,25 @@ def _groups_table(metadata: MetaData) -> Table:
             unique=True,
             postgresql_where=text("customer_id IS NOT NULL AND NOT gone"),
         ),
+        Index("groups_platform_live_by_name", "name", postgresql_where=text("customer_id IS NULL AND NOT gone")),
+        Index(
+            "groups_customer_live_by_name",
+            "customer_id",
+            "name",
+            "group_id",
+            postgresql_where=text("customer_id IS NOT NULL AND NOT gone"),
+        ),
         Index("groups_live_by_id", text("group_id ASC"), postgresql_where=text("NOT gone")),
         # the same table a process caches: a consumer's one metadata serves its L1 too
         info={L1_EVICTION_INFO: GroupCollection.schema.l1_eviction},
     )
+    # each setting's name indexes are declared above, beside the table, as the walk reads them; the table keeps its
+    # setting's pair: the unique ones where names are unique, the live-only ones v001 and v008 build where they are
+    # labels
+    other = LIVE_LABEL_INDEXES if group_names_unique else GROUP_NAME_INDEXES
+    for index in [index for index in table.indexes if index.name in other]:
+        table.indexes.discard(index)
+    return table
 
 
 def _group_members_table(metadata: MetaData) -> Table:
@@ -358,17 +399,41 @@ def _role_assignments_table(metadata: MetaData) -> Table:
     )
 
 
-def register_acl_tables(metadata: MetaData) -> dict[str, Table]:
+def register_acl_tables(metadata: MetaData, *, group_names_unique: bool = True) -> dict[str, Table]:
     """register the five access tables on ``metadata`` as the migrations leave them, and return them by name.
 
-    Idempotent: a table already on ``metadata`` comes back as it is. A metadata holds one table a name, so a consumer
-    registers these or the L1 mirror (:func:`~threetears.agent.acl.tables.register_rbac_l1_tables`) on any one
-    metadata, never both.
+    Idempotent with the same setting: a table already on ``metadata`` comes back as it is. A metadata holds one table a
+    name, so a consumer registers these or the L1 mirror (:func:`~threetears.agent.acl.tables.register_rbac_l1_tables`)
+    on any one metadata, never both.
+
+    It declares the process's ``groups`` setting too (:func:`~threetears.agent.acl.collections.declare_group_names`),
+    and no key: the keys a keyset read of ``groups`` may hold come only from the schema's catalog
+    (:func:`~threetears.agent.acl.collections.declare_group_keys_from_the_catalog`, which a migration run ends with
+    and a process serving without migrating calls at start-up), and a catalog read of a schema built the other way
+    from this metadata refuses. A refused call changes neither the metadata nor the process's declarations.
 
     :param metadata: the metadata to register them on
     :ptype metadata: MetaData
+    :param group_names_unique: as the schema was built (:func:`threetears.agent.acl.migrations.register`): False
+        declares ``groups`` without ``uq_groups_platform_name`` and ``uq_groups_customer_name``, which those migrations
+        then never create, and with the live-only indexes by name they build in their place
+    :ptype group_names_unique: bool
     :return: table name to table, in the order they are created, each before any table whose foreign key names it
     :rtype: dict[str, Table]
+    :raises ValueError: when ``metadata`` already holds ``groups`` declared with the other setting, or this process
+        already declared ``groups`` with the other setting
     """
-    factories = (_namespaces_table, _groups_table, _group_members_table, _roles_table, _role_assignments_table)
-    return {table.name: table for table in (factory(metadata) for factory in factories)}
+    # both refusals before anything changes: the metadata's groups, then the process's declaration, then the tables
+    if "groups" in metadata.tables:
+        _declared_alike(metadata.tables["groups"], group_names_unique)
+    # the setting alone: the keys come only from the catalog (declare_group_keys_from_the_catalog), which refuses a
+    # schema built the other way
+    declare_group_names(group_names_unique)
+    tables = (
+        _namespaces_table(metadata),
+        _groups_table(metadata, group_names_unique),
+        _group_members_table(metadata),
+        _roles_table(metadata),
+        _role_assignments_table(metadata),
+    )
+    return {table.name: table for table in tables}

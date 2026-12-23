@@ -41,7 +41,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any, ClassVar, Final
+from typing import Any, ClassVar, Final, Protocol
 from uuid import UUID, uuid7
 
 from threetears.agent.acl.entities import (
@@ -106,7 +106,7 @@ from threetears.core.keyed import (
 from threetears.core.namespaces import NAMESPACE_NAME_SEPARATOR, namespace_contains
 from threetears.core.tenancy import no_tenant, tenant_column
 from threetears.core.utils.serialization_retry import retry_serialization_conflicts
-from threetears.interfaces.keyed.keys import TableKey, declared_columns, register_table_keys
+from threetears.interfaces.keyed.keys import TableKey, declared_columns, register_table_keys, register_table_setting
 from threetears.observe import get_logger
 from threetears.core.eviction import Declared, Policy
 
@@ -182,7 +182,10 @@ __all__ = [
     "NamespaceRescopeNotAdvanced",
     "NamespaceRescopeRefused",
     "RoleAssignmentCollection",
+    "GROUP_NAME_INDEXES",
     "RoleCollection",
+    "declare_group_keys_from_the_catalog",
+    "declare_group_names",
 ]
 
 
@@ -254,18 +257,94 @@ class GroupCascade:
     assignments: tuple[dict[str, Any], ...]
 
 
-#: the keys the migrations give ``groups`` beyond its primary key (v001_create_acl_tables: ``UNIQUE (group_id)``,
+#: the name keys a schema built with group names unique gives ``groups`` (v001_create_acl_tables:
 #: ``uq_groups_customer_name`` (customer_id, name) WHERE customer_id IS NOT NULL, ``uq_groups_platform_name`` (name)
 #: WHERE customer_id IS NULL; both among live rows only since v008, AND NOT gone, which every keyset read of a stamped
-#: table adds): a keyset read by name within one customer, or across platform groups, reads every row
-register_table_keys(
-    "groups",
-    (
-        TableKey(("group_id",)),
-        TableKey(("customer_id", "name"), not_null=("customer_id",)),
-        TableKey(("name",), null=("customer_id",)),
-    ),
+#: table adds): a keyset read by name within one customer, or across platform groups, reads every row. ``(group_id,)``,
+#: v001's ``UNIQUE (group_id)``, is every schema's and is registered below on import
+_GROUP_NAME_KEYS: Final[tuple[TableKey, ...]] = (
+    TableKey(("customer_id", "name"), not_null=("customer_id",)),
+    TableKey(("name",), null=("customer_id",)),
 )
+register_table_keys("groups", (TableKey(("group_id",)),))
+
+
+#: the indexes making a group's name unique in its scope, which a deployment whose group names are labels leaves out.
+#: FROZEN: v001_create_acl_tables creates them and v008 makes them live-only, by these names
+GROUP_NAME_INDEXES: Final[tuple[str, ...]] = ("uq_groups_platform_name", "uq_groups_customer_name")
+
+#: the setting ``groups`` is declared with (``register_table_setting``)
+_GROUP_NAMES_SETTING: Final[str] = "group_names_unique"
+
+#: the group name indexes the schema's ``groups`` holds, by name (``pg_indexes``: PostgreSQL's and YugabyteDB's; the
+#: name is compared as text, for YugabyteDB)
+_GROUP_NAME_INDEXES_SQL: Final[str] = (
+    "SELECT indexname, indexdef FROM pg_indexes"
+    " WHERE schemaname = current_schema() AND tablename = 'groups' AND indexname::text = ANY($1::text[])"
+)
+
+
+class _CatalogReader(Protocol):
+    """what the catalog is read through: an asyncpg pool or connection, or a collection's ``l3_pool``."""
+
+    async def fetch(self, query: str, /, *params: Any) -> Any:
+        """run a SELECT and return its rows."""
+        ...
+
+
+def declare_group_names(group_names_unique: bool) -> None:
+    """record how this process expects ``groups`` to hold its names, registering no key: the keys come only from the
+    catalog (:func:`declare_group_keys_from_the_catalog`), so a setting given wrongly here can never let through a
+    keyset read the table's indexes do not hold. :func:`~threetears.agent.acl.l3_tables.register_acl_tables` calls it
+    with its own setting. A process declares one setting, and a second declaration with the other refuses: metadata
+    declared one way, met by a catalog read of a schema built the other way, is refused, never served.
+
+    :param group_names_unique: whether the deployment's group names are unique per scope
+    :ptype group_names_unique: bool
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when this process already declared ``groups`` with the other setting
+    """
+    register_table_setting("groups", _GROUP_NAMES_SETTING, group_names_unique)
+
+
+async def declare_group_keys_from_the_catalog(conn: _CatalogReader) -> bool:
+    """read which unique group name indexes the schema's ``groups`` holds, and declare this process's ``groups`` from
+    them, with the keys that follow: the name keys where it holds both (names unique), none beyond ``(group_id,)``
+    where it holds neither (names are labels), so a keyset read by name alone is refused past its first page rather
+    than skip a same-named group.
+
+    Every migration run :func:`~threetears.agent.acl.migrations.register` set up ends with it. A process that serves
+    the acl tables without running the migrations calls it at start-up against its pool: until a catalog read, it
+    holds no name key. A declaration this process already made the other way (:func:`declare_group_names`, as
+    :func:`~threetears.agent.acl.l3_tables.register_acl_tables` makes it) refuses the read, naming both.
+
+    :param conn: the pool or connection, its search path on the platform schema
+    :ptype conn: _CatalogReader
+    :return: whether the schema's group names are unique
+    :rtype: bool
+    :raises RuntimeError: when the schema holds one of the two unique group name indexes and not the other, or one by
+        that name that is not unique: it was built with neither setting
+    :raises ValueError: when this process already declared ``groups`` with the other setting
+    """
+    rows = list(await conn.fetch(_GROUP_NAME_INDEXES_SQL, list(GROUP_NAME_INDEXES)))
+    unique = {str(row["indexname"]) for row in rows if str(row["indexdef"]).startswith("CREATE UNIQUE INDEX ")}
+    if (unique and unique != set(GROUP_NAME_INDEXES)) or len(unique) != len(rows):
+        held = sorted(str(row["indexname"]) for row in rows)
+        raise RuntimeError(
+            f"groups holds {held} of the unique group name indexes {list(GROUP_NAME_INDEXES)} (unique: "
+            f"{sorted(unique)}): a schema built with group names unique holds both, unique, and one built with "
+            "labels holds neither"
+        )
+    names_unique = bool(unique)
+    try:
+        register_table_setting("groups", _GROUP_NAMES_SETTING, names_unique, _GROUP_NAME_KEYS if names_unique else ())
+    except ValueError as exc:
+        raise ValueError(
+            f"the schema's catalog says groups has group_names_unique={names_unique}, and this process declared "
+            f"the other: {exc}"
+        ) from exc
+    return names_unique
 
 
 class GroupCollection(SchemaBackedCollection[GroupEntity]):
@@ -285,7 +364,10 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
     a group is addressable two ways, and both are exact: by ``group_id``,
     and by ``name`` within its scope. the platform DDL makes ``name``
     unique per customer, and unique across platform-scoped rows, so
-    :meth:`get_by_name` returns at most one row.
+    :meth:`get_by_name` returns at most one row. a deployment whose group
+    names are labels migrates with ``register(runner,
+    group_names_unique=False)``: no such index, ``group_id`` the one handle,
+    and :meth:`get_by_name` refuses a name two live groups share.
 
     this class previously carried a nullable ``managed_key`` column and a
     ``get_by_managed_key``, on the stated grounds that ``name`` was "a
@@ -364,7 +446,8 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
             Column("customer_id", UUID_TYPE, nullable=True, immutable=True),
             # unique per scope: the platform DDL owns a partial unique index
             # per customer and another across platform-scoped rows, which is
-            # what makes get_by_name an exact lookup rather than a search.
+            # what makes get_by_name an exact lookup rather than a search
+            # (a label, not unique, under group_names_unique=False).
             Column("name", STRING_TYPE),
             Column("description", STRING_TYPE, nullable=True),
             Column(
@@ -621,7 +704,13 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
         ``name`` is unique per scope -- the platform DDL owns a partial
         unique index per customer and another across platform-scoped
         rows -- so this returns at most one row. the resolved row is
-        promoted into L1/L2 caches.
+        promoted into L1/L2 caches. a deployment whose group names are
+        labels (``register(runner, group_names_unique=False)``) has
+        neither unique index but one by name that is not unique per scope
+        (``groups_platform_live_by_name``, ``groups_customer_live_by_name``),
+        and a scope may hold two live groups of one name: such a name is
+        refused rather than answered with whichever row the database read
+        first. resolve such a group by ``group_id``.
 
         the ``customer_id`` predicate uses ``IS NOT DISTINCT FROM`` so a
         ``None`` scope matches the platform partition's NULL exactly
@@ -634,18 +723,26 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
         :ptype customer_id: UUID | None
         :return: group entity or ``None`` when no group matches
         :rtype: GroupEntity | None
+        :raises LookupError: when more than one live group of the scope is named ``name`` (names are labels)
         """
         read_ticket = self.scan_ticket()  # before the first await
         result: GroupEntity | None = None
         if self.l3_pool is not None:
-            # each scope's own unique index: a platform name, or a customer's name
-            row = (
-                await read_row(self.l3_pool, "groups", by={"name": name, "customer_id": None}, records=True)
+            # each scope's own index by name: a platform name, or a customer's name. Every row the name names, not the
+            # first: where names are labels the index is not unique and the scope may hold two
+            rows = (
+                await read_by(self.l3_pool, "groups", by={"name": name, "customer_id": None}, records=True)
                 if customer_id is None
-                else await read_row(self.l3_pool, "groups", by={"customer_id": customer_id, "name": name}, records=True)
+                else await read_by(self.l3_pool, "groups", by={"customer_id": customer_id, "name": name}, records=True)
             )
-            if row is not None:
-                data = self._coerce_row(dict(row))
+            if len(rows) > 1:
+                scope = "the platform" if customer_id is None else f"customer {customer_id}"
+                raise LookupError(
+                    f"{len(rows)} live groups of {scope} are named {name!r}: a group's name is a label here, so "
+                    "resolve the group by its group_id"
+                )
+            if rows:
+                data = self._coerce_row(dict(rows[0]))
                 self.write_to_cache_sync(data, read_since=read_ticket)
                 result = self.entity_class(data, is_new=False, collection=self)
         return result
@@ -657,7 +754,10 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
         limit: int = LISTING_PAGE,
         cursor: str | None = None,
     ) -> EntityPage[GroupEntity]:
-        """one page of the groups ``customer_id`` owns, by name, through ``uq_groups_customer_name``.
+        """one page of the groups ``customer_id`` owns, by name, through ``uq_groups_customer_name``; two of one name
+        (names as labels, ``register(runner, group_names_unique=False)``, read through
+        ``groups_customer_live_by_name``) by ``group_id``, so a page's end never falls between them and skips the
+        second.
 
         rows are promoted into L1/L2 caches for subsequent ``get(id)`` lookups.
 
@@ -678,7 +778,7 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
                 "groups",
                 columns=tuple(column.name for column in self.schema.columns),
                 by={"row_scope": "customer", "customer_id": customer_id},
-                order=[k.Sort("name")],
+                order=[k.Sort("name"), k.Sort("group_id", cast="uuid")],
                 limit=limit,
                 cursor=cursor,
             )

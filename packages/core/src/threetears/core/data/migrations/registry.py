@@ -92,6 +92,7 @@ class PackageMigrations:
         self._step_names: frozenset[str] = frozenset()
         self._downgrades: Mapping[int, MigrationFunc] = MappingProxyType({})
         self._write_generation_tables: tuple[str, ...] = ()
+        self._after_each_run: tuple[MigrationFunc, ...] = ()
 
     @property
     def name(self) -> str:
@@ -137,6 +138,32 @@ class PackageMigrations:
         :rtype: tuple[str, ...]
         """
         return self._write_generation_tables
+
+    def after_each_run(self, body: MigrationFunc) -> MigrationFunc:
+        """declare a body the runner calls at the end of every run that leaves this package at its last migration.
+
+        It runs whether or not the run applied any of the package's migrations, after the run's index repair, under the
+        run's DDL lock, on the run's store, in registration order; a preview never runs it. It is for what follows the
+        schema as built rather than as asked: a schema keeps what its first run built, and a later run under another
+        setting applies nothing, so a declaration made from the setting alone can disagree with the catalog. Reading
+        the catalog here, on every run, keeps the two one. An exception it raises fails the run.
+
+        :param body: async callable taking the run's DataStore
+        :ptype body: MigrationFunc
+        :return: ``body`` unchanged
+        :rtype: MigrationFunc
+        """
+        self._after_each_run = (*self._after_each_run, body)
+        return body
+
+    @property
+    def after_each_run_bodies(self) -> tuple[MigrationFunc, ...]:
+        """the bodies :meth:`after_each_run` declared, in order.
+
+        :return: the bodies
+        :rtype: tuple[MigrationFunc, ...]
+        """
+        return self._after_each_run
 
     @property
     def scope(self) -> MigrationScope:
