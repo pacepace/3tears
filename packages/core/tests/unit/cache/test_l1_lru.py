@@ -319,10 +319,11 @@ class TestTheThreadHoldsNoStore:
         backend.initialize(_metadata())
         _fill(backend, "lru_cached", ["a"])
         dropped = weakref.ref(backend)
-        del backend
         deadline = time.monotonic() + 5.0
         with warnings.catch_warnings():
-            warnings.simplefilter("ignore", ResourceWarning)  # a dropped, unreset store's connection closes in gc
+            # a dropped, unreset store's connection closes when it is freed: at the del itself once nothing else holds it
+            warnings.simplefilter("ignore", ResourceWarning)
+            del backend
             while dropped() is not None and time.monotonic() < deadline:
                 time.sleep(0.05)
                 gc.collect()

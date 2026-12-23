@@ -198,8 +198,8 @@ class TestAnonymizeDetails:
             "tenant.rename",
         ],
     )
-    def test_a_hub_resource_keeps_its_own_name(self, event_type: str) -> None:
-        """Flips if a hub group's, role's, realm's, engagement's or tenant's own name (an admin-chosen resource name,
+    def test_an_admin_named_resource_keeps_its_own_name(self, event_type: str) -> None:
+        """Flips if a group's, role's, realm's, engagement's or tenant's own name (an admin-chosen resource name,
         Pace 2026-11-12: object names are not personal; a tenant's, Pace 2026-12-22) is refused at write or masked."""
         refuse_identifying_details({"name": "Finance readers"}, event_type=event_type)
         assert anonymize_details({"name": "Finance readers"}, event_type=event_type) == {"name": "Finance readers"}
