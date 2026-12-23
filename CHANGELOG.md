@@ -329,36 +329,40 @@ left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Own
   `threetears.evals.negotiation`) adds. An evals host keeps importing `Negotiated` from `threetears.evals.negotiation`
   and changes nothing.
 
-**Consumers checked (2026-12-22, the checkouts beside this one; nothing in them was changed):**
+**Consumers checked** (2026-12-23, each fetched and read at its default branch's remote head: `14-eng-ai-bot` develop
+09cf82546, `14-eng-ai-bot-agents` develop df08319b7, `14-eng-ai-bot-agent-admin` develop 4242e142c,
+`14-eng-ai-bot-agent-reports` develop f7f27c641, `scriob` develop f992ef287, `samhla` main 57b4bb06c, `metallm` develop
+a33e9caee, `discodon` develop 4d1932d32; first read on 2026-12-22 in sibling checkouts behind those heads, and every
+verdict below held at the heads; nothing in them was changed):
 
-- `14-eng-ai-bot`: `src/aibots/gateway/model_capabilities.py` `register_configured_models` registers each
-  configured model's record twice: over the built-in row as a static entry (`capabilities_from_row`), and, through
-  `configured_override`, every field it sets that a `CapabilityOverride` has (`max_output_tokens` and the request
-  fields among them) as the model's override. That override now ranks first for every request the model sends, above
-  what refusals teach and what the provider publishes. A `null` in the record is left out of it, so the published
-  or learned fact answers there, and no longer the built-in row. Its static entries carry the same request fields,
-  so the process logs the static-entry WARNING once a configured model; leaving them out of
-  `capabilities_from_row` quiets it and changes nothing a request sends.
+- `14-eng-ai-bot`: `src/aibots/gateway/model_capabilities.py` `register_configured_rows` (called by
+  `register_configured_models`) registers each configured model's record twice, in one `register_capabilities_batch`:
+  over the built-in row as a static entry (`capabilities_from_row`), and, through `configured_override`, every field it
+  sets that a `CapabilityOverride` has (`max_output_tokens` and the request fields among them) as the model's override.
+  That override now ranks first for every request the model sends, above what refusals teach and what the provider
+  publishes. A `null` in the record is left out of it, so the published or learned fact answers there, and no longer
+  the built-in row. Its static entries carry the same request fields, so the process logs the static-entry WARNING once
+  a configured model; leaving them out of `capabilities_from_row` quiets it and changes nothing a request sends.
   `gateway/provider_pool.py` builds Anthropic models with no `max_tokens` (they take the model's cap where one is
   known, where they had 4,096) and OpenAI and OpenRouter models with no client of their own.
 - `14-eng-ai-bot-agents`: passes `max_tokens` from its config to every model; builds no OpenAI model with a client of
   its own; reads no request field from the registry.
+- `14-eng-ai-bot-agent-admin` and `14-eng-ai-bot-agent-reports`: build no chat model (admin imports only
+  `threetears.models.DEFAULT_FAST_MODEL`; reports imports nothing of `threetears.models`), so nothing here reaches them.
+  Neither is checked out beside this one and the `gh` token is refused for `bluelabsio`; both were read through a
+  shallow clone over SSH.
 - `scriob`: passes its own `max_tokens` (`SCRIOB_CHAT_MODEL_MAX_TOKENS`, default 4096) through `create_chat_model`;
   reads no request field; builds no OpenAI client of its own.
 - `samhla`: passes its own cap (`CHAT_MAX_OUTPUT_TOKENS`) through `create_chat_model`; reads no request field.
-- `14-eng-ai-bot-agent-admin` and `14-eng-ai-bot-agent-reports`: not audited. Neither is checked out beside this
-  one, `pacepace/<name>` does not exist on GitHub, and `bluelabsio/<name>` refuses this machine's token (organization
-  SAML enforcement: the token is not authorized for bluelabsio), so neither `gh repo view` nor `gh search code` can
-  read them. Before they re-pin, check for a Claude model built with no `max_tokens` (its cap rises from LangChain's
-  value to the model's own, up to 128,000) and for an OpenAI model handed a client of its own that carries an auth.
-- metallm (develop `api/src`): reads none of the removed fields. Its `model_capability_overrides` table, loaded by
+- metallm (`api/src`): reads none of the removed fields. Its `model_capability_overrides` table, loaded by
   `services/capability_overrides.py` `load_capability_overrides` and set by the admin `set_capability_override`
   route (`PUT /{model_id}/capability-override`), registers `CapabilityOverride`s, so an admin's `max_output_tokens`
   there is now the cap a request is lowered to, and the cap a model built with no `max_tokens` is sent with. It binds
   `llm_max_completion_tokens` only when it is above 0; at its default 0 its Claude models are built with no cap and
   take the model's own (published, learned or overridden), up to 128,000, where `ChatAnthropic` gave them its
   profile's cap or 4,096. It gains the default-client swap and the resends.
-- `discodon` (an evals host): builds tool turns on the evals `Model` and imports `threetears.models`, so its process
+- `discodon` (an evals host): builds tool turns on the evals `Model` (`Model.turn_session`, in
+  `discodon/evals/completion_clients.py`) and imports `threetears.models` (`discodon/llm/connections.py`), so its process
   has the declared-facts source; it reads its facts from the Models API only once it calls
   `load_published_request_facts`.
 
@@ -4476,40 +4480,49 @@ refused `*_ref` field's input whole.
 **Consumers:** a deployment, CI job or script that sets an old name sets the new one instead; the old one is now
 ignored. A post-restore hook built with `make_subprocess_hook`'s default reads `THREETEARS_BACKUP_RESTORED_DATABASE_URL`
 (the child is handed only the new name). A deployment of the scrape sidecar image built from this release sets its
-`THREETEARS_SCRAPE_SIDECAR_*` names; an image built before reads the old ones. Searched, each at its head on
-2026-12-23: `14-eng-ai-bot`, `14-eng-ai-bot-agents`, `metallm` (`origin/develop`), `discodon`, `samhla`, `scriob` and
-`faidh`. Not searched, for want of a checkout here: `14-eng-ai-bot-agent-admin` and `14-eng-ai-bot-agent-reports`;
-each should be searched for the old names in the table above, for `monkeypatch.setenv`/`delenv` of a gate mode, and
-for a `mode_env_var=` or `*_env_var=` argument passing an old name. What each searched consumer holds:
+`THREETEARS_SCRAPE_SIDECAR_*` names; an image built before reads the old ones. Searched on 2026-12-23 after a fetch,
+each at its default branch's remote head, and every line number below is at that commit: `14-eng-ai-bot` develop
+09cf82546, `14-eng-ai-bot-agents` develop df08319b7, `14-eng-ai-bot-agent-admin` develop 4242e142c,
+`14-eng-ai-bot-agent-reports` develop f7f27c641, `metallm` develop a33e9caee, `discodon` develop 4d1932d32, `samhla`
+main 57b4bb06c, `scriob` develop f992ef287 and `faidh` develop 40acc81e2. Each was searched for the old names in the
+table above, for `monkeypatch.setenv`/`delenv` of a gate mode, for a `mode_env_var=` or `*_env_var=` argument passing an
+old name, and for `EnvVarIdentityProvider` and `PlatformHttpClient.from_env` built on their defaults. A branch not yet
+merged that holds more is named with its commit. What each holds:
 
-- `14-eng-ai-bot`: `src/aibots/hub/app.py:3545` builds `EnvVarIdentityProvider()` with the default, so the hub's
+- `14-eng-ai-bot`: `src/aibots/hub/app.py:3934` builds `EnvVarIdentityProvider()` with the default, so the hub's
   admin user id is now read from `THREETEARS_MCP_ADMIN_USER_ID`, where it was `MCP_ADMIN_USER_ID`; no file in the
-  repository sets either, so the deployment that sets it renames it. `CLAUDE.md:273` (`UNDERSCORE_AUDIT_MODE=report`),
+  repository sets either, so the deployment that sets it renames it. `scripts/aibot-mcp-server.py:147` passes
+  `principal_id=`, so it reads neither. `CLAUDE.md:273` (`UNDERSCORE_AUDIT_MODE=report`),
   `docs/guides/cache-primitives.md:18` (`CACHE_ENFORCEMENT_MODE`) and `docs/guides/fake-protocol-parity.md:15`
-  (`FAKE_PARITY_ENFORCEMENT_MODE`) name old names. Its migration gate names its own variable
-  (`FOURTEENAIBOTS_MIGRATION_ENFORCEMENT_MODE`) and is unaffected.
+  (`FAKE_PARITY_ENFORCEMENT_MODE`) name old names, as do finished plans under `docs/done/`. Its migration gate names its
+  own variable (`FOURTEENAIBOTS_MIGRATION_ENFORCEMENT_MODE`) and is unaffected.
 - `14-eng-ai-bot-agents`: `tests/enforcement/test_migration_yugabyte_safety.py:41` passes
   `mode_env_var="MIGRATION_ENFORCEMENT_MODE"` (and its docstring, line 10, names it). It keeps working, since the name
   is passed, but it is 3tears' old name: pass the consumer's own name or drop the argument for
   `THREETEARS_MIGRATION_ENFORCEMENT_MODE`.
-- `metallm` (`origin/develop`): every `PlatformHttpClient.from_env` call passes its own `METALLM_*` names, and
+- `14-eng-ai-bot-agent-admin`: the same as `14-eng-ai-bot-agents`, at the same lines of its
+  `tests/enforcement/test_migration_yugabyte_safety.py`. `scripts/agent-admin-mcp-server.py:151` passes `principal_id=`
+  to `EnvVarIdentityProvider`, so it reads neither admin id name.
+- `14-eng-ai-bot-agent-reports`: none of the old names.
+- `metallm`: every `PlatformHttpClient.from_env` call passes its own `METALLM_*` names, and
   `scripts/metallm-mcp-server.py:172` passes `principal_id=`, so nothing it runs changes. Two comments describe the
   old defaults as `MCP_*`: `api/tests/enforcement/test_from_env_uses_metallm_names.py:3` and
   `scripts/metallm-mcp-server.py:158`.
-- `discodon`: `pyproject.toml:200`, a comment, names `<VARIABLE>_FALLBACKS`; its evals clients pass `api_key=`, so no
-  fallback list is read.
+- `discodon`: the `pyproject.toml` comment on `providers.Model`'s key failover names `<VARIABLE>_FALLBACKS`; its evals
+  client passes `api_key=` (`discodon/evals/completion_clients.py`), so no fallback list is read.
 - `samhla`: none of the old names.
-- `scriob`: `server/tests/enforcement/test_await_race.py:59` and `engine/tests/enforcement/test_await_race.py:57` call
-  `monkeypatch.delenv("AWAIT_RACE_ENFORCEMENT_MODE")`, and `server/tests/enforcement/test_dict_state_detection.py:77`
-  `monkeypatch.delenv("DICT_STATE_ENFORCEMENT_MODE")`. The configs no longer read those names, so these positive
-  controls no longer clear the mode: with `THREETEARS_AWAIT_RACE_ENFORCEMENT_MODE=report` set they fail with no clue
-  why. Each clears the `THREETEARS_` name instead.
+- `scriob`: develop holds none of the old names. Its branch moving it to 0.101, `chore/3tears-0.101` at d88e51164, adds
+  `server/tests/enforcement/test_await_race.py:59` and `engine/tests/enforcement/test_await_race.py:57`, which call
+  `monkeypatch.delenv("AWAIT_RACE_ENFORCEMENT_MODE")`, and `server/tests/enforcement/test_dict_state_detection.py:77`,
+  which calls `monkeypatch.delenv("DICT_STATE_ENFORCEMENT_MODE")`. The configs no longer read those names, so these
+  positive controls do not clear the mode: with `THREETEARS_AWAIT_RACE_ENFORCEMENT_MODE=report` set they fail with no
+  clue why. Each clears the `THREETEARS_` name instead.
 - `faidh`: `tests/enforcement/test_cache_primitive_usage.py:41` passes `mode_env_var="CACHE_ENFORCEMENT_MODE"`, which
-  still works since the name is passed; pass its own name or drop the argument. `docker-compose.dev.yaml:131-134` sets
-  the sidecar's `SCREEN_GEOM`, `PORT`, `BIND_HOST` and `EGRESS_PROXY` for the pinned image `nodriver-sidecar:v0.48.0`;
-  on moving to an image built from this release they become `THREETEARS_SCRAPE_SIDECAR_*`, with the comments at
-  lines 120 and 123 and the assertions that read them (`tests/unit/test_dev_outbound_proxy.py:268`,
-  `tests/unit/test_dev_stack_services.py:105`).
+  still works since the name is passed; pass its own name or drop the argument. Its unmerged `feature/ingest-fixes` at
+  57abab1e8 also has `docker-compose.dev.yaml:131-134`, setting the sidecar's `SCREEN_GEOM`, `PORT`, `BIND_HOST` and
+  `EGRESS_PROXY` for the pinned image `nodriver-sidecar:v0.48.0`. Once that branch lands and moves to an image built
+  from this release, they become `THREETEARS_SCRAPE_SIDECAR_*`, with the comments at lines 120 and 123 and the
+  assertions that read them (`tests/unit/test_dev_outbound_proxy.py:268`, `tests/unit/test_dev_stack_services.py:105`).
 
 ### tests: four tests that failed by host load wait for what they assert, or time what they bound
 
