@@ -34,7 +34,7 @@ from __future__ import annotations
 import functools
 import math
 import sys
-from collections.abc import Collection, Hashable, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from fractions import Fraction
 from functools import lru_cache
 from statistics import NormalDist
@@ -139,7 +139,73 @@ def _sample_std(values: list[float]) -> float:
     if n < 2:
         return 0.0
     mean = sum(values) / n
-    return math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1))
+    try:
+        std = math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1))
+    except OverflowError:
+        std = math.inf
+    if std == math.inf and all(map(math.isfinite, values)):
+        centre = mean if math.isfinite(mean) else _scaled_mean(values)
+        deviations = [v - centre for v in values]
+        return _root_sum_of_squares(deviations, n - 1, what="standard deviation", values=values)
+    return std
+
+
+def _scaled_mean(values: Sequence[float]) -> float:
+    """The mean of finite values whose plain sum passes the float range: summed divided by the largest magnitude, and
+    multiplied back."""
+    scale = max(map(abs, values))
+    return scale * (math.fsum(v / scale for v in values) / len(values))
+
+
+def _root_sum_of_squares(
+    terms: Sequence[float],
+    divisor: float,
+    *,
+    what: str,
+    values: Iterable[float],
+    weights: Sequence[float] | None = None,
+) -> float:
+    """``sqrt(Σ w·t² / divisor)`` for finite terms whose squares, or the sum of them, pass the float range.
+
+    Read only where the plain form overflowed, so every result the plain form reads stays its own. Each term is divided
+    by the largest magnitude among them, squared, weighted and summed, and the root is multiplied back by that
+    magnitude: no square or sum then passes the range unless the root itself does.
+
+    :param terms: The deviations (or standard deviations) squared.
+    :param divisor: What the weighted sum of squares is divided by under the root.
+    :param what: The quantity, named in the error.
+    :param values: The values it is read on, whose range the error names.
+    :param weights: One weight per term; each 1 when None.
+    :raises ValueError: A term, or the root, is past the float range.
+    """
+    scale = max(map(abs, terms), default=0.0)
+    if not math.isfinite(scale):
+        raise _past_float_range(what, values)
+    if scale == 0.0:
+        return 0.0
+    each = weights if weights is not None else [1.0] * len(terms)
+    total = math.fsum(weight * (term / scale) ** 2 for weight, term in zip(each, terms, strict=True))
+    root = scale * math.sqrt(total / divisor)
+    if not math.isfinite(root):
+        raise _past_float_range(what, values)
+    return root
+
+
+def _square(value: float, *, what: str, values: Iterable[float]) -> float:
+    """``value ** 2``, or the error naming the values' range where the square is past the float range."""
+    try:
+        return value**2
+    except OverflowError:
+        raise _past_float_range(what, values) from None
+
+
+def _past_float_range(what: str, values: Iterable[float]) -> ValueError:
+    """The error for a spread no float holds, naming the range of the values it was read on and the remedy."""
+    seen = list(values)
+    return ValueError(
+        f"the {what} of values from {min(seen)!r} to {max(seen)!r} is past the float range (magnitudes up to "
+        f"{sys.float_info.max!r}): read the measure in a larger unit"
+    )
 
 
 def standard_error_of_mean(values: list[float]) -> float | None:
@@ -444,7 +510,15 @@ def clustered_standard_error(values: Sequence[float], cases: Sequence[Hashable])
     residual_by_case: dict[Hashable, float] = {}
     for value, case in zip(values, cases):
         residual_by_case[case] = residual_by_case.get(case, 0.0) + (value - mean)
-    return math.sqrt(groups / (groups - 1) * sum(r * r for r in residual_by_case.values())) / n
+    se = math.sqrt(groups / (groups - 1) * sum(r * r for r in residual_by_case.values())) / n
+    if se == math.inf and all(map(math.isfinite, values)):
+        centre = mean if math.isfinite(mean) else _scaled_mean([float(value) for value in values])
+        scaled_residuals: dict[Hashable, float] = {}
+        for value, case in zip(values, cases):
+            scaled_residuals[case] = scaled_residuals.get(case, 0.0) + (value - centre)
+        residuals = list(scaled_residuals.values())
+        return _root_sum_of_squares(residuals, (groups - 1) / groups, what="standard error", values=values) / n
+    return se
 
 
 #: The fewest independent cases a chart draws an interval band from (#677).
@@ -928,7 +1002,19 @@ def prediction_powered_mean(
         if index in gaps:
             residual += (gaps[index] - rectifier) / n_labelled
         residual_by_case[case] = residual_by_case.get(case, 0.0) + residual
-    sem = math.sqrt(labelled_cases / (labelled_cases - 1) * math.fsum(r * r for r in residual_by_case.values()))
+    try:
+        sem = math.sqrt(labelled_cases / (labelled_cases - 1) * math.fsum(r * r for r in residual_by_case.values()))
+    except OverflowError:
+        sem = math.inf
+    if sem == math.inf:
+        scores = [float(score) for score in (*judge, *human) if score is not None]
+        if all(map(math.isfinite, scores)):
+            sem = _root_sum_of_squares(
+                list(residual_by_case.values()),
+                (labelled_cases - 1) / labelled_cases,
+                what="standard error",
+                values=scores,
+            )
     mean = judge_mean + rectifier
     half = ci_half_width(sem, labelled_cases)
     assert half is not None  # two or more labelled cases
@@ -1312,17 +1398,51 @@ def _t_statistic(a: list[float], b: list[float], *, paired: bool) -> _TStatistic
     mean_b = sum(b) / nb
     sd_a = _sample_std(a)
     sd_b = _sample_std(b)
-    pooled = math.sqrt(((na - 1) * sd_a**2 + (nb - 1) * sd_b**2) / (na + nb - 2))
+    pooled = _pooled_root(
+        lambda: math.sqrt(((na - 1) * sd_a**2 + (nb - 1) * sd_b**2) / (na + nb - 2)),
+        (sd_a, sd_b),
+        na + nb - 2,
+        weights=(na - 1, nb - 1),
+        what="pooled standard deviation",
+        values=(*a, *b),
+    )
     if pooled == 0.0:
         return SignificanceResult(0.0, False, None) if mean_a == mean_b else _UNTESTED
     j = hedges_j(na + nb - 2)
-    se = math.sqrt(sd_a**2 / na + sd_b**2 / nb)
+    se = _pooled_root(
+        lambda: math.sqrt(sd_a**2 / na + sd_b**2 / nb),
+        (sd_a, sd_b),
+        1.0,
+        weights=(1.0 / na, 1.0 / nb),
+        what="standard error",
+        values=(*a, *b),
+    )
     if se == 0.0:
         return _UNTESTED
     # Hsu's degrees of freedom, not Welch–Satterthwaite's: see composite_significance.
     return _TStatistic(
         mean_b - mean_a, se, float(min(na, nb) - 1), None if j is None else j * (mean_b - mean_a) / pooled
     )
+
+
+def _pooled_root(
+    plain: Callable[[], float],
+    deviations: Sequence[float],
+    divisor: float,
+    *,
+    weights: Sequence[float],
+    what: str,
+    values: Sequence[float],
+) -> float:
+    """``plain()``, the root of weighted squared standard deviations, read again by :func:`_root_sum_of_squares` only
+    where it overflowed on finite standard deviations, so every result it reads stays its own."""
+    try:
+        root = plain()
+    except OverflowError:
+        root = math.inf
+    if root == math.inf and all(map(math.isfinite, deviations)):
+        return _root_sum_of_squares(deviations, divisor, what=what, values=values, weights=weights)
+    return root
 
 
 def composite_significance(
@@ -1486,6 +1606,13 @@ def no_spread_p(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -
     :param paired: Whether the two are one-to-one.
     :return: The exact p, or ``None`` when the values have spread and a t-test reads them.
     """
+    if _spread_is_certain([float(x) for x in a], [float(y) for y in b], paired=paired):
+        return None
+    return _no_spread_p_exact(a, b, paired=paired)
+
+
+def _no_spread_p_exact(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -> float | None:
+    """:func:`no_spread_p` decided on exact values alone, with no float screen: what the screen must agree with."""
     tolerance = _rounding_tolerance(a, b)
     if paired:
         diffs = [y - x for x, y in zip(a, b)]
@@ -1495,6 +1622,50 @@ def no_spread_p(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -
     if not (_all_equal(a, tolerance=tolerance) and _all_equal(b, tolerance=tolerance)):
         return None
     return 1.0 if abs(a[0] - b[0]) <= tolerance else _constant_split_p(len(a), len(b))
+
+
+#: How many units in the last place of the largest operand :func:`_spread_is_certain` adds to the rounding tolerance
+#: before a float spread is certain: the float reading of a spread is off the exact one by at most six (paired), and
+#: this is twice that, so an exact spread the screen calls is more than six units past the tolerance.
+_SPREAD_SCREEN_ULPS: Final = 12
+#: The largest magnitude :func:`_spread_is_certain` screens below: four times it, the most a difference of two
+#: per-case differences can reach, stays finite.
+_SPREAD_SCREEN_LIMIT: Final = 2.0**1020
+
+
+def _spread_is_certain(a: Sequence[float], b: Sequence[float], *, paired: bool) -> bool:
+    """Whether floats standing for two exact samples show a spread no rounding can explain, so that
+    :func:`_no_spread_p_exact` reads ``None`` for the exact values; False whenever that is not certain.
+
+    The exact read is slow (a :class:`~fractions.Fraction` per value and per difference), and nearly every sample a
+    read meets has a spread millions of units in the last place wide, which floats show at once. **Each float must be
+    the nearest to its exact value** (``float`` of a Fraction, or the float :func:`exact_decimal` parsed the shortest
+    decimal of), so it is off by at most half a unit in its own last place. With ``u`` one unit in the last place of
+    the largest magnitude (the unit :func:`_rounding_tolerance` scales by), a float difference read here is off the
+    exact one by at most: unpaired, ``u`` for the two operands and ``u`` for the subtraction; paired, ``2u`` for each
+    of the two per-case differences compared and ``2u`` for the subtraction comparing them, ``6u``. A float spread
+    past the tolerance plus :data:`_SPREAD_SCREEN_ULPS` is therefore an exact spread past the tolerance. Non-finite
+    values, and a largest magnitude of ``2**1020`` or more, whose differences could overflow, are never screened.
+    """
+    values = (*a, *b)
+    if not all(map(math.isfinite, values)):
+        return False
+    largest = max(map(abs, values), default=0.0)
+    if largest >= _SPREAD_SCREEN_LIMIT:
+        return False
+    margin = (_ROUNDING_ULPS + _SPREAD_SCREEN_ULPS) * math.ulp(largest)
+    if paired:
+        return _float_spread_exceeds([y - x for x, y in zip(a, b)], margin)
+    return _float_spread_exceeds(a, margin) or _float_spread_exceeds(b, margin)
+
+
+def _float_spread_exceeds(values: Sequence[float], margin: float) -> bool:
+    """Whether some value differs from the first by more than ``margin``, in float arithmetic: rounding is monotone,
+    so the largest and smallest values give the largest differences from the first."""
+    if not values:
+        return False
+    first = values[0]
+    return max(values) - first > margin or first - min(values) > margin
 
 
 def contrast_samples(
@@ -1560,13 +1731,38 @@ def pairing_correlation(a: Sequence[float], b: Sequence[float]) -> float | None:
     mean_b = math.fsum(b) / n
     centred_a = [x - mean_a for x in a]
     centred_b = [y - mean_b for y in b]
-    spread_a = math.fsum(x * x for x in centred_a)
-    spread_b = math.fsum(y * y for y in centred_b)
+    try:
+        spread_a = math.fsum(x * x for x in centred_a)
+        spread_b = math.fsum(y * y for y in centred_b)
+    except OverflowError:
+        spread_a = spread_b = math.inf
     if spread_a <= 0.0 or spread_b <= 0.0 or _all_equal(list(a)) or _all_equal(list(b)):
         return None
-    r = math.fsum(x * y for x, y in zip(centred_a, centred_b)) / math.sqrt(spread_a * spread_b)
+    denominator = spread_a * spread_b
+    if denominator in (0.0, math.inf) and all(map(math.isfinite, (*a, *b))):
+        # The product of the two spreads passed the float range one way or the other; r is the same on values
+        # divided by each side's largest deviation, whose spreads lie between 1 and the count.
+        r = _scaled_correlation(centred_a, centred_b, values=(*a, *b))
+    else:
+        r = math.fsum(x * y for x, y in zip(centred_a, centred_b)) / math.sqrt(denominator)
     # A float residue can carry |r| a hair past 1 on perfectly collinear samples.
     return max(-1.0, min(1.0, r))
+
+
+def _scaled_correlation(centred_a: Sequence[float], centred_b: Sequence[float], *, values: Iterable[float]) -> float:
+    """Pearson's r on centred values whose squares or spreads pass the float range: each side divided by its largest
+    deviation first, which leaves r unchanged.
+
+    :raises ValueError: A deviation is past the float range.
+    """
+    scale_a = max(map(abs, centred_a))
+    scale_b = max(map(abs, centred_b))
+    if not (math.isfinite(scale_a) and math.isfinite(scale_b)):
+        raise _past_float_range("correlation", values)
+    xs = [x / scale_a for x in centred_a]
+    ys = [y / scale_b for y in centred_b]
+    spread = math.fsum(x * x for x in xs) * math.fsum(y * y for y in ys)
+    return math.fsum(x * y for x, y in zip(xs, ys)) / math.sqrt(spread)
 
 
 #: Why a guardrail on a reading with no declared range is never read ``held`` (#695's rule, applied to guardrails).
@@ -1853,6 +2049,45 @@ def separation_test(
     :return: The :class:`SeparationTest`.
     :raises ValueError: ``mixture`` unpaired, or with no declared range.
     """
+    if not mixture:
+        spread = _certain_spread_floats(sample_a, sample_b, paired=paired)
+        if spread is not None:
+            t_p = composite_significance(spread[0], spread[1], paired=paired).p_value
+            return SeparationTest(t_p, None if t_p is None else "t")
+    return _separation_test_exact(sample_a, sample_b, paired=paired, value_range=value_range, mixture=mixture)
+
+
+def _certain_spread_floats(
+    sample_a: Sequence[float | Fraction], sample_b: Sequence[float | Fraction], *, paired: bool
+) -> tuple[list[float], list[float]] | None:
+    """The floats :func:`separation_test`'s t-test reads, where the two samples certainly have spread
+    (:func:`_spread_is_certain`); else None, and the exact read decides.
+
+    Only samples of plain floats, of lengths a test reads: the exact read parses each as :func:`exact_decimal`, the
+    float nearest that decimal is the float itself (the shortest decimal round-trips), and the one float the parse
+    changes is ``-0.0``, which ``+ 0.0`` makes ``0.0`` as the parse does. A non-finite float is never screened
+    (:func:`_spread_is_certain`), so the exact read meets it and raises as before; any other type goes to the exact
+    read too.
+    """
+    if len(sample_a) < 2 or len(sample_b) < 2 or (paired and len(sample_a) != len(sample_b)):
+        return None
+    if {*map(type, sample_a), *map(type, sample_b)} != {float}:
+        return None
+    a = [float(x) + 0.0 for x in sample_a]
+    b = [float(y) + 0.0 for y in sample_b]
+    return (a, b) if _spread_is_certain(a, b, paired=paired) else None
+
+
+def _separation_test_exact(
+    sample_a: Sequence[float | Fraction],
+    sample_b: Sequence[float | Fraction],
+    *,
+    paired: bool,
+    value_range: tuple[float, float] | None,
+    mixture: bool,
+) -> SeparationTest:
+    """:func:`separation_test` read on exact values throughout, with no float screen: what the screen must agree
+    with."""
     _check_mixture(mixture, paired=paired)
     if mixture and value_range is None:
         raise ValueError("a mixture bet reads a declared range: give value_range with mixture")
@@ -3405,32 +3640,75 @@ def variance_components(runs: Sequence[Sequence[Sequence[float]]]) -> VarianceCo
     within_ss = 0.0
     within_df = 0
     repeated = 0
+    overflowed = False
     for run in runs:
         for case in run:
             if len(case) >= 2:
                 mean = math.fsum(case) / len(case)
-                within_ss += math.fsum((value - mean) ** 2 for value in case)
+                try:
+                    within_ss += math.fsum((value - mean) ** 2 for value in case)
+                except OverflowError:
+                    overflowed = True
                 within_df += len(case) - 1
                 repeated += 1
     if repeated < 2:
         return None
     within = within_ss / within_df
+    if overflowed or within == math.inf:
+        within = _scaled_within_variance(runs, within_df, plain=None if overflowed else within)
     between_weighted = 0.0
     between_df = 0
     n_cases = 0
+    shares: list[float] = []
+    counts: list[int] = []
     for run in runs:
         cases = [case for case in run if case]
         if len(cases) < 2:
             continue
         means = [math.fsum(case) / len(case) for case in cases]
-        spread = _sample_std(means) ** 2
+        spread = _square(_sample_std(means), what="between-case variance", values=means)
         noise = within * math.fsum(1.0 / len(case) for case in cases) / len(cases)
-        between_weighted += (len(cases) - 1) * max(0.0, spread - noise)
+        shares.append(max(0.0, spread - noise))
+        counts.append(len(cases) - 1)
+        between_weighted += counts[-1] * shares[-1]
         between_df += len(cases) - 1
         n_cases += len(cases)
     if between_df == 0:
         return None
-    return VarianceComponents(within, within_df, between_weighted / between_df, n_cases, repeated)
+    between = between_weighted / between_df
+    if between == math.inf and all(map(math.isfinite, shares)):
+        between = _scaled_weighted_mean(shares, counts)
+    return VarianceComponents(within, within_df, between, n_cases, repeated)
+
+
+def _scaled_within_variance(runs: Sequence[Sequence[Sequence[float]]], within_df: int, *, plain: float | None) -> float:
+    """The pooled within-case variance where its plain sum of squares passed the float range: each repeat's
+    deviation from its case's mean, through :func:`_root_sum_of_squares`, and squared back.
+
+    :param plain: The plain form's variance where it read one (infinite), or None where it raised.
+    :raises ValueError: The variance is past the float range, or the plain form raised on values not all finite.
+    """
+    repeats = [value for run in runs for case in run if len(case) >= 2 for value in case]
+    if not all(map(math.isfinite, repeats)):
+        if plain is None:
+            raise _past_float_range("within-case variance", [value for value in repeats if math.isfinite(value)])
+        return plain
+    deviations: list[float] = []
+    for run in runs:
+        for case in run:
+            if len(case) >= 2:
+                mean = math.fsum(case) / len(case)
+                deviations.extend(value - mean for value in case)
+    what = "within-case variance"
+    root = _root_sum_of_squares(deviations, within_df, what=what, values=repeats)
+    return _square(root, what=what, values=repeats)
+
+
+def _scaled_weighted_mean(values: Sequence[float], weights: Sequence[int]) -> float:
+    """``Σ w·v / Σ w`` for finite values whose weighted sum passes the float range: summed divided by the largest
+    value, and multiplied back."""
+    scale = max(map(abs, values))
+    return scale * (math.fsum(w * (v / scale) for v, w in zip(values, weights, strict=True)) / math.fsum(weights))
 
 
 def paired_case_variance(
@@ -3450,16 +3728,25 @@ def paired_case_variance(
     weighted = 0.0
     df = 0
     n_cases = 0
+    shares: list[float] = []
+    counts: list[int] = []
     for left, right in pairs:
         aligned = [(a, b) for a, b in zip(left, right, strict=True) if a and b]
         if len(aligned) < 2:
             continue
         diffs = [math.fsum(b) / len(b) - math.fsum(a) / len(a) for a, b in aligned]
         noise = within_case * math.fsum(1.0 / len(a) + 1.0 / len(b) for a, b in aligned) / len(aligned)
-        weighted += (len(aligned) - 1) * max(0.0, _sample_std(diffs) ** 2 - noise)
+        shares.append(max(0.0, _square(_sample_std(diffs), what="paired case variance", values=diffs) - noise))
+        counts.append(len(aligned) - 1)
+        weighted += counts[-1] * shares[-1]
         df += len(aligned) - 1
         n_cases += len(aligned)
-    return None if df == 0 else (weighted / df, n_cases)
+    if df == 0:
+        return None
+    variance = weighted / df
+    if variance == math.inf and all(map(math.isfinite, shares)):
+        variance = _scaled_weighted_mean(shares, counts)
+    return variance, n_cases
 
 
 __all__ = [

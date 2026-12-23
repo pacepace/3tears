@@ -66,6 +66,29 @@ recordings and the on-ramp ask `rerecording()`; no reader spells either name.
 
 **Consumers:** nothing to change. A script that spells either name can import it instead.
 
+### evals: a spread read decides on floats first, with the same results (#1668)
+
+**Fixed:** `separation_test` and `no_spread_p` built a `Fraction` for every value and every difference before the
+t-test, even for samples whose spread is millions of units in the last place wide. Both now ask floats first: where
+the float spread is past the rounding tolerance plus twelve units in the last place of the largest value (twice the
+most float arithmetic can be off here), the exact read would say "spread" too, so it is skipped. Every other sample
+is read exactly, as before, and every result is the same. `test_looks_run_past_the_plan_lose_its_guarantee[2]`, which
+stalled slow pool runners, takes 40 s where it took 153 s.
+
+**Consumers:** nothing to change.
+
+### evals: spreads of values near 1e300 are read, not raised
+
+**Fixed:** a standard deviation, the t-test's pooled deviation and standard error, a clustered or prediction-powered
+standard error, a pairing correlation, and `variance_components` / `paired_case_variance` squared deviations past the
+float range on values near 1e300: they raised a bare `OverflowError`, or read infinity, and a pairing correlation
+read 0.0. Where the plain form overflows on finite values, each is now read on deviations divided by the largest one
+and multiplied back; every result the plain form reads is unchanged, bit for bit. A quantity itself past the float
+range (a variance of values near 1e160) raises a `ValueError` naming the values' range. Values that are not finite
+read as before.
+
+**Consumers:** nothing to change.
+
 ### agent-acl: a member's oldest live membership in a group, read by key
 
 **Added:** `GroupMemberCollection.find_live_membership(group_id, member_type, member_id)` returns the member's oldest
