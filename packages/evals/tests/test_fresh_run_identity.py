@@ -9,10 +9,17 @@ whose lines name no served model, an ``Answer`` with a model and no ``served_mod
 coordinate and the remedy: a log as it launches, an ``Answer`` once its arm ran, both on the result and as a WARNING,
 never left to surface later as a campaign that will not compare. A take-up of a run stored before this build is held
 in ``test_run_resume.py``: it stays unrecorded, and says so as it is taken up.
+
+The shipped examples are held to it too, each run as its reader runs it, and so is a judge campaign's arm. Between
+them they launch every candidate kind the package declares, so a kind added to the package fails here until one of
+them covers it.
 """
 
 from __future__ import annotations
 
+import ast
+import dataclasses
+import importlib
 import json
 import logging
 from collections.abc import Mapping
@@ -22,19 +29,32 @@ from typing import Any
 import pytest
 
 from threetears.evals import Answer, Eval, Log, Model, Result
-from threetears.evals.kernel import EvalStorage
+from threetears.evals.kernel import JUDGE_KIND_CONTRACT, AuthoredJudgeCase, EvalStorage, default_job_timeout
+from threetears.evals.kernel.candidate_kind import CALLABLE_KIND, JUDGED_CALLABLE_KIND
+from threetears.evals.kernel.judge_cases import JUDGE_KIND
 from threetears.evals.kernel.metrics import holds_host_measure
 from threetears.evals.kernel.scoring import claim_cuts, claim_definitions, definitions_unrecorded
 from threetears.evals.ops import LaunchArguments, OpsHost, run_launch
+from threetears.evals.ops.report_writer.writer_contract import WRITER_KIND
+from threetears.evals.quick.cli import EXIT_GATE_FAILED, EXIT_OK
+from threetears.evals.quick.files import main
+from threetears.evals.run import LaunchHost, freeze_judge_cases, launchable_judge_kind
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.schema import TurnMessage
+from threetears.evals.schema.models import EvalTemplate
 from threetears.evals.testing import RecordedTurns
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE, TOYHOST_SUBJECT
-from packages.evals.tests.fixtures.toyhost.launch import toyhost_launch_host
+from packages.evals.tests.fixtures.toyhost.host import toyhost_host, with_registry
+from packages.evals.tests.fixtures.toyhost.judge import TOY_JUDGE_MODEL, ScriptedJudgeClient, toyhost_rubric
+from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS, toyhost_launch_host
+from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
+from packages.evals.tests.example_loader import RUNGS
 from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_template
+from packages.evals.tests.ladder_support import offline_copy
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import launched_runs
 from packages.evals.tests.recorded_model_support import record_model
+from packages.evals.tests.test_package_matrix import SOURCE_ROOT
 
 TICKETS = [
     {"id": "refund", "text": "please refund me", "label": "billing"},
@@ -239,3 +259,124 @@ async def test_a_replayed_writer_turn_whose_recorded_reply_named_no_model_is_ans
 
     assert first.served_model is not None and first.served_model.startswith("recording:")
     assert first.served_model == second.served_model, "one recording, one identity"
+
+
+#: Each shipped example that runs an eval, and the candidate kinds its runs are of.
+_EXAMPLE_KINDS: dict[tuple[str, str], frozenset[str]] = {
+    ("1-triage", "triage.py"): frozenset({CALLABLE_KIND}),
+    ("1-triage", "triage.toml"): frozenset({CALLABLE_KIND}),
+    ("2-replies", "replies.py"): frozenset({JUDGED_CALLABLE_KIND}),
+    ("3-invoices", "compare.py"): frozenset({CALLABLE_KIND}),
+    ("3-invoices", "grid.py"): frozenset({CALLABLE_KIND}),
+    ("3-invoices", "guardrail.py"): frozenset({CALLABLE_KIND}),
+    ("3-invoices", "margin.py"): frozenset({CALLABLE_KIND}),
+    ("4-booking", "agent.py"): frozenset({CALLABLE_KIND}),
+    ("5-writer", "writer.py"): frozenset({WRITER_KIND}),
+}
+
+
+def _declared_kinds() -> set[str]:
+    """Every candidate kind the package declares a contract for, read from its source: the ``*_KIND`` constant each
+    ``KindContract(...)`` call names."""
+    kinds: set[str] = set()
+    for path in sorted(SOURCE_ROOT.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "KindContract"):
+                continue
+            if node.args and isinstance(node.args[0], ast.Name) and node.args[0].id.isupper():
+                module = importlib.import_module(".".join(path.relative_to(SOURCE_ROOT).with_suffix("").parts))
+                kinds.add(getattr(module, node.args[0].id))
+    return kinds
+
+
+class _PricedJudge(ScriptedJudgeClient):
+    """The toy judge, able to bound a call's price, which a launch's cost cap asks before it sends one."""
+
+    def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float:
+        """A tenth of a cent a call."""
+        del system, user, response_format
+        return 0.001
+
+
+async def test_a_judge_campaign_arm_launched_over_its_cases_records_every_coordinate() -> None:
+    judge = _PricedJudge()
+    profile = toyhost_profile()
+    contract = dataclasses.replace(JUDGE_KIND_CONTRACT, seats=None)
+    eval_host = dataclasses.replace(
+        toyhost_host(clients=lambda role, model, *, temperature=None: judge),
+        profile=dataclasses.replace(profile, kinds=(*profile.kinds, contract)),
+    )
+    holder: list[LaunchHost] = []
+    launch = LaunchHost(
+        eval_host=with_registry(eval_host, {JUDGE_KIND: launchable_judge_kind(lambda: holder[0])}),
+        settings=lambda: TOYHOST_LAUNCH_SETTINGS,
+        job_timeout_factory=default_job_timeout,
+        world_placements=lambda _run: {},
+    )
+    holder.append(launch)
+    host = OpsHost(launch=launch)
+    storage = launch.eval_host.storage
+    template = EvalTemplate(
+        id="judge-fresh",
+        scope_id=TOYHOST_SCOPE,
+        name="Faithfulness judge",
+        intent="Score how faithfully an extraction reproduces its invoice.",
+        candidate_kind=JUDGE_KIND,
+    )
+    (criterion,) = toyhost_rubric()
+    case = AuthoredJudgeCase(
+        criterion=criterion,
+        output='{"total_amount": "12.00"}',
+        case_material="An invoice totalling 12.00.",
+        intent=template.intent,
+        expected=5,
+        author="person:reviewer",
+        note="it reproduces the total",
+    )
+    off_loop(storage.save_template, template)
+    off_loop(freeze_judge_cases, storage, template=template, scope_id=TOYHOST_SCOPE, authored=[case], case_set="fresh")
+    arguments = LaunchArguments(
+        template_id=template.id,
+        subject_id=TOYHOST_SUBJECT.subject_id,
+        models=[TOY_JUDGE_MODEL],
+        k_runs=1,
+        max_cost_usd=1.0,
+    )
+
+    (run_id,) = await launched_runs(host, await run_launch(host, arguments, TOYHOST_SCOPE))
+
+    assert _unrecorded(storage, run_id, TOYHOST_SCOPE) == []
+
+
+def test_every_candidate_kind_the_package_declares_is_held_to_the_fresh_run_invariant() -> None:
+    held = frozenset().union(*_EXAMPLE_KINDS.values(), {JUDGE_KIND})
+
+    assert _declared_kinds() == held, "a kind the package declares is launched by no test of the fresh-run invariant"
+    assert {rung for rung, _ in _EXAMPLE_KINDS} == set(RUNGS), "a rung has no example held to the invariant"
+
+
+@pytest.mark.parametrize(("rung", "example"), sorted(_EXAMPLE_KINDS), ids=[f"{r}/{e}" for r, e in sorted(_EXAMPLE_KINDS)])
+def test_every_run_a_shipped_example_stores_records_every_coordinate(
+    rung: str, example: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    offline_copy(rung, tmp_path, monkeypatch)
+    stored: dict[str, tuple[EvalStorage, str]] = {}
+    saving = EvalStorage.save_eval_run
+
+    def recording(storage: EvalStorage, run: Any, *args: Any, **kwargs: Any) -> None:  # Any: the store's own call
+        stored[run.id] = (storage, run.scope_id)
+        saving(storage, run, *args, **kwargs)
+
+    monkeypatch.setattr(EvalStorage, "save_eval_run", recording)
+
+    assert main([example]) in (EXIT_OK, EXIT_GATE_FAILED), "0 and 4 are the codes of runs that all completed"
+
+    assert stored, "the example stored no run"
+    missing = {run_id: _unrecorded(storage, run_id, scope_id) for run_id, (storage, scope_id) in stored.items()}
+    assert {run_id: found for run_id, found in missing.items() if found} == {}
+    kinds: set[str] = set()
+    for run_id, (storage, scope_id) in stored.items():
+        run = storage.load_eval_run(run_id, scope_id)
+        assert run is not None
+        kinds.add(run.candidate_kind)
+    assert kinds == _EXAMPLE_KINDS[rung, example]
