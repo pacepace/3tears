@@ -11,6 +11,7 @@ terminating replay) is the integration proof
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -337,6 +338,21 @@ async def test_replay_reads_only_its_own_randomly_named_consumer() -> None:
     assert config.filter_subject == oplog.subject
     assert js.bound == [(config.name, oplog.stream)]
     assert js.psub.unsubscribed
+
+
+async def test_replay_records_carry_the_time_the_stream_stored_each_op() -> None:
+    """Flips if a replayed op loses the time JetStream stored it (the ack reply's timestamp): the git store's tail
+    tells an op logged after a commit from one that commit may hold by it."""
+    js = _OwnConsumerJetStream(last_seq=2, fetch_error=TimeoutError("unused"))
+    oplog = _make_oplog(js)  # type: ignore[arg-type]
+
+    replayed = [record async for record in oplog.replay(from_seq=1)]
+
+    assert [record.stored_at for record in replayed] == [datetime.fromtimestamp(1_700_000_000, UTC)] * 2
+
+
+def test_an_op_record_built_without_a_stored_time_has_none() -> None:
+    assert OpRecord(seq=1, payload=b"op", op_id="op-1").stored_at is None
 
 
 async def test_replay_surfaces_transport_error_never_silently_truncates() -> None:
