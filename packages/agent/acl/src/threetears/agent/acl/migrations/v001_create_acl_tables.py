@@ -18,7 +18,7 @@ evaluator and the idempotent writers rely on:
   :meth:`GroupCollection.get_by_name` returns at most one row -- unless the
   deployment's group names are labels (``register(runner,
   group_names_unique=False)``): then the two group-name indexes
-  (:data:`GROUP_NAME_INDEXES`) are left out, and a group is told apart by
+  (``collections.GROUP_NAME_INDEXES``) are left out, and a group is told apart by
   ``group_id`` alone. Two indexes that are not unique take their place
   (``groups_platform_name_id``, ``groups_customer_name_id``), so a lookup
   or a page by name still reads its scope's rows alone;
@@ -44,10 +44,11 @@ from __future__ import annotations
 
 from typing import Final
 
+from threetears.agent.acl.collections import GROUP_NAME_INDEXES
 from threetears.core.data.store import DataStore
 from threetears.observe import get_logger
 
-__all__ = ["ACL_TABLES_DDL", "GROUP_NAME_INDEXES", "create_acl_tables"]
+__all__ = ["ACL_TABLES_DDL", "create_acl_tables"]
 
 log = get_logger(__name__)
 
@@ -175,9 +176,6 @@ ACL_TABLES_DDL: tuple[str, ...] = (
 )
 
 
-#: the indexes making a group's name unique in its scope, which a deployment whose group names are labels leaves out
-GROUP_NAME_INDEXES: Final[tuple[str, ...]] = ("uq_groups_platform_name", "uq_groups_customer_name")
-
 #: what a deployment whose group names are labels builds in their place, after the groups table: the same reads by
 #: name, not unique; a customer's ends in ``group_id``, so its pages order two groups of one name. v008 replaces both
 #: with live-only ones (FROZEN)
@@ -197,7 +195,7 @@ _GROUP_LABEL_INDEXES_DDL: Final[tuple[str, ...]] = (
 
 
 def _creates_a_group_name_index(statement: str) -> bool:
-    """whether ``statement`` is one of :data:`ACL_TABLES_DDL`'s that creates a :data:`GROUP_NAME_INDEXES` index.
+    """whether ``statement`` is one of :data:`ACL_TABLES_DDL`'s that creates a ``GROUP_NAME_INDEXES`` index.
 
     :param statement: the statement
     :ptype statement: str
@@ -213,7 +211,7 @@ async def create_acl_tables(store: DataStore, *, group_names_unique: bool = True
     :param store: the migration's data store
     :ptype store: DataStore
     :param group_names_unique: whether a group's name is unique in its scope; False leaves out
-        :data:`GROUP_NAME_INDEXES` (the deployment's group names are labels), runs every other statement, and builds
+        ``GROUP_NAME_INDEXES`` (the deployment's group names are labels), runs every other statement, and builds
         the two indexes by name that are not unique after them
     :ptype group_names_unique: bool
     :return: nothing

@@ -22,7 +22,7 @@ import pytest
 import sqlalchemy as sa
 
 from threetears.agent.acl import GroupCollection
-from threetears.agent.acl.collections import declare_group_keys
+from threetears.agent.acl.collections import declare_group_keys_from_the_catalog, declare_group_names
 from threetears.agent.acl.l3_tables import register_acl_tables
 from threetears.agent.acl.migrations import register
 from threetears.agent.acl.migrations.v001_create_acl_tables import ACL_TABLES_DDL, create_acl_tables
@@ -236,23 +236,31 @@ def _groups_keys() -> set[TableKey]:
 
 
 def test_a_process_declares_groups_one_way_and_refuses_the_other() -> None:
-    """a default call after a label declaration would register the name keys and let through, on a label deployment,
-    the keyset reads that skip a same-named group: the second declaration refuses, naming both settings."""
-    declare_group_keys(False)
+    """a default call after a label declaration says the process expects the other: the second declaration refuses,
+    naming both settings."""
+    declare_group_names(False)
     with pytest.raises(ValueError, match="group_names_unique=False.*group_names_unique=True"):
-        declare_group_keys(True)
+        declare_group_names(True)
     assert _NAME_KEY not in _groups_keys()
 
 
 def test_a_label_declaration_after_a_unique_one_refuses() -> None:
-    declare_group_keys(True)
+    declare_group_names(True)
     with pytest.raises(ValueError, match="group_names_unique=True.*group_names_unique=False"):
-        declare_group_keys(False)
+        declare_group_names(False)
 
 
 def test_the_same_declaration_twice_is_one_declaration() -> None:
-    declare_group_keys(False)
-    declare_group_keys(False)
+    declare_group_names(False)
+    declare_group_names(False)
+    assert _NAME_KEY not in _groups_keys()
+
+
+@pytest.mark.parametrize("group_names_unique", [True, False], ids=["unique", "labels"])
+def test_a_declared_setting_registers_no_key(group_names_unique: bool) -> None:
+    """Flips if a setting given by hand (or by register_acl_tables) registers the name keys: only the catalog does,
+    so a setting given wrongly can never let through a read the table's indexes do not hold."""
+    declare_group_names(group_names_unique)
     assert _NAME_KEY not in _groups_keys()
 
 
@@ -270,7 +278,7 @@ def test_a_metadata_holding_groups_one_way_refuses_the_other_and_declares_nothin
         register_acl_tables(metadata, group_names_unique=not built)
     assert declarations() == before
     register_acl_tables(metadata, group_names_unique=built)
-    assert (_NAME_KEY in _groups_keys()) is built
+    assert [setting for relation, _, setting in declarations().settings if relation == (None, "groups")] == [built]
 
 
 def test_registering_the_migrations_declares_nothing() -> None:
@@ -310,6 +318,57 @@ async def _run_end(registered: bool, indexes: dict[str, bool]) -> None:
     (body,) = register(MigrationRunner(), group_names_unique=registered).after_each_run_bodies
     # the store surface the body reads: its query alone
     await body(cast(DataStore, _CatalogStore(indexes)))
+
+
+class _CatalogPool:
+    """a serving process's pool whose catalog holds the given group name indexes (``fetch``, as asyncpg's)."""
+
+    def __init__(self, indexes: dict[str, bool]) -> None:
+        self._store = _CatalogStore(indexes)
+
+    async def fetch(self, query: str, /, *params: Any) -> list[dict[str, Any]]:
+        return await self._store.query(query, *params)
+
+
+_CATALOGS: list[dict[str, bool]] = [{}, dict.fromkeys(_GROUP_NAME_INDEXES, True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indexes", _CATALOGS, ids=["built-as-labels", "built-unique"])
+async def test_a_serving_process_holds_the_keys_its_schema_holds(indexes: dict[str, bool]) -> None:
+    """a process that never migrates builds its metadata with the schema's setting and reads the catalog at
+    start-up: it declares the keys a migration run's end would, no more."""
+    built = bool(indexes)
+    register_acl_tables(sa.MetaData(), group_names_unique=built)
+    assert _NAME_KEY not in _groups_keys()
+    assert await declare_group_keys_from_the_catalog(_CatalogPool(indexes)) is built
+    assert (_NAME_KEY in _groups_keys()) is built
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indexes", _CATALOGS, ids=["built-as-labels", "built-unique"])
+async def test_a_serving_process_built_the_other_way_is_refused_with_no_name_key(indexes: dict[str, bool]) -> None:
+    """Flips if a process whose metadata says the other setting from its schema is let serve: its start-up catalog
+    read refuses, naming both, and until then and after it holds no name key."""
+    built = bool(indexes)
+    register_acl_tables(sa.MetaData(), group_names_unique=not built)
+    with pytest.raises(ValueError, match=f"catalog says groups has group_names_unique={built}"):
+        await declare_group_keys_from_the_catalog(_CatalogPool(indexes))
+    assert _NAME_KEY not in _groups_keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indexes", _CATALOGS, ids=["built-as-labels", "built-unique"])
+async def test_the_run_end_and_the_start_up_read_declare_alike(indexes: dict[str, bool]) -> None:
+    """one code path: a migration run's end and a serving process's start-up read leave the same declarations,
+    whatever the migrations were registered with."""
+    before = declarations()
+    await declare_group_keys_from_the_catalog(_CatalogPool(indexes))
+    served = declarations()
+    for registered in (True, False):
+        restore_declarations(before)
+        await _run_end(registered, indexes)
+        assert declarations() == served
 
 
 @pytest.mark.asyncio

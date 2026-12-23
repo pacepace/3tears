@@ -27,15 +27,21 @@ in its scope, and v008 swaps those indexes to live-only.
   `packages/agent/acl/tests/integration/test_acl_migrations.py` runs on a schema migrated each way, and each under the
   other setting; `test_sqlalchemy_table_parity.py` under both settings.
 
-- The `groups` keyset keys follow the schema, not the setting (`collections.declare_group_keys`, new). `register`
-  declares nothing; it gives the package an after-run body (`PackageMigrations.after_each_run`, new in core) that ends
-  every run by reading which unique group name indexes `pg_indexes` holds and declaring from that: both, the name keys
+- The `groups` keyset keys follow the schema, not the setting: only a catalog read registers them
+  (`collections.declare_group_keys_from_the_catalog(conn)`, new, the one code path). `register` declares nothing; it
+  gives the package an after-run body (`PackageMigrations.after_each_run`, new in core) that ends every run with that
+  read, and a process serving without migrating calls it at start-up against its pool. It reads which unique group
+  name indexes `pg_indexes` holds and declares from that: both, the name keys
   `(customer_id, name)` and `(name,)`; neither, none beyond `(group_id,)`, so a page past a cursor of a keyset read by
   name alone is refused rather than skip the second of two groups named alike. A setting that differs from the schema
   is said at WARNING; one of the two indexes without the other refuses the run. Why the catalog rather than a refusal
   of the setting: the catalog is the one thing that holds the uniqueness, a run under the other setting changes no
-  index, and keys declared from anything else can name keys the table lacks. `register_acl_tables` declares its own
-  setting, after checking the metadata, so a refused call changes nothing. Importing `collections` registers
+  index, and keys declared from anything else can name keys the table lacks. `register_acl_tables` records its own
+  setting and no key (`collections.declare_group_names`, new), after checking the metadata, so a refused call changes
+  nothing, and a process whose metadata says the other setting from its schema is refused at its catalog read. Why a
+  start-up call rather than the serving path reaching the catalog by itself: `register_acl_tables` builds metadata
+  with no database to read, and a keyed read is synchronous where it checks its keys; until the read, the process
+  holds no name key, so it is refused, never wrong. Importing `collections` registers
   `(group_id,)` alone. A process declares one setting: a second declaration with the other raises `ValueError` naming
   both, so metadata declared the other way from the schema makes the run refuse. The setting and its keys are recorded together by
   `threetears.interfaces.keyed.register_table_setting` (new), part of `declarations()`, so a test harness that puts
@@ -47,6 +53,7 @@ in its scope, and v008 swaps those indexes to live-only.
   stores over another's (`test_table_setting_concurrency.py`).
 
 ## Consumer note
-A label deployment resolves a group by `group_id`. A process that keyset-reads `groups` ordered by name alone must
-run the migrations, call `register_acl_tables`, or call `declare_group_keys` with its schema's setting first: those
-name keys are no longer registered on import, and without them such a read is refused past its first page.
+A label deployment resolves a group by `group_id`. A process that serves the acl tables without running the migrations
+calls `await declare_group_keys_from_the_catalog(pool)` at start-up, after building its metadata. Until a catalog read
+(a migration run's end, or that call) a process holds no name key, and a keyset read of `groups` ordered by name alone
+is refused past its first page.

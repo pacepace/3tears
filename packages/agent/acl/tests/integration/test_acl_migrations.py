@@ -22,8 +22,11 @@ from typing import Any
 
 import asyncpg
 import pytest
+import sqlalchemy as sa
 
 from threetears.agent.acl import GroupCollection, RoleAssignmentCollection
+from threetears.agent.acl.collections import declare_group_keys_from_the_catalog
+from threetears.agent.acl.l3_tables import register_acl_tables
 from threetears.agent.acl.migrations import register as register_acl
 from threetears.agent.tools.platform_migrations import register as register_tools_platform
 from threetears.core.collections import init_connection
@@ -222,6 +225,29 @@ async def test_the_other_setting_applies_nothing_and_changes_no_index(
             limit=1,
             cursor=first.next_cursor,
         )
+
+
+async def test_a_serving_process_reads_its_keys_from_the_catalog(
+    acl_pool: asyncpg.Pool, group_names_unique: bool
+) -> None:
+    """a process that serves the acl tables without migrating (another pod than the one that ran them) builds its
+    metadata and reads the catalog at start-up through its own pool. With the schema's setting it holds the keys the
+    schema holds; with the default on a schema built with labels its read is refused and it holds no name key."""
+    _forget_the_groups_setting()
+    register_acl_tables(sa.MetaData(), group_names_unique=group_names_unique)
+    assert _NAME_KEY not in _groups_keys()
+    assert await declare_group_keys_from_the_catalog(acl_pool) is group_names_unique
+    assert (_NAME_KEY in _groups_keys()) is group_names_unique
+    # the same process as metallm's shape: the metadata with the default, no migration run
+    _forget_the_groups_setting()
+    register_acl_tables(sa.MetaData())
+    if group_names_unique:
+        assert await declare_group_keys_from_the_catalog(acl_pool) is True
+        assert _NAME_KEY in _groups_keys()
+        return
+    with pytest.raises(ValueError, match="catalog says groups has group_names_unique=False"):
+        await declare_group_keys_from_the_catalog(acl_pool)
+    assert _NAME_KEY not in _groups_keys()
 
 
 async def test_the_name_indexes_are_live_only_and_the_groups_as_set(

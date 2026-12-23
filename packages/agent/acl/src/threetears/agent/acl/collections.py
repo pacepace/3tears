@@ -41,7 +41,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any, ClassVar, Final
+from typing import Any, ClassVar, Final, Protocol
 from uuid import UUID, uuid7
 
 from threetears.agent.acl.entities import (
@@ -182,8 +182,10 @@ __all__ = [
     "NamespaceRescopeNotAdvanced",
     "NamespaceRescopeRefused",
     "RoleAssignmentCollection",
+    "GROUP_NAME_INDEXES",
     "RoleCollection",
-    "declare_group_keys",
+    "declare_group_keys_from_the_catalog",
+    "declare_group_names",
 ]
 
 
@@ -267,17 +269,35 @@ _GROUP_NAME_KEYS: Final[tuple[TableKey, ...]] = (
 register_table_keys("groups", (TableKey(("group_id",)),))
 
 
-def declare_group_keys(group_names_unique: bool) -> None:
-    """declare how this process's ``groups`` holds its names, and register the keys that follow: the name keys where
-    names are unique (the default migrations' partial unique indexes), none beyond ``(group_id,)`` where they are
-    labels, so a keyset read by name alone is refused past its first page rather than skip a same-named group.
+#: the indexes making a group's name unique in its scope, which a deployment whose group names are labels leaves out.
+#: FROZEN: v001_create_acl_tables creates them and v008 makes them live-only, by these names
+GROUP_NAME_INDEXES: Final[tuple[str, ...]] = ("uq_groups_platform_name", "uq_groups_customer_name")
 
-    Every migration run that :func:`~threetears.agent.acl.migrations.register` set up calls it with what the schema's
-    catalog holds, whatever setting it was registered with: the schema keeps the uniqueness it was built with, and
-    the keys follow the schema. :func:`~threetears.agent.acl.l3_tables.register_acl_tables` calls it with its own
-    setting. A process declares one setting, and a second call with the other refuses, so metadata declared one way
-    meets a schema built the other way as a refusal, not as keys the table lacks. A process that serves reads
-    without running the migrations or building the metadata calls it at start-up with its schema's setting.
+#: the setting ``groups`` is declared with (``register_table_setting``)
+_GROUP_NAMES_SETTING: Final[str] = "group_names_unique"
+
+#: the group name indexes the schema's ``groups`` holds, by name (``pg_indexes``: PostgreSQL's and YugabyteDB's; the
+#: name is compared as text, for YugabyteDB)
+_GROUP_NAME_INDEXES_SQL: Final[str] = (
+    "SELECT indexname, indexdef FROM pg_indexes"
+    " WHERE schemaname = current_schema() AND tablename = 'groups' AND indexname::text = ANY($1::text[])"
+)
+
+
+class _CatalogReader(Protocol):
+    """what the catalog is read through: an asyncpg pool or connection, or a collection's ``l3_pool``."""
+
+    async def fetch(self, query: str, /, *params: Any) -> Any:
+        """run a SELECT and return its rows."""
+        ...
+
+
+def declare_group_names(group_names_unique: bool) -> None:
+    """record how this process expects ``groups`` to hold its names, registering no key: the keys come only from the
+    catalog (:func:`declare_group_keys_from_the_catalog`), so a setting given wrongly here can never let through a
+    keyset read the table's indexes do not hold. :func:`~threetears.agent.acl.l3_tables.register_acl_tables` calls it
+    with its own setting. A process declares one setting, and a second declaration with the other refuses: metadata
+    declared one way, met by a catalog read of a schema built the other way, is refused, never served.
 
     :param group_names_unique: whether the deployment's group names are unique per scope
     :ptype group_names_unique: bool
@@ -285,9 +305,46 @@ def declare_group_keys(group_names_unique: bool) -> None:
     :rtype: None
     :raises ValueError: when this process already declared ``groups`` with the other setting
     """
-    register_table_setting(
-        "groups", "group_names_unique", group_names_unique, _GROUP_NAME_KEYS if group_names_unique else ()
-    )
+    register_table_setting("groups", _GROUP_NAMES_SETTING, group_names_unique)
+
+
+async def declare_group_keys_from_the_catalog(conn: _CatalogReader) -> bool:
+    """read which unique group name indexes the schema's ``groups`` holds, and declare this process's ``groups`` from
+    them, with the keys that follow: the name keys where it holds both (names unique), none beyond ``(group_id,)``
+    where it holds neither (names are labels), so a keyset read by name alone is refused past its first page rather
+    than skip a same-named group.
+
+    Every migration run :func:`~threetears.agent.acl.migrations.register` set up ends with it. A process that serves
+    the acl tables without running the migrations calls it at start-up against its pool: until a catalog read, it
+    holds no name key. A declaration this process already made the other way (:func:`declare_group_names`, as
+    :func:`~threetears.agent.acl.l3_tables.register_acl_tables` makes it) refuses the read, naming both.
+
+    :param conn: the pool or connection, its search path on the platform schema
+    :ptype conn: _CatalogReader
+    :return: whether the schema's group names are unique
+    :rtype: bool
+    :raises RuntimeError: when the schema holds one of the two unique group name indexes and not the other, or one by
+        that name that is not unique: it was built with neither setting
+    :raises ValueError: when this process already declared ``groups`` with the other setting
+    """
+    rows = list(await conn.fetch(_GROUP_NAME_INDEXES_SQL, list(GROUP_NAME_INDEXES)))
+    unique = {str(row["indexname"]) for row in rows if str(row["indexdef"]).startswith("CREATE UNIQUE INDEX ")}
+    if (unique and unique != set(GROUP_NAME_INDEXES)) or len(unique) != len(rows):
+        held = sorted(str(row["indexname"]) for row in rows)
+        raise RuntimeError(
+            f"groups holds {held} of the unique group name indexes {list(GROUP_NAME_INDEXES)} (unique: "
+            f"{sorted(unique)}): a schema built with group names unique holds both, unique, and one built with "
+            "labels holds neither"
+        )
+    names_unique = bool(unique)
+    try:
+        register_table_setting("groups", _GROUP_NAMES_SETTING, names_unique, _GROUP_NAME_KEYS if names_unique else ())
+    except ValueError as exc:
+        raise ValueError(
+            f"the schema's catalog says groups has group_names_unique={names_unique}, and this process declared "
+            f"the other: {exc}"
+        ) from exc
+    return names_unique
 
 
 class GroupCollection(SchemaBackedCollection[GroupEntity]):

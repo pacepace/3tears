@@ -28,16 +28,18 @@ falls between two groups of one name and skips the second. With names unique the
 `GroupCollection.get_by_name` reads every live row the name names and raises `LookupError` when there are two, rather
 than answer whichever row the database read first; with names unique there is never more than one.
 
-**Changed:** the `groups` keys for keyset reads follow the schema, not the setting
-(`threetears.agent.acl.collections.declare_group_keys`, new). Every migration run `register` sets up ends by reading
-which of the two unique group name indexes the schema holds (`pg_indexes`) and declaring from that: both, the name
-keys `(customer_id, name)` and `(name,)`; neither, none beyond `(group_id,)`, so a page past a cursor of a read ordered
-by the name alone is refused rather than skip the second of two groups named alike. A run whose setting differs from
-the schema's says so at WARNING and declares the schema's; a schema holding one of the two and not the other refuses
-the run. `register` itself declares nothing. `register_acl_tables` declares its own setting. Importing `collections`
-now registers `(group_id,)` alone. A process holds one setting: a second declaration with the other raises
-`ValueError` naming both, so metadata declared the other way from the schema makes the run refuse, and
-`register_acl_tables` refuses a metadata that already declares `groups` the other way, changing nothing.
+**Changed:** the `groups` keys for keyset reads follow the schema, not the setting: only a read of the catalog
+registers them (`threetears.agent.acl.collections.declare_group_keys_from_the_catalog(conn)`, new). It reads which of
+the two unique group name indexes the schema holds (`pg_indexes`, through any pool or connection with `fetch`) and
+declares from that: both, the name keys `(customer_id, name)` and `(name,)`; neither, none beyond `(group_id,)`, so a
+page past a cursor of a read ordered by the name alone is refused rather than skip the second of two groups named
+alike. A schema holding one of the two and not the other is refused. Every migration run `register` sets up ends with
+it, and says at WARNING when its setting differs from the schema's; `register` itself declares nothing.
+`register_acl_tables` records its setting (`threetears.agent.acl.collections.declare_group_names`, new) and registers
+no key. Importing `collections` now registers `(group_id,)` alone. A process holds one setting: a second declaration
+with the other raises `ValueError` naming both, so a catalog read of a schema built the other way from the process's
+metadata refuses, and `register_acl_tables` refuses a metadata that already declares `groups` the other way, changing
+nothing. `GROUP_NAME_INDEXES` moved from `migrations.v001_create_acl_tables` to `collections`.
 
 **Added:** `threetears.interfaces.keyed.register_table_setting(table, name, value, keys=())` records a table's
 declared setting with the keys it gives the table, refusing another value of the same setting in the process; the
@@ -45,11 +47,12 @@ look and the store are one step under a lock, so two threads declaring conflicti
 part of `declarations()` / `restore_declarations()`, so a harness putting back each test's declarations puts back a
 setting and its keys together. A test comparing two settings puts back the declarations between them.
 
-**Consumers:** a label deployment resolves a group by `group_id`, never `get_by_name`. A process that keyset-reads
-`groups` ordered by name alone (not ending in `group_id`) must run the migrations, call `register_acl_tables`, or call
-`declare_group_keys` with its schema's setting before it reads: the name keys are no longer registered on import, and
-without them that read is refused past its first page. agent-acl's own reads all end in `group_id`. Pass
-`register_acl_tables` the setting the schema was built with, or the next migration run in that process refuses.
+**Consumers:** a label deployment resolves a group by `group_id`, never `get_by_name`. A process that serves the acl
+tables without running the migrations calls `await declare_group_keys_from_the_catalog(pool)` at start-up, after it
+builds its metadata: it then holds the keys its schema holds, or is refused when its metadata says the other setting.
+Until a catalog read (a migration run's end, or that call), a process holds no name key, and a keyset read of `groups`
+ordered by name alone (not ending in `group_id`) is refused past its first page; agent-acl's own reads all end in
+`group_id`. Pass `register_acl_tables` the setting the schema was built with.
 
 **Added (core):** `PackageMigrations.after_each_run(body)` declares a body the runner calls at the end of every run
 that leaves the package at its last migration, whether or not the run applied any of its migrations: after the run's

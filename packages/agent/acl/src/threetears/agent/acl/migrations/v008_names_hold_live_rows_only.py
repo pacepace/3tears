@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from typing import Final
 
-from threetears.agent.acl.migrations.v001_create_acl_tables import GROUP_NAME_INDEXES
+from threetears.agent.acl.collections import GROUP_NAME_INDEXES
 from threetears.core.data.migrations.live_unique import make_unique_indexes_live_only
 from threetears.core.data.store import DataStore
 from threetears.observe import get_logger

@@ -51,9 +51,9 @@ from threetears.agent.acl.collections import (
     NamespaceCollection,
     RoleAssignmentCollection,
     RoleCollection,
-    declare_group_keys,
+    GROUP_NAME_INDEXES,
+    declare_group_names,
 )
-from threetears.agent.acl.migrations.v001_create_acl_tables import GROUP_NAME_INDEXES
 from threetears.agent.acl.migrations.v008_names_hold_live_rows_only import LIVE_LABEL_INDEXES
 from threetears.agent.acl.migrations.v006_access_tables_carry_their_epoch import STAMPED_TABLES
 from threetears.agent.acl.migrations.v007_namespaces_keyed_by_id import NAMESPACES
@@ -406,10 +406,11 @@ def register_acl_tables(metadata: MetaData, *, group_names_unique: bool = True) 
     name, so a consumer registers these or the L1 mirror (:func:`~threetears.agent.acl.tables.register_rbac_l1_tables`)
     on any one metadata, never both.
 
-    It declares the process's ``groups`` setting too, and with it the keys a keyset read of ``groups`` may hold
-    (:func:`~threetears.agent.acl.collections.declare_group_keys`); a migration run declares the schema's, so metadata
-    declared the other way from its schema makes that run refuse. A refused call changes neither the metadata nor the
-    process's declarations.
+    It declares the process's ``groups`` setting too (:func:`~threetears.agent.acl.collections.declare_group_names`),
+    and no key: the keys a keyset read of ``groups`` may hold come only from the schema's catalog
+    (:func:`~threetears.agent.acl.collections.declare_group_keys_from_the_catalog`, which a migration run ends with
+    and a process serving without migrating calls at start-up), and a catalog read of a schema built the other way
+    from this metadata refuses. A refused call changes neither the metadata nor the process's declarations.
 
     :param metadata: the metadata to register them on
     :ptype metadata: MetaData
@@ -425,8 +426,9 @@ def register_acl_tables(metadata: MetaData, *, group_names_unique: bool = True) 
     # both refusals before anything changes: the metadata's groups, then the process's declaration, then the tables
     if "groups" in metadata.tables:
         _declared_alike(metadata.tables["groups"], group_names_unique)
-    # the keys a keyset read of groups may hold follow the same setting as its indexes
-    declare_group_keys(group_names_unique)
+    # the setting alone: the keys come only from the catalog (declare_group_keys_from_the_catalog), which refuses a
+    # schema built the other way
+    declare_group_names(group_names_unique)
     tables = (
         _namespaces_table(metadata),
         _groups_table(metadata, group_names_unique),

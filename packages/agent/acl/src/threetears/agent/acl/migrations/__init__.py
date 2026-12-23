@@ -51,6 +51,7 @@ both registers it with ``depends_on=("agent_acl",)``.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from threetears.agent.acl.collections import (
     GroupCollection,
@@ -58,9 +59,9 @@ from threetears.agent.acl.collections import (
     NamespaceCollection,
     RoleAssignmentCollection,
     RoleCollection,
-    declare_group_keys,
+    declare_group_keys_from_the_catalog,
 )
-from threetears.agent.acl.migrations.v001_create_acl_tables import ACL_TABLES_DDL, GROUP_NAME_INDEXES, create_acl_tables
+from threetears.agent.acl.migrations.v001_create_acl_tables import ACL_TABLES_DDL, create_acl_tables
 from threetears.agent.acl.migrations.v002_reader_indexes import create_acl_reader_indexes
 from threetears.agent.acl.migrations.v003_namespace_reader_indexes import create_acl_namespace_reader_indexes
 from threetears.agent.acl.migrations.v004_keyed_method_indexes import create_acl_keyed_method_indexes
@@ -81,12 +82,6 @@ from threetears.observe import get_logger
 log = get_logger(__name__)
 
 PACKAGE_NAME = "agent_acl"
-
-#: the unique group name indexes the schema's ``groups`` holds, by name (``pg_indexes``: PostgreSQL's and YugabyteDB's)
-_GROUP_NAME_INDEXES_SQL = (
-    "SELECT indexname, indexdef FROM pg_indexes"
-    " WHERE schemaname = current_schema() AND tablename = 'groups' AND indexname::text = ANY($1::text[])"
-)
 
 
 def _group_names(migration: Callable[..., Awaitable[None]], group_names_unique: bool) -> MigrationFunc:
@@ -116,8 +111,30 @@ def _group_names(migration: Callable[..., Awaitable[None]], group_names_unique: 
     return migrate
 
 
+class _RunFetch:
+    """the run's store, read as :func:`~threetears.agent.acl.collections.declare_group_keys_from_the_catalog` reads a
+    pool (``fetch``)."""
+
+    def __init__(self, store: DataStore) -> None:
+        self._store = store
+
+    async def fetch(self, query: str, /, *params: Any) -> list[dict[str, Any]]:
+        """the statement's rows.
+
+        :param query: the statement
+        :ptype query: str
+        :param params: its parameters
+        :ptype params: Any
+        :return: the rows
+        :rtype: list[dict[str, Any]]
+        """
+        return await self._store.query(query, *params)
+
+
 def _group_keys_from_the_catalog(group_names_unique: bool) -> MigrationFunc:
-    """the body every run ends with: declare the ``groups`` keys from the unique group name indexes the schema holds.
+    """the body every run ends with: declare the ``groups`` keys from the unique group name indexes the schema holds
+    (:func:`~threetears.agent.acl.collections.declare_group_keys_from_the_catalog`, the one code path a serving
+    process calls at start-up too).
 
     WHY the catalog and not the setting: a schema keeps the uniqueness its first run built, and a run under the other
     setting applies nothing, so keys declared from the setting would name, on a schema built with labels, keys its
@@ -141,23 +158,13 @@ def _group_keys_from_the_catalog(group_names_unique: bool) -> MigrationFunc:
             one that is not unique: it is built with neither setting
         :raises ValueError: when this process already declared ``groups`` with the other setting
         """
-        rows = await store.query(_GROUP_NAME_INDEXES_SQL, list(GROUP_NAME_INDEXES))
-        unique = {str(row["indexname"]) for row in rows if str(row["indexdef"]).startswith("CREATE UNIQUE INDEX ")}
-        if (unique and unique != set(GROUP_NAME_INDEXES)) or len(unique) != len(rows):
-            held = sorted(str(row["indexname"]) for row in rows)
-            raise RuntimeError(
-                f"groups holds {held} of the unique group name indexes {list(GROUP_NAME_INDEXES)} (unique: "
-                f"{sorted(unique)}): a schema built with group names unique holds both, unique, and one built with "
-                "labels holds neither"
-            )
-        held_unique = bool(unique)
+        held_unique = await declare_group_keys_from_the_catalog(_RunFetch(store))
         if held_unique != group_names_unique:
             log.warning(
                 "agent_acl: the migrations are registered with one group_names_unique and the schema was built with "
                 "the other; the schema's applies",
                 extra={"extra_data": {"registered": group_names_unique, "schema": held_unique}},
             )
-        declare_group_keys(held_unique)
 
     return declare
 
@@ -174,7 +181,7 @@ def register(runner: MigrationRunner, *, group_names_unique: bool = True) -> Pac
 
     The keys a keyset read of ``groups`` may hold follow the schema: every run that leaves this package at its last
     migration ends by reading which unique group name indexes the schema holds and declaring the keys from that
-    (:func:`~threetears.agent.acl.collections.declare_group_keys`), whatever the setting here. A run under the other
+    (:func:`~threetears.agent.acl.collections.declare_group_keys_from_the_catalog`), whatever the setting here. A run under the other
     setting than the schema was built with says so at WARNING. Registering declares nothing: until a run, a keyset
     read by name alone is refused past its first page. Hold a consumer's SQLAlchemy tables to the schema's setting
     (:func:`~threetears.agent.acl.l3_tables.register_acl_tables`): one declared the other way makes the run refuse.
