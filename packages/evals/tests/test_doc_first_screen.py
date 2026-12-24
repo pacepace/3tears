@@ -423,11 +423,19 @@ def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_p
     assert all(f"{points}" in method for points in strict) and "“proven”" not in above_appendix_text(page)
 
 
-def test_no_line_on_a_missed_gap_where_no_case_s_change_is_stated_or_no_control_was_named() -> None:
-    """The size is read on a candidate's paired change from the control, one case at a time."""
-    for given in ((), (_spreads(20.0), _no_control)):
-        page = _page(given=given)
-        assert page.compare is not None and page.compare.missed == ""
+def test_no_line_on_a_missed_gap_where_no_case_s_change_is_stated() -> None:
+    page = _page()
+    assert page.compare is not None and page.compare.missed == ""
+
+
+def test_the_missed_gap_is_said_alike_with_no_control_and_the_test_that_decides_is_not() -> None:
+    """The size is read on two arms' paired change, one case at a time, whether or not one of them is the control. No test
+    decides anything in a campaign with none, so Method states no reach of one."""
+    given = _spreads(20.0)
+    controlled, chosen = _page(given=(given,)), _page(given=(given, _no_control))
+    assert controlled.compare is not None and chosen.compare is not None
+    assert chosen.compare.missed == controlled.compare.missed != ""
+    assert "“proven”" in controlled.compare.aside and "“proven”" not in chosen.compare.aside
 
 
 def test_a_next_step_prints_what_its_rerun_costs() -> None:
