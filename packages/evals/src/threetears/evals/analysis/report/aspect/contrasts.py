@@ -1525,6 +1525,7 @@ def _cases_to_decide(family: ComparisonFamily, comparison: FamilyComparison) -> 
         except PastAnyPlan:
             needed = most + 1
         except NoSpread:
+            # NOSILENT: every case differs alike, which is no fault: no share of runs can be promised, so none is said.
             return None
     return (most, True) if needed > most else (max(needed, ran + 1), False)
 
