@@ -67,6 +67,7 @@ from threetears.evals.analysis.bundle.schema import (
     ArmScoreboard,
     FamilyComparison,
     FloorContrast,
+    UnknownPasses,
 )
 from threetears.evals.analysis.stats import (
     INTERVAL_LEVEL,
@@ -76,12 +77,21 @@ from threetears.evals.analysis.stats import (
     SMALL_N_BAND_FLOOR,
     bounded_cases_to_clear,
     bounded_difference_interval,
+    covering_interval,
     cases_to_clear,
     difference_interval,
+    interval_permits_separation,
 )
 from threetears.evals.analysis.said import Said, SaidFigure
 from threetears.evals.analysis.significance import looks_confidence
-from threetears.evals.analysis.style import code, declared_check_name, humanize, judged_name, measure_name
+from threetears.evals.analysis.style import (
+    code,
+    declared_check_name,
+    humanize,
+    judged_name,
+    measure_name,
+    unknown_passes_said,
+)
 from threetears.evals.kernel.analysis_measures import MeasureSummary
 from threetears.evals.kernel.declaration import CostLower, DecisionClause, Floor, RateDrop
 from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE, goal_check_of, reads_as_rate, rule_rates
@@ -183,6 +193,13 @@ class FloorDecision(EvalDocumentModel):
         ),
     )
     margin: float | None = Field(default=None, description="The floor's margin, in points; None for a cost floor.")
+    # Left out of the document while unset, so a decision no unknown trial keeps open reads as it did.
+    unknown_passes: tuple[tuple[int, int], tuple[int, int]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="On an unclear rate that the trials with a known pass alone would decide: the control's trials whose "
+        "pass is unknown and those it ran, then the candidate's.",
+    )
     control_passed: int | None = Field(default=None, description="What the control passed, where the reason counts.")
     control_n: int | None = Field(default=None, description="What the control measured, likewise.")
     candidate_passed: int | None = Field(default=None, description="What the candidate passed, likewise.")
@@ -294,6 +311,8 @@ class RateReading:
     pass rate, None elsewhere. Each case's share
     weighs the same in the interval whatever its trials, while the passed-of-measured counts pool every trial.
     ``judged`` says ``measure`` is a judged dimension's id, which the rate is named by as one (:func:`_rate_name`).
+    ``unknown`` is the trials whose pass is unknown, where there are any: every interval read here covers the rate with
+    each of them failed and with each passed.
     ``looks`` is the looks the aspect's design plans, where it plans more than one: a claim that the drop stays within a
     margin is then read on the interval at :func:`~threetears.evals.analysis.significance.looks_confidence`
     (:meth:`held_worst_drop`), so it holds its tail over every planned look whose size was fixed before its data (over
@@ -318,6 +337,55 @@ class RateReading:
     passes: tuple[tuple[int, ...], tuple[int, ...]] | None = None
     judged: bool = False
     looks: int | None = None
+    unknown: UnknownPasses | None = None
+
+    def interval_at(self, confidence: float) -> tuple[float, float] | None:
+        """The bounded interval on ``samples`` at ``confidence``; where some trials' pass is ``unknown``, one that covers
+        the difference with every one of them failed and with every one passed, so whatever is read off it holds both
+        ways. None with no per-case values."""
+        if self.samples is None:
+            return None
+        both_ways = [] if self.unknown is None else [self.unknown.at_worst, self.unknown.at_best]
+        return covering_interval(
+            [
+                bounded_difference_interval(*sides, paired=paired, value_range=_RATE_RANGE, confidence=confidence)
+                for sides, paired in (
+                    (self.samples, self.paired),
+                    *((each, self.unknown is not None and self.unknown.paired) for each in both_ways),
+                )
+            ]
+        )
+
+    def held_open(self, control: str, candidate: str) -> str | None:
+        """Why no claim is made where the trials with a known pass alone would make one: those whose pass is unknown are
+        enough to change it, by arm. None where they are not the reason.
+
+        :param control: What the sentence calls the control.
+        :param candidate: What it calls the arm.
+        :return: The sentence, with no closing stop.
+        """
+        if self.unknown is None or self.interval is None or (alone := self.known().interval) is None:
+            return None
+        if not interval_permits_separation(alone) or interval_permits_separation(self.interval):
+            return None
+        return unknown_passes_said(
+            control,
+            candidate,
+            unknown=(self.unknown.control, self.unknown.contrast),
+            ran=(self.unknown.control_ran, self.unknown.contrast_ran),
+        )
+
+    def known(self) -> RateReading:
+        """The rate read on the trials whose pass is known alone, as if no other had run."""
+        if self.unknown is None or self.confidence is None:
+            return self
+        alone = replace(
+            self,
+            unknown=None,
+            control_remaining=max(0, self.control_remaining - self.unknown.control),
+            candidate_remaining=max(0, self.candidate_remaining - self.unknown.contrast),
+        )
+        return replace(alone, interval=alone.interval_at(self.confidence))
 
     def drop_bounds(self) -> tuple[float, float]:
         """The arm's drop from the control in points, at best and at worst for the arm."""
@@ -340,14 +408,7 @@ class RateReading:
         :func:`~threetears.evals.analysis.significance.looks_confidence`. None without an interval."""
         if not self.looks or self.looks <= 1 or self.samples is None or self.confidence is None:
             return self.worst_drop()
-        control, candidate = self.samples
-        interval = bounded_difference_interval(
-            control,
-            candidate,
-            paired=self.paired,
-            value_range=_RATE_RANGE,
-            confidence=looks_confidence(self.confidence, self.looks),
-        )
+        interval = self.interval_at(looks_confidence(self.confidence, self.looks))
         return None if interval is None else -100 * interval[0]
 
     def least_drop(self) -> float | None:
@@ -654,6 +715,11 @@ def _floor_reason(decision: FloorDecision, *, name: str, control: str, candidate
     :return: The reason, lower case, with no closing stop.
     :raises ValueError: The decision lacks a figure its reason states.
     """
+    if decision.unknown_passes is not None:
+        ours, theirs = decision.unknown_passes
+        held_open = unknown_passes_said(control, candidate, unknown=(ours[0], theirs[0]), ran=(ours[1], theirs[1]))
+        known = decision.model_copy(update={"unknown_passes": None})
+        return Said.of(_floor_reason(known, name=name, control=control, candidate=candidate), f": {held_open}")
     case = decision.case
     if case in _COST_REASONS:
         return _cost_reason(decision, control, candidate)
@@ -813,9 +879,14 @@ def floor_subject(
 
 
 def _verdict(
-    rate: RateReading, outcome: FloorOutcome, decision: FloorDecision, control: str, candidate: str
+    rate: RateReading, outcome: FloorOutcome, decision: FloorDecision, control: str, candidate: str, fewest: int = 0
 ) -> RateVerdict:
     """One rate's verdict, its reason worded from its decision by :func:`_floor_reason`, the one wording."""
+    if outcome == "unclear" and (held := rate.unknown) is not None:
+        # Whether the trials whose pass is unknown are what keeps it open.
+        if _rate_decision(rate.known(), fewest, decision.margin or 0.0, named=decision.named)[0] != "unclear":
+            sides = ((held.control, held.control_ran), (held.contrast, held.contrast_ran))
+            decision = decision.model_copy(update={"unknown_passes": sides})
     return RateVerdict(
         rate, outcome, decision, _floor_reason(decision, name=rate.name, control=control, candidate=candidate)
     )
@@ -867,7 +938,7 @@ def _rate_verdict(
 ) -> RateVerdict:
     """One rate a rate floor reads, read on its own (:func:`_rate_decision`), its reason in words naming the arms."""
     outcome, decision = _rate_decision(rate, fewest, margin, named=named)
-    return _verdict(rate, outcome, decision, control, candidate)
+    return _verdict(rate, outcome, decision, control, candidate, fewest)
 
 
 def _rate_floor(
@@ -1024,24 +1095,22 @@ def _read_on(
     if isinstance(comparison, FamilyComparison) and not comparison.higher_is_better:
         control, contrast = [1.0 - v for v in control], [1.0 - v for v in contrast]
     paired = comparison.test == "paired"
-    interval = bounded_difference_interval(
-        control, contrast, paired=paired, value_range=_RATE_RANGE, confidence=confidence
-    )
     trials = comparison.case_trials if isinstance(comparison, FloorContrast) else None
     passes = comparison.case_passed if isinstance(comparison, FloorContrast) else None
     # Trials that do not line up with the shares they sit beside are none: no depth is read off them.
     if trials is not None and (len(trials[0]), len(trials[1])) != (len(control), len(contrast)):
         trials = passes = None
-    return replace(
+    read = replace(
         rate,
-        interval=interval,
         samples=(tuple(control), tuple(contrast)),
         paired=paired,
+        unknown=comparison.unknown_passes,
         confidence=confidence,
         rig=comparison.control.apparatus_class_id,
         trials=None if trials is None else (tuple(trials[0]), tuple(trials[1])),
         passes=None if passes is None or trials is None else (tuple(passes[0]), tuple(passes[1])),
     )
+    return replace(read, interval=read.interval_at(confidence))
 
 
 def floor_readings(

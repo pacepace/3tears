@@ -489,6 +489,13 @@ class TrialVerdict:
         """Whether the trial had nothing to pass: nothing of the standard graded it, and it was asked nothing."""
         return not self.graded_on and not self.asked
 
+    @property
+    def unknown(self) -> bool:
+        """Whether the candidate answered and a part of its pass went unread: a declared check nothing recorded, or
+        judging the judge could not give or was never asked for. It either passed or failed, and nothing says which, so
+        a claim of direction is read with it both ways. A trial the rig lost whole is not one."""
+        return self.state == "lost" and (self.cause == "pass_unread" or self.cause in _JUDGING_ONLY)
+
 
 def trial_verdict(result: ResultView, standard: PassStandard) -> TrialVerdict:
     """Whether one trial passed, and why: the rule pass^k and a report's census both read
@@ -508,9 +515,13 @@ def trial_verdict(result: ResultView, standard: PassStandard) -> TrialVerdict:
       it, and dropping it would raise the pass rate by exactly the trials it failed. Judging outside the declared pass
       checks is not needed, so its absence loses nothing.
     - **An answered trial missing a declared pass check that applies to its case is lost** (``pass_unread``;
-      :attr:`PassStandard.case_checks`), whether or not a check it was read on failed it. Keeping its failures while
-      losing its passes biases the arm that was read less: two arms that pass alike would read far apart. So is one
-      none of the declared checks was read on. A judged dimension missing for want of judging is the rule above's.
+      :attr:`PassStandard.case_checks`), unless a check it was read on failed it. A pass needs every declared check
+      that applies, so a trial that failed one has failed, whatever else went unread: that is a fact. One that failed
+      none and lacks one is unknown, as is one none of them was read on. Keeping the failures and not the unknowns
+      favours the arm that was read more, so no claim of direction rests on the graded trials alone: each is read with
+      every unknown trial passed and with every one failed
+      (:func:`~threetears.evals.analysis.bundle.comparisons.multiple_comparisons`). A judged dimension missing for want
+      of judging is the rule above's.
 
     :param result: The trial.
     :param standard: What it is held to.
@@ -531,7 +542,7 @@ def trial_verdict(result: ResultView, standard: PassStandard) -> TrialVerdict:
     unjudged = _unjudged(result, exclusion, graded_on, standard)
     if exclusion in _JUDGING_ONLY and (decided is not None or (standard.pass_checks and not unjudged)):
         exclusion = None
-    if standard.pass_checks and exclusion is None and failure is None:
+    if standard.pass_checks and exclusion is None and failure is None and decided is None:
         if not graded_on or _applying(result, standard) - _checks_read(graded_on) - unjudged:
             exclusion = "pass_unread"
     if exclusion is not None:
@@ -713,7 +724,7 @@ _NO_PASS_CHECK_READ_REASON = (
 )
 
 
-def _trial_pass(result: ResultView, standard: PassStandard) -> tuple[bool | None, bool]:
+def _trial_pass(result: ResultView, standard: PassStandard, *, unknown: bool | None = None) -> tuple[bool | None, bool]:
     """Whether one attempt passed (:func:`trial_verdict`), ``None`` when pass^k leaves it out, and whether it left
     because a judge could not tell.
 
@@ -721,10 +732,12 @@ def _trial_pass(result: ResultView, standard: PassStandard) -> tuple[bool | None
     An attempt with nothing to pass is left out too: unmeasured, never a fail (#688), counted by
     :func:`_no_criterion_count`. One a judge was asked about and nothing graded is no pass: an empty slot read as one
     would inflate pass^k to 100%.
+
+    :param unknown: What an attempt whose pass is unknown (:attr:`TrialVerdict.unknown`) counts as; None leaves it out.
     """
     verdict = trial_verdict(result, standard)
     if verdict.state == "lost":
-        return None, verdict.cause == "judge_cannot_tell"
+        return unknown if verdict.unknown else None, verdict.cause == "judge_cannot_tell"
     if verdict.no_criterion:
         return None, False
     return verdict.state == "passed" and bool(verdict.graded_on), False
@@ -1344,6 +1357,7 @@ def pool_pass_hat_k_attempts(
     rubric_threshold: int = 3,
     pass_checks: Collection[str] = (),
     case_checks: Mapping[str, frozenset[str]] | None = None,
+    unknown: bool | None = None,
 ) -> tuple[dict[tuple[Hashable, str, str, str], list[bool]], int]:
     """Each case's scored attempts in one pool, keyed as :func:`pool_pass_hat_k` keys them.
 
@@ -1359,6 +1373,8 @@ def pool_pass_hat_k_attempts(
         (:attr:`PassStandard.pass_checks`); empty holds every check.
     :param case_checks: Which of them apply to each case, read over every arm of the aspect
         (:func:`case_pass_checks`), never over this pool alone. Required with ``pass_checks``.
+    :param unknown: What an attempt whose pass is unknown counts as (:attr:`TrialVerdict.unknown`): a claim about pass^k
+        is read with every one passed and with every one failed. None, the reading every figure is, leaves them out.
     :return: ``(attempts, n_cannot_tell)``: each ``(cell, variant_key, model, test_case_id)`` unit's scored attempts
         in result order, and the attempts left out because a judge could not tell. A unit whose every attempt was
         left out is absent.
@@ -1372,7 +1388,7 @@ def pool_pass_hat_k_attempts(
     cases: dict[tuple[Hashable, str, str, str], list[bool]] = {}
     n_cannot_tell = 0
     for r in results:
-        passed, was_cannot_tell = _trial_pass(r, standard)
+        passed, was_cannot_tell = _trial_pass(r, standard, unknown=unknown)
         n_cannot_tell += was_cannot_tell
         if passed is None:
             continue

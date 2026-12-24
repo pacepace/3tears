@@ -59,7 +59,7 @@ import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from statistics import NormalDist, variance
+from statistics import NormalDist, fmean, variance
 from types import MappingProxyType
 from typing import Final, Literal, Self
 
@@ -91,7 +91,7 @@ from threetears.evals.analysis.stats import (
     INTERVAL_LEVEL,
     SIGNIFICANCE_ALPHA,
     SMALL_N_BAND_FLOOR,
-    bounded_difference_interval,
+    covering_interval,
     holm_adjust,
     interval_withheld,
     pooled_rate_interval,
@@ -806,9 +806,6 @@ class CampaignReadings(EvalDocumentModel):
 #: The fewest usable cases on every arm before a row can be shown either way: the floors' case floor.
 _CASE_FLOOR = SMALL_N_BAND_FLOOR
 
-#: The share range the pass rate's per-case values lie in.
-_RATE_RANGE = (0.0, 1.0)
-
 
 class _Floors:
     """One read's floor readings, each arm pair on each bundle read once at the nominal level.
@@ -861,10 +858,7 @@ class _Row:
         if confidence == self.rate.confidence or self.rate.samples is None:
             return self.rate
         if confidence not in self.levels:
-            control, contrast = self.rate.samples
-            interval = bounded_difference_interval(
-                control, contrast, paired=self.rate.paired, value_range=_RATE_RANGE, confidence=confidence
-            )
+            interval = self.rate.interval_at(confidence)
             self.levels[confidence] = replace(self.rate, interval=interval, confidence=confidence)
         return self.levels[confidence]
 
@@ -1256,6 +1250,8 @@ def _reason(
         return Said.of(f"{fewest} cases are too few: an interval is read only from {_CASE_FLOOR} independent cases")
     if rate.interval[0] > 0:
         return Said.of(f"{arm}'s gain clears zero, but the lost trials could still take it back")
+    if (held_open := rate.held_open(control, arm) or row.at(drop_level).held_open(control, arm)) is not None:
+        return Said.of(held_open)
     if row.against_zero:
         # A superiority question: each direction against zero, at the level its family read it at.
         at_nominal = row.at(INTERVAL_LEVEL).interval or rate.interval
@@ -1548,10 +1544,7 @@ class _Pair:
         if confidence == self.rate.confidence or self.rate.samples is None:
             return self.rate
         if confidence not in self.levels:
-            control, contrast = self.rate.samples
-            interval = bounded_difference_interval(
-                control, contrast, paired=self.rate.paired, value_range=_RATE_RANGE, confidence=confidence
-            )
+            interval = self.rate.interval_at(confidence)
             self.levels[confidence] = replace(self.rate, interval=interval, confidence=confidence)
         return self.levels[confidence]
 
@@ -1677,6 +1670,9 @@ def _pair_reason(pair: _Pair, leader: CampaignArm | None, rate: RateReading) -> 
         return f"{fewest} cases are too few: an interval is read only from {_CASE_FLOOR} independent cases"
     if rate.interval[0] > 0 or rate.interval[1] < 0:
         return f"the interval between {first} and {second} clears zero, but the lost trials could still close it"
+    # The rate reads the arm second in key order minus the first.
+    if (held_open := rate.held_open(*((second, first) if pair.flipped else (first, second)))) is not None:
+        return held_open
     return f"no separation: the interval between {first} and {second} reaches zero"
 
 
@@ -1973,19 +1969,33 @@ def _aggregate(
                 pass_rate=_figure(
                     {label: _pass_rate_on(bundle, key) for label, bundle in held.items()}, weights, _RATE_BOUNDS
                 ),
-                change=_figure(
-                    {label: _change_on(readings, bundle, label, key, memo) for label, bundle in held.items()},
-                    weights,
-                    _CHANGE_BOUNDS,
-                )
-                if candidate
-                else None,
+                change=_change_across(readings, held, key, weights, memo) if candidate else None,
                 cost=_figure(costs, weights, _COST_BOUNDS),
                 cheaper_on=_cost_sides(held, key, readings.control, below=True) if candidate else None,
                 dearer_on=_cost_sides(held, key, readings.control, below=False) if candidate else None,
             )
         )
     return CampaignAggregate(weighting=AggregateWeighting(weights=weights), level=INTERVAL_LEVEL, arms=arms)
+
+
+def _change_across(
+    readings: CampaignReadings,
+    held: Mapping[str, AnalysisContextBundle],
+    key: str,
+    weights: Mapping[str, float],
+    memo: _Floors,
+) -> AggregateFigure:
+    """A candidate's change against the control across the aspects. Where some trials' pass is unknown its interval covers
+    the change with every one of them failed and with every one passed, as each aspect's own does."""
+    found = [
+        _figure(
+            {label: _change_on(readings, bundle, label, key, memo, way) for label, bundle in held.items()},
+            weights,
+            _CHANGE_BOUNDS,
+        )
+        for way in ("known", "at_worst", "at_best")
+    ]
+    return found[0].model_copy(update={"interval": covering_interval([figure.interval for figure in found])})
 
 
 def _figure(
@@ -2032,11 +2042,20 @@ def _pass_rate_on(bundle: AnalysisContextBundle, key: str) -> tuple[float, float
 
 
 def _change_on(
-    readings: CampaignReadings, bundle: AnalysisContextBundle, label: str, key: str, memo: _Floors
+    readings: CampaignReadings,
+    bundle: AnalysisContextBundle,
+    label: str,
+    key: str,
+    memo: _Floors,
+    way: Literal["known", "at_worst", "at_best"],
 ) -> tuple[float, float] | None:
     """A candidate's change against the control on an aspect in points, the row's own, and its standard error over
     the per-case shares the row reads; None where it has no row there or too few cases to read one, and where either
-    of the two answered nothing there (:func:`_answered_nothing`): its raises, stored as misses, are no change."""
+    of the two answered nothing there (:func:`_answered_nothing`): its raises, stored as misses, are no change.
+
+    :param way: How the trials whose pass is unknown are read: left out, or as
+        :class:`~threetears.evals.analysis.bundle.schema.UnknownPasses` holds them.
+    """
     row = next((row for row in readings.on_aspect(label) if row.arm == key), None)
     if row is None or readings.control is None:
         return None
@@ -2047,6 +2066,10 @@ def _change_on(
     rate = memo.pass_rate(bundle, readings.control, key)
     if rate is None or rate.samples is None:
         return None
+    if way != "known" and rate.unknown is not None:
+        control, arm = getattr(rate.unknown, way)
+        error = _difference_error(control, arm, paired=rate.unknown.paired)
+        return None if error is None else (100 * (fmean(arm) - fmean(control)), 100 * error)
     error = _difference_error(*rate.samples, paired=rate.paired)
     return None if error is None else (row.change, 100 * error)
 

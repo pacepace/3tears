@@ -341,7 +341,7 @@ def _row(
         amounts=_amounts(report_input, place, (control, arm), measure, shared) if spend else None,
         token=look.arm(arm).token,
         too_few=read is not None and read.too_few,
-        quiet=read is not None and read.luck >= NO_SIGN_FROM and not read.too_few,
+        quiet=read is not None and read.luck >= NO_SIGN_FROM and not read.too_few and not read.undecided,
     )
 
 
@@ -511,6 +511,28 @@ def _others_said(
     ]
     name = label_case(_reader_name(report_input, measure, look))
     return OTHERS_SAID.format(measure=name, base=base, others="; ".join(parts))
+
+
+def _unknown_said(
+    report_input: ReportInput,
+    compared: Sequence[Contrast],
+    places: Sequence[_Place],
+    arms: Sequence[str],
+    measures: Sequence[str],
+    base: str,
+    look: PageLook,
+) -> list[str]:
+    """Why a gap in the pass is said no more strongly, where trials whose pass is unknown are the reason, each test once."""
+    found: dict[str, list[str]] = {}
+    for place, name in places:
+        for arm in arms:
+            for measure in measures:
+                contrast = _contrast(compared, place, arm, measure)
+                read = contrast_luck(report_input, contrast) if contrast is not None else None
+                said = read.unknown_said(look.arm(arm).name, base) if read is not None else None
+                if said is not None and said not in found.setdefault(name, []):
+                    found[name].append(said)
+    return [f"{label_case(name)}: {'; '.join(said)}." for name, said in found.items() if said]
 
 
 def _clearly_behind(
@@ -851,6 +873,7 @@ def compare_table(
     ]
     if withheld:
         unread.append(LUCK_WITHHELD_ON.format(places=listed(list(dict.fromkeys(withheld)))))
+    unread += _unknown_said(report_input, compared, places, arms, compare.measures, control.name, look)
     figured = any(row.strength != "none" for group in groups for row in group.rows)
     first = drawn[0]
     shown = [place for place in places if place not in silent and (first, place) not in ended]

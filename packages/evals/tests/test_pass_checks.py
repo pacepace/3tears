@@ -10,6 +10,7 @@ carries those names. Contracts held here:
   check measure, a classifier's label);
 - a judge that could not tell on a dimension left out loses no trial, and on a declared one still loses it, unless a
   declared check has already failed it;
+- a trial that failed a check has failed, whatever else went unread; one that failed none and lacks one is unknown;
 - a trial the candidate never answered fails, under any declaration;
 - a check measure the host calls a guardrail fails a trial where nothing is declared, and is no part of a declared pass;
 - the declaration refuses a guardrail, a reading graded on no pass or fail, and a name nothing carries, with an example.
@@ -19,8 +20,8 @@ Mutations that turn this file red (each run against a saved copy and restored fr
 - ``PassStandard.holds``: returning True whatever is declared; matching a goal check by its minted key alone.
 - ``_unjudged``: returning every declared check, or none; reading the boundary dimensions too; counting a code check.
 - ``trial_verdict``: reading ``decided`` before the candidate's own failure; leaving ``asked`` False under a declaration;
-  keeping a trial that is missing a check where another failed it; losing one the candidate never answered; losing a
-  trial a failed check decided where only its judging is missing.
+  losing a trial a failed check decided, for a check or a judging it lacks; losing one the candidate never answered.
+- ``TrialVerdict.unknown``: leaving a cause out, or holding what the setup lost whole.
 - ``case_pass_checks``: every declared check applying to every case.
 - ``pool_pass_hat_k``: not handing ``pass_checks`` on.
 - ``_refuse_unread_pass_checks``: dropping the call from the gate, the boundary filter or the guardrail filter.
@@ -305,9 +306,9 @@ class TestADeclaredPass:
         assert _verdict(_trial(infra_error="the sandbox died"), MATCH_MEASURE).cause == "infra"
         assert _verdict(_trial()).state == "passed", "with none declared nothing is left unread"
 
-    def test_a_trial_missing_a_check_its_case_has_is_lost_whatever_its_others_read(self) -> None:
-        """One arm's trial of a case is read on a check, so every arm's is short without it. Keeping the ones another
-        check failed, while the rest are lost, would leave the arm read less with its failures alone."""
+    def test_a_trial_missing_a_check_its_case_has_is_unknown_unless_another_failed_it(self) -> None:
+        """One arm's trial of a case is read on a check, so every arm's is short without it. A trial that failed a check
+        has failed, whatever else went unread; one that failed none and lacks one is unknown."""
         trials = [
             _trial(id="read"),
             _trial(id="missing", without=(CITED,)),
@@ -319,28 +320,33 @@ class TestADeclaredPass:
         assert [(one.state, one.cause) for one in _verdicts(trials, FILED, CITED)] == [
             ("passed", None),
             ("lost", "pass_unread"),
-            ("lost", "pass_unread"),
+            ("failed", "check"),
             ("failed", "model_failed"),
             ("passed", None),
         ]
+        assert [one.unknown for one in _verdicts(trials, FILED, CITED)] == [False, True, False, False, False]
         assert [one.state for one in _verdicts(trials[:3], FILED)] == ["passed", "passed", "failed"]
 
-    def test_judging_a_pass_lacks_is_no_check_the_trial_is_missing(self) -> None:
-        """A failed check decides a trial its judge could not tell on or was kept from, though the same case was judged
-        elsewhere; a code check missing beside it loses the trial."""
+    def test_a_failed_check_decides_a_trial_whatever_its_pass_lacks(self) -> None:
+        """Its judge could not tell on it, or was kept from it, or a code check beside it is missing too; one that failed
+        no check is unknown under each of the three."""
         judged, unfiled = _trial(id="judged"), {FILED: False}
         untold = _trial(id="untold", goals=unfiled, cannot_tell=(RESOLVES,))
         capped = _trial(id="capped", goals=unfiled, judge_error="the cap was reached", judging_set_aside=True)
         capped = capped.model_copy(update={"rubric_scores": []})
         unread = _trial(id="unread", goals=unfiled, cannot_tell=(RESOLVES,), without=(CITED,))
 
-        ended = _verdicts([judged, untold, capped, unread], FILED, RESOLVES, CITED)
-        assert [(one.state, one.cause) for one in ended] == [
-            ("passed", None),
-            ("failed", "check"),
-            ("failed", "check"),
-            ("lost", "pass_unread"),
+        short = [untold, capped, unread]
+        ended = _verdicts([judged, *short], FILED, RESOLVES, CITED)
+        assert [(one.state, one.cause) for one in ended] == [("passed", None), *[("failed", "check")] * 3]
+        filed = [
+            one.model_copy(update={"goal_state_outcomes": [GoalStateOutcome(expression=FILED, passed=True)]})
+            for one in short
         ]
+        ended = _verdicts([judged, *filed], FILED, RESOLVES, CITED)[1:]
+        assert [one.cause for one in ended] == ["judge_cannot_tell", "cost_cap", "judge_cannot_tell"]
+        assert all(one.unknown for one in ended)
+        assert not _verdict(_trial(infra_error="the sandbox died"), FILED).unknown, "the setup lost it whole"
 
     def test_a_trial_the_judge_was_kept_from_needs_no_check_that_is_not_about_its_case(self) -> None:
         capped = _trial(without=(CITED,), judge_error="the cap was reached", judging_set_aside=True)

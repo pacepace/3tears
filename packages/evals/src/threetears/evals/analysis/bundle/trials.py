@@ -423,6 +423,8 @@ class TrialReading:
     :ivar outside_held: Each check that pass leaves out and whether it held it, by name, guardrails aside
         (:func:`~threetears.evals.kernel.scoring.outside_checks`).
     :ivar graded_on: What of its pass graded it, by the name each is read under, whatever each read.
+    :ivar unknown: Whether it is lost only because a part of its pass went unread
+        (:attr:`~threetears.evals.kernel.scoring.TrialVerdict.unknown`).
     """
 
     state: TrialState
@@ -433,15 +435,17 @@ class TrialReading:
     every_check: TrialState | None = None
     outside_held: tuple[tuple[str, bool], ...] = ()
     graded_on: tuple[str, ...] = ()
+    unknown: bool = False
 
 
 def _with_every_check(result: ResultView, standard: PassStandard, verdict: TrialVerdict) -> TrialState | None:
     """How a trial would have ended with every check held; None where none are declared, whose pass holds every one. One
-    lost for a declared check it is missing is lost here too, whatever its others read, as it is to the pass."""
+    lost for a declared check it is missing did not hold every check: it is lost here too, unless one it was read on
+    failed it."""
     if not standard.pass_checks:
         return None
     every = trial_verdict(result, replace(standard, pass_checks=frozenset())).state
-    return "lost" if verdict.cause == "pass_unread" else every
+    return "lost" if every == "passed" and verdict.cause == "pass_unread" else every
 
 
 def read_trial(result: ResultView, standard: PassStandard) -> TrialReading:
@@ -464,6 +468,7 @@ def read_trial(result: ResultView, standard: PassStandard) -> TrialReading:
         every_check=_with_every_check(result, standard, verdict),
         outside_held=tuple(outside_checks(result, standard).items()),
         graded_on=verdict.graded_on,
+        unknown=verdict.unknown,
     )
 
 
@@ -921,12 +926,16 @@ class _PassRow(Protocol):
     def failed(self) -> Mapping[str, int]: ...
 
     @property
+    def lost(self) -> Mapping[str, int]: ...
+
+    @property
     def unread_pass_checks(self) -> Mapping[str, _ReadOn]: ...
 
 
 def arms_short_of_a_check(board: Mapping[str, _PassRow]) -> list[str]:
     """The arms of one aspect read on a check its declared pass is made of over a smaller share of the trials it applies
-    to than another arm was, so their pass rates leave out different shares of their trials.
+    to than another arm was, so their pass rates leave out different shares of their trials. An arm whose every trial short
+    of a check failed another lost none, and is not one.
 
     :param board: Each arm's scoreboard row on the aspect.
     :return: The arms, in the board's order.
@@ -939,7 +948,12 @@ def arms_short_of_a_check(board: Mapping[str, _PassRow]) -> list[str]:
                 shares.setdefault(name, {})[arm] = Fraction(short.read, short.trials)
             elif short is None and (row.passed or {"check", "judged"} & set(row.failed)):
                 shares.setdefault(name, {})[arm] = Fraction(1)
-    return [arm for arm in board if any(arm in held and held[arm] < max(held.values()) for held in shares.values())]
+    return [
+        arm
+        for arm, row in board.items()
+        if row.lost.get("pass_unread")
+        and any(arm in held and held[arm] < max(held.values()) for held in shares.values())
+    ]
 
 
 def _outside_counts(states: Sequence[TrialReading]) -> list[OutsideCheckCount]:

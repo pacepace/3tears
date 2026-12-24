@@ -11,6 +11,8 @@ from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
+from fractions import Fraction
+from functools import partial
 from itertools import batched, pairwise
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -39,6 +41,7 @@ from threetears.evals.analysis.stats import (
     composite_significance,
     contrast_cases,
     contrast_samples,
+    covering_interval,
     difference_interval,
     equivalence_untested_reason,
     exact_decimal,
@@ -56,7 +59,7 @@ from threetears.evals.analysis.stats import (
 from threetears.evals.kernel.campaign import ReadingKind
 from threetears.evals.schema.reading_states import StateOf
 from threetears.evals.analysis.aspects import AspectDeclaration
-from threetears.evals.analysis.style import UNDO_LOWERING_IGNORED_SENTENCE
+from threetears.evals.analysis.style import UNDO_LOWERING_IGNORED_SENTENCE, unknown_passes_said
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.significance import (
     SeparationTest,
@@ -115,6 +118,7 @@ from threetears.evals.analysis.bundle.schema import (
     MultipleComparisons,
     ReadingScope,
     RealizedDesign,
+    UnknownPasses,
     late_criteria,
     asks_a_question,
     question_axes,
@@ -512,9 +516,87 @@ def reading_range(
     return next((judged.value_range for judged in measures_judged if judged.name == name), None)
 
 
-def _trial_pass_counts(members: list[ResultView], standard: PassStandard) -> dict[str, tuple[int, int]]:
+class PassCounts(NamedTuple):
+    """One cell's trials per case on the pass, as counts.
+
+    :ivar graded: Each case's usable trials passed, and its usable trials.
+    :ivar unknown: Each case's trials whose pass is unknown (:class:`~threetears.evals.analysis.bundle.schema.
+        UnknownPasses`), for the cases with one.
+    :ivar ran: Every trial the cell ran.
+    """
+
+    graded: dict[str, tuple[int, int]]
+    unknown: dict[str, int]
+    ran: int
+
+    def shares(self, *, unknown: bool | None = None) -> dict[str, float]:
+        """Each case's share passed: over its usable trials, or with every unknown trial counted as ``unknown``, when a
+        case holding only those has a share too."""
+        if unknown is None:
+            return {case: passed / usable for case, (passed, usable) in self.graded.items()}
+        found = {}
+        for case in sorted({*self.graded, *self.unknown}):
+            passed, usable = self.graded.get(case, (0, 0))
+            unread = self.unknown.get(case, 0)
+            found[case] = (passed + (unread if unknown else 0)) / (usable + unread)
+        return found
+
+    def trials(self, case: str) -> int:
+        """A case's trials whose pass is known, and those whose is not."""
+        return self.graded.get(case, (0, 0))[1] + self.unknown.get(case, 0)
+
+
+def unknown_passes_of(control: PassCounts, contrast: PassCounts) -> UnknownPasses | None:
+    """The trials of a contrast on the pass whose pass is unknown, and its samples with every one failed or passed; None
+    where there is none among the trials the two samples read."""
+    worst_a, worst_b, paired = contrast_samples(control.shares(unknown=True), contrast.shares(unknown=False))
+    best_a, best_b, _ = contrast_samples(control.shares(unknown=False), contrast.shares(unknown=True))
+    if (worst_a, worst_b) == (best_a, best_b):
+        return None
+    cases_a, cases_b, _ = contrast_cases(control.shares(unknown=True), contrast.shares(unknown=True))
+    return UnknownPasses(
+        control=sum(control.unknown.values()),
+        contrast=sum(contrast.unknown.values()),
+        control_ran=control.ran,
+        contrast_ran=contrast.ran,
+        paired=paired,
+        at_worst=(worst_a, worst_b),
+        at_best=(best_a, best_b),
+        case_trials=([control.trials(case) for case in cases_a], [contrast.trials(case) for case in cases_b]),
+    )
+
+
+def _read_both_ways(
+    one: _Tested,
+    counts: tuple[PassCounts, PassCounts],
+    keys: tuple[CellKey, CellKey],
+    compare: Callable[[tuple[CellKey, dict[str, float]], tuple[CellKey, dict[str, float]]], _Tested],
+) -> _Tested:
+    """A comparison on the pass with the two readings its unknown trials leave open beside it: every one of the arm's
+    failed and the control's passed, and the reverse. As given where no trial's pass is unknown, or no test ran.
+
+    :param one: The comparison over the graded trials.
+    :param counts: The control's trials on the pass and the arm's.
+    :param keys: The control's cell and the arm's.
+    :param compare: The same test, over a cell and its per-case values for the control and for the arm.
+    """
+    control, contrast = counts
+    ours, theirs = keys
+    unknown = unknown_passes_of(control, contrast) if one.p_raw is not None else None
+    if unknown is None:
+        return one
+    return one._replace(
+        comparison=one.comparison.model_copy(update={"unknown_passes": unknown}),
+        both_ways=(
+            compare((ours, control.shares(unknown=True)), (theirs, contrast.shares(unknown=False))),
+            compare((ours, control.shares(unknown=False)), (theirs, contrast.shares(unknown=True))),
+        ),
+    )
+
+
+def _trial_pass_counts(members: list[ResultView], standard: PassStandard) -> PassCounts:
     """One cell's overall pass rate per case, as counts: each case's usable trials passed and its usable trials, the
-    case's share passed being the one over the other.
+    case's share passed being the one over the other, and its trials whose pass is unknown.
 
     Each trial ends as the scoreboard reads it (:func:`~threetears.evals.analysis.bundle.trials.read_trial`), so a
     case's value and the census are one classification. A lost trial says nothing about the candidate and is in no
@@ -525,18 +607,25 @@ def _trial_pass_counts(members: list[ResultView], standard: PassStandard) -> dic
 
     :param members: One cell's results.
     :param standard: What the aspect holds a trial to, as the scoreboard is given it.
-    :return: ``{test_case_id: (passed, usable)}`` over the cases with a usable trial.
+    :return: The counts, over the cases with a usable trial or one whose pass is unknown.
     """
     by_case: dict[str, list[bool]] = defaultdict(list)
+    unknown: dict[str, int] = defaultdict(int)
     graded = False
     for result in members:
         reading = read_trial(result, standard)
         if reading.state != "lost":
             by_case[result.test_case_id].append(reading.state == "passed")
             graded = graded or not reading.no_criterion
+        elif reading.unknown:
+            unknown[result.test_case_id] += 1
     if not graded:
-        return {}
-    return {case_id: (sum(passed), len(passed)) for case_id, passed in sorted(by_case.items())}
+        return PassCounts({}, {}, len(members))
+    return PassCounts(
+        {case_id: (sum(passed), len(passed)) for case_id, passed in sorted(by_case.items())},
+        dict(sorted(unknown.items())),
+        len(members),
+    )
 
 
 def _test_samples(
@@ -589,6 +678,137 @@ class _Tested(NamedTuple):
     #: Whether the p is the engine's bounded test on 0 to 1 (:func:`_fixed_count_test`), which its family re-reads with
     #: its stakes tuned to the level each interval is read at.
     tuned: bool = False
+    #: On the pass, where some trial's pass is unknown: the same comparison with every such trial of the arm failed and
+    #: of the control passed, and the reverse. A claim of direction stands only where it holds in all three.
+    both_ways: tuple[_Tested, _Tested] | None = None
+
+    @property
+    def readings(self) -> tuple[_Tested, ...]:
+        """This comparison, and each reading its unknown trials leave open."""
+        return (self, *(self.both_ways or ()))
+
+
+def _in_every_reading(one: _Tested) -> _Tested:
+    """``one`` with the p's that hold whatever its unknown trials did: the largest over its readings, and 1 for a
+    separation where the readings differ in direction, since no one direction is then shown."""
+    if one.both_ways is None:
+        return one
+    ways = {gap_way(control, contrast) for control, contrast in (reading.samples for reading in one.readings)}
+    p_raw = max(1.0 if reading.p_raw is None else reading.p_raw for reading in one.readings) if len(ways) == 1 else 1.0
+    equivalence = (
+        None
+        if one.equivalence_p_raw is None
+        else max(1.0 if reading.equivalence_p_raw is None else reading.equivalence_p_raw for reading in one.readings)
+    )
+    update = {"p_raw": p_raw, "equivalence_p_raw": equivalence}
+    for side in ("evidence_better", "evidence_worse"):
+        held = [getattr(reading.comparison, side) for reading in one.readings]
+        update[side] = None if None in held else min(held)
+    return one._replace(p_raw=p_raw, equivalence_p_raw=equivalence, comparison=one.comparison.model_copy(update=update))
+
+
+def gap_way(control: Sequence[float], contrast: Sequence[float]) -> int:
+    """Which side the mean of a contrast's per-case values lies on: 1 above the control's, -1 below, 0 on it."""
+    gap = _exact_mean(contrast) - _exact_mean(control)
+    return (gap > 0) - (gap < 0)
+
+
+def _exact_mean(values: Sequence[float]) -> Fraction:
+    return sum((exact_decimal(value) for value in values), Fraction(0)) / len(values)
+
+
+class _Drawn(NamedTuple):
+    """A comparison's intervals at its family's level, each covering every reading its unknown trials leave open.
+
+    :ivar shown: The interval on the difference, by the method the reading is drawn by.
+    :ivar bounded: The bounded test's, on the reading's declared range.
+    :ivar on_bounded: Whether ``shown`` is ``bounded``.
+    """
+
+    shown: tuple[float, float] | None
+    bounded: tuple[float, float] | None
+    on_bounded: bool
+
+
+def _drawn(one: _Tested, level: float) -> _Drawn:
+    """A comparison's intervals at ``level``.
+
+    A rate is drawn on its bounded interval, the method every reading of a rate is read by, so a reading's interval
+    nests inside its contrast's. With no spread no t interval exists, and the bounded test's stands for it too, so a
+    separation is never shown with no interval beside it (#597). A bet's reading is drawn on the bet's interval, over
+    the cases in the order added and on the capital now, so it always holds the observed difference (a decision, read
+    off the most the capital ever reached, says when it was made).
+    """
+    if one.both_ways is not None:
+        drawn = [_drawn(reading._replace(both_ways=None, rate=one.rate), level) for reading in one.readings]
+        return _Drawn(
+            covering_interval([each.shown for each in drawn]),
+            covering_interval([each.bounded for each in drawn]),
+            drawn[0].on_bounded,
+        )
+    comparison = one.comparison
+    control_sample, contrast_sample = one.samples
+    bounded = (
+        None
+        if one.value_range is None
+        else bounded_difference_interval(
+            *(one.bet_samples or one.samples),
+            paired=one.bet_samples is not None or comparison.test == "paired",
+            value_range=one.value_range,
+            confidence=level,
+            mixture=one.bet_samples is not None,
+            current=one.bet_samples is not None,
+        )
+    )
+    on_bounded = one.value_range is not None and (
+        one.rate or comparison.basis in ("bounded", "identical") or one.bet_samples is not None
+    )
+    shown = (
+        bounded
+        if on_bounded
+        else difference_interval(
+            control_sample,
+            contrast_sample,
+            paired=comparison.test == "paired",
+            confidence=level,
+            value_range=one.value_range,
+        )
+    )
+    return _Drawn(shown, bounded, on_bounded)
+
+
+def _running(one: _Tested, level: float) -> tuple[float, float] | None:
+    """The bet's own running interval at ``level``, which a separation is checked against: it excludes zero exactly
+    where the bet's p is at most 1 − ``level``, and stays so once it does. Over every reading a comparison's unknown
+    trials leave open."""
+    return covering_interval(
+        [
+            None
+            if reading.bet_samples is None or reading.value_range is None
+            else bounded_difference_interval(
+                *reading.bet_samples, paired=True, value_range=reading.value_range, confidence=level, mixture=True
+            )
+            for reading in one.readings
+        ]
+    )
+
+
+def _held_open(one: _Tested, level: float) -> str | None:
+    """Why a comparison is not separated where only its unknown trials keep it from being: over the graded trials alone
+    its interval at ``level`` lies on one side of zero. None otherwise."""
+    unknown = one.comparison.unknown_passes
+    if unknown is None:
+        return None
+    graded = one._replace(both_ways=None)
+    alone = _running(graded, level) if one.bet_samples is not None else _drawn(graded, level).shown
+    if alone is None or not interval_permits_separation(alone):
+        return None
+    return unknown_passes_said(
+        "the control",
+        "the arm",
+        unknown=(unknown.control, unknown.contrast),
+        ran=(unknown.control_ran, unknown.contrast_ran),
+    )
 
 
 def _compare(
@@ -1191,7 +1411,14 @@ def _toward_of(lean: Literal["better", "worse"] | None, higher_is_better: bool) 
 def _decision_point(one: _Tested, toward: float, level: float) -> tuple[ComparisonVerdict, int, float] | None:
     """Where the bet over a comparison's samples first reached ``1/level`` staked ``toward`` the arm rising: the verdict
     the side that carried it reads as, the paired cases it took, and that side's evidence then; None where it never did.
+    Where some trial's pass is unknown, where every reading of it had, on one side; None where any had not.
     """
+    if one.both_ways is not None:
+        points = [_decision_point(reading._replace(both_ways=None), toward, level) for reading in one.readings]
+        decided = [point for point in points if point is not None]
+        if len(decided) < len(points) or len({point[0] for point in decided}) > 1:
+            return None
+        return max(decided, key=lambda point: point[1])
     if one.bet_samples is None or one.value_range is None:
         return None
     held = bet_decided_at(*one.bet_samples, value_range=one.value_range, toward=toward, alpha=level)
@@ -1200,6 +1427,22 @@ def _decision_point(one: _Tested, toward: float, level: float) -> tuple[Comparis
     cases, upward, evidence = held
     verdict: ComparisonVerdict = "improved" if upward == one.comparison.higher_is_better else "regressed"
     return verdict, cases, evidence
+
+
+def _tilted_p(one: _Tested, toward: float) -> float:
+    """The p of the mixture bet staked ``toward`` the arm rising: the largest over the readings the comparison's unknown
+    trials leave open, and 1 where those differ in direction (:func:`_in_every_reading`)."""
+    if one.both_ways is not None:
+        ways = {gap_way(*reading.samples) for reading in one.readings}
+        return (
+            max(_tilted_p(reading._replace(both_ways=None), toward) for reading in one.readings)
+            if len(ways) == 1
+            else 1.0
+        )
+    if one.bet_samples is None or one.value_range is None:
+        return 1.0
+    p = bounded_separation_p(*one.bet_samples, paired=True, value_range=one.value_range, mixture=True, toward=toward)
+    return 1.0 if p is None else p
 
 
 def _primary_family(
@@ -1244,17 +1487,14 @@ def _primary_family(
     :return: The family.
     """
     alpha = SIGNIFICANCE_ALPHA
+    tested = [_in_every_reading(one) for one in tested]
     decided = [one for one in tested if _is_primary(one, primary)]
     arms = max(1, len(decided))
     tilted: dict[int, float] = {}
     raw: list[float] = []
     for one in decided:
-        assert one.bet_samples is not None and one.value_range is not None
         toward = _toward_of(lean, one.comparison.higher_is_better)
-        p = bounded_separation_p(
-            *one.bet_samples, paired=True, value_range=one.value_range, mixture=True, toward=toward
-        )
-        tilted[id(one)] = 1.0 if p is None else p
+        tilted[id(one)] = _tilted_p(one, toward)
         raw.append(tilted[id(one)])
         if one.equivalence_p_raw is not None:
             raw.append(one.equivalence_p_raw)
@@ -1295,32 +1535,7 @@ def _primary_family(
             comparisons.append(comparison)
             continue
         control_sample, contrast_sample = one.samples
-        bounded = (
-            None
-            if one.value_range is None
-            else bounded_difference_interval(
-                *(one.bet_samples or one.samples),
-                paired=one.bet_samples is not None or comparison.test == "paired",
-                value_range=one.value_range,
-                confidence=interval_level,
-                mixture=one.bet_samples is not None,
-                current=one.bet_samples is not None,
-            )
-        )
-        on_bounded = one.value_range is not None and (
-            one.rate or comparison.basis in ("bounded", "identical") or one.bet_samples is not None
-        )
-        interval = (
-            bounded
-            if on_bounded
-            else difference_interval(
-                control_sample,
-                contrast_sample,
-                paired=comparison.test == "paired",
-                confidence=interval_level,
-                value_range=one.value_range,
-            )
-        )
+        interval, bounded, on_bounded = _drawn(one, interval_level)
         update: dict[str, object] = {
             "interval": interval,
             "interval_basis": None if interval is None else ("bounded" if on_bounded else "t"),
@@ -1350,6 +1565,8 @@ def _primary_family(
                 "decided_at_cases": point[1] if point is not None else None,
                 "decided_evidence": point[2] if point is not None else None,
             }
+            if verdict == "not_separated" and (open_for := _held_open(one, interval_level)) is not None:
+                update["not_separated_reason"] = open_for
         else:
             update |= {
                 "p_adjusted": None,
@@ -1450,6 +1667,10 @@ def _advice_of(
     for several, an arm Holm decides at a later step may not have reached the bar times the arms, and the advice
     still follows the decision (the certificate's ``advice.decided-arms`` claims measure what that does to the
     family's switch rate). None where the bet cannot read it."""
+    if one.both_ways is not None and verdict not in ("improved", "regressed"):
+        # Switching has to hold whatever the trials with an unknown pass did.
+        each = [_advice_of(reading._replace(both_ways=None), bar, points, verdict) for reading in one.readings]
+        return each[0] if len(set(each)) == 1 else "keep"
     if one.bet_samples is None or one.value_range is None:
         return None
     control, contrast = one.bet_samples
@@ -1509,7 +1730,14 @@ def _tuned_to(one: _Tested, level: float) -> _Tested:
         value_range=one.value_range,
         alpha=level,
     )
-    return one._replace(p_raw=separation.p, comparison=one.comparison.model_copy(update={"p_raw": separation.p}))
+    both_ways = (
+        None if one.both_ways is None else (_tuned_to(one.both_ways[0], level), _tuned_to(one.both_ways[1], level))
+    )
+    return one._replace(
+        p_raw=separation.p,
+        comparison=one.comparison.model_copy(update={"p_raw": separation.p}),
+        both_ways=both_ways,
+    )
 
 
 def _corrected_family(
@@ -1593,6 +1821,7 @@ def _corrected_family(
     # contrast never reads not separated beside an interval that excludes zero.
     if family_size:
         tested = [_tuned_to(one, alpha / family_size) if one.tuned and one.p_raw is not None else one for one in tested]
+    tested = [_in_every_reading(one) for one in tested]
     n_equivalence = sum(1 for one in tested if one.equivalence_p_raw is not None)
     raw = [p for one in tested for p in (one.p_raw, one.equivalence_p_raw) if p is not None]
     # Which raw p each one is: a bet's, or another test's. A bet comparison's adjusted p holds every other p at 1.
@@ -1614,59 +1843,10 @@ def _corrected_family(
             p_adjusted = next(adjusted)
             equivalence_p_adjusted = next(adjusted) if one.equivalence_p_raw is not None else None
             control_sample, contrast_sample = one.samples
-            bounded = (
-                None
-                if one.value_range is None
-                else bounded_difference_interval(
-                    control_sample,
-                    contrast_sample,
-                    paired=comparison.test == "paired",
-                    value_range=one.value_range,
-                    confidence=interval_level,
-                )
-                if one.bet_samples is None
-                # The mixture bet's interval, off the capital its p was read from, over the cases in the order added:
-                # read on the capital now, so it always holds the observed difference (a decision, read off the most
-                # the capital ever reached, says when it was made).
-                else bounded_difference_interval(
-                    *one.bet_samples,
-                    paired=True,
-                    value_range=one.value_range,
-                    confidence=interval_level,
-                    mixture=True,
-                    current=True,
-                )
-            )
-            # The bet's own running reading at the same level, which a separation is checked against: it excludes zero
-            # exactly where the bet's p is at most 1 − interval_level, and stays so once it does.
-            running = (
-                None
-                if one.bet_samples is None or one.value_range is None
-                else bounded_difference_interval(
-                    *one.bet_samples, paired=True, value_range=one.value_range, confidence=interval_level, mixture=True
-                )
-            )
-            # A rate is drawn on its bounded interval, the method every reading of a rate is read by, so a reading's
-            # interval nests inside its contrast's. With no spread no t interval exists, and the bounded test's stands
-            # for it too, so a separation is never shown with no interval beside it (#597). A bet's reading is drawn on
-            # the bet's interval, whatever the reading.
-            on_bounded = one.value_range is not None and (
-                one.rate or comparison.basis in ("bounded", "identical") or one.bet_samples is not None
-            )
-            interval = (
-                bounded
-                if on_bounded
-                else difference_interval(
-                    control_sample,
-                    contrast_sample,
-                    paired=comparison.test == "paired",
-                    confidence=interval_level,
-                    value_range=one.value_range,
-                )
-            )
+            interval, bounded, on_bounded = _drawn(one, interval_level)
             # A rate's separation needs its bounded interval to exist and exclude zero, as well as its p. A bet's
             # separation is checked against the bet's running reading, which stays where it once excluded zero.
-            checked = running if one.bet_samples is not None else interval
+            checked = _running(one, interval_level) if one.bet_samples is not None else interval
             permits = interval_permits_separation(checked) and (checked is not None or not one.rate)
             verdict: ComparisonVerdict = "not_separated"
             point = None
@@ -1677,6 +1857,8 @@ def _corrected_family(
                     point = _decision_point(one, 0.5, min(1.0, level))
                     if point is not None:
                         verdict = point[0]
+                    elif one.both_ways is not None:
+                        verdict = "not_separated"
             elif equivalence_p_adjusted is not None and equivalence_p_adjusted < alpha:
                 verdict = "equivalent"
             # A p the interval withholds says why, or a reader sees a p under alpha beside "not separated" and no cause.
@@ -1686,7 +1868,10 @@ def _corrected_family(
                     "decided_at_cases": point[1] if point is not None else None,
                     "decided_evidence": point[2] if point is not None else None,
                     "not_separated_reason": (
-                        _interval_withholds(checked, rate=one.rate) if withheld else comparison.not_separated_reason
+                        (_held_open(one, interval_level) if verdict == "not_separated" else None)
+                        or (
+                            _interval_withholds(checked, rate=one.rate) if withheld else comparison.not_separated_reason
+                        )
                     ),
                     "p_adjusted": p_adjusted,
                     "equivalence_p_adjusted": equivalence_p_adjusted,
@@ -1880,6 +2065,27 @@ def _repeats_a_reading(
     )
 
 
+def _on_the_pass(
+    reading: tuple[ComparisonReading, str],
+    sides: tuple[Sequence[ResultView], Sequence[ResultView]],
+    counts: tuple[PassCounts, PassCounts],
+    pair: tuple[Mapping[tuple[ComparisonReading, str], Mapping[str, float]], ...],
+    readings: Mapping[tuple[ComparisonReading, str], bool],
+    range_of: Callable[[tuple[ComparisonReading, str]], tuple[float, float] | None],
+    standard: PassStandard,
+) -> bool:
+    """Whether a pair's comparison on ``reading`` is one on the pass, with some trial's pass unknown: the overall pass
+    rate, or the one check that is the pass case for case (:func:`_repeats_a_reading`), which stands for it."""
+    if not (counts[0].unknown or counts[1].unknown):
+        return False
+    if reading[0] == "trial":
+        return True
+    check = _one_check([*sides[0], *sides[1]], standard)
+    return check == reading and _repeats_a_reading(
+        check, readings, pair, (counts[0].shares(), counts[1].shares()), range_of
+    )
+
+
 def multiple_comparisons(
     aspect: str,
     declared: AspectDeclaration | None,
@@ -2017,14 +2223,14 @@ def multiple_comparisons(
     values: dict[CellKey, dict[tuple[ComparisonReading, str], dict[str, float]]] = {}
     # Each cell's usable trials per case on the overall pass rate, carried beside its shares so a reading states each
     # side's depth case by case.
-    trials: dict[CellKey, dict[str, tuple[int, int]]] = {}
+    trials: dict[CellKey, PassCounts] = {}
     observed: dict[CellKey, dict[tuple[ComparisonReading, str], dict[str, int]]] = {}
     for key, members in results_by_cell.items():
         by_reading, counted = _per_case(members, judged_rows, profile=profile)
         values[key], observed[key] = dict(by_reading.items()), dict(counted.items())
         counts = _trial_pass_counts(members, standard)
-        values[key][("trial", TRIAL_PASS_NAME)] = {case: passed / usable for case, (passed, usable) in counts.items()}
-        observed[key][("trial", TRIAL_PASS_NAME)] = {case: usable for case, (_passed, usable) in counts.items()}
+        values[key][("trial", TRIAL_PASS_NAME)] = counts.shares()
+        observed[key][("trial", TRIAL_PASS_NAME)] = {case: usable for case, (_, usable) in counts.graded.items()}
         trials[key] = counts
     # The cells that answered nothing: no comparison or guardrail reads one against another, since its readings are its
     # raises stored as misses (:func:`_answered_none`).
@@ -2076,11 +2282,11 @@ def multiple_comparisons(
                     # on the quick path and the engine alike.
                     continue
                 threshold, margin_source = _margin_of(reading, catalog, run_margins or {})
-                one = _compare(
+                counts = trials[control_key], trials[contrast_key]
+                compare = partial(
+                    _compare,
                     reading,
                     readings[reading],
-                    (control_key, control_values),
-                    (contrast_key, contrast_values),
                     threshold=threshold,
                     margin_source=margin_source,
                     value_range=range_of(reading),
@@ -2096,8 +2302,22 @@ def multiple_comparisons(
                     silent=tuple(
                         side for side, key in (("control", control_key), ("arm", contrast_key)) if key in silent_cells
                     ),
+                )
+                one = compare(
+                    (control_key, control_values),
+                    (contrast_key, contrast_values),
                     observed=(observed[control_key].get(reading, {}), observed[contrast_key].get(reading, {})),
                 )
+                if _on_the_pass(
+                    reading,
+                    (results_by_cell[control_key], results_by_cell[contrast_key]),
+                    counts,
+                    (values[control_key], values[contrast_key]),
+                    readings,
+                    range_of,
+                    standard,
+                ):
+                    one = _read_both_ways(one, counts, (control_key, contrast_key), compare)
                 confounds = pair_confounds[(control_key, contrast_key)]
                 tested.append(
                     one._replace(
@@ -2268,13 +2488,15 @@ def identical_arms_readings(
         judged_rows.setdefault(record.result_id, []).append(record)
     values: list[dict[tuple[ComparisonReading, str], dict[str, float]]] = []
     observed: list[dict[tuple[ComparisonReading, str], dict[str, int]]] = []
+    passes: list[PassCounts] = []
     for _key, members in (first, again):
         by_reading, counted = _per_case(list(members), judged_rows, profile=profile)
         values.append(dict(by_reading.items()))
         observed.append(dict(counted.items()))
         counts = _trial_pass_counts(list(members), standard)
-        values[-1][("trial", TRIAL_PASS_NAME)] = {case: passed / usable for case, (passed, usable) in counts.items()}
-        observed[-1][("trial", TRIAL_PASS_NAME)] = {case: usable for case, (_passed, usable) in counts.items()}
+        values[-1][("trial", TRIAL_PASS_NAME)] = counts.shares()
+        observed[-1][("trial", TRIAL_PASS_NAME)] = {case: usable for case, (_, usable) in counts.graded.items()}
+        passes.append(counts)
     judged_ranges = {judged.name: judged.value_range for judged in measures_judged if judged.value_range is not None}
 
     def range_of(reading: tuple[ComparisonReading, str]) -> tuple[float, float] | None:
@@ -2296,16 +2518,22 @@ def identical_arms_readings(
         ):
             continue
         threshold, margin_source = _margin_of(reading, catalog, run_margins or {})
-        one = _compare(
+        compare = partial(
+            _compare,
             reading,
             readings[reading],
-            (first[0], first_values),
-            (again[0], again_values),
             threshold=threshold,
             margin_source=margin_source,
             value_range=range_of(reading),
+        )
+        one = compare(
+            (first[0], first_values),
+            (again[0], again_values),
             observed=(observed[0].get(reading, {}), observed[1].get(reading, {})),
         )
+        both = passes[0], passes[1]
+        if _on_the_pass(reading, (first[1], again[1]), both, (values[0], values[1]), readings, range_of, standard):
+            one = _read_both_ways(one, both, (first[0], again[0]), compare)
         tested.append(one._replace(rate=_is_rate(reading, catalog, judged_ranges)))
     return IdenticalArmsReadings(tuple(tested))
 
@@ -2375,20 +2603,40 @@ def _arm_cases(
             continue
         by_reading, counted = _per_case(members, judged_rows, profile=profile)
         passes = _trial_pass_counts(members, standard)
+        shares = passes.shares()
         found: dict[tuple[ComparisonReading, str], dict[str, tuple[float, int]]] = {
-            ("trial", TRIAL_PASS_NAME): {case: (passed / usable, usable) for case, (passed, usable) in passes.items()}
+            ("trial", TRIAL_PASS_NAME): {case: (share, passes.graded[case][1]) for case, share in shares.items()}
         }
         for reading in readings:
             if reading in by_reading and not _contended_sides(reading, (key, key), catalog, contended):
                 found[reading] = {case: (value, counted[reading][case]) for case, value in by_reading[reading].items()}
-        cases = sorted({case for by_case in found.values() for case in by_case})
+        cases = sorted({case for by_case in found.values() for case in by_case} | set(passes.unknown))
         values: dict[ComparisonReading, dict[str, list[tuple[float, int] | None]]] = {}
         for (kind, name), by_case in sorted(found.items()):
             if by_case:
                 values.setdefault(kind, {})[name] = [by_case.get(case) for case in cases]
+        unknown: dict[ComparisonReading, dict[str, list[int]]] = {}
+        if passes.unknown:
+            # The one check a pass is made of, read case for case as the pass is, holds its unknown trials too.
+            check = _one_check(members, standard)
+            alike = check is not None and {case: value for case, (value, _) in found.get(check, {}).items()} == shares
+            for kind, name in (("trial", TRIAL_PASS_NAME), *((check,) if check is not None and alike else ())):
+                unknown.setdefault(kind, {})[name] = [passes.unknown.get(case, 0) for case in cases]
         if values:
-            held.append(ArmCases(variant_key=key[0], apparatus_class_id=key[1], cases=cases, values=values))
-    return held
+            held.append(
+                ArmCases(
+                    variant_key=key[0],
+                    apparatus_class_id=key[1],
+                    cases=cases,
+                    values=values,
+                    unknown_passes=unknown,
+                    ran=passes.ran,
+                )
+            )
+    if any(cell.unknown_passes for cell in held):
+        return held
+    # What each ran is said beside the trials whose pass is unknown, and nowhere where there are none.
+    return [cell.model_copy(update={"ran": None}) for cell in held]
 
 
 def _choice_contrasts(
@@ -2403,11 +2651,8 @@ def _choice_contrasts(
 
     :return: One contrast per pair of cells under one rig with two cases a side, in variant-key order.
     """
-    counts = {key: _trial_pass_counts(members, standard) for key, members in results_by_cell.items()}
-    values = {
-        key: {case: passed / usable for case, (passed, usable) in by_case.items()} for key, by_case in counts.items()
-    }
-    trials = counts
+    trials = {key: _trial_pass_counts(members, standard) for key, members in results_by_cell.items()}
+    values = {key: counts.shares() for key, counts in trials.items()}
     keys = sorted(values)
     contrasts = [
         _floor_contrast(
@@ -2428,7 +2673,7 @@ def _floor_contrast(
     control: tuple[CellKey, dict[str, float]],
     contrast: tuple[CellKey, dict[str, float]],
     *,
-    trials: tuple[Mapping[str, tuple[int, int]], Mapping[str, tuple[int, int]]] | None = None,
+    trials: tuple[PassCounts, PassCounts] | None = None,
     observed: tuple[Mapping[str, int], Mapping[str, int]] | None = None,
 ) -> FloorContrast | None:
     """One arm against the control under one rig on a reading a floor reads, its samples as a comparison's would be
@@ -2443,8 +2688,9 @@ def _floor_contrast(
     case_trials = case_passed = None
     if trials is not None:
         cases_a, cases_b, _ = contrast_cases(control_values, contrast_values)
-        case_trials = ([trials[0][case][1] for case in cases_a], [trials[1][case][1] for case in cases_b])
-        case_passed = ([trials[0][case][0] for case in cases_a], [trials[1][case][0] for case in cases_b])
+        ours, theirs = trials[0].graded, trials[1].graded
+        case_trials = ([ours[case][1] for case in cases_a], [theirs[case][1] for case in cases_b])
+        case_passed = ([ours[case][0] for case in cases_a], [theirs[case][0] for case in cases_b])
     return FloorContrast(
         reading="trial" if kind == "trial" else "measure",
         name=name,
@@ -2454,6 +2700,7 @@ def _floor_contrast(
         case_values=(list(a), list(b)),
         case_trials=case_trials,
         case_passed=case_passed,
+        unknown_passes=None if trials is None else unknown_passes_of(*trials),
         case_observations=_observations(control_values, contrast_values, observed),
     )
 
@@ -3160,6 +3407,9 @@ __all__ = [
     "REREAD_SENTENCE",
     "PlanningReading",
     "IdenticalArmsReadings",
+    "PassCounts",
+    "gap_way",
+    "unknown_passes_of",
     "identical_arms_family",
     "identical_arms_readings",
     "described_measures",

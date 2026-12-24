@@ -597,6 +597,22 @@
    "additionalProperties": false,
    "description": "Where one label axis's predictions went: rows are the expected label, columns the predicted one."
   },
+  "UnknownTrials": {
+   "type": "object",
+   "required": ["arm", "arm_ran", "control", "control_ran"],
+   "properties": {
+    "arm": {"type": "integer", "description": "The arm's."},
+    "arm_ran": {"type": "integer", "description": "The trials the arm ran."},
+    "control": {"type": "integer", "description": "The control's."},
+    "control_ran": {"type": "integer", "description": "The trials the control ran."},
+    "luck_without": {
+     "type": ["number", "null"],
+     "description": "What luck would read over the other trials alone: past a band from the contrast's own luck, the unknown trials are enough to change what the gap comes to. Never the figure to state."
+    }
+   },
+   "additionalProperties": false,
+   "description": "On a contrast of the pass, the trials whose pass is unknown: a check the pass needs was never recorded on them, or the judge could not tell or was never asked. Its luck and range hold with every one failed and with every one passed."
+  },
   "Contrast": {
    "type": "object",
    "required": ["arm", "measure", "verdict"],
@@ -725,6 +741,10 @@
       }
      ],
      "description": "The family the contrast was corrected in, by id."
+    },
+    "unknown_passes": {
+     "anyOf": [{"$ref": "#/$defs/UnknownTrials"}, {"type": "null"}],
+     "description": "On the pass, the trials whose pass is unknown, which the luck and its range allow for; none where every trial's pass is known."
     },
     "delta_note": {
      "anyOf": [

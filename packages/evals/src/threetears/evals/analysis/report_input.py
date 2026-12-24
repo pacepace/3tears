@@ -812,6 +812,32 @@ class Judged(_Part):
     )
 
 
+class UnknownTrials(_Part):
+    """On a contrast of the pass, the trials whose pass is unknown: a check the pass needs was never recorded on them, or
+    the judge could not tell or was never asked. Its luck and range hold with every one failed and with every one passed."""
+
+    arm: int = Field(description="The arm's.")
+    arm_ran: int = Field(description="The trials the arm ran.")
+    control: int = Field(description="The control's.")
+    control_ran: int = Field(description="The trials the control ran.")
+    luck_without: Number | None = Field(
+        default=None,
+        description="What luck would read over the other trials alone: past a band from the contrast's own luck, the "
+        "unknown trials are enough to change what the gap comes to. Never the figure to state.",
+    )
+
+    def turned(self) -> UnknownTrials:
+        """The same counts read from the contrast's other side."""
+        return self.model_copy(
+            update={
+                "arm": self.control,
+                "arm_ran": self.control_ran,
+                "control": self.arm,
+                "control_ran": self.arm_ran,
+            }
+        )
+
+
 class Contrast(_Part):
     """One contrast of an arm against the control on one measure, multiple-comparison-corrected where a test ran; in a
     campaign with no control, against the arm it names, and untested."""
@@ -900,6 +926,12 @@ class Contrast(_Part):
         description="Why luck is not given for arms compared case by case: repeats, the two arms' values average too "
         "different numbers of repeats of a case, which would make identical arms look different too often.",
     )
+    unknown_passes: UnknownTrials | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="On the pass, the trials whose pass is unknown, which the luck and its range allow for; none where "
+        "every trial's pass is known.",
+    )
     delta_note: Literal["paired_cases", "adjusted"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -932,6 +964,7 @@ class Contrast(_Part):
                 "delta": None if self.delta is None else -self.delta,
                 "interval": other_way(self.interval),
                 "luck_range": other_way(self.luck_range),
+                "unknown_passes": None if self.unknown_passes is None else self.unknown_passes.turned(),
                 "baseline": baseline,
                 "verdict": flipped.get(self.verdict, self.verdict),
                 "n_cases": self.control_n_cases if self.control_n_cases is not None else self.n_cases,

@@ -103,7 +103,7 @@ from threetears.evals.analysis.completeness import (
 from threetears.evals.analysis.floors import definitions_moved, margin_held
 from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR
 from threetears.evals.analysis.style import left_undecided, measure_name
-from threetears.evals.analysis.report.luck_words import NO_SIGN_FROM
+from threetears.evals.analysis.report.luck_words import NO_SIGN_FROM, UNDECIDED
 from threetears.evals.analysis.report.words import PASS_RATE, comparison_words, judged_heading
 from threetears.evals.kernel.metrics import (
     ACCURACY_MEASURE,
@@ -1190,7 +1190,7 @@ def _undecided(
     likely to give and what it comes to, since "undecided" beside a luck of 2% says less than is known; where none
     holds a luck figure, that the evidence leaves them undecided (:func:`_left_undecided`)."""
     least = _least_lucky(bundle, verdicts)
-    if least is None:
+    if least is None or UNDECIDED in least.words:
         return _left_undecided(bundle, arm) + where
     if least.luck is not None and least.luck >= NO_SIGN_FROM:
         named, control = [arm(key) for key in _read_against_control(bundle)], arm(_control_of(bundle))

@@ -1098,6 +1098,9 @@ class _ContrastRows(NamedTuple):
     #: The rows whose luck is withheld for their arms' uneven repeats, each by its reading and arm: a line under the
     #: table says why, since no cell of it does.
     withheld: list[str]
+    #: Why a row on the pass is said no more strongly, where trials whose pass is unknown are the reason: each reading's
+    #: heading and the sentence.
+    unknown: list[str]
 
 
 def _contrast_table_rows(
@@ -1122,6 +1125,7 @@ def _contrast_table_rows(
     statistics: list[dict[str, TableCell]] = []
     under: list[int] = []
     withheld: list[str] = []
+    unknown: list[str] = []
     lucks = [
         comparison_change(bundle, one)
         for family in families
@@ -1166,6 +1170,9 @@ def _contrast_table_rows(
             luck = comparison_change(bundle, comparison)
             if luck is None and comparison_withheld(bundle, comparison):
                 withheld.append(f"{heading}, {verdict.arm}")
+            if luck is not None and verdict.control is not None:
+                if (held_open := luck.unknown_said(verdict.arm, verdict.control)) is not None:
+                    unknown.append(f"{heading}: {held_open}.")
             margin = _contrast_margin(bundle, comparison)
             # A row draws how big the change could be by its luck, which holds zero exactly where its luck is over 10%;
             # one whose margin is drawn draws the stricter interval, the one the margin is read on.
@@ -1271,16 +1278,18 @@ def _contrast_table_rows(
             if row["luck"].value == LUCK_UNKNOWN and row["interval"].value not in (None, row["range"].value):
                 said = str(row["verdict"].value).replace(UNDECIDED_NO_LUCK, UNDECIDED, 1)
                 row["verdict"] = TableCell(value=f"{said} ({row['interval'].value})")
-    return _ContrastRows(shown, statistics, under, bracketed, levels, lucky, ranged, withheld)
+    return _ContrastRows(shown, statistics, under, bracketed, levels, lucky, ranged, withheld, unknown)
 
 
 def _withheld_note(laid: _ContrastRows) -> list[ReportBlock]:
-    """The line under a contrasts table that says why some row, or every one, holds no luck figure where its arms ran
-    different numbers of repeats: the run's design, which a rerun can mend."""
+    """The lines under a contrasts table that say why some row, or every one, holds no luck figure where its arms ran
+    different numbers of repeats, the run's design, which a rerun can mend; and which row on the pass is said no more
+    strongly for the trials whose pass is unknown."""
+    notes: list[ReportBlock] = [_note(said) for said in laid.unknown]
     if not laid.withheld:
-        return []
+        return notes
     every = len(laid.withheld) == len(laid.shown)
-    return [_note(LUCK_WITHHELD_NOTE.format(which=NO_LUCK_FOR_ANY if every else "; ".join(laid.withheld)))]
+    return [*notes, _note(LUCK_WITHHELD_NOTE.format(which=NO_LUCK_FOR_ANY if every else "; ".join(laid.withheld)))]
 
 
 def _comparison_blocks(

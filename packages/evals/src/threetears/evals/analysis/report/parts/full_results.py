@@ -73,7 +73,7 @@ from threetears.evals.analysis.report.keys.reads import (
     cost_in_measure_unit,
     cost_ruler,
 )
-from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change
+from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change, read_against
 from threetears.evals.analysis.report.keys.names import arms_shown, input_check_name
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure, resolve
 from threetears.evals.analysis.report.keys.vocabulary import looks_of
@@ -645,9 +645,10 @@ def _strict_verdict(contrast: Contrast) -> TableCell:
     return TableCell(value=words, status=_VERDICT_STATUS.get(contrast.verdict, "neutral"))
 
 
-def _verdict(report_input: ReportInput, contrast: Contrast) -> TableCell:
-    """What a comparison comes to, as its pill: as strongly as its luck supports; the strict test's own verdict where the
-    comparison holds no luck, with why it was not tested."""
+def _verdict(report_input: ReportInput, contrast: Contrast, look: PageLook) -> TableCell:
+    """What a comparison comes to, as its pill: as strongly as its luck supports, with why no more where trials whose pass
+    is unknown are the reason; the strict test's own verdict where the comparison holds no luck, with why it was not
+    tested."""
     read = contrast_luck(report_input, contrast)
     if read is None:
         strict = _strict_verdict(contrast)
@@ -660,6 +661,10 @@ def _verdict(report_input: ReportInput, contrast: Contrast) -> TableCell:
         flag = None
         sure = read.better is not None and luck_band(read.luck) != "chance"
         status = ("good" if read.better else "bad") if sure else "neutral"
+    against = read_against(report_input, contrast)
+    if read.unknown is not None and against is not None:
+        held_open = read.unknown_said(look.arm(contrast.arm).name, look.arm(against).name)
+        flag = "; ".join(one for one in (flag, held_open) if one) or None
     # The row's own arm cell names the arm, so the pill says the rest alone.
     said = label_case(read.verdict())
     return TableCell(value=said, status=status, flag=flag)
@@ -735,7 +740,7 @@ def _comparisons(
                 value=forms.p(float(contrast.p_adjusted)).text if contrast.p_adjusted is not None else None
             ),
             "verdict": forms.of_measure(
-                _verdict(report_input, contrast), measure=contrast.measure, kind=contrast.kind
+                _verdict(report_input, contrast, look), measure=contrast.measure, kind=contrast.kind
             )
             if lucky else _strict_verdict(contrast),
             "confounds": TableCell(
