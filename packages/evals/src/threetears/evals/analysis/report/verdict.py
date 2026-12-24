@@ -1195,10 +1195,15 @@ def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -
         and verdict.outcome == "not_separated"
         and _is_cost(verdict.name, bundle)
         and verdict.luck is not None
-        and NO_CLEAR_DIFFERENCE not in verdict.words
-        and UNDECIDED not in verdict.words
+        and _says_a_way(verdict)
         and not graded_contrast(bundle, verdict)
     ]
+
+
+def _says_a_way(verdict: Verdict) -> bool:
+    """Whether the verdict's words say which way its gap runs, rather than that there is no clear difference."""
+    # prose-canary: allow — Verdict.words is the sentence code rendered from the verdict, not a model's
+    return not any(word in verdict.words for word in (NO_CLEAR_DIFFERENCE, UNDECIDED))
 
 
 def _undecided(
