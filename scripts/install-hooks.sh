@@ -92,7 +92,8 @@ if [ -e "$HOOKS_DIR/pre-push" ] && ! is_foreign pre-push; then
         mv -f "$HOOKS_DIR/pre-push.chained" "$HOOKS_DIR/pre-push"
         echo "==> this script's old pre-push hook is gone; the one it had kept is back: $HOOKS_DIR/pre-push"
     else
-        rm -f "$HOOKS_DIR/pre-push"
-        echo "==> this script's old pre-push hook is gone: $HOOKS_DIR/pre-push"
+        # moved, not deleted: someone may have added a line of their own to it
+        mv -f "$HOOKS_DIR/pre-push" "$HOOKS_DIR/pre-push.removed"
+        echo "==> this script's old pre-push hook no longer runs; it is kept at $HOOKS_DIR/pre-push.removed"
     fi
 fi

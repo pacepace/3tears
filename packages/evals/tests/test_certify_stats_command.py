@@ -365,6 +365,21 @@ def test_a_shard_that_fails_on_this_machine_judges_nothing(command: ModuleType, 
     assert not _judged(log)
 
 
+def test_a_shard_that_leaves_a_count_out_on_this_machine_judges_nothing(command: ModuleType, tmp_path: Path) -> None:
+    testament, key_file = _stub(tmp_path)
+    worker = (sys.executable, "-c", f"print({json.dumps({'n': 1})!r})")
+    code, log, _ = _run(
+        command,
+        tmp_path,
+        ["--local", "--workers", "1", "--jobs", "small-cover"],
+        testament=testament,
+        worker=worker,
+        key_file=key_file,
+    )
+    assert code == command.FAILED and "certification failed" in log and "has no count for" in log, log
+    assert not _judged(log)
+
+
 def test_the_watchdog_fires_on_a_pool_request_that_blocks(command: ModuleType, tmp_path: Path) -> None:
     """A ``testament run`` that never says a word and never ends: past the stall limit the watchdog names the phase,
     writes every thread's stack, stops the subprocess, removes the key file and exits with its own code."""

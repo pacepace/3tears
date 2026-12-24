@@ -859,6 +859,10 @@ def main(
                 shards=None if options.jobs is None else shards,
                 **{"timeout_s": options.run_hours * 3600, **(pool_options or {})},
             )
+        try:
+            judged = cert.verdicts(results, claims)
+        except KeyError as lacking:
+            raise CertificationFailed(str(lacking.args[0])) from lacking
     except CertificationFailed as error:
         out.say(f"certification failed after {time.monotonic() - started:.0f}s: {error}")
         return FAILED
@@ -874,7 +878,6 @@ def main(
         for sig, previous in stopping.items():
             signal.signal(sig, previous)
         faulthandler.unregister(signal.SIGUSR1)
-    judged = cert.verdicts(results, claims)
     failing = [claim for claim in judged if not claim["holds"]]
     for claim in judged:
         mark = "holds" if claim["holds"] else "FAILS"

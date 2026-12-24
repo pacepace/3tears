@@ -190,8 +190,8 @@ is, a rollback past this build cannot read it.
   caveat to weigh first stands in a box of its own. On a phone a label stands over its text.
 - The entries sit under a heading that says what they are read about: `What switching to <candidate> would change` for one
   candidate against the control, `What switching from <control> would change` for more, `How the options differ` with no control. It
-  is code's, read off the comparison, so a stored report shows it without being written again (`DocPage.decision_title`,
-  empty where no entry says a gain or a loss).
+  is code's, read off the comparison, not a line the writer fills (`DocPage.decision_title`, empty where no entry says a
+  gain or a loss).
 - The `in_its_favour` and `against_it` entries are titled `What gets better` and `What gets worse` (`In favour` and `Against` with
   no control), and come first. The slot keys are unchanged, and so is a title the writer gave.
 - Headings use the body's faces. The stack named IBM Plex Sans Condensed, which no page ships, then Arial Narrow, so most
@@ -208,7 +208,7 @@ is, a rollback past this build cannot read it.
   `RecordingRefused` on a plain replay too. A call recorded at 0.7 was served to `Model(..., temperature=0.2,
   recording=...)` and scored as the 0.2 model's. The refusal comes as each call is asked, before a held call is served
   and before anything is sent, and a runner that catches it still fails its cell and the run.
-- `RECORD=missing` and `RECORD=1` refuse the same client before it sends. It was sent, billed, and only then refused,
+- `THREETEARS_EVALS_RECORD=missing` and `THREETEARS_EVALS_RECORD=1` refuse the same client before it sends. It was sent, billed, and only then refused,
   so a rerun paid again. The check reads what the client holds of the file (what it read when it was built, and what
   it has written): of two `Model`s at two temperatures built on one file that holds nothing yet, the second is still
   refused only once its first answer is appended, paid for. Give each its own file. A recording client is refused
@@ -394,18 +394,18 @@ through the product.
 
 ### evals: a recording takes only the calls it lacks, and a replay miss always fails the run (#1227, #1222)
 
-**Added:** `RECORD=missing`, and `RecordedCompletions.record_missing` for a client a host wires itself, replay every call
+**Added:** `THREETEARS_EVALS_RECORD=missing`, and `RecordedCompletions.record_missing` for a client a host wires itself, replay every call
 a recording holds and record only the ones it lacks. No recorded answer changes (#1227).
 
 **Changed:**
 
 - A replay miss fails its cell and the run even when the runner catches it, for recorded completions, tool turns and web
   searches. Before, the runner's fallback was scored as the model's answer (#1227).
-- A miss names `RECORD=missing`, and says so when the missed call is one the package makes itself, such as a judge's
+- A miss names `THREETEARS_EVALS_RECORD=missing`, and says so when the missed call is one the package makes itself, such as a judge's
   grading. Outside a run it exits 2, not 3 with a traceback (#1227).
 
 **For hosts:** a judged eval with `examples` whose recording was made before 0.95.0 lacks the calls that grade the
-examples. Run it once with `RECORD=missing` (#1227).
+examples. Run it once with `THREETEARS_EVALS_RECORD=missing` (#1227).
 
 **Maintainers only:** a stale list of what a host imports is caught before a release, given a checkout of the host;
 `docs/releasing.md` says how (#1222).

@@ -5,7 +5,7 @@ mean, so a verdict, a gate, a floor, a margin or a stopping rule read on it woul
 
 - **Only the readers named here import it**, anywhere in the package, however the import is written and wherever it
   sits; a module that starts to is red until someone says it decides nothing.
-- **No module that decides is, or imports, luck or one of those readers**, so no decision reaches luck through one.
+- **No module that decides reaches luck or one of those readers**, through any run of imports.
 """
 
 from __future__ import annotations
@@ -105,17 +105,24 @@ def test_only_the_named_readers_import_luck() -> None:
     assert found == set(_READERS), "luck is a figure for a reader: name the module here with what it does, or stop"
 
 
-def test_no_file_that_decides_is_or_imports_a_reader_of_luck() -> None:
+def test_no_file_that_decides_reaches_luck_through_any_import() -> None:
+    """Followed to the end, so a module split out of a deciding one is held to it with no list to add it to."""
     kept_apart = {_LUCK, *(reader.removesuffix(".py").replace("/", ".") for reader in _READERS)}
-    reached: set[str] = set()
-    for path in _DECIDES:
-        module = "threetears.evals." + path.removesuffix(".py").replace("/", ".")
-        source = (_SRC / "threetears" / "evals" / path).read_text(encoding="utf-8")
-        imports = _imports(source, module.rpartition(".")[0])
-        reads = ({module} | imports | _names(source)) & kept_apart
-        assert not reads, f"{path} decides, and reads luck through {sorted(reads)}"
-        reached |= imports
-    assert "threetears.evals.analysis.stats" in reached, "no import is found, so this checks nothing"
+    reached_from = {"threetears.evals." + path.removesuffix(".py").replace("/", "."): "" for path in _DECIDES}
+    waiting = list(reached_from)
+    while waiting:
+        module = waiting.pop()
+        assert module not in kept_apart, f"a decision reaches {module}, which reads luck, from {reached_from[module]}"
+        path = _SRC / (module.replace(".", "/") + ".py")
+        if not path.is_file():
+            continue  # a package, or a name a module holds
+        source = path.read_text(encoding="utf-8")
+        named = _names(source) if reached_from[module] == "" else set()
+        for found in _imports(source, module.rpartition(".")[0]) | named:
+            if found.startswith("threetears.evals.") and found not in reached_from:
+                reached_from[found] = module
+                waiting.append(found)
+    assert "threetears.evals.schema.models" in reached_from, "no import is followed, so this checks nothing"
 
 
 @pytest.mark.parametrize(

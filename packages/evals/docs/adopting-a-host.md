@@ -243,9 +243,14 @@ RECORDING = Path("tests/recordings/judge.jsonl")
 @pytest.fixture(scope="session")
 def judge_client():
     # The settings my_judge_client() is built with: for the judge, the value its builder applies.
-    if os.environ.get("THREETEARS_EVALS_RECORD"):
+    asked = os.environ.get("THREETEARS_EVALS_RECORD")
+    if asked == "1":
         client = RecordedCompletions.record(
             my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS, replace=True, temperature=0.0
+        )
+    elif asked == "missing":
+        client = RecordedCompletions.record_missing(
+            my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS, temperature=0.0
         )
     else:
         client = RecordedCompletions.replay(
