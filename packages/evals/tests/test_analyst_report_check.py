@@ -583,7 +583,9 @@ def _served(tool: MountedTool) -> list[str]:
 #: before: nothing else moved.
 #: The evals tool moved again when a campaign came to declare its arms before any run (#1517): campaign_create's detail and
 #: example, campaign_update's and campaign_runs_add's details. Diffed against the text served before: nothing else moved.
-_EVALS_BYTES = "9aa423473e3c1dddd58c119cf73c34233e900d1cd2047adfe53c39e3e05c9570"
+#: The evals tool moved again when an aspect came to declare what its pass is made of: ``pass_checks`` in campaign_create,
+#: and in the aspects' description there and in campaign_update. Diffed against the text served before: nothing else moved.
+_EVALS_BYTES = "6b27dfd7ca93d57112c6d01f915f5afd4a84eb5e9e6609b612f3e6afe356a5d0"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
