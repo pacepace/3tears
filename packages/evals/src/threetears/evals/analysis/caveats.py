@@ -368,9 +368,9 @@ _MORE: Final = _LAUNCH._replace(
 )
 
 #: A confirmation on cases the criterion or the pick never saw, in a new campaign declared before its results: the
-#: campaign created first with the criteria (``campaign_create``, which takes a design and its floors before any run),
-#: then the launch of that many new cases, its runs joined to that campaign as soon as they start, and its control
-#: named from them before any result is scored. Priced as the launch it holds. It closes nothing on this report: the
+#: campaign created first with its question, control, candidates and criteria (``campaign_create``, which takes an arm by
+#: its levels before any run), then the launch of that many new cases, its runs joined to that campaign, each to the arm
+#: whose levels it carries. Priced as the launch it holds. It closes nothing on this report: the
 #: caveat is read off this report's own results. ``sweep_launch`` creates a campaign and joins its runs, but declares
 #: no criteria, generates no new cases and joins each run as it is created, so nothing it does is declared before its
 #: results.
@@ -379,11 +379,11 @@ _CONFIRM: Final = StepRule(
     adds_evidence=True,
     spends=True,
     priced_by="launch_estimate",
-    needs=("name", "subject_id", "behavior", "question", "aspects", "floors"),
+    needs=("name", "subject_id", "behavior", "question", "campaign_arms", "aspects", "floors"),
     sized_by="n_variations",
     launches=True,
     new_campaign=True,
-    limits=("this_report_stays_flagged", "control_may_read_late", *_GENERATES),
+    limits=("this_report_stays_flagged", *_GENERATES),
 )
 
 #: How each remedy is taken. A remedy whose action depends on the coordinate it is about takes it from
@@ -1759,8 +1759,8 @@ def _launching(
     contrast: bool = False,
 ) -> _Launching:
     """A launch that repeats the arms' set-up, and the calls that finish it: its runs joined to the campaign it is
-    read in, the runs it replaces taken out, or, for a confirmation, the campaign created before it and its control
-    named from its runs. A caveat that names no arm is on every arm the aspect holds.
+    read in, the runs it replaces taken out, or, for a confirmation, the campaign created before it, its control and
+    candidates declared by their levels. A caveat that names no arm is on every arm the aspect holds.
 
     Only a reading of a contrast against the control pairs cases, so only a step whose caveat reads one
     (``contrast``), and a confirmation, whose new campaign reads its contrasts, state the arms a generating launch
@@ -1808,9 +1808,6 @@ def _launching(
             launch,
             _follow(remedied, closes, "campaign_runs_add", {}, after={**created, "run_ids": "launched_runs"}),
         ]
-        if setup.control is not None and setup.control in arms:
-            control = {**created, "control_from_run_id": "launched_control_run"}
-            then.append(_follow(remedied, closes, "campaign_update", {}, after=control))
         first: dict[str, StepArgument] = {"subject_id": setup.subject_id} if setup.subject_id is not None else {}
         create = RemedyStep(
             remedy=remedied,
