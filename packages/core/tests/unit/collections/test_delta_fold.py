@@ -3466,13 +3466,24 @@ async def test_a_new_incarnation_is_recovered_by_key_and_never_read_whole(
 
 
 def _damage(root: Path, file: str) -> None:
-    """flip a byte in the middle of ``file``: its checksum no longer holds. Done once a restarted writer's start has
-    shared the file out (its share pending, below half its part), so no round reads it again: what the copy's ask
-    hands the writer (decision 29) is the one way it learns of the damage. A round that reads a damaged file hands it
-    over itself (test_a_round_s_unreadable_file_is_recovered_by_key_and_every_other_table_folds_in_the_same_round)."""
+    """flip a byte in the middle of ``file``: its checksum no longer holds. The damaged file is renamed over the good
+    one, never written in place: a round's worker maps the file it reads, and a write in place cuts the file short
+    under the map, which kills the worker (SIGBUS) and fails its round for a reason no damaged volume gives."""
     damaged = bytearray((root / file).read_bytes())
     damaged[len(damaged) // 2] ^= 0x5A
-    (root / file).write_bytes(bytes(damaged))
+    beside = root / f"{file}.damaged"
+    beside.write_bytes(bytes(damaged))
+    beside.replace(root / file)
+
+
+async def _damage_shared_out(folds: DeltaFolds, root: Path, file: str) -> None:
+    """:func:`_damage` ``file`` once a restarted writer's rounds have shared it out (its share pending, below half its
+    part), so no round reads it again: what the copy's ask hands the writer (decision 29) is the one way it learns of
+    the damage. ``start`` answers before the round that shares it out runs (it waits on no round), so the rounds are
+    waited for here. A round that reads a damaged file hands it over itself
+    (test_a_round_s_unreadable_file_is_recovered_by_key_and_every_other_table_folds_in_the_same_round)."""
+    await folds.wait()
+    _damage(root, file)
 
 
 async def test_a_lost_file_handed_over_by_decision_29_is_recovered_once_with_every_part_current_past_its_epoch(
@@ -3524,7 +3535,7 @@ async def test_a_lost_file_handed_over_by_decision_29_is_recovered_once_with_eve
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
     await folds.wait()
-    _damage(tmp_path, lost)
+    await _damage_shared_out(folds, tmp_path, lost)
     before = (
         REGISTRY.get_sample_value(
             "delta_fold_recoveries_total", {"table": "votes", "why": "file_lost", "outcome": "recovered"}
@@ -3933,7 +3944,7 @@ async def test_a_lost_big_file_within_the_notes_window_is_recovered_from_the_key
         tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
-    _damage(tmp_path, lost)
+    await _damage_shared_out(folds, tmp_path, lost)
     before = (_lost_file_recoveries("notes"), _lost_file_recoveries("states"))
 
     await folds.recover_table("votes", epoch=epoch, file=lost)
@@ -3975,7 +3986,7 @@ async def test_a_lost_big_file_past_the_notes_window_is_recovered_by_reading_onl
         tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
-    _damage(tmp_path, lost)
+    await _damage_shared_out(folds, tmp_path, lost)
     before = (_lost_file_recoveries("notes"), _lost_file_recoveries("states"))
 
     await folds.recover_table("votes", epoch=epoch, file=lost)
@@ -4020,7 +4031,7 @@ async def test_a_lost_big_files_states_not_marked_complete_are_never_trusted_eve
         tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
-    _damage(tmp_path, lost)
+    await _damage_shared_out(folds, tmp_path, lost)
     before = (_lost_file_recoveries("states"), _lost_file_recoveries("every_state"))
 
     await folds.recover_table("votes", epoch=epoch, file=lost)
