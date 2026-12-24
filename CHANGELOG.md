@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.102.0 -- 2026-12-24
+
 ### evals: an action's parameters refuse the argument combinations its operation refuses
 
 **Fixed:** an eval action's parameter model admitted a combination of arguments that its handler, or the operation it
