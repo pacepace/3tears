@@ -153,6 +153,18 @@ differing by a ratio) it covers 88% to 93%.
 
 ## Reporting
 
+### A count of looks misses two kinds of look (accepted limit)
+
+A look is a decision to collect more evidence after a comparison could be read. Two are not counted:
+
+- **A batch read part-way.** Runs launched together are one look. Someone who reads them before all have finished, and
+  stops the rest because of what they saw, has looked twice, and nothing stored says so.
+- **A size chosen from the control's results.** Launching the candidate on a number of cases picked after reading the
+  control alone is counted as one look. In simulation that called two identical versions apart 7.7% of the time, where
+  5% was stated.
+
+Decide the number of cases before the first run, or declare the looks (`planned_looks`), and neither arises.
+
 ### Latency read under concurrency is withheld rather than reported with a flag
 
 No issue filed yet. A result whose latency was read while other cells or runs executed beside it
