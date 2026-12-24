@@ -166,6 +166,7 @@ STATE_WORDS: Final[tuple[StateWord, ...]] = (
             "interval_straddles",
             "within_margin",
             "beyond_margin",
+            "failed_left_out",
         )
     ),
     StateWord("VerdictReason", "untestable", "not_available", note=_BY_CAUSE),

@@ -665,9 +665,14 @@ def test_the_documents_a_model_refuses_in_every_slot_are_counted_at_both_ends_of
     """The same six of ten refused every time, so no run of the window read them: the bar cleared on the other four."""
     _, outcomes = _settled([_Slot(passed=4, failed=6)] * 3, bars=_GATED, profile=_profile(_ACCURACY, _STRIPPED))
 
-    accuracy, *_ = outcomes[0].bars
+    accuracy, stripped = outcomes[0].bars
     assert (accuracy.n, accuracy.value, accuracy.decision) == (12, 1.0, "undecided")
     assert accuracy.reason.endswith("straddles 0.7 (18 trials were not read on it, counted at both ends)")
+    assert (stripped.n, stripped.decision) == (12, "undecided")
+    assert "wholly on the good side of 1 only over the trials that were read (18 trials were not read on it" in (
+        stripped.reason
+    )
+    assert stripped.reason.endswith("; all of them failed, so declare a range on the measure to have them counted)")
 
 
 def test_documents_a_slot_answered_without_the_measure_are_not_counted_on_it_where_later_slots_refuse_them() -> None:

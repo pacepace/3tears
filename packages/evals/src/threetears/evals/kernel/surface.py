@@ -712,6 +712,13 @@ class GuardrailCell(EvalDocumentModel):
         description="The same trials where the reading declares no range: nothing bounds what they would have read, so the "
         "decision is read without them. 0 everywhere else.",
     )
+    n_failed_left_out: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="Of those left out, the trials this side failed, where the control's keep a breach from being called: the "
+        "arm is beyond the margin only over trials the control did not fail. 0 everywhere else.",
+    )
 
 
 class GuardrailCheck(EvalDocumentModel):
@@ -726,7 +733,8 @@ class GuardrailCheck(EvalDocumentModel):
     with no declared range ``held`` is never read, since no test holds its rate there. Where some trials were not read on
     it (``n_unread``), ``held`` and ``breached`` each need the same decision with the arm's unread trials at the
     reading's worst and the control's at its best, and with the reverse; with no declared range those trials have no such
-    ends and are left out, and counted (``n_unread_left_out``).
+    ends and are left out, and counted (``n_unread_left_out``). A breach favours the control, so it is not called where the
+    control failed some of those (``n_failed_left_out``).
     """
 
     reading: Literal["measure", "judged"] = Field(description="Whether `name` is a measure or a judged dimension.")

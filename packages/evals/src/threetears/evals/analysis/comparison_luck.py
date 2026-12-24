@@ -9,7 +9,7 @@ so a cost whose luck is withheld never has it printed for a part.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Literal
@@ -29,6 +29,7 @@ from threetears.evals.analysis.stats import ReadingCounts, contrast_cases, cover
 
 __all__ = [
     "Observations",
+    "cells_failed",
     "cells_left_out",
     "cells_read",
     "cells_unknown",
@@ -37,6 +38,7 @@ __all__ = [
     "luck_figured_once",
     "luck_over_rigs",
     "luck_read",
+    "luck_unclaimed",
 ]
 
 #: How many trials each per-case value averages, the control's and the arm's; None where not recorded.
@@ -92,13 +94,52 @@ def _range(control: Sequence[float], arm: Sequence[float]) -> tuple[float, float
 
 
 def comparison_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> dict[str, Any]:
-    """What a contrast holds of luck (:func:`luck_read`), from its per-case values.
+    """What a contrast holds of luck (:func:`luck_read`), from its per-case values; no luck where its measure declares no
+    range and the side it favours failed some of the trials it leaves out (:func:`luck_unclaimed`).
 
     A comparison carries them, and how many observations each averages. A bundle stored before every paired comparison
     did holds them only where the reading declares a range: cost declares none, and its values are then the floor
     contrast's on the same arm; and how many trials each value averages is then the pass rate's own count, every trial
     of the arm on the case.
     """
+    held = _values_luck(aspect, comparison)
+    if not comparison.failed_left_out:
+        return held
+    sides = (comparison.control, comparison.contrast)
+    return luck_unclaimed(held, comparison.unread_left_out or (0, 0), (sides[0].n_ran, sides[1].n_ran))
+
+
+def luck_unclaimed(held: Mapping[str, Any], left_out: tuple[int, int], ran: tuple[int, int]) -> dict[str, Any]:
+    """What a contrast holds of luck, once the side it favours has failed trials on a measure that declares no range.
+
+    Nothing bounds what those would have read, so they could turn the gap round whatever the rest came to: the contrast
+    gives no luck and no likely range, and says which trials are the reason, as one on a declared range does where its
+    unread trials turn it round (``opposed``).
+
+    :param held: What the trials that were read hold (:func:`luck_read`).
+    :param left_out: The control's trials and the arm's that were not read on it.
+    :param ran: The trials each ran.
+    :return: The contrast's fields; ``held`` where it gives no luck already.
+    """
+    if "luck" not in held:
+        return dict(held)
+    return {
+        **held,
+        "luck": None,
+        "luck_range": None,
+        "unknown_passes": {
+            "arm": left_out[1],
+            "arm_ran": ran[1],
+            "control": left_out[0],
+            "control_ran": ran[0],
+            "luck_without": held["luck"],
+            "opposed": True,
+        },
+    }
+
+
+def _values_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> dict[str, Any]:
+    """What a contrast's per-case values hold of luck, the trials it leaves out aside."""
     floors = [one for one in aspect.floor_contrasts if one.contrast.variant_key == comparison.contrast.variant_key]
     every = _every_trial(floors)
     if comparison.sample is not None:
@@ -202,6 +243,28 @@ def cells_left_out(
     """
     first, second = (sum(cell.unknown_passes.get(kind, {}).get(name, ())) for cell in cells)
     return (first, second) if first or second else None
+
+
+def cells_failed(
+    cells: tuple[ArmCases, ArmCases],
+    kind: Literal["trial", "measure", "judged"],
+    name: str,
+    *,
+    favoured: Literal[0, 1] | None,
+) -> int:
+    """How many trials of two arms' cells the candidate failed on a reading whose scale has no ends, where the side the
+    gap favours failed some (:func:`luck_unclaimed`).
+
+    :param cells: The cell read against, and the compared one.
+    :param kind: The kind of reading.
+    :param name: Its key.
+    :param favoured: Which of the two the gap favours; None where it favours neither.
+    :return: Both sides' together; 0 where the favoured side failed none.
+    """
+    if kind == "trial" or favoured is None:
+        return 0
+    failed = [cell.failed_left_out.get(kind, {}).get(name, 0) for cell in cells]
+    return sum(failed) if failed[favoured] else 0
 
 
 def _reading_counts(

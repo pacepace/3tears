@@ -17,7 +17,7 @@ import re
 import typing
 from types import MappingProxyType
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from threetears.evals.analysis.arms import (
     ELISION,
@@ -509,6 +509,10 @@ BAR_DECISION_WORDS = worded(
     BarDecision,
     "a bar decision",
 )
+
+
+#: What a bar came to where its interval clears it and failed trials it leaves out keep it from being called cleared.
+BAR_UNCALLED_WORDS: Final = "undecided: the interval clears the bar only over the trials that were read"
 
 
 def reading_name(name: str) -> str:
@@ -1078,6 +1082,7 @@ def counted(n: int, of: int, what: str) -> str:
 
 __all__ = [
     "BAR_DECISION_WORDS",
+    "BAR_UNCALLED_WORDS",
     "DECIDE_BY_PROOF_SENTENCE",
     "disclosure_at_each_look",
     "advice_decided_words",

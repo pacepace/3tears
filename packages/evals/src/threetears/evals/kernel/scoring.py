@@ -507,7 +507,9 @@ def unread_readings(result: ResultView, applying: Mapping[str, frozenset[CaseRea
     for, anything its candidate failed before it could be read).
 
     The one statement of it for every reading but the pass, whose own is :attr:`TrialVerdict.unknown`. The trial would
-    have read one way or the other and nothing says which, so a claim about the reading is read with it at each end.
+    have read one way or the other and nothing says which, so a claim about the reading is read with it at each end. A
+    measure that declares no range has no ends: it is read without the trial, and where the side a claim would favour
+    failed it, the claim is not made.
 
     **A trial its candidate failed is one on each reading it holds nothing of.** Only the pass, and the goal checks the
     runner fills in as failed, count a failure by themselves; left out of the rest, a version that fails on the cases it

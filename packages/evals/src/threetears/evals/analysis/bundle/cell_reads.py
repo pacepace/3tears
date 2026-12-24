@@ -285,6 +285,19 @@ def unread_by_case(
     return found
 
 
+def failed_by_case(
+    members: Iterable[ResultView],
+    judged_rows: Mapping[str, list[ScoreRecord]],
+    applying: Mapping[str, frozenset[CaseReading]],
+    projected: Mapping[str, frozenset[str]],
+    catalog: Mapping[str, MetricDescriptor],
+) -> dict[CaseReading, dict[str, int]]:
+    """:func:`unread_by_case` over the trials the cell's candidate failed alone. On a measure that declares no range
+    nothing bounds what they would have read, so a claim in the cell's favour is not made."""
+    failed = [one for one in members if classify_result(one) is ResultOutcome.CANDIDATE_FAIL]
+    return unread_by_case(failed, judged_rows, applying, projected, catalog) if failed else {}
+
+
 def judged_measures(
     records: list[ScoreRecord],
     results_by_cell: dict[CellKey, list[ResultView]],
@@ -1197,4 +1210,5 @@ __all__ = [
     "projected_readings",
     "unanswered_cases",
     "unread_by_case",
+    "failed_by_case",
 ]

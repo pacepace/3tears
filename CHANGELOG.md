@@ -83,6 +83,9 @@ report, an earlier build can no longer list campaigns or read reports there, so 
   the other side failed on a case, where they said it never ran it. No average changes.
   A bar counts them on a case every arm failed every time, too. A model that refused the same 6 of 10 cases in every slot
   of a schedule cleared its bar on the other 4, and the host was told nothing.
+  A measure with no declared range has no ends to count them at, so it now makes no claim in favour of a version that
+  failed: the comparison and the bar read undecided, say how many failed, and ask for a range. A claim against that
+  version stands.
 - A floor on a lower-is-better check gets the status its opposite would: its unread trials were counted from the wrong end.
 - A measure with no declared range says how many trials it was read without, on its comparison, its bar and in a gate.
 - A page whose comparisons the stricter test all leaves undecided opened with "no clear difference on any reading" over a

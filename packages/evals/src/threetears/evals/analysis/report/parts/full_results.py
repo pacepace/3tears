@@ -649,7 +649,7 @@ def _verdict(report_input: ReportInput, contrast: Contrast, look: PageLook) -> T
     is unknown are the reason; the strict test's own verdict where the comparison holds no luck, with why it was not
     tested. Either says how many trials it leaves out, where its measure declares no range."""
     read = contrast_luck(report_input, contrast)
-    left_out = unread_trials_said(0, sum(contrast.unread_left_out or ()))
+    left_out = unread_trials_said(0, sum(contrast.unread_left_out or ()), contrast.failed_left_out or 0)
     if read is None:
         why = arms_shown(contrast.reason, report_input) if contrast.verdict == _UNTESTED and contrast.reason else None
         return _strict_verdict(contrast).model_copy(update={"flag": "; ".join(filter(None, (why, left_out))) or None})

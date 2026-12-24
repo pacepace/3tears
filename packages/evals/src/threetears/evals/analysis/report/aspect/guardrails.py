@@ -20,7 +20,13 @@ from threetears.evals.analysis.report.model import (
     Verdict,
     VerdictReason,
 )
-from threetears.evals.analysis.report.words import BAR_DECISION_WORDS, guardrail_words, reading_heading, reason_words
+from threetears.evals.analysis.report.words import (
+    BAR_DECISION_WORDS,
+    BAR_UNCALLED_WORDS,
+    guardrail_words,
+    reading_heading,
+    reason_words,
+)
 from threetears.evals.analysis.stats import INTERVAL_LEVEL
 from threetears.evals.analysis.style import declared_check_name, humanize, unread_trials_said
 from threetears.evals.kernel.campaign import ReadingKind
@@ -87,11 +93,18 @@ def guardrail_verdicts(
             if check.decision == "held"
             else "beyond_margin"
             if check.decision == "breached"
+            else "failed_left_out"
+            if check.control.n_failed_left_out
             else "no_interval"
             if check.interval is None
             else "interval_straddles"
         )
-        left_out = unread_trials_said(0, check.control.n_unread_left_out + check.contrast.n_unread_left_out)
+        # Where failed trials are why a breach is not called, the check's own reason says how many were left out.
+        left_out = (
+            ""
+            if reason == "failed_left_out"
+            else unread_trials_said(0, check.control.n_unread_left_out + check.contrast.n_unread_left_out)
+        )
         verdicts.append(
             Verdict(
                 kind="guardrail",
@@ -152,11 +165,13 @@ def bar_verdicts(
         reading: ReadingKind = "judged" if bar.measure_id in surface.dimensions else "measure"
         for read in bar.verdicts:
             interval = (read.ci_low, read.ci_high) if read.ci_low is not None and read.ci_high is not None else None
+            uncalled = read.decision == "undecided" and read.n_failed_left_out > 0
+            unread = unread_trials_said(read.n_unread, read.n_unread_left_out, read.n_failed_left_out)
             verdicts.append(
                 Verdict(
                     kind="bar",
                     outcome=read.decision,
-                    reason=reasons[read.decision],
+                    reason="failed_left_out" if uncalled else reasons[read.decision],
                     reading=reading,
                     name=bar.measure_id,
                     heading=reading_heading(
@@ -173,8 +188,8 @@ def bar_verdicts(
                     threshold=bar.threshold,
                     margin=read.margin,
                     margin_source="measure" if read.margin is not None else None,
-                    words=BAR_DECISION_WORDS[read.decision]
-                    + (f" ({said})" if (said := unread_trials_said(read.n_unread, read.n_unread_left_out)) else ""),
+                    words=(BAR_UNCALLED_WORDS if uncalled else BAR_DECISION_WORDS[read.decision])
+                    + (f" ({unread})" if unread else ""),
                 )
             )
     return verdicts

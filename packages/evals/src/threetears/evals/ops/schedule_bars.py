@@ -394,13 +394,17 @@ def _verdict(
         span = f"[{forms.lone(interval[0]).text}, {forms.lone(interval[1]).text}]"
         at = forms.lone(line).text
         cleared = interval_clears(interval, adjudication.threshold, margin=margin, higher_is_better=higher)
-        if cleared is True:
+        failed = 0 if verdict is None else verdict.n_failed_left_out
+        if cleared is True and failed:
+            decision = "undecided"
+            reason = f"its interval {span} lies wholly on the good side of {at} only over the trials that were read"
+        elif cleared is True:
             decision, reason = "cleared", f"its interval {span} lies wholly on the good side of {at}"
         elif cleared is False:
             decision, reason = "missed", f"its interval {span} lies wholly on the bad side of {at}"
         else:
             decision, reason = "undecided", f"its interval {span} straddles {at}"
-        if verdict is not None and (unread := unread_trials_said(verdict.n_unread, verdict.n_unread_left_out)):
+        if verdict is not None and (unread := unread_trials_said(verdict.n_unread, verdict.n_unread_left_out, failed)):
             reason += f" ({unread})"
     return ScheduleBarVerdict(
         behavior=behavior,

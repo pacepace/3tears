@@ -94,6 +94,7 @@ from threetears.evals.analysis.stats import (
     SMALL_N_BAND_FLOOR,
     covering_interval,
     holm_adjust,
+    interval_clears,
     interval_withheld,
     pooled_rate_interval,
 )
@@ -496,7 +497,7 @@ class BarStatus(EvalDocumentModel):
         )
     )
 
-    def reason(self, measure: str, *, unread: tuple[int, int] = (0, 0)) -> str:
+    def reason(self, measure: str, *, unread: tuple[int, int, int] = (0, 0, 0)) -> str:
         """Why, in one plain sentence naming the arm and the measure, the measure called ``measure``: worded when a
         page is rendered, since the readings hold the measure by its key and no name is evidence (owner ruling,
         2026-11-11). A page names it as its aspect's catalog does (:func:`reading_name`), or a goal check by its
@@ -504,10 +505,15 @@ class BarStatus(EvalDocumentModel):
 
         :param measure: What the page calls the bar's measure.
         :param unread: The arm's trials that were not read on it (:func:`bar_unread`): those the interval counts at
-            both ends, and those left out since the measure declares no range.
+            both ends, those left out since the measure declares no range, and how many of the last the arm failed where
+            they keep the bar from being met.
         :return: The sentence.
         """
         why = _BAR_STATES[self.decision][1]
+        if self.decision == "undecided" and self.interval is not None:
+            higher = self.direction == "higher_is_better"
+            if interval_clears(self.interval, self.bar, margin=self.margin, higher_is_better=higher):
+                why = _HELD_OPEN_BY_FAILURES
         if said := unread_trials_said(*unread):
             why = f"{why} ({said})"
         return _bar_reason(self.arm_label, self.status, measure, why)
@@ -1813,6 +1819,10 @@ _BAR_STATES: dict[str, tuple[BarState, str]] = {
 }
 
 
+#: Why a bar is unclear whose interval clears it: the arm failed trials that its measure, with no range, leaves out.
+_HELD_OPEN_BY_FAILURES = "its whole interval is on the good side of the bar, but only over the trials that were read"
+
+
 #: How a bar's reason says where an arm stands.
 _BAR_VERBS: dict[BarState, str] = {"met": "meets", "missed": "misses", "unclear": "is unclear on"}
 
@@ -1872,13 +1882,14 @@ def _bar_statuses(
     return statuses
 
 
-def bar_unread(status: BarStatus, bundle: AnalysisContextBundle) -> tuple[int, int]:
+def bar_unread(status: BarStatus, bundle: AnalysisContextBundle) -> tuple[int, int, int]:
     """The arm's trials that were not read on a bar's measure, over every rig it was read under.
 
     :param status: The arm against the bar.
     :param bundle: The evidence of its aspect.
-    :return: How many its interval counts at both ends, and how many it leaves out, as the measure declares no range
-        (:class:`~threetears.evals.kernel.analysis_measures.BarVerdict`); 0 and 0 where every trial was read.
+    :return: How many its interval counts at both ends; how many it leaves out, as the measure declares no range; and
+        how many of those the arm failed, where they keep the bar from being met
+        (:class:`~threetears.evals.kernel.analysis_measures.BarVerdict`). All 0 where every trial was read.
     """
     verdicts = [
         verdict
@@ -1887,7 +1898,11 @@ def bar_unread(status: BarStatus, bundle: AnalysisContextBundle) -> tuple[int, i
         for verdict in bar.verdicts
         if verdict.variant_key == status.arm
     ]
-    return sum(one.n_unread for one in verdicts), sum(one.n_unread_left_out for one in verdicts)
+    return (
+        sum(one.n_unread for one in verdicts),
+        sum(one.n_unread_left_out for one in verdicts),
+        sum(one.n_failed_left_out for one in verdicts),
+    )
 
 
 def reading_name(bundle: AnalysisContextBundle, measure: str) -> str:
