@@ -57,6 +57,7 @@ from threetears.core.entities.base import BaseEntity
 from threetears.nats import NatsClient, set_default_namespace
 from threetears.nats.forward import ForwardedHandlerError
 from threetears.nats.kv import KvTimings
+from threetears.nats.errors import OpLogError
 from threetears.nats.oplog import OpLog
 
 pytestmark = pytest.mark.integration
@@ -444,6 +445,121 @@ async def test_saved_edits_survive_the_writer_and_the_next_one_commits_them(
     result = await b.commit_intent("stories/one", "edit")
     assert result.sha is not None and result.pushed and origin_head(origin) == result.sha
     assert committed_seq_from(b.git.last_commit()[2]) == 2
+
+
+def _line(text: str) -> bytes:
+    return json.dumps({"path": "stories/one/scene.md", "add": text}).encode()
+
+
+async def _two_pods_with_a_story(
+    tmp_path: Path, origin: Path, connect: Any, opened: Any, *, bare_trailer: bool = False
+) -> tuple[GitRepo, GitRepo, NatsClient]:
+    """pod a (the writer) and pod b on their own clones, ``stories/one/scene.md`` committed; ``bare_trailer``
+    gives that commit ``Op-Seq: 2`` alone, as a commit from before the digest has it."""
+    nats_a, nats_b = await connect("pod-a"), await connect("pod-b")
+    a = await opened(nats_a, work_tree=tmp_path / "a", remote_url=str(origin), clone="own")
+    b = await opened(nats_b, work_tree=tmp_path / "b", remote_url=str(origin), clone="own")
+    assert a.is_writer and not b.is_writer
+    text, message = (b"start\nold\n", "a story\n\nOp-Seq: 2\n") if bare_trailer else (b"start\n", "a story")
+    await a.commit_files({"stories/one/scene.md": text}, message)
+    await b.sync()
+    return a, b, nats_a
+
+
+async def _story_tail(nats: NatsClient, namespace: str) -> tuple[OpLog, OpLogTail[dict[str, str]]]:
+    log = await OpLog.open(client=nats, repo=f"story-one-{namespace}", branch="main")
+    return log, OpLogTail(log, scope="stories/one", decode=json.loads, apply=_append_lines)
+
+
+async def test_an_op_log_made_again_reads_the_trailer_as_stale_and_its_edits_survive_a_takeover(
+    tmp_path: Path, origin: Path, connect: Any, opened: Any, namespace: str
+) -> None:
+    """Flips if a stream deleted and made again (what a memory-only broker's restart or a reset leaves) behind a
+    checked trailer raises, or reads as reaching git: its ops are numbered 1 and 2 again, behind ``Op-Seq: 2``."""
+    a, b, nats_a = await _two_pods_with_a_story(tmp_path, origin, connect, opened)
+    log_a, tail_a = await _story_tail(nats_a, namespace)
+    _, tail_b = await _story_tail(await connect("pod-b-log"), namespace)
+    await a.add_tail(tail_a)
+    await b.add_tail(tail_b)
+    for n, text in enumerate(("first", "second"), 1):
+        await tail_a.save(a, payload=_line(text), op_id=f"op-{n}")
+    await a.commit_intent("stories/one", "edit")
+    entry = a.git.last_commit()
+    assert entry is not None and committed_seq_from(entry[2]) == 2
+
+    await nats_a.jetstream_context().delete_stream(log_a.stream)
+    await OpLog.open(client=nats_a, repo=f"story-one-{namespace}", branch="main")  # made again, empty
+    assert await tail_a.committed_through(a) == 0  # empty behind the trailer: stale, no refusal
+    await tail_a.save(a, payload=_line("x"), op_id="op-x")  # seq 1, short of the trailer
+    assert await tail_a.committed_through(a) == 0
+    await tail_a.save(a, payload=_line("y"), op_id="op-y")  # seq 2: the trailer's number, another op
+    assert await tail_a.committed_through(a) == 0
+    await a.aclose()
+
+    await eventually(lambda: b.is_writer)
+    assert (tmp_path / "b/stories/one/scene.md").read_text() == "start\nfirst\nsecond\nx\ny\n"
+    result = await b.commit_intent("stories/one", "edit")
+    assert result.sha is not None
+    assert b.git.show("HEAD", "stories/one/scene.md") == b"start\nfirst\nsecond\nx\ny\n"
+    assert await tail_b.committed_through(b) == 2
+
+
+async def test_an_op_log_purged_past_the_op_its_trailer_names_is_refused(
+    tmp_path: Path, connect: Any, opened: Any, namespace: str
+) -> None:
+    """Flips if a purge that keeps the stream's numbering (first_seq past the trailer's op) reads as stale or as
+    current: the op the trailer names is gone while its number is not, so what is committed cannot be told."""
+    nats = await connect("pod-a")
+    repo = await opened(nats, work_tree=tmp_path / "a")
+    await repo.commit_files({"stories/one/scene.md": b"start\n"}, "a story")
+    log, one = await _story_tail(nats, namespace)
+    await repo.add_tail(one)
+    await one.save(repo, payload=_line("first"), op_id="op-1")
+    await repo.commit_intent("stories/one", "edit")
+
+    await nats.jetstream_context().purge_stream(log.stream)
+    assert await log.last_seq() == 1  # the numbering is kept
+    with pytest.raises(OpLogError, match="purged or trimmed"):
+        await one.committed_through(repo)
+
+
+async def test_a_replayed_op_carries_the_time_the_stream_stored_it(connect: Any, namespace: str) -> None:
+    """Flips if the time a replayed op carries is not the stream's stored time (it must be the same on every
+    replay, and fall at its append): the tail compares it with a commit's time."""
+    nats = await connect("pod-a")
+    log = await OpLog.open(client=nats, repo=f"stamps-{namespace}", branch="main")
+    before = datetime.now(UTC)
+    await log.append(payload=b"op", op_id="op-1", expected_last_seq=0)
+    after = datetime.now(UTC)
+    await asyncio.sleep(1.1)
+    first = [record async for record in log.replay(from_seq=1)]
+    second = [record async for record in log.replay(from_seq=1)]
+    assert first[0].stored_at is not None and first[0].stored_at == second[0].stored_at
+    assert before - timedelta(seconds=1) <= first[0].stored_at <= after + timedelta(seconds=1)
+
+
+async def test_ops_a_remade_log_stored_after_a_bare_trailers_commit_survive_a_takeover(
+    tmp_path: Path, origin: Path, connect: Any, opened: Any, namespace: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a takeover reads a trailer from before the digest (``Op-Seq: 2`` alone) as reaching a log made
+    again whose ops reached 2: the stream stored them after that commit was made, so they are pending."""
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+    a, b, nats_a = await _two_pods_with_a_story(tmp_path, origin, connect, opened, bare_trailer=True)
+    monkeypatch.delenv("GIT_COMMITTER_DATE")
+    _, tail_a = await _story_tail(nats_a, namespace)
+    _, tail_b = await _story_tail(await connect("pod-b-log"), namespace)
+    await a.add_tail(tail_a)
+    await b.add_tail(tail_b)
+    assert await tail_a.committed_through(a) == 0  # ahead of the empty log: stale by its number
+    for n in range(2):
+        await tail_a.save(a, payload=_line(f"new {n}"), op_id=f"new-{n}")
+    await a.aclose()
+
+    await eventually(lambda: b.is_writer)
+    assert (tmp_path / "b/stories/one/scene.md").read_text() == "start\nold\nnew 0\nnew 1\n"
+    assert await tail_b.committed_through(b) == 0
+    await b.commit_intent("stories/one", "edit")
+    assert b.git.show("HEAD", "stories/one/scene.md") == b"start\nold\nnew 0\nnew 1\n"
 
 
 async def test_a_products_own_operation_runs_on_the_writer_or_here_when_nobody_is(

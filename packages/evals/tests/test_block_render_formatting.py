@@ -31,7 +31,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from packages.evals.tests.analyst_support import KAIRO, TEXT_BUDGET, fixture_inputs, fixture_snapshots
+from packages.evals.tests.analyst_support import KAIRO, TEXT_BUDGET, budget_inputs, fixture_inputs, fixture_snapshots
 from packages.evals.tests.report_doc_support import strict_only
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import CALLER, TOYHOST_SCOPE, OpsFixture, ops_fixture
@@ -44,11 +44,12 @@ from threetears.evals.analysis.analyst.cited import CitedFigure
 from threetears.evals.analysis.analyst.settle import SettleRow, settle_cases
 from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.report.gates import task_costs
-from threetears.evals.kernel.numbers import money_form
+from threetears.evals.kernel.numbers import spell_dollars
 from threetears.evals.analysis.report.figure_keys import arm_settings
 from threetears.evals.analysis.report.parts.look import quantity
 from threetears.evals.analysis.report.parts.charting import contrast_unit_of
-from threetears.evals.analysis.report.parts.words import SETTLE_NO_SIZE
+from threetears.evals.analysis.report.parts.words import SETTLE_NO_SIZE, SETTLE_ON_THE_LINE
+from threetears.evals.analysis.report.projection_words import MOST_NEEDED
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_margins import criterion_place
 from threetears.evals.analysis.style import humanize
@@ -230,7 +231,7 @@ def test_a_settle_bar_chart_says_each_bar_is_the_figure() -> None:
     assert block is not None and any(note.startswith("Each bar is") for note in block.notes), block
 
 
-def test_a_settle_row_on_its_line_says_no_size_settles_it_and_what_would() -> None:
+def test_a_settle_row_on_its_line_says_no_size_settles_it_and_prints_no_tool_call() -> None:
     held = _inputs()["r1"]
     seen = 0
     for arm in held.arms:
@@ -247,28 +248,40 @@ def test_a_settle_row_on_its_line_says_no_size_settles_it_and_what_would() -> No
             for column in _SIZES:
                 if column in block.columns:
                     assert _column(block, column)[at] == SETTLE_NO_SIZE, (arm.id, column)
-            would = rows[at].what_would
-            assert any(note.lower().startswith(would.lower()) for note in block.notes), block.notes
+        assert SETTLE_ON_THE_LINE in block.notes, block.notes
+        assert not [note for note in block.notes if "settle_cases" in note or arm.id in note], (
+            "the call is the analyst's"
+        )
         seen += 1
     assert seen, "the control: r1's pick reads exactly its gate's line in one task"
 
 
+def test_a_settle_table_says_which_rate_a_floor_that_reads_several_is_counted_for() -> None:
+    """In the words the campaign's own table says it, and only under a table that holds such a floor: v3 and v4 leave
+    every rate of one open, v2 breaks it, and a chart of the same rows draws no count."""
+    held = budget_inputs()["s1"]
+    for arm, several in (("v2", False), ("v3", True), ("v4", True)):
+        assert several == any(len(read.to_settle) > 1 for read in held.floors if read.arm == arm)
+        table, bars = (_drawn(held, kind, _query("settle", arms=[arm])) for kind in ("table", "bars"))
+        assert table is not None
+        assert (MOST_NEEDED in table.notes) == several, (arm, table.notes)
+        assert bars is None or MOST_NEEDED not in bars.notes
+
+
 # =============================================================================
-# A matrix prints every cost at one precision
+# A matrix prints every cost by one rule
 # =============================================================================
 
 #: A cost as a matrix's cell prints it, before what it is per.
 _COST = re.compile(r"\$([\d,]+)(?:\.(\d+))? per ")
 
 
-def test_a_gate_matrix_prints_every_cost_at_one_precision_whatever_else_its_cell_says() -> None:
+def test_a_gate_matrix_prints_every_cost_by_the_one_rule_whatever_else_its_cell_says() -> None:
     """r1's matrix: a pick's cell and a failing cell read unlike a passing one, and their costs still read alike."""
     block = _drawn(_inputs()["r1"], "gate_matrix", _query("tasks"))
     assert block is not None
     costs = [found for row in block.rows for cell in row.cells[1:] for found in _COST.findall(cell)]
     assert len(costs) > 1, "the control: r1's matrix prices its cells"
-    # One form for every cost the matrix prints (#993): each task cost to the places money_form gives it, a rate per
-    # 1,000 in whole dollars from $10 and to cents under it (owner ruling, 2026-11-07), whatever else its cell says.
     held = _inputs()["r1"]
     stated = [
         cost
@@ -276,10 +289,9 @@ def test_a_gate_matrix_prints_every_cost_at_one_precision_whatever_else_its_cell
         for cost in (task_costs(held, task.id).get(arm.id) for arm in held.arms)
         if cost is not None
     ]
-    form = money_form(stated, rate=True)
-    spelled = {form.spell(cost).removeprefix("$") for cost in stated}
+    spelled = {spell_dollars(cost).removeprefix("$") for cost in stated}
     assert {f"{whole}.{decimals}" if decimals else whole for whole, decimals in costs} <= spelled, costs
-    assert {len(decimals) for whole, decimals in costs if int(whole.replace(",", "")) >= 10} == {0}, costs
+    assert {len(decimals) for whole, decimals in costs if int(whole.replace(",", "")) < 100} == {2}, costs
     assert any(cell.endswith("(Cheapest passing)") for row in block.rows for cell in row.cells), "the control"
 
 

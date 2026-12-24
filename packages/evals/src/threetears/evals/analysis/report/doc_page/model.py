@@ -13,7 +13,8 @@ are :mod:`~threetears.evals.analysis.report.parts.model`'s models.
 
 **Above the appendix, then the appendix.** The masthead, code's line where the campaign's evidence has moved since the
 document was written (on the page the campaign is served alone), a draft's line or a finished page's open-findings line, the
-page one (headline, how weak the call is where it is weak, lede, flag, the comparison table, its entries, the caveats),
+page one (headline, how weak the call is where it is weak, the strip that says what to do, how sure, what switching
+costs and what would change this, lede, flag, the comparison table, its entries, the caveats),
 the claims with their evidence, explore and next steps are what a reader reads first; the appendix is the record under them: the arms key, every table the input holds, what was left out and why, Method,
 the editor's findings left open, and the made line.
 """
@@ -29,6 +30,7 @@ from threetears.evals.analysis.report.blocks import TableBlock
 from threetears.evals.analysis.report.doc_page.words import (
     CAVEATS_TEMPLATE,
     CONDITION_TEMPLATE,
+    REMARK_SAID,
     DRAFT_OPEN,
     DRAFT_UNCLEARED,
     FINDINGS_OPEN,
@@ -56,6 +58,8 @@ __all__ = [
     "DocNext",
     "DocOmitted",
     "DocPage",
+    "DocRange",
+    "DocStripPart",
     "DocTerm",
     "caveat_parts",
     "caveats_said",
@@ -85,6 +89,11 @@ class DocCaveatLine(EvalDocumentModel):
         description="When it matters, as the clause after `which matters if` (the analyst's, keys written out), or "
         "code's checked line."
     )
+    remark: str = Field(
+        default="",
+        description="What a stored document wrote as its condition that finishes no `if`, said as a sentence of its own "
+        "after the caveat; empty for none.",
+    )
     checked: bool = Field(description="Whether code proved it immaterial, so the text is code's checked line.")
 
 
@@ -100,9 +109,20 @@ class DocConfidence(EvalDocumentModel):
     )
     sure: str = Field(
         default="",
-        description="How sure the call is as a line of its own, where the page has no luck figure to say it; empty "
+        description="How sure the call is, which the strip says where the page has no luck figure to count; empty "
         "otherwise.",
     )
+
+
+class DocRange(EvalDocumentModel):
+    """How big one row's change could be, by the reading its luck takes: what the row draws against no change, and what
+    it prints under it."""
+
+    low: float = Field(description="The low end, in the measure's units, from the arm's side.")
+    high: float = Field(description="The high end.")
+    change: float = Field(description="The change itself, which the range is drawn around.")
+    text: str = Field(description="The two ends as printed: `-10 to +11 pts`.")
+    title: str = Field(description="What the drawing says to a reader who cannot see it: the change, then the range.")
 
 
 class DocCompareRow(EvalDocumentModel):
@@ -115,6 +135,10 @@ class DocCompareRow(EvalDocumentModel):
         description="What its two values are over, where they are not the arms' own figures; empty where they are.",
     )
     control_value: str = Field(description="What the control scored, or why it has no figure.")
+    control_own: str = Field(
+        default="",
+        description="What the control scored over every case it ran, which a table of several arms says once over them.",
+    )
     value: str = Field(description="What the arm scored, or why it has no figure.")
     luck: str = Field(
         description="How often luck alone would give the gap, in words; empty where an arm has no figure."
@@ -123,7 +147,23 @@ class DocCompareRow(EvalDocumentModel):
     strength: Literal["clear", "likely", "chance", "none"] = Field(
         description="The luck's band, which sets how strongly the words are set and nothing else; none with no luck."
     )
-    quiet: bool = Field(default=False, description="Whether luck gives the gap at least as often as not.")
+    way: Literal["better", "worse", "higher", "lower", ""] = Field(
+        default="",
+        description="Which way the gap runs for the arm; empty where nothing was compared, or no luck figure is held.",
+    )
+    within: bool = Field(default=False, description="Whether the change was shown to lie within its declared margin.")
+    change: str = Field(default="", description="The gap as printed, the arm less the control; empty where none is.")
+    range: DocRange | None = Field(
+        default=None, description="How big the change could be; None where that is not held, which `no_range` says."
+    )
+    no_range: str = Field(default="", description="Why the row draws no range, in few words; empty where it does.")
+    amounts: tuple[float, float] | None = Field(
+        default=None,
+        description="For money spent, what the control and the arm spent, which the row draws as two bars; None for any "
+        "other measure, and where either is not held.",
+    )
+    token: str = Field(default="", description="The arm's colour on the page, a kit token.")
+    quiet: bool = Field(default=False, description="Whether luck gives the gap at least half the time.")
     too_few: bool = Field(default=False, description="Whether its cases are too few to say anything either way.")
 
 
@@ -131,10 +171,19 @@ class DocCompareGroup(EvalDocumentModel):
     """Page one's rows on one measure, under its name."""
 
     measure: str = Field(description="The measure's reader name, with the unit its values share.")
+    head: str = Field(
+        description="What heads its columns: for the pass rate, what a pass is and how many tries each rate is over; "
+        "for any other measure, its name and unit."
+    )
+    spend: bool = Field(
+        default=False, description="Whether it is money spent, whose rows draw two amounts rather than a range."
+    )
+    passes: bool = Field(default=False, description="Whether it is the pass rate.")
     rows: list[DocCompareRow] = Field(description="A row per aspect and arm, in the input's order of aspects.")
     quiet: str = Field(
         default="",
-        description="The rows of a long table that show no sign of a difference, in one line; empty for none.",
+        description="The rows a long table leaves out, luck giving each gap at least half the time, in one line; empty "
+        "for none.",
     )
 
 
@@ -144,14 +193,45 @@ class DocCompare(EvalDocumentModel):
     control: str = Field(description="The control's name, over its values.")
     arm: str = Field(description="The compared arm's name, over its values; empty where it compares several.")
     several: bool = Field(description="Whether it compares more than one arm, so each row names its own.")
+    controlled: bool = Field(
+        description="Whether the arm it reads the others against is the control, so a change is what switching brings; "
+        "False for a reference arm, against which every reading is a lead."
+    )
+    token: str = Field(description="The colour of the arm it reads the others against, a kit token.")
     groups: list[DocCompareGroup] = Field(description="The rows by measure, in the document's order of measures.")
     luck: bool = Field(description="Whether any row states a luck figure, which then says how sure each gap is.")
     notes: list[str] = Field(
-        description="The small lines under it, at most three with the document's own: how to read luck; what the arm "
-        "the others are read against is, and what was not read; how far one version run twice read apart, how many "
-        "trials each rate is over and what passes."
+        description="The small lines under it, at most three with the document's own: what its drawn line and its luck "
+        "figure are, with how far one version run twice read apart; what the arm the others are read against is, and "
+        "what was not read; what the arms it leaves out came to."
     )
-    aside: str = Field(description="What those lines had no room for, which Method says; empty for none.")
+    sure: str = Field(
+        description="How sure the call is, counted from its rows' bands, its strong words between `**`; empty where no "
+        "row holds a luck figure."
+    )
+    missed: str = Field(
+        default="",
+        description="How big a real gap may not show on it as likely or clear, first under the table; empty where nothing "
+        "supplies it.",
+    )
+    aside: str = Field(
+        description="What those lines had no room for, and how big a gap the stricter test would usually call, which Method "
+        "says; empty for none."
+    )
+
+
+class DocStripPart(EvalDocumentModel):
+    """One part of the strip under the headline: the question a decider asks, and its answer in a line or two."""
+
+    key: Literal["do", "sure", "cost", "change"] = Field(
+        description="Which question: what to do (or, with no call, what a rerun should settle), how sure, what "
+        "switching costs, what would change this."
+    )
+    title: str = Field(description="The question, in code's words.")
+    text: ModelProse = Field(
+        description="The answer: code's, or the document's entry or caveat that says it, its keys written out; a line "
+        "per arm where it compares several, its strong words between `**`."
+    )
 
 
 class DocTest(EvalDocumentModel):
@@ -290,12 +370,27 @@ class DocPage(EvalDocumentModel):
             "storing, and where nothing moved."
         ),
     )
+    # Left out of the document while empty, so a page of a campaign every declared arm of which ran is the page it was.
+    awaited: str = Field(
+        default="",
+        exclude_if=lambda said: not said,
+        description=(
+            "Code's line naming each arm the campaign declared ahead that no run is on, and saying where runs are on none "
+            "(threetears.evals.analysis.planned_arms.awaited_arms_words), after what moved, before a draft's line: an "
+            "arm that never ran is otherwise nowhere on the page. Set only on a page read for a campaign; empty on one "
+            "built or checked for storing."
+        ),
+    )
     degraded: str = Field(
         default="", description="Code's one note where part of a stored document no longer reads; empty where all does."
     )
     headline: ModelProse
     lede: ModelProse = Field(description="One sentence under the headline; empty for none.")
     flag: ModelProse = Field(description="What a reader must know first; empty for none.")
+    strip: list[DocStripPart] = Field(
+        default_factory=list,
+        description="The four answers under the headline, in one order; a part nothing supplies is not there.",
+    )
     # Both left out while empty, so the page of a document that says none is the page it was.
     tests_title: str = Field(
         default="",
@@ -347,19 +442,21 @@ def caveat_parts(line: DocCaveatLine) -> tuple[str, str]:
 
     :param line: The caveat.
     :return: For an open caveat, its sentence and ``, which matters if ...``, which together read as one sentence with
-        its full stop; for a checked one, its sentence with its full stop, then code's checked line.
+        its full stop, then what it says in place of a condition; for a checked one, its sentence with its full stop,
+        then code's checked line.
     """
     if line.checked:
         return f"{one_line(line.label)}.", f" {one_line(line.text)}"
+    remark = REMARK_SAID.format(remark=one_line(line.remark)) if line.remark else ""
     if not line.text:
-        return f"{one_line(line.label)}.", ""
-    return one_line(line.label), f"{CONDITION_TEMPLATE.format(condition=one_line(line.text))}."
+        return f"{one_line(line.label)}.", remark
+    return one_line(line.label), f"{CONDITION_TEMPLATE.format(condition=one_line(line.text))}.{remark}"
 
 
 #: The words a caveat may open on that are no name, so that after a colon they read in lower case.
 _OPENERS = frozenset(
     "a an another each every few most no nobody none not nothing one only some the these this those two three four five "
-    "six seven eight".split()
+    "six seven eight we".split()
 )
 
 

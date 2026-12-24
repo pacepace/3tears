@@ -129,6 +129,8 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocNext,
     DocOmitted,
     DocPage,
+    DocRange,
+    DocStripPart,
     DocTerm,
 )
 from threetears.evals.analysis.report.parts.model import (
@@ -219,6 +221,8 @@ __all__ = [
     "DocNext",
     "DocOmitted",
     "DocPage",
+    "DocRange",
+    "DocStripPart",
     "DocTerm",
     "PriceLine",
     "RangeBarsChart",

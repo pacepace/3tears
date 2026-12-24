@@ -7,12 +7,14 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import Literal
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
+from threetears.evals.analysis.report.cost_unit import MoneySet
 from threetears.evals.analysis.report.keys.counts import _cell_spellings
 from threetears.evals.analysis.report.keys.figure import Figure
-from threetears.evals.analysis.report.keys.prices import _means_of
 from threetears.evals.analysis.report.keys.reads import (
+    money_set,
     _MARGIN_LEDGER,
     _a_floor_s_change,
     _a_floor_s_rate,
@@ -41,11 +43,9 @@ from threetears.evals.analysis.report.keys.separation import (
     _compare_figure,
     _criterion_wheres,
     _held_where,
-    _rate_of,
     _separated_keys,
     _settle_criterion_figure,
     _settle_hypothetical_figure,
-    _settle_line,
     _settle_pair_figure,
     _settled,
     _sided_level,
@@ -70,19 +70,39 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _refuse,
     _unstated,
 )
-from threetears.evals.analysis.report_input import Aspect, Reading, ReportInput, ScoreboardRow, Stat
-from threetears.evals.analysis.report_margins import aspect_board, aspect_of, criterion_figures, on_aspect
+from threetears.evals.analysis.report_input import (
+    Aspect,
+    FloorRate,
+    FloorRead,
+    PairRead,
+    Reading,
+    ReportInput,
+    ScoreboardRow,
+    Stat,
+)
+from threetears.evals.analysis.report_margins import (
+    aspect_board,
+    aspect_of,
+    criterion_figures,
+    higher_is_better,
+    measures_named,
+    on_aspect,
+    trial_share_scale,
+)
 from threetears.evals.analysis.separation import (
     POWER,
+    EveryCaseAlike,
     NoSpread,
     Spread,
-    cases_to_separate,
     difference_spread,
     level_share,
+    reading_cases_to_settle,
+    reading_detectable_gap,
+    reading_rerun_level,
     stat_spread,
     wrong_side_share,
 )
-from threetears.evals.kernel.metrics import goal_check_of
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, paired_detectable_difference
 
 
 # --- settling a candidate's reading against its aspect's margin, or a floor read on it --------------------------------
@@ -107,38 +127,289 @@ def _margined_arms(report_input: ReportInput, prior: tuple[str, ...]) -> list[st
     return [reading.arm for reading in aspect.readings if _reading_margin(aspect, reading) is not None]
 
 
-def _reading_spread(aspect: Aspect, arm_id: str, path: str) -> Spread:
-    """A candidate's reading on an aspect as a spread on its change, in points: its gain interval at its stated level
-    (:func:`~threetears.evals.analysis.separation.difference_spread`), with the cases each arm ran."""
-    reading = _reading(aspect, arm_id)
-    if reading.gain_interval is None:
-        raise _unstated(
-            path, f"reads {arm_id}'s reading on {aspect.id} by its interval, which the reading does not state"
-        )
+#: How a size read on a paired change is found, said once in its basis.
+_STRICT_SIZES = (
+    "a size is the cases each arm runs, each as often as today, for the strict test that reads the rerun (the bounded "
+    "interval at the level) to call a change as large as today's: half of such reruns at cases_needed, four in five "
+    "at cases_needed_80; a plain paired test would need fewer and would not move the verdict. It is the whole of a "
+    "fresh run read once at today's level, in today's family of readings; cases added to this campaign are a further "
+    "read of it, and their total is at least this. The spread is one "
+    "case's change, modelled from the trials (the repeats' noise plus how far the arms disagree about a case), since "
+    "a few dozen case differences pin a spread poorly. Nothing states how a case's tries fall, so where they differ "
+    "among themselves a size can be more than is needed, never less"
+)
+
+#: How a size is found where nothing pairs the two arms, said once in its basis.
+_APART_SIZES = (
+    "a size is the cases each arm runs, each as often as today, for the strict test as it reads two arms run on "
+    "different cases (each arm's rate bounded on its own cases, and the two bounds clear of one another, at the level) "
+    "to call a change as large as today's: about half of such reruns at cases_needed, four in five at "
+    "cases_needed_80. Nothing states how a case's tries fall, so each case is read as passing or failing outright, "
+    "and where its tries disagree a size is more than is needed, never less"
+)
+
+
+@dataclass(frozen=True)
+class _Change:
+    """A change in a pass rate, in points, and what a rerun of it is sized from: the spread of one case's change where
+    the two arms pair case by case, else the rate the change is from, each arm then read on cases of its own.
+
+    :ivar change: The change: a candidate minus the control, or the first of two arms minus the second.
+    :ivar level: The level a rerun of it is judged at, as a share.
+    :ivar se: Its standard error at today's size, in points; None where no spread is stated.
+    :ivar per_case: The spread of one case's change, in points; None where nothing pairs the arms.
+    :ivar rate: The rate the change is from, in points; None where the arms pair.
+    :ivar run: The cases a run holds for each one the rate is read on: above one for a check only some cases carry.
+    :ivar unsized: Why it has no spread to read a size or a wrong-side share from; empty where it has one.
+    :ivar also: The other changes the same rerun must settle: a floor on every pass rate holds only when each does.
+    """
+
+    change: float
+    level: float
+    se: float | None = None
+    per_case: float | None = None
+    rate: float | None = None
+    run: float = 1.0
+    unsized: str = ""
+    also: tuple[_Change, ...] = ()
+
+    def turned(self) -> _Change:
+        """The change read the other way round, the second arm minus the first: the same two rates, so one size."""
+        return replace(self, change=-self.change, rate=None if self.rate is None else self.rate + self.change)
+
+    def size(self, path: str, line: float, *, sided: Literal[1, 2], power: float) -> float:
+        """The cases each arm runs for the test that reads the rerun to call the change against ``line``
+        (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), refused with why where it has none:
+        the most any of the changes the rerun must settle needs, as a page's own projection counts them.
+        The sizes of one change are at the one level its rerun is judged at, so a one-sided size is the smaller: no
+        page reads a claim on it, and it is kept for a document that cites it."""
+
+        def needed(one: _Change) -> tuple[int, bool]:
+            """The cases one change needs in all, and whether they are only the fewest that could settle it."""
+            try:
+                read_on, least = (
+                    reading_cases_to_settle(
+                        one.per_case, one.change, line, one.level, sided=sided, power=power, rate=one.rate
+                    ),
+                    False,
+                )
+            except EveryCaseAlike as alike:
+                read_on, least = alike.fewest, True
+            return math.ceil(read_on * one.run - 1e-9), least
+
+        def sized() -> int:
+            most, least = max(needed(one) for one in (self, *self.also))
+            if least:
+                raise EveryCaseAlike(most)
+            return most
+
+        return _settled(path, sized)
+
+
+def _planned_looks(aspect: Aspect) -> int | None:
+    """The looks an aspect's design declares; None where it declares none."""
+    return None if aspect.looks is None else aspect.looks.planned
+
+
+def _own_rate(report_input: ReportInput, aspect_id: str, arm_id: str, path: str) -> Spread:
+    """One arm's pass rate on an aspect with its own spread, as a share: its scoreboard's trials passed over usable,
+    read on its distinct cases where it states them."""
+    row = _passing_board(report_input, aspect_id).get(arm_id)
+    if row is None:
+        raise _unstated(path, f"reads {arm_id}'s pass rate on {aspect_id}, which its scoreboard does not state")
     try:
-        return difference_spread(
-            float(reading.change),
-            (float(reading.gain_interval[0]), float(reading.gain_interval[1])),
-            level_share(reading.gain_confidence),
-            tuple(float(count) for count in reading.cases),
+        return stat_spread(
+            float(row.passed or 0) / float(row.usable or 1),
+            n=float(row.usable or 0),
+            rate="share",
+            cases=None if row.cases is None else float(row.cases),
         )
     except NoSpread as none:
-        raise _unstated(path, f"reads {arm_id}'s reading on {aspect.id}, which has no spread: {none}") from none
+        raise _unstated(path, f"reads {arm_id}'s pass rate on {aspect_id}, which has no spread: {none}") from none
+
+
+def _apart(
+    report_input: ReportInput, aspect_id: str, arms: tuple[str, str], path: str, *, change: float | None, level: float
+) -> _Change:
+    """The change between two arms nothing pairs case by case, the first minus the second: ``change`` as a reading
+    states it, else their pass rates' difference; its standard error the two arms' own, combined as if they ran
+    different cases, and its rerun sized from the second's rate."""
+    first, second = (_own_rate(report_input, aspect_id, arm, path) for arm in arms)
+    return _Change(
+        change=100 * (first.mean - second.mean) if change is None else change,
+        level=level,
+        se=100 * math.hypot(first.se, second.se),
+        rate=100 * second.mean,
+    )
+
+
+def _case_by_case(held: Reading | PairRead, level: float) -> _Change:
+    """The change a reading of two arms states case by case, sized from the spread of one case's change it states, over
+    the cases both arms ran (:func:`~threetears.evals.analysis.separation.difference_spread`). One that states no such
+    spread keeps its change and its level, and reads no size."""
+    spread = None if held.precision is None else held.precision.case_spread
+    cases = held.rests_on()
+    try:
+        read = difference_spread(
+            float(held.change),
+            None if spread is None else float(spread),
+            level,
+            () if cases is None else (float(cases),),
+        )
+    except NoSpread as none:
+        return _Change(float(held.change), level, unsized=str(none))
+    return _Change(read.mean, level, se=read.se, per_case=read.per_case)
+
+
+def _reading_change(report_input: ReportInput, aspect: Aspect, reading: Reading, level: float, path: str) -> _Change:
+    """A candidate's change from the control as its reading states it, its rerun judged at ``level``: read case by case,
+    or, where the reading says the two arms share too few cases to pair, each arm on its own cases."""
+    control = _control(report_input)
+    if reading.paired_cases == 0 and control is not None:
+        arms = (reading.arm, control.id)
+        return _apart(report_input, aspect.id, arms, path, change=float(reading.change), level=level)
+    return _case_by_case(reading, level)
+
+
+def _case_cost(report_input: ReportInput, aspect_id: str, arms: Sequence[str], path: str) -> float:
+    """What one more case costs over ``arms`` on an aspect, each run as often as today: each arm's measured spend on
+    its trials there (every role's, the judging with the rest) over the cases it ran."""
+    board = aspect_board(report_input, aspect_id)
+    total = 0.0
+    for arm in arms:
+        row = board.get(arm)
+        if row is None or row.test_cost_usd is None or not row.cases:
+            raise _unstated(
+                path, f"prices a rerun by what {arm}'s trials on {aspect_id} cost over its cases, which are not stated"
+            )
+        pricing = row.pricing
+        if pricing is not None and pricing.calls is not None and (pricing.priced_calls or 0) < pricing.calls:
+            raise _unstated(
+                path,
+                f"prices a rerun by what {arm}'s trials on {aspect_id} cost, and only some of its calls were priced",
+            )
+        total += float(row.test_cost_usd) / float(row.cases)
+    return total
+
+
+def _rerun_cost(report_input: ReportInput, aspect_id: str, arms: Sequence[str], cases: float, path: str) -> Figure:
+    """What a rerun of ``cases`` cases on each of ``arms`` costs, in dollars: a total, as a run's test cost is."""
+    cost = cases * _case_cost(report_input, aspect_id, arms, path)
+    return replace(_number(path, cost, "what the rerun costs", "usd"), total=True)
+
+
+def _cases_today(report_input: ReportInput, aspect_id: str, arms: Sequence[str], path: str) -> Figure:
+    """The cases the change between ``arms`` rests on today, each arm: those both ran, where a reading compares them
+    case by case, else the fewer of the two arms' own."""
+    between = _read_between(report_input, aspect_id, arms[0], arms[1]) if len(arms) == 2 else None
+    rests_on = None if between is None else between.held.rests_on()
+    if rests_on is None:
+        board = aspect_board(report_input, aspect_id)
+        cases = [board[arm].cases for arm in arms if arm in board]
+        if len(cases) != len(arms) or any(count is None for count in cases):
+            raise _unstated(
+                path, f"names the cases each arm ran on {aspect_id} today, which its scoreboard does not state"
+            )
+        rests_on = min(count for count in cases if count is not None)
+    return _number(path, rests_on, "the cases each arm ran today", "count")
+
+
+#: What a margin's or floor's settle reads beside what a line's does: today's cases, and what each size costs.
+_READING_FIELDS = (
+    *_MARGIN_FIELDS,
+    "cases",
+    "cost_needed",
+    "cost_needed_80",
+    "cost_needed_two_sided",
+    "cost_needed_two_sided_80",
+)
+
+
+def _change_arms(report_input: ReportInput, arm_id: str) -> tuple[str, ...]:
+    """The arms a candidate's change from the control runs: the control and the candidate."""
+    control = _control(report_input)
+    return (arm_id,) if control is None else (control.id, arm_id)
+
+
+#: Why a size is refused where only trials that were not read hold a change open.
+_RECORD_THE_CHECKS = (
+    "names what a rerun needs, and more cases would not settle it: only the trials not read on every check hold it "
+    "open. Record the checks, or fix what made those trials fail, then run again"
+)
+
+
+def _settle_change(
+    report_input: ReportInput,
+    path: str,
+    aspect_id: str,
+    arms: Sequence[str],
+    read: _Change,
+    line: float,
+    field: str,
+    *,
+    two_sided: bool = False,
+    unread: bool = False,
+) -> Figure:
+    """What settling a change in pass rate against ``line`` reads at ``field``, in points: the change, its distance
+    from the line, the level a rerun of it is judged at, how often a fresh run of today's size lands on the line's
+    other side, and each size for the test that reads the rerun, with the trials it takes at today's repeats and what
+    it costs. ``two_sided``: two arms apart, whose every size is for the two-sided interval. ``unread``: only trials that
+    were not read on every check hold it open, so no size settles it and each is refused saying so."""
+    if field in ("change", "difference"):
+        return _number(path, read.change, "the change in pass rate", "points", change=True)
+    if field == "distance":
+        return _number(path, read.change - line, "the figure's distance from the line", "points", change=True)
+    if field == "level":
+        return _sided_level(path, read.level, 2 if two_sided else 1)
+    if unread:
+        raise _unstated(path, _RECORD_THE_CHECKS)
+    if read.unsized:
+        raise _unstated(path, f"reads a change with no spread: {read.unsized}")
+    if field == "wrong_side":
+        share = _settled(path, lambda: wrong_side_share(read.change - line, read.se or 0.0))
+        return _number(path, share, "how often a fresh run of today's size lands on the line's other side", "share")
+    power = POWER if field.endswith("_80") else 0.5
+    cases = read.size(path, line, sided=2 if two_sided or "two_sided" in field else 1, power=power)
+    if field.startswith("cost_"):
+        return _rerun_cost(report_input, aspect_id, arms, cases, path)
+    if field.startswith("trials_"):
+        board = aspect_board(report_input, aspect_id)
+        repeats = _board_repeats([board[arm] for arm in arms]) if all(arm in board for arm in arms) else None
+        if repeats is None:
+            raise _unstated(
+                path,
+                "names the trials a size takes, and the two arms' scoreboards state no cases, or ran them a different "
+                "number of times",
+            )
+        return _number(path, math.ceil(cases * repeats - 1e-9), "the trials the cases take", "count")
+    return _number(path, cases, "the cases each arm needs", "count")
 
 
 def _settle_margin_figure(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
     aspect_id, arm_id, field = values
     aspect = aspect_of(report_input, aspect_id)
-    margin = _reading_margin(aspect, _reading(aspect, arm_id))
+    reading = _reading(aspect, arm_id)
+    margin = _reading_margin(aspect, reading)
     if margin is None:
         raise _unstated(path, f"reads {arm_id}'s reading on {aspect_id} against its margin, and none is declared")
     if field == "line":
         # A declared line prints as declared, never at a measure's changes' precision, so it is not marked a change.
         return _number(path, -margin, "the margin's line: the drop the reading may show", "points")
-    spread = _reading_spread(aspect, arm_id, path)
-    if field == "change":
-        return _number(path, spread.mean, "the reading's change from the control", "points", change=True)
-    return _settle_line(report_input, path, spread, "", -margin, True, field, in_points=True)
+    arms = _change_arms(report_input, arm_id)
+    if field == "cases":
+        return _cases_today(report_input, aspect_id, arms, path)
+    stated = level_share(reading.gain_confidence)
+    if reading.gain_interval is None or stated is None:
+        raise _unstated(
+            path, f"reads {arm_id}'s reading on {aspect_id} by its interval, which the reading does not state"
+        )
+    level = reading_rerun_level(
+        stated, change=float(reading.change), line=-margin, planned_looks=_planned_looks(aspect)
+    )
+    read = _reading_change(report_input, aspect, reading, level, path)
+    return _settle_change(
+        report_input, path, aspect_id, arms, read, -margin, field, unread="margin" in reading.open_on_unread
+    )
 
 
 def _floored_aspects(report_input: ReportInput, _: tuple[str, ...] = ()) -> list[str]:
@@ -163,7 +434,7 @@ def _floored_arms(report_input: ReportInput, prior: tuple[str, ...]) -> list[str
 
 def _floor_measure(report_input: ReportInput, rate: str, path: str) -> str:
     """The one measure a floor's rate names: the measure of that key, else the check measure minted for it."""
-    named = [key for key in report_input.measures if key == rate or goal_check_of(key) == rate]
+    named = measures_named(report_input, rate)
     if len(named) != 1:
         found = "no measure" if not named else f"{len(named)} measures"
         raise _unstated(path, f"reads the floor's rate {rate!r}, which names {found} the input holds")
@@ -187,47 +458,72 @@ def _aspect_spread(report_input: ReportInput, key: str, aspect_id: str, arm_id: 
             sem=None if stat.sem is None else float(stat.sem),
             n=None if count is None else float(count),
             stated_level=_stated_level(report_input, key),
-            rate=_rate_of(report_input, key),
+            rate=trial_share_scale(report_input, key),
             cases=None if distinct is None else float(distinct),
         )
     except NoSpread as none:
         raise _unstated(path, f"reads {arm_id}'s spread on {key!r} on {aspect_id}: {none}") from none
 
 
-def _floor_spread(report_input: ReportInput, aspect_id: str, floor: str, arm_id: str, path: str) -> Spread:
-    """A floor's drop on a candidate as a spread, in points: the aspect's reading where the floor speaks for its pass
-    rate, else the candidate's rate on the floor's own measure minus the control's, their spreads combined as
-    independent."""
-    read = next(
-        held for held in report_input.floors if (held.aspect, held.floor, held.arm) == (aspect_id, floor, arm_id)
-    )
-    if read.reading is None:
-        aspect = next((held for held in report_input.aspects if held.id == aspect_id), None)
-        if aspect is None or arm_id not in _reading_arms(aspect):
-            raise _unstated(path, f"reads the pass rate's drop on {aspect_id}, which holds no reading of {arm_id}")
-        return _reading_spread(aspect, arm_id, path)
+def _floor_change(report_input: ReportInput, read: FloorRead, line: float, path: str) -> _Change:
+    """A floor's change on a candidate and what its rerun is sized from: the change in the rate that decided it, with
+    every other rate the floor states a rerun must settle (``FloorRead.to_settle``), each from the spread of one case's
+    change it states. A floor that states none is on the pass rate alone, which the aspect's reading states; or its
+    input was built before a floor stated them, and the deciding rate is read on each arm's own figure there.
+
+    A floor is read at the nominal level whichever side of its line the change is on, with no correction over aspects,
+    and inside it at the tighter one a plan of looks reads, so its rerun is judged at that and never at the family
+    level the aspect's reading states."""
+    aspect = next((held for held in report_input.aspects if held.id == read.aspect), None)
+
+    def level(change: float) -> float:
+        looks = None if aspect is None else _planned_looks(aspect)
+        return reading_rerun_level(None, change=change, line=line, planned_looks=looks)
+
+    if read.reading is None and not read.to_settle:
+        if aspect is None or read.arm not in _reading_arms(aspect):
+            raise _unstated(path, f"reads the pass rate's drop on {read.aspect}, which holds no reading of {read.arm}")
+        reading = _reading(aspect, read.arm)
+        return _reading_change(report_input, aspect, reading, level(float(reading.change)), path)
     control = _control(report_input)
     if control is None:
         raise _unstated(path, "reads a drop from the control, and the input names no control")
-    key = _floor_measure(report_input, read.reading, path)
-    mine = _aspect_spread(report_input, key, aspect_id, arm_id, path)
-    theirs = _aspect_spread(report_input, key, aspect_id, control.id, path)
-    factor = 100.0 if _scale_of(report_input, key)[0] == "share" else 1.0
-    per_case = (
-        None
-        if mine.per_case is None or theirs.per_case is None
-        else factor * math.hypot(mine.per_case, theirs.per_case)
-    )
-    count = None if mine.n is None or theirs.n is None else min(mine.n, theirs.n)
-    return Spread(
-        factor * (mine.mean - theirs.mean),
-        factor * math.hypot(mine.se, theirs.se),
-        count,
-        per_case,
-        mine.level,
-        mine.basis,
-        mine.cases if mine.cases == theirs.cases else None,
-    )
+    arms = (read.arm, control.id)
+    today = _cases_today(report_input, read.aspect, (control.id, read.arm), path).value
+    ran = float(today) if isinstance(today, int | float) else 0.0
+
+    def sized_from(rate: FloorRate) -> _Change:
+        change, run = float(rate.change), max(1.0, ran / rate.cases) if rate.cases else 1.0
+        if rate.case_spread is not None and rate.cases:
+            spread = float(rate.case_spread)
+            return _Change(change, level(change), se=spread / math.sqrt(rate.cases), per_case=spread, run=run)
+        if rate.reading is None:
+            return _apart(report_input, read.aspect, arms, path, change=change, level=level(change))
+        return replace(own_figures(rate.reading), change=change, level=level(change), run=run)
+
+    def own_figures(reading: str) -> _Change:
+        """The change in one rate read on each arm's own figure on it, as if the two ran different cases."""
+        key = _floor_measure(report_input, reading, path)
+        mine, theirs = (_aspect_spread(report_input, key, read.aspect, arm, path) for arm in arms)
+        factor = 100.0 if _scale_of(report_input, key)[0] == "share" else 1.0
+        change, rate = factor * (mine.mean - theirs.mean), factor * theirs.mean
+        if higher_is_better(report_input, key) is False:
+            change, rate = -change, 100.0 - rate
+        counts = [spread.n if spread.cases is None else spread.cases for spread in (mine, theirs)]
+        cases = min((count for count in counts if count), default=ran)
+        return _Change(
+            change,
+            level(change),
+            se=factor * math.hypot(mine.se, theirs.se),
+            rate=rate,
+            run=max(1.0, ran / cases) if cases else 1.0,
+        )
+
+    if not read.to_settle:
+        assert read.reading is not None, "a floor on the pass rate alone was read above"
+        return own_figures(read.reading)
+    first, *others = (sized_from(rate) for rate in read.to_settle)
+    return replace(first, also=tuple(others))
 
 
 def _settle_floor_figure(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
@@ -239,30 +535,43 @@ def _settle_floor_figure(report_input: ReportInput, values: tuple[str, ...], pat
         raise _unstated(
             path, f"reads {arm_id}'s read of floor {floor} against its margin, which the read does not state"
         )
+    line = -float(read.margin)
     if field == "line":
         # A declared line prints as declared, never at a measure's changes' precision, so it is not marked a change.
-        return _number(path, -float(read.margin), "the floor's line: the drop it allows", "points")
-    spread = _floor_spread(report_input, aspect_id, floor, arm_id, path)
-    if field == "change":
-        return _number(
-            path, spread.mean, "the candidate's change from the control on the floor's rate", "points", change=True
-        )
-    return _settle_line(report_input, path, spread, "", -float(read.margin), True, field, in_points=True)
+        return _number(path, line, "the floor's line: the drop it allows", "points")
+    arms = _change_arms(report_input, arm_id)
+    if field == "cases":
+        return _cases_today(report_input, aspect_id, arms, path)
+    return _settle_change(
+        report_input,
+        path,
+        aspect_id,
+        arms,
+        _floor_change(report_input, read, line, path),
+        line,
+        field,
+        unread=read.open_on_unread,
+    )
 
 
 # --- settling two arms apart on an aspect's pass rate: trials passed over usable, on its scoreboard -------------------
 
-#: What settling two arms apart on an aspect's pass rate reads: each arm's rate, their difference, the sizes and trials
-#: (as two arms apart on a measure), how often a fresh run reads the other arm ahead, the level, the trials each case ran
-#: today, and what the spread was read from (its count basis).
+#: What settling two arms apart on an aspect's pass rate reads: each arm's rate, their difference, the cases each ran
+#: today, the sizes and trials (as two arms apart on a measure) and what each size costs, how often a fresh run reads
+#: the other arm ahead, the level, the trials each case ran today, and what the spread was read from (its count basis).
 _PASSED_FIELDS = (
     "first",
     "second",
     "difference",
+    "cases",
     "cases_needed",
     "cases_needed_80",
     "trials_needed",
     "trials_needed_80",
+    "cost_needed",
+    "cost_needed_80",
+    "detectable_gap",
+    "detectable_gap_strict",
     "wrong_side",
     "level",
     "repeats",
@@ -291,19 +600,6 @@ def _passed_others(report_input: ReportInput, prior: tuple[str, ...]) -> list[st
     return [arm for arm in _passing_board(report_input, prior[-2]) if arm != prior[-1]]
 
 
-@dataclass(frozen=True)
-class _PassedApart:
-    """Two arms apart on an aspect's pass rate, in points: the difference, its spread, the level, today's repeats where
-    both arms ran each case alike, and what the spread was read from."""
-
-    difference: float
-    se: float
-    per_case: float | None
-    level: float
-    repeats: float | None
-    basis: str
-
-
 def _board_repeats(rows: Sequence[ScoreboardRow]) -> float | None:
     """The trials each case ran today, where every arm states its cases and ran each as often; None otherwise."""
     repeats = {
@@ -314,27 +610,68 @@ def _board_repeats(rows: Sequence[ScoreboardRow]) -> float | None:
     return repeats.pop() if len(repeats) == 1 and all(row.cases for row in rows) else None
 
 
-def _passed_reading(
-    report_input: ReportInput, aspect_id: str, arm_id: str, other: str
-) -> tuple[Reading, tuple[float, float], float] | None:
-    """The reading that pairs the two arms on the aspect, its interval, and the sign that makes it the first minus the
-    second: one of them is the control, and the other's reading states an interval at a level; None otherwise."""
-    control = _control(report_input)
-    if control is None or control.id not in (arm_id, other):
-        return None
-    candidate = other if arm_id == control.id else arm_id
+@dataclass(frozen=True)
+class _Between:
+    """The reading that compares two arms on an aspect's pass rate: a candidate's against the control, or, with no
+    control, the pair reading of the two.
+
+    :ivar held: The reading.
+    :ivar arms: The two arms, its change the first minus the second.
+    :ivar level: The level its interval states, as a share.
+    :ivar said: What it is, in words: whose reading, or which pair's.
+    """
+
+    held: Reading | PairRead
+    arms: tuple[str, str]
+    level: float
+    said: str
+
+
+def _read_between(report_input: ReportInput, aspect_id: str, arm_id: str, other: str) -> _Between | None:
+    """The reading that compares the two arms on the aspect: where one of them is the control, the other's reading
+    against it; with neither the control, the aspect's pair reading of the two (a campaign with no control states one
+    per two arms), each stating an interval at a level. None where nothing reads one against the other: two candidates
+    beside a control, or a reading that states no interval."""
     aspect = aspect_of(report_input, aspect_id)
-    held = [
-        reading
-        for reading in aspect.readings
-        if reading.arm == candidate
-        and reading.gain_interval is not None
-        and level_share(reading.gain_confidence) is not None
-    ]
-    if len(held) != 1 or held[0].gain_interval is None:
-        return None
-    low, high = held[0].gain_interval
-    return held[0], (float(low), float(high)), 1.0 if candidate == arm_id else -1.0
+    control = _control(report_input)
+    if control is not None and control.id in (arm_id, other):
+        candidate = other if arm_id == control.id else arm_id
+        read = [
+            _Between(
+                reading, (candidate, control.id), level, f"{candidate}'s reading on {aspect_id} against the control"
+            )
+            for reading in aspect.readings
+            if reading.arm == candidate
+            and reading.gain_interval is not None
+            and (level := level_share(reading.gain_confidence)) is not None
+        ]
+    else:
+        read = [
+            _Between(pair, pair.arms, level, f"the pair reading of {pair.arms[0]} and {pair.arms[1]} on {aspect_id}")
+            for pair in aspect.pairs
+            if set(pair.arms) == {arm_id, other}
+            and pair.interval is not None
+            and (level := level_share(pair.confidence)) is not None
+        ]
+    return read[0] if len(read) == 1 else None
+
+
+def _unpaired_because(report_input: ReportInput, arm_id: str, other: str) -> str:
+    """Why nothing pairs two arms case by case, in words: with a control named and neither arm the control, the
+    campaign reads each candidate against the control and makes no reading between two candidates, whatever cases they
+    share; otherwise their reading of one against the other states no spread of case differences."""
+    control = _control(report_input)
+    if control is not None and control.id not in (arm_id, other):
+        return (
+            "a campaign with a control reads each candidate against the control and makes no reading between two "
+            "candidates, so this counts them as if they ran different cases, though they may share every case: a "
+            "paired comparison of the two usually needs fewer"
+        )
+    return (
+        "no reading of one against the other states the spread of their case differences: they share too few cases "
+        "to pair, or the input was built before a reading carried one; two arms run on the same cases usually need "
+        "fewer"
+    )
 
 
 #: Why an arm's spread read on its trials may be too narrow.
@@ -350,78 +687,59 @@ _PAIRED_ESTIMATES = (
 )
 
 
-def _passed_apart(report_input: ReportInput, aspect_id: str, arm_id: str, other: str, path: str) -> _PassedApart:
-    """Two arms apart on an aspect's pass rate (its scoreboard's trials passed over usable), in points: paired where the
-    aspect's reading of a candidate against the control states its interval (its own change, interval and level, the
-    cases each arm ran), else each arm's binomial spread from its own count, read on its distinct cases where its
-    scoreboard states them, combined as independent."""
-    board = _passing_board(report_input, aspect_id)
-    rows = (board[arm_id], board[other])
-    repeats = _board_repeats(rows)
-    paired = _passed_reading(report_input, aspect_id, arm_id, other)
-    if paired is not None:
-        reading, interval, sign = paired
-        try:
-            spread = difference_spread(
-                float(reading.change),
-                interval,
-                level_share(reading.gain_confidence),
-                tuple(float(count) for count in reading.cases),
+def _passed_apart(report_input: ReportInput, aspect_id: str, arm_id: str, other: str, path: str) -> tuple[_Change, str]:
+    """Two arms apart on an aspect's pass rate, the first minus the second, and what the row is read from, in words:
+    paired where a reading compares them case by case (:func:`_read_between`: a candidate's against the control, or
+    with no control the two arms' pair reading), sized from the spread of the case differences by the one rule either
+    way, so the same two arms over the same cases read one size with a control or without; else each arm's binomial
+    spread from its own count, read on its distinct cases where its scoreboard states them, combined and sized as two
+    arms that ran different cases."""
+    between = _read_between(report_input, aspect_id, arm_id, other)
+    level = reading_rerun_level(None if between is None else between.level, change=0.0, line=None)
+    # A candidate's reading says itself that its arms share too few cases to pair; one that states no spread and does
+    # not say so was built before a reading carried one, and is refused its sizes.
+    if between is not None and between.held.paired_cases != 0:
+        spread = None if between.held.precision is None else between.held.precision.case_spread
+        if spread is not None or isinstance(between.held, Reading):
+            read = _case_by_case(between.held, level)
+            sizes = (
+                f"no size is read, since {read.unsized}"
+                if read.unsized
+                else f"over the cases both arms ran; {_STRICT_SIZES}"
             )
-        except NoSpread as none:
-            raise _unstated(
-                path, f"reads {reading.arm}'s reading on {aspect_id}, which has no spread: {none}"
-            ) from none
-        return _PassedApart(
-            difference=sign * spread.mean,
-            se=spread.se,
-            per_case=spread.per_case,
-            level=spread.level,
-            repeats=repeats,
-            basis=(
-                f"paired: {reading.arm}'s reading on {aspect_id} against the control, its own change and interval at "
-                "its stated level, over the cases each arm ran (the reading's cases); a size counts cases each arm "
-                f"runs, each run as often as today. {_PAIRED_ESTIMATES}"
-            ),
-        )
-    spreads = []
-    for arm, row in zip((arm_id, other), rows, strict=True):
-        try:
-            spreads.append(
-                stat_spread(
-                    float(row.passed or 0) / float(row.usable or 1),
-                    n=float(row.usable or 0),
-                    rate="share",
-                    cases=None if row.cases is None else float(row.cases),
-                )
-            )
-        except NoSpread as none:
-            raise _unstated(path, f"reads {arm}'s pass rate on {aspect_id}, which has no spread: {none}") from none
-    first, second = spreads
-    per_case = (
-        None if first.per_case is None or second.per_case is None else 100 * math.hypot(first.per_case, second.per_case)
+            basis = f"paired: {between.said}, its own change at its interval's level, {sizes}. {_PAIRED_ESTIMATES}"
+            return read if between.arms == (arm_id, other) else read.turned(), basis
+    arms = (arm_id, other) if between is None else between.arms
+    stated = None if between is None else float(between.held.change)
+    apart = _apart(report_input, aspect_id, arms, path, change=stated, level=level)
+    whose = (
+        ""
+        if between is None
+        else f"; the difference and its level are {between.said}'s own, the mean of per-case shares, so it need not "
+        "equal first minus second"
     )
-    on_cases = [spread.cases is not None for spread in spreads]
+    basis = (
+        f"independent: each arm's trials passed over usable on {aspect_id}'s scoreboard, a pass/fail rate's "
+        f"binomial spread {_counted_on(report_input, aspect_id, arm_id, other)}; combined as if the arms ran different "
+        f"cases, since nothing here pairs them case by case ({_unpaired_because(report_input, arm_id, other)}){whose}; "
+        f"{_APART_SIZES}"
+    )
+    return apart if arms == (arm_id, other) else apart.turned(), basis
+
+
+def _counted_on(report_input: ReportInput, aspect_id: str, arm_id: str, other: str) -> str:
+    """What each arm's own spread is read on, in words: its distinct cases, or its trials where its scoreboard states no
+    cases."""
+    board = _passing_board(report_input, aspect_id)
+    on_cases = [board[arm].cases is not None for arm in (arm_id, other)]
     if all(on_cases):
-        counted = f"read on its distinct cases, each counted once: {_REPEATS_BOUND}"
-    elif not any(on_cases):
-        counted = f"read on its usable trials as if each were independent, {_TRIALS_NARROWER}"
-    else:
-        cased, trialled = (arm_id, other) if on_cases[0] else (other, arm_id)
-        counted = (
-            f"read for {cased} on its distinct cases, each counted once ({_REPEATS_BOUND}), and for {trialled}, whose "
-            f"scoreboard states no cases, on its usable trials as if each were independent, {_TRIALS_NARROWER}"
-        )
-    return _PassedApart(
-        difference=100 * (first.mean - second.mean),
-        se=100 * math.hypot(first.se, second.se),
-        per_case=per_case,
-        level=first.level,
-        repeats=repeats,
-        basis=(
-            f"independent: each arm's trials passed over usable on {aspect_id}'s scoreboard, a pass/fail rate's "
-            f"binomial spread {counted}; combined as if the arms ran different cases"
-        ),
+        return f"read on its distinct cases, each counted once: {_REPEATS_BOUND}"
+    if not any(on_cases):
+        return f"read on its usable trials as if each were independent, {_TRIALS_NARROWER}"
+    cased, trialled = (arm_id, other) if on_cases[0] else (other, arm_id)
+    return (
+        f"read for {cased} on its distinct cases, each counted once ({_REPEATS_BOUND}), and for {trialled}, whose "
+        f"scoreboard states no cases, on its usable trials as if each were independent, {_TRIALS_NARROWER}"
     )
 
 
@@ -434,32 +752,55 @@ def _settle_passed_figure(report_input: ReportInput, values: tuple[str, ...], pa
         row = board[arm_id if field == "first" else other]
         rate = float(row.passed or 0) / float(row.usable or 1)
         return _number(path, rate, "the arm's pass rate on the aspect: trials passed over usable", "share")
-    apart = _passed_apart(report_input, aspect_id, arm_id, other, path)
-    if field == "difference":
-        return _number(path, apart.difference, "the two arms' difference in pass rate", "points", change=True)
+    if field == "cases":
+        return _cases_today(report_input, aspect_id, (arm_id, other), path)
+    apart, basis = _passed_apart(report_input, aspect_id, arm_id, other, path)
     if field == "basis":
-        return Figure(path=path, kind="text", value=apart.basis)
-    if field == "level":
-        return _sided_level(path, apart.level, 2)
+        return Figure(path=path, kind="text", value=basis)
     if field == "repeats":
-        return _number(path, apart.repeats, "the trials each case ran today, where both arms ran each alike", "plain")
-    if field == "wrong_side":
-        share = _settled(path, lambda: wrong_side_share(apart.difference, apart.se))
-        return _number(path, share, "how often a fresh run of today's size reads the other arm ahead", "share")
+        repeats = _board_repeats((board[arm_id], board[other]))
+        return _number(path, repeats, "the trials each case ran today, where both arms ran each alike", "plain")
+    if field.startswith("detectable_gap"):
+        return _detectable_gap(report_input, aspect_id, (arm_id, other), apart, field, path)
+    between = _read_between(report_input, aspect_id, arm_id, other)
+    unread = between is not None and (
+        between.held.open_on_unread if isinstance(between.held, PairRead) else "zero" in between.held.open_on_unread
+    )
+    return _settle_change(
+        report_input, path, aspect_id, (arm_id, other), apart, 0.0, field, two_sided=True, unread=unread
+    )
+
+
+def _detectable_gap(
+    report_input: ReportInput, aspect_id: str, arms: Sequence[str], apart: _Change, field: str, path: str
+) -> Figure:
+    """The smallest true gap in pass rate a run of today's size usually shows, in points, on a paired row: by a plain
+    paired test at 95%, four times in five (:func:`~threetears.evals.analysis.stats.paired_detectable_difference`),
+    or (``detectable_gap_strict``) by the strict test that decides the reading, at the reading's level
+    (:func:`~threetears.evals.analysis.separation.reading_detectable_gap`). Smaller gaps could be missed."""
+    if apart.unsized:
+        raise _unstated(path, f"reads a change with no spread: {apart.unsized}")
+    if apart.per_case is None:
+        raise _unstated(
+            path,
+            "names the gap a run of today's size could show, which is read on two arms paired case by case (a "
+            "candidate's paired reading against the control, or a pair reading): these two arms hold none",
+        )
+    today = _cases_today(report_input, aspect_id, arms, path).value
+    cases = int(today) if isinstance(today, int | float) else 0
     per_case = apart.per_case
-    if per_case is None:
-        raise _unstated(path, "names the cases a design needs, which needs the count each arm's rate rests on")
-    power = POWER if field.endswith("_80") else 0.5
-    cases = _settled(path, lambda: cases_to_separate(per_case, apart.difference, apart.level, sided=2, power=power))
-    if field.startswith("trials_"):
-        if apart.repeats is None:
-            raise _unstated(
-                path,
-                "names the trials a size takes, and the two arms' scoreboards state no cases, or ran them a different "
-                "number of times",
-            )
-        return _number(path, math.ceil(cases * apart.repeats - 1e-9), "the trials the cases take", "count")
-    return _number(path, cases, "the cases each arm needs", "count")
+    if cases < 2 or per_case <= 0:
+        raise _unstated(path, "names the gap a run of today's size could show, which needs two cases and a spread")
+    if field == "detectable_gap":
+        gap = paired_detectable_difference(cases, per_case, alpha=1.0 - INTERVAL_LEVEL, power=POWER)
+        what = "the smallest gap a plain paired test at 95% finds four times in five at today's size"
+        return _number(path, min(gap, 100.0), what, "points")
+    strict = reading_detectable_gap(per_case, cases, apart.level, power=POWER)
+    if strict is None:
+        raise _unstated(
+            path, f"names the gap the strict test could call on {cases} cases, and it can call none on so few"
+        )
+    return _number(path, strict, "the smallest gap the strict test calls four times in five at today's size", "points")
 
 
 def passed_aspects(report_input: ReportInput, arms: Sequence[str]) -> list[str]:
@@ -554,7 +895,7 @@ def _family_of(
     derived_statistics: tuple[str, ...] = (),
     example: str = "",
     derived_note: str = "",
-    compares: Callable[[ReportInput, tuple[str, ...]], Iterable[float] | None] | None = None,
+    scaled_with: Callable[[ReportInput, tuple[str, ...]], MoneySet | None] | None = None,
     ledger_as: _LedgerAs = _a_percentile_is_a_level,
     rate: _RateOf | None = None,
 ) -> _Family:
@@ -566,7 +907,7 @@ def _family_of(
         derived_statistics=derived_statistics,
         example=example,
         derived_note=derived_note,
-        compares=compares,
+        scaled_with=scaled_with,
         ledger_as=ledger_as,
         rate=rate,
     )
@@ -574,7 +915,8 @@ def _family_of(
 
 #: What the grammar says of a separation figure, in place of "descriptive, no interval".
 _SEPARATION_NOTE = (
-    "Derived: computed here from the figures' stated spreads (normal approximation), never a test the pipeline ran."
+    "Derived: computed here from the figures' stated spreads, never a test the pipeline ran: a normal approximation, "
+    "except where its line says otherwise."
 )
 
 #: The separation families (an arm's spread, two arms' difference, the cases that would settle a reading), read by
@@ -616,7 +958,7 @@ _SEPARATION_FAMILIES: tuple[_Family, ...] = (
         resolve=_compare_figure,
         derived=True,
         derived_note=_SEPARATION_NOTE,
-        compares=lambda ri, values: _means_of(ri, values[2]),
+        scaled_with=lambda ri, values: money_set(ri, values[2]),
         example="compare.fast.v2.base.tone.kept.overall.interval|pts",
     ),
     _family_of(
@@ -649,7 +991,8 @@ _SEPARATION_FAMILIES: tuple[_Family, ...] = (
         "(negative where today's figure misses); the cases a design needs for a one-sided bound centred on today's "
         "figure to sit wholly on today's side of the line, clearing it where the figure passes and confirming the "
         "miss where it misses (`cases_needed`: half such designs; `cases_needed_80`: four in five), and the same for "
-        "the two-sided interval a page prints (`cases_needed_two_sided`, `cases_needed_two_sided_80`), each in cases "
+        "the two-sided interval a page prints (`cases_needed_two_sided`, `cases_needed_two_sided_80`); a pass/fail "
+        "rate is sized for its own interval (Wilson's), which is lopsided near all or none; each in cases "
         "where the figure states its cases (each run as often as today), else in what its count counts "
         "(`spread.<arm>.<measure>.<where>.counts`), and each with the trials it takes at today's repeats "
         "(`trials_needed`, `trials_needed_80`, `trials_needed_two_sided`, `trials_needed_two_sided_80`); on a "
@@ -683,10 +1026,21 @@ _SEPARATION_FAMILIES: tuple[_Family, ...] = (
         _Word("margin"),
         _Ids("<aspect>", _margined_aspects),
         _Ids("<candidate>", _margined_arms),
-        _Statistic(_MARGIN_FIELDS, "<field>"),
+        _Statistic(_READING_FIELDS, "<field>"),
         what="a candidate's reading on an aspect against the aspect's margin: `line` minus the margin, `change` the "
-        "reading's change from the control (in points), then what a criterion's settle reads, the spread read off "
-        "the reading's own interval at its stated level, each arm running the size in cases",
+        "reading's change from the control (in points), then what a criterion's settle reads, each arm running the "
+        "size in cases. The sizes are for the strict test that reads the rerun (the bounded interval at the level), "
+        "from the spread of one case's change the reading states, never its interval's width: a plain test would "
+        "need fewer and would not move the verdict; where the two arms share too few cases to pair, the test bounds "
+        "each arm on its own cases and the size is for that, which is larger. Every size is at the one level the "
+        "rerun is judged at, which "
+        "`level` states: inside the margin the nominal 95%, uncorrected and tighter under a plan of looks (the "
+        "claim is no worse than the margin); past it, the level the reading's family read it at (the claim is shown "
+        "worse). The two-sided sizes are the ones a page and a step that adds cases read; the one-sided are "
+        "smaller, no page reads a claim on them, and they stay for a document that cites one. `cases` "
+        "the cases both arms ran today (the arm with fewer's, where they share too few to pair), and `cost_needed`, "
+        "`cost_needed_80`, `cost_needed_two_sided` and `cost_needed_two_sided_80` about what each size costs: the "
+        "cases, each run as often as today, at each arm's measured spend a case on the aspect, judging included",
         resolve=_settle_margin_figure,
         rate=_the_pass_rate,
         derived=True,
@@ -700,11 +1054,16 @@ _SEPARATION_FAMILIES: tuple[_Family, ...] = (
         _Ids("<aspect>", _floored_aspects),
         _Ids("<floor>", _floored_keys),
         _Ids("<candidate>", _floored_arms),
-        _Statistic(_MARGIN_FIELDS, "<field>"),
+        _Statistic(_READING_FIELDS, "<field>"),
         what="a candidate's change from the control against a floor read on it: `line` minus the floor's margin, "
         "`change` the change (in points), then what a criterion's settle reads; the change is the aspect's reading "
-        "where the floor speaks for its pass rate, else the candidate's rate on the floor's own measure minus the "
-        "control's, their spreads combined as independent",
+        "where the floor speaks for its pass rate, else the change in the rate that decided it. A floor that leaves "
+        "several rates open holds only when each does, so a size is the most any of them needs. It is for the strict "
+        "test as `settle.margin.`'s is, at the level a floor is read at: the nominal 95% on both sides of "
+        "its line, uncorrected, and inside it tighter under a plan of looks. On a check only some cases carry, the "
+        "size is the run that holds enough of them; where the input states no spread of one case's change on a "
+        "rate the two arms are counted as if they ran different cases, which asks for more. "
+        "`cases` and the `cost_needed` fields as `settle.margin.` reads them",
         resolve=_settle_floor_figure,
         rate=_a_floor_s_rate,
         derived=True,
@@ -723,11 +1082,24 @@ _SEPARATION_FAMILIES: tuple[_Family, ...] = (
         "the second: `first` and `second` each arm's pooled rate, `difference` in points (on a paired row the "
         "reading's own change, which need not equal first minus second; `basis` says so), then what two arms' "
         "settle reads "
-        "(`cases_needed`, `cases_needed_80`, `trials_needed`, `trials_needed_80`, `wrong_side`, `level` two-sided); "
-        "`repeats` the trials each case ran today; `basis` the count basis: paired where the aspect's reading of a "
-        "candidate against the control states its interval (its own change and interval, over the cases each arm "
-        "ran), else each arm's binomial spread from its own trials, read on its distinct cases where its scoreboard "
-        "states them, combined as independent",
+        "(`cases_needed`, `cases_needed_80`, `trials_needed`, `trials_needed_80`, `wrong_side`, `level` two-sided), "
+        "every size for the strict test that reads a rerun; "
+        "`cases` the cases both arms ran today (the arm with fewer's, where nothing pairs them), and `cost_needed` "
+        "and `cost_needed_80` about what each size costs "
+        "(the cases, each run as often as today, at each arm's measured spend a case on the aspect, judging "
+        "included): a next step that asks for a run states all three; `detectable_gap` the smallest true gap, "
+        "in points, a run of today's size usually shows (a plain paired test at 95% finds it four times in five; "
+        "smaller ones could be missed) and `detectable_gap_strict` the same for the strict test that "
+        "decides the reading, each on a paired row; "
+        "`repeats` the trials each case ran today; `basis` the count basis, and it says which: paired where the "
+        "two arms ran the same cases and something states the spread of their case differences (a candidate's "
+        "reading against the control, or with no control the two arms' pair reading), and then the sizes are the "
+        "cases at which the strict test that reads the rerun calls a change as large as today's (half of reruns, "
+        "and four in five), more than a plain paired test needs, and the same for a candidate against the control "
+        "and for two arms of a campaign with no control; independent where the arms share too few cases to pair, "
+        "and for two candidates beside a control, between which the campaign makes no reading: the sizes then count "
+        "the two as if they ran different cases, each arm's rate bounded on its own, which asks for far more, and a "
+        "paired comparison of the same two usually needs fewer",
         resolve=_settle_passed_figure,
         derived=True,
         derived_note=_SEPARATION_NOTE,

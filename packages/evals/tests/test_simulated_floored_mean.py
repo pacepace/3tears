@@ -287,7 +287,11 @@ def test_a_spread_past_a_float_stops_at_the_largest_one() -> None:
     assert found is not None and math.isfinite(found[1])
 
 
-def test_a_count_keeps_the_clipped_t_interval() -> None:
-    """Only a spend or a time takes the wider interval; a count is not checked on skewed values (open problems)."""
+def test_a_count_takes_its_own_interval_and_states_one_where_a_spend_does_not() -> None:
+    """Only a spend or a time is read on the log scale. A count keeps the clipped t interval's lower end and takes
+    a further upper one (``tests/test_simulated_count_mean.py``), from two cases, any of them above zero."""
     values, cases = [0.0, 0.0, 0.0, 9.0], [0, 1, 2, 3]
-    assert observed_mean_interval(values, cases=cases, floor=0.0) == _clipped_t(values, cases)
+    assert _engine(values, cases) is None
+    count, symmetric = observed_mean_interval(values, cases=cases, floor=0.0), _clipped_t(values, cases)
+    assert count is not None and symmetric is not None
+    assert count[0] == symmetric[0] and count[1] > symmetric[1]

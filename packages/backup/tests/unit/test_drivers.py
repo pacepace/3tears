@@ -334,3 +334,68 @@ class TestARestoreSkipsExtensionComments:
     async def test_a_yugabyte_dump_is_already_sql_and_is_not_converted(self) -> None:
         with patch.object(drivers_module, "pipe_through", side_effect=AssertionError("converted")):
             assert b"CREATE TABLE" in await _fed_to_ysqlsh(_DUMP_WITH_EXTENSION)
+
+
+class TestTheGlobalsDumpConnectsToTheDsnsOwnDatabase:
+    """pg_dumpall ignores the database in ``--dbname`` and connects to ``postgres``, then ``template1``.
+
+    Measured on Postgres 17.12: a backup role with LOGIN, CREATEDB and pg_read_all_data but no
+    CONNECT on either got rc=1, "permission denied for database template1", and the cluster
+    backup failed at its first step. With ``--database=<the dsn's database>`` the same dump gave
+    rc=0. ysql_dumpall is the same fork and takes the same ``-l, --database``.
+    """
+
+    @pytest.mark.parametrize("driver", [PostgresDriver(), YugabyteDriver()])
+    @pytest.mark.parametrize(
+        ("dsn", "database"),
+        [
+            ("postgresql://backup:pw@h:5432/appdb", "appdb"),
+            ("postgres://backup@h/appdb?sslmode=require", "appdb"),
+            ("postgresql://backup@h1:5432,h2:5433/appdb", "appdb"),
+            ("postgresql://backup@h/my%20db", "my db"),
+            ("postgresql://backup@h/appdb?dbname=other", "other"),
+            ("postgresql://backup@h?dbname=appdb", "appdb"),
+            ("host=h port=5432 dbname=appdb user=backup", "appdb"),
+            ("host=h dbname = appdb user=backup", "appdb"),
+            ("host=h dbname='my db' user=backup", "my db"),
+            (r"host=h dbname='it\'s' user=backup", "it's"),
+            ("dbname=first host=h dbname=second", "second"),
+        ],
+    )
+    def test_the_dsns_database_is_passed_as_database(
+        self, driver: PostgresDriver | YugabyteDriver, dsn: str, database: str
+    ) -> None:
+        argv = driver.dump_globals_argv(dsn)
+
+        assert argv == [
+            "pg_dumpall" if isinstance(driver, PostgresDriver) else "ysql_dumpall",
+            "--dbname",
+            dsn,
+            f"--database={database}",
+            "--globals-only",
+            "--no-role-passwords",
+        ]
+
+    @pytest.mark.parametrize("driver", [PostgresDriver(), YugabyteDriver()])
+    @pytest.mark.parametrize(
+        "dsn",
+        [
+            "postgresql://backup@h:5432",
+            "postgresql://backup@h/",
+            "postgresql://backup@h/?sslmode=require",
+            "host=h port=5432 user=backup",
+            "host=h dbname='' user=backup",
+            # libpq would expand any of these, given as --database, as a whole connection string
+            "host=h dbname=postgresql://u@h2/inner user=backup",
+            "host=h dbname='postgres://u@h2/inner'",
+            "host=h dbname='a=b' user=backup",
+            "postgresql://backup@h/a%3Db",
+            "postgresql://backup@h/?dbname=postgres%3A%2F%2Fu%40h2%2Finner",
+        ],
+    )
+    def test_no_database_or_one_libpq_would_expand_keeps_the_old_argv(
+        self, driver: PostgresDriver | YugabyteDriver, dsn: str
+    ) -> None:
+        argv = driver.dump_globals_argv(dsn)
+
+        assert argv == [argv[0], "--dbname", dsn, "--globals-only", "--no-role-passwords"]

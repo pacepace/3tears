@@ -115,6 +115,9 @@ _PRIMITIVES: dict[str, frozenset[str]] = {
             # the schema-backed collection's keyed bulk writes, which name every row they change
             f"{_CORE}/collections/schema_backed.py::SchemaBackedCollection.save_rows",
             f"{_CORE}/collections/schema_backed.py::SchemaBackedCollection.delete_rows",
+            # delete_rows' body for a store that returns what it deletes (its one caller is delete_rows): each key enrolled
+            # with the caller's transaction before the DELETE ... RETURNING, then restated with its row
+            f"{_CORE}/collections/schema_backed.py::SchemaBackedCollection._delete_rows_returning",
             f"{_CORE}/collections/schema_backed.py::SchemaBackedCollection._copy_rows",
             # its delete of whole key prefixes, enrolled with the caller's transaction and settled by those prefixes
             f"{_CORE}/collections/schema_backed.py::SchemaBackedCollection.delete_prefixes",

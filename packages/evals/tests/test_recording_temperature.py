@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.providers import Catalogue, Clients, Model
 from threetears.evals.quick import EXIT_OK, EXIT_RUN_DID_NOT_COMPLETE
 from threetears.evals.quick.files import main
@@ -82,7 +83,7 @@ def _working_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     # Loading a Python file puts its directory on sys.path for the process; the test's process gets its own back.
     monkeypatch.setattr(sys, "path", [*sys.path])
-    for name in ("RECORD", "TEMPERATURE"):
+    for name in (RECORD_ENV, "TEMPERATURE"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CASES", "one")
 
@@ -129,13 +130,13 @@ def test_a_replay_refuses_a_client_asking_for_another_temperature(
 def test_recording_what_is_missing_refuses_another_temperature_before_it_sends(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Flips if ``RECORD=missing`` serves the held call across temperatures, or sends the call the file lacks, is
+    """Flips if ``THREETEARS_EVALS_RECORD=missing`` serves the held call across temperatures, or sends the call the file lacks, is
     billed for it, and only then refuses it."""
     held = _recorded_at("0.7", monkeypatch)
     capsys.readouterr()
 
     monkeypatch.setenv("TEMPERATURE", "0.2")
-    monkeypatch.setenv("RECORD", "missing")
+    monkeypatch.setenv(RECORD_ENV, "missing")
     monkeypatch.setenv("CASES", "one,two")
     assert main(["tempered.py"]) == EXIT_RUN_DID_NOT_COMPLETE
 
@@ -155,7 +156,7 @@ def test_a_client_naming_no_temperature_replays_a_recording_sent_at_one_and_send
     assert _sent() == []
     capsys.readouterr()
 
-    monkeypatch.setenv("RECORD", "missing")
+    monkeypatch.setenv(RECORD_ENV, "missing")
     monkeypatch.setenv("CASES", "one,two")
     assert main(["tempered.py"]) == EXIT_RUN_DID_NOT_COMPLETE
 
@@ -175,13 +176,13 @@ def test_a_call_billed_and_then_refused_by_the_recording_is_in_the_run_s_spend(
     capsys.readouterr()
 
     monkeypatch.setenv("TEMPERATURE", "0.2")
-    monkeypatch.setenv("RECORD", "missing")
+    monkeypatch.setenv(RECORD_ENV, "missing")
     monkeypatch.setenv("CASES", "one,two")
     assert main(["tempered.py"]) == EXIT_RUN_DID_NOT_COMPLETE
 
     said = capsys.readouterr().out
     assert "this call was answered by 'scripted/candidate' at 0.2" in said
-    assert "total spend: $0.000020" in said, "the replayed call's recorded cost and the refused call's"
+    assert "total spend: under $0.01" in said, "the replayed call's recorded cost and the refused call's"
     assert _sent() == ["0.2"]
     assert Path("candidate.jsonl").read_bytes() == held
 
@@ -226,7 +227,7 @@ def test_a_role_s_template_completes_the_recording_its_factory_made_at_the_engin
     assert asyncio.run(judged("held", temperature=0.0)) == ["held"]
     assert sent == [0.0]
 
-    monkeypatch.setenv("RECORD", "missing")
+    monkeypatch.setenv(RECORD_ENV, "missing")
     assert asyncio.run(judged("held", "lacked", temperature=0.0)) == ["held", "lacked"]
     assert sent == [0.0, 0.0], "only the call the file lacked is sent, at the engine's temperature"
 

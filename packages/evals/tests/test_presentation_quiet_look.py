@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import colorsys
 import html
+import itertools
+import math
 import re
 from functools import cache
 from pathlib import Path
@@ -38,6 +40,7 @@ from threetears.evals.analysis.report.chart_svg import chart_drawing
 from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.html_parts import KIT_JS, check_header_links, escape, table_html
+from threetears.evals.analysis.report.kit_colours import ink_on
 from threetears.evals.analysis.report.model import TableCell, TableColumn
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.style import UNDECIDED_TERM, CHECK_LINK_TITLE
@@ -247,7 +250,8 @@ def test_quiet_text_reads_at_four_and_a_half_to_one_on_every_ground(theme: str) 
 @pytest.mark.parametrize("theme", list(_THEMES))
 def test_an_arm_s_colour_stands_as_a_mark_and_carries_its_tag_s_letter(theme: str) -> None:
     """Production, 0.94: the third arm's green drew at 2.8:1 on the surface. Each arm's colour stands at 3:1 or more
-    against the page and its cards (WCAG 1.4.11), and its tag's letter, the kit's on-fill, reads at 4.5:1 on it."""
+    against the page and its cards (WCAG 1.4.11), and its tag's letter, the ink a chip draws it in, reads at 4.5:1 on
+    it."""
     weak = {
         (arm, ground): round(_contrast(theme, arm, ground), 2)
         for arm in _ARMS
@@ -255,9 +259,9 @@ def test_an_arm_s_colour_stands_as_a_mark_and_carries_its_tag_s_letter(theme: st
         if _contrast(theme, arm, ground) < 3
     }
     weak |= {
-        (arm, "--on-fill"): round(_contrast(theme, "--on-fill", arm), 2)
+        (arm, letter): round(_contrast(theme, letter, arm), 2)
         for arm in _ARMS
-        if _contrast(theme, "--on-fill", arm) < 4.5
+        if _contrast(theme, letter := ink_on(f"var({arm})", ("--on-fill", "--surface")), arm) < 4.5
     }
     assert not weak, f"{theme}: {weak}"
 
@@ -275,6 +279,63 @@ def test_no_arm_s_colour_shares_a_hue_family_with_a_status_colour(theme: str) ->
         < 40
     }
     assert not near, f"{theme}: arm hues within 40 degrees of a status hue: {near}"
+
+
+#: What a reader with no red cone, no green cone and no blue cone sees of linear sRGB (Machado, Oliveira and Fernandes
+#: 2009, severity 1.0), a row per channel; and with every cone, unchanged.
+_SEEN_WITHOUT: dict[str, tuple[tuple[float, float, float], ...]] = {
+    "none": ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+    "red": ((0.152286, 1.052583, -0.204868), (0.114503, 0.786281, 0.099216), (-0.003882, -0.048116, 1.051998)),
+    "green": ((0.367322, 0.860646, -0.227968), (0.280085, 0.672501, 0.047413), (-0.011820, 0.042940, 0.968881)),
+    "blue": ((1.255528, -0.076749, -0.178779), (-0.078411, 0.930809, 0.147602), (0.004733, 0.691367, 0.303900)),
+}
+
+
+def _seen_apart(theme: str, one: str, other: str, without: str) -> float:
+    """How far apart tokens ``one`` and ``other`` stand in ``theme``, in OKLab x100, as a reader without the ``without``
+    cone sees them."""
+    tokens = _tokens(theme)
+
+    def seen(token: str) -> tuple[float, float, float]:
+        linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in _rgb(f"var({token})", tokens)]
+        r, g, b = (
+            min(1.0, max(0.0, sum(k * c for k, c in zip(row, linear, strict=True)))) for row in _SEEN_WITHOUT[without]
+        )
+        long = math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+        medium = math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+        short = math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+        return (
+            0.2104542553 * long + 0.7936177850 * medium - 0.0040720468 * short,
+            1.9779984951 * long - 2.4285922050 * medium + 0.4505937099 * short,
+            0.0259040371 * long + 0.7827717662 * medium - 0.8086757660 * short,
+        )
+
+    return 100 * math.dist(seen(one), seen(other))
+
+
+def _floor(one: str, other: str, without: str, floor: float) -> float:
+    """How far apart two of a chart's colours have to stand to a reader without the ``without`` cone."""
+    if (one, other) == ("--s1", "--s2") and without != "blue":
+        return 15.0
+    return 12.0 if other == "--ink-2" and without == "none" else floor
+
+
+@pytest.mark.parametrize("theme", list(_THEMES))
+def test_any_two_arms_stay_apart_with_and_without_full_colour_vision(theme: str) -> None:
+    """The owner, 2026-12-24, on a two-arm cost chart: the blue and the magenta were not colour-blind safe. They stood 9.7
+    apart to a reader without red cones, and past two arms several pairs stood under 5, one colour to those readers.
+    Every pair of arm colours, the control's ink-gray among them, stands 8 or more apart to a reader without red or
+    green cones and 5 to one without blue (far rarer), and the first two arms 15 to either of the first. To full colour
+    vision two arms stand 15 or more apart, and an arm 12 from the ink-gray, which no other arm is drawn in."""
+    drawn = (*_ARMS, "--ink-2")
+    floors = {"none": 15.0, "red": 8.0, "green": 8.0, "blue": 5.0}
+    close = {
+        (one, other, without): round(apart, 1)
+        for one, other in itertools.combinations(drawn, 2)
+        for without, floor in floors.items()
+        if (apart := _seen_apart(theme, one, other, without)) < _floor(one, other, without, floor)
+    }
+    assert not close, f"{theme}: too close for a colour-blind reader: {close}"
 
 
 # =============================================================================
@@ -590,7 +651,7 @@ def test_the_campaign_lead_sets_its_decisions_in_bold_in_its_rows_and_pairs_form
     )
     assert bold[:2] == [
         "Pass rate on billing: v2 against production shown worse",
-        "Pass rate on billing: v3 is 5 points lower than production, no sign of a difference",
+        "Pass rate on billing: v3 is 5 points lower than production, no clear difference",
     ]
     assert len(bold) == 9 and ": luck alone would do this almost always" in regular, (bold, regular)
     pairs = s2_choice()

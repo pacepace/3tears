@@ -56,7 +56,7 @@ tracked each other across them (``pairing_r``), each left out of the document wh
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -189,6 +189,13 @@ class Precision(_Part):
         default=None, description="The share of the variance that lies between cases."
     )
     means: str | None = Field(default=None, description="What the decomposition means, in one sentence.")
+    # Left out of the document when unset, so an input built before the field existed digests as it did.
+    case_spread: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="One case's spread of the change at today's repeats, in points: the repeats' noise plus how far "
+        "the arms disagree about a case, never below that noise. What a rerun is sized by.",
+    )
 
 
 class Reading(_Part):
@@ -210,7 +217,15 @@ class Reading(_Part):
     margin: Number | None = Field(default=None, description="The margin the reading was read against, in points.")
     control_passed: str | None = Field(default=None, description="The control's passes, as 'k of n'.")
     arm_passed: str | None = Field(default=None, description="The arm's passes, as 'k of n'.")
-    cases: list[int] = Field(default_factory=list, description="The paired cases the interval rests on.")
+    cases: list[int] = Field(default_factory=list, description="Each arm's usable cases, the control's then the arm's.")
+    # Left out of the document when it says nothing `cases` does not, so an input whose arms ran the same cases digests
+    # as it did before the field.
+    paired_cases: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The cases both arms ran, which the change is read on case by case; none where that is every case "
+        "of the arm with fewer, 0 where they share too few to pair and each arm is read on its own cases.",
+    )
     confirmatory: bool | None = Field(default=None, description="Whether the reading answers the asked question.")
     why: str | None = Field(default=None, description="Why, in one plain sentence.")
     precision: Precision | None = Field(default=None, description="What limits the interval.")
@@ -225,6 +240,25 @@ class Reading(_Part):
         exclude_if=lambda value: value is None,
         description="The margin at which the reading would read the other way, in points.",
     )
+    open_on_unread: list[Literal["zero", "margin"]] = Field(
+        default_factory=list,
+        exclude_if=lambda lines: not lines,
+        description="What the trials the arms answered would show if those not read on every check were left out, and do "
+        "not show with them: which way the change goes (zero), or which side of the margin it is on (margin). More cases "
+        "settle neither until the checks are recorded.",
+    )
+
+    def rests_on(self) -> int | None:
+        """The cases the change rests on, each arm: those both ran where it is read case by case, else the fewer of
+        the two arms' own. None where the reading states none."""
+        return _rests_on(self.cases, self.paired_cases)
+
+
+def _rests_on(cases: Sequence[int] | None, paired: int | None) -> int | None:
+    """The cases a reading of two arms rests on, each arm: the ones it pairs, else the arm with fewer's."""
+    if paired:
+        return paired
+    return min(cases) if cases else None
 
 
 class Depth(_Part):
@@ -316,11 +350,33 @@ class Pricing(_Part):
     )
 
 
+class EveryCheck(_Part):
+    """How many of an arm's trials held every check, beside the count its aspect's declared pass gives."""
+
+    passed: int = Field(description="Trials that held every check they were graded on.")
+    usable: int = Field(
+        description="Trials every check decided: fewer than the pass's own where a judge could not "
+        "tell on a check it leaves out."
+    )
+
+
+class UnreadPassCheck(_Part):
+    """How far an arm was read on one check of its aspect's declared pass, where not on every trial."""
+
+    read: int = Field(description="Of `trials`, those it was read on.")
+    trials: int = Field(description="Answered trials on the cases it applies to: those any arm was read on it.")
+    cases: int = Field(description="The arm's cases it applies to.")
+
+
 class ScoreboardRow(_Part):
     """How one arm's trials came out."""
 
     ran: int | None = Field(default=None, description="Trials run.")
-    lost: dict[str, int] = Field(default_factory=dict, description="Trials lost, by cause.")
+    lost: dict[str, int] = Field(
+        default_factory=dict,
+        description="Trials lost, by cause: `pass_unread` counts those a check the aspect declares its pass is made of "
+        "was not read on, which its pass leaves out.",
+    )
     usable: int | None = Field(default=None, description="Trials that produced a usable measurement.")
     passed: int | None = Field(default=None, description="Trials that passed.")
     failed: dict[str, int] = Field(default_factory=dict, description="Trials that failed, by cause.")
@@ -333,6 +389,20 @@ class ScoreboardRow(_Part):
         exclude_if=lambda value: value is None,
         description="The arm's unanswered calls by usage role, for each role that counted them; none where no role "
         "did (not counted, never none).",
+    )
+    # Left out of the document when unset, so an input whose aspects declare no pass checks digests as it did.
+    every_check: EveryCheck | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The count with every check held, where the aspect declares the checks its pass is made of; none "
+        "where it declares none, and `passed` is that count.",
+    )
+    # Left out of the document when empty, for the same reason.
+    unread_pass_checks: dict[str, UnreadPassCheck] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="The checks the aspect declares its pass is made of that were not read on every trial the arm "
+        "answered, by key.",
     )
     # Left out of the document when unset, so an input built before arms carried their pricing digests as it did.
     pricing: Pricing | None = Field(
@@ -369,6 +439,13 @@ class PairRead(_Part):
     confirmatory: bool | None = Field(default=None, description="Whether the pair answers the asked question.")
     passed: tuple[str, str] | None = Field(default=None, description="Each arm's passes, as 'k of n'.")
     cases: tuple[int, int] | None = Field(default=None, description="Each arm's usable cases.")
+    # Left out of the document when it says nothing `cases` does not, as a reading's is.
+    paired_cases: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The cases both arms ran, which the change is read on case by case; none where that is every case "
+        "of the arm with fewer, 0 where they share too few to pair and each arm is read on its own cases.",
+    )
     why: str | None = Field(default=None, description="Why, in one plain sentence.")
     precision: Precision | None = Field(default=None, description="What limits the interval.")
     # Left out of the document when unset, so an input built before the field existed digests as it did.
@@ -377,12 +454,24 @@ class PairRead(_Part):
         exclude_if=lambda value: value is None,
         description="The pair's state where it is not counted, with its reason; none reads counted.",
     )
+    open_on_unread: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether one of the two would be shown ahead with the trials not read on every check left out, and "
+        "is not with them: more cases do not settle it until the checks are recorded.",
+    )
+
+    def rests_on(self) -> int | None:
+        """The cases the change rests on, each arm, as :meth:`Reading.rests_on` reads them."""
+        return _rests_on(self.cases, self.paired_cases)
 
 
 class PassRule(_Part):
     """How code decides whether one trial on an aspect passed, read off the bundle it was decided in.
 
-    A trial passes when its candidate did not fail, every check in ``checks`` passed (each that is no goal check named
+    ``declared`` says whether the aspect names the checks its pass is made of; where it does, ``checks`` and
+    ``dimensions`` hold those alone, and ``outside`` the rest it was graded on, which fail no trial. A trial passes when
+    its candidate did not fail, every check in ``checks`` passed (each that is no goal check named
     in ``named_checks`` with the value it must hold), and every judged dimension in ``dimensions`` scored at least
     ``threshold`` (a pass/fail dimension's bar is its pass). A boundary dimension is a guardrail, decided apart, so it
     never fails a trial. A trial with nothing to fail passes, and ``no_criterion`` counts those.
@@ -414,6 +503,24 @@ class PassRule(_Part):
         "Goal checks are named on the page's glossary, so the rule sums them up as every goal check.",
     )
     no_criterion: int = Field(description="Trials that passed with nothing to fail them, across every arm.")
+    # The three left out of the document when unset, so a rule nobody declared digests as it did.
+    declared: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the aspect's design declares the checks a pass is made of; else a pass holds every check.",
+    )
+    outside: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="The checks and judged dimensions graded too that the declared pass leaves out, by key: they fail "
+        "no trial, and `also_graded` reads each.",
+    )
+    guardrail_checks: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="The check measures declared guardrails, by key, where the pass is declared: decided apart, so "
+        "they fail no trial.",
+    )
 
 
 class Aspect(_Part):
@@ -488,6 +595,26 @@ class Aspect(_Part):
 ANALYST_ASPECT_FIELDS: frozenset[str] = frozenset({"description", "graded_by", "pass_rule"})
 
 
+class FloorRate(_Part):
+    """One rate a rerun must settle for a floor to be settled, and what a rerun of it is sized from."""
+
+    reading: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The rate, as the floor's clause names one; none is the trials' own pass rate.",
+    )
+    change: Number = Field(description="The arm minus the control on the rate, in points, higher better, case by case.")
+    cases: int = Field(
+        description="The cases the change is read on: fewer than the aspect's where only some of them carry the rate."
+    )
+    case_spread: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="One case's spread of the change at today's repeats, in points; none where the two arms share too "
+        "few cases to pair on the rate, and each is read on its own.",
+    )
+
+
 class FloorRead(_Part):
     """One floor on one candidate: held, broken or unclear, as the pipeline read it."""
 
@@ -501,6 +628,22 @@ class FloorRead(_Part):
     worst_drop: Number | None = Field(default=None, description="The largest drop the interval allows, in points.")
     margin: Number | None = Field(default=None, description="The floor's margin, in points.")
     short_by: Number | None = Field(default=None, description="How far an unclear floor is from held, in points.")
+    # Left out of the document when it holds none, so an input built before the field, and a floor the trials' own pass
+    # rate alone decides, digest as they did.
+    to_settle: list[FloorRate] = Field(
+        default_factory=list,
+        exclude_if=lambda rates: not rates,
+        description="The rates a rerun must settle for the floor to be settled, each with what it is sized from, the "
+        "one that decided the status first: every rate an unclear floor leaves open, since it holds only when each "
+        "does; else the deciding one alone, since any one breaks it. None where that is the pass rate alone, whose "
+        "change and spread the aspect's reading states.",
+    )
+    open_on_unread: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the floor would be shown held or broken with the trials not read on it left out, and is "
+        "not with them: more cases do not settle it until the checks are recorded.",
+    )
     reason: str | None = Field(default=None, description="Why, in one plain sentence.")
 
 
@@ -703,6 +846,19 @@ class Judged(_Part):
         description="On a claim reading: the cells whose candidate said nothing, by arm; no loss, and in no mean, since "
         "a cell with nothing said has no denominator.",
     )
+    unchecked: dict[str, int] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="On a claim truth reading: the cells with nothing on record as able to check their claims (no key "
+        "fact, case document or web search), by arm; in no mean, since 0 false claims there would mean only that none "
+        "was looked for.",
+    )
+    dropped: dict[str, int] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="On a claim reading that is no groundedness reading: the claims the extraction dropped, by arm: "
+        "claims, not cells. None was graded, so an arm that lost more of them can read fewer false claims.",
+    )
     web_skipped: dict[str, int] = Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
@@ -734,6 +890,40 @@ class Judged(_Part):
         description="On a claim reading: the cells whose hosts' text maps were dropped before the trace was stored, "
         "since they would not fit beside its grades, by arm. Provenance only: every count and reading stands.",
     )
+
+
+class UnknownTrials(_Part):
+    """On a contrast of the pass, a check or a score, the trials that were not read on it: a check was never recorded on
+    them, the judge could not tell or was never asked, or the arm failed before they could be read (which fails the pass,
+    so it leaves no pass unknown). Its luck and range hold with every one of them at either end of the scale."""
+
+    arm: int = Field(description="The arm's.")
+    arm_ran: int = Field(description="The trials the arm ran.")
+    control: int = Field(description="The control's.")
+    control_ran: int = Field(description="The trials the control ran.")
+    opposed: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the arm reads ahead with them counted one way and behind with them counted the other, one of "
+        "the two a gap luck is unlikely to give: then no luck is given, since no direction is shown for luck to have "
+        "given, and the contrast is undecided.",
+    )
+    luck_without: Number | None = Field(
+        default=None,
+        description="What luck would read over the other trials alone: past a band from the contrast's own luck, the "
+        "unknown trials are enough to change what the gap comes to. Never the figure to state.",
+    )
+
+    def turned(self) -> UnknownTrials:
+        """The same counts read from the contrast's other side."""
+        return self.model_copy(
+            update={
+                "arm": self.control,
+                "arm_ran": self.control_ran,
+                "control": self.arm,
+                "control_ran": self.arm_ran,
+            }
+        )
 
 
 class Contrast(_Part):
@@ -824,6 +1014,26 @@ class Contrast(_Part):
         description="Why luck is not given for arms compared case by case: repeats, the two arms' values average too "
         "different numbers of repeats of a case, which would make identical arms look different too often.",
     )
+    unknown_passes: UnknownTrials | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The trials that were not read on it, which the luck and its range allow for; none where every one "
+        "was, and where its scale has no ends (`unread_left_out`), unless that keeps the contrast from claiming a "
+        "direction (`failed_left_out`).",
+    )
+    unread_left_out: tuple[int, int] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="On a measure that declares no range, the control's trials and the arm's that were not read on it, and "
+        "that the contrast leaves out, since nothing bounds them; none where every one was read.",
+    )
+    failed_left_out: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Of those left out, how many were failed, where the arm the delta favours failed some: a trial it "
+        "failed could have read anything, so the contrast claims no direction, and its unknown_passes are opposed. None "
+        "everywhere else. Declaring a range on the measure has them counted.",
+    )
     delta_note: Literal["paired_cases", "adjusted"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -856,6 +1066,8 @@ class Contrast(_Part):
                 "delta": None if self.delta is None else -self.delta,
                 "interval": other_way(self.interval),
                 "luck_range": other_way(self.luck_range),
+                "unknown_passes": None if self.unknown_passes is None else self.unknown_passes.turned(),
+                "unread_left_out": None if self.unread_left_out is None else self.unread_left_out[::-1],
                 "baseline": baseline,
                 "verdict": flipped.get(self.verdict, self.verdict),
                 "n_cases": self.control_n_cases if self.control_n_cases is not None else self.n_cases,
@@ -988,7 +1200,7 @@ class CaseOverlap(_Part):
 class LateCriterion(_Part):
     """A criterion set after the results were visible."""
 
-    criterion: str = Field(description="What was set: aspect, control, margin, floor, gate.")
+    criterion: str = Field(description="What was set: aspect, control, margin, floor, gate, pass_rule.")
     name: str | None = Field(default=None, description="Which one, where several could be.")
     set_at: str = Field(description="When it was set.")
     # The two below are left out of the document when unset, so an input built before they existed digests as it did.
@@ -1467,8 +1679,8 @@ class DispositionRead(_Part):
 
 #: The one act that would close a caveat, as a closed kind; ``no_action`` where nothing the package knows of closes it,
 #: with the reason the step states (:data:`NoActionReason`). ``inspect_arm`` is a person reading the cells the caveat
-#: counts on the arms it names (the cells a candidate said nothing in) to tell whether the candidate declined or its
-#: session gave it no turn; no catalogue action takes it, and no rig is presumed at fault.
+#: counts on the arms it names: the cells a candidate said nothing in, to tell whether the candidate declined or its
+#: session gave it no turn, or the claims an extraction dropped, to tell what its arm's counts leave out; no catalogue action takes it, and no rig is presumed at fault.
 Remedy = Literal[
     "resume_or_rerun",
     "rerun_on_one_cell",
@@ -1495,9 +1707,13 @@ Remedy = Literal[
 #: Why a step that is more evidence states no planned size, and so makes no call: ``no_interval``, the figure it would
 #: settle states no interval or standard error; ``no_spread``, every case read alike, so at today's estimate no added
 #: case is expected to differ and no size can be promised; ``on_the_line``, today's estimate sits exactly on its line,
-#: so no finite size settles it there; ``no_count``, no count says how many cases the figure rests on;
+#: so no finite size settles it there; ``past_any_plan``, a size there is, and it is more cases than any plan holds;
+#: ``no_count``, no count says how many cases the figure rests on; ``not_read``, only trials that were not read on every
+#: check hold it open, so more cases alike settle nothing until the checks are recorded;
 #: ``nothing_to_settle``, the caveat names no figure with a line, a margin or a floor a size could be read against.
-UnsizedReason = Literal["no_interval", "no_spread", "on_the_line", "no_count", "nothing_to_settle"]
+UnsizedReason = Literal[
+    "no_interval", "no_spread", "on_the_line", "past_any_plan", "no_count", "not_read", "nothing_to_settle"
+]
 
 #: Why no catalogue action takes a step: ``unclassed_kind``, an analyst's own kind, outside the package's classes;
 #: ``method_only``, a kind that only ever lands in the method section and qualifies no answer;
@@ -1577,16 +1793,14 @@ class RemedyStep(_Part):
         default_factory=dict,
         description="For a call that follows another of the step: each parameter only an earlier call's result holds, "
         "and which: launched_runs, the run ids job_poll names on the step's launch job once its runs start (run_ids); "
-        "launched_control_run, the one of them the control arm's model ran, named as soon as job_poll names it and "
-        "before any result is scored, or the campaign reads its control as named late; created_campaign, the id the "
-        "step's campaign_create returned.",
+        "created_campaign, the id the step's campaign_create returned; launched_control_run, on an input stored while "
+        "a new campaign's control was named from a launched run, the run the control arm's model ran.",
     )
     then: list[RemedyStep] = Field(
         default_factory=list,
         description="The calls that finish the act after this step's own, in order, each of one action and of this "
         "shape: the runs a launch makes joined to the campaign (campaign_runs_add), the runs a re-run replaces taken "
-        "out (campaign_runs_remove), the control named in a new campaign (campaign_update). Empty on a call that "
-        "follows another.",
+        "out (campaign_runs_remove). Empty on a call that follows another.",
     )
     arms: list[str] = Field(default_factory=list, description="The arms it is about, by id; empty for all.")
     runs: list[str] = Field(default_factory=list, description="The runs it is about, by id; empty for none named.")
@@ -1596,7 +1810,7 @@ class RemedyStep(_Part):
         description="For more evidence: the cases to add per arm named (on fresh cases, the cases to run), read from "
         "the figure it would settle, planned before it runs, so that once the runs it launches are in the campaign "
         "that reads it, a design of that size clears the line the caveat is lifted by, on the interval it is lifted "
-        "by, at least four times in five if the truth is today's estimate. It counts cases the launch keeps and did "
+        "by, about four times in five if the truth is today's estimate. It counts cases the launch keeps and did "
         "not reuse (limits: axis_may_not_generate), and holds only for arms launched in one call with the control "
         "(limits: unpaired_arms). For a step whose first call is campaign_create, the line is the one the created "
         "campaign reads, never this report's.",
@@ -1649,8 +1863,8 @@ class RemedyStep(_Part):
         "for a confirmation, unseen cases on such an axis are authored first. this_report_stays_flagged: the caveat "
         "is read off this report's own results (a criterion set after them, a pick among them), which nothing added "
         "anywhere lifts; the confirmation is read in the campaign the step creates, and that reading is the one to "
-        "trust. control_may_read_late: the control is named from a launched run, which exists only once the launch "
-        "starts; named after the first result is scored, the created campaign reads its control as named late.",
+        "trust. control_may_read_late: on an input stored while a new campaign's control was named from a launched "
+        "run; no step raises it now, since a campaign declares its control before it launches.",
     )
     unpaired_arms: list[str] = Field(
         default_factory=list,
@@ -1722,6 +1936,40 @@ class FirstScreen(_Part):
     )
 
 
+class AlsoGradedArm(_Part):
+    """How often one arm held one check no pass is made of."""
+
+    passed: int = Field(description="Trials that held it, over the check's aspects.")
+    graded: int = Field(description="Trials it graded there.")
+    rate: Number | None = Field(
+        default=None,
+        description="The aspects' own shares averaged, each weighed alike, 0 to 1; none with `missing` or `apart`.",
+    )
+    missing: list[str] = Field(
+        default_factory=list, description="The aspects it graded another arm on and not this one, by id."
+    )
+    # Left out of the document when empty, so an input that keeps no arm apart digests as it did.
+    apart: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="The aspects it graded the arm on that keep the arm's results apart, so it has no one count there, "
+        "by id.",
+    )
+
+
+class AlsoGraded(_Part):
+    """One check graded on some aspects that is no part of a pass there."""
+
+    check: str = Field(description="The check's measure key, or the judged dimension's.")
+    held_as: str | None = Field(
+        default=None,
+        description="A check that is no goal check at the value that holds it (`Never topped up is false`); none on a "
+        "goal check or a judged dimension, which its name says.",
+    )
+    aspects: list[str] = Field(description="The aspects it was graded on outside the pass, by id.")
+    arms: dict[str, AlsoGradedArm] = Field(description="Each arm it graded, by id.")
+
+
 class ReportInput(_Part):
     """One campaign's results as the report planner reads them (``report-input/1``)."""
 
@@ -1757,6 +2005,13 @@ class ReportInput(_Part):
         "(how often it called a tool), "
         "aspect by aspect, the least likely by luck first: what may explain a result, never one itself. No test ran on "
         "any, so each reads untested, and its reason says so.",
+    )
+    # Left out of the document when empty, so an input whose aspects declare no pass checks digests as it did.
+    also_graded: list[AlsoGraded] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="Each check an aspect's declared pass leaves out, pooled over the aspects that do, each weighed "
+        "alike. Nothing is tested on it here, and it decides nothing.",
     )
     cost_sources: dict[str, dict[str, CostSources]] = Field(
         default_factory=dict,

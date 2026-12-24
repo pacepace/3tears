@@ -30,9 +30,9 @@ depends on a declared count, and the quick path continues one comparison by runn
 - the rung 3 comparison prints the one sentence that says so, and reads cost by its t test, once.
 
 The claims those simulations hold over many newcomers (continued, at most α; re-run whole, above it; watched and
-drained, at most α; watched and cut, reported) are the statistics certificate's (``stats_certificate.py``), and
-``test_stats_guards.py`` holds the fast guards that fail for a wrong formula; ``docs/testing.md`` says how to
-re-certify.
+drained, at most α; watched and cut, reported) are the statistics certification's (``stats_certificate.py``),
+and ``test_stats_guards.py`` holds the fast guards that fail for a wrong formula; ``docs/testing.md`` says when to run
+the simulations.
 """
 
 from __future__ import annotations
@@ -292,7 +292,7 @@ async def test_rung_3_s_comparison_is_read_by_the_bet_and_says_so_once(
 ) -> None:
     """Rung 3a, replayed offline into its store: the print says the one sentence under its first line; every paired
     reading on a range is the bet's, and cost is read by its t test, once. Its question is asked, so the family is
-    decided on the question's own reading, the first grader's (currency's accuracy), alone: its adjusted p is the bet's
+    decided on the question's own reading, the first grader's (the whole invoice), alone: its adjusted p is the bet's
     staked toward the better side, at α, and every other reading, the t reading of cost among them, is secondary, with
     no adjusted p and no verdict, so no t p bears on a decision. Kept in memory, the line under the first says instead
     that running it again is a new comparison (:func:`test_kept_in_memory_a_comparison_says_running_it_again_is_a_new_one`)."""
@@ -308,8 +308,8 @@ async def test_rung_3_s_comparison_is_read_by_the_bet_and_says_so_once(
     on_t = [comparison for comparison in family.comparisons if comparison.basis == "t"]
     on_bet = [comparison for comparison in family.comparisons if comparison.basis == "bounded"]
     assert [comparison.name for comparison in on_t] == ["production_replicating_cost"]
-    assert {comparison.interval_basis for comparison in on_bet} == {"bounded"} and len(on_bet) == 5
-    assert family.primary == "accuracy" and family.family_size == 1
+    assert {comparison.interval_basis for comparison in on_bet} == {"bounded"} and len(on_bet) == 6
+    assert family.primary == "whole_invoice" and family.family_size == 1
     (primary,) = [comparison for comparison in family.comparisons if comparison.name == family.primary]
     assert primary.p_adjusted is not None and primary.evidence_better is not None
     secondaries = [comparison for comparison in family.comparisons if comparison is not primary]
@@ -1327,7 +1327,7 @@ async def test_a_few_newcomers_under_the_null_read_through_the_product_as_restat
     from the reading), through ``Eval.run``: run again into one store, so the quick path continues its comparison, or
     each run into a store of its own, so every case runs again. Each reads, read for read, as the restatement over the
     bet alone reads the same answers (``null_newcomers.same_reads``). The counts the claims are held on (continued: at
-    most α; re-run whole: above it) are the certificate's (``stats_certificate.py``), read on that restatement."""
+    most α; re-run whole: above it) are the certification's (``stats_certificate.py``), read on that restatement."""
     for index in range(3):
         tag = f"smoke-{'continued' if continued else 'rerun'}-{index}"
         product = await rereadable_product(tag, continued=continued)
@@ -1343,7 +1343,7 @@ async def test_a_few_watched_comparisons_of_arms_alike_and_apart_in_speed_read_t
     bet over the longest complete prefix of the committed order (inside ``null_newcomers.watched``), the product
     separating at most one of each few, which at a rate of α happens with probability above 0.99; and, where every
     interrupt drained, no cell drew twice and the product separated only where the bet over its whole committed path
-    did (``null_newcomers.drained_held``), which is what bounds the drained rate by the certificate's horizon claim."""
+    did (``null_newcomers.drained_held``), which is what bounds the drained rate by the certification's horizon claim."""
     for how in (
         {"latency": "alike-slow-wrong", "stop": "lead", "k": 3},
         {"latency": "b-slower-4x", "stop": "blind", "k": 1, "launches": 2},

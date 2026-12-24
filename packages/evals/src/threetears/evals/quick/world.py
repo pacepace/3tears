@@ -245,7 +245,7 @@ class World:
         :param tools: What the agent can do: functions of the state and their typed parameters, or, with no state,
             functions of their keyword arguments returning JSON.
         :param recording: For a world of lookups: a file their answers are recorded to on the first run and replayed
-            from after (``RECORD=1`` records it again). A world with state takes none: its tools move the state
+            from after (``THREETEARS_EVALS_RECORD=1`` records it again). A world with state takes none: its tools move the state
             they are graded on, so they run in every cell. A relative path is read beside the eval file being
             loaded, else in the working directory.
         :raises ValueError: A state that is not a pydantic model, a field with no description, no tools for a world of

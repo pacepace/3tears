@@ -38,15 +38,15 @@ reads them. Nothing else the fingerprint leaves out is the build's: ``first_resu
 written, and the presentation and pricing fields are what the page prints, so all of them stay compared.
 
 **Goldens move only when a change to a page is intended** (owner ruling, 2026-11-06): regenerate with
-``HOT_PATH_ORACLE_REGEN=1``, review the golden diff line by line, state the reason in the commit and the chunk report,
+``THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN=1``, review the golden diff line by line, state the reason in the commit and the chunk report,
 and never regenerate to make a red go away: a red here means a change moved what a host reads. A regeneration writes
 every golden instead of comparing it (run it locally, on one process: ``TESTAMENT=off
-TESTAMENT_OFF_REASON="regenerating the hot-path goldens" HOT_PATH_ORACLE_REGEN=1 ./scripts/test.sh evals -k
+TESTAMENT_OFF_REASON="regenerating the hot-path goldens" THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN=1 ./scripts/test.sh evals -k
 hot_path_oracle``, the reason ``test.sh`` asks of every local run), and each regenerating test fails naming the entries it moved, with their
 sizes before and after, and how many it left as they were. A capture under ``inputs/`` is written only when it is
 missing; it is the campaign read, not an output, so it is never rewritten by a regeneration.
 
-**One golden set, the pool's, holds on every platform but for one named entry.** The last digits of some statistics
+**One golden set, the pool's, holds on every platform but for two named entries.** The last digits of some statistics
 (a t interval's bounds and everything computed from them, read through the platform's maths library) differ between
 platforms: the same code reads ``21.28666989160534`` on the pool and ``21.28666989160533`` in the aarch64 dev container
 on glibc 2.39. By house rule those digits are not a difference: a bundle is compared through ``identity_json``, and a
@@ -58,11 +58,13 @@ which no maths library touches, so every fingerprint here, the campaign's frame 
 fingerprint) and every body that prints one is one value for every platform. Until version 3 a fingerprint hashed
 the bundle's statistics, and ``scaled_two_aspects`` held twelve entries a second time for the dev container.
 
-**One entry is still held twice**, and it is no fingerprint: ``scaled_two_aspects``' ``tpl-support`` bundle, compared
-whole as computed, holds one corrected p-value (``multiple_comparisons.families[0].comparisons[7].p_adjusted``,
-``1.5029458234250586e-05`` on the pool and ``1.5029458234249729e-05`` on the aarch64 dev container on glibc 2.39) that
-falls on a twelfth-figure rounding boundary, the house rule's one stated exception. That entry, and only that
-(:data:`PLATFORM_OVERRIDES`), carries a second golden for that platform; an override of any other entry fails. The
+**Two entries are still held twice**, and neither is a fingerprint: ``scaled_two_aspects``' two bundles, each compared
+whole as computed, each holding one raw p-value (``multiple_comparisons.families[0].comparisons[i].p_raw``) that falls
+on a twelfth-figure rounding boundary, the house rule's one stated exception. ``tpl-support``'s (``i`` 7) is
+``0.0002075258921915114`` on the pool and ``0.00020752589219149962`` on the aarch64 dev container on glibc 2.39;
+``tpl-escalation``'s (``i`` 6) is ``0.09776226763706064`` and ``0.0977622676370351``. Those two are the whole difference:
+either bundle with the pool's number put in is the pool's golden, byte for byte. Those entries, and only those
+(:data:`PLATFORM_OVERRIDES`), carry a second golden for that platform; an override of any other entry fails. The
 goldens are the pool's (GitHub CI's x86_64 runner on glibc 2.39 reads them too). One red lists every entry of its test that moved, carrying the record it read
 (between :data:`OBSERVED` marks). A regeneration is local only: it refuses in CI, on xdist and on testament's runners,
 and every regenerating test fails, naming what it moved.
@@ -124,7 +126,7 @@ GOLDENS = Path(__file__).parent / "fixtures" / "hot_path_oracle"
 INPUTS = GOLDENS / "inputs"
 
 #: Set to write every golden instead of comparing it (see the module docstring).
-REGENERATE = os.environ.get("HOT_PATH_ORACLE_REGEN") == "1"
+REGENERATE = os.environ.get("THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN") == "1"
 
 #: The instant every code-only page is assembled at.
 REPORT_NOW = "2026-10-30T09:00:00+00:00"
@@ -143,17 +145,19 @@ EDGE = 1024
 #: platform is held to the same goldens; a red names where it was read so a platform-only one is seen as such.
 PLATFORM = f"{platform.system()}-{platform.machine()}-{'-'.join(platform.libc_ver())}-py{platform.python_version()}"
 
-#: The platform as far as the one override goes: the machine and its C library.
+#: The platform as far as the overrides go: the machine and its C library.
 PLATFORM_KEY = f"{platform.machine()}-{'-'.join(platform.libc_ver())}"
 
-#: The one platform an override is held for: the aarch64 dev container on glibc 2.39.
+#: The one platform overrides are held for: the aarch64 dev container on glibc 2.39.
 OVERRIDE_PLATFORM = "aarch64-glibc-2.39"
 
-#: The entries held a second time for :data:`OVERRIDE_PLATFORM`, by campaign, and no others: one bundle, compared whole
-#: as computed, whose ``p_adjusted`` of one comparison sits on a twelfth-figure rounding boundary that the platform's
-#: maths library decides (see the module docstring). No fingerprint, frame or body is among them: a fingerprint is
-#: over the evidence (#1062), so the statistic reaches none of them.
-PLATFORM_OVERRIDES: dict[str, frozenset[str]] = {"scaled_two_aspects": frozenset({"bundle:tpl-support"})}
+#: The entries held a second time for :data:`OVERRIDE_PLATFORM`, by campaign, and no others: two bundles, compared whole
+#: as computed, one ``p_raw`` of each on a twelfth-figure rounding boundary that the platform's maths library decides
+#: (see the module docstring). No fingerprint, frame or body is among them: a fingerprint is over the evidence (#1062),
+#: so the statistic reaches none of them.
+PLATFORM_OVERRIDES: dict[str, frozenset[str]] = {
+    "scaled_two_aspects": frozenset({"bundle:tpl-support", "bundle:tpl-escalation"})
+}
 
 #: What brackets the observed record in a red's message, so a pool run's report carries the record it read.
 OBSERVED = "<<observed-record>>"
@@ -195,7 +199,9 @@ def _captured(name: str, capture: Callable[[], Coroutine[Any, Any, list[dict[str
     path = INPUTS / f"{name}.json"
     if not path.exists():
         if not REGENERATE:
-            raise AssertionError(f"{path} is missing; it is captured once, under HOT_PATH_ORACLE_REGEN=1")
+            raise AssertionError(
+                f"{path} is missing; it is captured once, under THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN=1"
+            )
         INPUTS.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(asyncio.run(capture()), indent=1, sort_keys=True) + "\n")
     documents: list[dict[str, Any]] = json.loads(path.read_text())
@@ -308,7 +314,7 @@ def refuse_unattended_regeneration() -> None:
     )
     if unattended:
         pytest.fail(
-            f"HOT_PATH_ORACLE_REGEN refuses to write goldens here ({', '.join(unattended)} set): run it locally"
+            f"THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN refuses to write goldens here ({', '.join(unattended)} set): run it locally"
         )
 
 
@@ -481,15 +487,15 @@ def test_the_planning_block_a_launch_estimate_carries_is_unchanged(name: str) ->
 
 def test_the_scaled_page_states_how_many_trials_it_lists_of_how_many_ran(pinned_clock: None) -> None:
     """The bundle's trials are a bounded sample (at most ``MAX_TRIALS``, failed and lost first): the page says how many
-    more ran than it lists, so a reader never takes the listed trials for the whole campaign."""
+    ran, how many it lists and how they were chosen, so a reader never takes the listed trials for the whole campaign."""
     read = subject("scaled")
     bundle = assemble_campaign_bundle(read.host, read.campaign_id, read.scope_id)
     (aspect,) = bundle.aspects
     assert aspect.trials_omitted > 0, "the scaled campaign must run past the trial cap for this to test anything"
     body = report_read(read.host, read.campaign_id, read.scope_id, format="markdown").body
 
+    assert f"This page lists {spell_count(len(aspect.trials))} of them, kept in this order: " in body
     # Each count reads grouped by thousands, as every count in the package's prose does.
-    assert f"{spell_count(aspect.trials_omitted)} more trials count on the scoreboard and are not listed here" in body
     ran = sum(board.ran for board in aspect.scoreboard)
     assert ran >= 1000, "the scaled campaign must run a thousand trials for the grouping to show"
     assert f"{spell_count(ran)} trials ran. Of them " in body and f" {ran} trials ran" not in body
@@ -515,10 +521,10 @@ def test_every_campaign_holds_one_golden_per_form_and_overrides_only_the_named_e
 
 def test_no_fingerprint_frame_or_body_is_held_for_one_platform() -> None:
     """A fingerprint is over the evidence (#1062), so nothing that is one or prints one depends on where it was
-    computed: the only entry held a second time for a platform is a bundle compared whole as computed."""
+    computed: the only entries held a second time for a platform are bundles compared whole as computed."""
     overridden = {entry for entries in PLATFORM_OVERRIDES.values() for entry in entries}
 
-    assert overridden == {"bundle:tpl-support"}
+    assert overridden == {"bundle:tpl-support", "bundle:tpl-escalation"}
     assert not {entry for entry in overridden if not entry.startswith("bundle:")}
 
 

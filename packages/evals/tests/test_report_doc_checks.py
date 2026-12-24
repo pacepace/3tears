@@ -601,10 +601,10 @@ def test_a_snapshot_with_no_control_asks_for_no_comparison() -> None:
     assert _verdicts("prototype3/r1") == []
 
 
-def test_a_page_fault_code_printed_names_its_part_and_says_no_rewording_mends_it() -> None:
+def test_a_page_fault_code_printed_names_its_part_and_says_no_revision_mends_it() -> None:
     """#1632: an analyst was sent to reword text it had not written. A page fault no field shares names the part that
     printed the id and says code did."""
     (verdict,) = _verdicts(_KAIRO, page=lambda *_: "# A headline\n\nCost | production_replicating_cost")
 
     assert verdict.path == "page" and "in the part that opens 'Cost | production_replicating_cost'" in verdict.fault
-    assert "code printed it" in verdict.remedy
+    assert "code printed it and no revision mends it" in verdict.remedy

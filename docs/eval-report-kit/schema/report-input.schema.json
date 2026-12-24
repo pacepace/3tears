@@ -45,6 +45,11 @@
    "additionalProperties": {"$ref": "#/$defs/ScoreboardRow"},
    "description": "How each arm's trials came out on the lead aspect, by arm."
   },
+  "also_graded": {
+   "description": "Each check an aspect's declared pass leaves out, pooled over the aspects that do, each weighed alike. Nothing is tested on it here, and it decides nothing.",
+   "items": {"$ref": "#/$defs/AlsoGraded"},
+   "type": "array"
+  },
   "measures": {
    "type": "object",
    "additionalProperties": {"$ref": "#/$defs/Measure"},
@@ -592,6 +597,23 @@
    "additionalProperties": false,
    "description": "Where one label axis's predictions went: rows are the expected label, columns the predicted one."
   },
+  "UnknownTrials": {
+   "type": "object",
+   "required": ["arm", "arm_ran", "control", "control_ran"],
+   "properties": {
+    "arm": {"type": "integer", "description": "The arm's."},
+    "arm_ran": {"type": "integer", "description": "The trials the arm ran."},
+    "control": {"type": "integer", "description": "The control's."},
+    "control_ran": {"type": "integer", "description": "The trials the control ran."},
+    "opposed": {"type": "boolean", "description": "Whether the arm reads ahead with them counted one way and behind with them counted the other: then no luck is given, since no direction is shown for luck to have given."},
+    "luck_without": {
+     "type": ["number", "null"],
+     "description": "What luck would read over the other trials alone: past a band from the contrast's own luck, the unknown trials are enough to change what the gap comes to. Never the figure to state."
+    }
+   },
+   "additionalProperties": false,
+   "description": "On a contrast of the pass, a check or a score, the trials the arms answered that were not read on it: a check was never recorded on them, or the judge could not tell or was never asked. Its luck and range hold with every one of them at either end of the scale."
+  },
   "Contrast": {
    "type": "object",
    "required": ["arm", "measure", "verdict"],
@@ -720,6 +742,28 @@
       }
      ],
      "description": "The family the contrast was corrected in, by id."
+    },
+    "unknown_passes": {
+     "anyOf": [{"$ref": "#/$defs/UnknownTrials"}, {"type": "null"}],
+     "description": "The trials that were not read on it, which the luck and its range allow for; none where every one was, and where its scale has no ends (`unread_left_out`), unless that keeps the contrast from claiming a direction (`failed_left_out`)."
+    },
+    "unread_left_out": {
+     "anyOf": [
+      {
+       "type": "array",
+       "prefixItems": [{"type": "integer"}, {"type": "integer"}],
+       "minItems": 2,
+       "maxItems": 2
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "On a measure that declares no range, the control's trials and the arm's that were not read on it, and that the contrast leaves out, since nothing bounds them; none where every one was read."
+    },
+    "failed_left_out": {
+     "anyOf": [{"type": "integer"}, {"type": "null"}],
+     "description": "Of those left out, how many were failed, where the arm the delta favours failed some: a trial it failed could have read anything, so the contrast claims no direction, and its unknown_passes are opposed. None everywhere else. Declaring a range on the measure has them counted."
     },
     "delta_note": {
      "anyOf": [
@@ -912,6 +956,30 @@
    "additionalProperties": false,
    "description": "How many trials of one slice of the run failed, for any cause, as the scoreboard's `failed` counts them."
   },
+  "FloorRate": {
+   "type": "object",
+   "required": ["change", "cases"],
+   "properties": {
+    "reading": {
+     "type": ["string", "null"],
+     "description": "The rate, as the floor's clause names one; none is the trials' own pass rate."
+    },
+    "change": {
+     "type": "number",
+     "description": "The arm minus the control on the rate, in points, higher better, case by case."
+    },
+    "cases": {
+     "type": "integer",
+     "description": "The cases the change is read on: fewer than the aspect's where only some of them carry the rate."
+    },
+    "case_spread": {
+     "type": ["number", "null"],
+     "description": "One case's spread of the change at today's repeats, in points; none where the two arms share too few cases to pair on the rate, and each is read on its own."
+    }
+   },
+   "additionalProperties": false,
+   "description": "One rate a rerun must settle for a floor to be settled, and what a rerun of it is sized from."
+  },
   "FloorRead": {
    "type": "object",
    "required": ["floor", "aspect", "arm", "status"],
@@ -941,7 +1009,13 @@
      "type": ["number", "null"],
      "description": "How far an unclear floor is from held, in points."
     },
-    "reason": {"type": ["string", "null"], "description": "Why, in one plain sentence."}
+    "to_settle": {
+     "type": "array",
+     "items": {"$ref": "#/$defs/FloorRate"},
+     "description": "The rates a rerun must settle for the floor to be settled, each with what it is sized from, the one that decided the status first: every rate an unclear floor leaves open, since it holds only when each does; else the deciding one alone, since any one breaks it. None where that is the pass rate alone, whose change and spread the aspect's reading states."
+    },
+    "reason": {"type": ["string", "null"], "description": "Why, in one plain sentence."},
+    "open_on_unread": {"type": "boolean", "description": "Whether the floor would be shown held or broken with the trials not read on it left out, and is not with them: more cases do not settle it until the checks are recorded."}
    },
    "additionalProperties": false,
    "description": "One floor on one candidate: held, broken or unclear, as the pipeline read it."
@@ -1103,6 +1177,16 @@
      "type": "object",
      "additionalProperties": {"type": "integer"},
      "description": "On a claim reading: the cells whose candidate said nothing, by arm; no loss, and in no mean, since a cell with nothing said has no denominator."
+    },
+    "unchecked": {
+     "type": "object",
+     "additionalProperties": {"type": "integer"},
+     "description": "On a claim truth reading: the cells with nothing on record as able to check their claims (no key fact, case document or web search), by arm; in no mean, since 0 false claims there would mean only that none was looked for."
+    },
+    "dropped": {
+     "type": "object",
+     "additionalProperties": {"type": "integer"},
+     "description": "On a claim reading that is no groundedness reading: the claims the extraction dropped, by arm: claims, not cells. None was graded, so an arm that lost more of them can read fewer false claims."
     },
     "web_skipped": {
      "type": "object",
@@ -1283,6 +1367,10 @@
      "maxItems": 2,
      "description": "Each arm's usable cases."
     },
+    "paired_cases": {
+     "type": ["integer", "null"],
+     "description": "The cases both arms ran, which the change is read on case by case; none where that is every case of the arm with fewer, 0 where they share too few to pair and each arm is read on its own cases."
+    },
     "why": {"type": ["string", "null"], "description": "Why, in one plain sentence."},
     "precision": {
      "anyOf": [{"$ref": "#/$defs/Precision"}, {"type": "null"}],
@@ -1298,7 +1386,8 @@
       }
      ],
      "description": "The pair's state where it is not counted, with its reason; none reads counted."
-    }
+    },
+    "open_on_unread": {"type": "boolean", "description": "Whether one of the two would be shown ahead with the trials not read on every check left out, and is not with them: more cases do not settle it until the checks are recorded."}
    },
    "additionalProperties": false,
    "description": "Two arms of a choice on one aspect: the difference between them, and which one is shown ahead."
@@ -1333,6 +1422,20 @@
      "type": "array",
      "items": {"type": "string"},
      "description": "Each check in `checks` that is no goal check, as the rule names it: the measure's reader name and the value it must hold for the trial to pass (`Never topped up is false`); the other value fails the trial. Goal checks are named on the page's glossary, so the rule sums them up as every goal check."
+    },
+    "declared": {
+     "description": "Whether the aspect's design declares the checks a pass is made of; else a pass holds every check.",
+     "type": "boolean"
+    },
+    "outside": {
+     "description": "The checks and judged dimensions graded too that the declared pass leaves out, by key: they fail no trial, and `also_graded` reads each.",
+     "items": {"type": "string"},
+     "type": "array"
+    },
+    "guardrail_checks": {
+     "description": "The check measures declared guardrails, by key, where the pass is declared: decided apart, so they fail no trial.",
+     "items": {"type": "string"},
+     "type": "array"
     },
     "no_criterion": {"type": "integer", "description": "Trials that passed with nothing to fail them, across every arm."}
    },
@@ -1384,6 +1487,10 @@
     "means": {
      "type": ["string", "null"],
      "description": "What the decomposition means, in one sentence."
+    },
+    "case_spread": {
+     "type": ["number", "null"],
+     "description": "One case's spread of the change at today's repeats, in points: the repeats' noise plus how far the arms disagree about a case, never below that noise. What a rerun is sized by."
     }
    },
    "additionalProperties": false,
@@ -1457,7 +1564,11 @@
     "cases": {
      "type": "array",
      "items": {"type": "integer"},
-     "description": "The paired cases the interval rests on."
+     "description": "Each arm's usable cases, the control's then the arm's."
+    },
+    "paired_cases": {
+     "type": ["integer", "null"],
+     "description": "The cases both arms ran, which the change is read on case by case; none where that is every case of the arm with fewer, 0 where they share too few to pair and each arm is read on its own cases."
     },
     "confirmatory": {
      "type": ["boolean", "null"],
@@ -1492,6 +1603,11 @@
       }
      ],
      "description": "The margin at which the reading would read the other way, in points."
+    },
+    "open_on_unread": {
+     "type": "array",
+     "items": {"enum": ["zero", "margin"], "type": "string"},
+     "description": "What the trials the arms answered would show if those not read on every check were left out, and do not show with them: which way the change goes (zero), or which side of the margin it is on (margin). More cases settle neither until the checks are recorded."
     }
    },
    "additionalProperties": false,
@@ -1580,13 +1696,22 @@
     "lost": {
      "type": "object",
      "additionalProperties": {"type": "integer"},
-     "description": "Trials lost, by cause."
+     "description": "Trials lost, by cause: `pass_unread` counts those a check the aspect declares its pass is made of was not read on, which its pass leaves out."
     },
     "usable": {
      "type": ["integer", "null"],
      "description": "Trials that produced a usable measurement."
     },
     "passed": {"type": ["integer", "null"], "description": "Trials that passed."},
+    "every_check": {
+     "anyOf": [{"$ref": "#/$defs/EveryCheck"}, {"type": "null"}],
+     "description": "The count with every check held, where the aspect declares the checks its pass is made of; none where it declares none, and `passed` is that count."
+    },
+    "unread_pass_checks": {
+     "type": "object",
+     "additionalProperties": {"$ref": "#/$defs/UnreadPassCheck"},
+     "description": "The checks the aspect declares its pass is made of that were not read on every trial the arm answered, by key."
+    },
     "failed": {
      "type": "object",
      "additionalProperties": {"type": "integer"},
@@ -2375,6 +2500,80 @@
     "reach"
    ],
    "title": "CaveatEntry",
+   "type": "object"
+  },
+  "EveryCheck": {
+   "additionalProperties": false,
+   "description": "How many of an arm's trials held every check, beside the count its aspect's declared pass gives.",
+   "properties": {
+    "passed": {"description": "Trials that held every check they were graded on.", "type": "integer"},
+    "usable": {
+     "description": "Trials every check decided: fewer than the pass's own where a judge could not tell on a check it leaves out.",
+     "type": "integer"
+    }
+   },
+   "required": ["passed", "usable"],
+   "type": "object"
+  },
+  "UnreadPassCheck": {
+   "additionalProperties": false,
+   "description": "How far an arm was read on one check of its aspect's declared pass, where not on every trial.",
+   "properties": {
+    "read": {"description": "Of `trials`, those it was read on.", "type": "integer"},
+    "trials": {
+     "description": "Answered trials on the cases it applies to: those any arm was read on it.",
+     "type": "integer"
+    },
+    "cases": {"description": "The arm's cases it applies to.", "type": "integer"}
+   },
+   "required": ["read", "trials", "cases"],
+   "type": "object"
+  },
+  "AlsoGraded": {
+   "additionalProperties": false,
+   "description": "One check graded on some aspects that is no part of a pass there.",
+   "properties": {
+    "check": {"description": "The check's measure key, or the judged dimension's.", "type": "string"},
+    "held_as": {
+     "anyOf": [{"type": "string"}, {"type": "null"}],
+     "description": "A check that is no goal check at the value that holds it (`Never topped up is false`); none on a goal check or a judged dimension, which its name says."
+    },
+    "aspects": {
+     "description": "The aspects it was graded on outside the pass, by id.",
+     "items": {"type": "string"},
+     "type": "array"
+    },
+    "arms": {
+     "additionalProperties": {"$ref": "#/$defs/AlsoGradedArm"},
+     "description": "Each arm it graded, by id.",
+     "type": "object"
+    }
+   },
+   "required": ["check", "aspects", "arms"],
+   "type": "object"
+  },
+  "AlsoGradedArm": {
+   "additionalProperties": false,
+   "description": "How often one arm held one check no pass is made of.",
+   "properties": {
+    "passed": {"description": "Trials that held it, over the check's aspects.", "type": "integer"},
+    "graded": {"description": "Trials it graded there.", "type": "integer"},
+    "rate": {
+     "anyOf": [{"type": "integer"}, {"type": "number"}, {"type": "null"}],
+     "description": "The aspects' own shares averaged, each weighed alike, 0 to 1; none with `missing` or `apart`."
+    },
+    "missing": {
+     "description": "The aspects it graded another arm on and not this one, by id.",
+     "items": {"type": "string"},
+     "type": "array"
+    },
+    "apart": {
+     "description": "The aspects it graded the arm on that keep the arm's results apart, so it has no one count there, by id.",
+     "items": {"type": "string"},
+     "type": "array"
+    }
+   },
+   "required": ["passed", "graded"],
    "type": "object"
   },
   "FalseSeparation": {
@@ -3544,7 +3743,7 @@
       }
      ],
      "default": null,
-     "description": "For more evidence: the cases to add per arm named (on fresh cases, the cases to run), read from the figure it would settle, planned before it runs, so that once the runs it launches are in the campaign that reads it, a design of that size clears the line the caveat is lifted by, on the interval it is lifted by, at least four times in five if the truth is today's estimate. It counts cases the launch keeps and did not reuse (limits: axis_may_not_generate), and holds only for arms launched in one call with the control (limits: unpaired_arms). For a step whose first call is campaign_create, the line is the one the created campaign reads, never this report's.",
+     "description": "For more evidence: the cases to add per arm named (on fresh cases, the cases to run), read from the figure it would settle, planned before it runs, so that once the runs it launches are in the campaign that reads it, a design of that size clears the line the caveat is lifted by, on the interval it is lifted by, about four times in five if the truth is today's estimate. It counts cases the launch keeps and did not reuse (limits: axis_may_not_generate), and holds only for arms launched in one call with the control (limits: unpaired_arms). For a step whose first call is campaign_create, the line is the one the created campaign reads, never this report's.",
      "title": "Planned Cases"
     },
     "unsized": {
@@ -3554,7 +3753,9 @@
         "no_interval",
         "no_spread",
         "on_the_line",
+        "past_any_plan",
         "no_count",
+        "not_read",
         "nothing_to_settle"
        ],
        "type": "string"

@@ -14,11 +14,18 @@ in the period the backup ran.
 :meth:`GfsRetention.select` is pure (records in, keep/delete split out, nothing mutated) so the
 engine can dry-run a prune before deleting anything. The record is a small generic value
 (:class:`BackupRecord`), so this composes over an ``ObjectStore`` listing as readily as a DB table.
+
+A listing cannot tell a backup that restores from one that does not. A caller that knows which ones
+passed restore verification names them in ``eligible``: the policy then judges only those, and every
+other listed backup is reported in :attr:`RetentionDecision.not_judged` and left alone. Without it,
+a run of nights whose backups failed verification would fill the newest daily/weekly/monthly slots
+and push the older backups that restore out of the window, trading restorable backups for
+unrestorable ones.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -45,10 +52,16 @@ class BackupRecord:
 
 @dataclass(frozen=True, slots=True)
 class RetentionDecision:
-    """The outcome of applying a policy: what to keep, what to prune."""
+    """The outcome of applying a policy: what to keep, what to prune, and what was not judged.
+
+    ``keep`` and ``delete`` hold only judged records. ``not_judged`` holds the listed records the
+    caller's ``eligible`` left out: the policy neither kept nor deleted them, and retention never
+    deletes them; removing one is the caller's own explicit delete.
+    """
 
     keep: tuple[BackupRecord, ...]
     delete: tuple[BackupRecord, ...]
+    not_judged: tuple[BackupRecord, ...] = ()
 
 
 def _day_key(when: datetime) -> _PeriodKey:
@@ -89,33 +102,42 @@ class GfsRetention:
             monthly=config.retention_monthly,
         )
 
-    def select(self, records: Iterable[BackupRecord]) -> RetentionDecision:
+    def select(self, records: Iterable[BackupRecord], *, eligible: Collection[str] | None = None) -> RetentionDecision:
         """Split records into keep/delete by the newest-per-period policy.
 
         :param records: the candidate backups (any order).
-        :return: the keep/delete decision (input records preserved, never mutated).
+        :param eligible: the keys of the records the policy may judge, or ``None`` to judge every
+            record. A record whose key is not in it occupies no slot, displaces no judged record and
+            lands in ``not_judged``, never in ``delete``. A key naming no record is ignored (that
+            backup may already be gone); an empty collection judges nothing.
+        :return: the keep/delete/not_judged decision (input records preserved, never mutated).
+        :raises TypeError: when ``eligible`` is a ``str`` or ``bytes`` (a string is a collection
+            of its characters and would judge nothing), or holds a key that is not a ``str``
+            (it could never match a record's key).
         """
         ordered = sorted(records, key=lambda r: (r.created_at, r.key), reverse=True)
-        daily = self._period_keepers(ordered, _day_key, self._daily)
-        weekly = self._period_keepers(ordered, _week_key, self._weekly)
-        monthly = self._period_keepers(ordered, _month_key, self._monthly)
+        judged, not_judged = _split_eligible(ordered, eligible)
+        daily = self._period_keepers(judged, _day_key, self._daily)
+        weekly = self._period_keepers(judged, _week_key, self._weekly)
+        monthly = self._period_keepers(judged, _month_key, self._monthly)
         keep_keys = daily | weekly | monthly
 
-        keep = tuple(r for r in ordered if r.key in keep_keys)
-        delete = tuple(r for r in ordered if r.key not in keep_keys)
+        keep = tuple(r for r in judged if r.key in keep_keys)
+        delete = tuple(r for r in judged if r.key not in keep_keys)
         log.info(
             "gfs retention evaluated",
             extra={
                 "extra_data": {
                     "keep": len(keep),
                     "delete": len(delete),
+                    "not_judged": len(not_judged),
                     "daily_keepers": len(daily),
                     "weekly_keepers": len(weekly),
                     "monthly_keepers": len(monthly),
                 }
             },
         )
-        return RetentionDecision(keep=keep, delete=delete)
+        return RetentionDecision(keep=keep, delete=delete, not_judged=not_judged)
 
     @staticmethod
     def _period_keepers(
@@ -133,3 +155,54 @@ class GfsRetention:
             newest_in_period.setdefault(period_of(record.created_at), record.key)
         recent_periods = list(newest_in_period)[:keep_periods]
         return {newest_in_period[period] for period in recent_periods}
+
+
+def _split_eligible(
+    ordered: list[BackupRecord], eligible: Collection[str] | None
+) -> tuple[list[BackupRecord], tuple[BackupRecord, ...]]:
+    """Split ``ordered`` into the records the policy judges and the ones it must leave alone.
+
+    The order of ``ordered`` is kept in both parts. A non-empty ``eligible`` that matches none of the listed records
+    logs a WARNING with both counts and a sample key of each, since a key in the wrong form judges nothing on every
+    night.
+
+    :param ordered: every listed record, newest first
+    :ptype ordered: list[BackupRecord]
+    :param eligible: the keys the policy may judge, or ``None`` for all of them
+    :ptype eligible: Collection[str] | None
+    :return: the judged records, and the records left out of judging
+    :rtype: tuple[list[BackupRecord], tuple[BackupRecord, ...]]
+    :raises TypeError: when ``eligible`` is a ``str`` or ``bytes``, or holds a key that is not a ``str``
+    """
+    if eligible is None:
+        return ordered, ()
+    if isinstance(eligible, (str, bytes)):
+        raise TypeError(
+            f"eligible must be a collection of backup keys, not one {type(eligible).__name__}: "
+            "a string is a collection of its characters, which would judge nothing. pass [key] for one key"
+        )
+    allowed = frozenset(eligible)
+    strays = sorted(repr(key) for key in allowed if not isinstance(key, str))
+    if strays:
+        raise TypeError(
+            f"eligible keys must be str, the type of a backup record's key; got {', '.join(strays)}. "
+            "a ClusterBackup set's key is str(backup_id)"
+        )
+    judged = [record for record in ordered if record.key in allowed]
+    not_judged = tuple(record for record in ordered if record.key not in allowed)
+    if allowed and ordered and not judged:
+        # keys in the wrong form (object keys handed to ClusterBackup, run ids to BackupEngine) match nothing: nothing
+        # is ever pruned and the bucket grows without bound, so say so on the first night. One key naming no listed
+        # backup stays silent: that backup may already be gone
+        log.warning(
+            "retention eligible matched no listed backup; nothing is judged or pruned",
+            extra={
+                "extra_data": {
+                    "listed": len(ordered),
+                    "eligible": len(allowed),
+                    "sample_listed_key": ordered[0].key,
+                    "sample_eligible_key": min(allowed),
+                }
+            },
+        )
+    return judged, not_judged

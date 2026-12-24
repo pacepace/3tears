@@ -21,8 +21,8 @@ slice's failed trials (aspect, arm and stratum: every trial its pass rule failed
 ``failed`` counts them), so a page can say how many trials failed beside the examples it shows; each example's case
 input and every judged dimension's reason (``Example.reasons``), where an example's ``reason`` is the primary
 dimension's alone; and, for each two aspects, the cases both ran and those only one ran, by stored case id. A tally is
-left out where the bundle's trials cannot give it whole: an aspect the bundle capped before every failure was kept, a
-pair of aspects either of which left trials out. Left out reads as not counted, never as none. Each aspect also states
+read over every trial of every case, whether the bundle holds its row or not, and left out where the bundle does not say
+how each ended. Left out reads as not counted, never as none. Each aspect also states
 how a trial on it passes (``Aspect.pass_rule``, with ``graded_by`` and ``description`` read from it), and each contrast
 what its test counted, copied off its comparison: the cases each side read, whether it paired them and the arms'
 correlation across them, so an analyst can say "paired over 60 cases". An uncounted input (the retired report planner's)
@@ -59,9 +59,10 @@ from functools import partial
 from types import MappingProxyType
 from typing import Any, Literal
 
+from threetears.evals.analysis.also_graded import also_graded
 from threetears.evals.analysis.arms import writer_arms
 from threetears.evals.analysis.bundle.caps import capped_text
-from threetears.evals.analysis.bundle.comparisons import described_measures
+from threetears.evals.analysis.bundle.comparisons import described_measures, unread_ends
 from threetears.evals.analysis.bundle.schema import (
     FLOOR_COST_MEASURE,
     SEPARATED_VERDICTS,
@@ -79,12 +80,24 @@ from threetears.evals.analysis.bundle.schema import (
     TrialRow,
 )
 from threetears.evals.analysis.bundle.measures import JUDGED_HOST_DROP
+from threetears.evals.analysis.bundle.trials import (
+    case_outcomes,
+    counts_every_trial,
+    declared_pass_checks,
+    holds_every_failure,
+)
 from threetears.evals.analysis.campaign_bundle import KIND_MEANS, CampaignBundle
 from threetears.evals.analysis.cells import split_arms
 from threetears.evals.analysis.aa_check import check_reading
 from threetears.evals.analysis.checks import Check
-from threetears.evals.analysis.campaign_readings import AspectReading, PairReading, reading_name
-from threetears.evals.analysis.floors import floor_subject
+from threetears.evals.analysis.campaign_readings import (
+    AspectReading,
+    PairReading,
+    bar_unread,
+    open_on_unread,
+    reading_name,
+)
+from threetears.evals.analysis.floors import FloorStatus, floor_projection, floor_readings, floor_subject, read_floor
 from threetears.evals.analysis.depth import REPEATS_FLOOR
 from threetears.evals.analysis.depth import Precision as BundlePrecision
 from threetears.evals.analysis.depth_reading import AspectDepth, aspect_depth
@@ -92,11 +105,15 @@ from threetears.evals.kernel.numbers import format_number
 from threetears.evals.schema.reading_states import Coordinate, StateOf
 from threetears.evals.analysis.comparison_luck import (
     Observations,
+    cells_failed,
+    cells_left_out,
     cells_read,
+    cells_unknown,
     comparison_luck,
     cost_observations,
     luck_over_rigs,
     luck_read,
+    luck_unclaimed,
 )
 from threetears.evals.analysis.completeness import bundle_stopped_short, unfinished_opening
 from threetears.evals.analysis.caveats import evidence_of, gate_of, raise_caveats, screen
@@ -104,6 +121,10 @@ from threetears.evals.analysis.report_input import (
     SHARE_UNIT,
     ANALYST_ASPECT_FIELDS,
     ANALYST_CONTRAST_FIELDS,
+    AlsoGraded,
+    AlsoGradedArm,
+    EveryCheck,
+    UnreadPassCheck,
     ApparatusConfound,
     Arm,
     Aspect,
@@ -121,6 +142,7 @@ from threetears.evals.analysis.report_input import (
     Depth,
     Example,
     FailedTrials,
+    FloorRate,
     FloorRead,
     GateRun,
     Judged,
@@ -167,9 +189,11 @@ from threetears.evals.kernel.metrics import (
     MATCH_MEASURE,
     RUBRIC_FAMILY,
     MetricDescriptor,
+    goal_check_measure,
     goal_check_of,
     reads_as_share,
 )
+from threetears.evals.kernel.scoring import PassStandard
 from threetears.evals.kernel.surface import CellFacts
 from threetears.evals.kernel.usage_capture import PRODUCTION_COST_SOURCES, ProductionCostSource
 
@@ -345,6 +369,7 @@ class _Builder:
                     PriorInsight(statement=insight.statement, confidence=insight.confidence)
                     for insight in bundle.aspects[0].prior_insights
                 ],
+                "also_graded": self.also_graded(),
                 **tallies,
                 # Only where a run recorded its rig, so an input over runs that recorded none carries no key.
                 **({"apparatus": apparatus} if (apparatus := self.apparatus()) is not None else {}),
@@ -367,6 +392,7 @@ class _Builder:
             run_date=max(created)[:10] if created else None,
             provenance=provenance,
             synthetic=False,
+            volume_per_month=bundle.declaration.volume_per_month,
         )
 
     def arms(self) -> list[Arm]:
@@ -527,16 +553,21 @@ class _Builder:
 
     def pass_rule(self, aspect: AnalysisContextBundle, *, k: int | None) -> PassRule:
         """How a trial on the aspect passes, as the bundle's census decided it (``read_trial``): every check, every
-        capability dimension at the behavior's threshold, a boundary dimension apart; and the trials that passed with
-        nothing to fail them."""
+        capability dimension at the behavior's threshold, a boundary dimension apart, or only those its design declares
+        a pass is made of; and the trials that passed with nothing to fail them."""
         threshold = aspect.frontier.rubric_threshold
+        declared = declared_pass_checks(aspect.declared)
+        standard = PassStandard(threshold=threshold, catalog=aspect.measure_catalog, pass_checks=declared)
         judged = [measure for measure in aspect.judged_measures if measure.family == RUBRIC_FAMILY]
-        dimensions = sorted(measure.name for measure in judged if measure.axis == "capability")
-        checks = sorted(
+        graded = sorted(measure.name for measure in judged if measure.axis == "capability")
+        dimensions = [name for name in graded if standard.holds(name)]
+        every = sorted(
             name
             for name, descriptor in aspect.measure_catalog.items()
             if goal_check_of(name) is not None or name == MATCH_MEASURE or descriptor.is_check
         )
+        checks = [name for name in every if standard.holds(name)]
+        guardrails = [name for name in every if name not in checks and aspect.measure_catalog[name].guardrail]
         named = [check_held(name, aspect.measure_catalog[name]) for name in checks if goal_check_of(name) is None]
         criteria: list[PassCriterion] = []
         if any(goal_check_of(name) is not None for name in checks):
@@ -546,13 +577,43 @@ class _Builder:
         return PassRule(
             criteria=criteria,
             threshold=threshold,
-            label=pass_threshold_label(k, threshold, criteria=criteria, checks=named),
+            label=pass_threshold_label(k, threshold, criteria=criteria, checks=named, declared=len(declared)),
             dimensions=dimensions,
             boundary=sorted(measure.name for measure in judged if measure.axis == "boundary"),
             checks=checks,
             named_checks=named,
             no_criterion=sum(row.no_criterion for row in aspect.scoreboard),
+            declared=bool(declared),
+            outside=[name for name in (*every, *graded) if name not in {*checks, *dimensions, *guardrails}],
+            guardrail_checks=guardrails,
         )
+
+    def also_graded(self) -> list[AlsoGraded]:
+        """Each check an aspect's declared pass leaves out, once, over the aspects that do
+        (:func:`~threetears.evals.analysis.also_graded.also_graded`)."""
+        catalog = {
+            name: described for aspect in self.bundle.aspects for name, described in aspect.measure_catalog.items()
+        }
+        return [
+            AlsoGraded(
+                check=check.name,
+                held_as=check_held(check.name, catalog[check.name])
+                if check.name in catalog and goal_check_of(check.name) is None
+                else None,
+                aspects=list(check.aspects),
+                arms={
+                    self.arm(key): AlsoGradedArm(
+                        passed=arm.passed,
+                        graded=arm.graded,
+                        rate=arm.rate,
+                        missing=list(arm.missing),
+                        apart=list(arm.apart),
+                    )
+                    for key, arm in check.arms.items()
+                },
+            )
+            for check in also_graded(self.bundle.aspects)
+        ]
 
     def reading(self, row: AspectReading) -> Reading:
         """One candidate's reading on its aspect, as code read it."""
@@ -567,9 +628,11 @@ class _Builder:
             control_passed=f"{row.control_passed} of {row.control_trials}",
             arm_passed=f"{row.arm_passed} of {row.arm_trials}",
             cases=[row.control_cases, row.arm_cases],
+            paired_cases=row.paired_cases,
             confirmatory=row.confirmatory,
             why=row.reason or None,
             precision=self.precision(row.precision),
+            open_on_unread=open_on_unread(row, self.of_aspect(row.aspect)),
         )
 
     def pair(self, pair: PairReading) -> PairRead:
@@ -584,8 +647,10 @@ class _Builder:
             confirmatory=pair.confirmatory,
             passed=(f"{pair.first_passed} of {pair.first_trials}", f"{pair.second_passed} of {pair.second_trials}"),
             cases=(pair.first_cases, pair.second_cases),
+            paired_cases=pair.paired_cases,
             why=pair.reason or None,
             precision=self.precision(pair.precision),
+            open_on_unread=bool(open_on_unread(pair, self.of_aspect(pair.aspect))),
         )
 
     def precision(self, precision: BundlePrecision | None) -> Precision | None:
@@ -598,6 +663,7 @@ class _Builder:
             limited_by=self.arm(precision.limited_by) if precision.limited_by is not None else None,
             between_case_share=precision.between_share,
             means=REPEATS_FLOOR,
+            case_spread=precision.case_spread,
         )
 
     def floors(self) -> list[FloorRead]:
@@ -616,6 +682,11 @@ class _Builder:
                 worst_drop=status.worst_drop,
                 margin=status.margin,
                 short_by=status.short_by,
+                to_settle=[
+                    FloorRate(reading=rate.reading, change=rate.change, cases=rate.cases, case_spread=rate.case_spread)
+                    for rate in status.to_settle
+                ],
+                open_on_unread=self.floor_on_unread(status),
                 # Worded here, the rate named as the floor read it off its aspect: the readings hold it by its key.
                 reason=status.reason(
                     floor_subject(status.decision, self.of_aspect(status.aspect)),
@@ -624,6 +695,23 @@ class _Builder:
             )
             for status in self.bundle.readings.floors
         ]
+
+    def floor_on_unread(self, status: FloorStatus) -> bool:
+        """Whether only trials that were not read keep a floor open, by the projection a page sizes it by."""
+        aspect, control = self.of_aspect(status.aspect), self.bundle.readings.control
+        floor = next((held for held in self.bundle.declaration.floors if held.key == status.floor), None)
+        if status.status != "unclear" or control is None or floor is None:
+            return False
+        figures = floor_readings(aspect, control, status.arm)
+        if all(rate.unknown is None for rate in figures.rates):
+            return False
+        verdict = read_floor(
+            floor, figures, control=self.bundle.readings.control_label or control, candidate=status.arm_label
+        )
+        projection = floor_projection(verdict)
+        return status.decision.unknown_passes is not None or (
+            projection is not None and projection.if_observed.kind == "unread"
+        )
 
     def bars(self) -> list[BarRead]:
         """Every arm against every absolute bar, as code read it."""
@@ -638,7 +726,10 @@ class _Builder:
                 value=status.value,
                 interval=status.interval,
                 # Worded here, the measure named as its aspect's catalog names it: the readings hold its key.
-                why=status.reason(reading_name(self.of_aspect(status.aspect), status.measure)),
+                why=status.reason(
+                    reading_name(self.of_aspect(status.aspect), status.measure),
+                    unread=bar_unread(status, self.of_aspect(status.aspect)),
+                ),
             )
             for status in self.bundle.readings.bars
         ]
@@ -675,7 +766,10 @@ class _Builder:
             Criterion(
                 id=f"{aspect.aspect}/bar/{bar.measure_id}",
                 kind="bar",
-                measure=bar.measure_id,
+                # A bar on a goal check names it by its text; its figures stand under the check's measure.
+                measure=checked
+                if (checked := goal_check_measure(bar.measure_id)) in aspect.measure_catalog
+                else bar.measure_id,
                 direction=bar.direction,
                 threshold=bar.threshold,
                 aspect=aspect.aspect,
@@ -719,6 +813,13 @@ class _Builder:
                 else None,
                 # None where the census read none, which the row leaves out of its document.
                 pricing=_pricing(row.pricing),
+                # None where the aspect declares no pass checks, or where the arm has no one count of passes.
+                every_check=EveryCheck(passed=held.passed, usable=held.usable)
+                if (held := row.held_every_check) is not None and row.variant_key not in split
+                else None,
+                unread_pass_checks={
+                    key: UnreadPassCheck(**short.model_dump()) for key, short in row.unread_pass_checks.items()
+                },
                 # The typed fact a reader withholds the row's counts by: never the counts' absence, which an input
                 # that never stated them shares.
                 state=_split_state(split[row.variant_key]) if row.variant_key in split else None,
@@ -1086,7 +1187,14 @@ class _Builder:
     ) -> Contrast:
         """One arm against another on one reading, from what each scored case by case."""
         (before, after), counts, paired = cells_read(cells, kind, name)
+        ends = unread_ends((kind, name), aspect.measure_catalog, aspect.judged_measures)
         base, arm = cells
+        delta = math.fsum(after) / len(after) - math.fsum(before) / len(before)
+        luck = luck_read((before, after) if paired else None, counts, cells_unknown(cells, kind, name, ends=ends))
+        left_out = cells_left_out(cells, kind, name) if ends is None else None
+        failed = cells_failed(cells, kind, name, favoured=_favoured(aspect, kind, name, delta))
+        if failed and left_out is not None:
+            luck = luck_unclaimed(luck, left_out, (base.ran or 0, arm.ran or 0))
         return Contrast(
             arm=self.arm(arm.variant_key),
             control=self.arm(base.variant_key),
@@ -1094,13 +1202,15 @@ class _Builder:
             measure=name,
             aspect=aspect.aspect,
             verdict="untested",
-            delta=math.fsum(after) / len(after) - math.fsum(before) / len(before),
+            delta=delta,
             reason=_NO_CONTROL,
             n_cases=len(after),
             control_n_cases=len(before) if len(before) != len(after) else None,
             paired=paired,
             aa=_aa_check(aspect.checks, check_reading(kind, name), arm.variant_key),
-            **luck_read((before, after) if paired else None, counts),
+            **luck,
+            unread_left_out=left_out,
+            failed_left_out=failed or None,
         )
 
     def described(self, aspect: AnalysisContextBundle, one: DescriptiveContrast) -> Contrast:
@@ -1201,6 +1311,8 @@ class _Builder:
             reason=comparison.untested_reason or comparison.not_separated_reason,
             **_analyst_only(ANALYST_CONTRAST_FIELDS, counted, partial(_test_counts, comparison)),
             **(comparison_luck(aspect, comparison) if counted else {}),
+            unread_left_out=comparison.unread_left_out,
+            failed_left_out=comparison.failed_left_out or None,
             aa=aa,
             state=_set_aside_by(aa, comparison),
         )
@@ -1317,16 +1429,19 @@ class _Builder:
 
     def failed_trials(self) -> list[FailedTrials]:
         """Each slice's failed trials, every trial its pass rule failed for any cause, as the scoreboard's ``failed``
-        counts them, on every aspect whose trials the bundle holds every failure of (:func:`_holds_every_failure`); a
-        slice of an aspect it does not is left out, so it reads as not counted."""
+        counts them, over every trial of every case
+        (:func:`~threetears.evals.analysis.bundle.trials.case_outcomes`); a slice of an aspect whose bundle does not
+        say how each ended is left out, so it reads as not counted."""
         arms = {arm.id: index for index, arm in enumerate(self.arms())}
         counts: dict[tuple[str, str, str | None], int] = {}
         for aspect in self.ordered:
-            if not _holds_every_failure(aspect):
+            if not (counts_every_trial(aspect) or holds_every_failure(aspect)):
                 continue
-            for trial in aspect.trials:
-                key = (aspect.aspect, self.arm(trial.arm), trial.stratum)
-                counts[key] = counts.get(key, 0) + int(trial.state == "failed")
+            for case in case_outcomes(aspect):
+                for board, ended in zip(aspect.scoreboard, case.arms, strict=True):
+                    if ended:
+                        key = (aspect.aspect, self.arm(board.variant_key), case.stratum)
+                        counts[key] = counts.get(key, 0) + sum(state == "failed" for state, _ in ended)
         place = {aspect.aspect: index for index, aspect in enumerate(self.ordered)}
         ordered = sorted(counts, key=lambda key: (place[key[0]], arms.get(key[1], len(arms)), key[1], key[2] or ""))
         return [
@@ -1336,11 +1451,11 @@ class _Builder:
 
     def case_overlap(self) -> list[CaseOverlap]:
         """For each two aspects, in the input's aspect order, the distinct cases both ran and those only one ran, by
-        stored case id; a pair either of whose aspects left trials out of the bundle is left out, since a case all
-        of whose trials were left out is missing from its set."""
+        stored case id; a pair either of whose aspects does not say how every trial ended is left out, since a case
+        all of whose trials its bundle left out is missing from its set."""
         aspects = self.bundle.aspects
-        cases = {aspect.aspect: {trial.case_id for trial in aspect.trials} for aspect in aspects}
-        whole = [aspect.aspect for aspect in aspects if aspect.trials_omitted == 0]
+        cases = {aspect.aspect: {case.case_id for case in case_outcomes(aspect)} for aspect in aspects}
+        whole = [aspect.aspect for aspect in aspects if counts_every_trial(aspect)]
         return [
             CaseOverlap(
                 aspects=(first, second),
@@ -1537,6 +1652,20 @@ def _apart(control: float | None, arm: float | None) -> float | None:
     return None if control is None or arm is None else arm - control
 
 
+def _favoured(
+    aspect: AnalysisContextBundle, kind: Literal["trial", "measure", "judged"], name: str, delta: float
+) -> Literal[0, 1] | None:
+    """Which of two arms a gap on a reading favours, the one read against (0) or the compared one (1); None for no gap,
+    and where neither end of the reading is better."""
+    if kind == "measure":
+        higher = aspect.measure_catalog[name].higher_is_better
+    else:
+        higher = next((judged.higher_is_better for judged in aspect.judged_measures if judged.name == name), True)
+    if higher is None or not delta:
+        return None
+    return 1 if (delta > 0) == higher else 0
+
+
 #: How far, as a share of the whole cost gap, sources may move against it and still leave the rest a share each: past it,
 #: "a share of the gap" is a share of what is left after they cancel, which no reader means by it.
 _AGAINST_THE_GAP = 0.05
@@ -1675,8 +1804,8 @@ def _of_units(aspect: AnalysisContextBundle, tier: JudgeEvidenceTier) -> bool:
 
 
 def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str, Any]:
-    """A claim reading's criterion and its arms' cells lost, pending, unread by the host's reader, silent, past the
-    web budget, lost to a failed web step and read from a recorded web, by arm label, each where any arm has one; and
+    """A claim reading's criterion and its arms' cells lost, pending, unread by the host's reader, silent, with
+    nothing able to check their claims, past the web budget, lost to a failed web step and read from a recorded web, by arm label, each where any arm has one; and
     on a grounded share each arm's bracket, where it has one."""
 
     def by_arm(count: Callable[[JudgedArm], int]) -> dict[str, int]:
@@ -1692,6 +1821,8 @@ def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str
         "pending": by_arm(lambda held: held.n_claim_pending),
         "unread": by_arm(lambda held: held.n_claim_unread),
         "silent": by_arm(lambda held: held.n_claim_silent),
+        "unchecked": by_arm(lambda held: held.n_claim_unchecked),
+        "dropped": by_arm(lambda held: held.n_claims_dropped),
         "web_skipped": by_arm(lambda held: held.n_web_skipped),
         "web_unstored": by_arm(lambda held: held.n_web_unstored),
         "web_lost": by_arm(lambda held: held.n_web_lost),
@@ -1715,9 +1846,12 @@ def _pass_rule_sentence(rule: PassRule) -> str:
     """How a trial on an aspect passes, in one plain sentence built from its pass rule: goal checks summed up, every
     other check named as the rule names it (``PassRule.named_checks``)."""
     judged = "every judged dimension, guardrails aside," if rule.boundary else "every judged dimension"
+    goals = "every goal check passed"
+    if rule.declared:
+        judged, goals = "each judged dimension its pass declares", "each goal check its pass declares passed"
     held = [
         "its candidate did not fail",
-        *(["every goal check passed"] if "goal_checks" in rule.criteria else []),
+        *([goals] if "goal_checks" in rule.criteria else []),
         *rule.named_checks,
         *([f"{judged} scored at least {rule.threshold} of 5"] if rule.dimensions else []),
     ]
@@ -1855,13 +1989,6 @@ def _in_example_pool(trial: TrialRow, primary: str | None) -> bool:
     if primary is not None:
         return trial.judged.get(primary) == 0
     return trial.state == "failed"
-
-
-def _holds_every_failure(aspect: AnalysisContextBundle) -> bool:
-    """Whether an aspect's trials hold every trial its run failed. None was left out of the bundle; or the cap, which
-    keeps every failed and lost trial before any that passed, kept one that passed, so only passed trials were left
-    out."""
-    return aspect.trials_omitted == 0 or any(trial.state == "passed" for trial in aspect.trials)
 
 
 def _started(text: str, chars: int) -> str:

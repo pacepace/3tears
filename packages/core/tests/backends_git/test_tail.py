@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Sequence
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from threetears.core.backends.git.wire import (
     encode_failure,
     encode_request,
 )
+from threetears.nats.errors import OpLogError
 from threetears.nats.oplog import AppendResult, OpRecord
 
 
@@ -36,7 +38,8 @@ class SequenceConflict(Exception):
 
 
 class MemoryLog:
-    """an op-log in memory: append with an expected-sequence check and id dedup, replay from a sequence."""
+    """an op-log in memory: append with an expected-sequence check and id dedup, replay from a sequence. Each
+    appended op is stamped with the time it was stored, as a JetStream stream stamps it."""
 
     def __init__(self) -> None:
         self.records: list[OpRecord] = []
@@ -51,7 +54,7 @@ class MemoryLog:
         if expected_last_seq != await self.last_seq():
             raise SequenceConflict(f"expected {expected_last_seq}, log is at {await self.last_seq()}")
         seq = await self.last_seq() + 1
-        self.records.append(OpRecord(seq, payload, op_id))
+        self.records.append(OpRecord(seq, payload, op_id, stored_at=datetime.now(UTC)))
         return AppendResult(seq, False)
 
     async def replay(self, from_seq: int) -> AsyncIterator[OpRecord]:
@@ -331,6 +334,49 @@ async def test_commit_listeners_hear_every_commit(make_repo: Any, git_cli: Any) 
     assert [result.paths for result in heard] == [("stories/one/scene.md",), ("stories/two/new.md",)]
 
 
+async def test_a_listener_can_tell_the_sweeps_commits_from_an_intents(make_repo: Any, git_cli: Any) -> None:
+    """Flips if a commit the sweep made reaches a listener looking like one a caller asked for: a host that meters
+    its users' commits counts an intent once and must not count the sweep's commit of the same edits as another."""
+    repo = await seeded(make_repo, git_cli, safety_idle=timedelta(0), sweep_interval=timedelta(hours=1))
+    one = tail(MemoryLog())
+    await repo.add_tail(one)
+    heard: list[CommitResult] = []
+
+    async def listen(result: CommitResult) -> None:
+        heard.append(result)
+
+    repo.on_committed(listen)
+    await repo.commit_files({"stories/two/new.md": b"x\n"}, "create")
+    await one.save(repo, payload=op("stories/one/scene.md", add="saved"), op_id="a")
+    await repo.sweep()  # the loop's pass, run here: the loop itself sleeps an hour
+    assert [(result.paths, result.swept) for result in heard] == [
+        (("stories/two/new.md",), False),
+        (("stories/one/scene.md",), True),
+    ]
+
+
+async def test_sweep_commits_idle_saved_edits_now_and_says_what_it_made(make_repo: Any, git_cli: Any) -> None:
+    """Flips if a host that opened a repository with saved edits must wait for the sweep loop, or must commit them
+    itself (as no sweep commit: unmetered apart, and no stale-hand-edit warning)."""
+    repo = await seeded(make_repo, git_cli, safety_idle=timedelta(0), sweep_interval=timedelta(hours=1))
+    one = tail(MemoryLog())
+    await repo.add_tail(one)
+    heard: list[CommitResult] = []
+
+    async def listen(result: CommitResult) -> None:
+        heard.append(result)
+
+    repo.on_committed(listen)
+    await one.save(repo, payload=op("stories/one/scene.md", add="saved"), op_id="a")
+
+    made = await repo.sweep()
+
+    assert [(result.paths, result.swept) for result in made] == [(("stories/one/scene.md",), True)]
+    assert heard == made
+    assert repo.pending_paths() == set()
+    assert await repo.sweep() == []  # nothing left to commit
+
+
 async def test_a_save_needs_the_folders_tail(make_repo: Any, git_cli: Any) -> None:
     repo = await seeded(make_repo, git_cli)
     with pytest.raises(GitStoreError, match="add_tail first"):
@@ -507,6 +553,372 @@ async def test_a_second_desync_after_the_heal_is_found_again(make_repo: Any, git
     assert (repo.config.work_tree / "stories/one/scene.md").read_text().endswith("c3\nc4\n")
     await repo.commit_intent("stories/one", "edit")
     assert await three.committed_through(repo) == 5
+
+
+async def committed_by_another_log(
+    make_repo: Any, git_cli: Any, *, op_id: str = "new-1", line: str = "saved", **settings: Any
+) -> tuple[GitRepo, MemoryLog, OpLogTail[dict[str, str]]]:
+    """a repository whose newest trailer under ``stories/one`` (``Op-Seq: 1``) was written with a log since deleted
+    (its op: id ``old-1``, adding ``committed``), and the fresh log that replaced it, holding one saved edit at that
+    same sequence (1), not yet committed."""
+    repo = await seeded(make_repo, git_cli, **settings)
+    old = MemoryLog()
+    one = tail(old)
+    await repo.add_tail(one)
+    await one.save(repo, payload=op("stories/one/scene.md", add="committed"), op_id="old-1")
+    await repo.commit_intent("stories/one", "edit")
+    assert committed_seq_from(last_message(repo)) == 1
+
+    fresh = MemoryLog()  # the stream was deleted and made again: it numbers from 1
+    repo.remove_tail("stories/one")
+    again = tail(fresh)
+    await repo.add_tail(again)
+    saved = await again.save(repo, payload=op("stories/one/scene.md", add=line), op_id=op_id)
+    assert saved.seq == 1  # the same number the stale trailer names
+    return repo, fresh, again
+
+
+@pytest.mark.parametrize(
+    ("op_id", "line"),
+    [("new-1", "saved"), ("old-1", "saved"), ("new-1", "committed")],
+    ids=["another-op", "same-id-other-bytes", "same-bytes-other-id"],
+)
+async def test_a_takeover_keeps_an_edit_saved_at_the_stale_trailers_own_sequence(
+    make_repo: Any, git_cli: Any, layout: Any, op_id: str, line: str
+) -> None:
+    """Flips if a process taking the repository over reads "trailer 1, log head 1" as "op 1 is committed": the edit
+    saved in the fresh log at that sequence is put back as HEAD has it, and nothing ever commits it. An op is the
+    committed one only with the same id and the same bytes."""
+    repo, fresh, _ = await committed_by_another_log(
+        make_repo, git_cli, op_id=op_id, line=line, safety_idle=timedelta(0)
+    )
+    scene = repo.config.work_tree / "stories/one/scene.md"
+    expected = f"start\ncommitted\n{line}\n"
+    assert scene.read_text() == expected
+    await repo.aclose()  # the process stops before any commit
+
+    again = GitRepo(repo.config, layout, nats=None)
+    taking = tail(fresh)
+    await again.add_tail(taking)  # before open: open is the takeover
+    await again.open()
+    try:
+        assert scene.read_text() == expected
+        assert again.pending_paths() == {"stories/one/scene.md"}
+        made = await again.sweep()
+        assert [result.paths for result in made] == [("stories/one/scene.md",)]
+        assert again.git.show("HEAD", "stories/one/scene.md") == expected.encode()
+        assert committed_seq_from(last_message(again)) == 1
+        assert await taking.committed_through(again) == 1  # the new trailer names this log's op: it counts
+        assert await again.sweep() == []
+    finally:
+        await again.aclose()
+
+
+async def test_a_takeover_does_not_replay_an_op_its_trailer_took(make_repo: Any, git_cli: Any, layout: Any) -> None:
+    """Flips if a trailer that does name this log's op is not believed: the committed op would be replayed onto the
+    HEAD that already holds it, and committed twice."""
+    repo = await seeded(make_repo, git_cli)
+    log = MemoryLog()
+    one = tail(log)
+    await repo.add_tail(one)
+    await one.save(repo, payload=op("stories/one/scene.md", add="committed"), op_id="a")
+    await repo.commit_intent("stories/one", "edit")
+    assert "\nOp-Seq-Hash: " in last_message(repo)
+    await one.save(repo, payload=op("stories/one/scene.md", add="saved"), op_id="b")
+    await repo.aclose()
+
+    again = GitRepo(repo.config, layout, nats=None)
+    taking = tail(log)
+    await again.add_tail(taking)
+    await again.open()
+    try:
+        scene = repo.config.work_tree / "stories/one/scene.md"
+        assert scene.read_text() == "start\ncommitted\nsaved\n"  # op 1 once, op 2 replayed
+        assert await taking.committed_through(again) == 1
+        assert [record.op_id for record in await taking.pending_ops(again)] == ["b"]
+        await again.commit_intent("stories/one", "edit")
+        assert again.git.show("HEAD", "stories/one/scene.md") == b"start\ncommitted\nsaved\n"
+        assert committed_seq_from(last_message(again)) == 2
+        assert (await again.commit_intent("stories/one", "edit again")).sha is None
+    finally:
+        await again.aclose()
+
+
+async def test_a_trailer_without_a_digest_still_counts_and_takes_one_at_the_next_commit(
+    make_repo: Any, git_cli: Any
+) -> None:
+    """Flips if a history written before the digest (``Op-Seq`` alone) stops counting: every op it took would be
+    replayed onto a HEAD that holds it. The first commit that takes a saved op writes the checked form."""
+    repo = await seeded(make_repo, git_cli)
+    root = repo.config.work_tree
+    (root / "stories/one/scene.md").write_text("start\na\nb\n")
+    git_cli(root, "commit", "-qam", "edit\n\nOp-Seq: 2")
+    await repo.sync()
+    log = MemoryLog()
+    log.records += [
+        OpRecord(1, op("stories/one/scene.md", add="a"), "a"),
+        OpRecord(2, op("stories/one/scene.md", add="b"), "b"),
+    ]
+    one = tail(log)
+    await repo.add_tail(one)
+    assert await one.committed_through(repo) == 2
+    assert (root / "stories/one/scene.md").read_text() == "start\na\nb\n"
+    assert repo.pending_paths() == set()
+
+    await one.save(repo, payload=op("stories/one/scene.md", add="c"), op_id="c")
+    await repo.commit_intent("stories/one", "edit")
+    assert repo.git.show("HEAD", "stories/one/scene.md") == b"start\na\nb\nc\n"
+    assert committed_seq_from(last_message(repo)) == 3
+    assert "\nOp-Seq-Hash: " in last_message(repo)
+    assert await one.committed_through(repo) == 3
+
+
+async def test_a_trailer_without_a_digest_ahead_of_the_log_stays_stale_until_a_commit_under_the_folder(
+    make_repo: Any, git_cli: Any
+) -> None:
+    """Flips if a stale trailer of the old form (``Op-Seq`` alone, so only its number can be read) counts once the
+    log catches up with it, or once a commit outside the folder moves HEAD: the saved edits would be dropped."""
+    repo = await seeded(make_repo, git_cli)
+    root = repo.config.work_tree
+    (root / "stories/one/scene.md").write_text("start\nold\n")
+    git_cli(root, "commit", "-qam", "edit\n\nOp-Seq: 3")
+    await repo.sync()
+    fresh = MemoryLog()
+    one = tail(fresh)
+    await repo.add_tail(one)
+    for n in range(3):  # the log grows to the stale trailer's own number with no commit under the folder
+        await one.save(repo, payload=op("stories/one/scene.md", add=f"new {n}"), op_id=f"new{n}")
+    assert await one.committed_through(repo) == 0
+    await repo.commit_files({"stories/two/new.md": b"x\n"}, "create")  # HEAD moves; the folder's trailer does not
+    await one.save(repo, payload=op("stories/one/scene.md", add="new 3"), op_id="new3")
+    assert await one.committed_through(repo) == 0
+    lines = b"start\nold\nnew 0\nnew 1\nnew 2\nnew 3\n"
+    assert (root / "stories/one/scene.md").read_bytes() == lines
+
+    await repo.commit_intent("stories/one", "edit")
+    assert repo.git.show("HEAD", "stories/one/scene.md") == lines
+    assert await one.committed_through(repo) == 4
+
+
+async def test_a_commit_with_nothing_saved_keeps_the_digest_of_the_op_it_names(make_repo: Any, git_cli: Any) -> None:
+    """Flips if a commit under the folder that takes no saved op writes its sequence without the digest: the next
+    log to number an op 1 would read that bare trailer as naming its own op."""
+    repo = await seeded(make_repo, git_cli)
+    one = tail(MemoryLog())
+    await repo.add_tail(one)
+    await one.save(repo, payload=op("stories/one/scene.md", add="a"), op_id="a")
+    await repo.commit_intent("stories/one", "edit")
+    await repo.commit_files({"stories/one/other.md": b"x\n"}, "create")  # under the folder, nothing saved
+    assert committed_seq_from(last_message(repo)) == 1
+
+    fresh = MemoryLog()
+    fresh.records.append(OpRecord(1, op("stories/one/scene.md", add="b"), "b"))
+    assert await tail(fresh).committed_through(repo) == 0
+
+
+@pytest.mark.parametrize("new_ops", [0, 1, 2, 3], ids=["empty", "short-of-the-trailer", "at-it", "past-it"])
+async def test_a_log_made_again_reads_the_trailer_as_stale_and_never_refuses(
+    make_repo: Any, git_cli: Any, layout: Any, new_ops: int
+) -> None:
+    """Flips if a log made again (a memory-only broker restarted, a stream deleted) behind a checked trailer is
+    refused, or read as reaching git: every op it holds is pending, whatever its number, and a takeover replays
+    them all."""
+    repo = await seeded(make_repo, git_cli)
+    old = tail(MemoryLog())
+    await repo.add_tail(old)
+    for n in range(2):
+        await old.save(repo, payload=op("stories/one/scene.md", add=f"old {n}"), op_id=f"old{n}")
+    await repo.commit_intent("stories/one", "edit")  # Op-Seq: 2, with its digest
+    repo.remove_tail("stories/one")
+
+    fresh = MemoryLog()
+    again = tail(fresh)
+    await repo.add_tail(again)
+    for n in range(new_ops):
+        await again.save(repo, payload=op("stories/one/scene.md", add=f"new {n}"), op_id=f"new{n}")
+    assert await again.committed_through(repo) == 0
+    assert [record.op_id for record in await again.pending_ops(repo)] == [f"new{n}" for n in range(new_ops)]
+    await repo.aclose()
+
+    taking = GitRepo(repo.config, layout, nats=None)
+    await taking.add_tail(tail(fresh))
+    await taking.open()
+    try:
+        expected = "start\nold 0\nold 1\n" + "".join(f"new {n}\n" for n in range(new_ops))
+        assert (repo.config.work_tree / "stories/one/scene.md").read_text() == expected
+    finally:
+        await taking.aclose()
+
+
+async def old_form_history(make_repo: Any, git_cli: Any, monkeypatch: pytest.MonkeyPatch, when: str) -> GitRepo:
+    """a repository whose newest trailer under ``stories/one`` is ``Op-Seq: 2`` alone (no digest: a commit made
+    before it existed), committed at ``when`` by the committer's clock."""
+    repo = await seeded(make_repo, git_cli)
+    root = repo.config.work_tree
+    (root / "stories/one/scene.md").write_text("start\nold\n")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", when)
+    git_cli(root, "commit", "-qam", "edit\n\nOp-Seq: 2")
+    monkeypatch.delenv("GIT_COMMITTER_DATE")
+    await repo.sync()
+    return repo
+
+
+async def test_ops_logged_after_the_commit_its_bare_trailer_is_on_are_pending_after_a_takeover(
+    make_repo: Any, git_cli: Any, layout: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a takeover reads a bare trailer (``Op-Seq: 2``, no digest) as reaching a log made again whose ops
+    reached 2: those ops were stored after that commit was made, so it cannot hold them, and they are replayed."""
+    repo = await old_form_history(make_repo, git_cli, monkeypatch, "2026-01-01T00:00:00Z")
+    fresh = MemoryLog()
+    one = tail(fresh)
+    await repo.add_tail(one)
+    for n in range(2):  # stamped now: long after the commit
+        await one.save(repo, payload=op("stories/one/scene.md", add=f"new {n}"), op_id=f"new{n}")
+    await repo.aclose()
+
+    taking = GitRepo(repo.config, layout, nats=None)
+    again = tail(fresh)
+    await taking.add_tail(again)
+    await taking.open()
+    try:
+        scene = repo.config.work_tree / "stories/one/scene.md"
+        assert scene.read_text() == "start\nold\nnew 0\nnew 1\n"
+        assert await again.committed_through(taking) == 0
+        await taking.commit_intent("stories/one", "edit")
+        assert taking.git.show("HEAD", "stories/one/scene.md") == b"start\nold\nnew 0\nnew 1\n"
+        assert await again.committed_through(taking) == 2  # the new trailer is checked, and names this log's op
+    finally:
+        await taking.aclose()
+
+
+@pytest.mark.parametrize(
+    ("after_commit", "counted"),
+    [
+        (timedelta(seconds=-30), 2),  # stored before the commit: it may hold them
+        (timedelta(seconds=30), 2),  # within the clock allowance: the number decides, as before
+        (timedelta(seconds=61), 0),  # past it: the commit cannot hold them
+        (None, 2),  # a log that does not say when it stored an op: the number decides
+    ],
+    ids=["before", "within-the-allowance", "past-the-allowance", "no-stamp"],
+)
+async def test_a_bare_trailer_counts_only_for_ops_the_log_stored_before_its_commit(
+    make_repo: Any, git_cli: Any, monkeypatch: pytest.MonkeyPatch, after_commit: timedelta | None, counted: int
+) -> None:
+    """Flips if the stored-time rule moves either way: a stamp past the commit plus the clock allowance must make a
+    bare trailer stale, and anything else (before it, within the allowance, no stamp) must leave the number rule."""
+    when = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    repo = await old_form_history(make_repo, git_cli, monkeypatch, when.isoformat())
+    log = MemoryLog()
+    stamp = None if after_commit is None else when + after_commit
+    log.records += [OpRecord(n, op("stories/one/scene.md", add=f"op {n}"), f"op{n}", stored_at=stamp) for n in (1, 2)]
+    assert await tail(log).committed_through(repo) == counted
+
+
+@pytest.mark.parametrize(
+    ("one_ops", "two_ops", "refused"),
+    [(1, 1, True), (1, 2, True), (0, 0, False)],
+    ids=["same-number-other-ops", "other-numbers", "both-at-0"],
+)
+async def test_one_commit_across_two_pending_folders_needs_one_value_of_each_trailer(
+    make_repo: Any, git_cli: Any, one_ops: int, two_ops: int, refused: bool
+) -> None:
+    """Flips if a commit touching the folders of two pending tails is made when their trailers differ (at other
+    numbers, or at one number with other ops, whose digests differ), so one folder's trailer would name the other's
+    op; or is refused when both sit at 0 and carry the same bare ``Op-Seq: 0``. A refusal changes nothing."""
+    repo = await seeded(make_repo, git_cli)
+    root = repo.config.work_tree
+    logs = {"one": MemoryLog(), "two": MemoryLog()}
+    for name, count in (("one", one_ops), ("two", two_ops)):
+        folder = tail(logs[name], f"stories/{name}")
+        await repo.add_tail(folder)
+        for n in range(count):
+            await folder.save(repo, payload=op(f"stories/{name}/scene.md", add=f"{name} {n}"), op_id=f"{name}{n}")
+    head = repo.git.head()
+    scenes = {name: (root / f"stories/{name}/scene.md").read_bytes() for name in logs}
+    records = {name: list(log.records) for name, log in logs.items()}
+    pending = repo.pending_paths()
+    files = {"stories/one/new.md": b"x\n", "stories/two/new.md": b"y\n"}
+
+    if refused:
+        with pytest.raises(GitStoreError, match="commit them apart"):
+            await repo.commit_files(files, "across")
+        assert repo.git.head() == head
+        assert not (root / "stories/one/new.md").exists() and not (root / "stories/two/new.md").exists()
+        assert {name: (root / f"stories/{name}/scene.md").read_bytes() for name in logs} == scenes
+        assert {name: list(log.records) for name, log in logs.items()} == records
+        assert repo.pending_paths() == pending
+    else:
+        result = await repo.commit_files(files, "across")
+        assert result.sha is not None
+        assert committed_seq_from(last_message(repo)) == 0
+        assert "Op-Seq-Hash" not in last_message(repo)
+
+
+class PurgingLog(MemoryLog):
+    """a log that, once ``purged``, refuses every replay as a JetStream stream purged past its start does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.purged = False
+
+    async def replay(self, from_seq: int) -> AsyncIterator[OpRecord]:
+        if self.purged:
+            raise OpLogError(f"op-log replay cannot start at {from_seq}: purged or trimmed")
+        async for record in super().replay(from_seq):
+            yield record
+
+
+async def test_a_sweep_goes_on_past_a_folder_whose_op_log_refuses(
+    make_repo: Any, git_cli: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if one folder's op-log failing (a stream purged past its trailer's op) ends the sweep's pass: the
+    folders after it would never be committed, nor hand edits warned about, on any pass."""
+    repo = await seeded(make_repo, git_cli, safety_idle=timedelta(0), sweep_interval=timedelta(hours=1))
+    broken = PurgingLog()
+    one, two = tail(broken, "stories/one"), tail(MemoryLog(), "stories/two")
+    await repo.add_tail(one)  # first: the sweep reaches it before the healthy folder
+    await repo.add_tail(two)
+    await one.save(repo, payload=op("stories/one/scene.md", add="saved"), op_id="a")
+    await two.save(repo, payload=op("stories/two/scene.md", add="saved"), op_id="b")
+    broken.purged = True
+
+    with caplog.at_level(logging.WARNING, logger="threetears.core.backends.git.repo"):
+        made = await repo.sweep()
+
+    assert [result.paths for result in made] == [("stories/two/scene.md",)]
+    failed = [record for record in caplog.records if "git_store.safety_commit.failed" in record.getMessage()]
+    assert [record.extra_data["scope"] for record in failed] == ["stories/one"]  # type: ignore[attr-defined]
+    assert "OpLogError" in failed[0].extra_data["error"]  # type: ignore[attr-defined]
+
+
+async def test_a_log_missing_the_op_its_trailer_names_is_refused(make_repo: Any, git_cli: Any) -> None:
+    """Flips if a log that lost the op git's trailer names, while holding later ones, is read as stale (every op
+    replayed onto HEAD again) or as current (an unchecked guess): neither can be told, so the tail says so."""
+    repo = await seeded(make_repo, git_cli)
+    one = tail(MemoryLog())
+    await repo.add_tail(one)
+    await one.save(repo, payload=op("stories/one/scene.md", add="a"), op_id="a")
+    await repo.commit_intent("stories/one", "edit")  # Op-Seq: 1, with its digest
+
+    trimmed = MemoryLog()
+    trimmed.records.append(OpRecord(2, op("stories/one/scene.md", add="b"), "b"))
+    with pytest.raises(GitStoreError, match="no longer holds"):
+        await tail(trimmed).committed_through(repo)
+
+
+async def test_a_commit_elsewhere_does_not_make_the_stale_trailer_count(make_repo: Any, git_cli: Any) -> None:
+    """Flips if a commit outside the folder (it moves HEAD, not the folder's trailer) clears the stale verdict: the
+    fresh log has caught up with the stale number, so the edit saved there would count as committed and the next
+    save, rebuilt from HEAD, would leave it out."""
+    repo, _, one = await committed_by_another_log(make_repo, git_cli)
+    await repo.commit_files({"stories/two/new.md": b"x\n"}, "create")  # HEAD moves; stories/one's trailer does not
+
+    await one.save(repo, payload=op("stories/one/scene.md", add="later"), op_id="new-2")
+    assert await one.committed_through(repo) == 0
+    result = await repo.commit_intent("stories/one", "edit")
+    assert result.paths == ("stories/one/scene.md",)
+    assert repo.git.show("HEAD", "stories/one/scene.md") == b"start\ncommitted\nsaved\nlater\n"
+    assert committed_seq_from(last_message(repo)) == 2
 
 
 def test_moves_cross_the_wire() -> None:

@@ -39,9 +39,9 @@ _log = get_logger(__name__)
 #: default registered name; a consuming pod overrides it for its namespace.
 _DEFAULT_NAME = "threetears.deliver_object"
 
-#: presigned delivery-URL validity; override with DELIVER_PRESIGN_TTL_SECONDS.
+#: presigned delivery-URL validity; override with THREETEARS_DELIVER_PRESIGN_TTL_SECONDS.
 _DEFAULT_PRESIGN_TTL = 3600
-_PRESIGN_TTL_ENV = "DELIVER_PRESIGN_TTL_SECONDS"
+_PRESIGN_TTL_ENV = "THREETEARS_DELIVER_PRESIGN_TTL_SECONDS"
 
 _INPUT_SCHEMA: dict[str, Any] = {
     "type": "object",

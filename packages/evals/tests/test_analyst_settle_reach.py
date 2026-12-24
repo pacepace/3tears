@@ -9,9 +9,10 @@ of ``analysis.report.figure_keys``, ``analysis.analyst.settle`` and ``analysis.a
   takes (s3's bars here; r2 with three trials a case in ``test_analyst_separation``); a design that repeats no case
   states no trials;
 - **a candidate's reading against its margin, or a floor read on it**: the change from the control against minus the
-  margin, on the reading's own interval at its level with each arm's cases (a floor on another rate: the two arms'
-  rates on that measure, as independent arms); with one arm and nothing named, every criterion, margin and floor
-  reading it; ``against`` names one, and a wrong one is refused naming those that read;
+  margin, at the level a rerun of it is judged at, over the cases it rests on (a floor on another rate: the change the
+  floor states in that rate); with one arm and nothing named, every criterion, margin and floor reading it;
+  ``against`` names one, a wrong one is refused naming those that read, and one whose every case reads alike is
+  refused a size, with the fewest cases that could settle it;
 - **an assumed count** is a what-if keyed ``assumed.<cases>.`` (or ``assumed.share.``): a slice whose figure states no
   count is read as holding it, a place whose figures state their count is read as they state it, and an assumption
   that fills nothing is refused.
@@ -24,11 +25,11 @@ from __future__ import annotations
 import math
 from functools import cache
 from statistics import NormalDist
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
-from packages.evals.tests.analyst_support import budget_inputs, fixture_inputs
+from packages.evals.tests.analyst_support import budget_inputs, fixture_inputs, rate_spread_at, with_case_spreads
 from packages.evals.tests.fixtures.report_inputs.misfits import gates_in_each_task, reference_data
 from threetears.evals.analysis.analyst.compare import arms_compare
 from threetears.evals.analysis.analyst.settle import SettleRow, settle_cases
@@ -36,7 +37,7 @@ from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigu
 from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report.call import dominant_options
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.separation import level_share
+from threetears.evals.analysis.separation import level_share, reading_cases_to_settle, reading_rerun_level
 from threetears.evals.kernel.errors import RefusedInput
 
 _NORMAL = NormalDist()
@@ -88,7 +89,8 @@ def test_a_rate_with_no_count_reads_its_tasks_stated_cases_and_its_basis_says_so
 
 def test_s3s_bar_rows_read_their_own_aspect_and_size_cases_and_the_trials_they_take() -> None:
     """Each bar reads its own aspect's figure (the lead's from the by-arm maps, another's from by_aspect), and sizes
-    cases on that figure's spread over its repeats, with the trials beside."""
+    cases on that figure's spread over its repeats, read at the bar as the interval on a pass rate reads it, with the
+    trials beside."""
     held = budget_inputs()["s3"]
     arm = held.arms[0].id
     lead = held.aspects[0].id
@@ -105,7 +107,8 @@ def test_s3s_bar_rows_read_their_own_aspect_and_size_cases_and_the_trials_they_t
         assert stat.sem is not None
         per_case = float(stat.sem) * math.sqrt(stat.n_cases)
         distance = float(stat.mean) - float(criterion.threshold)
-        assert row.cases_needed.value == _least(per_case, distance, _NORMAL.inv_cdf(0.95))
+        at_the_bar = rate_spread_at(float(criterion.threshold), rate=float(stat.mean), per_case=per_case)
+        assert row.cases_needed.value == _least(at_the_bar, distance, _NORMAL.inv_cdf(0.95))
         assert row.trials_needed is not None
         assert row.trials_needed.value == math.ceil(_number(row.cases_needed.value) * stat.n / stat.n_cases - 1e-9)
         assert [figure.value for figure in row.repeats] == [pytest.approx(stat.n / stat.n_cases)]
@@ -140,10 +143,14 @@ def _harmonic(counts: list[int]) -> float:
 
 
 @pytest.mark.parametrize("name", sorted(MARGIN_INPUTS))
-def test_a_readings_margin_is_settled_on_the_readings_own_interval_and_cases(name: str) -> None:
-    held = MARGIN_INPUTS[name]
-    for aspect in held.aspects:
-        for reading in aspect.readings:
+def test_a_readings_margin_is_settled_on_the_readings_own_case_spread_and_cases(name: str) -> None:
+    """A margin's sizes are the cases the strict test that reads the rerun needs, from the spread of one case's change
+    the reading states and never from its interval read as a standard error. A reading frozen before it carried that
+    spread still reads its change, distance and level, and its sizes are refused with the remedy."""
+    frozen = MARGIN_INPUTS[name]
+    held = with_case_spreads(frozen)
+    for aspect, as_frozen in zip(held.aspects, frozen.aspects, strict=True):
+        for reading, before in zip(aspect.readings, as_frozen.readings, strict=True):
             margin = reading.margin if reading.margin is not None else aspect.margin
             if margin is None:
                 continue
@@ -154,15 +161,40 @@ def test_a_readings_margin_is_settled_on_the_readings_own_interval_and_cases(nam
                 with pytest.raises(UnstatedFigure):
                     resolve(f"{prefix}.cases_needed", held)
                 continue
-            low, high = reading.gain_interval
-            se = (float(high) - float(low)) / 2 / _NORMAL.inv_cdf(0.5 + level / 2)
             distance = float(reading.change) + float(margin)
-            assert resolve(f"{prefix}.distance", held).value == pytest.approx(distance)
-            assert resolve(f"{prefix}.change", held).value == pytest.approx(float(reading.change))
-            if distance == 0 or not reading.cases:
+            for stated in (held, frozen):
+                assert resolve(f"{prefix}.distance", stated).value == pytest.approx(distance)
+                assert resolve(f"{prefix}.change", stated).value == pytest.approx(float(reading.change))
+            if before.precision is None or before.precision.case_spread is None:
+                with pytest.raises(UnstatedFigure, match="build the report input again"):
+                    resolve(f"{prefix}.cases_needed", frozen)
+            assert reading.precision is not None and reading.precision.case_spread is not None
+            spread = float(reading.precision.case_spread)
+            if abs(distance) < 1e-9 or not reading.cases or spread == 0:
+                # On its line (to rounding), or every case alike: no size settles it, and the key says so.
+                with pytest.raises(UnstatedFigure):
+                    resolve(f"{prefix}.cases_needed", held)
                 continue
-            per_case = se * math.sqrt(_harmonic(reading.cases))
-            assert resolve(f"{prefix}.cases_needed", held).value == _least(per_case, distance, _NORMAL.inv_cdf(level))
+            # Both at the one level the rerun is judged at (``test_rerun_size.py``): inside the margin the nominal
+            # one, tighter under a plan of looks; past it the reading's family level.
+            at = reading_rerun_level(
+                level,
+                change=float(reading.change),
+                line=-float(margin),
+                planned_looks=None if aspect.looks is None else aspect.looks.planned,
+            )
+            assert resolve(f"{prefix}.level", held).value == pytest.approx(at)
+            sides: tuple[tuple[str, Literal[1, 2]], ...] = (("cases_needed", 1), ("cases_needed_two_sided", 2))
+            for field, sided in sides:
+                assert resolve(f"{prefix}.{field}", held).value == reading_cases_to_settle(
+                    spread,
+                    float(reading.change),
+                    -float(margin),
+                    at,
+                    sided=sided,
+                    power=0.5,
+                )
+            se = spread / math.sqrt(_harmonic(reading.cases))
             assert resolve(f"{prefix}.wrong_side", held).value == pytest.approx(_NORMAL.cdf(-abs(distance) / se))
 
 
@@ -222,10 +254,22 @@ def test_one_arm_with_nothing_named_reads_every_margin_and_floor_and_against_nam
     floors = [
         f"floor:{read.aspect}/{read.floor}" for read in held.floors if read.arm == arm and read.margin is not None
     ]
+    # The floor on a check both arms passed alike on every case: listed with the rest, and refused a size by name.
+    alike = [
+        f"floor:{read.aspect}/{read.floor}"
+        for read in held.floors
+        if read.arm == arm and [rate.case_spread for rate in read.to_settle] == [0]
+    ]
+    assert alike, "the control: s1 holds a floor whose every case reads alike"
     rows = settle_cases(held, [arm], limit=WHOLE).rows
     criteria = [f"criterion {criterion.id}" for criterion in held.criteria]
     assert [row.against for row in rows if row.against not in criteria] == margins + floors
+    assert [row.against for row in rows if "every case reads alike" in row.unsettled] == alike
     for against in margins + floors:
+        if against in alike:
+            with pytest.raises(RefusedInput, match="no size can be promised: the strict test needs at least 26 cases"):
+                settle_cases(held, [arm], against=against)
+            continue
         (row,) = settle_cases(held, [arm], against=against).rows
         assert row.against == against and row.line is not None
         assert row.line.key.startswith("settle.margin." if against.startswith("margin:") else "settle.floor.")
@@ -305,7 +349,8 @@ def test_an_assumed_count_reads_each_uncounted_task_as_holding_it_keyed_as_an_as
             assert row.cases_needed is None and "exactly on its line" in row.unsettled
             continue
         assert row.cases_needed is not None and row.cases_needed.key.startswith(f"assumed.{assumed}.settle.")
-        assert row.cases_needed.value == _least(per_case, distance, _NORMAL.inv_cdf(0.95))
+        at_the_line = math.sqrt(float(criterion.threshold) * (100 - float(criterion.threshold)))
+        assert row.cases_needed.value == _least(at_the_line, distance, _NORMAL.inv_cdf(0.95))
         assert row.wrong_side is not None
         assert row.wrong_side.value == pytest.approx(_NORMAL.cdf(-abs(distance) / (per_case / math.sqrt(count))))
 

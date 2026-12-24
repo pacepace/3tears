@@ -11,7 +11,11 @@ from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.report.keys.vocabulary import joint_level, plan_unshown
 from threetears.evals.analysis.report.parts.look import Quantity, figure_text
 from threetears.evals.analysis.report.number_forms.policy import policy_level
-from threetears.evals.analysis.report.parts.words import FAMILY_LEVEL_TEMPLATE, UNSHOWN_PLAN_LEVEL
+from threetears.evals.analysis.report.parts.words import (
+    FAMILY_LEVEL_TEMPLATE,
+    UNSHOWN_LOOKS_LEVEL,
+    UNSHOWN_PLAN_LEVEL,
+)
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.report_input import ContrastFamily
 from threetears.evals.kernel.numbers import spell_count
@@ -28,8 +32,9 @@ def interval_level(level: str, family: ContrastFamily | None, looks: Looks | Non
     (:func:`~threetears.evals.analysis.report.number_forms.policy.policy_level`: ``95%``, an uncorrected 98.33% as
     ``98.3%``), so a level reads alike in a head, a cell and the prose (owner ruling, 2026-11-14). A level the input
     states in no percent's digits reads as stated. The per-interval level is Method's and the glossary's. Where the
-    family's plan of looks is not shown held (:func:`plan_unshown`), no level (:data:`UNSHOWN_PLAN_LEVEL`), whatever the
-    family's size: a family of one's level is the one each look reads at under the plan, corrected for its looks.
+    family's level is not shown to hold over the looks taken (:func:`plan_unshown`), no level, whatever the family's
+    size: :data:`UNSHOWN_PLAN_LEVEL` where its comparisons or a plan's looks were corrected for, else
+    :data:`UNSHOWN_LOOKS_LEVEL`.
 
     :param level: The level as the input states it (``99.69%``).
     :param family: The contrast family the interval belongs to, or None.
@@ -39,11 +44,11 @@ def interval_level(level: str, family: ContrastFamily | None, looks: Looks | Non
     stated = level.strip()
     if family is None or family.level != level:
         return level_text(stated)
-    # The plan's decision first, for a family of any size: a family of one states no joint level, and its stated level
+    # The looks' decision first, for a family of any size: a family of one states no joint level, and its stated level
     # is the one each look reads at, which holds no better over several looks than a larger family's.
-    if plan_unshown(looks) is not None:
-        return UNSHOWN_PLAN_LEVEL
     joint = joint_level(family)
+    if (unshown := plan_unshown(looks)) is not None:
+        return UNSHOWN_LOOKS_LEVEL if joint is None and (unshown.planned or 1) < 2 else UNSHOWN_PLAN_LEVEL
     if joint is None:
         return level_text(stated)
     return FAMILY_LEVEL_TEMPLATE.format(joint=policy_level(joint[0] * 100), size=joint[1])

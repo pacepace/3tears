@@ -1,21 +1,19 @@
-"""Certify the evals reading's error-rate claims under the null, and write ``packages/evals/tests/fixtures/stats_certificate.json``.
+"""Count the evals reading's error-rate claims under the null, and say whether each holds.
 
-Dev tooling for ``3tears-evals``: it lives beside the package, not in it, and is not installed. Run it from the
-repository's root whenever ``test_stats_certificate.py`` says the certificate is stale, so before a tag only where a
-file the claims are counted over changed (``stats_certificate.COUNTED``; owner ruling, 2026-12-23; ``docs/testing.md``):
+Dev tooling for ``3tears-evals``: it lives beside the package, not in it, and is not installed. Nothing requires a run:
+the fast guards check the statistics on every build (``docs/testing.md``, "Statistical simulations"). Run it by choice,
+from the repository's root, when a statistical method changes or a claim is added:
 
     uv run python packages/evals/scripts/certify_stats.py
 
 It runs every shard of every claim (``packages/evals/tests/stats_certificate.py``), restated or through the product, on
 the testament pool as one request of the ``simulation`` suite (``test_certified_simulations.py``), and reads each
-shard's counts back from the metrics it records under this run's key. Nothing runs here but the request. Then it writes
-the certificate (every claim, its count, its Clopper-Pearson bounds, its seeds and the digest of every file it
-imported) and exits 1 if any claim does not clear its target. Commit the certificate it writes.
+shard's counts back from the metrics it records under this run's key. Nothing runs here but the request. Then it prints
+every claim, its count, its Clopper-Pearson bounds and whether it holds, and exits 1 if any does not clear its target.
 
-It certifies only what every shard showed of the code that was sent, and otherwise writes nothing and exits 2. A shard
+It judges the claims only where every shard passed and gave its counts, and otherwise judges none and exits 2. A shard
 that errors or times out may pass on a second try; one that fails has broken a claim, and passing on a second try does
-not mend it. The files are digested before they are sent, and none may have changed by the time the request is accepted
-or when the run ends, so leave the tree as it is until it does.
+not mend it.
 
 It never hangs silently. It prints, as it goes, its start, the pool request's id once testament accepts it, the
 request's progress every minute, the metrics it reads back and the end of each phase. A ``testament run`` past
@@ -27,12 +25,13 @@ coordinator with no verdict for as long, when the request has batches running an
 :data:`STUCK_MINUTES`, or, anywhere else, when nothing moves for ``--stall-minutes``. ``kill -USR1 <pid>`` writes every
 thread's stack at any time from the first line on, and ``py-spy dump --pid <pid>`` shows the same from outside.
 
-    # Run every shard here instead, when the pool can't take them (an hour or more, and it loads this machine):
+    # Run every shard here instead, when the pool can't take them (an hour or more, and it loads this machine). Each
+    # shard reads the files as they stand when it starts, so edit nothing until the run ends:
     uv run python packages/evals/scripts/certify_stats.py --local
 
-    # Check only the claims counted through the product, after a change to the runner, the engine or the store, none
-    # of which makes the certificate stale. It names the jobs whose shards run (``Shard.job``), judges the claims they
-    # count as the certificate would, writes no certificate, and exits 1 if one does not hold:
+    # Count only some claims: name the jobs whose shards run (``Shard.job``), and the claims they count are judged.
+    # These are the claims counted through the product, after a change to the runner, the engine or the store that
+    # could drop, repeat or reorder cells:
     uv run python packages/evals/scripts/certify_stats.py \
         --jobs engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read
 """
@@ -129,9 +128,6 @@ SHARD_TIMEOUT_S = 1500.0
 
 #: How often the command says where the pool's request stands while it waits.
 PROGRESS_EVERY_S = 60.0
-
-#: How often to look whether testament has accepted the request, so an edit made while the tree shipped is found then.
-_ACCEPTED_EVERY_S = 0.5
 
 #: How long to wait for the pool's metrics once its request has passed, and how often to ask again meanwhile.
 _METRICS_WAIT_S, _METRICS_EVERY_S = 600, 15
@@ -413,15 +409,13 @@ def _run_streaming(
     testament: Sequence[str],
     watchdog: Watchdog,
     out: Out,
-    shipped: Callable[[], None],
     timeout_s: float,
     every_s: float,
     stuck_s: float,
 ) -> tuple[int, str, str, str]:
     """Run ``testament run``: echo each line it says on stderr as it says it, the request's id the moment it is
     accepted, and where the request stands every ``every_s``. Returns the exit code, stdout, stderr and the request's
-    id ("" if none was accepted). ``shipped`` is called once the request is accepted, when the tree has gone; what it
-    raises stops the run. Past ``timeout_s`` it stops the run and raises :class:`CommandTimeout`."""
+    id ("" if none was accepted). Past ``timeout_s`` it stops the run and raises :class:`CommandTimeout`."""
     started = time.monotonic()
     process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     withdraw = watchdog.on_stall(_kill(process))
@@ -450,7 +444,7 @@ def _run_streaming(
         reader.start()
     watchdog.waiting_on("testament to accept the request")
     liveness: Liveness | None = None
-    gone, spoke = False, started
+    spoke = started
     try:
         while True:
             now = time.monotonic()
@@ -461,13 +455,10 @@ def _run_streaming(
                 raise CommandTimeout("testament run", ran, timeout_s)
             due = max(spoke + every_s - now, 0.0)
             try:
-                process.wait(timeout=min(due if gone else min(due, _ACCEPTED_EVERY_S), timeout_s - ran))
+                process.wait(timeout=min(due, timeout_s - ran))
                 break
             except subprocess.TimeoutExpired:
                 pass
-            if request and not gone:
-                gone = True
-                shipped()
             if time.monotonic() - spoke < every_s:
                 continue
             spoke = time.monotonic()
@@ -525,17 +516,15 @@ def pool(
     watchdog: Watchdog,
     out: Out,
     *,
-    shipped: Callable[[], None],
     testament: Sequence[str] = TESTAMENT,
     timeout_s: float = RUN_TIMEOUT_S,
     every_s: float = PROGRESS_EVERY_S,
     stuck_s: float = STUCK_MINUTES * 60,
     retry_after_s: float = 60.0,
     shards: Sequence[cert.Shard] | None = None,
-) -> tuple[dict[str, dict[str, int]], str]:
+) -> dict[str, dict[str, int]]:
     """Run every shard on the pool as one request, or ``shards`` alone where given, each named to the pool by its
-    test's id, and read each one's counts back. Returns them by shard id, and the request's id. ``shipped`` is called
-    each time the pool accepts the request (:func:`_run_streaming`)."""
+    test's id, and read each one's counts back, by shard id."""
     # testament tries again, once and alone, every shard that did not pass, so a runner too loaded to answer in time
     # does not cost the whole certification. It cannot be asked to spare the shards that failed, whose claim is broken
     # (a race that broke it once need not break it again), so their retry is refused below.
@@ -550,7 +539,6 @@ def pool(
                 testament=testament,
                 watchdog=watchdog,
                 out=out,
-                shipped=shipped,
                 timeout_s=timeout_s,
                 every_s=every_s,
                 stuck_s=stuck_s,
@@ -592,8 +580,7 @@ def pool(
             # Named, so a shard that keeps needing a retry is seen, never read as a clean pass.
             out.say(f"pool: {item.get('id')} passed on its retry, after {first.get('first_outcome')} on its first try")
     with watchdog.phase("metrics read-back"):
-        counts = counts_of(key, watchdog, out, testament=testament, shards=cert.SHARDS if shards is None else shards)
-    return counts, request
+        return counts_of(key, watchdog, out, testament=testament, shards=cert.SHARDS if shards is None else shards)
 
 
 def _failed_in(stdout: str) -> bool:
@@ -791,16 +778,6 @@ def here(
     return results
 
 
-def require_unmoved(sent: Mapping[str, str], when: str) -> None:
-    """Refuse the run if any file of the closure is no longer what ``sent`` says was sent."""
-    moved = cert.moved_files(sent, cert.current_files())
-    if moved:
-        raise CertificationFailed(
-            f"the code changed while the certification ran ({when}), so its counts are not of the code here; certify "
-            f"again, and leave the tree as it is until it ends: {', '.join(moved)}"
-        )
-
-
 def _stop_on(signum: int, _frame: FrameType | None) -> None:
     raise Stopped(signum)
 
@@ -818,7 +795,6 @@ def main(
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--local", action="store_true", help="run every shard here instead of on the pool")
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 4, help="processes for --local")
-    parser.add_argument("--out", type=Path, default=cert.CERTIFICATE, help="where to write the certificate")
     parser.add_argument(
         "--stall-minutes",
         type=float,
@@ -834,9 +810,9 @@ def main(
     parser.add_argument("--shard", help="run one shard here and print its counts (what each --local worker runs)")
     parser.add_argument(
         "--jobs",
-        help="check only the claims these jobs count (Shard.job, comma-separated), such as "
+        help="count only the claims of these jobs (Shard.job, comma-separated), such as "
         "engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read after a runner, engine or "
-        "store change; writes no certificate",
+        "store change",
     )
     options = parser.parse_args(argv)
     if options.shard:
@@ -861,14 +837,10 @@ def main(
         f"{os.getpid()}"
     )
     if options.jobs is not None:
-        out.say(
-            f"certify: a check of the claims {options.jobs} count, {len(claims)} of the certificate's "
-            f"{len(cert.CLAIMS)}; it writes no certificate, which holds every claim counted on one tree"
-        )
+        out.say(f"certify: only the claims {options.jobs} count, {len(claims)} of {len(cert.CLAIMS)}")
     watchdog = Watchdog(options.stall_minutes * 60, out, stop=stop).start()
     watchdog.on_stall(lambda: key_file.unlink(missing_ok=True))
     key = secrets.token_hex(6)
-    about: dict[str, Any] = {}
     faulthandler.register(signal.SIGUSR1, file=out.stream, all_threads=True)
     stopping = {sig: signal.signal(sig, _stop_on) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
@@ -876,23 +848,21 @@ def main(
             out.say(f"certify: replacing the key file an earlier run left behind ({key_file.read_text().strip()})")
         key_file.write_text(key + "\n")
         out.say(f"certify: this run's key is {key}")
-        with watchdog.phase("sources"):
-            sent = cert.current_files()
         if options.local:
             results = here(shards, options.workers, watchdog, out, worker=worker)
-            about["pool_request"] = None
         else:
-            results, about["pool_request"] = pool(
+            results = pool(
                 key,
                 watchdog,
                 out,
-                shipped=lambda: require_unmoved(sent, "while the tree was sent"),
                 testament=testament,
                 shards=None if options.jobs is None else shards,
                 **{"timeout_s": options.run_hours * 3600, **(pool_options or {})},
             )
-        with watchdog.phase("sources again"):
-            require_unmoved(sent, "since the tree was sent")
+        try:
+            judged = cert.verdicts(results, claims)
+        except KeyError as lacking:
+            raise CertificationFailed(str(lacking.args[0])) from lacking
     except CertificationFailed as error:
         out.say(f"certification failed after {time.monotonic() - started:.0f}s: {error}")
         return FAILED
@@ -908,15 +878,6 @@ def main(
         for sig, previous in stopping.items():
             signal.signal(sig, previous)
         faulthandler.unregister(signal.SIGUSR1)
-    about["wall_s"] = round(time.monotonic() - started)
-    if options.jobs is None:
-        document = cert.certificate(results, files=sent, **about)
-        cert.write(document, options.out)
-        judged = document["claims"]
-        wrote = f"certificate {document['digest'][:16]} written to {options.out}"
-    else:
-        judged = cert.verdicts(results, claims)
-        wrote = f"no certificate written, checked {options.jobs}"
     failing = [claim for claim in judged if not claim["holds"]]
     for claim in judged:
         mark = "holds" if claim["holds"] else "FAILS"
@@ -925,7 +886,9 @@ def main(
             f"{mark}  {claim['id']}: {claim['count']}/{claim['replicates']} "
             f"(95% {low:.4f} to {high:.4f}; {claim['test']} {claim['target']:.5g})"
         )
-    out.say(f"{wrote} in {about['wall_s']}s: {len(judged) - len(failing)} of {len(judged)} claims hold")
+        if not claim["holds"]:
+            out.say(f"       {claim['says']} Seeds: {claim['seeds']}")
+    out.say(f"{len(judged) - len(failing)} of {len(judged)} claims hold, counted in {time.monotonic() - started:.0f}s")
     return 1 if failing else 0
 
 

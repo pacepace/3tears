@@ -223,7 +223,7 @@ async def test_a_floor_held_beside_a_row_left_unclear_is_marked_on_its_cell_and_
     matrix = _table(page, "scorecard")
     (steady,) = matrix.rows
     assert _by_arm(matrix, steady)[CANDIDATE_LABEL].flag == (
-        "no sign of a difference (luck 100%); unclear against the margin; floor held"
+        "no clear difference (luck 100%); unclear against the margin; floor held"
     )
     assert "The floor held on" not in campaign_report_markdown(page)
     # The held floor has nothing left to show: only the row is to settle.
@@ -233,10 +233,16 @@ async def test_a_floor_held_beside_a_row_left_unclear_is_marked_on_its_cell_and_
     ]
     note = page.blocks[page.blocks.index(settle) + 1]
     assert isinstance(note, DisclosureBlock)
-    # A count is the cases the interval needs in all, this run's repeated to that many: not cases to add to it.
+    # A count is a whole run's cases, not cases to add to this one, and how often a run of it settles the row is said.
     assert note.text.startswith(
-        "Each count is the cases a 95% interval needs in all, not cases to add, to rule out a drop past the margin"
+        "Each count is the cases a run needs in all, not cases to add. Four runs in five of that many rule out a drop "
+        "past the margin"
     )
+    # Every case of both arms passed, so no share of reruns can be promised: the counts are the fewest that could.
+    assert {(cells["none"].text, cells["observed"].text) for cells in settle.rows} == {
+        ("at least 41 cases, $0.49", "at least 41 cases, $0.49")
+    }
+    assert "that many settle it if new ones do too, and one that reads apart takes more." in note.text
     # A18: the sentence promising a floor's count and a row's agree held only for a floor reading one rate.
     assert "same count" not in note.text
 
@@ -503,13 +509,13 @@ def test_a_cell_is_marked_with_its_floor_s_status_only_where_the_floor_reads_oth
         "v2": "shown better (luck 0.8%); floor unclear",
         # v3 ran each case twice where production ran it once, so its luck is withheld.
         "v3": "unclear, no luck figure",
-        "v4": "no sign of a difference (luck 50%); unclear against the margin; floor broken",
+        "v4": "no clear difference (luck 50%); unclear against the margin; floor broken",
     }
     assert flags["billing"] == {
         "production": "18 of 20 cases",
         "v2": "shown worse (luck under 0.1%)",
-        "v3": "no sign of a difference (luck 100%); unclear against the margin",
-        "v4": "no sign of a difference (luck 100%); unclear against the margin",
+        "v3": "no clear difference (luck 100%); unclear against the margin",
+        "v4": "no clear difference (luck 100%); unclear against the margin",
     }
 
 
@@ -667,8 +673,9 @@ def test_cases_and_trials_are_stated_apart_where_an_arm_ran_a_case_more_than_onc
 
 def test_one_sizing_table_holds_the_row_s_count_and_the_floor_s_with_the_rate_that_decides_it() -> None:
     """A18 on S1: billing's floor reads every rate, so for v4 it is decided by the Reply cites policy check and
-    needs more cases as observed than v4's pass rate alone; for v3 the pass rate decides both at the margin's own points, so the two
-    are one quantity and one row, saying both. The floor's counts are the aspect fold's own."""
+    needs more cases as observed than v4's pass rate alone; for v3 the pass rate decides both at the margin's own
+    points, so the two are one quantity and one row, saying both. The floor's counts are the aspect fold's own. Every
+    case of that check passed in both arms, so its count is the fewest that could settle it."""
     page = s1_change().page()
     settle = _table(page, "to_settle")
     rows = {(row["aspect"].text, row["arm"].text, row["shows"].text): row for row in settle.rows}
@@ -676,16 +683,19 @@ def test_one_sizing_table_holds_the_row_s_count_and_the_floor_s_with_the_rate_th
         rows[("billing", "v4", "no worse than the 10-point margin")],
         rows[("billing", "v4", "the 10-point floor holds")],
     )
-    assert (row["decided_by"].text, row["observed"].text) == ("Pass rate", "31 cases, $0.22")
+    assert (row["decided_by"].text, row["observed"].text) == ("Pass rate", "40 cases, $0.12")
     # The check by its name, never its expression (owner ruling, 2026-11-07): S1 names no check, so by what it tests.
-    assert (floor["decided_by"].text, floor["observed"].text) == ("Reply cites policy check", "41 cases, $0.29")
+    assert (floor["decided_by"].text, floor["observed"].text) == (
+        "Reply cites policy check",
+        "at least 41 cases, $0.12",
+    )
     v3 = [key for key in rows if key[:2] == ("billing", "v3")]
     assert v3 == [("billing", "v3", "no worse than the 10-point margin, and the 10-point floor holds")]
     merged = rows[v3[0]]
     assert (merged["decided_by"].text, merged["none"].text, merged["observed"].text) == (
         "Pass rate",
-        "75 cases, $0.53",
-        "233 cases, $1.6",
+        "107 cases, $0.43",
+        "352 cases, $1.41",
     )
     (fold,) = [fold for fold in page.aspects if fold.aspect == "billing"]
     projected = next(
@@ -981,14 +991,16 @@ def _right(case: Mapping[str, int], answer: str) -> bool:
     return answer == "right"
 
 
-async def test_a_measurement_s_money_reads_per_1000_replies_in_one_form_never_a_bare_figure() -> None:
+async def test_a_measurement_s_money_reads_per_a_million_replies_in_one_form_never_a_bare_figure() -> None:
     """A measurement's spend under a cent a reply carries its form (the money ruling of 2026-11-07): drawn per
-    1,000 replies with the count in its header, never a mark on the figure, its interval's ends in the same form, in
-    the matrix and in the fold alike, never ``0.0003`` or ``0``."""
+    1,000,000 replies (two to three cents per 1,000 say too little) with the count in its header, never a mark on the
+    figure, its interval's ends in the same form, in the matrix and in the fold alike, never ``0.0003`` or ``0``."""
     result = await Eval(_PRICED, _priced, [_right], k=1).run(store=":memory:")
     matrix = _table(result.page, "scorecard")
     # One arm's matrix is turned: a row per measure, its value in a column of its own (visual pass V2).
-    (row,) = [line for line in matrix.rows if line["measure"].text == "Measuring spend, all roles, per 1,000 replies"]
+    (row,) = [
+        line for line in matrix.rows if line["measure"].text == "Measuring spend, all roles, per 1,000,000 replies"
+    ]
     cell = row["value"]
     spelled = re.fullmatch(r"\$\d+\.(\d+)", cell.text)
     assert cell.unit == MONEY and spelled is not None, cell.text
@@ -996,15 +1008,15 @@ async def test_a_measurement_s_money_reads_per_1000_replies_in_one_form_never_a_
     assert re.fullmatch(r"\$\d+\.\d+ to \$\d+\.\d+", str(row["interval"].value))
     measures = _table(result.page, "measures")
     (folded,) = [
-        line for line in measures.rows if line["measure"].text == "Measuring spend, all roles, per 1,000 replies"
+        line for line in measures.rows if line["measure"].text == "Measuring spend, all roles, per 1,000,000 replies"
     ]
     assert folded["value"].text == cell.text
     assert folded["interval"].text == row["interval"].text
     assert re.fullmatch(r"\$\d+\.\d+ to \$\d+\.\d+", str(folded["interval"].value))
     # Only the money measures carry money's form; every other figure keeps the number rule.
     assert {line["measure"].text for line in matrix.rows if line["value"].unit == MONEY} == {
-        "Measuring spend, all roles, per 1,000 replies",
-        "Production cost, per 1,000 replies",
+        "Measuring spend, all roles, per 1,000,000 replies",
+        "Production cost, per 1,000,000 replies",
     }
 
 

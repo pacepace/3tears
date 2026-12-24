@@ -18,9 +18,15 @@ from dataclasses import dataclass
 
 from pydantic import SecretStr
 
+from threetears.core.security.secret_refs import SecretResolutionError, resolve_secret
+
 __all__ = ["BackupConfig"]
 
 _ENV_PREFIX = "THREETEARS_BACKUP_"
+#: the passphrase itself
+_PASSPHRASE_ENV = f"{_ENV_PREFIX}PASSPHRASE"
+#: a secret reference naming the passphrase (``k8s://backup/passphrase``), resolved by ``resolve_secret``
+_PASSPHRASE_REF_ENV = f"{_ENV_PREFIX}PASSPHRASE_REF"
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +49,10 @@ class BackupConfig:
         targets rather than data. A backup that dumps one is backing up a copy of another
         database it already dumped, and paying for it twice; the defaults are the prefixes this
         package and its callers generate.
+    :param excluded_databases: databases left out of a cluster backup BY NAME, exactly as named
+        (default none). For a database the backup role deliberately may not connect to; each one
+        left out is logged at WARNING on every backup, because a set missing a database that is
+        still live is not a backup of it.
     :param dump_concurrent_ddl_retries: how many more times one database's dump is taken when the
         dump tool failed because DDL changed the catalog under it (>= 0; 0 never retries).
     :param dump_concurrent_ddl_retry_delay_seconds: pause before the first such retry, doubled
@@ -77,6 +87,10 @@ class BackupConfig:
     #: the set already contains, and dumping it back into the same set doubles
     #: the storage to preserve nothing.
     transient_database_prefixes: tuple[str, ...] = ("scratch_", "verify_restore_")
+    #: Never filled in automatically. A database the role cannot connect to fails its own dump and
+    #: is recorded failed in the manifest, which is the honest outcome; leaving one out is a choice
+    #: somebody makes and names here, and the backup logs it every time it acts on it.
+    excluded_databases: tuple[str, ...] = ()
     #: A dump reads the catalog's list of objects, then asks the server about each one, and DDL
     #: running in the same database between the two -- an agent schema being created on a cold
     #: start, found live -- fails it with "schema with OID N does not exist". Only that database's
@@ -100,6 +114,16 @@ class BackupConfig:
             raise ValueError("encryption_work_factor must be a power of two greater than 1")
         if not self.passphrase.get_secret_value():
             raise ValueError("passphrase must not be empty")
+        # a bare str is a tuple of its characters to `in`, so ("app") would exclude a database
+        # named "a"; a list is accepted and frozen into a tuple, anything else refused.
+        excluded = self.excluded_databases
+        if isinstance(excluded, list):
+            excluded = tuple(excluded)
+            object.__setattr__(self, "excluded_databases", excluded)
+        if not isinstance(excluded, tuple) or not all(isinstance(name, str) for name in excluded):
+            raise ValueError(
+                f"excluded_databases must be a tuple (or list) of database names, got {self.excluded_databases!r}"
+            )
         if self.dump_concurrent_ddl_retries < 0:
             raise ValueError("dump_concurrent_ddl_retries must be >= 0")
         if self.dump_concurrent_ddl_retry_delay_seconds <= 0:
@@ -109,15 +133,27 @@ class BackupConfig:
     def from_env(cls, env: Mapping[str, str] | None = None) -> BackupConfig:
         """Build a config from ``THREETEARS_BACKUP_*`` variables (defaults fill the rest).
 
-        :param env: environment mapping to read (defaults to ``os.environ``).
-        :raises ValueError: when ``THREETEARS_BACKUP_PASSPHRASE`` is unset, or a value is invalid.
+        The passphrase is given one of two ways, never both: ``THREETEARS_BACKUP_PASSPHRASE`` holds it,
+        or ``THREETEARS_BACKUP_PASSPHRASE_REF`` names it as a secret reference (``k8s://backup/passphrase``),
+        resolved once, here, by :func:`threetears.core.security.secret_refs.resolve_secret`: the config holds
+        the resolved value (in a ``SecretStr``) from its construction on, so a rotated secret takes a new
+        config. A ``k8s://`` reference reads the mount under ``THREETEARS_DATASOURCE_SECRETS_DIR``
+        (``/var/run/secrets/3tears`` by default). Every dump and restore
+        tool the engine starts inherits the process environment unless the engine is given ``env``, so a
+        raw passphrase in the environment reaches each of them; a ``k8s://`` reference (or an app's own
+        scheme) keeps it out. An ``env://NAME`` reference only moves it to ``NAME``, which they inherit too.
+
+        :param env: environment mapping to read (defaults to ``os.environ``). An ``env://`` reference
+            resolves from the process environment, as every reference does.
+        :raises ValueError: when neither passphrase variable is set, when both are, when the reference
+            does not resolve, or a value is invalid. A reference that does not resolve is named in the message
+            only once it has parsed as ``scheme://locator`` with a known scheme; a string of another shape is
+            described by its length and form, never quoted, since it may be the passphrase itself, pasted into the
+            ``_REF`` variable. The passphrase is never in a message.
         """
         source = os.environ if env is None else env
-        passphrase = source.get(f"{_ENV_PREFIX}PASSPHRASE")
-        if not passphrase:
-            raise ValueError(f"{_ENV_PREFIX}PASSPHRASE is required")
         return cls(
-            passphrase=SecretStr(passphrase),
+            passphrase=_passphrase(source),
             prefix=source.get(f"{_ENV_PREFIX}PREFIX", "backups"),
             retention_daily=_int(source, "RETENTION_DAILY", 7),
             retention_weekly=_int(source, "RETENTION_WEEKLY", 4),
@@ -128,6 +164,30 @@ class BackupConfig:
             dump_concurrent_ddl_retries=_int(source, "DUMP_CONCURRENT_DDL_RETRIES", 3),
             dump_concurrent_ddl_retry_delay_seconds=_float(source, "DUMP_CONCURRENT_DDL_RETRY_DELAY_SECONDS", 5.0),
         )
+
+
+def _passphrase(source: Mapping[str, str]) -> SecretStr:
+    """The passphrase ``source`` gives: its raw value, or the secret its reference names.
+
+    :param source: the environment mapping to read
+    :ptype source: Mapping[str, str]
+    :return: the passphrase
+    :rtype: SecretStr
+    :raises ValueError: when neither variable is set, both are, or the reference does not resolve
+    """
+    raw = source.get(_PASSPHRASE_ENV)
+    ref = source.get(_PASSPHRASE_REF_ENV)
+    if raw and ref:
+        raise ValueError(f"set {_PASSPHRASE_ENV} or {_PASSPHRASE_REF_ENV}, not both")
+    if ref:
+        try:
+            return resolve_secret(ref)
+        except SecretResolutionError as exc:
+            # secret_refs names a parsed reference and only the shape of an unparsed one, never a value
+            raise ValueError(f"{_PASSPHRASE_REF_ENV} did not resolve: {exc}") from exc
+    if not raw:
+        raise ValueError(f"{_PASSPHRASE_ENV} is required, or {_PASSPHRASE_REF_ENV} naming it")
+    return SecretStr(raw)
 
 
 def _int(source: Mapping[str, str], suffix: str, default: int) -> int:

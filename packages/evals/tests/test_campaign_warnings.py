@@ -13,6 +13,7 @@ from threetears.evals import Eval, grader
 from threetears.evals.analysis import CampaignReadings, CampaignReport, serialize_report
 from threetears.evals.analysis.campaigns import get_campaign
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
+from threetears.evals.analysis.bundle import assemble
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.report.campaign.names import AspectNames, aspect_name
 from threetears.evals.analysis.report.aspect.contrasts import aspect_verdict
@@ -242,6 +243,22 @@ async def test_an_undecided_guardrail_counts_the_cases_each_arm_failed_it_on() -
     )
 
 
+async def test_a_guardrail_the_declared_pass_leaves_out_counts_the_same_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A trial that leaked passes where the aspect's pass holds the answer alone, and still failed the guardrail."""
+    arms = {"current": _answering(misses=10, leaks=0), "slip": _answering(misses=10, leaks=2)}
+    every = await _guarded(**arms)
+    bundle = every.aspects[0].report.bundle
+    current = bundle.scoreboard[0].variant_key
+    (right,) = {check.name for trial in bundle.trials if trial.arm == current for check in trial.failed_checks}
+    monkeypatch.setattr(assemble, "declared_pass_checks", lambda declared: frozenset({right}))
+    page = await _guarded(**arms)
+
+    passed = [board.passed for board in page.aspects[0].report.bundle.scoreboard]
+    assert passed == [20, 20], "each arm answers twenty right, whatever it leaked"
+    assert _warned(page.blocks, "guardrails") == _warned(every.blocks, "guardrails")
+    assert "slip failed 2 and current failed 0" in _warned(page.blocks, "guardrails")[0]
+
+
 async def test_with_no_question_and_no_classifier_the_lead_is_the_first_grader_and_the_guardrail_warns_beside_it() -> (
     None
 ):
@@ -405,7 +422,7 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
         ),
         (
             7,
-            "v2 is 5 points higher than production, no sign of a difference: luck alone would do this almost always",
+            "v2 is 5 points higher than production, no clear difference: luck alone would do this almost always",
             "The likely range puts v2 between 0 and 12 points better.",
         ),
     ],
@@ -532,7 +549,7 @@ def test_a_pass_rate_one_arm_differs_on_keeps_the_pass_rate_lead() -> None:
 
     (lead,) = _warned(shape.page().blocks, "verdict")
 
-    assert lead.startswith("Pass rate: R-ground is level with C, no sign of a difference: luck alone would do this ")
+    assert lead.startswith("Pass rate: R-ground is level with C, no clear difference: luck alone would do this ")
 
 
 def test_a_tie_a_margin_settles_is_no_tie() -> None:

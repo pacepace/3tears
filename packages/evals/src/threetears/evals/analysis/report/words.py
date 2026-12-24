@@ -17,7 +17,7 @@ import re
 import typing
 from types import MappingProxyType
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from threetears.evals.analysis.arms import (
     ELISION,
@@ -28,6 +28,7 @@ from threetears.evals.analysis.arms import (
     naming_levels,
 )
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, ComparisonVerdict
+from threetears.evals.analysis.report.parts.words import AT_EACH_LOOK
 from threetears.evals.kernel.analysis_measures import BarDecision
 from threetears.evals.analysis.stats import UNIFORM_MOVE_NEEDS_RANGE
 from threetears.evals.analysis.style import (
@@ -40,6 +41,7 @@ from threetears.evals.analysis.style import (
     measure_name,
 )
 from threetears.evals.analysis.report.level_words import EMPTY, NOT_CHANGED, is_empty, is_unset
+from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.kernel.campaign import (
     ConfidenceTier,
 )
@@ -151,8 +153,23 @@ _STORED_CORRECTED_LEVEL = re.compile(
 #: A family's stored disclosure naming its per-interval level beside its joint one (``Each interval is at 99.55%, so
 #: the family's intervals hold together at 95%.``).
 _STORED_PER_INTERVAL = re.compile(
-    r"Each interval is at \S+%, so the family's intervals hold together at (?P<joint>\S+%)\."
+    r"Each interval is at \S+%, so the family's intervals hold together at (?P<joint>\S+%(?: at each look)?)\."
 )
+
+#: The same sentence's claim, which is one look's: a family under a plan of looks states its own over the plan.
+_STORED_JOINT = re.compile(r"(so the family's intervals hold together at \S+%)\.")
+
+
+def disclosure_at_each_look(disclosure: str) -> str:
+    """A family's stored disclosure where its level is not shown to hold over the looks taken
+    (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`): what its intervals hold together at is
+    said of each look. One under a plan of looks already says what its level rests on, and reads unchanged. The stored
+    sentence is not reworded: looks are counted after it, and are no part of the input's digest.
+
+    :param disclosure: The disclosure as stored.
+    :return: The disclosure, its joint level said of each look.
+    """
+    return _STORED_JOINT.sub(rf"\g<1>{AT_EACH_LOOK}.", disclosure)
 
 
 def disclosure_words(disclosure: str) -> str:
@@ -292,21 +309,37 @@ def proof_bar_words(figure: str) -> str:
 
 #: What the advice line does, by its value (``FamilyComparison.advice``). Filled by :func:`advice_words`.
 _ADVICE_ACTIONS = worded(
-    {"switch": "Advice: switch to {arm}.", "keep": "Advice: keep {control}."},
+    {"switch": "Advice{on}: switch to {arm}.", "keep": "Advice{on}: keep {control}."},
     Literal["switch", "keep"],
     "an advice",
 )
 
 
-def advice_words(advice: Literal["switch", "keep"], arm: str, control: str) -> str:
-    """The advice line's action, the one owner of it: ``Advice: switch to v2.`` or ``Advice: keep v1.``
+def advice_words(advice: Literal["switch", "keep"], arm: str, control: str, *, on: str = "") -> str:
+    """The advice line's action, the one owner of it: ``Advice: switch to v2.`` or ``Advice: keep v1.``; on a page of
+    several aspects, ``Advice on billing: switch to v2.``
 
     :param advice: What the advice says.
     :param arm: The arm it advises switching to, as the page names it.
     :param control: The control it advises keeping, as the page names it.
+    :param on: The aspect it is about, opening on its space (`` on billing``); empty on a page of one aspect.
     :return: The sentence, with its closing stop.
     """
-    return _ADVICE_ACTIONS[advice].format(arm=arm, control=control)
+    return _ADVICE_ACTIONS[advice].format(arm=arm, control=control, on=on)
+
+
+def allowed_words(size: str, *, points: str | None = None, scale: tuple[str, str] | None = None) -> str:
+    """What a question's margin allows, on the reading the advice reads: ``the 5 points you allow``; on a reading that
+    is no 0 to 1 rate, whose units the margin was not written in, with the share of the scale it is: ``the 0.2 you
+    allow (5% of its 1 to 5 scale)``.
+
+    :param size: The margin in the reading's units, in the page's form, its unit with it.
+    :param points: The margin as declared, in points; None on a rate, whose points are its units.
+    :param scale: The reading's two ends, in the page's form; None on a rate.
+    :return: The words.
+    """
+    said = f"the {size} you allow"
+    return said if points is None or scale is None else f"{said} ({points}% of its {interval_beside(*scale)} scale)"
 
 
 def advice_worst_words(
@@ -321,11 +354,11 @@ def advice_worst_words(
     :param arm: The arm, as the page names it.
     :param control: The control, as the page names it.
     :param size: The low end's size in the page's form, its unit with it; unread where ``side`` is level.
-    :param allowed: The question's margin in the page's form, where the low end lies past it.
+    :param allowed: What the question's margin allows (:func:`allowed_words`), where the low end lies past it.
     :param keep: Whether the advice keeps the control, so the caveat is why.
     :return: The sentence, with its closing stop.
     """
-    past = f", past the {allowed} you allow" if allowed is not None else ""
+    past = f", past {allowed}" if allowed is not None else ""
     if keep:
         return f"{arm} could be up to {size} behind {control}{past}."
     if side == "level":
@@ -370,12 +403,33 @@ def advice_decided_words(arm: str, control: str, *, better: bool, cases: int | N
     return f"{subject} was proven {'better' if better else 'worse'} than {control}{when}."
 
 
-#: What an engine comparison's first line says in place of advice: its test is read once, at a fixed count, by a bet
-#: whose stakes are tuned to that count, and keeps no running evidence an advice could be read off with its promise.
-NO_ADVICE_SENTENCE = (
-    "No advice: this comparison's test is read once at a fixed count, which keeps no running evidence to advise on, "
-    "so read what is proven."
-)
+#: What an engine comparison's first line says where a quick one's advises: what to read, which is the proof under it.
+#: Its test is tuned to the count it is read at, and keeps no running evidence an advice could be read off with its
+#: promise. It says what to do, never what is missing (owner, 2026-12-22: engine comparisons give no advice).
+DECIDE_BY_PROOF_SENTENCE = "Decide by what is proven: this comparison is tested at a set number of cases."
+
+
+def cases_to_decide_sentence(
+    arm: str, control: str, needs: Sequence[tuple[str, bool, str]], *, paired: bool = True
+) -> str:
+    """About how many cases would decide readings a comparison leaves undecided, said as an estimate to plan by and
+    with how often a run of them does: ``Planning estimate for v2 against v1: if new cases come out like these, about
+    26 cases in all would decide A and B four times in five; more than 500 cases, C.``
+
+    :param arm: The arm, as the page names it.
+    :param control: The control, as the page names it.
+    :param needs: Each count, fewest first: its figure in the page's form, whether more than it is needed (the count
+        an estimate stops at), and the readings it would decide, as a list reads.
+    :param paired: Whether both arms ran the same cases; else each count is each arm's.
+    :return: The sentence, with its closing stop.
+    """
+    counted = "in all" if paired else "on each arm"
+    said = [
+        f"{'more than' if beyond else 'about'} {figure} cases"
+        + (f" {counted} would decide {readings} four times in five" if index == 0 else f", {readings}")
+        for index, (figure, beyond, readings) in enumerate(needs)
+    ]
+    return f"Planning estimate for {arm} against {control}: if new cases come out like these, {'; '.join(said)}."
 
 
 def estimate_sentence(side: _StandingSide, arm: str, control: str, *, cases: int, size: str, now: bool = False) -> str:
@@ -455,6 +509,10 @@ BAR_DECISION_WORDS = worded(
     BarDecision,
     "a bar decision",
 )
+
+
+#: What a bar came to where its interval clears it and failed trials it leaves out keep it from being called cleared.
+BAR_UNCALLED_WORDS: Final = "undecided: the interval clears the bar only over the trials that were read"
 
 
 def reading_name(name: str) -> str:
@@ -1024,11 +1082,14 @@ def counted(n: int, of: int, what: str) -> str:
 
 __all__ = [
     "BAR_DECISION_WORDS",
-    "NO_ADVICE_SENTENCE",
+    "BAR_UNCALLED_WORDS",
+    "DECIDE_BY_PROOF_SENTENCE",
+    "disclosure_at_each_look",
     "advice_decided_words",
     "advice_held_words",
     "advice_words",
     "advice_worst_words",
+    "allowed_words",
     "decided_words",
     "proof_bar_words",
     "evidence_sentence",
@@ -1044,6 +1105,7 @@ __all__ = [
     "LOWER_IS_BETTER",
     "arm_tags",
     "campaign_arm_tags",
+    "cases_to_decide_sentence",
     "TOLD_APART",
     "input_arm_tags",
     "reader_arm_labels",

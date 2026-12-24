@@ -13,6 +13,7 @@ from typing import Protocol
 
 from threetears.evals.analysis.arms import arm_names, multi_rig_variants, short_digest
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, JudgedArm
+from threetears.evals.analysis.bundle.trials import case_outcomes
 from threetears.evals.analysis.cells import cell_ref
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.quantities import PERCENT, is_money
@@ -35,7 +36,7 @@ from threetears.evals.analysis.report.verdict import MIN_CASES
 from threetears.evals.analysis.report.words import stratum_name, stratum_names
 from threetears.evals.analysis.style import ArmName, arm_display_name, arm_name, humanize, page_date
 from threetears.evals.kernel.campaign import ReadingKind, VariantIndexEntry
-from threetears.evals.kernel.numbers import ABSENT, MoneyForm
+from threetears.evals.kernel.numbers import ABSENT
 from threetears.evals.kernel.surface import DecisionSurface
 
 
@@ -288,15 +289,14 @@ def _interval_on_delta(
     forms: PageForms,
     level: float | None = None,
     *,
-    form: MoneyForm | None = None,
     places: ContrastPlaces | None = None,
     said_level: str | None = None,
     measure: str,
     kind: str,
 ) -> str | None:
     """An interval on a delta, on the measure's ruler in the unit a change is stated in
-    (:meth:`~threetears.evals.analysis.report.forms.PageForms.ruled_change_interval`): money's ends in the form its
-    change reads in (``form``); any other unit's at its reading's one precision for changes (``places``), both ends
+    (:meth:`~threetears.evals.analysis.report.forms.PageForms.ruled_change_interval`): money's ends each
+    with its ``$``; any other unit's at its reading's one precision for changes (``places``), both ends
     alike (``[-6.9, 11.0] pts``), and never past what a change can be (a score's from -4 to 4 on a 1–5 scale).
 
     The level it holds at is said once, in the table's header, so a cell carries it only where a caller asks — a
@@ -304,9 +304,7 @@ def _interval_on_delta(
     """
     if interval is None:
         return None
-    text = forms.ruled_change_interval(
-        ruler, interval[0], interval[1], form=form, places=places, measure=measure, kind=kind
-    ).text
+    text = forms.ruled_change_interval(ruler, interval[0], interval[1], places=places, measure=measure, kind=kind).text
     if said_level is not None:
         return f"{text} at {said_level}"
     return text if level is None else f"{text} at {_level_text(level, forms)}"
@@ -338,7 +336,7 @@ def _printed_strata(bundle: AnalysisContextBundle) -> dict[str, str]:
     (:func:`~threetears.evals.analysis.report.words.stratum_names`: its declared name, else its id humanized, else, where
     two would print alike, its id)."""
     ids = [held.stratum for cell in bundle.cell_measures for held in cell.strata if held.stratum is not None]
-    ids += [trial.stratum for trial in bundle.trials if trial.stratum]
+    ids += [case.stratum for case in case_outcomes(bundle) if case.stratum]
     return stratum_names(sorted(set(ids)), bundle.stratum_names)
 
 
@@ -398,20 +396,21 @@ def case_numbers(bundle: AnalysisContextBundle) -> dict[str, int]:
     (:attr:`~threetears.evals.analysis.bundle.schema.TrialRow.case_place`): where it first stands in the member runs'
     frozen case lists (``EvalRun.test_case_ids``), chained in the bundle's run order (created, then id), from 1. Where
     every run holds one list (an ``Eval``'s every arm, the usual host campaign), that is its line in the list, the
-    first line of a cases file ``case 1``, on the page, on its first line and on its console alike, however many of
-    the run's trials the bundle holds past its cap. Where the runs' lists differ, it is the order the campaign first
-    launched its cases in: no two cases share a number, but no one run's list need hold the case at that line (a
-    second run over the next 38 cases numbers its first case 39), and the page says so (:func:`case_numbering_note`).
-    No number is read off a case's id.
+    first line of a cases file ``case 1``, on the page, on its first line and on its console alike, and every case is
+    numbered however many of its trials the bundle holds a row for
+    (:func:`~threetears.evals.analysis.bundle.trials.case_outcomes`). Where the runs' lists differ, it is the
+    order the campaign first launched its cases in: no two cases share a number, but no one run's list need hold the
+    case at that line (a second run over the next 38 cases numbers its first case 39), and the page says so
+    (:func:`case_numbering_note`). No number is read off a case's id.
 
     Where any case the bundle holds carries no place (a bundle frozen with an analysis before places were carried),
     every case is numbered by its place among the cases the bundle holds, in the Trials table's order, so one page
     holds one numbering, and the page says so (:func:`case_numbering_note`).
 
     :param bundle: The aspect's evidence.
-    :return: Each held case's number.
+    :return: Each case's number.
     """
-    places = {trial.case_id: trial.case_place for trial in bundle.trials}
+    places = {case.case_id: case.place for case in case_outcomes(bundle)}
     stored = {case: place for case, place in places.items() if place is not None}
     if len(stored) == len(places):
         return stored
@@ -428,9 +427,10 @@ def case_numbering_note(bundle: AnalysisContextBundle) -> str | None:
     :param bundle: The aspect's evidence.
     :return: The sentence, or None.
     """
-    if all(humanize("case", trial.case_label) for trial in bundle.trials):
+    cases = case_outcomes(bundle)
+    if all(humanize("case", case.label or "") for case in cases):
         return None
-    if any(trial.case_place is None for trial in bundle.trials):
+    if any(case.place is None for case in cases):
         return _NUMBERED_AS_HELD
     return _NUMBERED_AS_LAUNCHED if bundle.case_lists_differ else None
 
@@ -440,7 +440,7 @@ def case_namer(bundle: AnalysisContextBundle) -> Callable[[str], str]:
     reads as one (``double-charge``), else ``case N``, N its place from 1 in its runs' stored case lists, chained in
     run order: its line in the one list where they agree, the order the campaign first launched its cases in where
     they differ (:func:`case_numbers`) — never its first input, never a number in its id."""
-    labels = {trial.case_id: trial.case_label for trial in bundle.trials}
+    labels = {case.case_id: case.label or "" for case in case_outcomes(bundle)}
     numbers = case_numbers(bundle)
 
     def name(case: str) -> str:

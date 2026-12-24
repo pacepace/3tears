@@ -9,10 +9,15 @@ the HTML page and the Markdown say them alike and a translation replaces them in
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Final
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Final, Protocol
 
 __all__ = [
+    "every_check_said",
+    "PASS_CHECK_REACH",
+    "PassGaps",
+    "pass_said",
     "ADDS_LEAD",
     "LEAVES_OUT_LEAD",
     "TEXT_HEADING",
@@ -50,16 +55,8 @@ __all__ = [
     "OMITTED_SAID",
     "ON",
     "ORDER_NOTE",
-    "PASS_APART",
-    "PASS_CHECKED",
-    "PASS_FINISHED",
-    "PASS_JUDGED",
-    "PASS_MUST",
-    "PASS_NOT",
-    "PASS_NOTHING",
     "PASS_RULE_HEADER",
     "PASS_RULE_TITLE",
-    "PASS_SCORED",
     "RANGE_HEADER",
     "RESULTS_SAID",
     "ROWS_SAID",
@@ -81,6 +78,15 @@ __all__ = [
     "ZERO_NOTE",
     "counted",
     "listed",
+    "ALSO_GRADED_ALIKE",
+    "ALSO_GRADED_CHECK",
+    "ALSO_GRADED_COUNT",
+    "ALSO_GRADED_LEAD",
+    "ALSO_GRADED_APART",
+    "ALSO_GRADED_MISSING",
+    "ALSO_GRADED_ON",
+    "ALSO_GRADED_SAID",
+    "ALSO_GRADED_TITLE",
 ]
 
 #: Which way a measure is better, as the mark after its name.
@@ -178,14 +184,46 @@ OF_WHICH: Final = "of which: {source}"
 #: What a pass is, in words, at the head of Method: its title, and the sentences each aspect's rule is said in.
 PASS_RULE_TITLE: Final = "What a pass is"
 PASS_RULE_HEADER: Final = "A trial passes when"
-PASS_FINISHED: Final = "the arm answered, and all of these hold."
-PASS_CHECKED: Final = "Code checks: {names}."
-PASS_NOT: Final = "Must not be true: {names}."
-PASS_MUST: Final = "Must be true: {names}."
-PASS_JUDGED: Final = "The judge says yes to each of: {names}."
-PASS_SCORED: Final = "The judge scores at least {threshold} out of 5 on each of: {names}."
-PASS_APART: Final = "Judged too, but never fails a trial: {names}."
-PASS_NOTHING: Final = "the arm answered. Nothing else was set that could fail it."
+_PASS_FINISHED: Final = "the arm answered, and all of these hold."
+#: What of a declared pass was not read on every trial: a check about some cases only, one never read at all, how far each
+#: arm was read on one it was read on less than it should be, and the trials left out of each arm's pass rate for it.
+_PASS_NONE_READ: Final = "the arm answered, and holds every check its pass is made of."
+_PASS_SOME_CASES: Final = "{name}, on the {cases} that {have} it"
+#: What the scoreboard says beside its counts of a declared check that applied to some cases only.
+PASS_CHECK_REACH: Final = (
+    "The pass rate reads {name} on {cases}: the rest held no reading of it on any arm, so a trial there passes "
+    "without it."
+)
+_PASS_NEVER_READ: Final = "Never read on any trial: {names}."
+_PASS_NOT_READ_ON: Final = "Read on fewer trials than it applies to: {checks}."
+_PASS_UNREAD: Final = "Trials missing a check their pass needs, which no pass rate counts: {arms}."
+_PASS_CHECKED: Final = "Code checks: {names}."
+_PASS_NOT: Final = "Must not be true: {names}."
+_PASS_MUST: Final = "Must be true: {names}."
+_PASS_JUDGED: Final = "The judge says yes to each of: {names}."
+_PASS_SCORED: Final = "The judge scores at least {threshold} out of 5 on each of: {names}."
+_PASS_APART: Final = "Judged too, but never fails a trial: {names}."
+#: Where the aspect declares the checks its pass is made of: what else was graded, and what the trials came to with every
+#: check counted, after the line that says the pass was chosen late, where it was.
+_PASS_OUTSIDE: Final = "Graded too, but never part of a pass: {names}."
+_PASS_GUARDRAILS: Final = "Guardrails, each decided on its own: {names}."
+_PASS_LATE: Final = "This pass was chosen after the results."
+_EVERY_CHECK_SAID: Final = "Passed with every check counted: {arms}."
+_EVERY_CHECK_ARM: Final = "{arm}, {passed} of {usable}"
+_PASS_NOTHING: Final = "the arm answered. Nothing else was set that could fail it."
+
+#: The checks no pass is made of, each once a campaign: the table's title, what its fold says is inside, how it reads, its
+#: heads, and what stands beside an arm's count where a check did not grade it on every aspect the row is over.
+ALSO_GRADED_TITLE: Final = "Also graded"
+ALSO_GRADED_SAID: Final = "{checks} that no pass counts"
+ALSO_GRADED_LEAD: Final = "No trial fails on any of these."
+ALSO_GRADED_ALIKE: Final = "Where a check was graded on several tests, its rate weighs each test alike."
+ALSO_GRADED_CHECK: Final = "Check"
+ALSO_GRADED_ON: Final = "Graded on"
+ALSO_GRADED_COUNT: Final = "{passed} of {graded}"
+ALSO_GRADED_MISSING: Final = "not graded on {places}"
+#: The same where it was graded and the arm's results there are more than one answering model's or definition's.
+ALSO_GRADED_APART: Final = "results kept apart on {places}"
 
 #: The arms table's heads.
 SETTING_HEADER: Final = "What"
@@ -206,6 +244,164 @@ OMITTED_SAID: Final = "{count} the analyst saw and set aside"
 METHOD_SAID: Final = "{count} on how it was run and read"
 CHECKS_SAID: Final = "{count} run by code, each with its rule"
 FINDINGS_SAID: Final = "{count} the editor left open"
+
+
+class _ReadOn(Protocol):
+    """How far an arm was read on one check of the pass, in a bundle or a report's input."""
+
+    @property
+    def read(self) -> int: ...
+
+    @property
+    def trials(self) -> int: ...
+
+    @property
+    def cases(self) -> int: ...
+
+
+class _PassRow(Protocol):
+    """An arm's scoreboard row, in a bundle or a report's input."""
+
+    @property
+    def ran(self) -> int | None: ...
+
+    @property
+    def lost(self) -> Mapping[str, int]: ...
+
+    @property
+    def cases(self) -> int | None: ...
+
+    @property
+    def unread_pass_checks(self) -> Mapping[str, _ReadOn]: ...
+
+
+@dataclass(frozen=True)
+class PassGaps:
+    """What of a declared pass was not read on every trial of an aspect's arms, in the page's names and counts.
+
+    :ivar never: The checks no trial was read on.
+    :ivar about: The checks about some cases only, by name, each as the rule says it.
+    :ivar short: Each check an arm was read on over fewer trials than it applies to: check, trials read, trials, arm.
+    :ivar lost: Each arm with trials left out of its pass rate for it: arm, those trials, the trials it ran.
+    """
+
+    never: tuple[str, ...] = ()
+    about: Mapping[str, str] = field(default_factory=dict)
+    short: tuple[tuple[str, str, str, str], ...] = ()
+    lost: tuple[tuple[str, str, str], ...] = ()
+
+    @classmethod
+    def of(
+        cls, rows: Sequence[tuple[str, _PassRow]], *, named: Callable[[str], str], count: Callable[[int], str]
+    ) -> PassGaps:
+        """The gaps an aspect's scoreboard rows hold.
+
+        :param rows: Each arm's name and row, in the page's order.
+        :param named: What the page calls a check, by its key.
+        :param count: How the page prints a count.
+        :return: The gaps; none where every check was read on every trial, or the aspect declares no pass checks.
+        """
+        reads = {key: [row.unread_pass_checks.get(key) for _, row in rows] for _, row in rows for key in row.unread_pass_checks}
+        about = {}
+        for key, held in reads.items():
+            ran = [row.cases if on is None else on.cases for on, (_, row) in zip(held, rows, strict=True)]
+            if any(on is not None and on.cases != row.cases for on, (_, row) in zip(held, rows, strict=True)) and any(ran):
+                name, several = named(key), set(ran) != {1}
+                cases = "cases" if several else "case"
+                if len(set(ran)) == 1 and ran[0] is not None:
+                    cases = f"{count(ran[0])} {cases}"
+                about[name] = _PASS_SOME_CASES.format(name=name, cases=cases, have="have" if several else "has")
+        return cls(
+            never=tuple(named(key) for key, held in reads.items() if not any(on is None or on.trials for on in held)),
+            about=about,
+            short=tuple(
+                (named(key), count(on.read), count(on.trials), arm)
+                for key, held in reads.items()
+                for on, (arm, _) in zip(held, rows, strict=True)
+                if on is not None and on.read < on.trials
+            ),
+            lost=tuple(
+                (arm, count(unread), count(row.ran) if row.ran is not None else "–")
+                for arm, row in rows
+                if (unread := row.lost.get("pass_unread", 0))
+            ),
+        )
+
+    def said(self) -> list[str]:
+        """The gaps as the rule says them, after what a pass is made of.
+
+        :return: The sentences; what is about some cases only is said beside each check's name.
+        """
+        said = [_PASS_NEVER_READ.format(names="; ".join(self.never))] if self.never else []
+        if self.short:
+            on = "; ".join(f"{name}, {read} of {trials} on {arm}" for name, read, trials, arm in self.short)
+            said.append(_PASS_NOT_READ_ON.format(checks=on))
+        if self.lost:
+            arms = "; ".join(_EVERY_CHECK_ARM.format(arm=arm, passed=lost, usable=ran) for arm, lost, ran in self.lost)
+            said.append(_PASS_UNREAD.format(arms=arms))
+        return said
+
+
+def pass_said(
+    *,
+    threshold: int,
+    checks: Sequence[str] = (),
+    must: Sequence[str] = (),
+    never: Sequence[str] = (),
+    judged: Sequence[str] = (),
+    scored: Sequence[str] = (),
+    outside: Sequence[str] = (),
+    boundary: Sequence[str] = (),
+    guardrails: Sequence[str] = (),
+    gaps: PassGaps = PassGaps(),
+) -> str:
+    """What a pass is on one aspect, as every page says it after :data:`PASS_RULE_HEADER`: what it holds a trial to, then
+    what was graded and fails none, each by the name the page's tables use.
+
+    :param threshold: The level a scored dimension must reach.
+    :param checks: What code checks.
+    :param must: The measures that must be true.
+    :param never: The measures that must not be.
+    :param judged: The dimensions a judge answers yes or no.
+    :param scored: The dimensions a judge scores 1 to 5.
+    :param outside: What a declared pass leaves out.
+    :param boundary: The judged guardrails.
+    :param guardrails: The check measures declared guardrails, which a declared pass never holds.
+    :param gaps: What of a declared pass was not read on every trial.
+    :return: The sentences.
+    """
+    held = [
+        part.format(names="; ".join(gaps.about.get(name, name) for name in names), threshold=threshold)
+        for part, names in (
+            (_PASS_CHECKED, checks),
+            (_PASS_MUST, must),
+            (_PASS_NOT, never),
+            (_PASS_JUDGED, judged),
+            (_PASS_SCORED, scored),
+        )
+        if names
+    ]
+    apart = [
+        part.format(names="; ".join(names))
+        for part, names in ((_PASS_OUTSIDE, outside), (_PASS_APART, boundary), (_PASS_GUARDRAILS, guardrails))
+        if names
+    ]
+    opens = _PASS_FINISHED if held else _PASS_NONE_READ if gaps.never else _PASS_NOTHING
+    return " ".join([opens, *held, *gaps.said(), *apart])
+
+
+def every_check_said(counts: Sequence[tuple[str, str, str]], *, late: bool) -> str:
+    """What each arm's trials came to with every check counted, said wherever an aspect declares what its pass is made
+    of, and that the pass was chosen after the results, where it was.
+
+    :param counts: Each arm's name, the trials that held every check and the trials every check decided, as the page
+        prints them.
+    :param late: Whether the pass was declared after the aspect's first result.
+    :return: The sentences; empty with neither to say.
+    """
+    arms = "; ".join(_EVERY_CHECK_ARM.format(arm=arm, passed=passed, usable=usable) for arm, passed, usable in counts)
+    said = [_EVERY_CHECK_SAID.format(arms=arms)] if counts else []
+    return " ".join([*([_PASS_LATE] if late else []), *said])
 
 
 def counted(count: int, one: str, many: str = "") -> str:

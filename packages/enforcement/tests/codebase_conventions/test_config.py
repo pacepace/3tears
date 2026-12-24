@@ -16,7 +16,7 @@ class TestDefaults:
         assert config.repo_root == tmp_path
         assert config.src_roots is None
         assert config.exemptions_path is None
-        assert config.mode_env_var == "CODEBASE_CONVENTIONS_ENFORCEMENT_MODE"
+        assert config.mode_env_var == "THREETEARS_CODEBASE_CONVENTIONS_ENFORCEMENT_MODE"
         assert config.print_exempt_files == {}
         assert config.getlogger_exempt_files == {}
         assert config.getlogger_marker == "# stdlib-getlogger: ok"

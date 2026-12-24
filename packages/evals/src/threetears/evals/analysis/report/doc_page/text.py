@@ -20,7 +20,7 @@ Two readings of one page, both deterministic (a page reads to the same text ever
   heads and axis titles, each once, in the data's order. Left out are the fields that only select a mark (an ``id``, the
   ``ids`` a path joins, the ``emphasis`` a chart stresses) and colour tokens.
 
-Both lay page one out as every writer does: the headline, how weak the call is where it is weak, the lede, the flag, the
+Both lay page one out as every writer does: the headline, how weak the call is where it is weak, the strip's four answers, the lede, the flag, the
 comparison table with the line saying how to read luck and the one on the arms it leaves out, the entries, then the
 caveats: those page one says, then the rest under their count.
 
@@ -37,7 +37,7 @@ from collections.abc import Iterator
 from threetears.evals.analysis.analyst.blocks import values_table
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.report.charts import ExamplesChart
-from threetears.evals.analysis.report.doc_page.compare_text import compare_rows
+from threetears.evals.analysis.report.doc_page.compare_text import compare_rows, strip_lines
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
     DocClaim,
@@ -181,6 +181,8 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
         yield [one_line(page.stopped)]
     if page.moved:
         yield [one_line(page.moved)]
+    if page.awaited:
+        yield [one_line(page.awaited)]
     if page.draft:
         yield [draft_line(page)]
     if page.degraded:
@@ -188,6 +190,8 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
     yield [f"# {one_line(page.headline)}"]
     if page.confidence.form == "low":
         yield [page.confidence.words]
+    if page.strip:
+        yield [line.replace("**", "") for part in page.strip for line in strip_lines(part)]
     if page.lede:
         yield [one_line(page.lede)]
     if page.flag:
@@ -203,6 +207,7 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
     if page.compare is not None:
         yield [
             *pipe_table(*compare_rows(page.compare)),
+            *([page.compare.missed] if page.compare.missed else []),
             *page.compare.notes,
         ]
     if page.also_tested:
@@ -212,8 +217,6 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
         *(f"{one_line(entry.title)}: {one_line(entry.text)}" for entry in page.decision),
     ]
     confidence = page.confidence
-    if confidence.sure:
-        yield [confidence.sure]
     if confidence.leads:
         yield [f"{BEFORE_RELYING}:", *(_caveat(line) for line in confidence.leads)]
     if confidence.rest:

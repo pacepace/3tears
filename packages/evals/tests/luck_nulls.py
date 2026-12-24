@@ -1,5 +1,5 @@
 """Comparisons of two identical arms, read by the luck figure (:mod:`threetears.evals.analysis.luck`): what the
-statistics certificate counts its luck claims on (``stats_certificate.py``).
+statistics certification counts its luck claims on (``stats_certificate.py``).
 
 The figure says how often two identical arms would differ by at least what was observed, so between identical arms it
 must read 10% or less (a page's "likely", or clearer) in at most 10% of comparisons, and 1% or less ("clear") in at

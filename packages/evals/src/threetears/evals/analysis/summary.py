@@ -117,9 +117,8 @@ from threetears.evals.schema.models import (
 from threetears.evals.kernel.metrics import MetricDescriptor, describe_measure, goal_check_of, summary_population
 from threetears.evals.kernel.host.bars import DEFAULT_PASS_THRESHOLD
 from threetears.evals.analysis.bundle.schema import TrialState
-from threetears.evals.analysis.bundle.trials import read_trial
 from threetears.evals.analysis.style import check_held
-from threetears.evals.kernel.scoring import FailedCheck, capability_scores, failed_checks
+from threetears.evals.kernel.scoring import FailedCheck, PassStandard, trial_verdict
 from threetears.evals.kernel.surface import STRATUM_MIN_CASES
 from threetears.evals.kernel.template_content import template_edited_since
 from threetears.evals.kernel.text_block import one_line
@@ -134,30 +133,18 @@ from threetears.evals.kernel.run_pages import RUN_RESULTS_PAGE, iter_run_results
 
 
 def dollars_text(amount: float | None) -> str:
-    """Spend as a person reads it: two significant figures, and dollars and cents from ten cents up.
+    """Spend as a person reads it, by the one money rule (:func:`~threetears.evals.kernel.numbers.spell_dollars`): cents
+    under $100, whole dollars from it, so a sentence and the table beside it read one amount alike. The stored value is
+    never rounded. Public because two surfaces print spend, a run's summary and the agent-facing rendering of its
+    results, and one rule for both is what keeps one amount from reading two ways.
 
-    A cheap model's call costs a few hundred-thousandths of a dollar, so a fixed number of decimals either
-    shows it as $0.000000 or pads every larger amount with noise, and a general format shows it in
-    exponent notation ($3e-05), which no one reads as money; the stored value is never rounded. From ten
-    cents up, two decimals already carry two significant figures or more, and a third digit ($0.500) reads as
-    noise; below, rounding to the cent would erase the difference between two cheap runs ($0.012 and
-    $0.015 are not both $0.01). It is the money form's spelling of a total
-    (:func:`~threetears.evals.kernel.numbers.spell_dollars`), so a sentence and the table beside it read one amount
-    alike. Public because two surfaces print spend — a run's summary and the
-    agent-facing rendering of its results — and one rule for both is what keeps one amount from reading two
-    ways.
-
-    An amount that is not there — a cost no client could price — is :data:`UNPRICED`, never ``$0``, which would say
-    the spend was measured and was nothing. Said here rather than by each caller, so every surface that prints a
-    possibly-unpriced amount says it in one word.
-
-    From a thousand dollars up the whole dollars are grouped (``$7,560.00``), with
-    :func:`~threetears.evals.kernel.numbers.group_thousands`: the package's one spelling of a grouped
-    amount, not a locale setting. A negative amount carries its sign before the dollar sign (``-$1,234.50``).
+    A cheap model's call costs a few hundred-thousandths of a dollar: such an amount reads ``under $0.01``, which says
+    something was spent. An amount that is not there, a cost no client could price, is :data:`UNPRICED`, never ``$0``,
+    which would say the spend was measured and was nothing.
 
     :param amount: Dollars, as stored; ``None`` when the amount went unpriced.
-    :return: The amount with its dollar sign: ``$0`` for zero, two decimals from ten cents up (``$0.50``,
-        ``$1.20``), two significant figures below (``$0.012``, ``$0.00016``); :data:`UNPRICED` for ``None``.
+    :return: The amount: ``$0`` for zero, ``$0.50``, ``$7,560``, ``-$1,235``, ``under $0.01``; :data:`UNPRICED` for
+        ``None``.
     """
     if amount is None:
         return UNPRICED
@@ -194,7 +181,7 @@ def budget_stop_line(stops: Sequence[BudgetStop]) -> str:
     forms = PageForms.off_page()
 
     def money(value: float | None) -> str:
-        return UNPRICED if value is None else forms.money_total(value).text
+        return UNPRICED if value is None else forms.money_limit(value).text
 
     def calls(value: float | None) -> str:
         return forms.lone(value).text
@@ -305,6 +292,8 @@ class RunMeasureSummary(BaseModel):
         every other.
     :ivar n_faulted: How many results carrying it were left out of ``n`` and the mean as a fault of the rig. Only
         a cost or latency measure leaves any out; 0 for every other.
+    :ivar n_ungraded: How many results carry none because the test setup lost them (a grader raised, a judge's call
+        failed) before one was read, so ``n`` is said beside them and never reads as every result.
     :ivar guardrail: Whether the host declares it a guardrail, something no arm may get worse on. A run alone has no
         control to hold it against, so its level here is no verdict: held, breached or undecided is decided
         only against a control, in a comparison.
@@ -321,6 +310,7 @@ class RunMeasureSummary(BaseModel):
     maximum: float | None
     n_no_turn: int = 0
     n_faulted: int = 0
+    n_ungraded: int = 0
     guardrail: bool = False
     unit: str = ""
 
@@ -409,6 +399,8 @@ class DimensionSummary(BaseModel):
     :ivar minimum: The lowest score; ``None`` when none does.
     :ivar maximum: The highest score; ``None`` when none does.
     :ivar cannot_tell: How many results the judge answered it could not score on it — not failures, and in no mean.
+    :ivar n_ungraded: How many results carry no score on it because the test setup lost them (the judge's call failed),
+        so ``n`` is said beside them and never reads as every result.
     :ivar second_judges: How far each second judge asked about this run agreed with its judge on this dimension
         (:func:`~threetears.evals.analysis.inter_judge_agreement`): n, exact agreement and kappa, beside the score
         it qualifies. Empty when no second judge was asked — agreement between judges is then unmeasured.
@@ -423,6 +415,7 @@ class DimensionSummary(BaseModel):
     minimum: float | None
     maximum: float | None
     cannot_tell: int
+    n_ungraded: int = 0
     second_judges: list[InterJudgeDimension] = []
 
 
@@ -581,7 +574,7 @@ class CaseResult(BaseModel):
         its value, and a lost trial is never a miss: it says nothing about the candidate.
     :ivar cost_usd: What the result spent, as reported and priced; ``None`` when any of it went unpriced.
     :ivar state: How the trial ended as the report's page reads it
-        (:func:`~threetears.evals.analysis.bundle.trials.read_trial`): ``passed`` when every check the template
+        (:func:`~threetears.evals.kernel.scoring.trial_verdict`): ``passed`` when every check the template
         declares passed, ``failed``, or ``lost`` to the test setup. A case passes, on the console's first line as
         on the page, when it has a repeat not lost and none failed.
     """
@@ -680,18 +673,18 @@ class CaseResult(BaseModel):
         ]
         goal_checks = {check.expression: check.passed for check in result.goal_state_outcomes}
         described = catalog or {}
-        reading = read_trial(result, rubric_threshold=rubric_threshold, catalog=described)
+        verdict = trial_verdict(result, PassStandard(threshold=rubric_threshold, catalog=described))
         missed: list[str] = []
-        if reading.state == "failed" and reading.cause not in ("check", "judged"):
+        if verdict.state == "failed" and verdict.cause not in ("check", "judged"):
             # The candidate's own failure: what its checks and its judge read off a failed turn says nothing more.
             missed.extend(f"failed: {error}" for error in errors or ["the candidate failed"])
-        elif reading.state == "failed":
+        elif verdict.state == "failed":
             missed.extend(
-                _check_missed(check, described, answer=answer, expected=expected)
-                for check in failed_checks(result, described)
+                _check_missed(check, described, answer=answer, expected=expected) for check in verdict.failed_checks
             )
-            under = {score.dim for score in capability_scores(result) if not score.clears(rubric_threshold)}
-            missed.extend(_judged_missed(grade, rubric_threshold) for grade in judged if grade.dimension in under)
+            missed.extend(
+                _judged_missed(grade, rubric_threshold) for grade in judged if grade.dimension in verdict.below_bar
+            )
         return cls(
             case=case,
             case_id=result.test_case_id,
@@ -711,7 +704,7 @@ class CaseResult(BaseModel):
             errors=errors,
             missed_because=missed,
             cost_usd=result.cost_usd,
-            state=reading.state,
+            state=verdict.state,
         )
 
     def render(self) -> str:
@@ -1492,14 +1485,14 @@ def _spend_cap_line(forms: PageForms, summary: EvalSummary) -> str | None:
         ceiling = (
             "none recorded"
             if summary.max_cost_usd is None
-            else f"{forms.money_total(summary.max_cost_usd).text} for this run"
+            else f"{forms.money_limit(summary.max_cost_usd).text} for this run"
         )
         return f"spend cap: {ceiling} (its origin, {origin!r}, is one this build does not know)"
     if origin == "uncapped":
         return f"spend cap: {UNCAPPED_SPEND}"
     if summary.max_cost_usd is None:
         return None
-    line = f"spend cap: {forms.money_total(summary.max_cost_usd).text} for this run"
+    line = f"spend cap: {forms.money_limit(summary.max_cost_usd).text} for this run"
     if summary.cap_checked_on_estimates:
         line += ", checked against estimated rates"
     if not _reported_spend(summary.spend):
@@ -1508,12 +1501,14 @@ def _spend_cap_line(forms: PageForms, summary: EvalSummary) -> str | None:
 
 
 def _left_out(measure: RunMeasureSummary) -> str:
-    """What a cost or latency measure's mean left out, each kind named for what it is — or nothing."""
+    """What a measure's mean does not count: the results nothing graded, then what a cost or latency measure's left
+    out, each kind named for what it is; or nothing."""
+    ungraded = f", {measure.n_ungraded} not graded" if measure.n_ungraded else ""
     parts = [
         *([f"{measure.n_no_turn} refused or errored with no turn taken"] if measure.n_no_turn else []),
         *([f"{measure.n_faulted} excluded as a fault of the rig"] if measure.n_faulted else []),
     ]
-    return f", left out: {' and '.join(parts)}" if parts else ""
+    return ungraded + (f", left out: {' and '.join(parts)}" if parts else "")
 
 
 def _shown(label: str) -> str:
@@ -1553,7 +1548,8 @@ def _dimension_line(forms: PageForms, dimension: DimensionSummary) -> str:
         line += (
             f"mean {forms.lone(dimension.mean, measure=dimension.name, kind='judged').text} (n={dimension.n}, "
             f"min {forms.lone(dimension.minimum, measure=dimension.name, kind='judged').text}, "
-            f"max {forms.lone(dimension.maximum, measure=dimension.name, kind='judged').text})"
+            f"max {forms.lone(dimension.maximum, measure=dimension.name, kind='judged').text}"
+            f"{f', {dimension.n_ungraded} not graded' if dimension.n_ungraded else ''})"
         )
     if dimension.cannot_tell:
         line += f", the judge could not tell on {dimension.cannot_tell}"
@@ -1827,7 +1823,7 @@ class _Values:
 class _MeasureTally:
     """One measure over results read one at a time, counted as :class:`RunMeasureSummary` reports it."""
 
-    __slots__ = ("carrying", "descriptor", "faulted", "n", "name", "no_turn", "turns_only", "values")
+    __slots__ = ("carrying", "descriptor", "faulted", "n", "name", "no_turn", "turns_only", "ungraded", "values")
 
     def __init__(self, name: str, descriptor: MetricDescriptor) -> None:
         self.name = name
@@ -1835,12 +1831,14 @@ class _MeasureTally:
         # A cost or latency reading is a turn's: a call that took none carries a round trip and an empty spend,
         # and a faulted one measured the rig. `delivered_a_turn` is the one predicate every surface reads.
         self.turns_only = summary_population(descriptor, "all_observed") == "delivered"
-        self.carrying = self.n = self.no_turn = self.faulted = 0
+        self.carrying = self.n = self.no_turn = self.faulted = self.ungraded = 0
         self.values = _Values()
 
     def add(self, result: EvalResult, outcome: ResultOutcome, delivered: bool) -> None:
         value = self._value(result)
         if value is None:
+            # A turn's cost or latency is read, not graded: what it leaves out is its own to say.
+            self.ungraded += outcome is ResultOutcome.INFRA_EXCLUDE and not self.turns_only
             return
         self.carrying += 1
         if self.turns_only and not delivered:
@@ -1873,6 +1871,7 @@ class _MeasureTally:
             maximum=self.values.maximum,
             n_no_turn=self.no_turn,
             n_faulted=self.faulted,
+            n_ungraded=self.ungraded,
             guardrail=self.descriptor.guardrail,
             unit=self.descriptor.unit or "",
         )
@@ -1948,6 +1947,9 @@ class _JudgedTally:
         self._scores: Mapping[str, _Values] = MappingProxyType({})
         self._scales: Mapping[str, RubricScale] = MappingProxyType({})
         self._cannot_tell: Mapping[str, int] = MappingProxyType({})
+        # The results the test setup lost, and how many of them each dimension was answered on all the same.
+        self._lost = 0
+        self._lost_answered: Counter[str] = Counter()
         self._agreement = InterJudgeTally()
 
     def _values_of(self, dim: str) -> _Values:
@@ -1957,7 +1959,10 @@ class _JudgedTally:
             self._scores = MappingProxyType({**self._scores, dim: values})
         return values
 
-    def add(self, result: EvalResult) -> None:
+    def add(self, result: EvalResult, outcome: ResultOutcome) -> None:
+        if outcome is ResultOutcome.INFRA_EXCLUDE:
+            self._lost += 1
+            self._lost_answered.update({*(score.dim for score in result.rubric_scores), *result.judge_cannot_tell})
         for score in result.rubric_scores:
             self._values_of(score.dim).add(float(score.score))
             if score.dim not in self._scales:
@@ -1978,6 +1983,7 @@ class _JudgedTally:
                 minimum=values.minimum,
                 maximum=values.maximum,
                 cannot_tell=self._cannot_tell.get(name, 0),
+                n_ungraded=self._lost - self._lost_answered[name],
                 second_judges=[row for row in agreement.dimensions if row.rubric_dim == name],
             )
             for name, values in self._scores.items()
@@ -2163,7 +2169,7 @@ class _RunTally:
         if isinstance(cell := result.host_measures.get(CONFUSION_CELL_MEASURE), str):
             self.cells[cell] += 1
             self.classifications.append((cell, result.test_case_id))
-        self.judged.add(result)
+        self.judged.add(result, outcome)
         self.units.add(result, outcome)
         self.spend.add(result)
         for check, passed in counted_goal_verdicts(result) or []:

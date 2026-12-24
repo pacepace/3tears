@@ -6,7 +6,8 @@ dollars off the cost axis, one in seconds, one on each of the cost and latency a
 ``total_ms`` take that interval, exactly,
 and a count and a score keep theirs. With under five cases above zero a spend or a time states none, and a bar
 proposal, a reading's cell and an evidence row each say so, with how many cases would give one, rather than a false
-reason or the mean ± its standard error.
+reason or the mean ± its standard error. A count every case of which read zero states none either (#1183), and the
+cell says that, never the spend's reason.
 """
 
 from __future__ import annotations
@@ -18,7 +19,12 @@ import pytest
 
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle, build_code_only_report
 from threetears.evals.analysis.report.serialize_md import report_markdown
-from threetears.evals.analysis.stats import SKEWED_INTERVAL_WITHHELD, SMALL_N_BAND_FLOOR, observed_mean_interval
+from threetears.evals.analysis.stats import (
+    interval_withheld,
+    SKEWED_INTERVAL_WITHHELD,
+    SMALL_N_BAND_FLOOR,
+    observed_mean_interval,
+)
 from threetears.evals.kernel import EvalStorage
 from threetears.evals.kernel.host import SHARED_CORE, HostProfile, MeasureRegistry
 from threetears.evals.kernel.metrics import MetricDescriptor
@@ -53,6 +59,8 @@ _MEASURES: dict[str, tuple[MetricDescriptor, bool]] = {
     "queue_depth": (_descriptor("queue_depth", None, nonnegative=True, merit_axis="latency"), True),
     "billed_units": (_descriptor("billed_units", None, nonnegative=True, merit_axis="cost"), True),
     "parcels_sent": (_descriptor("parcels_sent", "count", nonnegative=True), False),
+    # A count the page's readings show: a guardrail, held and not ranked.
+    "refusals": (_descriptor("refusals", "count", nonnegative=True, guardrail=True), False),
     "tokens_read": (_descriptor("tokens_read", "tokens", nonnegative=True), False),
     "drift": (_descriptor("drift", "usd"), False),
     "share_kept": (_descriptor("share_kept", None, value_range=(0.0, 1.0)), False),
@@ -184,3 +192,34 @@ def test_a_readings_cell_prints_the_mean_and_the_reason_never_the_mean_and_its_s
     withheld = [line for line in page.splitlines() if SKEWED_INTERVAL_WITHHELD in line]
     assert withheld, "no line of the page gives the reason"
     assert all("±" not in line for line in withheld)
+
+
+@pytest.fixture(scope="module")
+def no_refusals() -> AnalysisContextBundle:
+    """Six cases, and the count read zero on every one; the count beside it did not."""
+    values = {name: _skewed_draws(name, 6) for name in _MEASURES}
+    values["refusals"] = [0.0] * 6
+    values["share_kept"] = [0.2, 0.4, 0.5, 0.9, 0.3, 0.6]
+    return _bundle(
+        values, total_ms=[900.0, 1100.0, 1500.0, 4000.0, 800.0, 950.0], cost_usd=[0.01, 0.012, 0.02, 0.09, 0.03, 0.05]
+    )
+
+
+def test_a_count_that_read_zero_on_every_case_states_no_interval_never_a_zero_wide_one(
+    no_refusals: AnalysisContextBundle,
+) -> None:
+    """#1183: it stated ``[0, 0]`` at 95%, which says no case is ever above zero. The mean and its standard error,
+    both zero, are still stated; a count with any case above zero keeps an interval."""
+    summaries = _summaries(no_refusals)
+    refusals = summaries["refusals"]
+    assert (refusals.mean, refusals.sem) == (0.0, 0.0)  # type: ignore[attr-defined]
+    assert (refusals.ci_low, refusals.ci_high) == (None, None)  # type: ignore[attr-defined]
+    assert summaries["parcels_sent"].ci_high is not None  # type: ignore[attr-defined]
+
+
+def test_its_cell_says_every_case_read_zero_never_the_spend_s_reason(no_refusals: AnalysisContextBundle) -> None:
+    page = report_markdown(build_code_only_report(no_refusals, assembled_at="2026-11-14T00:00:00+00:00"))
+    withheld = [line for line in page.splitlines() if interval_withheld(0.0) in line]
+    assert len(withheld) == 1, "exactly the count's row gives the reason"
+    assert withheld[0].startswith("| Refusals | 0 count (no interval: every case read zero")
+    assert SKEWED_INTERVAL_WITHHELD not in page

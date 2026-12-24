@@ -9,22 +9,27 @@ candidate that is not better is advised at most one time in three, or ten) is ce
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import pytest
 
-from threetears.evals import Eval, Result
+from threetears.evals import Eval, Result, grader
+from threetears.evals.analysis import campaign_report, create_campaign
+from threetears.evals.analysis.report.blocks import DisclosureBlock
 from threetears.evals.analysis.report.serialize_md import report_markdown
+from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER
 from threetears.evals.storage import InMemoryDocumentStore
+from threetears.evals.analysis.bundle.comparisons import question_margin
 from threetears.evals.analysis.campaigns import get_campaign
-from threetears.evals.analysis.report.words import NO_ADVICE_SENTENCE
+from threetears.evals.analysis.report.words import DECIDE_BY_PROOF_SENTENCE
 from threetears.evals.analysis.stats import ADVICE_BARS, EVIDENCE_STEPS, advice_path
 from threetears.evals.analysis.style import GLOSSARY, UNDO_LOWERING_IGNORED_SENTENCE
 
 from packages.evals.tests import advice_nulls
+from packages.evals.tests.style_support import absence_violations
 
 _QUESTION = "Does v2 pass more often than v1?"
 
@@ -100,9 +105,9 @@ def test_an_unusable_bar_or_margin_is_refused(bar: float, margin: float) -> None
 
 
 def test_a_small_seeded_null_reads_as_the_certificate_counted_it() -> None:
-    """A smoke of the certificate's claims, 60 not-better comparisons a family read after every case: the counts the
-    real path gave on these seeds, so a change to the rule, the bars or the families' draws turns this red before a
-    re-certification is due. (Sixty is too few to hold the promise's bound; the certificate holds it at 4,000.)"""
+    """A smoke of the certification's claims, 60 not-better comparisons a family read after every case: the counts the
+    real path gave on these seeds, so a change to the rule, the bars or the families' draws turns this red on
+    the build that makes it. (Sixty is too few to hold the promise's bound; the certification counts 4,000.)"""
     counted = {family: advice_nulls.count(family, range(60)) for family in advice_nulls.FAMILIES}
     assert {family: (totals["ever3"], totals["ever10"]) for family, totals in counted.items()} == _SMOKE
 
@@ -206,6 +211,54 @@ def test_a_gate_reads_its_advice_against_its_margin_and_says_the_one_caveat() ->
     # The arms read alike on the measure the bet reads, and the margin settles nothing: a switch the bet advises is
     # no proof, so the line after the advice says the evidence leaves them undecided, never that one leads.
     assert second == "gate: The evidence leaves v2 and v1 undecided on any reading the question asks."
+
+
+@pytest.mark.parametrize(
+    ("scale", "worst", "allowed"),
+    [
+        ((1, 5), "0.39", "0.20 you allow (5% of its 1 to 5 scale)"),
+        ((0, 100), "10", "5 you allow (5% of its 0 to 100 scale)"),
+        ((0, 0.5), "0.049", "0.025 you allow (5% of its 0 to 0.5 scale)"),
+    ],
+)
+def test_a_margin_is_read_on_the_first_grader_s_own_scale(scale: tuple[float, float], worst: str, allowed: str) -> None:
+    """Forty cases alike on a score's two ends are the same evidence as forty alike on pass or fail: five points are 5%
+    of whatever the first grader scores on. Read as 0.05 of the score's own unit, a 1 to 5 score was held to a
+    twentieth of a point and kept, and a 0 to 0.5 one was allowed a tenth of its whole range (#1279)."""
+    low, high = scale
+    cases = [{"id": f"c{index:02d}", "score": high if index < 20 else low} for index in range(40)]
+
+    def v1(case: dict[str, Any]) -> float:
+        return float(case["score"])
+
+    def v2(case: dict[str, Any]) -> float:
+        return float(case["score"])
+
+    def quality(case: Mapping[str, Any], out: Any) -> float:
+        return float(out)
+
+    result = asyncio.run(
+        Eval(
+            cases,
+            {"v1": v1, "v2": v2},
+            [grader(quality, range=scale)],
+            k=1,
+            name="graded",
+            question="Is v2 no worse than v1?",
+            margin=0.05,
+        ).run(store=":memory:")
+    )
+    assert result.render().splitlines()[0] == (
+        f"graded: Advice: switch to v2. At worst it is {worst} behind v1, past the {allowed}."
+    )
+
+
+def test_a_question_s_margin_is_its_share_of_the_reading_s_range() -> None:
+    assert question_margin(5.0, (0.0, 1.0)) == 0.05
+    assert question_margin(5.0, (1.0, 5.0)) == 0.2
+    assert question_margin(7.0, (1.0, 5.0)) == 0.28, "the decimal, never a binary residue"
+    assert question_margin(5.0, (0.0, 100.0)) == 5.0
+    assert question_margin(5.0, (-1.0, 1.0)) == 0.1
 
 
 def test_the_gate_stays_on_the_proof_whatever_the_advice_says() -> None:
@@ -416,9 +469,76 @@ def test_a_comparison_continued_with_another_undo_is_a_new_comparison(tmp_path: 
     assert "how hard the switch is to undo changed" in asyncio.run(twice())
 
 
-def test_an_engine_campaign_gives_no_advice_and_says_why() -> None:
+def test_a_page_of_several_aspects_opens_each_aspect_s_sentence_on_its_advice() -> None:
+    """Two evals' comparisons read as one campaign: each aspect's advice opens its own sentence, before its proof, at its
+    own family's bar, so the same evidence switches where the switch is easy to undo and keeps where it is hard
+    (#1280)."""
+    ahead = [1, 1, 1, 1, 1, 1, 0, 1, 1, 1]
+
+    async def compared() -> tuple[Result, Result]:
+        store = InMemoryDocumentStore()
+        easy = await _eval(_HALF, ahead, "support", question=_QUESTION).run(store=store)
+        hard = await _eval(_HALF, ahead, "support", question=_QUESTION, undo="hard").run(store=store)
+        return easy, hard
+
+    easy, hard = asyncio.run(compared())
+    aspects = [
+        {
+            "label": name,
+            "template_id": aspect.template_id,
+            "run_ids": aspect.run_ids,
+            "design": aspect.design.model_dump(),
+            **({"undo": aspect.undo} if aspect.undo is not None else {}),
+        }
+        for name, result in (("billing", easy), ("refunds", hard))
+        for aspect in get_campaign(result.host.storage, result.campaign_id, result.scope_id).aspects
+        if aspect.design is not None
+    ]
+    read = []
+    for filed_by in (QUICK_PATH_FILER, "an operator"):
+        campaign = create_campaign(
+            easy.host.storage,
+            {
+                "name": "both",
+                "subject_id": "both",
+                "behavior": "both",
+                "question": _QUESTION,
+                "aspects": aspects,
+                "arms": [
+                    {
+                        "label": arm,
+                        "role": role,
+                        "from_run_ids": [easy.arms[arm].run_id, hard.arms[arm].run_id],
+                    }
+                    for arm, role in (("v1", "control"), ("v2", "candidate"))
+                ],
+            },
+            scope_id=easy.scope_id,
+            created_by=filed_by,
+            profile=easy.host.profile,
+        )
+        (lead,) = [
+            block.text
+            for block in campaign_report(easy.host, campaign.id, easy.scope_id).blocks
+            if isinstance(block, DisclosureBlock) and block.source == "verdict"
+        ]
+        read.append(lead)
+    advised, engine = read
+    billing = advised.index(
+        "Advice on billing: switch to v2. At worst it is 11 points behind v1. Passed score on billing: "
+    )
+    refunds = advised.index(
+        "Advice on refunds: keep v1. v2 is ahead, but a switch that is hard to undo needs evidence of 10 and this is "
+        "moderate (7.8). Passed score on refunds: "
+    )
+    assert 0 == billing < refunds
+    assert "Advice" not in engine and DECIDE_BY_PROOF_SENTENCE not in engine, "an engine's lead is its proof"
+
+
+def test_an_engine_campaign_gives_no_advice_and_says_what_to_read() -> None:
     """The same runs filed by an operator are an engine campaign, read once at a fixed count, which keeps no running
-    evidence: its first line says there is no advice and why, and leads on the proof under it; its rows carry none."""
+    evidence: its first line says to decide by the proof under it, never what is missing (#1282); its rows carry no
+    advice."""
     cases = [_HALF * 2, [1, 1, 1, 1, 1, 1, 0, 1, 1, 1] * 2]
 
     async def engine() -> tuple[list[str], list[Any]]:
@@ -426,9 +546,12 @@ def test_an_engine_campaign_gives_no_advice_and_says_why() -> None:
             store=":memory:"
         )
         filed = await quick.against("v1", created_by="an operator")
+        opening = [block for block in filed.page.blocks if getattr(block, "source", None) == "verdict"]
+        assert opening and absence_violations(opening) == [], "the page's first line states no absence"
         return filed.render().splitlines()[:2], [row["advice"] for row in filed.contrasts()]
 
     (first, proof), advice = asyncio.run(engine())
-    assert first == f"engine, against v1: {NO_ADVICE_SENTENCE}"
+    assert first == f"engine, against v1: {DECIDE_BY_PROOF_SENTENCE}"
+    assert first.endswith("Decide by what is proven: this comparison is tested at a set number of cases.")
     assert proof.startswith("engine, against v1: Passed score: v2 better than v1.")
     assert advice == [None]

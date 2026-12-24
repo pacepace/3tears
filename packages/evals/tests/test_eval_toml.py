@@ -21,6 +21,7 @@ import pytest
 from pydantic import BaseModel
 
 from threetears.evals import Eval
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.quick.files import main
 from threetears.evals.quick.toml_file import load_toml
 from threetears.evals.testing import RecordingRefused
@@ -86,7 +87,7 @@ def rung_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             folder / "recordings" / "triage.jsonl", MODEL, list(replies), replies.__getitem__, schema=Output, repeats=3
         )
     )
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     monkeypatch.chdir(tmp_path)
     return folder
 
@@ -116,7 +117,7 @@ def test_the_command_line_runs_the_file_from_another_directory_and_fills_braces_
 
 
 def test_a_file_with_no_output_answers_with_the_reply_s_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     (tmp_path / "words.toml").write_text(
         f"""\
 cases = [{{ id = "a", word = "billing", label = "billing" }}, {{ id = "b", word = "bug", label = "bug" }}]
@@ -233,7 +234,7 @@ def app_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (folder / "triage.toml").write_text(FROM_FILES_TOML, encoding="utf-8")
     (folder / "inline.toml").write_text(INLINE_TOML, encoding="utf-8")
     asyncio.run(_record_as_the_app_sends(folder / "recordings" / "triage.jsonl", max_tokens=600, effort="minimal"))
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
     return folder

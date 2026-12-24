@@ -35,6 +35,7 @@ from threetears.datasources.config import (
     YugabyteConnectionConfig,
 )
 from threetears.datasources.entities import DataSourceType
+from threetears.datasources.export import ExportConfig
 
 
 # ---------------------------------------------------------------------------
@@ -943,3 +944,38 @@ def _pool_owning_config(
     """
     cls = PostgresConnectionConfig if datasource_type is DataSourceType.POSTGRES else YugabyteConnectionConfig
     return cls.model_validate({"datasource_type": datasource_type, "host": "localhost", "database": "x", **fields})
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(
+            lambda: DatasourceConfig.model_validate(
+                {
+                    "name": "n",
+                    "connection_config": {
+                        "datasource_type": "postgres",
+                        "host": "h",
+                        "database": "d",
+                        "password_ref": "hunter2-pasted-in-place-of-its-reference",
+                    },
+                }
+            ),
+            id="connection-config",
+        ),
+        pytest.param(
+            lambda: ExportConfig(
+                bucket="b",
+                cleanup_access_key_ref="hunter2-pasted-in-place-of-its-reference",
+                cleanup_secret_key_ref="hunter2-pasted-in-place-of-its-reference",
+            ),
+            id="export-config",
+        ),
+    ],
+)
+def test_a_secret_pasted_in_place_of_its_reference_is_never_printed(build: Any) -> None:
+    """a ``*_ref`` refused as no reference may be the secret itself: the ValidationError's text never shows it."""
+    with pytest.raises(ValidationError) as refused:
+        build()
+    assert "invalid secret reference" in str(refused.value)
+    assert "hunter2" not in str(refused.value) and "hunter2" not in repr(refused.value)

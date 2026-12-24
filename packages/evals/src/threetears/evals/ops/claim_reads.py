@@ -64,6 +64,13 @@ from threetears.evals.kernel.errors import EvalServiceError, NotFoundError, Vali
 from threetears.evals.kernel.host.apparatus import ApparatusError
 from threetears.evals.kernel.host.eval_host import EvalHost, PersonOperation
 from threetears.evals.kernel.job_context import running_job
+from threetears.evals.kernel.list_pages import (
+    LIST_PAGE_SIZE,
+    NEXT_DESCRIPTION,
+    check_page_limit,
+    decode_list_cursor,
+    encode_list_cursor,
+)
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.out_of_run import AdmittedCall, OutOfRunBudget, PlannedCall
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
@@ -242,9 +249,10 @@ class ClaimReadLine(EvalBaseModel):
 
 
 class ClaimReadListing(EvalBaseModel):
-    """The claim reads in a scope, oldest first."""
+    """One page of the claim reads in a scope, oldest first."""
 
     reads: list[ClaimReadLine]
+    next: str | None = Field(description=NEXT_DESCRIPTION)
 
 
 class ClaimSheetQuestion(EvalBaseModel):
@@ -340,9 +348,10 @@ def _person_answered(read: ClaimRead) -> set[str]:
     return {answer.item for answer in read.answers if answer.made_by == "person"}
 
 
-def _line(read: ClaimRead, every: Sequence[ClaimRead]) -> ClaimReadLine:
+def _line(read: ClaimRead, earlier_reads: int) -> ClaimReadLine:
     """The read as its door serves it: no figure while it is open; once closed, what it read at its close, as kept
-    (``ClaimRead.report``), never read again."""
+    (``ClaimRead.report``), never read again. ``earlier_reads`` is how many were drawn over its population before it
+    (:func:`_earlier`)."""
     keys = list(dict.fromkeys((answer.rater, answer.made_by) for answer in read.answers))
     raters = [
         ClaimReadRater(
@@ -368,7 +377,7 @@ def _line(read: ClaimRead, every: Sequence[ClaimRead]) -> ClaimReadLine:
         strata=list(read.draw.strata),
         excluded={str(why): count for why, count in read.draw.excluded.items()},
         items=len(read.items),
-        earlier_reads=_DOOR.earlier(every, read),
+        earlier_reads=earlier_reads,
         raters=raters,
         closed_at=read.closed_at,
         closed_by=read.closed_by,
@@ -384,7 +393,7 @@ def _line(read: ClaimRead, every: Sequence[ClaimRead]) -> ClaimReadLine:
 
 
 def _line_of(host: EvalHost, read: ClaimRead) -> ClaimReadLine:
-    return _line(read, host.storage.query_claim_reads(read.scope_id))
+    return _line(read, _earlier(read, host.storage.claim_read_draws(read.scope_id)))
 
 
 # --- the draw --------------------------------------------------------------------------------------------------
@@ -586,7 +595,7 @@ def claim_read_create(
         criterion,
         len(read.items),
     )
-    return _line(read, [*stored, read])
+    return _line(read, _DOOR.earlier(stored, read))
 
 
 # --- the sheet and a person's answer ---------------------------------------------------------------------------
@@ -778,17 +787,49 @@ def claim_read_get(host: EvalHost, read_id: str, scope_id: str) -> ClaimReadLine
     return _line_of(host, read)
 
 
-def claim_reads_list(host: EvalHost, scope_id: str, *, campaign_id: str | None = None) -> ClaimReadListing:
-    """The scope's claim reads, oldest first, optionally those drawn over one campaign.
+def claim_reads_list(
+    host: EvalHost,
+    scope_id: str,
+    *,
+    campaign_id: str | None = None,
+    cursor: str | None = None,
+    limit: int = LIST_PAGE_SIZE,
+) -> ClaimReadListing:
+    """One page of the scope's claim reads, oldest first, optionally of those drawn over one campaign, and the next
+    page's cursor.
 
     :param host: The host whose store holds them.
     :param scope_id: The caller's scope.
-    :param campaign_id: Only the reads over this campaign; None for every read.
-    :return: Each read's line.
+    :param campaign_id: Only the reads over this campaign; None for every read. The cursor is bound to it.
+    :param cursor: The ``next`` of the page before; None reads the first page.
+    :param limit: The reads a page holds, 1 to :data:`~threetears.evals.kernel.list_pages.LIST_PAGE_MAX`.
+    :return: The page: each read's line. Only the page's reads are read whole; the scope's others are read for when
+        and over what they were drawn alone.
+    :raises ValidationFailedError: ``cursor`` is not one ``claim_reads_list`` returned under this filter, or ``limit``
+        is out of range.
     """
-    every = host.storage.query_claim_reads(scope_id)
-    shown = [read for read in every if campaign_id is None or read.campaign_id == campaign_id]
-    return ClaimReadListing(reads=[_line(read, every) for read in shown])
+    filters = {"campaign_id": campaign_id}
+    page, after = host.storage.query_claim_reads_page(
+        scope_id,
+        limit=check_page_limit(limit),
+        after=None if cursor is None else decode_list_cursor("claim_reads_list", filters, cursor),
+        campaign_id=campaign_id,
+    )
+    draws = host.storage.claim_read_draws(scope_id) if page else []
+    return ClaimReadListing(
+        reads=[_line(read, _earlier(read, draws)) for read in page],
+        next=None if after is None else encode_list_cursor("claim_reads_list", filters, *after),
+    )
+
+
+def _earlier(read: ClaimRead, draws: Sequence[tuple[str, str, str]]) -> int:
+    """How many of the scope's ``draws`` (:meth:`~threetears.evals.kernel.EvalStorage.claim_read_draws`) were drawn
+    over ``read``'s population before it."""
+    return sum(
+        1
+        for read_id, created_at, population in draws
+        if read_id != read.id and created_at <= read.created_at and population == read.draw.population_digest
+    )
 
 
 # --- repeats ---------------------------------------------------------------------------------------------------

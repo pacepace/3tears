@@ -4,8 +4,9 @@ A report is written in sessions of tool turns (the analyst's, then each editor r
 :class:`Tally` keeps one :class:`TurnCost` per turn sent, whichever session sent it: the role and round it belongs to,
 the model asked and the model that answered, its tokens (input, output, the thinking share, cache reads and cache
 writes), its cost and who priced it, and how long it took. Beside the turns it counts each round's tool calls and its
-bounces. :meth:`Tally.to_json` is what the stored report carries as its ``generation``: the turns, then the sums by
-role, by round and in all.
+bounces, and names each tool call the package's own code broke on (:meth:`Tally.record_tool_failure`).
+:meth:`Tally.to_json` is what the stored report carries as its ``generation``: the turns, then the sums by role, by
+round and in all.
 
 **Unknown is not zero.** A turn nothing priced has ``cost_usd`` ``None`` and says why (``pricing_failure``); a count
 the provider did not report is ``None``. A sum over turns any of which is ``None`` is ``None`` too, beside how many
@@ -44,7 +45,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from types import MappingProxyType
 from typing import Any, Final, Literal, get_args
 
@@ -208,6 +209,19 @@ class TurnCost:
         }
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ToolFailure:
+    """One tool call the package's own code broke on, by names alone: its arguments stay in the session that made it."""
+
+    session: str
+    role: WriterRole
+    round: int
+    call: str
+    action: str
+    error: str
+    raised_in: str
+
+
 #: The token counts a sum is taken of, by their member names.
 _TOKENS = ("input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens", "cache_write_tokens")
 
@@ -225,6 +239,7 @@ class Tally:
         self._calls: Mapping[tuple[WriterRole, int], int] = MappingProxyType({})
         self._bounces: Mapping[tuple[WriterRole, int], tuple[BounceKind, ...]] = MappingProxyType({})
         self._transcripts: Mapping[str, str] = MappingProxyType({})
+        self._failures: tuple[_ToolFailure, ...] = ()
         self._sent = 0
 
     @property
@@ -269,6 +284,31 @@ class Tally:
         self._bounces = MappingProxyType(
             {**self._bounces, (role, round): (*self._bounces.get((role, round), ()), kind)}
         )
+
+    def record_tool_failure(
+        self, role: WriterRole, round: int, *, session: str, call: str, action: str, error: str, raised_in: str
+    ) -> int:
+        """Keep one tool call the package's own code broke on, whichever session made it.
+
+        :param role: The role that called.
+        :param round: The round it called in.
+        :param session: The session that called.
+        :param call: The call's id in that session, by which its arguments are found there.
+        :param action: The action that broke.
+        :param error: The type of what was raised.
+        :param raised_in: Where it was raised, as ``module:function``.
+        :return: How many times that action has now broken in this report.
+        """
+        failure = _ToolFailure(
+            session=session, role=role, round=round, call=call, action=action, error=error, raised_in=raised_in
+        )
+        self._failures = (*self._failures, failure)
+        return sum(1 for held in self._failures if held.action == action)
+
+    @property
+    def broken_actions(self) -> tuple[str, ...]:
+        """The actions that have broken in this report, each once, in the order they first did."""
+        return tuple(dict.fromkeys(failure.action for failure in self._failures))
 
     def bounces(self) -> dict[BounceKind, int]:
         """Every bounce of every round, counted by kind: each kind present, a kind no round bounced as ``0``.
@@ -328,6 +368,8 @@ class Tally:
         """The tally as the stored report's ``generation``: the turns, then the sums by role, by round and in all.
 
         :return: ``{"turns", "by_role", "by_round", "total", "transcripts"}``; ``by_round`` keyed ``<role>:<round>``.
+            ``tool_failures`` beside them only when a tool call broke: each one's session, role, round, call id,
+            action, error type and where it was raised.
         """
         roles = sorted({turn.role for turn in self._turns} | {role for role, _ in (*self._calls, *self._bounces)})
         rounds = sorted({(turn.role, turn.round) for turn in self._turns} | set(self._calls) | set(self._bounces))
@@ -348,6 +390,7 @@ class Tally:
             },
             "total": self._rollup(self._turns, rounds),
             "transcripts": dict(sorted(self._transcripts.items())),
+            **({"tool_failures": [asdict(failure) for failure in self._failures]} if self._failures else {}),
         }
 
     def _rollup(self, turns: list[TurnCost], rounds: Iterable[tuple[WriterRole, int]]) -> dict[str, Any]:
@@ -444,7 +487,7 @@ class ReportBudget:
     def spelled(self) -> str:
         """The cap in words: ``$20.00``, ``$20.00, 60-turn``, or ``2,000,000-token, 60-turn``."""
         forms = PageForms.off_page()
-        caps = [forms.money_total(self.usd).text] if self.usd is not None else []
+        caps = [forms.money_limit(self.usd).text] if self.usd is not None else []
         caps += [f"{forms.count(self.tokens).text}-token"] if self.tokens is not None else []
         caps += [f"{self.turns}-turn"] if self.turns is not None else []
         return ", ".join(caps)
@@ -478,7 +521,7 @@ class ReportBudget:
             return None
         if ceiling is None:
             return (
-                f"the client cannot bound the next turn's cost, so the report's {forms.money_total(self.usd).text} budget cannot admit it "
+                f"the client cannot bound the next turn's cost, so the report's {forms.money_limit(self.usd).text} budget cannot admit it "
                 "(load the price catalogue, hand the model a pricer, use a model it prices, or declare a token and "
                 "turn budget for a model nothing prices)"
             )
@@ -493,8 +536,8 @@ class ReportBudget:
                 else ""
             )
             return (
-                f"the next turn can cost up to {forms.money_total(ceiling.usd).text}, and "
-                f"{forms.money_total(self._spent).text} of the report's {forms.money_total(self.usd).text} budget is spent; it admitted {self._sent} turn{'' if self._sent == 1 else 's'}"
+                f"the next turn can cost up to {forms.money_limit(ceiling.usd).text}, and "
+                f"{forms.money_limit(self._spent).text} of the report's {forms.money_limit(self.usd).text} budget is spent; it admitted {self._sent} turn{'' if self._sent == 1 else 's'}"
                 f"{whole}, where a report takes at least {MIN_TURNS_FOR_A_REPORT}"
             )
         return None
@@ -517,9 +560,9 @@ class ReportBudget:
         admits = math.ceil(round(ceiling.usd * 100, 6)) / 100
         forms = PageForms.off_page()
         return (
-            f"{priced} can cost up to {forms.money_total(ceiling.usd).text}, above the report's "
-            f"{forms.money_total(self.usd).text} budget, so it cannot admit even one turn of the "
-            f"{MIN_TURNS_FOR_A_REPORT} a report takes; a budget of {forms.money_total(admits).text} or more admits it"
+            f"{priced} can cost up to {forms.money_limit(ceiling.usd).text}, above the report's "
+            f"{forms.money_limit(self.usd).text} budget, so it cannot admit even one turn of the "
+            f"{MIN_TURNS_FOR_A_REPORT} a report takes; a budget of {forms.money_limit(admits).text} or more admits it"
         )
 
     def admitted_on_estimate(self, ceiling: TurnCeiling | None) -> bool:

@@ -243,15 +243,20 @@ RECORDING = Path("tests/recordings/judge.jsonl")
 @pytest.fixture(scope="session")
 def judge_client():
     # The settings my_judge_client() is built with: for the judge, the value its builder applies.
-    if os.environ.get("RECORD"):
+    asked = os.environ.get("THREETEARS_EVALS_RECORD")
+    if asked == "1":
         client = RecordedCompletions.record(
             my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS, replace=True, temperature=0.0
+        )
+    elif asked == "missing":
+        client = RecordedCompletions.record_missing(
+            my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS, temperature=0.0
         )
     else:
         client = RecordedCompletions.replay(
             RECORDING,
             settings=JUDGE_REQUEST_SETTINGS,
-            rerecord="RECORD=1 pytest tests/test_judge.py",
+            rerecord="THREETEARS_EVALS_RECORD=1 pytest tests/test_judge.py",
             temperature=0.0,
         )
     return client
@@ -301,7 +306,7 @@ recording does not hold. The refusal names the call, and says when it is one the
 `RecordedCompletions.record_missing(my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS, temperature=0.0)`
 serves every call the recording holds, and sends to your client and appends only the ones it lacks, so no recorded
 answer changes and only the new calls are paid for. A `Model`, and a world's tool recording, do the same when the eval runs with
-`RECORD=missing`, as `RECORD=1` records them whole.
+`THREETEARS_EVALS_RECORD=missing`, as `THREETEARS_EVALS_RECORD=1` records them whole.
 
 **One temperature.** A recording holds one model's calls at one temperature. Tell the recorder the temperature your
 client's requests carry, as you tell it the settings: `temperature=0.0` to `record`, `record_missing` and `replay`. Say
@@ -319,7 +324,7 @@ attribute your completion type declares beyond the ten and `sent_settings` is ke
 `extra`, and one JSON cannot hold is refused when it is recorded.
 
 The package's own examples run this way: each calls a cheap model through `Model` (DeepSeek's flash model runs,
-Gemini's flash-lite judges, both through OpenRouter), records the run when `RECORD=1` is set with `OPENROUTER_API_KEY`,
+Gemini's flash-lite judges, both through OpenRouter), records the run when `THREETEARS_EVALS_RECORD=1` is set with `OPENROUTER_API_KEY`,
 and otherwise replays the recording kept beside it, so it runs offline on what a real model said rather than on a
 stand-in's text, and its test checks the recording still covers its prompts ([the examples' README](../examples/README.md#recording)).
 
@@ -384,10 +389,16 @@ transport error by the host it was sending to.
 
 **A model that lacks a setting still answers, sent the closest one it takes.** The choosing, the refusal reading and
 the resending are `threetears.evals.negotiation`'s, the same a client of your own uses (below), and each completion's
-`sent_settings` says what its request carried. What is known of a model before any request: a Claude 5.5 takes no
-temperature, and on OpenRouter the catalogue says which parameters no endpoint takes and the model's output cap;
-unknown is sent as asked. A refusal of a setting the request carried is answered by sending it once more with the
-closest setting the model then takes, learned for every model sharing the catalogue and logged once at WARNING; on
+`sent_settings` says what its request carried. What is known of a model before any request is
+`threetears.interfaces.negotiation.request_facts`: a deployment's override, what refusals taught the process, and what
+the provider published, and on OpenRouter the catalogue says which parameters no endpoint takes and the model's output
+cap; unknown is sent as asked. The published and override layers come from the source a package registers
+(`set_declared_facts_source`): importing `threetears.models` registers its capability registry, and a host then calls
+`threetears.models.load_published_request_facts` at startup and daily. A host without `threetears.models` registers a
+source of its own, or knows nothing of a model before its first refusal; a tool turn negotiates nothing, so there a
+setting the model refuses comes back as the provider's 400. A refusal of a setting the request carried is answered by
+sending it once more with the closest setting the model then takes, learned for every model sharing the catalogue and
+logged once (at INFO, or at WARNING where it contradicts what was declared); on
 OpenRouter a strict call no endpoint takes under `require_parameters` (a 404 naming nothing) is resent without its
 temperature, and only then without enforcement, for that call alone. The refused request generated nothing and is not
 billed, so the price ceiling is one request's, but each refused send can take up to a request timeout
@@ -547,10 +558,10 @@ strings, a `str` enum) and convert them on read.
 
 A key with prepaid credit runs dry mid-run, and the provider says so (Anthropic's 400 "credit balance is too low",
 a 402 on OpenRouter), which stops the run as the account's failure. To go on with another key, set
-`<VARIABLE>_FALLBACKS` to a comma list of other variables' names, tried in order after the provider's own:
+`THREETEARS_EVALS_<VARIABLE>_FALLBACKS` to a comma list of other variables' names, tried in order after the provider's own:
 
 ```bash
-ANTHROPIC_API_KEY_FALLBACKS=ANTHROPIC_API_KEY_LUMENS,ANTHROPIC_API_KEY_3
+THREETEARS_EVALS_ANTHROPIC_API_KEY_FALLBACKS=ANTHROPIC_API_KEY_LUMENS,ANTHROPIC_API_KEY_3
 ```
 
 On a spent key's refusal the model sends the same request again on the next key; the refused call was not billed.
@@ -2096,6 +2107,11 @@ candidate's standing in code's dominance read); and nothing on the page decides 
 definition = {
     "name": "support v2", "subject_id": "support", "behavior": "support",
     "question": "Should v2 replace v1 for support?",
+    # Each arm is one level of every axis the two designs declare; here both sweep `candidate`.
+    "arms": [
+        {"label": "v1", "role": "control", "coordinates": {"candidate": "v1"}},
+        {"label": "v2", "coordinates": {"candidate": "v2"}},
+    ],
     "aspects": [
         {"label": "routing", "template_id": "routing", "margin": 5.0, "design": routing_design},
         {"label": "replies", "template_id": "replies", "margin": 2.0, "design": replies_design},
@@ -2107,10 +2123,11 @@ definition = {
 }
 ```
 
-- **The arms are variants, addressed from runs.** An arm names one or more member runs it ran (`arms[].from_run_ids`
-  at creation, over runs its aspects already hold; or `set_campaign_control` once the control's run has joined), and
-  the server reads its variant key and lever map from the first; runs of one arm carrying two keys are refused,
-  naming each. The control comes first. A candidate nobody names is read off the runs, one per other variant. A
+- **The arms are variants.** Before any run, an arm is declared by its levels (`arms[].coordinates`), and the first
+  run to join at those levels fixes its variant key and lever map; a run at no arm's levels, or of another stack, is
+  refused. Over runs already made, an arm names one or more it ran (`arms[].from_run_ids` at creation, or
+  `set_campaign_control` once the control's run has joined), and the server reads its key and lever map from the
+  first; runs of one arm carrying two keys are refused, naming each. The control comes first. A candidate nobody names is read off the runs, one per other variant. A
   control named after an aspect's first result is named on that aspect's pages as set after its readings were
   visible.
 - **Each aspect holds its own runs.** A run joins one aspect of a campaign, by its template, or by the aspect
@@ -2261,7 +2278,8 @@ judge's (columns), and on a pass/fail criterion `catch` (of the answers the read
 too) and `false_fail` (of those the reader passed, how many the judge failed), each a count with its exact 95%
 interval and a sentence, `caught 0 of the 2 the reader failed (exact 95% interval 0 to 84%)`. `said` states plainly
 where one side gave every answer one verdict, and where the reader failed (or passed) nothing, so that rate does not
-exist. No kappa, bar or tier is served: where one side gives a single verdict, kappa is 0 or undefined at any agreement. A result judged on
+exist. The intervals count each answer as independent; where one case gave several answers (a pair's two outputs,
+several readers) they are narrower than 95% says, and `said` states it. No kappa, bar or tier is served: where one side gives a single verdict, kappa is 0 or undefined at any agreement. A result judged on
 other wording of a criterion than the read shows (a template edited since) is left out of the draw and counted in
 `excluded`; a read with none left is refused, naming the edit.
 
@@ -2879,7 +2897,7 @@ corrupt, a format this build does not read, a call already served to another eva
 recording. `RecordingRefused`, a cassette's `CassetteMiss`, `CassetteExhausted` and `CassetteCorrupt`, and a world
 recording's `ToolRecordingMiss` are each one. It fails the run wherever it is met, a candidate's call or a judge's
 (owner ruling): the cell is recorded the same way, naming the call, and the run raises it, so a replay never reads on
-fewer cells in silence. Each message carries its cause's own remedy. A recording run (`RECORD=1`) fails at a refusal
+fewer cells in silence. Each message carries its cause's own remedy. A recording run (`THREETEARS_EVALS_RECORD=1`) fails at a refusal
 the same way, which extends the ruling to recording: a recording missing that call would fail its first replay anyway,
 and every cell after the refusal is spend it cannot keep. A live run with no recording never meets one. A host whose
 own recording cannot serve its run raises `ReplayMiss`.

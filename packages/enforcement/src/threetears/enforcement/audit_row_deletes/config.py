@@ -54,7 +54,7 @@ class AuditRowDeletesConfig:
     erasure_modules: tuple[str, ...]
     erasure_functions: tuple[str, ...] = ()
     delete_helpers: frozenset[str] = DEFAULT_DELETE_HELPERS
-    mode_env_var: str = "AUDIT_ROW_DELETES_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_AUDIT_ROW_DELETES_ENFORCEMENT_MODE"
 
     def __post_init__(self) -> None:
         """refuse a delete helper the walker could never read.

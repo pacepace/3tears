@@ -5,7 +5,7 @@ Markdown checks every number the page draws: the masthead line, code's line sayi
 was written over, code's line where the campaign's evidence has moved since the document was written, a draft's line
 (code's, saying its editor's review
 left findings open), code's note where part of a stored
-document no longer reads, the headline as the page's heading, how weak the call is where it is weak, the lede, the flag,
+document no longer reads, the headline as the page's heading, how weak the call is where it is weak, the strip's answers, the lede, the flag,
 the comparison table with its how-to-read line and the arms it leaves out, the entries, the caveats (the ones page one
 says, then the rest in one ``<details>``, as every fold this package writes in Markdown is), a finished page's line counting the findings left open, each claim (its first
 sentence as a heading, the rest under it, the labels of the caveats it lands, each block's caption, values, notes and code's lines), explore and the next steps, then the
@@ -27,7 +27,7 @@ from collections.abc import Iterator, Sequence
 
 from threetears.evals.analysis.analyst.blocks import values_table
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
-from threetears.evals.analysis.report.doc_page.compare_text import compare_rows
+from threetears.evals.analysis.report.doc_page.compare_text import compare_rows, strip_lines
 from threetears.evals.analysis.report.doc_page.appendix import first_arm, pass_rules, result_tables
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
@@ -75,6 +75,7 @@ from threetears.evals.analysis.report.parts.appendix_words import (
 from threetears.evals.analysis.report.parts.full_results import LaidTable, arms_laid, laid_out
 from threetears.evals.analysis.report.parts.model import PageMasthead
 from threetears.evals.analysis.style import check_definition
+from threetears.evals.kernel.text_block import under
 
 #: The module's entry point, which the campaign page's serializer calls for a report document's page (the report
 #: read).
@@ -106,10 +107,10 @@ def _caveat(line: DocCaveatLine) -> str:
 
 
 def _confidence(confidence: DocConfidence) -> list[str]:
-    """How sure the call is where the page's table cannot say, the caveats page one says after their bold lead-in, then
+    """The caveats page one says after their bold lead-in, then
     the rest folded under their count; nothing where there is none of it."""
     said = caveats_said(confidence)
-    lines = [inert(confidence.sure), ""] if confidence.sure else []
+    lines = []
     if said:
         lines += [f"**{BEFORE_RELYING}:** {escaped(said)}", ""]
     if confidence.rest:
@@ -182,6 +183,8 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
         yield [inert(f"**{one_line(page.stopped)}**")]
     if page.moved:
         yield [inert(f"**{one_line(page.moved)}**")]
+    if page.awaited:
+        yield [inert(f"**{one_line(page.awaited)}**")]
     if page.draft:
         yield [inert(f"**{draft_line(page)}**")]
     if page.degraded:
@@ -189,6 +192,12 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
     yield [f"# {escaped(one_line(page.headline))}"]
     if page.confidence.form == "low":
         yield [inert(f"**{page.confidence.words}**")]
+    if page.strip:
+        yield [
+            line
+            for part in page.strip
+            for line in under("\n".join(f"- {escaped(said)}" for said in strip_lines(part, bold=True)), "  ", first="")
+        ]
     if page.lede:
         yield paragraphs(page.lede)
     if page.flag:
@@ -198,15 +207,14 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
             inert(f"{page.tests_title}:"),
             "",
             *(
-                inert(
-                    f"- **{one_line(test.aspect)}:** {one_line(test.text)}{f' ({test.checks})' if test.checks else ''}"
-                )
+                f"- **{escaped(one_line(test.aspect))}:** {escaped(one_line(test.text))}"
+                + (f" ({escaped(one_line(test.checks))})" if test.checks else "")
                 for test in page.tests
             ),
         ]
     if page.compare is not None:
         yield markdown_table(*compare_rows(page.compare))
-        for note in page.compare.notes:
+        for note in filter(None, [page.compare.missed, *page.compare.notes]):
             yield [inert(f"_{note}_")]
     if page.also_tested:
         yield [inert(one_line(page.also_tested))]

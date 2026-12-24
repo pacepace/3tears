@@ -70,7 +70,13 @@ from threetears.evals.kernel import (
     confusion_cell,
 )
 from threetears.evals.kernel.metrics import confusion_of
-from threetears.evals.analysis.blind_read import BlindClose, blind_sheet, close_blind_read, draw_blind_read
+from threetears.evals.analysis.blind_read import (
+    BlindClose,
+    agreed_pairs,
+    blind_sheet,
+    close_blind_read,
+    draw_blind_read,
+)
 from threetears.evals.schema import BlindReadReport, CalibrationRating, CompletionClient, EvalResult
 from threetears.evals.schema.blind_read import BlindAnswer, BlindArm, BlindRead
 from threetears.evals.schema.models import DECLARED_NAME_CHARS
@@ -86,7 +92,7 @@ from threetears.evals.analysis.bundle.comparisons import (
     undo_lowering_ignored,
 )
 from threetears.evals.quick.continuation import MEMORY_WHERE, UNKEPT_SENTENCE
-from threetears.evals.analysis.bundle.trials import trial_order
+from threetears.evals.analysis.bundle.trials import case_outcomes, trial_order
 from threetears.evals.analysis.cells import cell_ref
 from threetears.evals.analysis.confusion import confusion_matrix, label_statistics
 from threetears.evals.analysis.run_ending import stopped_short
@@ -101,10 +107,15 @@ from threetears.evals.kernel.metrics import (
     reads_as_share,
 )
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
-from threetears.evals.analysis.report.figures import report_rulers
+from threetears.evals.analysis.report.figures import bundle_rulers
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.blocks import DisclosureBlock
-from threetears.evals.analysis.report.aspect.contrasts import aspect_verdict, contrast_rows, report_cell_labels
+from threetears.evals.analysis.report.blocks import CHANGED_SINCE_ANCHOR, DisclosureBlock, TableColumn, table_row
+from threetears.evals.analysis.report.aspect.contrasts import (
+    aspect_verdict,
+    claim_share_plans,
+    contrast_rows,
+    report_cell_labels,
+)
 from threetears.evals.analysis.report.build import build_code_only_report_in_forms
 from threetears.evals.analysis.report.campaign.provenance import calibration_sentences
 from threetears.evals.analysis.report.verdict import NOTHING_GRADED, VerdictLine, answered_nothing, claim_caveat_lines
@@ -115,6 +126,7 @@ from threetears.evals.kernel.out_of_run import OutOfRunBudget
 from threetears.evals.quick.blind import (
     BLIND_READ_CSV,
     BLIND_READ_HTML,
+    agreement_clause,
     answer_sheet,
     blind_read_csv,
     blind_read_html,
@@ -126,6 +138,7 @@ from threetears.evals.run.blind_review import REVIEWER_PURPOSE, plan_review
 from threetears.evals.quick.claims import ClaimCell, claim_cell
 from threetears.evals.quick.judged import BorrowedJudgeClient, Judge, JudgeExamples, judge_client
 from threetears.evals.quick.one_call import ARM_LEVER, CALLABLE_KIND
+from threetears.evals.kernel.campaign import CodeSince
 from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER
 from threetears.evals.run import get_result_trace, list_results
 from threetears.evals.analysis.style import measure_name, measure_name_of
@@ -192,37 +205,25 @@ def _shown_arm_name(arm: str) -> str:
 
 @dataclass(frozen=True)
 class JudgeCalibration:
-    """How a judge's scores on one dimension agree with a person's labels, and the evidence tier that bears.
+    """How a judge's scores on one dimension agree with people's labels, as counts (#1208).
 
     :ivar dimension: The judged dimension.
     :ivar labels: The labels paired with a judge score.
-    :ivar kappa: Cohen's kappa on pass/fail, the quadratic-weighted one on 1-5; ``None`` when undefined.
-    :ivar lower: The kappa's one-sided 95% lower bound; ``None`` when it has none.
-    :ivar upper: Its one-sided 97.5% upper bound; ``None`` when it has none.
-    :ivar calibration: How the calibration criterion reads: ``met``, ``not_met``, ``undecided`` or ``insufficient``.
-    :ivar tier: The evidence tier the judge's readings bear: ``calibrated``, ``separation``, ``incidental`` or
-        ``undetermined``.
+    :ivar agreed: Of those, how many gave the judge's score.
+    :ivar raters: The people whose labels they are.
+    :ivar said: The agreement in words, as the console prints it: how many answers the two agreed on, then what the
+        judge caught of what the people failed, or why that cannot be read.
     """
 
     dimension: str
     labels: int
-    kappa: float | None
-    lower: float | None
-    upper: float | None
-    calibration: str
-    tier: str
+    agreed: int
+    raters: tuple[str, ...]
+    said: str
 
     def line(self) -> str:
         """The calibration as one line."""
-        if self.kappa is None:
-            figure = "kappa undefined"
-        else:
-            forms = PageForms.off_page()
-            # How far the judge agrees with people is no measure of the eval's, so it is keyed to none.
-            figure = f"kappa {forms.reading(self.kappa).text}"
-            if self.lower is not None:
-                figure += f" (lower bound {forms.reading(self.lower).text})"
-        return f"{self.dimension}: {self.labels} label(s), {figure}, calibration {self.calibration}; tier {self.tier}"
+        return f"{judged_heading(self.dimension)}: {self.said}"
 
 
 @dataclass(frozen=True)
@@ -279,6 +280,9 @@ class Result:
     :ivar labelled_arms: Each arm's name, by the words the report names it by (``baseline``).
     :ivar arm_labels: The name every surface prints each arm named as factors by (:func:`_shown_arm_name`), by its
         variant key; empty for arms named plainly, which every surface names by their variants.
+    :ivar code_since: Whether a runner's or a grader's code is known to have changed after cases this result reads ran
+        (``state`` is ``changed``, which fails :meth:`gate`), or that is not known (``not_known``), and what the print and
+        the pages open with of it (:func:`with_code_since`); ``None`` for neither.
     """
 
     name: str
@@ -310,6 +314,12 @@ class Result:
     grader_readings: tuple[str, ...] = field(default=(), repr=False, compare=False)
     question: str | None = None
     margin: float | None = None
+    code_since: CodeSince | None = None
+
+    @property
+    def changed_since(self) -> str | None:
+        """What the print and the pages open with of :attr:`code_since`; ``None`` where there is nothing to say."""
+        return None if self.code_since is None else self.code_since.said
 
     # --- one arm, or the arm named ----------------------------------------------------------------------------------
 
@@ -605,22 +615,24 @@ class Result:
         :param full: Every arm's whole summary and the whole report, Methods included, as Markdown.
         :return: The text.
         """
-        # Every arm's total in one form, the page's for its test costs (plain dollars to two significant figures), and
-        # every role's share of one in another.
+        # Every arm's total, and every role's share of one: totals, which count nothing and are never scaled.
         totals = money_ruler((summary.total_cost_usd for summary in self.arms.values()), per=0)
         roles = money_ruler(
             (role.cost_usd for summary in self.arms.values() for role in summary.spend if role.counted), per=0
         )
         forms = PageForms.off_page()
+        changed = [] if self.changed_since is None else [f"{self.name}: {self.changed_since}"]
         if full:
             return "\n\n".join(
                 [
+                    *changed,
                     *(self._full_summary(forms, arm, summary, totals, roles) for arm, summary in self.arms.items()),
                     campaign_report_markdown(self.page),
                 ]
             )
         one_arm = len(self.arms) == 1
         lines = [
+            *changed,
             *(stopped := self._stopped_lines()),
             *self._no_answer_line(),
             *([] if stopped else [*self._advice_line(), self._verdict_line(), *self._reread_line()]),
@@ -679,10 +691,12 @@ class Result:
         re-grade, lost to a failed web step or read from a recorded web (:func:`~threetears.evals.analysis.report.verdict.claim_caveat_lines`), then each judge not yet
         calibrated, a rubric dimension's and a claim criterion's in the same words
         (:func:`~threetears.evals.analysis.report.campaign.provenance.calibration_sentences`), so no judge left unsaid
-        reads as calibrated; none for an unjudged eval."""
+        reads as calibrated; none for an unjudged eval. Ahead of them, about how many cases would decide each claim
+        share left undecided (:func:`~threetears.evals.analysis.report.aspect.contrasts.claim_share_plans`)."""
         bundle = self.report.bundle
         arm_of = {variant: arm for arm, variant in self.arm_variants.items()}
         return [
+            *claim_share_plans(bundle, forms=self._aspect_forms(), arm_labels=self.arm_labels or None),
             *claim_caveat_lines(bundle, lambda key: _shown_arm_name(arm_of.get(key, key))),
             *calibration_sentences(bundle, lambda key: _shown_arm_name(arm_of.get(key, key))),
         ]
@@ -713,14 +727,16 @@ class Result:
         expected = "" if miss.expected is None else f", expected {miss.expected!r}"
         return [f"{graded}{expected}", *reasons[1:]]
 
-    def _page_order(self) -> Callable[[str, CaseResult], tuple[str, int, str, int, int]]:
+    def _page_order(self) -> Callable[[str, CaseResult], tuple[int, str, int, str, int, int]]:
         """Where an arm's result stands in the page's Trials order (:func:`trial_order`), so the console lists misses
         as the page does: case by case, then arm as the bundle lists them, then repeat."""
         arm_of_variant = {variant: key for key, variant in self.arm_variants.items()}
         position = {
             arm_of_variant.get(row.variant_key): index for index, row in enumerate(self.report.bundle.scoreboard)
         }
-        return lambda arm, result: trial_order(result.case_id, position.get(arm, len(position)), result.repeat)
+        places = {case.case_id: case.place for case in case_outcomes(self.report.bundle)}
+        order = trial_order(places, places)
+        return lambda arm, result: order(result.case_id, position.get(arm, len(position)), result.repeat)
 
     def _guardrail_said(self, arm: str) -> dict[str, str]:
         """What this comparison came to on each guardrail for ``arm``, by measure name, as its measure line says it:
@@ -960,7 +976,7 @@ class Result:
         if places is None:
             return None
         bundle = self.report.bundle
-        ruler = report_rulers(bundle_decision_surface(bundle), bundle.measure_catalog).of(measure, "measure")
+        ruler = bundle_rulers(bundle).of(measure, "measure")
         return aspect.ruled_level(ruler, rate, places, measure=measure, kind="measure").text
 
     def _aspect_forms(self) -> PageForms:
@@ -1005,7 +1021,8 @@ class Result:
 
     def exit_code(self) -> int:
         """What a command line exits with for this result: 0 when every run completed and no gate failed, 1 when a run
-        did not complete or an arm had no answer graded, 4 when a gate failed.
+        did not complete or an arm had no answer graded, 4 when a gate failed, as it does whenever the code tested is
+        known to have changed since its cases ran.
 
         An arm in which no trial was graded (its runner raised on every case, or every trial was lost to the test
         setup) measured nothing, so the run has not done its job: 1, its first line the reason, whether or not another
@@ -1019,7 +1036,7 @@ class Result:
             return 1
         if any(self._graded_nothing(arm) for arm in self.arms):
             return 1
-        if self.report.verdicts and self._exit_gate().failed:
+        if self._exit_gate().failed:
             return 4
         return 0
 
@@ -1031,11 +1048,14 @@ class Result:
     def why_failed(self) -> str | None:
         """Why :meth:`exit_code` is 4, in one line and the report's words: the result's sentence, as the page leads
         with it and the first line prints it, then ``the gate failed on ...``, naming each verdict it failed on
-        (:meth:`gate`); ``None`` for any other exit code, whose cause the summary already says.
+        (:meth:`gate`); where the code tested changed since its cases ran, that and what to do, before anything the
+        verdicts say. ``None`` for any other exit code, whose cause the summary already says.
         """
         if self.exit_code() != 4:
             return None
         lead, gate = self._verdict().lead, self._exit_gate()
+        if gate.code_changed:
+            return f"The gate {gate.why()}"
         # A gate failing only on what the sentence already says names it once, in the sentence.
         if all(f"{failed.heading}: {failed.words}" in lead for failed in gate.failures):
             return f"{lead} The gate failed on it."
@@ -1094,14 +1114,17 @@ class Result:
         """Gate a build on this comparison's verdicts, as ``python -m threetears.evals gate`` does on a campaign.
 
         :param fail_on: The outcomes that fail it (:data:`~threetears.evals.analysis.gate.GATE_TOKENS`). The default,
-            :data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`, fails on a regressed contrast, a breached
-            guardrail and an undecided guardrail.
+            :data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`, fails on a regressed contrast, one with strong
+            evidence that the arm is worse where the advice is to keep the control, a breached guardrail and an
+            undecided guardrail.
         :param readings: Only the verdicts on these readings, by key or heading; ``None`` gates every verdict.
         :return: The gate's result: ``failed`` when a named outcome occurred, ``passed`` only when every verdict was
-            decided and none failed, ``undecided`` otherwise — never a pass.
+            decided and none failed, ``undecided`` otherwise — never a pass. Always ``failed`` where a runner's or a
+            grader's code is known to have changed since cases it reads ran (:attr:`code_since`): run the eval under a new
+            name to test the code as it is.
         :raises ValueError: A ``fail_on`` name that is no outcome, or a reading no verdict is on.
         """
-        return gate_verdicts(self.report.verdicts, fail_on=fail_on, readings=readings)
+        return gate_verdicts(self.report.verdicts, fail_on=fail_on, readings=readings, code_since=self.code_since)
 
     def strata(self, arm: str | None = None, *, reading: str | None = None) -> list[dict[str, Any]]:
         """The rows of the report's "By stratum" table: each arm's figures over all cases, then per kind of case.
@@ -1289,8 +1312,9 @@ class Result:
                 # is recorded as ignored.
                 undo="hard" if campaign.aspects[0].undo == "hard" or undo == "hard" else "easy",
                 undo_ignored=campaign.aspects[0].undo == "hard" and undo == "easy",
+                code_since=self.code_since,
             )
-            return with_judge_examples(
+            read = with_judge_checks(
                 replace(
                     again,
                     store=self.store,
@@ -1305,6 +1329,11 @@ class Result:
                 ),
                 self.judge_examples,
             )
+            # What each version was sent is this result's own, as its judge's checks are, and stored with neither.
+            for block in self.page.blocks:
+                if isinstance(block, TableBlock) and block.name == _PROMPTS_TABLE:
+                    read = replace(read, page=read.page.model_copy(update={"blocks": _placed(read.page.blocks, block)}))
+            return read if self.code_since is None else with_code_since(read, self.code_since)
 
         # It reads this result's campaign and files a new one, so it runs off the loop.
         return await run_blocking(self.host.blocking_executor, declared)
@@ -1379,7 +1408,7 @@ _FULL_MEASURE = re.compile(
 )
 
 #: A run summary's spend line for one role: ``candidate spend: $0.00175 over 40 call(s)``.
-_ROLE_SPEND = re.compile(r"^(?P<role>[\w-]+) spend: [<>]? ?\$[\d.,]+(?P<rest> over .*)$")
+_ROLE_SPEND = re.compile(r"^(?P<role>[\w-]+) spend: (?:under )?\$[\d.,]+(?P<rest> over .*)$")
 
 
 def _aspect_forms(page: CampaignReport, bundle: AnalysisContextBundle) -> PageForms:
@@ -1478,7 +1507,9 @@ def _label_text(forms: PageForms, statistics: LabelStatistics) -> str:
 def _dimension_text(forms: PageForms, dimension: DimensionSummary) -> str:
     """One judged dimension's line as the quiet print says it: under the name the page gives it
     (:func:`~threetears.evals.analysis.report.words.judged_heading`) and its scale, a pass/fail one in percent with its
-    count of trials, a scored one's mean with its trials named, and how often the judge could not tell."""
+    count of trials, a scored one's mean with its trials named, those nothing graded beside either, and how often the
+    judge could not tell."""
+    ungraded = f"{dimension.n_ungraded} not graded" if dimension.n_ungraded else ""
     scale = {"ordinal": ", scored 1-5", "pass_fail": ", scored pass/fail", None: ""}[dimension.scale]
     line = f"{judged_heading(dimension.name)}{scale}: "
     if dimension.mean is None or dimension.minimum is None or dimension.maximum is None:
@@ -1487,13 +1518,14 @@ def _dimension_text(forms: PageForms, dimension: DimensionSummary) -> str:
         line += (
             f"{forms.in_unit(100 * dimension.mean, PERCENT, role='level', measure=dimension.name, kind='judged').text}, "
             f"{forms.hits(dimension.mean, dimension.n, measure=dimension.name, kind='judged').text} of "
-            f"{dimension.n} trials"
+            f"{dimension.n} trials{f' ({ungraded})' if ungraded else ''}"
         )
     else:
         line += (
             f"mean {forms.lone(dimension.mean, measure=dimension.name, kind='judged').text} ({dimension.n} trials, "
             f"min {forms.lone(dimension.minimum, measure=dimension.name, kind='judged').text}, "
-            f"max {forms.lone(dimension.maximum, measure=dimension.name, kind='judged').text})"
+            f"max {forms.lone(dimension.maximum, measure=dimension.name, kind='judged').text}"
+            f"{f', {ungraded}' if ungraded else ''})"
         )
     if dimension.cannot_tell:
         line += f", the judge could not tell on {dimension.cannot_tell}"
@@ -1679,73 +1711,106 @@ def calibrations_of(closed: BlindClose | None) -> tuple[JudgeCalibration, ...]:
         JudgeCalibration(
             dimension=reading.dim,
             labels=reading.pairs,
-            kappa=reading.kappa,
-            lower=reading.lower,
-            upper=reading.upper,
-            calibration=reading.calibration,
-            tier=reading.tier,
+            agreed=agreed_pairs(reading.table),
+            raters=tuple(reading.anchor_names),
+            said=agreement_clause(reading),
         )
         for reading in closed.agreement
         if reading.anchor == "person"
     )
 
 
-#: The id the page's line on how the judge graded its examples carries.
+#: The ids the page's lines on how the judge graded its examples, and agreed with people's labels, carry.
 _JUDGE_EXAMPLES_ANCHOR = "judge-examples"
+_JUDGE_LABELS_ANCHOR = "judge-labels"
 
 
-def with_judge_examples(result: Result, examples: JudgeExamples | None) -> Result:
-    """``result`` carrying how its judge graded its examples, its page saying so; ``result`` itself for ``None``.
+def with_judge_checks(result: Result, examples: JudgeExamples | None) -> Result:
+    """``result`` carrying how its judge graded its examples, its page saying so and how far the judge agreed with the
+    people whose labels file it was read against (:attr:`Result.calibrations`).
 
-    The page says it in Design & provenance, where it states how far the judge's scores can be read (the judge's
-    calibration against people's labels), after that table: one sentence, then the misses. It is the eval's reading,
-    taken in its call and not stored with the runs, so the line is set on this result's page; a page read again from
-    the store has none, as it has no blind read.
+    The page says both in Design & provenance, where it states how far the judge's scores can be read. They are the
+    eval's readings, taken in its call and not stored with the runs, so the lines are set on this result's page; a page
+    read again from the store has neither, and says the labels are not stored with its runs (#1254).
 
     :param result: The result.
     :param examples: How the judge graded its examples, or ``None`` where it has none.
-    :return: The result, its page with the line.
+    :return: The result, its page with the lines; ``result`` itself where the judge has neither check.
     """
-    if examples is None:
+    lines = []
+    if result.calibrations:
+        raters = ", ".join(dict.fromkeys(name for held in result.calibrations for name in held.raters))
+        labels = sum(held.labels for held in result.calibrations)
+        lines.append(
+            DisclosureBlock(
+                section="provenance",
+                source="calibration",
+                text=f"The judge was checked against {labels} labels by {raters}, read from a file in this run and not "
+                f"stored with it. {'. '.join(held.line() for held in result.calibrations)}.",
+                anchor=_JUDGE_LABELS_ANCHOR,
+            )
+        )
+    if examples is not None:
+        lines.append(
+            DisclosureBlock(
+                section="provenance", source="calibration", text=examples.sentence(), anchor=_JUDGE_EXAMPLES_ANCHOR
+            )
+        )
+    if not lines:
         return result
-    line = DisclosureBlock(
-        section="provenance", source="calibration", text=examples.sentence(), anchor=_JUDGE_EXAMPLES_ANCHOR
-    )
-    return replace(
-        result, judge_examples=examples, page=result.page.model_copy(update={"blocks": [*result.page.blocks, line]})
-    )
+    page = result.page.model_copy(update={"blocks": [*result.page.blocks, *lines]})
+    return replace(result, judge_examples=examples, page=page)
 
 
-def with_said(result: Result, line: str, *, anchor: str) -> Result:
-    """``result`` saying ``line`` beside its readings: printed with its disclosures, and on its pages after their
-    caveats (the aspect page's under its scoreboard, the campaign page's under its warnings).
+def with_code_since(result: Result, since: CodeSince) -> Result:
+    """``result`` opening with what ``since`` says, on its print and on both its pages: a runner's or a grader's code is
+    not the code its cases ran on, or that is not known, so nothing below it may be read before it. Set on this result's
+    pages, as :func:`with_judge_checks` sets its lines; the campaign it is filed as holds it for a gate read from the
+    store (:attr:`~threetears.evals.kernel.campaign.EvalCampaign.code_since`)."""
+    block = DisclosureBlock(section="header", source="caveat", text=since.said, anchor=CHANGED_SINCE_ANCHOR)
+    report = result.report.model_copy(update={"blocks": [block, *result.report.blocks]})
+    page = result.page.model_copy(update={"blocks": [block, *result.page.blocks]})
+    return replace(result, code_since=since, report=report, page=page)
 
-    For what the eval knows of how it was graded and the runs do not store, so the line is set on this result's
-    pages, as its judge's examples are; a page read again from the store has none.
 
-    :param result: The result.
-    :param line: The sentence.
-    :param anchor: The id the line carries on each page.
-    :return: The result, saying it.
-    """
-    report = result.report.model_copy(
-        update={
-            "blocks": _placed(
-                result.report.blocks, DisclosureBlock(section="scoreboard", source="caveat", text=line, anchor=anchor)
-            )
+#: The name of the page's table of what each version was sent.
+_PROMPTS_TABLE = "prompts"
+
+
+def with_prompts(result: Result, asked: Mapping[str, Mapping[str, Any]]) -> Result:
+    """``result`` with each version's prompt on its campaign page, in Design & provenance, folded: ``asked`` is what each
+    ``Model.prompt`` arm sends (its ``asked``), by the arm's name; ``result`` itself for none."""
+    if not asked:
+        return result
+    systems = any(sent["system"] for sent in asked.values())
+    rows = [
+        {
+            "arm": _shown_arm_name(arm),
+            "model": sent["model"][1],
+            **({"system": sent["system"] or "none"} if systems else {}),
+            "prompt": sent["template"],
         }
+        for arm, sent in asked.items()
+    ]
+    table = TableBlock(
+        section="provenance",
+        name=_PROMPTS_TABLE,
+        title="What each version was sent",
+        columns=[
+            TableColumn(key="arm", header="Version"),
+            TableColumn(key="model", header="Model"),
+            *([TableColumn(key="system", header="System message")] if systems else []),
+            TableColumn(key="prompt", header="Prompt"),
+        ],
+        rows=[table_row(row) for row in rows],
+        order="as the eval lists them",
+        total_rows=len(rows),
+        details=True,
     )
-    page = result.page.model_copy(
-        update={
-            "blocks": _placed(
-                result.page.blocks, DisclosureBlock(section="warnings", source="caveat", text=line, anchor=anchor)
-            )
-        }
-    )
-    return replace(result, disclosures=(*result.disclosures, line), report=report, page=page)
+    return replace(result, page=result.page.model_copy(update={"blocks": _placed(result.page.blocks, table)}))
 
 
-def _placed(blocks: Sequence[Any], line: DisclosureBlock) -> list[Any]:
+def _placed(blocks: Sequence[Any], line: DisclosureBlock | TableBlock) -> list[Any]:
     """``blocks`` with ``line`` after the last block of its section, else at the end."""
     held = list(blocks)
     at = max((index for index, block in enumerate(held) if block.section == line.section), default=len(held) - 1)
@@ -1785,6 +1850,7 @@ def declare(
     runs: Mapping[str, Sequence[str]] | None = None,
     undo: Literal["easy", "hard"] = "easy",
     undo_ignored: bool = False,
+    code_since: CodeSince | None = None,
 ) -> Result:
     """File the arms' runs as one campaign, one axis per factor, designate ``control``, and read its report.
 
@@ -1801,6 +1867,8 @@ def declare(
     ``runs`` is each arm's runs, oldest first, where an arm reads more than its summary's one: a comparison continued
     over cases appended to it (:func:`~threetears.evals.quick.one_call.launch_arms`), whose every run the campaign
     holds. ``None`` files each summary's one run.
+
+    ``code_since`` is what is known of the code its cases ran on, filed on the campaign for a gate that reads it there.
 
     ``declared_at`` is when the caller fixed the design and the control, where that was before its arms ran: an eval
     fixes both in the call that launches them, so the campaign filed once they have run is written once, dated then
@@ -1893,6 +1961,7 @@ def declare(
         created_by=created_by,
         profile=host.profile,
         declared_at=declared_at,
+        code_since=code_since,
     )
     page = campaign_report(host, campaign.id, scope_id)
     (fold,) = page.aspects
@@ -1967,6 +2036,7 @@ __all__ = [
     "read_blind",
     "refuse_an_unusable_margin",
     "refuse_an_unusable_undo",
-    "with_judge_examples",
-    "with_said",
+    "with_code_since",
+    "with_judge_checks",
+    "with_prompts",
 ]

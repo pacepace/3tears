@@ -46,10 +46,12 @@ then never name the host::
 - ``gate`` is the CI gate: it reads the campaign's typed verdicts as code reaches them on its evidence now
   (:func:`~threetears.evals.analysis.service.campaign_verdicts`, never an analysis's words), prints what it came to and
   every verdict that failed it or was not decided, and exits 4 when a verdict ``--fail-on`` names occurred.
-  ``--fail-on`` takes a comma-separated list of ``regressed``, ``not-separated``, ``untested``, ``breached``,
-  ``undecided-guardrail``, ``missed`` and ``undecided-bar``; the default is ``regressed,breached,undecided-guardrail``
-  (:data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`): a regression, a breached guardrail, and a guardrail not shown
-  held, since one not known to be safe must not ship as if it were. A verdict left undecided that ``--fail-on``
+  ``--fail-on`` takes a comma-separated list of ``regressed``, ``strong-evidence-worse``, ``not-separated``,
+  ``untested``, ``breached``, ``undecided-guardrail``, ``missed`` and ``undecided-bar``; the default is
+  ``regressed,strong-evidence-worse,breached,undecided-guardrail``
+  (:data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`): a regression, strong evidence of one where the advice is to
+  keep the control, a breached guardrail, and a guardrail not shown held, since one not known to be safe must not ship
+  as if it were. A verdict left undecided that ``--fail-on``
   does not name exits 0 and is printed as undecided, never as passed. ``--reading`` (repeatable) gates only those
   readings. A campaign with no verdict at all is refused (exit 2): a gate that read nothing passed nothing.
   A campaign holding a run that did not finish (failed, cancelled, stopped by its budget, still running) is never
@@ -99,7 +101,9 @@ import asyncio
 import importlib
 import json
 import math
+import shutil
 import sys
+import textwrap
 import traceback
 from functools import partial
 from collections.abc import Callable, Coroutine, Sequence
@@ -126,7 +130,7 @@ from threetears.evals.analysis.gate import GATE_TOKENS
 from threetears.evals.analysis.service import campaign_stopped_short
 from threetears.evals.analysis.service import campaign_verdicts
 from threetears.evals.analysis.lens_text import frontier_text
-from threetears.evals.analysis.campaigns import list_campaigns
+from threetears.evals.analysis.campaigns import get_campaign, list_campaigns
 from threetears.evals.analysis.out_of_run_spend import out_of_run_spend_text
 from threetears.evals.analysis.gate import parse_fail_on
 from threetears.evals.schema import DEFAULT_LAUNCH_K_RUNS, OUT_OF_RUN_PURPOSES
@@ -251,6 +255,23 @@ def _load_host_factory(spec: str) -> HostFactory:
     if not callable(factory):
         raise _Refused(f"--host {spec}: {attribute!r} is a {type(factory).__name__}, not a callable returning a host")
     return factory  # type: ignore[no-any-return]
+
+
+def _whole_words(text: str, *, indent: int = 0) -> str:
+    """Help text wrapped to the terminal at its spaces only, for a parser that prints it as given: argparse breaks a word
+    at its hyphens, and an outcome printed ``strong-evidence-`` / ``worse`` is no longer one a reader can copy.
+
+    :param text: The text.
+    :param indent: The columns it is printed after.
+    :return: The text, its lines broken.
+    """
+    # Two columns are left free at the end of a line, as argparse leaves them.
+    width = max(shutil.get_terminal_size().columns - 2 - indent, 20)
+    return "\n".join(textwrap.wrap(text, width, break_on_hyphens=False, break_long_words=False))
+
+
+#: The column argparse prints an option's help from.
+_HELP_COLUMN = 24
 
 
 def _build_parser(
@@ -381,17 +402,22 @@ def _build_parser(
     spend.add_argument("--template", default=None, metavar="ID", help="only calls made for this template")
     gate = command(
         "gate",
-        "Exit 4 when the campaign's verdicts include an outcome --fail-on names — the CI gate. No model is called.",
+        "Exit 4 when the campaign's verdicts include an outcome --fail-on names, or the code it tested is known to have "
+        "changed since: the CI gate. No model is called.",
     )
+    # Its outcomes are hyphenated and meant to be copied, so its help is wrapped here and printed as given.
+    gate.formatter_class = argparse.RawTextHelpFormatter
+    gate.description = _whole_words(gate.description or "")
     gate.add_argument("campaign", help="the campaign, by id")
     gate.add_argument(
         "--fail-on",
         type=_fail_on,
         default=DEFAULT_FAIL_ON,
         metavar="OUTCOMES",
-        help=(
+        help=_whole_words(
             f"comma-separated outcomes that fail the gate, of {', '.join(GATE_TOKENS)} "
-            f"(default {','.join(DEFAULT_FAIL_ON)})"
+            f"(default {','.join(DEFAULT_FAIL_ON)})",
+            indent=_HELP_COLUMN,
         ),
     )
     gate.add_argument(
@@ -399,7 +425,10 @@ def _build_parser(
         action="append",
         default=None,
         metavar="MEASURE",
-        help="gate only this reading, by key or as the report heads it; repeat for more (default: every reading)",
+        help=_whole_words(
+            "gate only this reading, by key or as the report heads it; repeat for more (default: every reading)",
+            indent=_HELP_COLUMN,
+        ),
     )
     ranked = command(
         "frontier", "Rank each subject's variants on quality, cost and latency, and the cheapest that clears a bar."
@@ -659,7 +688,9 @@ def _gate(host: EvalHost, args: argparse.Namespace) -> int:
             "or declare a bar or a guardrail"
         )
     try:
-        result = gate_verdicts(verdicts, fail_on=args.fail_on, readings=args.reading)
+        # What the comparison that filed it found of the code its cases ran on: over code known to have changed, no pass.
+        since = get_campaign(host.storage, args.campaign, args.scope).code_since
+        result = gate_verdicts(verdicts, fail_on=args.fail_on, readings=args.reading, code_since=since)
     except ValueError as unknown:
         raise _Refused(str(unknown)) from unknown
     _say(result.render())

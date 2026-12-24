@@ -10,6 +10,7 @@ Contracts held here, on one stored bundle read both ways:
   statistics, never beside the luck;
 - a row draws its likely range, and one whose margin is drawn the stricter interval that margin is read on;
 - a comparison with no value case by case says its luck was not measured, and keeps the engine's range;
+- a page's opening line never says no reading differs over a cost luck is unlikely to give;
 - the engine's typed verdicts are what the bundle decided, whatever the words say.
 """
 
@@ -22,8 +23,10 @@ import pytest
 from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
 from packages.evals.tests.campaign_page_support import kairo_page, page_of
 from packages.evals.tests.fixtures.report_inputs.dataset import kairo_bundle
+from packages.evals.tests.run_facts_support import aspect_bundle, result_of, run_of
 from threetears.evals.analysis.analyst.snapshot import analyst_input
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
+from threetears.evals.analysis.report.aspect.contrasts import aspect_verdict
 from threetears.evals.analysis.report.blocks import TableBlock
 from threetears.evals.analysis.report.build import build_code_only_report
 from threetears.evals.analysis.report.keys.luck import comparison_change, contrast_luck
@@ -37,6 +40,7 @@ from threetears.evals.analysis.report.model import Report
 from threetears.evals.analysis.report.verdict import interval_words
 from threetears.evals.analysis.report.serialize_html import campaign_report_html
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
+from threetears.evals.schema.models import RoleUsage
 
 
 def _table(report: Report, name: str) -> TableBlock:
@@ -162,6 +166,46 @@ def test_a_comparison_with_no_figure_says_so_and_keeps_the_engine_s_range() -> N
     )
 
 
+@pytest.mark.parametrize(
+    ("cases", "dearer", "said"),
+    [
+        (20, 13, "No clear difference between fast and base on any reading the question asks."),
+        (
+            20,
+            14,
+            "No clear difference between fast and base on every reading but cost; Production cost: fast costs 18% more "
+            "than base (luck alone would do this 7% of the time).",
+        ),
+        (5, 4, "Only 5 cases, too few to tell fast from base on any reading the question asks."),
+        (
+            5,
+            5,
+            "Only 5 cases, too few to tell fast from base on every reading but cost; Production cost: fast costs 45% "
+            "more than base (luck alone would do this 6% of the time).",
+        ),
+    ],
+    ids=[
+        "luck would give the cost gap 18% of the time",
+        "luck would give it 7% of the time",
+        "too few cases for a gap luck would give 38% of the time",
+        "too few cases but for the cost, which luck would give 6% of the time",
+    ],
+)
+def test_the_opening_line_names_a_cost_gap_luck_is_unlikely_to_give(cases: int, dearer: int, said: str) -> None:
+    """The arms pass the same ``cases``, and the candidate costs more on ``dearer`` of them and less on the rest."""
+    trials = []
+    for arm in ("base", "fast"):
+        run, results = run_of(arm), []
+        for index in range(cases):
+            cost = 0.002 if arm == "base" else 0.0029 if index < dearer else 0.0011
+            usage = [RoleUsage(role="candidate", model=arm, cost_usd=cost, call_count=1)]
+            results.append(result_of(run, index, cost_usd=cost, usage=usage))
+        trials.append((run, results))
+    _, bundle, _ = aspect_bundle(trials)
+    labels = dict(zip([board.variant_key for board in bundle.scoreboard], ("base", "fast"), strict=True))
+    assert aspect_verdict(bundle, arm_labels=labels).text.startswith(said)
+
+
 def test_the_engine_s_decisions_are_the_bundle_s_whatever_the_words_say() -> None:
     (aspect, *_) = kairo_bundle().aspects
     report = build_code_only_report(aspect, assembled_at="2026-10-31T00:00:00+00:00")
@@ -185,7 +229,8 @@ async def test_a_row_under_a_margin_keeps_the_interval_the_margin_is_read_on() -
     ("luck", "spend", "multiple", "said"),
     [
         (0.055, False, None, "v2 likely worse than v1 (luck alone would do this 6% of the time)"),
-        (0.72, False, None, "no sign of a difference between v2 and v1 (luck alone would do this 72% of the time)"),
+        (0.46, False, None, "no clear difference between v2 and v1 (luck alone would do this 46% of the time)"),
+        (0.72, False, None, "no clear difference between v2 and v1 (luck alone would do this 72% of the time)"),
         (0.0004, True, 2.6, "v2 costs 2.6× as much as v1 (luck alone would do this under 0.1% of the time)"),
         (0.06, True, 1.27, "v2 costs 27% more than v1 (luck alone would do this 6% of the time)"),
         (0.3, True, 1.27, "no clear difference between v2 and v1 (luck alone would do this 30% of the time)"),

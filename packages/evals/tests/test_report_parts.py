@@ -46,7 +46,7 @@ class TestACellDrawsAPillOrAChip:
     def test_a_tag_draws_the_cells_words_as_the_arms_chip_on_its_colour(self) -> None:
         page = table_html(_options(_row(TableCell(value="Spark", tag="A", color="--s1"), TableCell(value="Better"))))
         assert (
-            '<td><span class="armchip"><span class="tag" style="background:var(--s1);color:var(--on-fill)">A</span>'
+            '<td><span class="armchip"><span class="tag" style="background:var(--s1);color:var(--surface)">A</span>'
             "Spark</span></td>"
         ) in page
 

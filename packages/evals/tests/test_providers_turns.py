@@ -9,8 +9,9 @@ live API.
 from __future__ import annotations
 
 import json
+from uuid import uuid4
 from dataclasses import replace
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Final
 
@@ -30,6 +31,13 @@ from threetears.evals.schema import (
     TurnMessage,
 )
 from threetears.evals.schema.turns import block_from_json
+from threetears.interfaces.negotiation import (
+    DeclaredFacts,
+    SettingFacts,
+    SettingRefusal,
+    set_declared_facts_source,
+    shared_learned_settings,
+)
 
 #: The pinned cases, by name: each one's request body and the reply it is answered with.
 CASES: Final[dict[str, dict[str, Any]]] = {
@@ -253,6 +261,29 @@ async def test_a_turn_without_tools_or_system_marks_only_the_last_message() -> N
     ]
 
 
+#: Publishes what Anthropic's Models API says of a model, as ``threetears.models``' loader records it.
+Publish = Callable[[str, SettingFacts], None]
+
+
+@pytest.fixture
+def published() -> Iterator[Publish]:
+    """Declare what Anthropic published of a model for the test, over whatever the process declares, and take it back
+    after: the client keeps no table of its own, so what it knows of a model before a request is what was declared."""
+    held: dict[str, SettingFacts] = {}
+
+    def source(provider: str, model_id: str) -> DeclaredFacts:
+        mine = held.get(model_id) if provider == "anthropic" else None
+        return DeclaredFacts(published=mine) if mine is not None else before(provider, model_id)
+
+    before = set_declared_facts_source(source)
+
+    def publish(model_id: str, facts: SettingFacts) -> None:
+        held[model_id] = facts
+
+    yield publish
+    set_declared_facts_source(before)
+
+
 def claude(model_id: str, server: Server, /, **options: Any) -> Model:
     """``model_id`` on Anthropic, sending through ``server``."""
     return Model(
@@ -278,23 +309,25 @@ async def test_a_thinking_budget_goes_as_enabled_thinking_and_must_sit_below_the
     assert len(server.bodies) == 1, "the refused turn sent nothing"
 
 
+#: Published: no thinking budget.
+NO_BUDGET: Final = SettingFacts(reasoning_budget=False)
+#: Published: thinking cannot be disabled.
+ALWAYS_THINKS: Final = SettingFacts(reasoning_disable=False)
+
+
 @pytest.mark.parametrize(
-    ("model_id", "effort", "refusal"),
+    ("model_id", "facts", "effort", "refusal"),
     [
-        ("claude-opus-5-5", 2048, r"claude-opus-5-5 takes no thinking budget \(2048 tokens\)"),
-        ("claude-haiku-5-5", 2048, r"claude-haiku-5-5 takes no thinking budget"),
-        ("claude-sonnet-5", 2048, r"claude-sonnet-5 takes no thinking budget"),
-        ("claude-opus-4-8", 2048, r"claude-opus-4-8 takes no thinking budget"),
-        ("claude-opus-4-7", 2048, r"claude-opus-4-7 takes no thinking budget"),
-        ("claude-opus-5-5", "none", r"claude-opus-5-5 cannot have thinking disabled \(effort='none'\)"),
-        ("claude-sonnet-5-5", "none", r"claude-sonnet-5-5 cannot have thinking disabled"),
-        ("claude-fable-5-1", "none", r"claude-fable-5-1 cannot have thinking disabled"),
-        ("claude-mythos-5", "none", r"claude-mythos-5 cannot have thinking disabled"),
+        ("claude-opus-5-5", NO_BUDGET, 2048, r"claude-opus-5-5 takes no thinking budget \(2048 tokens\)"),
+        ("claude-haiku-5-5", NO_BUDGET, 2048, r"claude-haiku-5-5 takes no thinking budget"),
+        ("claude-opus-5-5", ALWAYS_THINKS, "none", r"claude-opus-5-5 cannot have thinking disabled \(effort='none'\)"),
+        ("claude-sonnet-5-5", ALWAYS_THINKS, "none", r"claude-sonnet-5-5 cannot have thinking disabled"),
     ],
 )
 async def test_a_setting_the_model_s_facts_say_it_refuses_is_refused_before_anything_is_sent(
-    model_id: str, effort: int | str, refusal: str
+    published: Publish, model_id: str, facts: SettingFacts, effort: int | str, refusal: str
 ) -> None:
+    published(model_id, facts)
     server = Server(CASES["opening"]["reply"])
 
     with pytest.raises(ValueError, match=refusal):
@@ -304,6 +337,16 @@ async def test_a_setting_the_model_s_facts_say_it_refuses_is_refused_before_anyt
     with pytest.raises(ValueError, match=refusal):
         Model(model_id, provider="anthropic", api_key="k", effort=effort, turn_recording="unused-turns.jsonl")
     assert server.bodies == []
+
+
+async def test_a_model_nothing_is_published_of_is_sent_the_setting_as_given() -> None:
+    """No table: a model id the provider published nothing of is sent what it was built with, whatever its name."""
+    server = Server(CASES["opening"]["reply"])
+    await claude("claude-sonnet-5-5", server, effort="none").turn(
+        system=SYSTEM, messages=[TurnMessage("user", OPENING)], tools=TOOLS, max_tokens=4096
+    )
+
+    assert server.bodies[0]["thinking"] == {"type": "disabled"}
 
 
 @pytest.mark.parametrize("model_id", ["claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5"])
@@ -339,7 +382,8 @@ async def test_a_model_the_facts_do_not_cover_is_sent_the_setting_and_its_refusa
     assert [body["thinking"] for body in sent] == [{"type": "enabled", "budget_tokens": 2048}], "sent once, as given"
 
 
-async def test_a_completion_reads_the_same_facts_and_sends_a_budget_as_its_effort_word() -> None:
+async def test_a_completion_reads_the_same_facts_and_sends_a_budget_as_its_effort_word(published: Publish) -> None:
+    published("claude-opus-5-5", NO_BUDGET)
     server = Server(
         {
             "model": "claude-opus-5-5-20261001",
@@ -554,9 +598,10 @@ async def test_a_binding_rides_a_thinking_budget_and_no_turn_that_sends_thinking
     assert "anthropic-beta" not in disabled.headers[0]
 
 
-async def test_a_binding_on_a_model_built_with_no_effort_goes_where_the_model_thinks_anyway() -> None:
-    """Claude Opus 5.5 cannot turn thinking off, so sent none it thinks adaptively and replays its blocks: it is sent
-    adaptive thinking to carry the check. A model that may not think when sent none is sent neither."""
+async def test_a_binding_on_a_model_built_with_no_effort_goes_where_the_model_thinks_anyway(published: Publish) -> None:
+    """A model published as unable to turn thinking off thinks adaptively when sent none and replays its blocks: it is
+    sent adaptive thinking to carry the check. A model that may not think when sent none is sent neither."""
+    published(MODEL, ALWAYS_THINKS)
     always, maybe = Server(CASES["opening"]["reply"], CASES["opening"]["reply"]), Server(CASES["opening"]["reply"])
     sent: list[httpx.Request] = []
 
@@ -628,3 +673,81 @@ def test_a_binding_refuses_a_behaviour_the_provider_does_not_take() -> None:
 def test_a_clearing_refuses_a_limit_that_is_not_a_count_above_0() -> None:
     with pytest.raises(ValueError, match="keep_tool_uses is a whole number above 0"):
         ToolResultClearing(keep_tool_uses=0)
+
+
+async def test_a_budget_a_completion_learned_the_model_refuses_is_refused_before_the_next_tool_turn() -> None:
+    """One store: what a completion's refusal taught is what the tool turn's pre-send check reads."""
+    refused_budget = {
+        "type": "invalid_request_error",
+        "message": '"thinking.type.enabled" is not supported for this model.',
+    }
+    reply = {
+        "model": "claude-learns-5",
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 1},
+    }
+    answers: list[httpx.Response] = [
+        httpx.Response(400, json={"type": "error", "error": refused_budget}),
+        httpx.Response(200, json=reply),
+    ]
+    sent: list[dict[str, Any]] = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return answers.pop(0)
+
+    model = Model(
+        "claude-learns-5",
+        provider="anthropic",
+        api_key="test-key",
+        effort=2048,
+        catalogue=catalogue(),
+        http=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
+    )
+    await model.generate(system="", user="x")
+
+    assert sent[0]["thinking"]["type"] == "enabled" and "budget_tokens" not in json.dumps(sent[1])
+    with pytest.raises(ValueError, match="takes no thinking budget"):
+        await model.turn(system=SYSTEM, messages=[TurnMessage("user", OPENING)], tools=TOOLS, max_tokens=4096)
+    assert len(sent) == 2, "the turn sent nothing"
+
+
+def _cap_taught(limit: int) -> list[SettingRefusal]:
+    return [SettingRefusal("max_tokens", f"max_tokens: the model's limit is {limit}", limit=limit)]
+
+
+async def test_a_completion_reads_the_catalogue_s_own_lesson_above_the_process_s() -> None:
+    """Where the catalogue's store and the process's taught the same field differently, the catalogue's wins.
+
+    A tool turn reads the same order (``_known_facts``), but only fields a refusal can teach as ``False``
+    (``reasoning_budget``, ``reasoning_disable``, ``adaptive_reasoning``), on which two stores never disagree, and it
+    sends the caller's ``max_tokens`` as chosen: so the order is observable on a completion's cap alone.
+    """
+    model_id = f"model-test-{uuid4().hex[:12]}"
+    own = catalogue()
+    own.learned.learn("anthropic", model_id, _cap_taught(4_000), declared=SettingFacts(), sent="max_tokens 4000")
+    shared_learned_settings().learn(
+        "anthropic", model_id, _cap_taught(8_000), declared=SettingFacts(), sent="max_tokens 8000"
+    )
+    reply = {
+        "model": model_id,
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 1},
+    }
+    server = Server(reply)
+    model = Model(
+        model_id,
+        provider="anthropic",
+        api_key="test-key",
+        max_tokens=10_000,
+        catalogue=own,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(server)),
+    )
+    try:
+        await model.generate(system="", user="x")
+    finally:
+        shared_learned_settings().forget("anthropic", model_id)
+
+    assert [body["max_tokens"] for body in server.bodies] == [4_000], "the catalogue's 4,000 over the process's 8,000"

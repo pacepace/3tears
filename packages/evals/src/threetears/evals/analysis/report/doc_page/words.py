@@ -13,93 +13,148 @@ from __future__ import annotations
 
 from typing import Final
 
+from threetears.evals.analysis.report.luck_words import UNDECIDED, likely_luck
 from threetears.evals.analysis.significance import NOT_TESTED_LABEL
 
 __all__ = [
-    "APPENDIX_TITLE",
-    "BEFORE_RELYING",
-    "CAVEAT_LABELS",
-    "CAVEATS_TEMPLATE",
-    "CHECKED_MARK",
-    "CLAIM_WORD",
-    "CODE_CONDITIONS",
-    "COMPARE_CANDIDATE",
-    "COMPARE_PLACE",
-    "CONDITIONS_JOIN",
-    "CONDITION_TEMPLATE",
-    "CONFIDENCE_SAID",
-    "DEGRADED_BLOCK",
-    "DEGRADED_TABLE",
-    "DEGRADED_PAGE",
-    "DIFFERED",
-    "DRAFT_OPEN",
-    "DRAFT_UNCLEARED",
-    "EXPLORE_HEADERS",
-    "EXPLORE_TITLE",
-    "FINDINGS_TITLE",
-    "LATE_CHOICES",
-    "LATE_SENTENCE",
-    "LEVEL_WORDS",
-    "CHECKS_TITLE",
-    "METHOD_TITLE",
-    "NEXT_TITLE",
-    "NOT_READ",
-    "LUCK_WITHHELD_ON",
-    "MANY_ARMS",
+    "AGAINST_SAID",
     "ALL_ALIKE",
     "ALL_ALIKE_ON",
     "ALL_PASSED",
+    "ANY_COLOUR",
+    "APPENDIX_TITLE",
+    "BEFORE_RELYING",
+    "BEST_OF",
+    "CASES_SAID",
+    "CAVEATS_TEMPLATE",
+    "CAVEAT_LABELS",
+    "CHANGE_IF",
+    "CHECKED_MARK",
+    "CHECKS_TITLE",
+    "CLAIM_WORD",
+    "CODE_CONDITIONS",
+    "COMPARE_CANDIDATE",
+    "COMPARE_CHANGE",
+    "COMPARE_COSTS",
+    "COMPARE_EXTRA",
+    "COMPARE_OPTION",
+    "COMPARE_PLACE",
+    "COMPARE_VALUE",
+    "CONDITIONS_JOIN",
+    "CONDITION_TEMPLATE",
+    "CONFIDENCE_SAID",
+    "COST_ACROSS",
+    "COST_AGAINST",
+    "COST_EACH",
+    "COST_GAP",
+    "COST_MONTH",
+    "COST_MONTHS",
+    "COST_MONTH_OF",
+    "COST_NO_VOLUME",
+    "COST_UNCLEAR",
+    "DEGRADED_BLOCK",
+    "DEGRADED_PAGE",
+    "DEGRADED_TABLE",
+    "DIFFERED",
+    "DIFFERED_WHY",
+    "DO_EITHER",
+    "DO_KEEP",
+    "DO_NOTHING",
+    "DO_PICK",
+    "DO_SWITCH",
+    "DRAFT_OPEN",
+    "DRAFT_UNCLEARED",
+    "ENGINE_VERDICTS",
+    "EXPLORE_HEADERS",
+    "EXPLORE_TITLE",
+    "FINDINGS_TITLE",
+    "FOR_AND_AGAINST",
+    "LATE_CHOICES",
+    "LATE_SENTENCE",
+    "LEFT_OUT_ON",
+    "LEVEL_WORDS",
+    "LINE_COLOURS",
+    "LUCK_WITHHELD_ON",
+    "MANY_ARMS",
+    "METHOD_TITLE",
+    "NEXT_TITLE",
     "NOTHING_MISSING",
+    "NOT_COMPARED",
+    "NOT_READ",
+    "NOT_READ_ON",
+    "NO_RANGE",
+    "OBSERVED_NAMES",
+    "OMITTED_TITLE",
+    "ONE_VERSION",
+    "ONLY_ON",
+    "OPTIONS_DIFFER",
+    "OTHERS_ALIKE",
+    "OTHERS_SAID",
+    "OVER_COST",
+    "OVER_ON",
+    "OVER_SHARED",
+    "OVER_SHARED_ARM",
+    "OWN_FIGURE",
+    "PAGE_WORD",
+    "PASS_HEAD",
+    "PASS_RATE_NAME",
+    "RANGE_HEADER",
+    "RANGE_LIKELY",
+    "RANGE_SAID",
+    "RANGE_TITLE",
+    "REMARKS_JOIN",
+    "REMARK_SAID",
     "RESULTS_MISSING",
     "RESULTS_UNKNOWN",
     "RUNS_ENDED",
     "RUNS_LISTED",
     "RUNS_REMEDY",
+    "MONTH_SAID",
+    "MONTH_TERM",
     "RUNS_TERM",
-    "TABLE_TERM",
     "RUN_ENDED",
-    "BEST_OF",
-    "OTHERS_ALIKE",
-    "OTHERS_SAID",
-    "OVER_SHARED",
-    "OVER_SHARED_ARM",
-    "TOO_FEW_ON",
-    "NOT_COMPARED",
-    "NOT_READ_ON",
-    "NO_SIGN_ON",
-    "ONE_VERSION",
-    "ENGINE_VERDICTS",
-    "PASS_SAID",
+    "SCALE_ON",
     "SCALE_SAID",
-    "TRIALS_SAID",
-    "OMITTED_TITLE",
-    "ONLY_ON",
-    "PAGE_WORD",
-    "PASS_RATE_NAME",
     "SEVERITY_WORDS",
-    "FOR_AND_AGAINST",
-    "OPTIONS_DIFFER",
+    "SHORT_RUNS",
     "SLOT_TITLES",
     "SLOT_TITLES_NO_CONTROL",
+    "SMALLER_CAVEATS",
+    "SMALL_COUNTS",
+    "STRIP_TITLES",
+    "SURE_ALL",
+    "SURE_BOTH",
+    "SURE_COST",
+    "SURE_FELL",
+    "SURE_HEAD",
+    "SURE_LEADS",
+    "SURE_ON",
+    "SURE_ON_MORE",
+    "SURE_ON_SHORT",
+    "SURE_QUALITY",
+    "SURE_SAID",
     "SWITCH_FROM",
+    "SWITCH_TO",
+    "TABLE_TERM",
+    "TANGLED",
+    "TANGLED_ALONE",
+    "TANGLED_NOWHERE",
     "TESTS_CASES",
     "TESTS_CHECKS",
     "TESTS_SAID",
-    "SWITCH_TO",
-    "SMALLER_CAVEATS",
-    "SMALL_COUNTS",
-    "SURE_SAID",
-    "TANGLED",
-    "TANGLED_ALONE",
-    "SHORT_RUNS",
-    "TANGLED_NOWHERE",
+    "TOO_FEW_ON",
+    "TRIED_ONCE",
+    "TRIED_TIMES",
+    "TRIED_UP_TO",
+    "TRIES_SAID",
+    "TRIES_UNKNOWN",
     "UNRESOLVED",
 ]
 
 #: Each page-one entry's title, by its slot word (ANALYST §5's shared vocabulary), where the analyst wrote no lead-in of
 #: its own: the title never depends on the story, the campaign or the other entries.
 SLOT_TITLES: Final[dict[str, str]] = {
-    "recommendation": "Recommendation",
+    "recommendation": "What to do",
     "what_explains_it": "What explains it",
     "in_its_favour": "What gets better",
     "against_it": "What gets worse",
@@ -107,7 +162,7 @@ SLOT_TITLES: Final[dict[str, str]] = {
     "watch": "Watch",
     "next": "Next",
     "the_trade": "The trade",
-    "where_it_flips": "Where the answer flips",
+    "where_it_flips": "What would change this",
     "our_lean": "Our lean",
     "what_settles_it": "What would settle it",
     "what_is_tangled": "What is tangled",
@@ -138,9 +193,41 @@ PASS_RATE_NAME: Final = "pass rate"
 
 #: The comparison table's head over its candidates' values where it compares more than one: each row names its own.
 COMPARE_CANDIDATE: Final = "Candidate"
+#: The same where there is no control: the arms are options, none a candidate to take another's place.
+COMPARE_OPTION: Final = "Option"
 
-#: The comparison table's head over its aspects, for a reader who hears the table (the measure's name heads the rows).
-COMPARE_PLACE: Final = "Aspect"
+#: The comparison table's head over its aspects, where no line says how many tests there are.
+COMPARE_PLACE: Final = "Test"
+
+#: The heads over a compared arm's change and, where each row names its own arm, over its own figure and its extra cost.
+#: With no control nothing is switched from, so its change is how it differs.
+COMPARE_CHANGE: Final[dict[bool, str]] = {True: "Change if you switch", False: "How it differs"}
+COMPARE_VALUE: Final[dict[bool, str]] = {True: "Passes", False: "Reads"}
+COMPARE_EXTRA: Final = "Extra"
+COMPARE_COSTS: Final = "Costs"
+
+#: What a figure is of its arm, where a phone sets the figure with no column head over it: ``1214 passes 63%``.
+OWN_FIGURE: Final[dict[str, str]] = {"passes": "{arm} passes", "spend": "{arm} costs", "other": "{arm}"}
+
+#: Over a block of rows on one aspect, what the arm they are read against came to on each measure, said once.
+AGAINST_SAID: Final = "Against {arm}: {values}"
+
+#: A row whose measures are over different cases: which of them is over the shared ones.
+OVER_ON: Final = "{measure} {over}"
+OVER_COST: Final = "Cost"
+
+#: What a drawn range prints under itself, and why a row draws none.
+RANGE_LIKELY: Final = "likely {range}"
+RANGE_TITLE: Final = "Change {change}, likely {range}"
+NO_RANGE: Final[dict[str, str]] = {
+    "withheld": "no range: uneven repeats",
+    "unpaired": "no range: cases not paired",
+    "few": "no range: under 5 cases",
+    "unheld": "no range held",
+}
+
+#: The table's head over the range or its reason, where a table is laid out in pipes.
+RANGE_HEADER: Final = "Likely change"
 
 #: What a comparison cell says for an arm that ran on the aspect and holds no figure on the measure.
 NOT_READ: Final = "not read"
@@ -153,28 +240,67 @@ ENGINE_VERDICTS: Final[dict[str, str]] = {
     "improved": "{arm} better",
     "regressed": "{arm} worse",
     "equivalent": "within the margin",
-    "not_separated": "undecided",
+    "not_separated": UNDECIDED,
     "untested": NOT_TESTED_LABEL,
 }
 
-#: The rows of a long table that show no sign of a difference, in one line.
-NO_SIGN_ON: Final = "No sign of a difference on {places}."
+#: The rows a long table leaves out, in one line that says what is true of them alone: a row it keeps may read "no clear
+#: difference" too. It sends to each one's figure and to how big a difference could still be.
+LEFT_OUT_ON: Final = (
+    "Left out here: {places}, where luck alone would give each gap at least half the time. The full results give each "
+    "figure and how big a difference could still be."
+)
 
-#: Under the table: how many trials each rate is over and what one has to do to pass, how far one version run twice read apart,
-#: and the aspects a measure was not read on, or luck was withheld on.
-PASS_SAID: Final = "A trial passes when it meets every check."
-TRIALS_SAID: Final[dict[str, str]] = {
-    "ruled": "A trial passes when it meets every check ({count} per rate).",
-    "counted": "Each rate is over {count} trials.",
+#: Over the pass rate's columns: what a pass is, where the campaign's rules say, and what each rate is over: the cases
+#: and how often each was tried, never their product, which reads as that many separate cases.
+#: A pass an aspect declares the checks of is headed as that, since other checks were graded and count for nothing in it.
+PASS_HEAD: Final[dict[str, str]] = {
+    "every": "Passed every check",
+    "declared": "Passed the checks that count",
+    "unstated": "Pass rate",
 }
-SCALE_SAID: Final = "For scale: {version} run twice differed by {amounts}{on}."
+TRIES_SAID: Final = "{head}, {cases} cases tried {tries} each"
+TRIES_UNKNOWN: Final = "{head}, of {count} tries each"
+#: The same as a line under a table that holds no pass rate.
+CASES_SAID: Final = "{cases} cases tried {tries} each."
+#: How big a gap the page's own words can miss on this many cases, first under the table, whose head already counts them:
+#: ``on`` the tests it is known for where that is not all of them, and ``SIZE_VARIES`` where the tests differ. It names
+#: the luck those words are read at, since a launch's estimate of the same run states a figure at another.
+MISSED_GAP: Final = (
+    "With this many cases, a real gap in pass rate{on} smaller than about {points} points{varies} may not show here as "
+    f"likely or clear ({likely_luck()})."
+)
+#: The same of the test that decides, in Method: it asks for more than the page's words do.
+STRICT_REACH: Final = (
+    "The stricter test, the one behind “proven”, would usually call a gap in pass rate{on} only from about {points} points "
+    "up{varies} on this many cases."
+)
+MISSED_ON: Final = " on {places}"
+SIZE_VARIES: Final = " (depending on the test)"
+TRIED_ONCE: Final = "once"
+TRIED_TIMES: Final = "{count} times"
+#: The same where a case or two was tried fewer times.
+TRIED_UP_TO: Final = "up to {count} times"
+
+#: Under the table: what its drawn line is, by the colour of the one arm it compares; how far one version run twice read
+#: apart; and the aspects a measure was not read on, or luck was withheld on.
+RANGE_SAID: Final = "The {colour} line is where the true change likely lies; the upright line is no change."
+LINE_COLOURS: Final[dict[str, str]] = {
+    "--s1": "blue",
+    "--s2": "magenta",
+    "--s3": "teal",
+    "--s4": "indigo",
+    "--s5": "violet",
+}
+ANY_COLOUR: Final = "coloured"
+SCALE_SAID: Final = "{version} run twice differed by {amounts}{on}."
 SCALE_ON: Final = " on {measure}"
-ONE_VERSION: Final = "one version"
+ONE_VERSION: Final = "One version"
 LUCK_WITHHELD_ON: Final = "Luck is not measured on {places}: the two ran different numbers of repeats."
 NOT_READ_ON: Final = "{measure} was not read on {places}."
 
-#: Under the table of a campaign with no control, where nothing corrects for how many versions were tried.
-BEST_OF: Final = "{others} versions were compared with {base}, so the best is partly the luckiest."
+#: Under the table of a campaign with no control, where nothing corrects for how many versions a best is picked from.
+BEST_OF: Final = "The best of several versions usually looks a little better than it is."
 
 #: Under the table: what the versions it leaves out came to on its first measure, then one of them or a count of them.
 OTHERS_SAID: Final = "{measure} of the others against {base}: {others}."
@@ -188,8 +314,8 @@ ALL_ALIKE: Final = " ({value} on each version compared)"
 ALL_PASSED: Final = " (every version passed {passed} of {usable})"
 
 #: Under the table: the arm and aspect whose figures leave out the one case the two did not both run.
-OVER_SHARED: Final = "On {places} the two are compared over the {cases} cases both ran."
-OVER_SHARED_ARM: Final = "On {places}, {arm} and {base} are compared over the {cases} cases both ran."
+OVER_SHARED: Final = "On {places} the two are compared over the {cases} both ran."
+OVER_SHARED_ARM: Final = "On {places}, {arm} and {base} are compared over the {cases} both ran."
 
 #: What stopped, and what is missing because of it, by its count.
 RUN_ENDED: Final = "{count} {on}run {how}"
@@ -203,6 +329,14 @@ NOTHING_MISSING: Final = "all {planned} planned results were recorded, so nothin
 
 #: Method's entry on the same runs: its term, each run by id, and what to do.
 RUNS_TERM: Final = "Runs that stopped"
+
+#: Method's entry on every figure a month: what it multiplies, and what it is not.
+MONTH_TERM: Final = "Costs a month"
+MONTH_SAID: Final = (
+    "Each is an estimate: this eval's cost {one} times {volume} {noun} a month, the volume the team gave for all its "
+    "traffic together, so it is never added up over the tests. This eval's cost can count calls production does not "
+    "make, or leave out some it does."
+)
 
 #: What page one's table is read with and had no line for.
 TABLE_TERM: Final = "Page one's table"
@@ -220,6 +354,10 @@ CONDITION_TEMPLATE: Final = ", which matters if {condition}"
 #: What joins the conditions of caveats of one cause that differ.
 CONDITIONS_JOIN: Final = ", or if "
 
+#: What a stored caveat says in place of a condition, after its sentence, as a sentence of its own.
+REMARK_SAID: Final = " {remark}."
+REMARKS_JOIN: Final = ". "
+
 #: The fold's summary, over the caveats page one does not say in full: how many, and "more", never "smaller", where one
 #: of them could reverse the call.
 SMALLER_CAVEATS: Final[dict[bool, dict[str, str]]] = {
@@ -227,10 +365,82 @@ SMALLER_CAVEATS: Final[dict[bool, dict[str, str]]] = {
     True: {"one": "1 more caveat", "many": "{count} more caveats"},
 }
 
-#: How sure the call is, as page one's own line, where no luck figure in its table says how sure each gap is.
+#: The strip under the headline: each part's title. With no control nothing is switched to, and where nothing is
+#: recommended either, what to do is what a rerun should settle.
+STRIP_TITLES: Final[dict[str, str]] = {
+    "do": "What to do",
+    "rerun": "What a rerun should settle",
+    "sure": "How sure",
+    "cost": "What switching costs",
+    "cost_choice": "What the choice costs",
+    "change": "What would change this",
+}
+
+#: What to do, in code's words, where the document writes no recommendation of its own: by what it recommends.
+DO_KEEP: Final = "Nothing changes: keep {control}."
+DO_SWITCH: Final = "Switch from {control} to {arms}."
+DO_EITHER: Final = "Keep {control} or switch to {arms}: the report recommends each."
+DO_PICK: Final = "Pick {arms}."
+DO_NOTHING: Final = "Nothing changes yet: the report recommends no version."
+
+#: What would change the call, from the condition the document gives its weightiest caveat.
+CHANGE_IF: Final = "If {condition}."
+
+#: How sure, counted from the table's bands. A measure's strength, then how its tests fell.
+SURE_COST: Final = "Cost"
+SURE_QUALITY: Final = "Quality"
+SURE_HEAD: Final[dict[str, str]] = {
+    "some": "partly {clear}",
+    "within": "within the margin",
+    "open": UNDECIDED,
+    "few": "too few cases to tell",
+    "none": "no luck figure",
+}
+SURE_ALL: Final = "in all {count} tests"
+SURE_BOTH: Final = "in both tests"
+SURE_ON: Final = "on {count} of {tests} tests"
+SURE_ON_SHORT: Final = "on {count} of {tests}"
+SURE_ON_MORE: Final = "on {count}"
+#: How a test fell that no band speaks for.
+SURE_FELL: Final[dict[str, str]] = {
+    "within": "within the margin",
+    "few": "too few cases to tell",
+    "none": "no luck figure",
+}
+#: With no control: page one's one statement of what that leaves open, so no verdict in the table hedges for it.
+SURE_LEADS: Final = "No version was named the control before the run, so a rerun has to confirm any difference."
+
+#: What switching costs: the gap over the tests, a range and never a sum, per what the table's cost is per; then a month
+#: of it, where a volume is set, saying what it multiplies.
+COST_GAP: Final[dict[str, str]] = {
+    "more": "{amount} more",
+    "less": "{amount} less",
+    "mixed": "{low} less to {high} more",
+    "none": "Nothing more",
+}
+COST_AGAINST: Final = " than {arm}"
+#: The same under several arms' lines, which share it.
+COST_EACH: Final = "each against {arm},"
+COST_ACROSS: Final = ", depending on the test"
+#: Which tests a saving or an extra cost is not shown on, beside it: the one a campaign has, the one or two by name, how
+#: many of several, or every one.
+COST_UNCLEAR: Final[dict[str, str]] = {
+    "one": " (not clear)",
+    "named": " (not clear on {places})",
+    "some": " (not clear on {count} of {tests} tests)",
+    "all": " (not clear on any test)",
+}
+COST_ABOUT: Final = "about {gap}"
+COST_MONTH: Final = "{gap} a month: this eval's cost {one} times the team's estimate of {volume} {noun} a month."
+#: The same where several arms are compared: each arm's on its own line, then what every one multiplies.
+COST_MONTH_OF: Final = ", or {gap} a month"
+COST_MONTHS: Final = "A month is this eval's cost {one} times the team's estimate of {volume} {noun} a month."
+COST_NO_VOLUME: Final = "Per month: not known, no {one} volume is set."
+
+#: How sure the call is, by its form, where no luck figure in the table says how sure each gap is.
 SURE_SAID: Final[dict[str, str]] = {
-    "high": "How sure: high, with no caveat open.",
-    "high_if_immaterial": "How sure: high, unless a caveat turns out to matter.",
+    "high": "High, with no caveat open.",
+    "high_if_immaterial": "High, unless a caveat turns out to matter.",
     "low": "Low confidence: the evidence is thin.",
 }
 
@@ -248,7 +458,7 @@ CONFIDENCE_SAID: Final[dict[str, str]] = {
 #: and ``{s}`` their verb's ending. A kind not listed here is labelled by its kind in words.
 CAVEAT_LABELS: Final[dict[str, str]] = {
     "aa_check": "One version run twice did not come out even",
-    "judge_uncalibrated": "No person has checked the judge's scoring yet",
+    "judge_uncalibrated": "We have no record of a person checking the judge's scoring",
     "confound": "{name} also differed between the arms",
     "apparatus": "{name} may have differed between the arms",
     "short_run": "a run{arms} lost part of its measurements",
@@ -256,9 +466,10 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
     "latency": "Latency is not compared",
     "unreported": "Recorded but not reported: {name}",
     "judge_unstated": "Nothing says which judge scored some of these figures",
-    "judge_partly_uncalibrated": "No person has checked some of the judges' scoring yet",
+    "judge_partly_uncalibrated": "We have no record of a person checking some of the judges' scoring",
     "no_control": "No arm is the control",
     "nothing_declared": "Nothing declares what is good enough",
+    "pass_check_unread": "On {name}, a check a pass is made of was read less often for {arms}",
     "point_estimate": "{arms} clear{s} the line for “{name}”, but nothing measured how firmly",
     "borderline": "{arms} clear{s} the line for “{name}” by less than this run can measure",
     "best_of_n": "The pick is the best of several candidates",
@@ -266,12 +477,24 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
     "claims_pending": "Some {name} claim readings are not yet known",
     "claims_unread": "The host's {name} claim reader could not read some cells",
     "claims_silent": "The candidate said nothing on some cells for {name}",
+    "claims_unchecked": "Nothing checked whether some {name} claims are true",
+    "claims_dropped": "Some {name} claims were dropped before they were checked",
     "claims_web_skipped": "Some {name} claims went unchecked",
     "claims_web_unstored": "Some {name} claims had no stored web check to re-grade from",
     "claims_web_lost": "Some {name} web checks failed",
     "claims_web_replayed": "Some {name} web checks read a recording",
     "claims_maps_dropped": "Some {name} cells were stored without their text maps, which did not fit",
 }
+
+#: What the engine saw differ while the arms ran, which no declared setting names, as a reader would say it: by its
+#: confound's dimension.
+OBSERVED_NAMES: Final[dict[str, str]] = {
+    "observed:reasoning_ratio": "the share of output spent reasoning",
+    "served_model:candidate": "the model that answered",
+}
+
+#: Why something else that differed matters, after its sentence, where the document says when it does.
+DIFFERED_WHY: Final = ", so part of any difference may come from that"
 
 #: Several runs that fell short, as one sentence.
 SHORT_RUNS: Final = "{count} runs{arms} lost part of their measurements"
@@ -289,6 +512,7 @@ LATE_CHOICES: Final[dict[str, str]] = {
     "aspect": "which aspects to test",
     "control": "what to compare against",
     "primary_reading": "what counts as winning",
+    "pass_rule": "what counts as a pass",
     "margin": "how much worse is still acceptable",
     "floor": "how low a result may go",
     "bar": "the level to reach",
@@ -314,6 +538,7 @@ CODE_CONDITIONS: Final[dict[str, str]] = {
     "unsettled": "the true change is past the margin",
     "no_control": "one arm is said to beat another",
     "nothing_declared": "there is a line none of these results was held to",
+    "pass_check_unread": "the trials left out for it would have come out unlike those counted",
     "point_estimate": "the true figure is on the other side of the line",
     "borderline": "the true figure is on the other side of the line",
     "best_of_n": "the pick leads by little",

@@ -66,6 +66,7 @@ from threetears.evals.kernel.report_snapshot import report_snapshot_id
 from threetears.evals.kernel.numbers import spell_dollars
 from threetears.evals.providers import Catalogue, Model, ProviderError
 from threetears.evals.providers.model import DEFAULT_MAX_TOKENS
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.run.judge import JUDGE_CALL_ATTEMPTS
 from threetears.evals.quick.files import RunResult, Runnable, runnable
 from threetears.evals.harness.writer_cases import writer_case_freeze
@@ -480,7 +481,7 @@ async def test_a_judge_whose_calls_at_their_floor_could_pass_a_part_is_refused_b
     if what == "pass":
         # Every amount the refusal weighs is money's one form, the smallest cap it names included: the pass's part of
         # $8 at a hundredth reads to two figures, never cut to the cent.
-        assert "the pass's $0.080 part of max_cost_usd $8.00" in str(refused.value)
+        assert "the pass's $0.08 part of max_cost_usd $8.00" in str(refused.value)
     storage = EvalStorage(SqliteDocumentStore(tmp_path / "evals.sqlite"))
     assert await asyncio.to_thread(storage.query_eval_runs, SCOPE) == [], "no arm was launched"
     assert_no_connects(offline)
@@ -766,7 +767,7 @@ async def test_a_judge_recorded_over_stored_pages_replays_in_a_fresh_store_with_
 ) -> None:
     arms = _kairo_arms(tmp_path)
     recording = tmp_path / "recordings" / "judge.jsonl"
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     recorder = Model(
         JUDGE,

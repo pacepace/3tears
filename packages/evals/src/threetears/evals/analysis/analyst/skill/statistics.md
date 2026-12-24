@@ -10,14 +10,14 @@ A comparison with the control (or, in a campaign with none, with its reference a
 |---|---|---|
 | under 1% | clear | The difference, flatly. |
 | 1% to 10% | likely | The direction, as likely: "likely worse on arrival". |
-| over 10% | could be chance | At most "maybe better"; from about half the time up, "no sign of a difference". |
+| over 10% | could be chance | "No clear difference", naming no direction. |
 
 - **Say what the evidence leans toward, and how strongly.** Hiding a likely difference misleads as much as promoting one that could be chance. A "likely" is never dropped and never written as a fact; no call rests on a "could be chance".
-- **High luck is never "the same".** No sign of a difference is not a sign there is none. "The same", "level", "tied", "as good as", "matches" and "no worse" need a reading or contrast that says *equivalent*; without one, write "no sign of a difference".
+- **High luck is never "the same".** "No clear difference" says this run can't show one, not that there is none. "The same", "level", "tied", "as good as", "matches" and "no worse" need a reading or contrast that says *equivalent*; without one, write "no clear difference".
 - **Among many comparisons a few look unlikely by luck alone,** so a tag stands by itself only on what the question is decided on. Any other difference is a **finding** when its luck times the number of comparisons read on that arm (`contrasts_list`'s total under `arm_filter`) stays under 10%, as a luck that prints "under 0.1%" does with up to a hundred comparisons; or when the same measure is likely or clear, in the same direction, on every aspect it was read on, three or more. Otherwise it is a **lead**: kept off page one and said as one ("worth a rerun"), or left in `omitted` for that reason. A finding that spans several comparisons is as strong as the weakest of them.
 - **The luck figure is not the engine's verdict.** Gates, floors, margins and early stopping keep the strict test: the interval corrected for every comparison in its family, which the appendix prints. A line is cleared, missed or unsettled on that interval alone, whatever the luck.
 - **The control against itself.** Where it ran twice, page one prints how far its two runs differed. A candidate's gap about that size is said that way where it bears on the call.
-- **No control.** Nothing was tested, so every comparison is a lead, the pass rate's too. Page one may hold them, and may say so once. Read each version against the one arm: the best of several is partly the luckiest, so that a version came out on top is never the finding. Say what a rerun would settle.
+- **No control.** Nothing was tested, so every comparison is a lead, the pass rate's too. Page one may hold them, and code says there, once, that a rerun has to confirm them. Read each version against the one arm: the best of several is partly the luckiest, so that a version came out on top is never the finding. Say what a rerun would settle.
 - **Under eight cases** no comparison can come out clear, and the page says so in place of a verdict. Seeing nothing there is no evidence either way: never write it as "no difference".
 - **No luck figure** (unpaired arms, two candidates compared with each other): the interval is the evidence. One that excludes zero is stated flatly; one that reaches zero is stated once, as its range ("anywhere from 3 points lower to 8 higher"), with no tag.
 
@@ -35,7 +35,7 @@ A comparison with the control (or, in a campaign with none, with its reference a
 
 - **Say which way it would move the claim** where the figures show it, in a clause; a direction that favours the call is part of why the call holds.
 - **Don't call a finding immune** to a caveat attached to its own evidence. A setting that differed between arms changes what cost and latency measure too.
-- **State the deciding measure's coverage** where trials are missing: `cost.unreported.<arm>.missing` counts the trials with no cost, `free` is the least the arm's cost could be had each cost nothing, `at_p95` a what-if at its own 95th percentile. If the order holds either way, one clause in Method says so; if it doesn't, the measure does not settle the call.
+- **State the deciding measure's coverage** where trials are missing: `cost.unreported.<arm>.missing` counts the trials whose cost is not counted. Say that, never that they "reported no cost": a trial's cost is withheld when part of its work was seeded or replayed and never paid for (a substituted delivery), as well as when none was reported. `free` is the least the arm's cost could be had each cost nothing, `at_p95` a what-if at its own 95th percentile. If the order holds either way, one clause in Method says so; if it doesn't, the measure does not settle the call.
 
 ## Margins and flip margins
 
@@ -53,7 +53,9 @@ A point estimate on the right side of a gate whose interval crosses the line is 
 - **The interval crosses the line:** more cases can settle it. `settle_cases` sizes the run and says how often a run of today's size reads the other way. Its sizes against a line are one-sided; say whether a size counts cases or trials.
 - **The interval is clear of the line on the wrong side:** more cases won't help. The candidate has to change.
 
-**Size a run to settle, not to toss a coin.** The plain size (`cases_needed`) settles the question half the time if today's estimate is the truth; the `_80` size four times in five. A next step uses the `_80` size, or says its run comes out decided about one time in two.
+**Size a run to settle, not to toss a coin.** The plain size (`cases_needed`) settles the question half the time if today's estimate is the truth; the `_80` size four times in five. A next step uses the `_80` size, or says its run comes out decided about one time in two. A pass-rate size is for the stricter test, the one that will read the rerun, so it is more than a plain test would need.
+
+**Price a run.** A next step that asks for a run states today's cases, the cases it needs and about what it costs (`cases`, `cases_needed_80`, `cost_needed_80` on the same `settle.` row), and says so plainly when the run costs more than its answer is worth.
 
 **Name every thin leg.** When the call, or a combination the page suggests, rests on several borderline readings, Watch names each with how often it reads the wrong way, and a rerun sizes every leg.
 
@@ -85,13 +87,13 @@ Bars warn by default. Where the question makes a bar the condition, read it as a
 
 Depth is how many times each arm ran each case. **pass^k**, the chance that all k repeats pass, compares arms only at their common depth.
 
-What a pass is, each aspect's row in `campaign_overview` states (`pass_rule`, `checks`, `guardrails`, `no_criterion`), and `aspects.<aspect>.description` says in a sentence. Cite it in `method`; never describe the rule from memory.
+What a pass is, each aspect's row in `campaign_overview` states (`pass_rule`, `checks`, `outside`, `guardrails`, `no_criterion`). Read it to know what a rate counts. A check in `outside` was graded and fails no trial, because the campaign said what a pass is made of: read it as a result of its own, never as why a trial failed. Code prints it for every aspect at the head of Method, so write no `method` term for it. A claim that turns on one part of the rule names that part, as the row states it and never from memory.
 
 ## Judges and calibration
 
 A judged figure is only as good as the judge. Read each judged dimension's `judge` figures in the overview (`judged.<dimension>.tier`, `.calibration`, `.calibration_ratings`, `.agreement`).
 
-- An **uncalibrated** judge is a caveat on every judged finding: no person has checked its scoring. It bears on the call only where the deciding finding is judged.
+- An **uncalibrated** judge is a caveat on every judged finding: we have no record of a person checking its scoring. It bears on the call only where the deciding finding is judged.
 - **Relative** comparisons on one judge are sturdier than **absolute** claims: "lower than the control on the same cases" survives a biased judge better than "holds character 85% of the time".
 - Where labels come from humans, human agreement is the ceiling: errors where annotators also disagree are partly label noise.
 - No tool sizes the human ratings that would calibrate a judge: log a `capability_gap` and say it in words.

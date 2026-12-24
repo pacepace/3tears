@@ -11,7 +11,7 @@ from threetears.interfaces.media.facets import (
     LOCATOR_KIND_DIRECT_FILE,
     MediaFacets,
 )
-from threetears.interfaces.media.keys import build_object_key
+from threetears.interfaces.media.keys import PENDING_UPLOADS_CATEGORY, build_object_key, object_key_category
 from threetears.interfaces.media.protocols import (
     EXTRACTION_STATUS_COMPLETE,
     EXTRACTION_STATUS_FAILED,
@@ -24,6 +24,7 @@ from threetears.interfaces.media.protocols import (
     GENERATION_SIZE,
     GENERATION_SOURCE_USED,
     OBJECT_HANDLE_METADATA_KEY,
+    ClosableObjectStore,
     GeneratedImage,
     ImageGenerationBackend,
     MediaInfo,
@@ -32,6 +33,8 @@ from threetears.interfaces.media.protocols import (
     ObjectHandle,
     ObjectListing,
     ObjectStore,
+    PresignedUpload,
+    PresignedUploadStore,
     TextProvider,
     TranscriptionProvider,
     ReferenceVisionProvider,
@@ -52,6 +55,7 @@ __all__ = [
     "LOCATOR_KIND_CONTAINING_PAGE",
     "LOCATOR_KIND_DIRECT_FILE",
     "OBJECT_HANDLE_METADATA_KEY",
+    "ClosableObjectStore",
     "GeneratedImage",
     "ImageGenerationBackend",
     "MediaFacets",
@@ -61,9 +65,13 @@ __all__ = [
     "ObjectHandle",
     "ObjectListing",
     "ObjectStore",
+    "PENDING_UPLOADS_CATEGORY",
+    "PresignedUpload",
+    "PresignedUploadStore",
     "TextProvider",
     "TranscriptionProvider",
     "ReferenceVisionProvider",
     "VisionProvider",
     "build_object_key",
+    "object_key_category",
 ]

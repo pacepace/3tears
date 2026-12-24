@@ -2853,6 +2853,59 @@ def test_a_keyset_pager_whose_pins_and_order_hold_no_primary_key_is_named(tmp_pa
     assert ordered == {"tied_page", "tied_set", "tied_drain", "tied_fill", "tied_platform_names"}, found
 
 
+_STAMPED_PARTIAL_KEY = """
+    from threetears.core.collections.schema_backed import TableSchema
+    from threetears.core.ddl.row_epoch import ROW_STAMPED
+    from threetears.core.keyed import Sort, keyset_page
+    from sqlalchemy import Column, Index, MetaData, Table, Text, Uuid, text
+
+    GROUPS = TableSchema(name="groups", primary_key="group_id", columns=[], row_epoch=ROW_STAMPED)
+    GROUPS_DDL = (
+        "CREATE UNIQUE INDEX uq_groups_customer_name ON groups (customer_id, name) "
+        "WHERE customer_id IS NOT NULL AND NOT gone;"
+    )
+    NOTES_DDL = (
+        "CREATE TABLE notes (note_id UUID PRIMARY KEY, owner_id UUID, title TEXT, gone BOOLEAN);"
+        "CREATE UNIQUE INDEX uq_notes_owner_title ON notes (owner_id, title) WHERE owner_id IS NOT NULL AND NOT gone;"
+    )
+
+    async def stamped_by_name(c, customer_id, cols, cursor):
+        return await keyset_page(
+            c, "groups", columns=cols, by={"customer_id": customer_id}, order=[Sort("name")], limit=5, cursor=cursor
+        )
+
+    TAGS = Table(
+        "tags",
+        MetaData(),
+        Column("tag_id", Uuid(), primary_key=True),
+        Column("owner_id", Uuid()),
+        Column("label", Text()),
+        Index("uq_tags_owner_label", "owner_id", "label", unique=True, postgresql_where=text("owner_id IS NOT NULL")),
+    )
+
+    async def declared_by_sqlalchemy(c, owner_id, cols, cursor):
+        return await keyset_page(
+            c, "tags", columns=cols, by={"owner_id": owner_id}, order=[Sort("label")], limit=5, cursor=cursor
+        )
+
+    async def unstamped_by_title(c, owner_id, cols, cursor):
+        return await keyset_page(
+            c, "notes", columns=cols, by={"owner_id": owner_id}, order=[Sort("title")], limit=5, cursor=cursor
+        )
+"""
+
+
+def test_a_stamped_tables_partial_key_may_also_say_not_gone(tmp_path: Path) -> None:
+    """Flips if a stamped table's partial unique index whose predicate adds the live guard (``... IS NOT NULL AND NOT
+    gone``, as acl v008 rebuilt ``uq_groups_customer_name``) stops counting as a key of a read pinning its column, or
+    if a table that is not stamped gets the same allowance: only a stamped table's keyed reads add ``NOT gone``. Also
+    flips if a SQLAlchemy ``Index(..., postgresql_where=text(...))``'s predicate goes unread: the partial key it
+    declares is a key all the same."""
+    found = _symbols(_config(tmp_path, {"groups.py": _STAMPED_PARTIAL_KEY}))
+    ordered = {function for function, symbol in found if symbol.startswith("non-unique-order")}
+    assert ordered == {"unstamped_by_title"}, found
+
+
 _CONSTANT_TABLE = """
     from threetears.core.collections.schema_backed import Index, TableSchema
     from threetears.core.keyed import delete_before
@@ -3930,6 +3983,48 @@ def test_an_index_a_read_ranges_or_orders_from_its_first_column_is_declared_rang
         if "index-hashed-range" in f
     ]
     assert bool(found) == (not declared_ddl), found
+
+
+_PRUNED_SQLALCHEMY = """
+    from sqlalchemy import Column, DateTime, Index, MetaData, Table, Text, text
+    from threetears.core.keyed import delete_before
+
+    LINKS = Table(
+        "links",
+        MetaData(),
+        Column("token_id", Text(), primary_key=True),
+        Column("expires_at", DateTime()),
+        Index("links_by_expiry", ITEM, info={"purpose": "src/links.py::prune"}),
+    )
+
+    async def prune(conn, cutoff):
+        await delete_before("links", collection=None, conn=conn, key=["token_id"], column="expires_at", before=cutoff)
+"""
+
+
+@pytest.mark.parametrize(
+    ("item", "hashed"),
+    [('"expires_at"', True), ('text("expires_at ASC")', False), ('text("expires_at DESC NULLS LAST")', False)],
+    ids=["bare", "asc", "desc-nulls-last"],
+)
+def test_a_sqlalchemy_index_item_written_with_its_order_names_its_column_range_sharded(
+    tmp_path: Path, item: str, hashed: bool
+) -> None:
+    """Flips if a SQLAlchemy ``Index`` item written with its order (``text("expires_at ASC")``, as a factory states a
+    migration's range-sharded index) is read as a column named with the order, so the read its purpose names no longer
+    uses it, or is not taken as range-sharded; or if a bare first column stops being held to the declaration."""
+    module = _PRUNED_SQLALCHEMY.replace("ITEM", item)
+    found = [
+        f
+        for f in no_whole_reads_findings(_config(tmp_path, {"links.py": module}))
+        # the fixture names no plan test, which is another rule's concern
+        if "links_by_expiry" in f and "index-no-plan-test" not in f
+    ]
+    if hashed:
+        assert [f for f in found if "index-hashed-range" in f] == found, found
+        assert found, found
+    else:
+        assert not found, found
 
 
 _STEPS = """

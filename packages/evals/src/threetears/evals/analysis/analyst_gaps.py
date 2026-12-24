@@ -49,7 +49,7 @@ from threetears.evals.kernel.analyst_gap import EvalAnalystGap, GapDigest, GapGr
 #: What each kind this build knows records, as the digest's body says it; a kind a newer build added reads as itself.
 _KIND_WORDS: Final[dict[str, str]] = {
     "missing": "a capability the analyst needed and no tool gave",
-    "suspect": "a result that looked wrong to the analyst or the editor",
+    "suspect": "a result that looked wrong to the analyst or the editor, a tool that broke on them, or an id a page printed",
     "unresolved_key": "a figure key that did not resolve on its snapshot, which sent a draft back",
     "editor_score": "a rubric item the editor scored below 2",
 }

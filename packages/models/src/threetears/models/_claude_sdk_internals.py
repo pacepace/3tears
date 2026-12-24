@@ -9,8 +9,8 @@ module's declared surface (``tests/unit/models/test_claude_sdk_internals.py``) -
 an ``AttributeError`` deep inside a checkout, which the pool counts as a moved surface and answers
 by turning pooling off for the process.
 
-**Verified against claude-agent-sdk 0.2.116** (``client.py``, ``_internal/query.py`` and
-``_internal/transport/subprocess_cli.py`` read). ``packages/models/pyproject.toml`` caps the SDK
+**Verified against claude-agent-sdk 0.2.116, 0.2.163 and 0.2.201** (``client.py``, ``_internal/query.py``,
+``_internal/sdk_mcp_bridge.py`` and ``_internal/transport/subprocess_cli.py`` read). ``packages/models/pyproject.toml`` caps the SDK
 below the first release not verified here (``<0.3``). Moving the cap: read the same three files in
 the new release, check every entry of :data:`PRIVATE_SURFACE` against them, run the models suite
 on it, and add the version to this paragraph.
@@ -230,7 +230,7 @@ class _AnyioSpawningWithoutFork:
 def spawn_clis_without_fork() -> None:
     """make every CLI the SDK starts in this process start without forking it. Idempotent.
 
-    The SDK's transport starts the CLI (and its ``claude -v`` probe) with ``anyio.open_process``,
+    The SDK's transport starts the CLI (and, before 0.2.201, its ``claude -v`` probe) with ``anyio.open_process``,
     which under uvloop forks the whole worker while holding the interpreter lock. This points the
     transport module's ``anyio`` at one whose ``open_process`` is
     :func:`~threetears.models._claude_cli_spawn.open_process_without_fork`.

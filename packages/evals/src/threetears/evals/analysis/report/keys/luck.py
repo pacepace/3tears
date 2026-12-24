@@ -15,23 +15,30 @@ an arm is within its margin, and, where no luck figure is held, which way it dec
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
+from typing import Any
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, AnalysisContextBundle, FamilyComparison
 from threetears.evals.analysis.comparison_luck import comparison_luck, luck_read
-from threetears.evals.analysis.report.keys.multiples import cost_multiple
+from threetears.evals.analysis.costs import cost_source
 from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
 from threetears.evals.analysis.report.luck_words import (
+    HALF_THE_TIME,
+    LUCK_NOT_READ,
+    UNDECIDED,
     UNDECIDED_NO_LUCK,
     WITHIN_MARGIN,
     luck_band,
+    luck_beside,
     luck_clause,
+    luck_said,
     luck_verdict,
     too_few_cases,
 )
-from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput
+from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput, UnknownTrials
 from threetears.evals.analysis.report_margins import aspect_board, higher_is_better, lead_aspect, on_aspect
+from threetears.evals.analysis.style import unknown_passes_said
 
 __all__ = [
     "ChangeLuck",
@@ -42,6 +49,8 @@ __all__ = [
     "contrast_levels",
     "contrast_luck",
     "contrast_said",
+    "cost_contrast",
+    "cost_multiple",
     "gap_contrast",
     "pass_rate_change",
     "printed_change",
@@ -66,6 +75,10 @@ class ChangeLuck:
     :ivar range: How big the change could be by the same reading, low then high, from the first arm's side, in the
         contrast's units (a reading's in points); None where the contrast holds none.
     :ivar cases: The paired cases it was read over, where the contrast counts them.
+    :ivar unknown: The trials that were not read on it, counted from the first arm's side: the luck and the
+        range hold with every one of them at either end of the scale. Where they could turn the change round
+        (:attr:`opposed`), ``luck`` is 1 and is said as no figure.
+    :ivar whole_pass: Whether the change is the pass rate's, whose trials are read on some checks and not on others.
     """
 
     luck: float
@@ -76,11 +89,68 @@ class ChangeLuck:
     range: tuple[float, float] | None = None
     multiple: float | None = None
     cases: int | None = None
+    unknown: UnknownTrials | None = None
+    whole_pass: bool = False
+
+    @property
+    def opposed(self) -> bool:
+        """Whether the trials not read on it could turn the change round, so there is no luck to say."""
+        return self.unknown is not None and self.unknown.opposed
+
+    @property
+    def figure(self) -> str:
+        """How often luck alone would do this, as a cell prints it (:func:`~threetears.evals.analysis.report.luck_words.
+        luck_said`), or that it was not read."""
+        return LUCK_NOT_READ if self.opposed else luck_said(self.luck)
+
+    def beside(self, said: str) -> str:
+        """A verdict with its figure after it (:func:`~threetears.evals.analysis.report.luck_words.luck_beside`); alone
+        where there is none."""
+        return said if self.opposed else luck_beside(said, self.luck)
 
     @property
     def too_few(self) -> bool:
         """Whether its cases are too few for a gap luck could easily give to say anything, one way or the other."""
         return self.cases is not None and luck_band(self.luck) == "chance" and too_few_cases(self.cases)
+
+    @property
+    def undecided(self) -> bool:
+        """Whether the trials not read on it keep it open: they could turn it round (:attr:`opposed`), or they take away
+        what the others lean toward, luck doing as much at least half the time with them counted. Never said as no clear
+        difference, which would put it down to the cases: they are the reason given. Short of that the change reads by
+        its figure, with them beside it (:meth:`unknown_said`)."""
+        return self.unknown is not None and self.luck >= HALF_THE_TIME and self._changed
+
+    @property
+    def _changed(self) -> bool:
+        """Whether the trials not read on it change what the change comes to: its band, or whether it leans either way.
+        Where they could turn it round they do, however level the others read."""
+        if self.opposed:
+            return True
+        if self.unknown is None or self.unknown.luck_without is None:
+            return False
+        without = float(self.unknown.luck_without)
+        leaned, leans = without < HALF_THE_TIME, self.luck < HALF_THE_TIME
+        return luck_band(without) != luck_band(self.luck) or leaned != leans
+
+    def unknown_said(self, arm: str, control: str) -> str | None:
+        """Why the change is said no more strongly, where trials not read on it are the reason
+        (:func:`~threetears.evals.analysis.style.unknown_passes_said`).
+
+        :param arm: The first arm, as the reader knows it.
+        :param control: The second.
+        :return: The sentence, with no closing stop; None where they change no word.
+        """
+        if self.unknown is None or not self._changed:
+            return None
+        held = self.unknown
+        return unknown_passes_said(
+            control,
+            arm,
+            unknown=(held.control, held.arm),
+            ran=(held.control_ran, held.arm_ran),
+            whole_pass=self.whole_pass,
+        )
 
     @property
     def said(self) -> str:
@@ -95,6 +165,8 @@ class ChangeLuck:
         :param arm: The arm, as the reader knows it; empty where the row or the sentence names it.
         :return: The words.
         """
+        if self.undecided:
+            return UNDECIDED
         words = luck_verdict(
             self.luck,
             arm,
@@ -106,14 +178,18 @@ class ChangeLuck:
         )
         return f"{words}, {WITHIN_MARGIN}" if self.within else words
 
-    def clause(self, arm: str, control: str) -> str:
+    def clause(self, arm: str, control: str, *, why: bool = True) -> str:
         """What the change comes to, said of its two arms with the figure after it
         (:func:`~threetears.evals.analysis.report.luck_words.luck_clause`).
 
         :param arm: The first arm, as the reader knows it.
         :param control: The second.
+        :param why: Whether to say which trials keep an undecided change open; False where the sentence does so itself.
         :return: The clause, with no closing stop.
         """
+        if self.undecided:
+            said = f"{UNDECIDED} between {arm} and {control}"
+            return f"{said} ({self.unknown_said(arm, control)})" if why else said
         return luck_clause(
             self.luck,
             arm,
@@ -123,6 +199,7 @@ class ChangeLuck:
             spend=self.spend,
             multiple=self.multiple,
             cases=None if self.within else self.cases,
+            figure=not self.opposed,
         )
 
 
@@ -148,7 +225,8 @@ def contrast_luck(report_input: ReportInput, contrast: Contrast) -> ChangeLuck |
 
 def _read(report_input: ReportInput, contrast: Contrast, change: float) -> ChangeLuck | None:
     """A change's luck off the contrast that holds it; None where the contrast holds none."""
-    if contrast.luck is None:
+    unknown = contrast.unknown_passes
+    if (luck := _luck_held(contrast.luck, unknown)) is None:
         return None
     higher = higher_is_better(report_input, contrast.measure, kind=contrast.kind)
     ends = contrast.luck_range
@@ -156,14 +234,11 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
     turned = change * float(contrast.delta or 0.0) < 0
     if ends is not None and turned:
         ends = (-float(ends[1]), -float(ends[0]))
-    multiple, levels = cost_multiple(report_input, contrast), contrast_levels(report_input, contrast)
-    if multiple is not None and levels is not None and min(levels) > 0:
-        # Where the page prints the change over the shared cases, its size is said over the same ones.
-        multiple = levels[1] / levels[0]
+    multiple = cost_multiple(report_input, contrast)
     if multiple is not None and turned:
         multiple = 1.0 / multiple
     return ChangeLuck(
-        luck=float(contrast.luck),
+        luck=luck,
         better=None if higher is None else (change > 0) == higher,
         up=change > 0,
         within=contrast.verdict == "equivalent",
@@ -171,7 +246,17 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
         multiple=multiple,
         range=None if ends is None else (float(ends[0]), float(ends[1])),
         cases=contrast.baseline_n_cases if contrast.baseline_n_cases is not None else contrast.n_cases,
+        unknown=unknown.turned() if turned and unknown is not None else unknown,
+        whole_pass=contrast.kind == "trial",
     )
+
+
+def _luck_held(luck: float | None, unknown: UnknownTrials | None) -> float | None:
+    """The luck a change's words are chosen by: its own, and 1 where the trials not read on it could turn it round, so no
+    way it runs is said; None where there is none."""
+    if unknown is not None and unknown.opposed:
+        return 1.0
+    return None if luck is None else float(luck)
 
 
 def comparison_withheld(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> bool:
@@ -195,13 +280,15 @@ def comparison_change(bundle: AnalysisContextBundle, comparison: FamilyCompariso
     :return: The luck; None where the comparison holds no value case by case, or the figure is withheld.
     """
     held = comparison_luck(bundle, comparison)
-    if held.get("luck") is None or comparison.delta is None:
+    unknown = _unknown(held)
+    luck = _luck_held(held.get("luck"), unknown)
+    if luck is None or comparison.delta is None:
         return None
     described = bundle.measure_catalog.get(comparison.name) if comparison.reading == "measure" else None
     spend = described is not None and described.unit in _DOLLARS and not comparison.higher_is_better
     base, own = _cost_levels(bundle, comparison) if spend else (None, None)
     return ChangeLuck(
-        luck=float(held["luck"]),
+        luck=luck,
         better=(comparison.delta > 0) == comparison.higher_is_better,
         up=comparison.delta > 0,
         within=comparison.verdict == "equivalent",
@@ -209,7 +296,15 @@ def comparison_change(bundle: AnalysisContextBundle, comparison: FamilyCompariso
         multiple=own / base if spend and base is not None and own is not None and base > 0 and own > 0 else None,
         range=held["luck_range"],
         cases=held["baseline_n_cases"],
+        unknown=unknown,
+        whole_pass=comparison.reading == "trial",
     )
+
+
+def _unknown(held: Mapping[str, Any]) -> UnknownTrials | None:
+    """The unread trials that a luck read off a bundle allows for."""
+    found = held.get("unknown_passes")
+    return None if found is None else UnknownTrials.model_validate(found)
 
 
 def _cost_levels(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> tuple[float | None, float | None]:
@@ -248,17 +343,20 @@ def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> C
     if len(held) != 1 or held[0].test != "paired":
         return None
     values = held[0].case_values
-    read = luck_read(values, held[0].case_observations or held[0].case_trials)
-    if read.get("luck") is None:
+    read = luck_read(values, held[0].case_observations or held[0].case_trials, held[0].unknown_passes)
+    unknown = _unknown(read)
+    if (luck := _luck_held(read.get("luck"), unknown)) is None:
         return None
     up = math.fsum(values[1]) > math.fsum(values[0])
     ends = read["luck_range"]
     return ChangeLuck(
-        luck=float(read["luck"]),
+        luck=luck,
         better=up,
         up=up,
         range=None if ends is None else (ends[0] * 100.0, ends[1] * 100.0),
         cases=read["baseline_n_cases"],
+        unknown=unknown,
+        whole_pass=True,
     )
 
 
@@ -345,11 +443,52 @@ def contrast_levels(report_input: ReportInput, contrast: Contrast) -> tuple[floa
     return float(contrast.baseline), float(contrast.baseline) + float(contrast.delta)
 
 
+def cost_multiple(report_input: ReportInput, contrast: Contrast) -> float | None:
+    """A contrast's arm's cost as a multiple of the control's, on its measure and aspect: the one owner of a cost's
+    multiple, so a headline, a chart and a table say one gap in one size.
+
+    It is the ratio of the two levels the page prints beside the contrast: the arms' own means, or, where those cover
+    different cases, the two over the cases both ran (:func:`contrast_levels`). Read only for money spent: a ratio of
+    two rates or two scores says nothing a reader can use.
+
+    :param report_input: The report input.
+    :param contrast: One of its contrasts, corrected or exploratory.
+    :return: The multiple; None where the measure is not money spent, or either level is not held or not above zero.
+    """
+    if not _is_spend(report_input, contrast.measure, higher_is_better(report_input, contrast.measure)):
+        return None
+    levels = contrast_levels(report_input, contrast)
+    if levels is None:
+        control = read_against(report_input, contrast)
+        own = [_own_figure(report_input, contrast, arm) for arm in (control, contrast.arm) if arm is not None]
+        if len(own) != 2 or own[0] is None or own[1] is None:
+            return None
+        levels = own[0][0], own[1][0]
+    base, spent = levels
+    return spent / base if base > 0 and spent > 0 else None
+
+
+def cost_contrast(report_input: ReportInput, first: str, second: str, *, aspect: str | None = None) -> Contrast | None:
+    """The contrast of two arms on the measure the page reads its cost from (:func:`arms_contrast`), which says over
+    which cases their costs compare.
+
+    :param report_input: The report input.
+    :param first: One arm.
+    :param second: The other.
+    :param aspect: The aspect, by id; None for the lead one.
+    :return: The contrast; None where the input holds none, or the page's cost is read off no measure.
+    """
+    return arms_contrast(report_input, first, second, cost_source(report_input)[0], aspect=aspect)
+
+
 def printed_change(report_input: ReportInput, contrast: Contrast) -> float | None:
     """The change a surface prints for a contrast: the difference of the two levels the page prints for its arms, so a
     reader who subtracts one from the other gets it. That is the contrast's own delta, over the cases both arms ran,
-    wherever those levels are printed (:func:`contrast_levels`), and wherever the input holds no other; else the
-    difference of the arms' own figures, which can part from the delta by a few trials that returned nothing.
+    wherever those levels are printed (:func:`contrast_levels`), and wherever the input holds no figure of an arm's own;
+    else the difference of the arms' own figures, which can part from the delta by a few trials that returned nothing.
+    So it is too where the contrast states no level of its own (an input frozen before it held one), whichever way the
+    two figures differ: the page prints them alone, so no other gap is one a reader can find. Two equal figures are never
+    printed as no change where the contrast's own delta is one: its luck and its verdict are of that delta.
 
     :param report_input: The report input.
     :param contrast: The contrast.
@@ -358,12 +497,14 @@ def printed_change(report_input: ReportInput, contrast: Contrast) -> float | Non
     if contrast.delta is None:
         return None
     delta, control = float(contrast.delta), read_against(report_input, contrast)
-    if control is None or contrast.baseline is None or contrast_levels(report_input, contrast) is not None:
+    if control is None or contrast_levels(report_input, contrast) is not None:
         return delta
     base, own = (_own_figure(report_input, contrast, arm) for arm in (control, contrast.arm))
-    if base is None or own is None or own[0] == base[0]:
+    if base is None or own is None:
         return delta
     apart = own[0] - base[0]
+    if apart == 0:
+        return delta
     return delta if abs(apart - delta) <= 1e-9 * max(abs(own[0]), abs(base[0])) else apart
 
 
@@ -461,7 +602,7 @@ def contrast_said(report_input: ReportInput, contrast: Contrast) -> str:
 
     :param report_input: The report input.
     :param contrast: One of its contrasts, corrected or exploratory.
-    :return: ``likely worse``, ``no sign of a difference``, ``undecided, no luck figure``; ``improved``, ``regressed``,
+    :return: ``likely worse``, ``no clear difference``, ``undecided, no luck figure``; ``improved``, ``regressed``,
         ``equivalent`` or ``untested`` where it holds no luck.
     """
     luck = contrast_luck(report_input, contrast)

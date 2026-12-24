@@ -8,11 +8,13 @@ function lin(d0,d1,r0,r1){const f=x=>r0+(x-d0)/(d1-d0)*(r1-r0);f.inv=y=>d0+(y-r0
 function logs(d0,d1,r0,r1){const a=Math.log10(d0),b=Math.log10(d1);const f=x=>r0+(Math.log10(x)-a)/(b-a)*(r1-r0);f.d=[d0,d1];return f;}
 function ticks(a,b,n=5){if(n>1){let k=n,t=ticksRaw(a,b,k);while(t.length>n+1&&k>1){k--;t=ticksRaw(a,b,k);}return t;}return ticksRaw(a,b,n);}
 function ticksRaw(a,b,n=5){const step=Math.pow(10,Math.floor(Math.log10((b-a)/n)));const err=(b-a)/n/step;const m=err>=7.5?10:err>=3.5?5:err>=1.5?2:1;const s=m*step;const out=[];for(let v=Math.ceil(a/s)*s;v<=b+1e-9;v+=s)out.push(+v.toFixed(10));return out;}
+// ticks, each label once: one whose label repeats the label before it names no second position, so it is dropped
+function kOnce(vals,f){return vals.filter((v,i)=>!i||f(v)!==f(vals[i-1]));}
 // nice ticks whose labels are all distinct: a format that rounds (an integer count) would otherwise print
 // "1" at 0.5 and at 1, so the step widens until each label names one position
-function kFmtTicks(a,b,n,f){for(let k=n;k>1;k--){const t=ticks(a,b,k),L=t.map(f);if(new Set(L).size===L.length)return t;}return ticks(a,b,2);}
+function kFmtTicks(a,b,n,f){for(let k=n;k>1;k--){const t=ticks(a,b,k),L=t.map(f);if(new Set(L).size===L.length)return t;}return kOnce(ticks(a,b,2),f);}
 // explicit tick values, thinned left to right so no two labels touch at the drawn width
-function kThinTicks(vals,x,f){const out=[];let last=-1e9;for(const v of vals){const half=f(v).length*3.2;if(x(v)-half<last+6)continue;out.push(v);last=x(v)+half;}return out;}
+function kThinTicks(vals,x,f){const out=[];let last=-1e9;for(const v of kOnce(vals,f)){const half=f(v).length*3.2;if(x(v)-half<last+6)continue;out.push(v);last=x(v)+half;}return out;}
 // computed ticks, at most n, fewer until no two neighbours' labels touch at the drawn scale x (kThinTicks's measure):
 // a nice step can land closer than the count asked for implies
 function kFitTicks(a,b,n,f,x){for(let k=Math.max(2,n);k>1;k--){const t=kFmtTicks(a,b,k,f);if(t.every((v,i)=>!i||x(v)-x(t[i-1])>=(f(v).length+f(t[i-1]).length)*3.2+6))return t;}
@@ -20,27 +22,28 @@ function kFitTicks(a,b,n,f,x){for(let k=Math.max(2,n);k>1;k--){const t=kFmtTicks
 const kClamp=(v,a,b)=>Math.max(Math.min(a,b),Math.min(Math.max(a,b),v));
 const fmt={
   pct:(v,d=1)=>v.toFixed(d)+"%",
-  // money by its size: whole dollars from $10, cents from ten cents, three significant figures below; grouped, the
-  // sign before the dollar sign (the package's look.figure_text and summary.dollars_text write it by the same rule)
-  usd:v=>{const a=Math.abs(v),t=a>=10?Math.round(a).toLocaleString("en-US"):a===0?"0":a>=.1?a.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}):a.toFixed(2-Math.floor(Math.log10(a)));return (v<0&&a!==0?"-":"")+"$"+t;},
+  // money by its one rule (numbers.spell_dollars): cents under $100, whole dollars from it, by what an amount reads as
+  // once rounded; one cents would write as nothing reads "under $0.01"; grouped, the sign before the dollar sign
+  usd:v=>{const a=+Math.abs(v).toFixed(9),n=v<0?"-":"",d=a<99.995?2:0;if(+v===0)return "$0";if(a<.005)return n+"under $0.01";
+    return n+"$"+a.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d});},
   s:v=>v.toFixed(v<10?1:0)+"s", ms:v=>Math.round(v)+" ms", x:v=>v.toFixed(1)+"×"
 };
 // named formats for chart data: "name" or "name:digits", with a leading "+" to sign positive values.
-// Without digits a value prints as many decimals as it needs, up to two (usd and ms keep their own rounding).
+// Without digits a value prints as many decimals as it needs, up to two (usd and ms keep their own rounding, usd whatever its digits).
 const kShort=(v,d)=>d==null?String(+(+v).toFixed(2)):(+v).toFixed(d);
 const K_FMTS={
   num:kShort, int:v=>Math.round(v).toLocaleString("en-US"), pct:(v,d)=>kShort(v,d)+"%", pts:(v,d)=>kShort(v,d)+" pts",
-  usd:(v,d)=>d==null?fmt.usd(v):(v<0?"-":"")+"$"+Math.abs(v).toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d}),
-  usdk:v=>Math.abs(v)>=1000?"$"+(v/1000).toFixed(1)+"k":"$"+Math.round(v).toLocaleString("en-US"),
+  usd:fmt.usd,
+  usdk:v=>Math.abs(v)>=1000?"$"+(v/1000).toFixed(1)+"k":fmt.usd(v),
   ms:(v,d)=>(d==null?String(Math.round(v)):v.toFixed(d))+" ms", s:(v,d)=>kShort(v,d)+" s",
   dur:v=>v>=1000?kShort(v/1000)+"s":kShort(v)+"ms", x:(v,d)=>v.toFixed(d==null?1:d)+"×", k:(v,d)=>(v/1000).toFixed(d==null?1:d)+"k"
 };
 // an axis's tick labels in a value format's name without its digits ("pct:3" ticks as "pct"), which places them
 const kTickFmt=spec=>namedFmt(typeof spec==="string"?spec.replace(/:\d$/,""):spec);
-// then the labels of the ticks placed, every one at the decimals the axis's step needs ($0.00, $0.05, $0.10; 0.0%,
+// then the labels of the ticks placed, every one at the decimals the axis's step needs (0.0%,
 // 0.5%, 1.0%; 0%, 50%, 100%), so one axis reads at one precision, never at the decimals a value is stated to; a format
-// whose digits mean something else (int, a count in thousands) keeps its own
-const K_STEP_FMTS=new Set(["num","pct","pts","usd","ms","s","x"]);
+// whose digits mean something else (int, a count in thousands), or that has a rule of its own (usd), keeps its own
+const K_STEP_FMTS=new Set(["num","pct","pts","ms","s","x"]);
 function kTickLabels(spec,ticks){const m=typeof spec==="string"&&/^(\+?)([a-z]+)(?::\d)?$/.exec(spec);if(!m||!K_STEP_FMTS.has(m[2]))return kTickFmt(spec);
   const st=ticks.length<2?1:Math.min(...ticks.slice(1).map((v,i)=>v-ticks[i]));let d=0;while(d<6&&Math.abs(Math.round(st*10**d)-st*10**d)>1e-6*10**d)d++;
   return namedFmt(`${m[1]}${m[2]}:${d}`);}
@@ -232,7 +235,7 @@ function kDotRow(g,x,d0,d1,r,cy,c,shape,hollow,nx,room,strong){
 // with three ticks at least in the range whose labels do not touch at the drawn scale x; 1, 2, 3, 5 and 7 where no set
 // gives three. A log axis is never left with a stretch it does not label, and never takes a linear step's ticks.
 function kLogTicks(a,b,f,x){const at=st=>{const t=[];for(let k=Math.floor(Math.log10(a));k<=Math.ceil(Math.log10(b));k++)for(const s of st){const v=+(s*10**k).toPrecision(12);if(v>=a*(1-1e-9)&&v<=b*(1+1e-9))t.push(v);}return t;};
-  const fits=t=>t.every((v,i)=>!i||x(v)-x(t[i-1])>=(f(v).length+f(t[i-1]).length)*3.2+6);
+  const fits=t=>kOnce(t,f).length===t.length&&t.every((v,i)=>!i||x(v)-x(t[i-1])>=(f(v).length+f(t[i-1]).length)*3.2+6);
   const sets=[[1],[1,3],[1,2,5]].map(at).filter(t=>t.length>=3);
   return sets.find(fits)||kThinTicks(sets.length?sets[0]:at([1,2,3,5,7]),x,f);}
 // an interval level as a chart's head prints it: "95% intervals"; a level glossed in parentheses keeps its gloss last,
@@ -307,9 +310,9 @@ function kOkMix(a,b,share){const A=kOk(a),B=kOk(b),[L,x,y]=A.map((v,i)=>v*share+
 const kLum=c=>{const [r,g,b]=c.map(kLin);return .2126*r+.7152*g+.0722*b;};
 const kContrast=(a,b)=>{const x=kLum(a),y=kLum(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);};
 const kInk=(fill,inks)=>inks.reduce((best,t)=>kContrast(kRGB(t),fill)>kContrast(kRGB(best),fill)?t:best);
-// a tag's letter on its arm's color: on-fill or the surface, whichever reads better there (the surface on the
-// control's ink-gray, which is light in the dark theme)
-const kOnTag=c=>kInk(kRGB(c),["--on-fill","--surface"]);
+// a tag's letter on its arm's color: the surface or on-fill, whichever reads better there; the surface where they tie,
+// as they do in light, since it follows the theme should that change on an open page
+const kOnTag=c=>kInk(kRGB(c),["--surface","--on-fill"]);
 function armChip(a,color){return `<span class="armchip"><span class="tag" style="background:var(${color});color:var(${kOnTag(color)})">${a.tag}</span>${a.short}</span>`;}
 function kArmChip(tag,label,color){const s=H("span",{class:"armchip"});const t=H("span",{class:"tag"}),c=kTok(color,"--ink-2");t.style.background=`var(${c})`;t.style.color=`var(${kOnTag(c)})`;t.textContent=tag;s.append(t,document.createTextNode(label));return s;}
 
@@ -473,7 +476,7 @@ function kScatter(el,w,d,gate){kNeed(d,["x_domain","y_domain","x_fmt","y_fmt"]);
   if(!d.level&&pts.some(p=>p.x_lo!=null||p.x_hi!=null||p.y_lo!=null||p.y_hi!=null))throw new Error(`points carry intervals, so "level" is required`);
   if(gate&&(!d.reference||!d.x_reference))throw new Error(`gate_scatter needs "reference" (y) and "x_reference" (x)`);
   const xf=namedFmt(d.x_fmt),yf=namedFmt(d.y_fmt),narrow=w<560,head=kHead(d);const [x0,x1]=d.x_domain,[y0,y1]=d.y_domain;
-  const yt=d.y_ticks||kFmtTicks(y0,y1,5,yf);const h=d.height||Math.round(Math.min(380,Math.max(300,w*.45)));
+  const yt=d.y_ticks?kOnce(d.y_ticks,yf):kFmtTicks(y0,y1,5,yf);const h=d.height||Math.round(Math.min(380,Math.max(300,w*.45)));
   // a y title takes a line of its own above the plot, top left, so no mark is ever drawn over it
   const m={l:Math.max(30,Math.max(...yt.map(v=>yf(v).length))*6.6+16),r:18,t:(head?22:16)+(d.y_title?16:0),b:40};const s=svgIn(el,w,h);
   const x=d.x_log?logs(x0,x1,m.l,w-m.r):lin(x0,x1,m.l,w-m.r),y=lin(y0,y1,h-m.b,m.t);const obs=[],refs=[];

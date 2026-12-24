@@ -51,6 +51,12 @@ STORED_PART_BYTES: Final[int] = 262_144
 #: declares it; the storage that joins a head to its parts removes it before the document is read.
 MANIFEST_FIELD: Final = "stored_parts"
 
+#: The stored analysis's field keeping what a listing says of it, worked out once from its frozen evidence
+#: (:class:`~threetears.evals.ops.analysis_listed.ListedAnalysis`). No model declares it: the storage that reads an
+#: analysis whole removes it, and one that writes an analysis whole writes none, so it never outlives the evidence it was
+#: worked out from. A stored analysis without it is listed all the same, read whole once.
+LISTED_FIELD: Final = "listed"
+
 #: The hex digits of the content digest a part's id carries.
 _ID_DIGITS: Final = 16
 
@@ -75,6 +81,7 @@ ANALYSIS_HEAD_FIELDS: Final[frozenset[str]] = frozenset(
         "archived",
         "archived_reason",
         "created_at",
+        LISTED_FIELD,
     }
 )
 
@@ -293,6 +300,7 @@ def join_document(head: Mapping[str, Any], parts: Sequence[Mapping[str, Any]]) -
 
 __all__ = [
     "ANALYSIS_HEAD_FIELDS",
+    "LISTED_FIELD",
     "MANIFEST_FIELD",
     "SNAPSHOT_HEAD_FIELDS",
     "EvalAnalysisPart",

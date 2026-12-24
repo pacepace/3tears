@@ -574,19 +574,17 @@ def _decimals(label: str) -> int:
     [
         # A near-even share stated to three decimals: the ticks step by tens of points, so they read whole.
         ("pct:3", (0, 100), DotIntervalRow(label="lead-first", value=49.998, lo=26.5, hi=73.5), "49.998%"),
-        # A money strip under $0.20: its ticks step by cents, so every one reads to two decimals ($0.00, $0.05 …).
-        ("usd", (0, 0.2), DotIntervalRow(label="Nano-XS", value=0.0731, lo=0.051, hi=0.094), "$0.0731"),
         # A fractional percent step (0.5%): every tick reads to one decimal, 0.0% beside 0.5% and 1.0%.
         ("pct:2", (0, 2), DotIntervalRow(label="flaky", value=1.23, lo=0.81, hi=1.65), "1.23%"),
     ],
-    ids=["near-even-share", "money-under-20-cents", "fractional-percent-step"],
+    ids=["near-even-share", "fractional-percent-step"],
 )
 def test_a_dot_strips_ticks_share_the_precision_their_step_needs(
     fmt: str, domain: tuple[float, float], row: DotIntervalRow, stated: str
 ) -> None:
     """A dot strip's ticks are written to the decimals its axis's step needs, every tick alike, never to the decimals a
-    value is stated to ("50.000%") nor to a format's own rounding ("$0", "$0.0500", "$0.10"); the value keeps its
-    decimals."""
+    value is stated to ("50.000%") nor to a format's own rounding; the value keeps its decimals. Money is the exception: its ticks read by
+    money's one rule (:func:`test_a_money_strips_ticks_read_as_money`)."""
     data = DotIntervalChart(rows=[row], domain=domain, fmt=fmt, level="95%")
     block = ChartBlock(section="memo", chart="dot_interval", title="Strip", data=data)
     for width, svg in _svgs(block):
@@ -597,6 +595,29 @@ def test_a_dot_strips_ticks_share_the_precision_their_step_needs(
         needed = next(places for places in range(7) if abs(round(step * 10**places) - step * 10**places) < 1e-6)
         assert {_decimals(tick) for tick in ticks} == {needed}, (width, ticks)
         assert f"<title>{row.label}\n{stated}" in svg, (width, stated)
+
+
+def test_a_money_strips_ticks_read_as_money() -> None:
+    """A money axis reads by the rule its amounts do: ``$0`` at the origin, then cents, every label its own."""
+    row = DotIntervalRow(label="Nano-XS", value=0.0731, lo=0.051, hi=0.094)
+    data = DotIntervalChart(rows=[row], domain=(0, 0.2), fmt="usd", level="95%")
+    for width, svg in _svgs(ChartBlock(section="memo", chart="dot_interval", title="Strip", data=data)):
+        ticks = [label for _, label in _TICK.findall(svg)]
+        assert ticks[0] == "$0" and len(set(ticks)) == len(ticks) >= 2, (width, ticks)
+        assert all(re.fullmatch(r"\$0\.\d\d", tick) for tick in ticks[1:]), (width, ticks)
+        assert "<title>Nano-XS\n$0.07" in svg, width
+
+
+@pytest.mark.parametrize("domain", [(0, 0.012), (0, 0.004), (4.81, 4.823)])
+def test_an_axis_never_prints_one_label_at_two_places(domain: tuple[float, float]) -> None:
+    """Over a cent or so, every step a tick can take prints an amount twice ("under $0.01", "$0.01", "$0.01"): the later
+    tick is left out rather than drawn beside its double."""
+    middle = sum(domain) / 2
+    row = DotIntervalRow(label="Nano-XS", value=middle, lo=domain[0], hi=domain[1])
+    data = DotIntervalChart(rows=[row], domain=domain, fmt="usd", level="95%")
+    for width, svg in _svgs(ChartBlock(section="memo", chart="dot_interval", title="Strip", data=data)):
+        ticks = [label for _, label in _TICK.findall(svg)]
+        assert ticks and len(set(ticks)) == len(ticks), (width, ticks)
 
 
 # --- the interval level -----------------------------------------------------------------------------------------------

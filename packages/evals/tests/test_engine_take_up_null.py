@@ -9,8 +9,8 @@ again. A cancel the launch's lease finds on the record, or delivers before its o
 The t test the engine read pass/fail pairs by before erred above α on coin pairs, computed exactly and pinned here to
 the digits; the bounded test it reads them by now holds α (``test_engine_fixed_count_bounded.py``). The unit suite
 keeps a smoke check of every simulation: a few comparisons each, every drained one read exactly as uninterrupted on its
-first draws. The full simulations, and what each shows against α, are the statistics certificate's claims
-(``stats_certificate.py``; ``docs/testing.md`` says how to re-certify).
+first draws. The full simulations, and what each shows against α, are the statistics certification's claims
+(``stats_certificate.py``; ``docs/testing.md`` says when to run them).
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from threetears.evals.ops import jobs as ops_jobs
 from threetears.evals.schema import DEFAULT_JOB_LEASE_S, JOB_LEASE_RENEWAL_FRACTION
 
 from packages.evals.tests.engine_take_up import (
+    declared_pass_separates,
     Cuts,
     FIXED_CASES,
     Grader,
@@ -169,7 +170,7 @@ async def test_the_t_test_the_engine_read_by_erred_above_alpha_where_the_bounded
     """The paired t test the engine read 0 to 1 by before separated coin pairs at 5.28% at a fixed count of 40 and 4.49%
     over three looks at α/3, computed exactly: discrete on such pairs, an at-most-α claim on it failed before any cut.
     The bounded test it reads them by now, enumerated over every sequence of twelve coin pairs, separates at 1.92% at α
-    and 0.15% at α/3; from 10 to 100 pairs the certificate counts it (``engine.null.*``)."""
+    and 0.15% at α/3; from 10 to 100 pairs the certification counts it (``engine.null.*``)."""
     assert t_test_rate("fixed") == pytest.approx(0.05276, abs=5e-5) and t_test_rate("fixed") > SIGNIFICANCE_ALPHA
     assert t_test_rate("looks") == pytest.approx(0.04485, abs=5e-5)
     assert float(exact_small_rate(plug_in_separating(12, SIGNIFICANCE_ALPHA), 12)) == pytest.approx(0.0192, abs=5e-5)
@@ -203,6 +204,12 @@ async def test_a_few_engine_comparisons_interrupted_and_taken_up_finish_whole_an
     assert holdings >= SMOKE
     if stop == "drain":
         assert separated <= 1, f"{separated} of {SMOKE} drained comparisons separated"
+
+
+async def test_a_few_comparisons_decided_on_a_declared_pass_read_its_check_alone() -> None:
+    """The unit suite's smoke check of ``engine.declared-pass.separates``: each comparison is held to the declared check
+    inside ``declared_pass_separates``, and of a few null ones at most one separates."""
+    assert sum(off_loop(declared_pass_separates, f"smoke-declared-pass-{index}") for index in range(SMOKE)) <= 1
 
 
 async def test_a_coin_lands_as_its_own_seed_says_whatever_order_the_cells_run_in() -> None:

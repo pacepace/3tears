@@ -10,7 +10,10 @@
    fetched, and every stack ends in a generic family.
    Contrast, in each theme: text at 4.5:1 or more on every ground the page paints, quiet text included, and an axis and
    an arm's colour at 3:1 (WCAG 1.4.3, 1.4.11). The arms' hues (blue, magenta, teal, indigo, violet) stand 40 degrees or more from pass,
-   warn and fail, so a colour means one thing, and each carries its tag's on-fill letter at 4.5:1.
+   warn and fail, so a colour means one thing, and each carries its tag's letter (on-fill or the surface, whichever reads
+   better there) at 4.5:1. Any two arms, and any arm and the control's ink-gray, stay apart for a reader who sees no red or
+   no green: 8 or more in OKLab x100 as those eyes see them, and 15 for the first two, the pair most pages draw. To full
+   colour vision any two arms stand 15 or more apart.
    Type: five steps, 12 px (ticks, captions, chart labels), 14 (tables, notes), 16 (body), 20 (h2, a title that is a
    label) and 28 (the headline); nothing is set between them. */
 :root{
@@ -25,7 +28,7 @@
   --accent-wash:color-mix(in srgb,var(--accent) 12%,var(--surface));
   --shade:color-mix(in srgb,var(--ink) 18%,transparent);
   --ground:var(--bg);
-  --s1:#2874d2; --s2:#b8388f; --s3:#13788a; --s4:#4a4fb8; --s5:#7c4fc0;
+  --s1:#0476dd; --s2:#83177f; --s3:#227068; --s4:#403bb0; --s5:#8e64a3;
   --good:#0a7a0a; --good-wash:#e3f3e3; --warn:#8f5a00; --warn-wash:#fbf0d9; --bad:#c22f2f; --bad-wash:#fbe5e5;
   --seq-0:#eef4fc; --seq-1:#cde2fb; --seq-2:#9ec5f4; --seq-3:#5598e7; --seq-4:#256abf; --seq-5:#104281;
   --seq-t0:#11151b; --seq-t1:#11151b; --seq-t2:#11151b; --seq-t3:#11151b; --seq-t4:#ffffff; --seq-t5:#ffffff;
@@ -49,7 +52,7 @@
   --line:color-mix(in srgb,var(--ink) 11%,var(--surface));
   --base:color-mix(in srgb,var(--ink) 22%,var(--surface));
   --accent-wash:color-mix(in srgb,var(--accent) 12%,var(--surface));
-  --s1:#2873d1; --s2:#c23f99; --s3:#147f93; --s4:#676bc3; --s5:#8860c6;
+  --s1:#2794fb; --s2:#b02e9a; --s3:#4a938b; --s4:#5757cf; --s5:#d9a2fb;
   --good:#3cbf3c; --good-wash:#15291a; --warn:#e0a32e; --warn-wash:#2e2512; --bad:#ef6a6a; --bad-wash:#331a1b;
   --seq-0:#18202b; --seq-1:#173252; --seq-2:#1c4b84; --seq-3:#2a6cc0; --seq-4:#5598e7; --seq-5:#a8cdf6;
   --seq-t0:#eef1f5; --seq-t1:#eef1f5; --seq-t2:#eef1f5; --seq-t3:#ffffff; --seq-t4:#0e1115; --seq-t5:#0e1115;
@@ -64,7 +67,7 @@
   --line:color-mix(in srgb,var(--ink) 11%,var(--surface));
   --base:color-mix(in srgb,var(--ink) 22%,var(--surface));
   --accent-wash:color-mix(in srgb,var(--accent) 12%,var(--surface));
-  --s1:#2873d1; --s2:#c23f99; --s3:#147f93; --s4:#676bc3; --s5:#8860c6;
+  --s1:#2794fb; --s2:#b02e9a; --s3:#4a938b; --s4:#5757cf; --s5:#d9a2fb;
   --good:#3cbf3c; --good-wash:#15291a; --warn:#e0a32e; --warn-wash:#2e2512; --bad:#ef6a6a; --bad-wash:#331a1b;
   --seq-0:#18202b; --seq-1:#173252; --seq-2:#1c4b84; --seq-3:#2a6cc0; --seq-4:#5598e7; --seq-5:#a8cdf6;
   --seq-t0:#eef1f5; --seq-t1:#eef1f5; --seq-t2:#eef1f5; --seq-t3:#ffffff; --seq-t4:#0e1115; --seq-t5:#0e1115;
@@ -127,25 +130,53 @@ code,.mono{font-family:var(--f-mono)}
 .tests dt{font-weight:600;color:var(--ink);overflow-wrap:anywhere}
 .tests dd{margin:0;min-width:0;text-wrap:pretty}
 .tests .n{color:var(--muted);white-space:nowrap}
-.versus{display:grid;gap:.45rem;min-width:0}
-.versus table{font-size:var(--t-base);line-height:1.4}
-.versus .tbl :is(th,td){padding:.28rem .75rem;min-width:0;vertical-align:baseline}
+/* the strip: the four answers a decider asks for, side by side under the headline, ruled off above and below; as many
+   columns as there are answers, one under another on a phone, each question beside its answer */
+[data-page="doc"]>.bluf>:is(.strip,.versus.wide){max-width:var(--wide)}
+.strip{margin:.15rem 0 0;min-width:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(13rem,1fr));gap:.8rem 1.75rem;
+  border-block:1px solid var(--line);padding-block:.75rem .85rem}
+.strip dt{font-size:var(--t-sm);font-weight:600;color:var(--muted)}
+.strip dd{margin:.1rem 0 0;line-height:1.42;min-width:0;overflow-wrap:anywhere;text-wrap:pretty}
+.strip strong{font-weight:600}
+.strip dd p{margin:0}
+.strip dd p+p{margin-top:.3rem}
+/* the table: a row per test, its measures side by side, a rule before each measure after the first. What a row could be
+   is drawn where it is said, on one scale down its column, against an upright line at no change */
+.versus{display:grid;gap:.5rem;min-width:0}
+.versus table{font-size:var(--t-base);line-height:1.35;width:100%}
+.versus .tbl :is(th,td){padding:.5rem .55rem;min-width:0;vertical-align:middle;white-space:normal;max-width:none}
 .versus .tbl :is(th,td):first-child{padding-left:0;min-width:0;width:auto;box-shadow:none}
 .versus .tbl :is(th,td):last-child{padding-right:0}
-.versus .tbl td:not(.r){white-space:normal}
-@media (min-width:561px){.versus .tbl td.luck{white-space:nowrap}}
-.versus thead th{font-size:var(--t-sm);color:var(--ink-2);vertical-align:bottom}
-@media (min-width:561px){.versus .tbl thead th.luck{width:8rem;white-space:normal;text-wrap:balance}}
-.versus tbody th{color:var(--ink)}
-.versus tbody th span:not(.id){color:var(--muted);margin-left:.6rem}
-.versus tbody th .over{display:block;margin-left:0;font-size:var(--t-xs);font-weight:400}
-.versus .tbl tr.of th{font-size:var(--t-sm);font-weight:600;color:var(--ink-2);padding-top:.65rem;border-bottom:0;max-width:none}
-.versus .tbl tbody:first-of-type tr.of th{padding-top:.4rem}
-.versus tbody:not(:last-child) tr:last-child :is(th,td){border-bottom:0}
-.versus tr.quiet td{color:var(--ink-2)}
-.versus :is(.luck,.so){color:var(--ink-2)}
-.versus [data-luck="likely"] .so{color:var(--ink)}
-.versus [data-luck="clear"] .so{color:var(--ink);font-weight:600}
+.versus .tbl thead :is(th,td){font-size:var(--t-sm);line-height:1.3;font-weight:600;color:var(--ink-2);vertical-align:bottom;padding-block:.2rem .35rem}
+.versus .tbl thead .heads :is(th,td){color:var(--ink);border-bottom:0;padding-block:0;text-align:left}
+.versus .tbl thead tr:last-child>*{border-bottom:1px solid var(--ink-2)}
+.versus .tbl tbody tr:last-child>*{border-bottom:1px solid var(--line)}
+.versus .tbl tbody th{color:var(--ink);font-weight:400;line-height:1.35}
+.versus tbody th b{font-weight:600}
+.versus :is(.what,.over,.against){display:block;font-size:var(--t-sm);line-height:1.4;color:var(--ink-2)}
+.versus tbody .over{color:var(--muted)}
+.versus .n{color:var(--muted);white-space:nowrap}
+.versus.wide .tbl .first:not(:nth-child(2)){border-left:1px solid var(--line);padding-left:.9rem}
+.versus.wide:not(.several) .tbl :is(th[scope="row"],thead th:first-child){width:14rem}
+.versus .tbl td.r{white-space:nowrap}
+.versus .tbl .range{width:10.5rem}
+.versus .range svg.viz-glyph{display:block;width:9.5rem;max-width:none;height:1.11rem;margin:0}
+.versus .range .viz-track{stroke:var(--line)}
+.versus .range .viz-zero{stroke:var(--muted);stroke-width:1}
+.versus .range .viz-whisker{stroke:var(--arm);stroke-width:3.2}
+.versus .range .viz-point{fill:var(--arm);r:4;stroke:var(--bg);stroke-width:1.6}
+.versus .ends{display:block;font-size:var(--t-xs);line-height:1.4;color:var(--ink-2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.versus .range .ends{width:9.5rem;text-align:center}
+.versus .range .none{font-size:var(--t-sm);color:var(--muted)}
+.versus .so{color:var(--ink-2)}
+.versus .so[data-luck="likely"]{color:var(--ink)}
+.versus .so[data-luck="clear"]{color:var(--ink);font-weight:600}
+.versus .so{min-width:9rem!important}
+.versus .so .luck{display:block;white-space:nowrap;font-size:var(--t-sm);line-height:1.4;font-weight:400;color:var(--muted)}
+.versus.several .tbl tr.of th{border-bottom:0;padding-block:.75rem .1rem}
+.versus.several .tbl tbody tr:not(:last-child):not(.of) :is(th,td){border-bottom:0}
+.versus.several .tbl tbody tr:not(.of) :is(th,td){padding-block:.35rem}
+.versus.several .against{color:var(--ink)}
 .versus .how,.also{font-size:var(--t-sm);line-height:1.45;color:var(--muted)}
 .versus .how+.how{margin-top:-.3rem}
 .versus+.also{margin-top:-.75rem}
@@ -187,37 +218,34 @@ section>header .body{color:var(--ink-2)}
 .evidence .title{font-size:var(--t-sm);font-weight:600;color:var(--ink);max-width:var(--col)}
 [data-part="claim"] .cap{font-size:var(--t-sm);color:var(--ink-2)}
 [data-part="claim"]>header .cap{color:var(--muted)}
-/* a phone keeps the table's five columns where every name is short: figures a step smaller, a luck figure without the
-   words its head says, and a verdict without the arm its column names. Where a name is long, or each row names its own
-   arm, a row stacks: what it is about and what it comes to on one line, whose figure is whose and the luck on the next,
-   so the verdict is never past the edge */
+/* a phone sets each test as a block: what it tests, whose figure is whose on one line, what is drawn under it, then
+   what it comes to with its luck beside it, one measure after another, so nothing is ever past the edge */
 @media (max-width:560px){
   [data-page="doc"]>.bluf>h1 .id{white-space:normal}
   .tests dl{grid-template-columns:minmax(0,1fr);gap:0}
   .tests dd{margin-bottom:.3rem}
   .points dl>div,.caveats.weigh dl>div{grid-template-columns:minmax(0,1fr)}
   .caveats.weigh>:not(dl){margin-left:0}
-  .versus table{font-size:var(--t-sm)}
-  .versus .tbl :is(th,td){padding-inline:.3rem}
-  .versus .tbl :is(thead th,tr.of th){font-size:var(--t-xs)}
-  .versus .tbl .so{min-width:6.2rem}
-  .versus td>.said{display:none}
-  .stacks :is(table,thead,tbody){display:block}
-  .versus.stacks .tbl thead th:not(:first-child){display:none}
-  .stacks:has(tr.of) thead{display:none}
-  .stacks tr{display:flex;flex-wrap:wrap;gap:.1rem .9rem;padding-block:.4rem;border-bottom:1px solid var(--line)}
-  .versus.stacks .tbl tr>*{display:block;border:0;padding:0;min-width:0;max-width:none;text-align:left;white-space:normal}
-  .versus.stacks .tbl tr>th{flex:1 1 28%;width:auto}
-  .versus.stacks .tbl tr>.so{order:1;flex:0 1 auto;max-width:66%;text-align:right;text-wrap:balance}
-  .versus.stacks .tbl tr::after{content:"";order:2;flex-basis:100%}
-  .versus.stacks .tbl tr>:is(.r,.luck){order:3;color:var(--ink-2);font-size:var(--t-xs)}
-  .versus.stacks .tbl td.r::before{content:attr(data-of) " ";color:var(--muted)}
-  .versus.stacks .tbl :is(tr.of,tr.quiet)::after{display:none}
-  .versus.stacks .tbl td.luck::before{content:"luck ";color:var(--muted)}
-  .versus.stacks .tbl tr>*{overflow-wrap:anywhere}
-  .versus.stacks .tbl thead tr{padding-block:0;border:0}
-  .versus.stacks .tbl thead tr>*{flex-basis:100%;border-bottom:1px solid var(--ink-2);padding-bottom:.3rem}
-  .versus.stacks .tbl .id{white-space:normal}
+  .strip{grid-template-columns:minmax(0,1fr);gap:.6rem}
+}
+@media (max-width:900px){
+  .versus :is(.tbl,table,tbody){display:block;overflow:visible}
+  .versus thead{display:block;border-bottom:1px solid var(--ink-2);padding-bottom:.35rem}
+  .versus thead tr:not(.heads),.versus .tbl thead .heads>td{display:none}
+  .versus thead .heads{display:flex;flex-wrap:wrap;gap:0 1.5rem}
+  .versus tbody tr{display:flex;flex-wrap:wrap;gap:.25rem 1.1rem;align-items:center;padding-block:.75rem;border-bottom:1px solid var(--line)}
+  .versus.several tbody tr{padding-block:.45rem}
+  .versus.several tbody tr:not(:last-child){border-bottom:0}
+  .versus.several tbody tr.of{padding-block:.75rem 0}
+  .versus .tbl tr>:is(th,td),.versus.wide:not(.several) .tbl :is(th[scope="row"],thead th:first-child){display:block;width:auto;min-width:0!important;max-width:none!important;border-inline:0!important;padding:0!important;text-align:left}
+  .versus .tbl tbody tr>:is(th,td){border-bottom:0!important}
+  .versus .tbl tbody :is(th,.range,.so){flex:0 0 100%}
+  .versus td.r::before{content:attr(data-of) " ";color:var(--ink-2);font-size:var(--t-sm)}
+  .versus .tbl tbody .so~.first{margin-top:.45rem}
+  .versus .tbl tbody .so~.r:not(.first){margin-top:.45rem}
+  .versus .so .luck{display:inline-block;margin-left:.6rem}
+  .versus .tbl .range{display:flex!important;flex-wrap:wrap;align-items:center;gap:0 .8rem}
+  .versus .range .ends{width:auto}
 }
 
 /* sections */
@@ -553,11 +581,13 @@ function lin(d0,d1,r0,r1){const f=x=>r0+(x-d0)/(d1-d0)*(r1-r0);f.inv=y=>d0+(y-r0
 function logs(d0,d1,r0,r1){const a=Math.log10(d0),b=Math.log10(d1);const f=x=>r0+(Math.log10(x)-a)/(b-a)*(r1-r0);f.d=[d0,d1];return f;}
 function ticks(a,b,n=5){if(n>1){let k=n,t=ticksRaw(a,b,k);while(t.length>n+1&&k>1){k--;t=ticksRaw(a,b,k);}return t;}return ticksRaw(a,b,n);}
 function ticksRaw(a,b,n=5){const step=Math.pow(10,Math.floor(Math.log10((b-a)/n)));const err=(b-a)/n/step;const m=err>=7.5?10:err>=3.5?5:err>=1.5?2:1;const s=m*step;const out=[];for(let v=Math.ceil(a/s)*s;v<=b+1e-9;v+=s)out.push(+v.toFixed(10));return out;}
+// ticks, each label once: one whose label repeats the label before it names no second position, so it is dropped
+function kOnce(vals,f){return vals.filter((v,i)=>!i||f(v)!==f(vals[i-1]));}
 // nice ticks whose labels are all distinct: a format that rounds (an integer count) would otherwise print
 // "1" at 0.5 and at 1, so the step widens until each label names one position
-function kFmtTicks(a,b,n,f){for(let k=n;k>1;k--){const t=ticks(a,b,k),L=t.map(f);if(new Set(L).size===L.length)return t;}return ticks(a,b,2);}
+function kFmtTicks(a,b,n,f){for(let k=n;k>1;k--){const t=ticks(a,b,k),L=t.map(f);if(new Set(L).size===L.length)return t;}return kOnce(ticks(a,b,2),f);}
 // explicit tick values, thinned left to right so no two labels touch at the drawn width
-function kThinTicks(vals,x,f){const out=[];let last=-1e9;for(const v of vals){const half=f(v).length*3.2;if(x(v)-half<last+6)continue;out.push(v);last=x(v)+half;}return out;}
+function kThinTicks(vals,x,f){const out=[];let last=-1e9;for(const v of kOnce(vals,f)){const half=f(v).length*3.2;if(x(v)-half<last+6)continue;out.push(v);last=x(v)+half;}return out;}
 // computed ticks, at most n, fewer until no two neighbours' labels touch at the drawn scale x (kThinTicks's measure):
 // a nice step can land closer than the count asked for implies
 function kFitTicks(a,b,n,f,x){for(let k=Math.max(2,n);k>1;k--){const t=kFmtTicks(a,b,k,f);if(t.every((v,i)=>!i||x(v)-x(t[i-1])>=(f(v).length+f(t[i-1]).length)*3.2+6))return t;}
@@ -565,27 +595,28 @@ function kFitTicks(a,b,n,f,x){for(let k=Math.max(2,n);k>1;k--){const t=kFmtTicks
 const kClamp=(v,a,b)=>Math.max(Math.min(a,b),Math.min(Math.max(a,b),v));
 const fmt={
   pct:(v,d=1)=>v.toFixed(d)+"%",
-  // money by its size: whole dollars from $10, cents from ten cents, three significant figures below; grouped, the
-  // sign before the dollar sign (the package's look.figure_text and summary.dollars_text write it by the same rule)
-  usd:v=>{const a=Math.abs(v),t=a>=10?Math.round(a).toLocaleString("en-US"):a===0?"0":a>=.1?a.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}):a.toFixed(2-Math.floor(Math.log10(a)));return (v<0&&a!==0?"-":"")+"$"+t;},
+  // money by its one rule (numbers.spell_dollars): cents under $100, whole dollars from it, by what an amount reads as
+  // once rounded; one cents would write as nothing reads "under $0.01"; grouped, the sign before the dollar sign
+  usd:v=>{const a=+Math.abs(v).toFixed(9),n=v<0?"-":"",d=a<99.995?2:0;if(+v===0)return "$0";if(a<.005)return n+"under $0.01";
+    return n+"$"+a.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d});},
   s:v=>v.toFixed(v<10?1:0)+"s", ms:v=>Math.round(v)+" ms", x:v=>v.toFixed(1)+"×"
 };
 // named formats for chart data: "name" or "name:digits", with a leading "+" to sign positive values.
-// Without digits a value prints as many decimals as it needs, up to two (usd and ms keep their own rounding).
+// Without digits a value prints as many decimals as it needs, up to two (usd and ms keep their own rounding, usd whatever its digits).
 const kShort=(v,d)=>d==null?String(+(+v).toFixed(2)):(+v).toFixed(d);
 const K_FMTS={
   num:kShort, int:v=>Math.round(v).toLocaleString("en-US"), pct:(v,d)=>kShort(v,d)+"%", pts:(v,d)=>kShort(v,d)+" pts",
-  usd:(v,d)=>d==null?fmt.usd(v):(v<0?"-":"")+"$"+Math.abs(v).toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d}),
-  usdk:v=>Math.abs(v)>=1000?"$"+(v/1000).toFixed(1)+"k":"$"+Math.round(v).toLocaleString("en-US"),
+  usd:fmt.usd,
+  usdk:v=>Math.abs(v)>=1000?"$"+(v/1000).toFixed(1)+"k":fmt.usd(v),
   ms:(v,d)=>(d==null?String(Math.round(v)):v.toFixed(d))+" ms", s:(v,d)=>kShort(v,d)+" s",
   dur:v=>v>=1000?kShort(v/1000)+"s":kShort(v)+"ms", x:(v,d)=>v.toFixed(d==null?1:d)+"×", k:(v,d)=>(v/1000).toFixed(d==null?1:d)+"k"
 };
 // an axis's tick labels in a value format's name without its digits ("pct:3" ticks as "pct"), which places them
 const kTickFmt=spec=>namedFmt(typeof spec==="string"?spec.replace(/:\d$/,""):spec);
-// then the labels of the ticks placed, every one at the decimals the axis's step needs ($0.00, $0.05, $0.10; 0.0%,
+// then the labels of the ticks placed, every one at the decimals the axis's step needs (0.0%,
 // 0.5%, 1.0%; 0%, 50%, 100%), so one axis reads at one precision, never at the decimals a value is stated to; a format
-// whose digits mean something else (int, a count in thousands) keeps its own
-const K_STEP_FMTS=new Set(["num","pct","pts","usd","ms","s","x"]);
+// whose digits mean something else (int, a count in thousands), or that has a rule of its own (usd), keeps its own
+const K_STEP_FMTS=new Set(["num","pct","pts","ms","s","x"]);
 function kTickLabels(spec,ticks){const m=typeof spec==="string"&&/^(\+?)([a-z]+)(?::\d)?$/.exec(spec);if(!m||!K_STEP_FMTS.has(m[2]))return kTickFmt(spec);
   const st=ticks.length<2?1:Math.min(...ticks.slice(1).map((v,i)=>v-ticks[i]));let d=0;while(d<6&&Math.abs(Math.round(st*10**d)-st*10**d)>1e-6*10**d)d++;
   return namedFmt(`${m[1]}${m[2]}:${d}`);}
@@ -777,7 +808,7 @@ function kDotRow(g,x,d0,d1,r,cy,c,shape,hollow,nx,room,strong){
 // with three ticks at least in the range whose labels do not touch at the drawn scale x; 1, 2, 3, 5 and 7 where no set
 // gives three. A log axis is never left with a stretch it does not label, and never takes a linear step's ticks.
 function kLogTicks(a,b,f,x){const at=st=>{const t=[];for(let k=Math.floor(Math.log10(a));k<=Math.ceil(Math.log10(b));k++)for(const s of st){const v=+(s*10**k).toPrecision(12);if(v>=a*(1-1e-9)&&v<=b*(1+1e-9))t.push(v);}return t;};
-  const fits=t=>t.every((v,i)=>!i||x(v)-x(t[i-1])>=(f(v).length+f(t[i-1]).length)*3.2+6);
+  const fits=t=>kOnce(t,f).length===t.length&&t.every((v,i)=>!i||x(v)-x(t[i-1])>=(f(v).length+f(t[i-1]).length)*3.2+6);
   const sets=[[1],[1,3],[1,2,5]].map(at).filter(t=>t.length>=3);
   return sets.find(fits)||kThinTicks(sets.length?sets[0]:at([1,2,3,5,7]),x,f);}
 // an interval level as a chart's head prints it: "95% intervals"; a level glossed in parentheses keeps its gloss last,
@@ -852,9 +883,9 @@ function kOkMix(a,b,share){const A=kOk(a),B=kOk(b),[L,x,y]=A.map((v,i)=>v*share+
 const kLum=c=>{const [r,g,b]=c.map(kLin);return .2126*r+.7152*g+.0722*b;};
 const kContrast=(a,b)=>{const x=kLum(a),y=kLum(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);};
 const kInk=(fill,inks)=>inks.reduce((best,t)=>kContrast(kRGB(t),fill)>kContrast(kRGB(best),fill)?t:best);
-// a tag's letter on its arm's color: on-fill or the surface, whichever reads better there (the surface on the
-// control's ink-gray, which is light in the dark theme)
-const kOnTag=c=>kInk(kRGB(c),["--on-fill","--surface"]);
+// a tag's letter on its arm's color: the surface or on-fill, whichever reads better there; the surface where they tie,
+// as they do in light, since it follows the theme should that change on an open page
+const kOnTag=c=>kInk(kRGB(c),["--surface","--on-fill"]);
 function armChip(a,color){return `<span class="armchip"><span class="tag" style="background:var(${color});color:var(${kOnTag(color)})">${a.tag}</span>${a.short}</span>`;}
 function kArmChip(tag,label,color){const s=H("span",{class:"armchip"});const t=H("span",{class:"tag"}),c=kTok(color,"--ink-2");t.style.background=`var(${c})`;t.style.color=`var(${kOnTag(c)})`;t.textContent=tag;s.append(t,document.createTextNode(label));return s;}
 
@@ -1018,7 +1049,7 @@ function kScatter(el,w,d,gate){kNeed(d,["x_domain","y_domain","x_fmt","y_fmt"]);
   if(!d.level&&pts.some(p=>p.x_lo!=null||p.x_hi!=null||p.y_lo!=null||p.y_hi!=null))throw new Error(`points carry intervals, so "level" is required`);
   if(gate&&(!d.reference||!d.x_reference))throw new Error(`gate_scatter needs "reference" (y) and "x_reference" (x)`);
   const xf=namedFmt(d.x_fmt),yf=namedFmt(d.y_fmt),narrow=w<560,head=kHead(d);const [x0,x1]=d.x_domain,[y0,y1]=d.y_domain;
-  const yt=d.y_ticks||kFmtTicks(y0,y1,5,yf);const h=d.height||Math.round(Math.min(380,Math.max(300,w*.45)));
+  const yt=d.y_ticks?kOnce(d.y_ticks,yf):kFmtTicks(y0,y1,5,yf);const h=d.height||Math.round(Math.min(380,Math.max(300,w*.45)));
   // a y title takes a line of its own above the plot, top left, so no mark is ever drawn over it
   const m={l:Math.max(30,Math.max(...yt.map(v=>yf(v).length))*6.6+16),r:18,t:(head?22:16)+(d.y_title?16:0),b:40};const s=svgIn(el,w,h);
   const x=d.x_log?logs(x0,x1,m.l,w-m.r):lin(x0,x1,m.l,w-m.r),y=lin(y0,y1,h-m.b,m.t);const obs=[],refs=[];

@@ -1,7 +1,7 @@
 # The plan of the first held-out comparison of the on-ramp docs, committed before any run of it.
 #
 # `./scripts/onramp-agent.sh --plan packages/evals/onramp/plans/held-out-1.toml --dry-run` quotes it.
-# `ONRAMP_LIVE=1 ./scripts/onramp-agent.sh --plan packages/evals/onramp/plans/held-out-1.toml --cap 29.00` runs it,
+# `THREETEARS_EVALS_ONRAMP_LIVE=1 ./scripts/onramp-agent.sh --plan packages/evals/onramp/plans/held-out-1.toml --cap 29.00` runs it,
 # once the owner approves the spend. A live run is refused while the plan is uncommitted or changed since its last
 # commit, while any app below is a placeholder, or when the command line says anything the plan does not. The run
 # records the commit this file was last changed in (`run.json`): a change to this file after a run has started is a

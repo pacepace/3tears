@@ -6,6 +6,154 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a report says what is true, and a reader can act on it
+
+What a page counts, how wide its ranges are and what it leaves out were wrong in ways a reader could not see. This wave
+fixes each, and rebuilds a written report's first screen around the decision.
+
+**Upgrade every process that shares a store together.** Once this build has listed or edited a campaign or written a
+report, an earlier build can no longer list campaigns or read reports there, so a rollback needs the store as it was
+(`packages/evals/MIGRATIONS.toml`).
+
+**Added.**
+
+- **A pass is made of the checks that decide it.** An aspect can declare them (`pass_checks`, set with its question or
+  when it is adopted). Every other check a trial was graded on is still reported, once, under "Also graded", and fails no
+  trial. The pass rate, contrasts, advice, floors, A/A checks and rerun sizes all count the same trials. Set on results
+  already stored, it re-reads them with no rerun, and the page says the pass was chosen after the results. The report
+  names the checks and gives each arm's count with every check held.
+  The page counts, by arm, the trials that lack a check their case has.
+- **"Better" and "worse" hold whatever went unread.** A trial that failed a check of its pass has failed. One that failed
+  none and lacks one (a check never recorded, or judging that could not tell or was stopped by the cost cap) is unknown. A
+  claim that one arm passes more often stands only if it holds with those trials all passed and all failed; otherwise the
+  page reads undecided and says how many there were. In simulation two equal arms, one with 30% of its judging lost, read
+  "likely better" up to 40% of the time before, and no more often than with none lost now.
+  Every check, judged dimension and score is read the same way: the trials it was not read on are counted at both ends of
+  its scale, and a direction, a guardrail held or breached, and a bar met or missed stand only where both ends agree.
+  Where only those trials hold a floor or a margin open, the page says to record the checks and gives no number of cases.
+- **A campaign can declare its arms and margins before any run** (`coordinates` on an arm). Each run joins the arm at its
+  levels, a planned comparison no longer reads as set late (#1517), and a declared arm that never ran is named.
+- **A written report opens on the decision**: what to do, how sure, what switching costs, what would change it. One table
+  below draws how big each change could be, with one unit and one word for each result wherever it is said, and says how
+  big a real gap might not show on this many cases. Each candidate has its own line.
+- **What a choice costs a month.** `campaign_create` and `campaign_update` take `volume_per_month`, and a report then says
+  about what the choice costs at that volume, naming what it multiplied. Over several tests it is a range, never a sum
+  (#1126).
+- A claims cell nothing could check for truth (no key fact, case document or web search) carries no false-claims figure and
+  raises `claims_unchecked`; dropped claims raise `claims_dropped` (#1303, #1510).
+- `trials_lost`: a caveat for lost trials. It leads a page only where they could change what it claims (#1180, in part).
+- A comparison run again says what changed since the last one (`Result.changed_since`).
+
+**Changed.**
+
+- **The evals onboarding is rewritten around the reader's own app.** The README starts from your own function. The ladder
+  teaches one habit a rung, and rung 3 asks about the whole invoice. A table says how many cases a comparison takes.
+  `examples/3-invoices/ci.py` now fails a build whose run did not finish: if you copied it, exit by `result.exit_code()`.
+  Rung 2's stronger judge moved to `2-replies/stronger.py`.
+- **A difference luck would give over 10% of the time reads "no clear difference"** (owner ruling, 2026-12-24). One phrase,
+  with no direction and its luck figure beside it, replaces "maybe better", "maybe worse" and "no sign of a difference" on
+  every page, chart, key, listing and cost row. It never says the two are the same. A page-one row luck gives at least half
+  the time prints its figure too, and a long table's last line says which rows it left out and why. Where trials that were
+  not read could turn a difference round, it reads "undecided" with how many. Outcomes, gates, advice and stored values
+  are unchanged. The analyst's skill says the same (a new ledger entry, unmeasured).
+- **Ranges hold their level near the end of a scale.** A mean on a declared range (a 1 to 5 score, a share) and a count
+  reach further on the side a small sample flatters. In simulation a score near its ceiling, stated at 95%, held 86% of
+  the time at 20 cases of 6 tries and now holds 97%. An arm at the top of its scale states a range, and a count that was
+  zero on every case states none (#1183, #1185).
+- **A rerun has one size and a price.** The size is for the strict test that will read the rerun, so about four runs in
+  five of that many cases settle the reading, and the report, its settle figures and a planned step state the same one.
+  Two versions that ran different cases, and a floor on one check, need more cases than was said before; where every case
+  read alike, the report says "at least". The launch estimate and page one each say how big a gap in the pass rate they
+  could miss, and name the test.
+- **A gate's next step asks for enough cases.** A bar on a pass rate is sized for the interval a pass rate is read on. An
+  arm that passed 20 of 20 is told 65 cases against 90%; it was told 27, which could never settle it. A bar above the
+  arm's rate asks for somewhat fewer than before.
+- Money prints one way: cents under $100, whole dollars from $100, `under $0.01` below a cent. One cost gap reads one size
+  everywhere.
+- "Costs less" adds, once a page, that a rare, very dear reply could be missed at this many cases.
+- Judge agreement is stated as counts of verdicts, never a kappa, and a page says "We have no record of a person checking
+  the judge's scoring" where that is all that is known (#1254, #1208, #1231).
+- Advice reads a question's margin on the first grader's own scale, and an undecided claim share says about how many cases
+  would decide it in four runs of five. The default gate of a build also fails on strong evidence that a candidate is
+  worse where the advice is to keep the control.
+- Every pass count over graded trials says how many were not graded (#1211). Trials are listed by their case's place in
+  the run's list, so a host campaign's T numbers may change (#1243).
+- The instructions a report's writer and editor follow say all of this; their digests move, unmeasured.
+
+**Fixed.**
+
+- **A version that crashes no longer looks better for it.** A trial the arm failed (it raised, its model refused, it ran out
+  of time) is counted at both ends of every check, score and judged dimension it was not read on. It vanished from them
+  before, and a version that crashed on 24 of 80 cases was told "switch", passed its gate and held its guardrail. Pages say
+  the other side failed on a case, where they said it never ran it. No average changes.
+  A bar counts them on a case every arm failed every time, too. A model that refused the same 6 of 10 cases in every slot
+  of a schedule cleared its bar on the other 4, and the host was told nothing.
+  A measure with no declared range has no ends to count them at, so it now makes no claim in favour of a version that
+  failed: the comparison and the bar read undecided, say how many failed, and ask for a range. A claim against that
+  version stands.
+- A floor on a lower-is-better check gets the status its opposite would: its unread trials were counted from the wrong end.
+- A measure with no declared range says how many trials it was read without, on its comparison, its bar and in a gate.
+- A page whose comparisons the stricter test all leaves undecided opened with "no clear difference on any reading" over a
+  cost gap luck was unlikely to give. The line names that cost. Under 8 cases it says they are too few to tell.
+- Past 500 trials an aspect, the Cases table left cases out, called cases that had run "no usable trial", and could hide
+  every regression. Every per-case reading counts all trials, and the page says how many it lists. A larger campaign frozen
+  before this build does not hold what each case came to, so its page says so: analyze it again to see its cases (#1226).
+- A comparison read more than once states no confidence level that repeated reading has spent. A look is a decision to
+  collect evidence: runs launched together are one, and so are runs removed and put back (#1218, #1244 to #1247).
+- Listing analyses and campaigns no longer reads their evidence, and `analyses_list`, `insights_list` and
+  `claim_reads_list` page (#1385, #1171 item 1, #1654, #1660 in part).
+- A comparison run again after a `Model.prompt` arm, a `Log`'s outputs or a judge's settings were edited starts a new
+  comparison naming what changed, where it repeated the old version's advice.
+- A report goes on when one read tool breaks: the model is told, and the log, a gap and the page's foot name the tool. The
+  same tool breaking twice ends it (#1635). An id only code printed is logged and noted for the operator, and no longer
+  refuses a paid report (#1632).
+- A stored report naming an arm its input no longer holds draws its first screen, where it raised a `KeyError`.
+- Over several aspects, `cost.gap.….per_1k` and `.multiple` read from the least to the most, and a price names the aspect
+  it is read on (#1126).
+- **A build gate never passes on results about code that has changed since.** Where a runner's or a grader's code is
+  known to have changed after cases the result reads ran, every gate fails (exit 4) and says to run it under a new name.
+  Where that is only not known, the verdicts decide and the gate says so under its outcome, naming the file that was
+  edited.
+- A tool or grader added or removed is said as a change; editing, adding or removing a judge's `case_material` starts a new
+  comparison, as editing its rubric does.
+- Whether a runner's or a grader's code changed is read from its files as written. It changed where its definition, or a
+  statement of its own file that it reaches by name, was edited. Where another file of yours that it may depend on was
+  edited, or a setting the eval's own file makes as it starts, or what an arm was built with (a factory's or an object's
+  argument), the print, the page and the gate say it
+  is not known, naming the file, and the gate is decided by its verdicts. A case added beside a plain function says
+  nothing.
+- A report its last review cleared is stored when the package's own code breaks in the optional revision after it.
+- A second control (`against`) keeps the table of what each version was sent. `gate --help` breaks no outcome at a hyphen.
+- An arm with no graded trial prints no pass rate and no change, where it printed 100%.
+- A pass-rate bar that lost trials could turn leads the page with that, and a caveat on lost trials says what to do by what
+  lost them. A proposed bar on a score or a share is set from the narrower t interval, so it catches a real fall.
+- **A cost reads per 1,000,000 where cents cannot tell its family apart:** where, per 1,000, any of its amounts is under a
+  cent, all are under ten cents, or, all under a dollar, a change or a range's end beside them is under a cent. An arm at
+  $0.03 beside one at $3.48 stays per 1,000. Where a report's prose types the count itself, the amount is written on that
+  count. An axis never prints one label at two ticks. Where a comparison holds no level of its own, its change is the
+  difference of the two figures printed.
+- A comparison of 1,024 cases or more no longer ends in a traceback once every call is paid for, and one stored by a run that
+  crashed there can be read. Two arms on different cases that each cost one flat amount no longer crash at 520 a side.
+- Two arms over the same cases read one rerun size with a control or without. With none, the size ignored that the cases
+  were shared and asked for far more (1,173 where 376 would do). Two candidates beside a control are still counted as if
+  they ran different cases, and the row says so.
+- A campaign with no control: page one says how big a gap its cases could miss and how far an arm run twice read apart, as
+  a control's does; the setting compared is no longer printed as a caveat on its own comparison, and one that moved with
+  another names the arms it moved on. "The pick is the best of several candidates" prints only where a report recommends
+  one or leans to one, and only there must a report list it.
+- "What would change this" takes a stored condition only where it finishes an "if". One that says what its caveat bears on
+  ("Only for the low-reasoning alternative") stays beside the caveat as a sentence of its own, the next is read, and the
+  editor is told of one in a new report.
+- "What switching costs" names the tests whose cost gap is not clear. It no longer says "depending on the test" of gaps
+  that are alike, or "about under $0.01".
+- **A report's arm colours stay apart for a colour-blind reader** (owner ruling, 2026-12-24). The first two candidates' blue
+  and magenta read as two like blues to a reader without red cones, and past two candidates several pairs read as one
+  colour. The slots keep their names (blue, magenta, teal, indigo, violet) and take new values in both themes; any two,
+  and any one and the control's gray, are measured apart by a test. On the dark theme a tag's letter is dark where that
+  reads better. A host that copied the values takes the new ones from `kit.css`.
+- On a phone, a judged measure's figure is named where several candidates are compared.
+- A check an aspect graded on an arm whose results are kept apart there says so, where it said "not graded".
+
 ### evals: a report is not made a draft by its editor's change of mind (#1675)
 
 **Changed.**
@@ -72,8 +220,8 @@ is, a rollback past this build cannot read it.
   caveat to weigh first stands in a box of its own. On a phone a label stands over its text.
 - The entries sit under a heading that says what they are read about: `What switching to <candidate> would change` for one
   candidate against the control, `What switching from <control> would change` for more, `How the options differ` with no control. It
-  is code's, read off the comparison, so a stored report shows it without being written again (`DocPage.decision_title`,
-  empty where no entry says a gain or a loss).
+  is code's, read off the comparison, not a line the writer fills (`DocPage.decision_title`, empty where no entry says a
+  gain or a loss).
 - The `in_its_favour` and `against_it` entries are titled `What gets better` and `What gets worse` (`In favour` and `Against` with
   no control), and come first. The slot keys are unchanged, and so is a title the writer gave.
 - Headings use the body's faces. The stack named IBM Plex Sans Condensed, which no page ships, then Arial Narrow, so most
@@ -90,7 +238,7 @@ is, a rollback past this build cannot read it.
   `RecordingRefused` on a plain replay too. A call recorded at 0.7 was served to `Model(..., temperature=0.2,
   recording=...)` and scored as the 0.2 model's. The refusal comes as each call is asked, before a held call is served
   and before anything is sent, and a runner that catches it still fails its cell and the run.
-- `RECORD=missing` and `RECORD=1` refuse the same client before it sends. It was sent, billed, and only then refused,
+- `THREETEARS_EVALS_RECORD=missing` and `THREETEARS_EVALS_RECORD=1` refuse the same client before it sends. It was sent, billed, and only then refused,
   so a rerun paid again. The check reads what the client holds of the file (what it read when it was built, and what
   it has written): of two `Model`s at two temperatures built on one file that holds nothing yet, the second is still
   refused only once its first answer is appended, paid for. Give each its own file. A recording client is refused
@@ -159,7 +307,7 @@ a host they were refused the same way. A run's digest now has one definition,
 - Report documents move to `REPORT_DOC_SCHEMA_VERSION` 15 (`MIGRATIONS.toml`): a document stored at 14 is refused on
   read and its campaign is served the code-only page until the report is generated again.
 - `threetears.evals.kernel.host.UnsetMeans` and `threetears.evals.schema.EvalBaseModel` are host contract.
-- The statistics certificate holds 34 claims for the luck figure (its rates between identical arms at 12 and 40 cases,
+- The statistics certification holds 34 claims for the luck figure (its rates between identical arms at 12 and 40 cases,
   and its range), 257 in all. Costs are certified at 11% and 1.5%, the levels plus a stated tolerance. Not certified:
   the rule that withholds the figure on uneven trials.
 - The luck figure is withheld where one arm's values are one and a half times as noisy as the other's for being
@@ -193,9 +341,8 @@ under the contrasts table. It printed "no luck figure" and gave no reason.
 ### evals: the statistics certification can check the claims some jobs count
 
 **Added.** `packages/evals/scripts/certify_stats.py --jobs <job>,<job>` runs only the shards of the jobs named
-(`Shard.job`), judges the claims they count as the certificate would, writes no certificate, and exits 1 if one does not
-hold. It is for a change to the runner, the engine or the store, which makes no certificate stale and can still move a
-count: `--jobs engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read` checks every claim counted
+(`Shard.job`), judges the claims they count as a whole run would, and exits 1 if one does not hold. It is for a change
+to the runner, the engine or the store, which can move a count: `--jobs engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read` checks every claim counted
 through the product.
 
 ### evals: an estimate says what its launch will do (#1620, #1621, #1622, #1615, #1617, #1413, #1411)
@@ -277,18 +424,18 @@ through the product.
 
 ### evals: a recording takes only the calls it lacks, and a replay miss always fails the run (#1227, #1222)
 
-**Added:** `RECORD=missing`, and `RecordedCompletions.record_missing` for a client a host wires itself, replay every call
+**Added:** `THREETEARS_EVALS_RECORD=missing`, and `RecordedCompletions.record_missing` for a client a host wires itself, replay every call
 a recording holds and record only the ones it lacks. No recorded answer changes (#1227).
 
 **Changed:**
 
 - A replay miss fails its cell and the run even when the runner catches it, for recorded completions, tool turns and web
   searches. Before, the runner's fallback was scored as the model's answer (#1227).
-- A miss names `RECORD=missing`, and says so when the missed call is one the package makes itself, such as a judge's
+- A miss names `THREETEARS_EVALS_RECORD=missing`, and says so when the missed call is one the package makes itself, such as a judge's
   grading. Outside a run it exits 2, not 3 with a traceback (#1227).
 
 **For hosts:** a judged eval with `examples` whose recording was made before 0.95.0 lacks the calls that grade the
-examples. Run it once with `RECORD=missing` (#1227).
+examples. Run it once with `THREETEARS_EVALS_RECORD=missing` (#1227).
 
 **Maintainers only:** a stale list of what a host imports is caught before a release, given a checkout of the host;
 `docs/releasing.md` says how (#1222).
@@ -370,12 +517,13 @@ go. A render that raises names its page and width.
 **Documentation:** `WebBudget.page_chars` says that, under a cost cap, a page in text wider than four bytes a character
 can stop the web check at the criterion's hold: the claims left are skipped, never lost.
 
-### evals: a tag is held to the files that decide the certified statistics
+### evals tooling: the statistics simulations are run by choice, and no tag waits on them
 
-**Changed:** a tag or consumer pin is held to the files the certified claims are counted over
-(`stats_certificate.COUNTED`: the files that decide the statistics, and the luck figure's), no longer to every file the certification imports. `scripts/check-stats-certificate.py`
-refuses a commit only when one of those files is not the one certified, the certificate's record of files was altered,
-or a claim does not hold. Certify again when one of those files changes, not before every tag.
+**Removed, for maintainers only:** the committed statistics certificate, its staleness rule,
+`scripts/check-stats-certificate.py`, its release step and its pre-push hook. The fast guards check the formulas on
+every build. `certify_stats.py` prints each claim's count, bounds and whether it holds, and exits 1 if one does not. Run
+it when a statistical method changes or a claim is added. Run `./scripts/install-hooks.sh` once per clone to remove the
+old hook. Hosts need do nothing.
 
 ### evals: a web step cut short says so, and the statistics certificate can be trusted (#1604, #1576, #1561)
 
@@ -470,6 +618,653 @@ reading).
 build may hold such claims as `lost`, and a re-judge that finishes its web step reads them `skipped_cap`.
 
 ## v0.101.0 -- 2026-12-21
+
+### backup: no dump or restore tool is started with a password on its command line
+
+**Fixed (security):** both drivers started `pg_dump`, `pg_dumpall`, `psql`, `ysql_dump`, `ysql_dumpall` and `ysqlsh`
+with the whole connection string, password included, as `--dbname`, so every process on the host could read the
+database password (`ps`, `/proc/<pid>/cmdline`) for as long as a backup, verify or restore ran. Every tool is now
+started with the password taken out of its `--dbname` (a URI's user info or `password` parameter, a key=value
+string's `password` pair) and handed to it as `PGPASSWORD`, which only the tool's own user can read. The password
+libpq uses is the same: the connection string's wins over a `PGPASSWORD` the caller's environment holds, as it did,
+and an empty password hands the tool nothing. A URI is split by libpq's rules, not the general URL grammar, so a
+password holding `?`, `#`, `[` or `]` unencoded is taken out too; the globals dump reads a DSN's database by the same
+rules, and no longer raises `ValueError` on such a password or on an IPv6 host list. New: `threetears.backup.conninfo`
+(`dsn_database`, `without_password`, `URI_SCHEMES`).
+
+**Consumers:** nothing to change. A deployment that already hands the password through `env=` (`PGPASSWORD`) and a
+password-free DSN is unchanged.
+
+### core: a waited-for delta file's states are named in the copy's worker
+
+**Fixed:** when a file a `CopyFollower`'s table waited for arrived (a commit too big to list), the follower found the
+states its keys name on the event loop: one turn held 7.8-11.0 ms for a 200,000-key file on the pool host brooks-nas,
+against the 10 ms bar of `test_a_waited_for_commit_too_big_to_list_hears_its_keys_in_short_turns`. A file of 2,000
+keys or more of a table held by file name now has its states found in the copy's worker process, as a keys message's
+are; what the table holds is the same.
+
+**Consumers:** nothing to change.
+
+### enforcement: no lone parenthesised fragment passes unjudged
+
+**Fixed:** a lone parenthesised fragment (`"(SELECT count(*) FROM t)"`, not a statement where it is written) is now
+judged where it is spliced into a statement the walk resolves, where a call runs it, or where it is handed to a call:
+
+- a builder returning one and run as the call's argument (`conn.execute(counted())`) is judged at the call;
+- one handed to a call that neither runs it nor builds a statement from it (`ordered("(SELECT ...)")`, a name bound
+  to one, a builder returning one) is judged at the literal or the call handing it, since the helper splices it
+  from a parameter;
+- a builder returning a local it binds once (`sql = "(SELECT ...)"; return sql`), a statement in every branch, or
+  another builder's statement has a template, so its splice is judged;
+- one run through a call that only carries its text (`conn.execute(text("(SELECT ...)"))`, `text(sub)`,
+  `text(counted())`, `dedent(...)`), or handed as the running call's `sql=` / `query=` / `statement=` keyword, is
+  judged at the call. A bare head run that way (`conn.execute(text("SELECT v FROM t"))`) passed unjudged before, and
+  is now reported as the same head run without the wrapper is.
+
+A FROM item or CTE body that is only an interpolation (`FROM ({sub}) AS d`, `x AS ({helper()})`) was read as bound
+rows, so the read inside it passed in both places. It is now `unknown-predicate` unless the walk reads it as its
+caller's (a parameter, an attribute of one, a `str.join` of pieces, a local built from those, a constant that is
+one format field the running call fills) or as a builder's statement judged where it is written. The walk marks
+those two readings with tokens in the statement's text (`{judged}`, `{caller}`, beside the key's `{pk}`); a template
+whose own field is spelled like one (`"... FROM ({caller}) AS d".format(**parts)`) is read as any other field, so a
+field's name never decides whether its body is judged.
+
+**Consumers:** two repos run this gate in their own `tests/enforcement/test_no_whole_reads.py`. Each was walked at
+its develop head (the heads the other v0.101.0 entries cite; a fresh fetch on 2026-12-23 was refused by the org's
+SSO), with that test's own config, by the walker before this change (`c32f63402^`) and after it; what is new:
+
+- `14-eng-ai-bot` develop `09cf82546`: three new findings, one cause.
+  `src/aibots/hub/datasources/sql_safety.py:602` in `aggregate_over_sql`: `unknown-predicate ({})`, the FROM body of
+  `SELECT ... FROM (\n{body}\n) AS "__whole_result"` spliced from a local bound to a call the walk cannot read
+  (`body = _statement_body(query)`). It carries to its callers as `calls-whole-read aggregate_over_sql` at
+  `src/aibots/hub/datasources/capped_read.py:436` (`summarize_whole_result`) and `whole-call summarize_whole_result`
+  at `src/aibots/hub/datasources/tools.py:944` (`execute_read_query`). The body is the caller's validated warehouse
+  read: splice it from a name the walk reads as the caller's, or declare the read in the repo's ledger. The cited
+  `src/aibots/hub/datasources/datasource_removal.py:134` (`_LIST_WITHOUT_DATASOURCE`) is not reported: it is judged
+  where it is handed to `Fragment(...)` (line 462) and reads no table, only `jsonb_array_elements` over the row being
+  updated; the same site handing a fragment that counts a table is reported. These three are all the gate reports
+  there at 0.101.0, so the relock goes red on them alone.
+- `14-eng-ai-bot-agents` develop `df08319b7`: no new findings (none before, none after). The cited
+  `src/aibots_agents/cluster/yb_ops.py:635` (`SELECT count(*) FROM ({near}) q`) passes: `near` is a local the
+  function binds once to an f-string the walk reads (`SELECT 1 FROM {rel} ORDER BY ... LIMIT {SEARCH_LIMIT}`), so
+  the body is that statement, not an unseen interpolation, and `self.yb.ysql` is not a call the walk runs. The same
+  splice from a local bound to a call the walk cannot read is reported `unknown-predicate q`.
+
+Elsewhere, key a new finding, or bind the text so the walk reads it. A statement spliced from a parameter is judged
+at the caller's literal, so a caller handing a helper a whole-reading fragment is reported there.
+
+### evals: the record switch and the fallback-list names have one home
+
+**Changed:** `threetears.evals.kernel.RECORD_ENV` (`THREETEARS_EVALS_RECORD`, provisional) and
+`threetears.evals.kernel.rerecording()`, the switch's one reading, are new; `threetears.evals.quick.tools.RECORD_ENV`
+re-exports the first, unchanged. A key's fallback-list name is `threetears.evals.providers.wire.fallback_list_variable`,
+and the failover warning names the list that moved the key (`listed=`). The completion client, the quick path's tool
+recordings and the on-ramp ask `rerecording()`; no reader spells either name.
+
+**Consumers:** nothing to change. A script that spells either name can import it instead.
+
+### evals: a spread read decides on floats first, with the same results (#1668)
+
+**Fixed:** `separation_test` and `no_spread_p` built a `Fraction` for every value and every difference before the
+t-test, even for samples whose spread is millions of units in the last place wide. Both now ask floats first: where
+the float spread is past the rounding tolerance plus twelve units in the last place of the largest value (twice the
+most float arithmetic can be off here), the exact read would say "spread" too, so it is skipped. Every other sample
+is read exactly, as before, and every result is the same. `test_looks_run_past_the_plan_lose_its_guarantee[2]`, which
+stalled slow pool runners, takes 40 s where it took 153 s.
+
+**Consumers:** nothing to change.
+
+### evals: spreads of values near 1e300 are read, not raised
+
+**Fixed:** a standard deviation, the t-test's pooled deviation and standard error, a clustered or prediction-powered
+standard error, a pairing correlation, and `variance_components` / `paired_case_variance` squared deviations past the
+float range on values near 1e300: they raised a bare `OverflowError`, or read infinity, and a pairing correlation
+read 0.0. Where the plain form overflows on finite values, each is now read on deviations divided by the largest one
+and multiplied back; every result the plain form reads is unchanged, bit for bit. A quantity itself past the float
+range (a variance of values near 1e160) raises a `ValueError` naming the values' range. Values that are not finite
+read as before.
+
+**Consumers:** nothing to change.
+
+### agent-acl: a member's oldest live membership in a group, read by key
+
+**Added:** `GroupMemberCollection.find_live_membership(group_id, member_type, member_id)` returns the member's oldest
+live membership in the group (by `date_added`, its `id` breaking a tie), or `None`. `group_members` holds no unique
+key over `(group, member)`, so a caller adding a membership idempotently looks for the live row first; this read goes
+through `idx_group_members_reverse` (member_type, member_id) a page at a time, as the loaders read a member's
+memberships, never a scan of the group; agent-acl v002's purpose comment names it, and `test_members_reverse` proves the
+plan. A retired row is never found. Proven on Postgres: none, one, two live rows (the older found whatever the write and id
+order), a tie on `date_added` (the smaller id), a retired row, the member in another group, and an older membership
+elsewhere that must not hide this group's.
+
+**Consumers:** additive. scriob replaces its own SQL look-up in `ensure_group_membership` with it.
+
+### agent-acl: a deployment whose group names are labels runs agent-acl's own migrations
+
+**Added:** `threetears.agent.acl.migrations.register(runner, *, group_names_unique=True)`. A deployment that tells a
+group apart by `group_id` alone, and lets two groups of one scope share a `name` (a label a person reads: "Editors"
+twice in one tenant), registers with `group_names_unique=False`. v001 then creates neither `uq_groups_platform_name`
+nor `uq_groups_customer_name` but two indexes that are not unique in their place, `(name)` and
+`(customer_id, name, group_id)`, and v008 replaces those with live-only `groups_platform_live_by_name` and
+`groups_customer_live_by_name` (it swaps the role name indexes alone), so `get_by_name` and `page_by_customer` read
+their scope's rows alone rather than every tenant's. Every other statement runs as before. v001 and v008 are
+registered under their own names either way, so the ledger is the same: a schema migrated with either setting applies
+nothing under the other, and keeps the group-name indexes it was built with.
+`threetears.agent.acl.l3_tables.register_acl_tables(metadata, *, group_names_unique=True)` takes the setting the
+schema was built with, so a consumer's SQLAlchemy `groups` declares the indexes its database holds; the parity test
+holds the tables to the migrations under both settings.
+
+**Changed:** `GroupCollection.page_by_customer` pages by `(name, group_id)`, not by `name` alone, so a page's end never
+falls between two groups of one name and skips the second. With names unique the order is the one it was.
+`GroupCollection.get_by_name` reads every live row the name names and raises `LookupError` when there are two, rather
+than answer whichever row the database read first; with names unique there is never more than one.
+
+**Changed:** the `groups` keys for keyset reads follow the schema, not the setting: only a read of the catalog
+registers them (`threetears.agent.acl.collections.declare_group_keys_from_the_catalog(conn)`, new). It reads which of
+the two unique group name indexes the schema holds (`pg_indexes`, through any pool or connection with `fetch`) and
+declares from that: both, the name keys `(customer_id, name)` and `(name,)`; neither, none beyond `(group_id,)`, so a
+page past a cursor of a read ordered by the name alone is refused rather than skip the second of two groups named
+alike. A schema holding one of the two and not the other is refused. Every migration run `register` sets up ends with
+it, and says at WARNING when its setting differs from the schema's; `register` itself declares nothing.
+`register_acl_tables` records its setting (`threetears.agent.acl.collections.declare_group_names`, new) and registers
+no key. Importing `collections` now registers `(group_id,)` alone. A process holds one setting: a second declaration
+with the other raises `ValueError` naming both, so a catalog read of a schema built the other way from the process's
+metadata refuses, and `register_acl_tables` refuses a metadata that already declares `groups` the other way, changing
+nothing. `GROUP_NAME_INDEXES` moved from `migrations.v001_create_acl_tables` to `collections`.
+
+**Added:** `threetears.interfaces.keyed.register_table_setting(table, name, value, keys=())` records a table's
+declared setting with the keys it gives the table, refusing another value of the same setting in the process; the
+look and the store are one step under a lock, so two threads declaring conflicting values at once refuse exactly one. It is
+part of `declarations()` / `restore_declarations()`, so a harness putting back each test's declarations puts back a
+setting and its keys together. A test comparing two settings puts back the declarations between them.
+
+**Consumers:** a label deployment resolves a group by `group_id`, never `get_by_name`. A process that serves the acl
+tables without running the migrations calls `await declare_group_keys_from_the_catalog(pool)` at start-up, after it
+builds its metadata: it then holds the keys its schema holds, or is refused when its metadata says the other setting.
+Until a catalog read (a migration run's end, or that call), a process holds no name key, and a keyset read of `groups`
+ordered by name alone (not ending in `group_id`) is refused past its first page; agent-acl's own reads all end in
+`group_id`. Pass `register_acl_tables` the setting the schema was built with.
+
+**Added (core):** `PackageMigrations.after_each_run(body)` declares a body the runner calls at the end of every run
+that leaves the package at its last migration, whether or not the run applied any of its migrations: after the run's
+index repair, under its DDL lock, on its store. A run capped below the package's last migration and a preview call
+none; an exception it raises fails the run. `PackageMigrations.after_each_run_bodies` lists them. agent-acl declares
+its `groups` keys from the catalog this way.
+
+**Changed (interfaces):** `register_table_keys` and `restore_declarations` take the lock `register_table_setting`
+holds, so a table's keys registered while another thread registers a setting's keys are never stored over.
+
+### conversations: a request recorded or answered inside the caller's transaction, and one pending request per key
+
+**Added:** `RequestBroker.record(new, *, within=None)` and `RequestBroker.answer(..., within=None)` take a
+`CallerTransaction` the caller opened. The request's rows, its answer and its settle are written on that
+transaction's connection and commit or roll back with the caller's own rows; the audit events and the listeners'
+events wait for the commit (`after_commit`), so a rolled-back caller announces nothing. A second answer or a
+duplicate key the database refuses there rolls back a savepoint of its own and leaves the caller's transaction
+usable. A request found overdue is expired on the caller's transaction too, so the expiry stands only if the caller
+commits (one that rolls back leaves it to `expire_due`), and a held call is refused `held_in_transaction` (it runs
+once, and its effects could not roll back with the caller).
+
+**Added:** `NewRequest.dedupe_key` (and `ConversationRequest.dedupe_key`). While a request with a key is pending and
+not closed in a tenant, recording another with the same key is refused `duplicate_pending`, with that one in the new
+`RequestRefused.existing_request_id`. The key is freed when the request settles, expires, is withdrawn or is closed.
+Reopening a settled or closed question (`RequestBroker.reopen`, or `revise`) while a newer request holds its key is
+refused `duplicate_pending` the same way, naming the newer one, and changes nothing. A message is never pending, so a
+key on one is refused `dedupe_needs_answer`. `CollectionRequestStore.pending_with_key` finds the request holding a
+key. The stores raise the new `DuplicatePendingError` (a `StaleRequestError`).
+
+**Changed:** `CollectionRequestStore.insert` without `conn` writes the request and its delivery rows in one
+transaction of its own, so a refused row leaves none of them, as `RequestStore.insert` promises.
+
+**Migration:** `conversation_requests` v004 adds the nullable `dedupe_key` column and the partial unique index
+`uq_conv_requests_pending_dedupe`; v005 replaces that index with `uq_conv_requests_unclosed_dedupe` on
+`(customer_id, dedupe_key) WHERE status = 'pending' AND dedupe_key IS NOT NULL AND closed_by IS NULL`, built before
+v004's is dropped, so the rule holds throughout. Every statement is guarded (`IF NOT EXISTS`, `IF EXISTS`); every
+earlier row has no key. `register_requests` registers both and `ConversationRequestsCollection`'s schema declares the
+column and v005's index, so a consumer that registers the request tables gets them on its next migration run.
+
+**Consumers:** nothing to change if you use the shipped stores. A `RequestStore` of your own has two new duties: take
+a keyword `conn` on `insert`, `get`, `replace`, `add_answer` and `answers` (the broker passes it only when its caller
+passes `within`, so a store without it keeps working for every call made without `within`), and raise
+`DuplicatePendingError`, naming the holder, from `insert` and `replace` whenever the write would leave a keyed
+request pending and not closed while another such request holds the key. `MemoryRequestStore` refuses a `conn` with
+`ValueError`: it cannot roll back with a caller.
+
+### enforcement: `index_purposes --write` keeps a generated plan test an index's DDL comment names
+
+**Fixed:** a `--write` run kept a previously generated plan test only while the ledger named it, so it deleted every
+generated test whose index is declared inline (`-- plan_test:` beside its DDL): on develop, seven of
+`tests/integration/test_index_plans_generated.py`'s tests, which the request and waiting-message migrations name. A
+test named either way is now kept.
+
+**Consumers:** nothing to change.
+
+### core, agent-acl, agent-tools, conversations, langgraph, agent-audit: every platform table a consumer declares, as its migrations build it
+
+**Added:** a consumer that holds its database to SQLAlchemy metadata (alembic autogenerate, a schema drift guard)
+had to copy the platform's tables by hand, and the copies lagged every migration (metallm's: 73 differences against
+0.97.0). Each table now has one declaration that builds what its migrations build, held there by a parity test that
+builds the migrations in one schema and the declaration in another and compares the catalogs: columns with their
+types, lengths, nullability, defaults and generation expressions, every constraint by name and definition, every
+index by name and definition (`threetears.core.testing.catalog_parity`, new; the skills and wake parity tests now
+use it too).
+
+- the five access tables: `threetears.agent.acl.l3_tables.register_acl_tables`, with
+  `threetears.agent.tools.namespace_columns.add_tool_columns` for the columns and index the tools platform
+  migrations add to `namespaces`;
+- `folders` and `conversations`: `to_sqlalchemy_table` of their collections' schemas, which now say the whole table.
+  `Column(max_length=)` (new) declares `VARCHAR(n)`, and `TableSchema(checks=)` with `CheckDef` (new) a named
+  `CHECK`; `conversations` declares its lengths, the folder foreign key and both pair checks, `folders` its two
+  unique indexes;
+- `checkpoints` and `checkpoint_writes`: `threetears.langgraph.l3_tables.register_checkpoint_tables`;
+- `audit_events`: `threetears.agent.audit.l3_tables.audit_events_table`;
+- `threetears_tenant_moves` (core's, created by agent-acl's v007): `TENANT_MOVES_SCHEMA.to_sqlalchemy_table`, now held
+  to v007's table by agent-acl's parity test. It needs no factory of its own: the schema already says the whole table.
+
+The langgraph and audit factories take the consumer's `l1_eviction` (no 3tears collection caches their rows). Each
+declaration is the table after its package's held contract step.
+
+**Changed:** a `folders` read by owner ordered by name is now served by `uq_folders_agent_user_name`, so on YugabyteDB it carries
+that index's hint. The no-whole-reads walk reads an SQLAlchemy index's `postgresql_where=text(...)` and accepts a
+stamped table's partial key written `col IS NOT NULL AND NOT gone`.
+
+**Consumers:** register these in place of hand-written copies; a consumer still on the pre-contract schema
+(`held_contract=False`) holds the indexes the contract step drops beside them until it applies the step.
+
+### models: DeepSeek's native tool-call block is a written call
+
+**Added.** `threetears.models.written_tool_calls` reads DeepSeek's native block, `<｜tool▁calls▁begin｜>` holding
+`<｜tool▁call▁begin｜>` calls, in both bodies: V3 `function<｜tool▁sep｜>NAME` then fenced JSON, and V3.1
+`NAME<｜tool▁sep｜>{json}`. Two rows join `WRITTEN_CALL_OPENERS`, so the detector, the stripper, the parser and a
+model's stream hold (`recover_written_tool_calls`) all know it; an unclosed block or call runs to the end. Arguments
+must be a JSON object: a call whose name or arguments cannot be read without guessing is no call, and is still
+stripped (#1644). A host that kept its own DeepSeek parser can delete it.
+
+### models: a model can cut written-call markup it cannot promote
+
+**Added.** `drop_unpromoted_written_calls` (a `create_chat_model` argument and a field on the OpenAI, Anthropic,
+OpenRouter and Claude subscription models, beside `recover_written_tool_calls`): with recovery on, written-call markup
+that is not promoted (a call to a tool that was not bound, or markup echoed beside a call the model made) is cut from
+the stream and from the finished reply, rather than released as written. `promote_written_tool_calls` takes it as
+`drop_unpromoted=`. For a host whose reader must never see call syntax; with it, the host needs no stream filter of
+its own (#1644). Off by default: nothing changes for a consumer that does not set it.
+
+### models, langgraph: a cut written call keeps its paragraph break and still reaches the middleware's reply
+
+**Fixed.** A stream that cut written-call markup lost the blank line around it: `"A.\n<call>\n<call>\nB."` streamed as
+`"A.\nB."` while the finished reply read `"A.\n\nB."`. The stream filter now cuts the held text as
+`strip_written_tool_calls` cuts the whole reply, and holds trailing whitespace back until the text after it comes, so
+the streamed and the finished reply agree, the promoted case included (`"Working it out.\n\n<invoke ...>"` now streams
+`"Working it out."`, not `"Working it out.\n\n"`). Whitespace that goes out with the text after it rides that chunk:
+`"2 <"` then `" 3"` streams `"2"`, `" < 3"`.
+
+**Fixed.** With `drop_unpromoted_written_calls`, a reply that was only a call that cannot run (to a tool that was not
+bound, or a tag cut off) came back empty, so `WrittenToolCallMiddleware` saw no markup and ended the turn on nothing,
+never reaching its corrective rounds or `fallback_text`; a reply with prose before such a call ended on the prose
+alone ("Sure."), promising an action that never came. A reply whose unrunnable calls were cut now carries
+`response_metadata["written_calls_dropped"]` (`threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`), the
+names the cut calls were written under (empty when none could be read), prose left or not, streamed or finished. It
+is not set for markup echoed beside a call the model made, whose call runs. The middleware handles a flagged reply as
+a written call that cannot run: its corrective rounds, then at the cap the reply's prose followed by a blank line and
+`fallback_text` (`fallback_text` alone when no prose is left). An unflagged capped reply still keeps its prose alone.
+
+**Fixed.** `WrittenToolCallMiddleware`'s capped reply reached only the saved thread: it swapped the reply in state
+after the model step, so a live stream carried the model's own tokens alone (`"Reading."`) while the thread saved
+`"Reading.\n\n<fallback_text>"`. The cap now happens in `wrap_model_call`. It hears what the step's own model run
+streamed (a callback handler set for that call alone, reading each chunk's text, so a list-content token from Anthropic
+with tools or the Responses API counts, and keyed by run, so another middleware's model call in the same step does
+not), and what the capped reply adds to that, compared as the stripper reads the stream, runs through the model chain
+as a one-message stand-in model: the mechanism `ToolLoopBudgetMiddleware` uses for its fallback (the stand-in now lives
+in `threetears.langgraph._said_text` and both use it). A reply the model cut is saved as its prose streamed (a leading
+line break or a run of blank lines kept), then the fallback, so the streamed tokens, a stream's end content and the
+saved reply agree. Where the markup itself streamed (no `drop_unpromoted_written_calls`), the fallback streams after
+it. If the stand-in's call fails, the failure is logged by class and status only (never its text), and the capped
+reply is saved unstreamed, as the budget's fallback does. One limit: under LangGraph's `stream_mode="messages"`, which sends a run that
+did not stream as one whole message, a model that never streams shows the capped reply's prose twice; `astream_events`
+shows it once.
+
+**Added.** `threetears.models.written_tool_calls.log_dropped`, beside `log_promoted`: every cut of a written call that
+cannot run, streamed or finished, logs the cut calls' names and count, at WARNING when the reply made no call of its
+own and at INFO for an echo beside one. The finished path's bare INFO line is gone.
+
+**Fixed.** `strip_written_tool_calls` left an opening tag the reply ended inside (`<invoke name="look_u`, before its
+`>`) in place, though `has_written_tool_call` detects it; it now cuts it, so `drop_unpromoted_written_calls` never
+shows one.
+
+**Fixed.** `strip_written_tool_calls` closed up three or more line breaks to one blank line only in LF; a CRLF reply
+kept `"A.\r\n\r\n\r\nB."`. Both now close up the same way, in the run's own line breaks (`"A.\r\n\r\nB."`), streamed
+or finished.
+
+**Fixed.** `strip_written_tool_calls` cut a call from inside a line and left the spaces on both sides:
+`"Reading <call> now."` gave `"Reading  now."` on a finished reply, and, once the stream agreed with the finished
+reply (above), on a streamed one too, where the stream had hidden it. A cut
+inside a line now rejoins with one space (none when neither side had whitespace), and a cut across lines keeps the
+line breaks around it and drops the spaces beside them (`"A. <call>\nB."` gives `"A.\nB."`), in every syntax,
+DeepSeek's native block included.
+
+**Consumer note.** A host with `drop_unpromoted_written_calls` on and `WrittenToolCallMiddleware` in its agent needs
+no change: the corrective rounds and `fallback_text` now come instead of an empty reply or a bare "Sure.", and with
+`max_corrections=0` the turn ends at once on the prose and `fallback_text`. A host that reads the cut reply itself
+checks `WRITTEN_CALLS_DROPPED in message.response_metadata` to tell "the model wrote a call that did not run" from an
+answer. A test that pinned the streamed chunks of a reply with markup sees the blank line before the markup gone and
+trailing whitespace moved to the next chunk; the summed text is unchanged where no markup is cut.
+
+### models, interfaces, evals: every chat model sends what the model takes, learned from the provider
+
+**Added.** Every chat model `threetears.models` builds over HTTP (Anthropic with an API key, OpenAI and compatible
+endpoints, chat completions and the Responses API alike, OpenRouter) sends each request body as the model takes it, and answers a refusal it recognises with one
+resend per setting. No model is named anywhere: the facts come from what the provider publishes and what its 400s
+say, kept per (provider, endpoint, model) for the process. A forced tool call goes as `auto`, thinking disabled goes
+as adaptive on a model that cannot turn it off, a refused sampling parameter (`top_p`, `top_k`, `seed`, or any the
+provider names) is dropped, the output cap is lowered to the model's, and a replayed thinking block bound to another
+conversation gets `thinking.block_binding.prefix_mismatch_behavior: drop_block` under the
+`thinking-binding-controls-2026-08-01` beta (on OpenRouter, which has no binding parameter, the replayed reasoning is
+left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Owner ruling 2026-12-22 in
+`.prawduct/owner-rulings.md`.
+
+- One read of what is known of a model: `threetears.models.request_facts(provider, model)` (the same function as
+  `threetears.interfaces.negotiation.request_facts`). The evals client reads the same layers in the same order for its
+  completions, its tool turns and its pre-send check, with its catalogue's own lessons beside the process's, so a
+  budget a completion learned the model refuses is refused before the next tool turn sends it. Highest first: a deployment's
+  `CapabilityOverride`, what refusals taught this process, what the provider published. A static capability row
+  decides nothing a request carries, its `max_output_tokens` included: it describes the model for whoever reads the
+  registry. The evals client and every chat model read in this one order.
+- interfaces: the negotiation moved here from `threetears.evals.negotiation`, stdlib only, and gained
+  `BodyNegotiation`, `PreparedBody`, `closest_effort`, `request_facts`, `declared_facts`, `DeclaredFacts`,
+  `set_declared_facts_source` (which `threetears.models` sets on import, over any source set before it),
+  `endpoint_provider`, `shared_learned_settings`, `negotiate(..., override=)`,
+  `LearnedSettings.forget`, the `tool_choice`, `parameter` and `thinking_binding` refusals and their readers in the
+  Anthropic, OpenAI and router shapes, and `SettingFacts.refused_parameters`, `forced_tool_choice`,
+  `thinking_binding`, `thinking_binding_beta`.
+- models: `load_published_request_facts("anthropic", api_key=...)` reads the Models API and
+  `load_published_request_facts("openrouter")` OpenRouter's model list. The Models API's `max_tokens` is now read as
+  the model's `max_output_tokens`.
+- models: a learned fact lasts for the process. A host clears one with
+  `threetears.interfaces.negotiation.shared_learned_settings().forget(provider, model)`. Learning a fact nothing
+  declared logs at INFO; a refusal that contradicts a deployment's override or a published fact logs at WARNING.
+  A router catalogue states only what no endpoint takes, so a refusal of a parameter it lists logs at INFO. A call
+  that reaches `MAX_RESENDS` (4) keeps what its resends proved before the refusal is raised, so a model refusing more
+  settings than one call answers is sent right within a few calls.
+- models: each endpoint keeps its own facts. A model on Anthropic's or OpenAI's own API is keyed `anthropic` /
+  `openai`; on any other base URL, `anthropic@<host>` / `openai@<host>`, and what a provider publishes applies to its
+  own API only.
+- models: a Claude model built with no `max_tokens` takes the model's published or learned output cap instead of
+  `ChatAnthropic`'s value (its model profile's cap, or 4,096 for a model it has no profile of), at build time and at
+  each request that names no cap. A cap passed at build, bound, or passed with the call is the caller's.
+- models: a key pool reserves a call that names no `max_tokens` at the output cap its requests read
+  (`request_facts`, under the key the request goes under: a deployment's override, a learned cap, what the provider
+  published, OpenRouter's `top_provider.max_completion_tokens` among them), and at the static row's
+  `max_output_tokens` only where none of those knows one. With the rows' new caps a pooled Claude call that names no
+  cap reserves up to 128,000 output tokens where nothing else is known. `deepseek/deepseek-v4-flash`, whose row
+  states no cap and for which OpenRouter's list publishes none today, still raises `NoOutputLimitError` on a pooled
+  call that names no `max_tokens`: pass one, or set a `CapabilityOverride(max_output_tokens=...)`.
+- models: registering a static entry (`register_capabilities`, `register_capabilities_batch`,
+  `register_model_capabilities_bulk`) that sets `accepts_temperature`, `reasoning_*` or `structured_output` logs a
+  WARNING once a model per process, naming the fields: no request reads them there, and a `CapabilityOverride` is
+  what does.
+- interfaces: a refusal of what carries a request's context (`previous_response_id`, `conversation`, `prompt`,
+  `stop_sequences`, `stop`) is raised as it came, never answered by sending the request without it. Thinking the
+  negotiation turns on (for a model that cannot turn it off, or to carry a block binding) sends a forced
+  `tool_choice` as `auto`, since the API takes no forced tool call beside thinking; a caller's own thinking keeps
+  the choice it asked.
+- models: the Anthropic rows' `max_output_tokens` are langchain-anthropic 1.7.5's profile caps: 64,000 for
+  `claude-haiku-4-5-20251001` (was 8,192), 128,000 for `claude-opus-4-8`, `claude-sonnet-5` and `claude-sonnet-4-6`
+  (were 64,000). A test holds every Anthropic row with a profile to it.
+- models: the request-facts module is `threetears.models.provider_facts` (`threetears.models.request_facts` is the
+  function). langchain-openai's floor is 1.6.7, the release its private client builders are verified against.
+- models: no static row states `accepts_temperature`, `reasoning_*` or `structured_output` any more (the Anthropic,
+  OpenAI and OpenRouter rows all carried some), and `deepseek/deepseek-v4-flash` lost its guessed 8,192 output cap,
+  which OpenRouter does not publish. Prices, context windows and the other facts stay.
+- models: an OpenAI model built with no HTTP client gets the clients LangChain itself would build (its TCP keepalive
+  socket options, its proxy-environment rule, a proxied pair for `openai_proxy` or `OPENAI_PROXY`), built by
+  LangChain's own builders, with the negotiation's auth flow attached.
+- evals: the per-model facts table (`_DECLARED_FACTS`) is gone. The client reads `request_facts`, so a tool turn
+  refuses a setting before sending it only when a deployment, the provider or a refusal said the model takes none.
+  `threetears.evals.negotiation` keeps its names; `SettingFacts`, `SettingRefusal` and `RefusedSetting` grew.
+- The Claude CLI subscription route builds its own requests and is not negotiated.
+
+**Consumer note.** What a host must do:
+
+- Call `threetears.models.load_published_request_facts("anthropic", api_key=key)` and
+  `load_published_request_facts("openrouter")` at startup and again daily. Without it the first request to each
+  model is sent as asked and corrected only by the provider's refusal.
+- Read `threetears.models.request_facts(provider, model)` before forcing a tool call: when `forced_tool_choice` is
+  `False` the model takes none, and a forced call is sent as `auto`.
+- Know what is sent unnegotiated: an OpenAI model's own `http_client` / `http_async_client` that carries an auth of
+  its own, and every Claude CLI subscription model. OpenAI's Responses API is negotiated (`max_output_tokens`,
+  `reasoning.effort`, `text.format`, `tool_choice`, `temperature`, `top_p` and the other top-level parameters); a
+  Responses request that continues a stored one (`previous_response_id`) is negotiated on what it sends, not on what
+  the stored response carried.
+- An evals host without `threetears.models` registers a declared-facts source of its own
+  (`threetears.interfaces.negotiation.set_declared_facts_source`), or knows nothing of a model before its first
+  refusal; its tool turns negotiate nothing, so a setting the model refuses there comes back as the provider's 400.
+- A match over `RefusedSetting` handles `tool_choice`, `parameter` and `thinking_binding`. Code that read a static
+  row's `accepts_temperature`, `reasoning_*` or `structured_output` reads `request_facts` instead.
+- A client of its own that calls `threetears.interfaces.negotiation.negotiate` gets back a
+  `threetears.interfaces.negotiation.Negotiated`: its `reply`, the `wire` settings the served request carried (its
+  `temperature` among them), the `notes` on what moved and the `refusals` it answered. It reports `wire` as its
+  completion's settings; it has no `sent_settings`, which only the evals `Negotiated` (a subclass, from
+  `threetears.evals.negotiation`) adds. An evals host keeps importing `Negotiated` from `threetears.evals.negotiation`
+  and changes nothing.
+
+**Consumers checked** (2026-12-23, each fetched and read at its default branch's remote head: `14-eng-ai-bot` develop
+09cf82546, `14-eng-ai-bot-agents` develop df08319b7, `14-eng-ai-bot-agent-admin` develop 4242e142c,
+`14-eng-ai-bot-agent-reports` develop f7f27c641, `scriob` develop f992ef287, `samhla` main 57b4bb06c, `metallm` develop
+a33e9caee, `discodon` develop 4d1932d32; first read on 2026-12-22 in sibling checkouts behind those heads, and every
+verdict below held at the heads; nothing in them was changed):
+
+- `14-eng-ai-bot`: `src/aibots/gateway/model_capabilities.py` `register_configured_rows` (called by
+  `register_configured_models`) registers each configured model's record twice, in one `register_capabilities_batch`:
+  over the built-in row as a static entry (`capabilities_from_row`), and, through `configured_override`, every field it
+  sets that a `CapabilityOverride` has (`max_output_tokens` and the request fields among them) as the model's override.
+  That override now ranks first for every request the model sends, above what refusals teach and what the provider
+  publishes. A `null` in the record is left out of it, so the published or learned fact answers there, and no longer
+  the built-in row. Its static entries carry the same request fields, so the process logs the static-entry WARNING once
+  a configured model; leaving them out of `capabilities_from_row` quiets it and changes nothing a request sends.
+  `gateway/provider_pool.py` builds Anthropic models with no `max_tokens` (they take the model's cap where one is
+  known, where they had 4,096) and OpenAI and OpenRouter models with no client of their own.
+- `14-eng-ai-bot-agents`: passes `max_tokens` from its config to every model; builds no OpenAI model with a client of
+  its own; reads no request field from the registry.
+- `14-eng-ai-bot-agent-admin` and `14-eng-ai-bot-agent-reports`: build no chat model (admin imports only
+  `threetears.models.DEFAULT_FAST_MODEL`; reports imports nothing of `threetears.models`), so nothing here reaches them.
+  Neither is checked out beside this one and the `gh` token is refused for `bluelabsio`; both were read through a
+  shallow clone over SSH.
+- `scriob`: passes its own `max_tokens` (`SCRIOB_CHAT_MODEL_MAX_TOKENS`, default 4096) through `create_chat_model`;
+  reads no request field; builds no OpenAI client of its own.
+- `samhla`: passes its own cap (`CHAT_MAX_OUTPUT_TOKENS`) through `create_chat_model`; reads no request field.
+- metallm (`api/src`): reads none of the removed fields. Its `model_capability_overrides` table, loaded by
+  `services/capability_overrides.py` `load_capability_overrides` and set by the admin `set_capability_override`
+  route (`PUT /{model_id}/capability-override`), registers `CapabilityOverride`s, so an admin's `max_output_tokens`
+  there is now the cap a request is lowered to, and the cap a model built with no `max_tokens` is sent with. It binds
+  `llm_max_completion_tokens` only when it is above 0; at its default 0 its Claude models are built with no cap and
+  take the model's own (published, learned or overridden), up to 128,000, where `ChatAnthropic` gave them its
+  profile's cap or 4,096. It gains the default-client swap and the resends.
+- `discodon` (an evals host): builds tool turns on the evals `Model` (`Model.turn_session`, in
+  `discodon/evals/completion_clients.py`) and imports `threetears.models` (`discodon/llm/connections.py`), so its process
+  has the declared-facts source; it reads its facts from the Models API only once it calls
+  `load_published_request_facts`.
+
+### core: a takeover no longer drops an edit saved at a stale trailer's own number
+
+**Fixed.** `OpLogTail` decided "committed" from the `Op-Seq` number alone, with the stale-trailer verdict kept only
+in memory. When an op-log was made again (a memory-only broker restarted, a stream deleted: it numbers from 1)
+behind a history whose newest trailer was `Op-Seq: N`, its first N saved edits reused those numbers. A process
+taking the repository over read "trailer N, log head N" as committed, put the folder back as HEAD has it and
+replayed nothing: the edits were gone, with no error, and the sweep committed nothing. In the same process, any
+commit outside the folder (it moves HEAD) cleared the verdict, with the same loss at the next save.
+
+Each commit under a tail's folder now also carries `Op-Seq-Hash: <digest>`, a digest of the id and bytes of the op
+its `Op-Seq` names; the trailer counts only while the log holds that op at that number. A trailer from before the
+digest (`Op-Seq` alone) is judged by time: when the stream stored the op at its number more than 60 seconds after
+that commit's committer time, the commit cannot hold it and the trailer is stale. Both are read from git and the
+log on every read, so every process, a takeover's included, reaches the same verdict. A log made again (empty,
+short of the trailer, or holding other ops at its number) reads as stale and is replayed whole, never refused;
+only a log that kept its numbering past a purge of the op the trailer names raises (`GitStoreError`, or the
+`OpLogError` `OpLog.replay` raises for a start it purged).
+
+**Added (nats):** `OpRecord.stored_at`: when the stream stored the op, by the broker's clock (JetStream's message
+timestamp, the same on every replay), set by `OpLog.replay`; `None` by default, for a record built by hand.
+
+**Consumers:** nothing to change; `Op-Seq` and `committed_seq_from` are unchanged, and a commit gains one trailer
+line. An op-log that does not stamp its records (`stored_at` left `None`) keeps the number rule for a bare trailer:
+stale only while it is ahead of the log, so a restart in that window can still lose an edit saved at the stale
+number, until the first commit under the folder. The time rule assumes the broker's clock runs no more than 60
+seconds ahead of the committing process's; a skew past that reads a current bare trailer as stale and replays its
+ops onto the HEAD that holds them. Edits made again up to the trailer's number within 60 seconds of its commit fall
+back to the number rule. The log must keep the op the newest trailer names: a stream purged up to and including
+that op, its numbering kept, now raises where it used to replay; a trim must never pass it. The sweep logs such a
+folder (`git_store.safety_commit.failed`) and goes on to the others. To recover, delete the stream: `OpLog.open`
+makes it again, it reads as a log made again, and the ops it still held are lost. One commit touching the folders of two pending
+tails was already refused ("commit them apart") when their `Op-Seq` values differed; it is now refused also when
+the two numbers match, since their digests differ.
+
+### core: the sweep's hand-edit warning test runs the sweep itself
+
+**Fixed (tests).** `test_status_lists_hand_edits_and_the_sweep_warns_about_old_ones` polled for the sweep loop's
+`git_store.dirty` warning for two seconds against a file written that instant with `safety_idle=0`, so the verdict
+turned on the host's speed and on the file clock against the process clock; it failed on slow pool hosts. It now
+runs `GitRepo.sweep()` once, with the old edit's time set an hour before its own mtime and a fresh edit inside the
+window, and asserts which path is warned about; `test_a_listener_can_tell_the_sweeps_commits_from_an_intents` runs
+`GitRepo.sweep()` too. `.testament.toml` keeps the hand-edit cutoff's clock live at `GitRepo.sweep`, where it is
+now read. Nothing for a consumer to do.
+
+### core: a commit listener can tell the sweep's commits from a caller's
+
+**Added.** `CommitResult.swept`: `True` on a commit the git store's own sweep made (saved edits left idle past
+`safety_idle`), `False` on every commit a caller asked for. A host that meters its users' commits from
+`on_committed` counts an intent once and can now leave the sweep's commit of the same edits out, or count it apart.
+A forwarded commit is always a caller's, so the wire format is unchanged. `GitRepo.sweep()` runs the sweep's pass
+once, now, on the writer, and returns the commits it made: for a host that opened a repository its last writer left
+with saved edits. Nothing for a consumer to do.
+
+### interfaces, object-store, agent-tools: a signed URL a client uploads a file to
+
+**Added:** `threetears.interfaces.media.PresignedUploadStore`, a runtime-checkable Protocol for a store that can sign an
+upload: `presigned_put_url(key, *, content_type, size_bytes, expires_in=300, tagging=None) -> PresignedUpload`. It is
+separate from `ObjectStore`, so no existing implementer or fake changes. `threetears.interfaces.media.PresignedUpload` is
+a frozen dataclass of the signed `url` (left out of its repr) and `headers: Mapping[str, str]`, the headers the
+signature binds, named as the store's backend names them. The store builds them because only it knows what it signed:
+an Azure or GCS store returns its own (`x-ms-blob-type`, `x-goog-*`), and no caller adds S3's. `S3ObjectStore`
+implements it, signing `ContentType`, `ContentLength` and (when given) `Tagging` and returning `Content-Type`,
+`Content-Length` and `x-amz-tagging`, so S3 refuses an upload of another size or type, or one that leaves the tag out.
+It signs on the same worker thread and kept client as `presigned_get_url`, and raises `ValueError` outside S3's own
+limits (1 byte to 5 GiB, 1 second to 7 days). `EncryptedObjectStore` and `FilesystemObjectStore` do not implement it (an
+upload straight to the backend would skip the encryption; a filesystem has nothing to sign).
+
+`threetears.agent.tools.upload`: `presign_upload(filename=, content_type=, size_bytes=, expires_in=, tagging=)` reads
+the store and the verified customer off the call scope, builds the key under the new
+`threetears.interfaces.media.PENDING_UPLOADS_CATEGORY` (`pending-uploads`) and returns a frozen `UploadTicket`
+(`object_key`, `url`, the store's `PresignedUpload.headers` copied unchanged as the exact headers the client sends, an
+aware-UTC `expires_at`). `require_own_upload(key)` refuses any key that is not one of that customer's pending uploads,
+and logs why without the key. Both fail closed with
+`UploadError`, which never carries the URL. `threetears.agent.tools.call_scope` gains `owning_scope_label(context)`, the
+scope label `produce` already used, now shared.
+
+`threetears.interfaces.media.object_key_category(key)` answers the category of a key `build_object_key` made, or `None` for
+one it could not have made, so one module owns the key layout.
+
+**Changed:** `stream_result_to_object_store` raises `ProduceObjectError` for the category `pending-uploads`, so a
+produced object can't pass as a client's upload. Nothing in the Hub, the SDK or the survey product uses that name.
+
+**Consumers:** nothing to change; neither metallm nor scriob calls `presigned_put_url`. A host implementing
+`PresignedUploadStore` for another backend returns a `PresignedUpload` carrying that backend's headers. To take
+uploads, wire an `S3ObjectStore` (not an `EncryptedObjectStore`) into the tool pod. An upload is temporary: it is in no catalog, and its URL can replace it, even just after it expires. The tool that accepts one
+copies it through `stream_result_to_object_store`, returns that handle and deletes the upload. Uploads nobody accepts are
+the host's to remove, by its orphan sweep or a bucket lifecycle rule on the signed tag. An upload from a browser needs a
+CORS rule on the bucket allowing `PUT` from the page's origin with `Content-Type` (and `x-amz-tagging` when a tag is
+signed). On AWS a tagged upload also needs `s3:PutObjectTagging`. Signing checks neither, so without them the pod logs a
+signed upload and the browser's is refused.
+
+### enforcement: the no-whole-reads gate lets a table bounded by one partition read whole, and prints each read
+
+**Added:** `NoWholeReadsConfig.partition_bounds`, a table onto
+`threetears.enforcement.no_whole_reads.PartitionBound(partition=..., reason=...)`: a table that holds one partition's
+derived rows alone, rebuilt from that partition's source (one story's index). A read of a declared table of any of
+these kinds passes: `whole-select`, `whole-aggregate`, `whole-delete`, `whole-update`, `non-key-where`,
+`unbound-where`, `unknown-schema` (a filtered read of a declared table with no key) and `unknown-predicate` (a
+predicate interpolated at run time); `truncate`, `whole-maintenance`, `whole-copy-out` and `unkeyed-sort` (a keyset
+listing's sort column with no index fitting it) are judged as before. So does a call into a function whose every
+whole read is one, and a `whole-call` (`rebuild()`) reaching only such functions, or rebuilds of them. The bound is
+applied per relation inside the SQL judge: a declared table counts as read by key, so a join of it to another table's
+whole read (`FROM entities e JOIN accounts a ON a.owner = e.name`, `FROM entities, accounts`) still reports that
+table, and a join from it by the other table's key passes. Every read the bound is what lets through is printed and
+warned on each run, `partition-bound <partition> <path>:<line> in <function>: <kind> <table> -- <reason>`; one an
+exemption or a declaration already accepts is printed by that alone. A read of any table not declared is judged as
+before. A bound with a reason under 30 characters
+(`partition-bound-no-reason`), no partition (`partition-bound-no-partition`), on a table no declaration the gate
+reads creates (`partition-bound-unknown-table`), or that no whole read goes through (`partition-bound-unused`) is a
+finding, and lets nothing through.
+
+**Changed:** the relations an `UPDATE ... FROM` or a `DELETE ... USING` names beside its target are judged as reads,
+as a `SELECT`'s relations are (owner ruling 2026-12-23): one read by no key of its own and no join to a keyed relation
+(`non-key-where`, `unbound-where`, `whole-select` with no `WHERE`, `unknown-predicate` beside a bare interpolation) is
+reported, whether the target is keyed or not; one joined by its key to a keyed relation passes, and bound arrays
+(`FROM unnest($1::uuid[]) AS u(id)`, several arrays alike) read no table. A `SET`'s `IS DISTINCT FROM` names no
+relation. In a write, a derived table or a CTE's body, an unqualified column-to-column condition (`WHERE tid =
+aid`) now joins that level's own relations, as it already did at a statement's top level and as an `ON` does; before,
+it counted every relation there as read by key, as if compared with an outer row. It binds an outer row's column only
+in a subquery that has one (in a predicate, a select list, an expression such as `IS DISTINCT FROM (SELECT ...)`, or
+a `LATERAL` item), over one relation. One declared key compared with another (`({_key_row(t, key)}) =
+({_key_row(k, key)})`, each side a key list the code qualifies inside its own interpolation, so the walk reads both as
+`{pk}`) joins a level of exactly two relations by their keys: a relation's key equal to itself is no condition, so the
+two sides are those two relations', and a staged change set or bound rows on one side key the other. Over three or more
+relations it cannot say which two it joins, so it joins none and keys none: a third relation joined to the stage only
+by a column that is not its key (`DELETE FROM t USING stage s, lookup o WHERE ({pk}) = ({pk}) AND o.label = s.label`)
+is reported, and so is the target. A `WITH` whose CTEs are followed by an
+`INSERT INTO`, `UPDATE ... SET` or `DELETE FROM` and no `SELECT` (`WITH gone AS (DELETE FROM t WHERE id = $1
+RETURNING tid) DELETE FROM u WHERE owner = $2`) is SQL, judged as any write is, its CTE's write included; before,
+only a `WITH` holding a `SELECT ... FROM` was taken for SQL, so neither write was judged. The write's words must be
+upper case, as a statement's verb is, so prose stays prose. A query written in parentheses with more after them (`(SELECT ...) UNION
+(SELECT ...)`, `(SELECT ...) ORDER BY k LIMIT 9`), or handed straight to a call running it (`execute("((SELECT
+...))")`), is SQL the gate judges and the use-the-helper rule shapes; before, it was taken for text and nothing in it
+was judged. One parenthesised group alone, not run where it is written, stays a fragment (a scalar subquery, a derived
+table's body) judged in the statement that splices it in. 3tears' own `ScopeEpochs._read_changed` writes its legs'
+columns as named (`"pending"`, `"epoch"`, `"scope"`), the same statement, so the gate reads each leg's key and index. A `CREATE VIRTUAL TABLE ... USING vec0(...)` (sqlite-vec) declares a table
+keyed by its `PRIMARY KEY` column or its `rowid`; its reads were `unknown-schema`. A raw statement interpolating a
+loop name that `declared_parameters` declares (`for table in self._tables`, declared as `<function>.table`) is
+judged once per declared table, as that option's documentation says, not as written with its relation unknown.
+
+**Fixed (#1653):** a Python module's DDL strings are replayed in source order, whatever their nesting, so a
+module-level `DROP INDEX` written after a migration function's `CREATE INDEX` drops it. A migration's downgrade (a
+function named `downgrade`, or one registered with `@<registry>.downgrade(n)`) is not replayed, so its `DROP` of
+what the upgrade creates does not drop it from the schema the gate judges against. A column's inline
+`REFERENCES` is a foreign key, named `<table>_<column>_fkey` (or by its `CONSTRAINT` name), so an `fk:` purpose
+naming one is no longer `index-fk-unknown`.
+
+**Consumers:** nothing to change in the two repos that run this gate: `14-eng-ai-bot` develop `09cf82546` and
+`14-eng-ai-bot-agents` develop `df08319b7`, walked with their own test configs, report nothing from this entry. Before
+the declared-key join above, `14-eng-ai-bot` reported its staged Arrow delete, `src/aibots/hub/broker/proxy.py:3694`
+(`_stage_rows`, `unknown-schema {}`: `DELETE FROM {table} USING (SELECT DISTINCT ... FROM "L3Rows") AS "L3Keys"
+WHERE ({_key_row(request.table, key)}) = ({_key_row(_KEYS_ALIAS, key)})`, the CTE emptying its declared transient
+stage), and its caller `:3918` (`_copy_rows`, `calls-whole-read _stage_rows`); the unqualified-condition change read
+that key match as a condition on the target alone. The delete reads the target by its key, so the repo changes
+nothing. The `WITH` ending in a write changes nothing there either: no source module in 3tears, `14-eng-ai-bot` or
+`14-eng-ai-bot-agents` writes one, and each gate's findings are the same with it (3tears 0, `14-eng-ai-bot` 3, all
+from the no-lone-fragment entry, `14-eng-ai-bot-agents` 0). A repo whose tables each hold one partition's derived
+rows (scriob's engine index)
+declares them in `partition_bounds` with the reason; an index declared on a table only through a module-level
+`DROP INDEX` after a function's `CREATE INDEX` is now dropped, as the database drops it; a downgrade's DDL is no
+longer replayed. A repo declaring a bound sees a join of the bounded table to another table read by no key reported,
+naming the other table. A repo may see new findings on an `UPDATE ... FROM` or a `DELETE ... USING` whose source
+table is read by no key: key it (join it on its key to the keyed target, or to bound rows such as
+`unnest($1::uuid[])`), or, for a whole read by nature (a schema change's dedup before a unique index), take the
+exemption or `whole_read` declaration the same read as a `SELECT` would take. A write, derived table or CTE body whose only
+narrowing is an unqualified column-to-column condition (`DELETE FROM t USING a WHERE tid = aid`, `DELETE FROM t WHERE
+id = parent_id`) is now reported: qualify the columns and bind the key. A statement opening with a parenthesised
+query and more after it, or run as written, is judged for the first time, and its whole reads are reported as any
+statement's are.
+
+### agent-audit: a tenant's own name is allowed in its create and rename audit details
+
+**Changed.** `tenant.create` and `tenant.rename` may carry `name` in their details: a tenant's name is an
+admin-chosen organization name beside its tenant id, no person's. No other tenant event gets it (`tenant.member.*`,
+`tenant.suspend` still refuse a `name`). A host may now write it; nothing else changes for a consumer.
+
+### core: the L1 ledger's thread holds no store
+
+**Fixed.** `L1Ledger`'s thread kept the last hand-off it settled bound while it waited for the next one, and a write
+hand-off names its store, so a `SQLiteBackend` its owner dropped stayed alive, its connection open, until another
+store handed off or the next measure (#1640). The thread now drops it after every pass. Nothing for a consumer to do.
 
 ### core: a BigQuery dataset as an L3
 
@@ -772,6 +1567,11 @@ outcomes go.
 scheduled launch is refused. Nothing runs until you build a `ScheduleTicker` and call it. Build one per environment at boot, then call
 `tick()` every minute or so, and once with `deploy=` when a new build is serving.
 
+**Consumers:** discodon (develop 4d1932d32) runs schedules: its ticker and schedule actions are
+`discodon/evals/schedules.py` and `discodon/evals/schedule_actions.py`, and `discodon/evals/host.py` sets the two caps
+from `DD_BUDGET_EVAL_MONITORING_MAX_COST_USD` and `DD_BUDGET_EVAL_MONITORING_DAY_CAP_USD`. Nothing more to do. No other
+consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: a page where people label judged outputs, the ones the judges disagree on first
 
 **Added:** `label_queue_list` serves the outputs a person should label next, and `label_queue_rate` records the answer
@@ -782,6 +1582,11 @@ run, result or case id.
 **Hosts:** a person's label is recorded as theirs only where `EvalHost.attests_person` vouches for the caller on
 `label_queue_rate`; otherwise the call is refused and nothing is written. A label a model drafted and a person confirmed
 is stored as an agent's (`CalibrationRating.confirmed_draft`, durable minor 17.11) and never counts as a person's.
+
+**Consumers:** discodon (develop 4d1932d32) serves the queue at `/eval/label` (`discodon/web/routes/evals.py` calls
+`label_queue_list` and `label_queue_rate`), and its `attests_person` (`discodon/evals/attestation.py`) vouches for a
+repo owner's own GitHub web session alone. Nothing more to do. No other consumer imports `threetears.evals` (at the
+commits named under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: a writer eval says when its judge's recorded answers were about an older rendering of the page
 
@@ -843,6 +1648,12 @@ the label queue and a blind read (#1566, above). Not yet: re-judging a stored ce
 second-judge and temperature lenses on unit dimensions, the quick path, and freezing judge cases from stored units or
 from people's labels of them.
 
+**Consumers:** discodon (develop 4d1932d32) declares unit dimensions in its seed corpus (`unit_rubric` in
+`discodon/evals/seed/corpus.py` and its `*_full_loop_v1` templates) and renders what the persona was shown into
+`unit_material` for them (`discodon/evals/kinds/persona/cell.py`). A template with no unit dimension keeps its
+fingerprint. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is
+named `THREETEARS_...`").
+
 ### evals: a name imported from the schema, kernel or host root loads only what it needs (#1567)
 
 **Changed:** `threetears.evals.schema`, `threetears.evals.kernel` and `threetears.evals.kernel.host` serve each name of
@@ -878,6 +1689,52 @@ spent on the caller's event loop each time. The class is now built once a proces
 `claude_agent_sdk.ClaudeSDKClient` as each call opens its session rather than when it was built, so a client patched
 or swapped after a model was made is the one that model runs.
 
+**Consumers:** metallm (develop a33e9caee) and scriob (develop f992ef287) run subscription models, and their tests that
+fake the CLI patch `claude_agent_sdk.ClaudeSDKClient` (with `langchain_claude_code.claude_chat_model.ClaudeSDKClient`
+and `claude_agent_sdk.client.ClaudeSDKClient.__init__`) around each call, which the model now reads as the call opens
+its session: nothing to change. No other consumer builds a subscription model (at the commits named under "each setting
+3tears reads is named `THREETEARS_...`").
+
+### models: the Claude CLI pool on claude-agent-sdk 0.2.201, whose CLI knows claude-sonnet-5-6
+
+- **Changed:** `packages/models` requires `claude-agent-sdk>=0.2.201,<0.3`. The CLI bundled with 0.2.163 (2.1.286)
+  did not know `claude-sonnet-5-6` and logged every call on it as `[claude-code:unrecognized_model]`; 0.2.201's
+  (2.1.354) is the first that knows it, and 0.2.200's (2.1.353) does not. The root `pyproject.toml`'s cooldown
+  exemption for the SDK moves to admit 0.2.201 and nothing newer.
+- **Checked:** every private SDK member the session pool reaches (`ClaudeSDKClient._query` and `._transport`,
+  `Query._send_control_request`, `.sdk_mcp_servers` and `._sdk_mcp_bridges`, `SubprocessCLITransport._process`, the
+  transport's module `anyio`) is unchanged in 0.2.201, and `SdkMcpBridge` is byte-identical. The SDK still has no
+  public call for the `apply_flag_settings`, `mcp_set_servers` or `rewind_conversation` requests.
+- **Changed, the SDK:** 0.2.201 no longer spawns `claude -v` before a CLI start; it reads the version from the CLI's
+  init message. The CLI is the transport's one spawn, still through the module's `anyio`, so the pool's fork-free
+  start covers it. The pool no longer sets `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK`: it skipped that spawn, and on 0.2.201
+  it would only hide the SDK's warning that a CLI is too old to report its version, which a too-old CLI should give.
+- **Release gate:** the live Claude CLI batch (`scripts/test-live-claude-cli.sh`) also runs each of its schema shapes,
+  invoked and streamed, on the pool with `thinking={"type": "disabled"}` on `claude-sonnet-5-6`
+  (`THREETEARS_LIVE_CLAUDE_CLI_THINKING_OFF_MODEL`), and fails unless every one answers in its schema. The subscription
+  model sends no thinking as `--thinking disabled`, which that model refuses at every effort; the bundled CLI 2.1.354
+  answers the refusal by sending the request again without the thinking field and sends no `disabled` to that model
+  again in the session, so the model then thinks, at the effort the call pins. The case also reads each pooled CLI's
+  own arguments and environment and fails unless it was launched with `--thinking=disabled`, `--effort=low` and
+  `CLAUDE_CODE_EFFORT_LEVEL=low`.
+- **Changed, the subscription model:** a caller that passes `thinking={"type": "disabled"}` itself and names no effort
+  is sent effort `low`, the lowest the CLI takes, in the flag and in `CLAUDE_CODE_EFFORT_LEVEL`; it was `high`. A
+  deliberate subscription-route rule: the CLI cannot be asked for no thinking on a model that refuses `disabled` (it
+  drops the field and the model thinks, at the effort sent), so the cheapest effort stands in. On a model that can
+  switch thinking off, effort still bounds the reply's own spend, so those answers may be shorter than at `high`. No
+  per-model fact is read. A call that gives no thinking at all keeps `high`, as on the API route, and so does one
+  that asks for thinking; a named effort is sent as named.
+- **Added:** each pooled CLI start logs its thinking and effort at DEBUG ("A pooled Claude CLI's thinking and
+  effort"), so a reply shorter or slower than expected can be traced to them.
+
+**Consumers:** a host on the `claude-cli` extra resolves claude-agent-sdk 0.2.201 or newer. A host with a 14-day
+`exclude-newer` cooldown (metallm's `api/pyproject.toml` has one) needs the same `claude-agent-sdk` exemption, or its
+lock cannot resolve 0.2.201 until 2027-01-04. The wheel grows from about 103 MB to 158 MB (linux x86_64). Only a
+subscription call that passes `thinking={"type": "disabled"}` and names no effort moves, from `high` to `low`: in
+metallm that is the cheap stages (`services/model_answer.py`, which passes it); its other calls, which give no
+thinking, keep `high`. A caller that wants `high` with thinking off names it (`effort="high"`). Each pooled CLI is
+keyed on its effort, so calls at different efforts do not share one.
+
 ### core: the loop-stall guard counts no time a turn spends in a module's first import
 
 `threetears.core.testing.loop_stall` takes the CPU a turn spends running an import that loads a module off that turn
@@ -896,6 +1753,11 @@ undecided, or unreadable), and nothing where every check is. The campaign JSON g
 the report input `Aspect.aa` (left out while empty), and the caveat list a class B `aa_check` caveat per aspect whose
 check is not `met`, which the typed first screen ranks. A page with no arm set up twice is unchanged.
 
+**Consumers:** discodon (develop 4d1932d32) serves the campaign JSON as the package writes it (`GET
+/api/v1/evals/reports/{campaign_id}`, and the page's `campaign.json` download) and reads no field of it, so shape 7
+passes through unread. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears
+reads is named `THREETEARS_...`").
+
 ### search: the SearXNG notice says why an engine was unresponsive (#1559)
 
 **Changed:** `SearxngAdapter` keeps the reason SearXNG gives for each entry of `unresponsive_engines` (an
@@ -903,6 +1765,12 @@ check is not `met`, which the typed first screen ranks. A page with no arm set u
 log: `braveapi (access denied)`; an entry with no reason names the engine alone. The notice reads "searxng reported
 engines unresponsive, so this result set is narrower than the query: ..." instead of "searxng engines did not answer,
 ...". Hosts that match on the old wording must match on the new one; no code in this repo does.
+
+**Consumers:** discodon (develop 4d1932d32) already expects the new wording in its tests ("searxng reported engines
+unresponsive"); its seeded `dj_research_judgement_v2` case findings quote the old text as recorded data, which nothing
+matches. metallm (develop a33e9caee) hands each notice's text to its agent as it is
+(`api/src/graph/turn/execute/shape.py`), so its agent reads the new wording; it matches none. No other consumer reads
+the notice (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: unverifiable claims re-checked on the web after the run, as a reading of their own (#1553)
 
@@ -1120,6 +1988,11 @@ stays above what its grading bills.
 
 **Hosts:** a caller that states no `spend_mode` sees no change: its sweeps record `apparatus`, as before. A build before this one launches a taken-up arm as apparatus, so deploy every process that takes sweeps up together.
 
+**Consumers:** discodon (develop 4d1932d32) has no code that calls `sweep_launch`; its operators reach it through the
+evals tool, where a sweep stating no mode records `apparatus` as before. No
+other consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named
+`THREETEARS_...`").
+
 ### evals: one re-grade of a result applies at a time, in any process (#1475)
 
 **Fixed:** two claims re-grades of one result could interleave so the second's trace write landed between the first's
@@ -1139,6 +2012,12 @@ since when it is held, before anything is read, called or written. Wait for that
 `job_poll` if it is a `result_regrade_claims` job, then re-grade again if a criterion is still lost. A build before
 this one does not honour the guard, so deploy every process that re-grades a store together.
 
+**Consumers:** discodon (develop 4d1932d32) calls `regrade` once, from `regrade_lost` in `discodon/evals/story_sets.py`,
+on a pass's own fresh results (`tools/eval_story_sets.py --regrade-lost`), which no other re-grade holds; a
+`ConflictError` there stops that command, naming the guard. `eval_regrade_guard` is in its runtime document types
+(`tests/unit/audit/test_registry.py`). No other consumer imports
+`threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: a criterion a re-grade lost is reported as lost, not as redefined (#1479)
 
 **Changed:** under `claims_definition="current"`, a re-grade report (`Regrade`, and the `result_regrade` action's
@@ -1151,6 +2030,10 @@ a definition mismatch. It is still graded again by the same route, under the sam
 graded under another definition than today's, each a `RegradedCriterion`.
 
 **Hosts:** a host that reads `claims_redefined` to find what a re-grade will take reads `claims_lost` beside it.
+
+**Consumers:** discodon (develop 4d1932d32) keeps each `Regrade` whole (`regrade_lost` in
+`discodon/evals/story_sets.py`) and reads neither `claims_redefined` nor `claims_lost`: nothing to change. No other
+consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: a claims re-grade counts a lost write's grade once, and a lost cell does not split a stored-web run
 
@@ -1435,6 +2318,11 @@ not measured (`PROMOTIONS.toml`).
 shipped `editor.md`. A report writer template created from now on scores `report_writer.most_important_takeaway` in
 place of `report_writer.first_screen`; a template already stored keeps the rubric it was created with.
 
+**Consumers:** discodon (develop 4d1932d32) reads neither `report_writer.first_screen` nor
+`report_writer.most_important_takeaway`, and its scripted editor reads the rubric items from the system text it is sent
+(`tests/unit/evals/scripted_writer.py`), so it names item 1 as `editor.md` does: nothing to change. No other consumer
+imports `threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: an analyst's page over evidence that has since moved says so
 
 **Fixed:** the analyst's page a campaign is served (`campaign_report`, `report_read`) no longer reads as the
@@ -1450,6 +2338,11 @@ words unchanged. A report over the campaign's current evidence, the code-only pa
 **Hosts:** the served page of a campaign whose evidence moved since its report gains that first line (a rendered-page
 change; a host pinning page strings or the HTML's first callouts sees it). `ReportDocument.needs_regeneration` and the
 JSON form are unchanged.
+
+**Consumers:** discodon (develop 4d1932d32) serves the package's page as rendered, so a moved campaign's page gains the
+line; its campaigns page reads `needs_regeneration` and `why_regenerate` (`web/src/evals/CampaignsPage.tsx`), which are
+unchanged. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named
+`THREETEARS_...`").
 
 ### evals: the headline is the campaign's most important conclusion, and a judged host measure is named (#1465)
 
@@ -1476,6 +2369,11 @@ alone (`Advice: keep v1.`, no longer `Advice: keep v1. v2 is level with it.`).
 dropped, not pooled)`), where it was dropped with no word. It still never ranks. Its text (a rationale, a label), an
 undescribed string, a directionless count and the engine's own judged families stay quiet.
 
+**Consumers:** in discodon (develop 4d1932d32), the judge-graded grounded share
+(`discodon/evals/kinds/persona/grounded_claims.py`, `graded_by="judge"`) is now named in `unreported_observations`, and
+still does not rank; its pages' leads change as above. Nothing to change in its code. No other consumer imports
+`threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: true, false and undetermined claims, and the false share of the decided ones (#1399)
 
 **Added:** three diagnostic readings of a claim criterion, none of which ranks (owner, 2026-12-09: displayed only, for
@@ -1485,6 +2383,10 @@ false over true and false: an undetermined claim is in neither part, so an arm t
 check reads neither better nor worse on it, as it reads better on `<c>_false_share`. A cell with no decided asserted
 claim has no decided share. The counts need one new stored count, `ClaimTally.asserted_true` (core minor 15.27,
 optional), so a tally stored before it carries none of the three until its cell's claims are counted again.
+
+**Consumers:** no consumer reads the three readings or `ClaimTally.asserted_true`: discodon (develop 4d1932d32) declares
+and reads none of them. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears
+reads is named `THREETEARS_...`").
 
 ### evals: several candidates read against the control in one sitting (#1397)
 
@@ -1502,6 +2404,10 @@ read's answer. It returns the person's progress through the sitting (`BlindSitti
 which names that read's arms. The core is `share_cases`, `sitting_order` and `blind_sitting` in
 `threetears.evals.analysis.blind_read`.
 
+**Consumers:** discodon (develop 4d1932d32) vouches for a person's answer in a sitting: its `attests_person` lists
+`blind_read_sitting_answer` (`discodon/evals/attestation.py`). It draws no sitting in code. No other consumer imports
+`threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
 ### evals: a campaign read narrowed to one aspect (#1397)
 
 **Added:** `blind_read_create` and `claim_read_create` take `read_aspect` (ops: `aspect`): one aspect of the campaign,
@@ -1510,6 +2416,10 @@ one template's rubric, and a pair read can name the reference and one candidate 
 read over aspects of more than one template, with no aspect named, is refused with a remedy that names the aspects.
 An aspect is also reached by the name its page prints, and a read drawn over one is named by the aspect's label.
 An unknown aspect, and an aspect without a campaign, are refused.
+
+**Consumers:** discodon (develop 4d1932d32) draws no read in code; its operators draw them through the evals tool,
+where a campaign read over aspects of more than one template now names an aspect. No other consumer imports `threetears.evals` (at the commits
+named under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: runs counted under two claim cuts never pool (#1439)
 
@@ -2294,6 +3204,10 @@ failed. Before this only the report's caveat list held them.
 `Claims` and `Document` are provisional, served by `threetears.evals.quick` (`from threetears.evals.quick import Claims,
 Document`), not the package root, whose names are the stable ladder. `Answer.documents` is optional and defaults to `None`, so a runner returning an
 `Answer` without it is unchanged; nothing stored gains a field.
+
+**Consumers:** no consumer uses the quick path's `Claims` or `Answer.documents`: discodon (develop 4d1932d32) imports
+only `threetears.evals.quick.as_host`, in a test. No other consumer imports `threetears.evals` (at the commits named
+under "each setting 3tears reads is named `THREETEARS_...`").
 
 ### evals: a host's own readings of a claim criterion's grade
 
@@ -4204,6 +5118,359 @@ where the cgroup is not the limit; testament's runners set it to 4, so no test r
 
 **Consumers:** none unless the variable is set. A set value that is not a whole number of at least 1 (an empty one
 included) raises `ValueError` where the count is first read, at a tool pod's boot or a pool's first sizing.
+
+### backup, object-store, interfaces: a backup engine closes the store it owns
+
+**Fixed:** `BackupEngine` and `ClusterBackup` had no `aclose()` and kept their store private, inside an
+`EncryptedObjectStore` that had no `aclose()` either, so an app that built an engine over an `S3ObjectStore` could not
+close its aiobotocore client through the engine, and each build left an aiohttp session open ("Unclosed client
+session") unless the app kept the store's handle itself.
+
+**Added:** `BackupEngine(..., owns_store=False)` and `ClusterBackup(..., owns_store=False)`, with `aclose()`. With
+`owns_store=True` the engine closes the store once; a second `aclose()` closes nothing. With the default it closes
+nothing and the store stays the caller's, as every resource handed to a 3tears class does (`BigQueryL3Backend`'s
+`owns_client`). Either way a closed engine refuses: every later call that reads or writes the store raises
+`threetears.backup.EngineClosedError` (a `RuntimeError` naming the engine), since an `S3ObjectStore` opens a new client
+on its next request after `aclose()` and nothing would close that one; `ClusterBackup.get_manifest` raises it rather
+than `ManifestNotFoundError`, and a close that lands while `ClusterBackup.create_backup` is dumping raises it once,
+from the database the run reached, rather than logging each remaining database at ERROR as "FAILED to dump" and
+recording it as a `DatabaseFailure`. Both engines share the store and its close (`threetears.backup.store.EngineStore`).
+`EncryptedObjectStore.aclose()` closes the inner store when it has an `aclose`, and does nothing over one that does
+not (a `FilesystemObjectStore`).
+`threetears.interfaces.media.ClosableObjectStore`: a runtime-checkable Protocol for a store with `aclose()`, which
+`S3ObjectStore` and `EncryptedObjectStore` satisfy. It is separate from `ObjectStore`, as `PresignedUploadStore` is, so
+no existing implementer or fake changes. Proven over a real `S3ObjectStore` and aiohttp session against a local S3
+listing: the session is closed after an owning engine's `aclose()`, open after a non-owning one's, and no session
+opens for a call after the close.
+
+**Changed:** the epoch-bypass gate (`threetears.enforcement.epoch_discipline`) no longer counts an object store's
+`delete_many(keys)` as a row delete. It matched `delete_many` by name alone; every L3 backend's takes
+`(table, keys, *, max_rows, conn=None)`, so a call with one argument and no keyword is an object store's. The two
+waivers that excused such calls (`BackupEngine.apply_retention`, `EncryptedObjectStore.delete_many`) are gone. It now
+also watches `delete_many_returning`, which it did not see at all; its one call,
+`SchemaBackedCollection._delete_rows_returning`, is `delete_rows`' own body and is listed with it as the write path.
+
+**Consumers:** scriob changes at its 0.101.0 relock. In its pushed code (develop `f992ef2`, chore/3tears-0.101
+`d88e511`), `build_backup_engine` (`server/src/scriob_server/backup/store.py`) builds an `S3ObjectStore` as a local and
+returns only the `BackupEngine`; `build_backup_runner`, `build_restore_tester` and `build_disaster_recovery` each build
+one engine through it at app start. Each engine's store is never closed: one aiohttp session left open per engine per
+app start, plus one per build in tests and scripts. At the relock: pass `owns_store=True` in `build_backup_engine`, and
+`await engine.aclose()` for each engine at shutdown. 14-eng-ai-bot builds neither engine any more (its hub backup
+engine is retired), so nothing to change there.
+
+### backup: retention judges only the backups the caller names as verified
+
+**Fixed:** `BackupEngine.plan_retention` / `apply_retention` and `ClusterBackup.plan_retention` / `apply_retention`
+ran GFS retention over every backup listed under the prefix, and a listing cannot tell a backup that restores from one
+that does not. After nights whose backups failed restore verification, the next prune kept the newest backup of each
+daily, weekly and monthly slot, the unverified ones included, and deleted the older backups that restore.
+
+**Added:** `eligible: Collection[str] | None = None`, keyword-only, on all four methods and on `GfsRetention.select`,
+which both engines call. `None` judges every listed backup, as before. Given, the policy judges only the listed
+backups whose key is in it: any other listed backup holds no slot, pushes no judged backup out, and is never deleted
+by retention. A key naming no listed backup is ignored, and an empty `eligible` judges nothing and deletes nothing. A
+`str` or `bytes` `eligible`, or one holding a key that is not a `str`, raises `TypeError` before anything is
+deleted: a string is a collection of its characters, and a `UUID` never equals a record's key, so either would judge
+nothing silently. A `BackupEngine` backup's key is its object key; a `ClusterBackup` set's is `str(backup_id)`, the
+key its decision records already carry. `RetentionDecision.not_judged` (a tuple of `BackupRecord`, default empty, so
+every existing construction still works) lists the backups retention was told not to judge, newest first; `keep` and
+`delete` hold judged backups only. The `gfs retention evaluated`, `retention pruned` and `set retention pruned` log
+lines carry its count as `not_judged`. A non-empty `eligible` that matches none of the listed backups logs `retention
+eligible matched no listed backup` at WARNING, with the listed and eligible counts and one sample key of each: keys in
+the wrong form (run ids for object keys, object keys for `str(backup_id)`) would otherwise prune nothing on every
+night while the bucket grows, with `keep=0 delete=0` at INFO the only sign.
+
+**Consumers:** with `eligible` unset nothing changes, and the defect stays: unverified backups still push restorable
+ones out. scriob changes at its 0.101.0 relock. In its pushed code (develop `f992ef2`, chore/3tears-0.101 `d88e511`),
+`BackupRunner._prune_best_effort` (`server/src/scriob_server/backup/runner.py:120`) calls
+`self._engine.apply_retention()` with no argument, and its engine Protocol `BackupCapable` declares
+`apply_retention(self)` (line 41), so nothing in scriob passes `eligible` yet. At the relock: widen `BackupCapable` to
+`apply_retention(self, *, eligible: Collection[str] | None = None)`, pass `eligible=` the object keys (`s3_key`) of its
+`backup_runs` rows whose verification passed, and delete the runs whose verification failed itself with
+`BackupEngine.delete_backup(key)`, since retention never prunes a backup it was not told to judge. Its runner prunes
+before it verifies the new backup (`_prune_best_effort` runs before `_verify_best_effort`, lines 110-111), so the
+newest backup is always `not_judged` when that prune runs and is judged from the next night's. A `ClusterBackup`
+caller deletes a failed set with `ClusterBackup.delete_set(backup_id)`.
+
+### backup: the globals dump connects to the dsn's own database
+
+**Fixed:** `PostgresDriver.dump_globals_argv` and `YugabyteDriver.dump_globals_argv` pass `--database=<the dsn's
+database>` to `pg_dumpall` / `ysql_dumpall`. Both tools ignore the database named in `--dbname` and connect to
+`postgres`, then `template1`, unless `--database` names one, so a backup role with no CONNECT on those two failed
+every `ClusterBackup.create_backup` at its first step ("User does not have CONNECT privilege"). The database is read
+from either dsn form libpq takes: a URI (its path, or a `dbname` query parameter) or `key=value` pairs. A dsn naming
+no database, or a name libpq would expand as a connection string (one holding `=` or starting `postgres://` /
+`postgresql://`), gets the argv it got before.
+
+**Added:** `make_temp_db_provisioner(..., template=None)`: a name makes the temp database `CREATE DATABASE ...
+TEMPLATE "<name>"`, for a restore role that may not CREATE EXTENSION and needs a template already holding them.
+`BackupConfig.excluded_databases` (default empty; a tuple or list of names, anything else raises `ValueError`):
+databases a cluster backup leaves out by exact name. Each one present in the cluster is logged at WARNING and
+recorded in the new `BackupManifest.excluded_databases`; a manifest written before reads it as empty, and an
+exclusion does not make a set incomplete. A database the role cannot connect to is still recorded failed in the
+manifest unless it is named here; nothing is left out on its own.
+
+**Consumers:** nothing to change. A host whose backup role may connect only to its own databases now gets a
+backup: hand `create_backup` a dsn naming a database the role can connect to, and name in `excluded_databases`
+every other database it cannot, or each is recorded failed and the set is incomplete. A host whose restore role may
+not CREATE EXTENSION passes `template=` a database holding the extensions its dumps create.
+
+### backup: a dump or restore tool that cannot be started is named
+
+**Fixed:** when `pg_dump`, `ysql_dump`, `pg_restore`, `psql`, `ysqlsh` or a dumpall tool was not on PATH, the error
+read only `[Errno 2] No such file or directory`: under uvloop the `FileNotFoundError` that
+`asyncio.create_subprocess_exec` raises carries no filename, so nothing said which tool was missing.
+`threetears.backup.process.stream_stdout`, `feed_stdin` and `pipe_through` now start their child through one spawn,
+which raises the same error type with a message naming the program: `[Errno 2] ysqlsh not found on PATH
+(/usr/local/bin:/usr/bin)`. The PATH is the child's own (the `env` passed in, else this process's); nothing else of
+`env` is printed, since it carries `PGPASSWORD`. A program given as a path reads `<path> does not exist`, a program
+on PATH whose interpreter or loader is missing reads `<program> is at <path> but cannot start`, and one that is
+found but not executable raises `PermissionError` reading `<program> cannot be executed: permission denied (PATH:
+...)`. The spawn's own error is chained as `__cause__`. `RestoreVerifier.verify` over a `BackupEngine` whose
+restore tool is missing raises it with that message.
+
+**Consumers:** nothing to change. A caller catching `FileNotFoundError` or `PermissionError` still catches it.
+scriob's backup status, its alert email and its catalogue record `str(exc)`, so they now name the missing tool.
+
+### nats: a key watch moves to the successor at a credential renewal, with no moment unwatched
+
+**Fixed:** a key watch (`NatsKvBucket.watch_key`, `watch_prefix`) stayed on the connection a credential renewal
+replaced, and noticed only once that connection had closed and its wait for a frame ran out: up to three heartbeats
+with no listener for its consumer (scriob on 0.74.0, at every 1 h renewal: five watches a pod, about 14 s each, carrying
+ACL cache invalidations). Its unsubscribe on the closed connection then logged a contained WARNING with a traceback.
+The renewal now moves each watch as it moves a plain subscription (`NatsClient.renew_connection`): it subscribes the
+watch's inbox on the successor before the successor becomes current, and after the same hold moves the watch onto it,
+taking first what the old inbox still holds. The consumer is kept, so every write reaches the watcher once and in
+order; while both inboxes are subscribed the server pushes each delivery to both, and the watch skips the copy by the
+consumer's delivery number. A delivery neither inbox kept (a gap in those numbers) ends the consumer for a replacement,
+as before. A watch lost any other way is still replaced when it notices, and its replacement's first delivery is the
+key's latest message, which the watch does not yield again when it is the one it last yielded. An unsubscribe refused
+because the connection is closed or draining is the inbox already dropped, logged at DEBUG; any other failure is still
+contained. A watch cancelled while it waited on a closed connection now ends: nats-py answers that cancel with
+`ConnectionClosedError`, which the watch took for the close and replaced its consumer, running on.
+
+**Consumers:** nothing to change. The renewal's handover logs `key_watches_moved` beside `subscriptions_moved`.
+
+### nats: the NATS user JWT TTL is `THREETEARS_NATS_USER_JWT_TTL_SECONDS`, and the responder reads it too
+
+**Breaking:** `NATS_USER_JWT_TTL_ENV` is now `"THREETEARS_NATS_USER_JWT_TTL_SECONDS"`, and only that name is read.
+`FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`, the name before, is no longer read: a deployment that still sets only it
+gets the 24 h default. There is no fallback.
+
+**Changed:** `AuthCalloutResponder` (and `AuthCalloutResponder.from_secret`) take `user_jwt_ttl_seconds: int | None =
+None`. With none given, the responder mints the TTL `nats_user_jwt_ttl_seconds()` reads, the same reading a client's
+`renew_credential` schedules against by default, so one setting keeps the minted `exp` and the renewal cadence equal;
+unset, both are `DEFAULT_NATS_USER_JWT_TTL_SECONDS` (86,400 s) as before. A value given still wins. A set value that is
+no positive whole number of seconds, which a client takes as an unknown TTL and only re-checks, refuses the
+responder's construction with `ValueError` naming the variable, since it cannot mint an unknown lifetime.
+
+**Added:** the responder owns the TTL floor its consumers each kept. `AuthCalloutResponder` and `from_secret` take
+`longest_request_seconds: float = SYNC_REPLY_BUDGET_SECONDS` (30 s, `renew_credential`'s own default): the longest
+request its clients carry across a renewal. At construction a TTL that `unsafe_renewal_reason(ttl,
+longest_request_seconds=...)` names, one at or below the longest request plus `REAUTH_MARGIN_SECONDS` (90 s), is
+refused with `ValueError` naming `THREETEARS_NATS_USER_JWT_TTL_SECONDS` and the reason, whether the TTL was given or
+read from the environment. The judge is the client's own, which until now could only log an ERROR every renewal cycle
+and run on. A responder built with a TTL it now refuses, below 121 s at the 30 s default, fails to start: pass the
+longest request your clients make, or a longer TTL. A TTL of 0 or below is refused too, naming the value, since a
+credential minted with it is expired as it is issued.
+
+**Consumers:** set `THREETEARS_NATS_USER_JWT_TTL_SECONDS` where `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS` was set.
+- 14-eng-ai-bot `docker/docker-compose.yaml:631`: set `THREETEARS_NATS_USER_JWT_TTL_SECONDS` in place of
+  `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`.
+- 14-eng-ai-bot `src/aibots/hub/security/auth_callout_responder.py:212-266`: stop reading the variable, build the
+  3tears responder with no `user_jwt_ttl_seconds` and with `longest_request_seconds=120` (its model-call time), and
+  delete `MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS` with its own check: the 3tears responder's default and floor decide,
+  by the same inequality.
+- 14-eng-ai-bot `tests/unit/hub/security/test_auth_callout_responder.py:61`: `_TTL_ENV` hardcodes
+  `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`; read the exported `NATS_USER_JWT_TTL_ENV` instead, and delete the cases
+  on `MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS` with that constant.
+- 14-eng-ai-bot `src/aibots/hub/app.py:2676`: a comment names `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`; name
+  `THREETEARS_NATS_USER_JWT_TTL_SECONDS`.
+- 14-eng-ai-bot-agents: no change; its tests (`tests/unit/runtime/test_nats_credential_ttl.py`,
+  `test_data_version.py`) read the exported `NATS_USER_JWT_TTL_ENV`, which carries the new name.
+- A consumer that kept its own TTL setting or floor to keep both sides equal (scriob's `config.py`) can drop both for
+  this variable and `longest_request_seconds`.
+- scriob `server/tests/integration/test_authed_nats.py` (branch `chore/3tears-0.101`): the floor refuses any TTL of
+  90 s or less, whatever `longest_request_seconds` is, so its short-TTL tests fail at construction:
+  `_callout_server(user_jwt_ttl_seconds=...)` building the responder (`:134`), `_SHORT_TTL_SECONDS = 4` (`:168`), the
+  `short_ttl_callout` fixture (`:174`) and the renewal test that uses it (around `:251`). Rewrite them as 3tears'
+  own tests do (`packages/nats/tests/integration/test_server_reported_credential_ttl_live.py`): a small longest request,
+  `longest_request_seconds=2.0`, passed to the responder and to the client's `renew_credential`, and the shortest TTL
+  the responder then accepts, `REAUTH_MARGIN_SECONDS + 2 + 1` (93 s); the renewal fires about a second after each
+  connect, and the test waits past one minted TTL rather than three.
+
+### every package: each setting 3tears reads is named `THREETEARS_...`
+
+**Changed:** every environment variable 3tears defines is read under a `THREETEARS_` name (owner ruling,
+2026-12-23). Each is a clean rename: the old name is no longer read, and nothing falls back to it.
+
+| Old | New | Where it is read |
+|---|---|---|
+| `MIGRATION_ENFORCEMENT_MODE` | `THREETEARS_MIGRATION_ENFORCEMENT_MODE` | `threetears.core.data.migrations.enforcement.get_enforcement_mode`, `MigrationYugabyteConfig.mode_env_var` |
+| `AUDIT_DETAILS_ENFORCEMENT_MODE` | `THREETEARS_AUDIT_DETAILS_ENFORCEMENT_MODE` | `AuditDetailsConfig.mode_env_var` |
+| `AUDIT_ROW_DELETES_ENFORCEMENT_MODE` | `THREETEARS_AUDIT_ROW_DELETES_ENFORCEMENT_MODE` | `AuditRowDeletesConfig.mode_env_var` |
+| `AWAIT_RACE_ENFORCEMENT_MODE` | `THREETEARS_AWAIT_RACE_ENFORCEMENT_MODE` | `AwaitRaceConfig.mode_env_var` |
+| `CACHE_ENFORCEMENT_MODE` | `THREETEARS_CACHE_ENFORCEMENT_MODE` | `CacheEnforcementConfig.mode_env_var` |
+| `CODEBASE_CONVENTIONS_ENFORCEMENT_MODE` | `THREETEARS_CODEBASE_CONVENTIONS_ENFORCEMENT_MODE` | `CodebaseConventionsConfig.mode_env_var` |
+| `COERCE_ENFORCEMENT_MODE` | `THREETEARS_COERCE_ENFORCEMENT_MODE` | `CoerceCoverageConfig.mode_env_var` |
+| `DEPENDENCY_ALIGNMENT_ENFORCEMENT_MODE` | `THREETEARS_DEPENDENCY_ALIGNMENT_ENFORCEMENT_MODE` | `DependencyAlignmentConfig.mode_env_var` |
+| `DICT_STATE_ENFORCEMENT_MODE` | `THREETEARS_DICT_STATE_ENFORCEMENT_MODE` | `DictStateConfig.mode_env_var` |
+| `FAKE_PARITY_ENFORCEMENT_MODE` | `THREETEARS_FAKE_PARITY_ENFORCEMENT_MODE` | `FakeParityConfig.mode_env_var` |
+| `GREP_Q_PIPEFAIL_ENFORCEMENT_MODE` | `THREETEARS_GREP_Q_PIPEFAIL_ENFORCEMENT_MODE` | `GrepQPipefailConfig.mode_env_var` |
+| `INVALIDATION_LISTENER_ENFORCEMENT_MODE` | `THREETEARS_INVALIDATION_LISTENER_ENFORCEMENT_MODE` | `InvalidationListenerConfig.mode_env_var` |
+| `JWT_ALG_PINNING_ENFORCEMENT_MODE` | `THREETEARS_JWT_ALG_PINNING_ENFORCEMENT_MODE` | `JwtAlgPinningConfig.mode_env_var` |
+| `LOGGER_COVERAGE_ENFORCEMENT_MODE` | `THREETEARS_LOGGER_COVERAGE_ENFORCEMENT_MODE` | `LoggerCoverageConfig.mode_env_var` |
+| `NATS_ENFORCEMENT_MODE` | `THREETEARS_NATS_ENFORCEMENT_MODE` | `NatsWrapperConfig.mode_env_var`, nats' own wrapper gate |
+| `NO_SILENT_SWALLOW_MODE` | `THREETEARS_NO_SILENT_SWALLOW_MODE` | `NoSilentSwallowConfig.mode_env_var` |
+| `STDLIB_LOGGING_ENFORCEMENT_MODE` | `THREETEARS_STDLIB_LOGGING_ENFORCEMENT_MODE` | `NoStdlibLoggingConfig.mode_env_var` |
+| `PRINT_LOG_LINES_ENFORCEMENT_MODE` | `THREETEARS_PRINT_LOG_LINES_ENFORCEMENT_MODE` | `PrintLogLinesConfig.mode_env_var` |
+| `SINGLE_RETURN_ENFORCEMENT_MODE` | `THREETEARS_SINGLE_RETURN_ENFORCEMENT_MODE` | `SingleReturnConfig.mode_env_var` |
+| `UNDERSCORE_AUDIT_MODE` | `THREETEARS_UNDERSCORE_AUDIT_MODE` | `UnderscoreAccessConfig.mode_env_var` |
+| `RECORD` | `THREETEARS_EVALS_RECORD` | `threetears.evals.providers.Model`, `threetears.evals.quick.tools.RECORD_ENV` |
+| `<VARIABLE>_FALLBACKS` | `THREETEARS_EVALS_<VARIABLE>_FALLBACKS` | `threetears.evals.providers.wire.fallback_key_variables` |
+| `DELIVER_PRESIGN_TTL_SECONDS` | `THREETEARS_DELIVER_PRESIGN_TTL_SECONDS` | `threetears.agent.tools.deliver` |
+| `REPORT_PRESIGN_TTL_SECONDS` | `THREETEARS_REPORT_PRESIGN_TTL_SECONDS` | `threetears.agent.tools.report` |
+| `DELIVER_TIMEOUT_SECONDS` | `THREETEARS_DELIVER_TIMEOUT_SECONDS` | `threetears.agent.tools.config.get_deliver_timeout` |
+| `REPORT_TIMEOUT_SECONDS` | `THREETEARS_REPORT_TIMEOUT_SECONDS` | `threetears.agent.tools.config.get_report_timeout` |
+| `MCP_ADMIN_USER_ID` | `THREETEARS_MCP_ADMIN_USER_ID` | `threetears.mcp.EnvVarIdentityProvider(user_id_env_var=)` default |
+| `MCP_E2E_URL` | `THREETEARS_MCP_E2E_URL` | `threetears.mcp.PlatformHttpClient.from_env(url_env_var=)` default |
+| `MCP_ADMIN_EMAIL` | `THREETEARS_MCP_ADMIN_EMAIL` | `PlatformHttpClient.from_env(email_env_var=)` default |
+| `MCP_ADMIN_PASSWORD` | `THREETEARS_MCP_ADMIN_PASSWORD` | `PlatformHttpClient.from_env(password_env_var=)` default |
+| `NATS_CONF` | `THREETEARS_NATS_CONF` | the NATS test container `threetears.core.testing.fixtures` starts |
+| `RESTORED_DATABASE_URL` | `THREETEARS_BACKUP_RESTORED_DATABASE_URL` | `threetears.backup.verify.make_subprocess_hook(dsn_env=)` default: the variable a post-restore hook reads the restored dsn from |
+| `HITL_MAX_SLOTS`, `HITL_SESSION_TTL_SECONDS`, `HITL_REAPER_INTERVAL_SECONDS` | `THREETEARS_SCRAPE_SIDECAR_HITL_MAX_SLOTS`, `..._HITL_SESSION_TTL_SECONDS`, `..._HITL_REAPER_INTERVAL_SECONDS` | the scrape sidecar image (`packages/scrape/sidecar/hitl.py`) |
+| `DISPLAY_NUM`, `SCREEN_GEOM`, `PORT`, `BIND_HOST` | `THREETEARS_SCRAPE_SIDECAR_DISPLAY_NUM`, `..._SCREEN_GEOM`, `..._PORT`, `..._BIND_HOST` | the sidecar's `entrypoint.sh`, `hitl.py` and `main.py`, its Dockerfile `ENV` and compose file |
+| `CHROMIUM_PATH`, `EGRESS_PROXY`, `EGRESS_NAME`, `UI_SCALE` | `THREETEARS_SCRAPE_SIDECAR_CHROMIUM_PATH`, `..._EGRESS_PROXY`, `..._EGRESS_NAME`, `..._UI_SCALE` | the sidecar's `main.py` and `openbox-autostart` |
+
+This repository's own test gates move the same way: `PARTITION_ENFORCEMENT_MODE`, `JSONB_ENFORCEMENT_MODE`,
+`L2_SCOPE_WIRING_ENFORCEMENT_MODE`, `EAGER_BUCKET_OPEN_ENFORCEMENT_MODE`, `KV_OPEN_ENFORCEMENT_MODE`,
+`KV_GRANT_ENFORCEMENT_MODE`, `L2_SCOPE_ENFORCEMENT_MODE` and `REUSE_ENFORCEMENT_MODE` each gain the `THREETEARS_`
+prefix; `RECORD_KEYED_GOLDEN` is `THREETEARS_RECORD_KEYED_GOLDEN`, `HOT_PATH_ORACLE_REGEN` is
+`THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN`, `SHAPE_MOVE_PINS` is `THREETEARS_EVALS_SHAPE_MOVE_PINS`, the evals on-ramp
+harness's `ONRAMP_LIVE` and `ONRAMP_CONTROL_REF` (`scripts/onramp-agent.sh`) are `THREETEARS_EVALS_ONRAMP_LIVE` and
+`THREETEARS_EVALS_ONRAMP_CONTROL_REF` (it reads `THREETEARS_EVALS_RECORD`, and refuses a live run while a
+`THREETEARS_EVALS_<VARIABLE>_FALLBACKS` list is set, as `scripts/rekey_judge_recording.py` refuses a replay while
+`THREETEARS_EVALS_RECORD` is), `SCRAPE_SIDECAR_IMAGE` is `THREETEARS_SCRAPE_SIDECAR_IMAGE`, and the
+search smoke test's `SEARXNG_BASE_URL`, `SEARXNG_ALLOW_PRIVATE` and `SEARXNG_REQUIRE_RESULTS` are
+`THREETEARS_LIVE_SEARXNG_BASE_URL`, `THREETEARS_LIVE_SEARXNG_ALLOW_PRIVATE` and
+`THREETEARS_LIVE_SEARXNG_REQUIRE_RESULTS`. `scripts/test.sh` keeps a run local while `THREETEARS_EVALS_RECORD` is
+set, where it watched `RECORD`, and now also while a `THREETEARS_LIVE_SEARXNG_*` variable is set, which its
+`THREETEARS_LIVE_*` gate already matches: the SearXNG smoke test runs where its instance is, never skips on the pool.
+`tests/enforcement/test_settings_are_threetears_named.py` fails on any read of a variable that is not `THREETEARS_...`
+or one of its listed third-party names (`ANTHROPIC_API_KEY`, `PATH`, the Claude CLI's `CLAUDE_CODE_*`, and the rest,
+each with why). It walks every python file in the repository (the packages, the scrape sidecar, `scripts`, `docker`,
+`docs`, the examples), leaving out only directories whose name starts with `.`, so a new tree is walked by default; it
+does not read shell scripts, Dockerfiles, compose files or CI YAML, and a module's helper handed the environment only
+by a call in another module is not seen as reading it. A planted source holding each read shape it claims is flagged,
+and its `THREETEARS_` twin passes.
+
+**Added:** `BackupConfig.from_env` takes the passphrase as a secret reference too: `THREETEARS_BACKUP_PASSPHRASE_REF`
+(`k8s://backup/passphrase`, or any scheme `threetears.core.security.secret_refs.resolve_secret` resolves), beside the
+raw `THREETEARS_BACKUP_PASSPHRASE`. Both set raises `ValueError`, and so does a reference that does not resolve. The
+reference is resolved once, when `from_env` builds the config, which then holds the passphrase in a `SecretStr`; a
+`k8s://` one reads the mount under `THREETEARS_DATASOURCE_SECRETS_DIR` (`/var/run/secrets/3tears` by default). The
+passphrase is never in a message or a log line, and neither is a `_REF` value that does not parse as a reference (it
+may be the passphrase, pasted into the wrong variable): it is described by its length and form. The dump and restore
+tools inherit the process environment when the engine is given no `env`, so a raw passphrase there reaches each of
+them; a `k8s://` reference keeps it out (an `env://NAME` one only moves it to `NAME`).
+
+**Fixed:** `k8s://` secret references read the file's exact bytes, decoded as UTF-8
+(`threetears.core.security.secret_refs`). Text mode's universal newlines turned a `\r\n` or a lone `\r` into `\n`,
+so one secret resolved to two values by scheme, and a backup made with a passphrase holding `\r` would not decrypt
+under `THREETEARS_BACKUP_PASSPHRASE_REF=k8s://...`. A file that is not UTF-8 now raises `SecretResolutionError`
+naming the reference, where it raised `UnicodeDecodeError` quoting a byte of the secret. The two other credential
+files 3tears reads move off text mode the same way: the numbers caller token (`file://`) and the MCP channel's app
+key file (`threetears.mcp.channel.read_key`, which used the locale's encoding).
+
+**Fixed:** a `secret_refs` refusal never quotes a string that has not parsed as a usable reference. `parse_ref`,
+`validate_ref` and `resolve_secret` quoted the whole string when it did not parse, named an unknown scheme or held a
+malformed `env://` name, in the `SecretResolutionError` and in its WARNING line, so a secret pasted where its reference
+belongs was printed and logged. Such a string is now described by its length, whether it holds `://`, and its scheme
+when one parses; a parsed reference with a known scheme is still named. The `datasources` connection configs,
+`DatasourceConfig` and `ExportConfig` set pydantic's `hide_input_in_errors`, since their `ValidationError` printed a
+refused `*_ref` field's input whole.
+
+**Consumers:** a deployment, CI job or script that sets an old name sets the new one instead; the old one is now
+ignored. A post-restore hook built with `make_subprocess_hook`'s default reads `THREETEARS_BACKUP_RESTORED_DATABASE_URL`
+(the child is handed only the new name). A deployment of the scrape sidecar image built from this release sets its
+`THREETEARS_SCRAPE_SIDECAR_*` names; an image built before reads the old ones. Searched on 2026-12-23 after a fetch,
+each at its default branch's remote head, and every line number below is at that commit: `14-eng-ai-bot` develop
+09cf82546, `14-eng-ai-bot-agents` develop df08319b7, `14-eng-ai-bot-agent-admin` develop 4242e142c,
+`14-eng-ai-bot-agent-reports` develop f7f27c641, `metallm` develop a33e9caee, `discodon` develop 4d1932d32, `samhla`
+main 57b4bb06c, `scriob` develop f992ef287 and `faidh` develop 40acc81e2. Each was searched for the old names in the
+table above, for `monkeypatch.setenv`/`delenv` of a gate mode, for a `mode_env_var=` or `*_env_var=` argument passing an
+old name, and for `EnvVarIdentityProvider` and `PlatformHttpClient.from_env` built on their defaults. A branch not yet
+merged that holds more is named with its commit. What each holds:
+
+- `14-eng-ai-bot`: `src/aibots/hub/app.py:3934` builds `EnvVarIdentityProvider()` with the default, so the hub's
+  admin user id is now read from `THREETEARS_MCP_ADMIN_USER_ID`, where it was `MCP_ADMIN_USER_ID`; no file in the
+  repository sets either, so the deployment that sets it renames it. `scripts/aibot-mcp-server.py:147` passes
+  `principal_id=`, so it reads neither. `CLAUDE.md:273` (`UNDERSCORE_AUDIT_MODE=report`),
+  `docs/guides/cache-primitives.md:18` (`CACHE_ENFORCEMENT_MODE`) and `docs/guides/fake-protocol-parity.md:15`
+  (`FAKE_PARITY_ENFORCEMENT_MODE`) name old names, as do finished plans under `docs/done/`. Its migration gate names its
+  own variable (`FOURTEENAIBOTS_MIGRATION_ENFORCEMENT_MODE`) and is unaffected.
+- `14-eng-ai-bot-agents`: `tests/enforcement/test_migration_yugabyte_safety.py:41` passes
+  `mode_env_var="MIGRATION_ENFORCEMENT_MODE"` (and its docstring, line 10, names it). It keeps working, since the name
+  is passed, but it is 3tears' old name: pass the consumer's own name or drop the argument for
+  `THREETEARS_MIGRATION_ENFORCEMENT_MODE`.
+- `14-eng-ai-bot-agent-admin`: the same as `14-eng-ai-bot-agents`, at the same lines of its
+  `tests/enforcement/test_migration_yugabyte_safety.py`. `scripts/agent-admin-mcp-server.py:151` passes `principal_id=`
+  to `EnvVarIdentityProvider`, so it reads neither admin id name.
+- `14-eng-ai-bot-agent-reports`: none of the old names.
+- `metallm`: every `PlatformHttpClient.from_env` call passes its own `METALLM_*` names, and
+  `scripts/metallm-mcp-server.py:172` passes `principal_id=`, so nothing it runs changes. Two comments describe the
+  old defaults as `MCP_*`: `api/tests/enforcement/test_from_env_uses_metallm_names.py:3` and
+  `scripts/metallm-mcp-server.py:158`.
+- `discodon`: the `pyproject.toml` comment on `providers.Model`'s key failover names `<VARIABLE>_FALLBACKS`; its evals
+  client passes `api_key=` (`discodon/evals/completion_clients.py`), so no fallback list is read.
+- `samhla`: none of the old names.
+- `scriob`: develop holds none of the old names. Its branch moving it to 0.101, `chore/3tears-0.101` at d88e51164, adds
+  `server/tests/enforcement/test_await_race.py:59` and `engine/tests/enforcement/test_await_race.py:57`, which call
+  `monkeypatch.delenv("AWAIT_RACE_ENFORCEMENT_MODE")`, and `server/tests/enforcement/test_dict_state_detection.py:77`,
+  which calls `monkeypatch.delenv("DICT_STATE_ENFORCEMENT_MODE")`. The configs no longer read those names, so these
+  positive controls do not clear the mode: with `THREETEARS_AWAIT_RACE_ENFORCEMENT_MODE=report` set they fail with no
+  clue why. Each clears the `THREETEARS_` name instead.
+- `faidh`: `tests/enforcement/test_cache_primitive_usage.py:41` passes `mode_env_var="CACHE_ENFORCEMENT_MODE"`, which
+  still works since the name is passed; pass its own name or drop the argument. Its unmerged `feature/ingest-fixes` at
+  57abab1e8 also has `docker-compose.dev.yaml:131-134`, setting the sidecar's `SCREEN_GEOM`, `PORT`, `BIND_HOST` and
+  `EGRESS_PROXY` for the pinned image `nodriver-sidecar:v0.48.0`. Once that branch lands and moves to an image built
+  from this release, they become `THREETEARS_SCRAPE_SIDECAR_*`, with the comments at lines 120 and 123 and the
+  assertions that read them (`tests/unit/test_dev_outbound_proxy.py:268`, `tests/unit/test_dev_stack_services.py:105`).
+
+### tests: four tests that failed by host load wait for what they assert, or time what they bound
+
+**Fixed.** Nothing for a caller to change; each cause was the test's, proved before the fix.
+
+- core: `test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_read` read the copy's one ask after a
+  fixed 50 ms sleep, but the writer answers it only once its empty file is written and fsynced; at `-n 8` 75 of 400
+  runs read no answer yet, and stacks taken at a stall sat in `os.fsync` past 2 s. It now waits for the answer, then
+  for a few poll intervals in which a second ask would come. In `test_copy_follower_delta_files.py` one 60 s hang
+  cap, `_HANG_SECONDS`, bounds every `_until` condition (in place of 5 s caps an fsync on a shared disk outlasted),
+  every `folds.wait()`, which had no cap, and `_until_current`, which a count of 40 passes bounded.
+- core: `test_a_version_made_from_another_names_its_own_parts` asked `part_names` of a version it did not hold after a
+  newer one superseded it, racing the sweep the publish leaves on the store's thread (37 of 2,000 runs; with that
+  sweep settled first, 50 of 50). It holds the version with a lease, as `part_names` asks of its caller, and settles
+  the sweep before the asks, so the case is the same every run.
+- nats: `test_a_token_costs_within_twice_one_csprng_read` timed each side on the wall clock, one after the other; on a
+  host with every core busy a 9 ms run of tokens waited for a core in every run, and the ratio read 2.3-2.8x where the
+  thread's CPU read 1.31-1.42x. Both sides are now timed turn about on the thread's CPU clock
+  (`threetears.core.testing.calibrate.thread_cpu_seconds`), under the same 2x bound.
+- core: `test_a_duration_the_host_was_busy_for_every_time_could_not_measure` scripted a host 50 ms late with one tick
+  spanning the measured block, so the block's own wall time rode on the lateness: beside 24 CPU burners its first
+  attempt read 50.1-50.7 ms in 22 of 2,000 runs, missing the message's `50.0 ms`. The scripted host in
+  `test_loop_lateness.py` now ticks end to end across the block, each tick exactly as late as the script says, for
+  every test that scripts it.
+- core: the tests in `test_loop_lateness.py` whose host is scripted still read the process's real major page faults,
+  so a real fault during a scripted block marked the window untrusted. The scripted host now has its own fault
+  reading, scripted like its ticks (`_ScriptedHost.disk_waits`, none unless a test scripts faults), and the `scripted`
+  fixture puts it where `trusted` and `quietly` read faults on a call that names no `disk_waits=`:
+  `resource.getrusage`. The tests that script windows directly get no faults the same way (`unfaulted`). With the
+  real reading made to report 5 faults a read, every scripted-host test passes, and fails with that patch taken out;
+  the tests that time the real host keep the real reading.
+- core: `test_plans_and_calibrate.py`'s two quiet-host tests of `best_seconds_interleaved` read the real page faults
+  the same way (both failed with the real reading made to report 5 faults a read). One fixture, `quiet_host`, now
+  scripts the host's idle loop and its page faults together, for those two and the disk-wait test that already
+  scripted its faults; the two tests beside a real `HostTicker` keep the real reading.
 
 ## v0.100.1 -- 2026-12-20
 

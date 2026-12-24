@@ -23,7 +23,7 @@ class TestDefaults:
         assert config.repo_root == tmp_path
         assert config.migration_dirs == (tmp_path / "migrations",)
         assert config.exemptions_path is None
-        assert config.mode_env_var == "MIGRATION_ENFORCEMENT_MODE"
+        assert config.mode_env_var == "THREETEARS_MIGRATION_ENFORCEMENT_MODE"
         assert config.default_mode == MODE_REPORT
 
     def test_is_frozen(self, tmp_path: Path) -> None:

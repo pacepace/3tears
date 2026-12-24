@@ -140,11 +140,13 @@ from threetears.evals.analysis.report.parts.words import (
     PAIRED_BASIS_TEMPLATE,
     PAIRED_CASES,
     SHARED_CASES,
+    cases_counted,
     SHARED_CHANGES_NOTE,
     STRICT_INTERVAL_NOTE,
     STRICT_READ_ON,
     LUCK_WITHHELD_NOTE,
     NO_RANGE_NOTE,
+    GRADED_COUNT_TEMPLATE,
     TRIALS_COUNT_TEMPLATE,
     UNCORRECTED_NOTE,
     ZERO_FIRST_LEVELS,
@@ -155,7 +157,13 @@ from threetears.evals.analysis.report.parts.words import (
     change_words,
 )
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
-from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_TAGS, LUCK_UNKNOWN, luck_band, luck_beside, luck_said, likely_range_level
+from threetears.evals.analysis.report.luck_words import (
+    LIKELY_RANGE,
+    LUCK_TAGS,
+    LUCK_UNKNOWN,
+    luck_band,
+    likely_range_level,
+)
 from threetears.evals.analysis.report.setting_words import arm_setting_said
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report.keys.luck import (
@@ -288,7 +296,7 @@ def _read_by_luck(
         so=luck.said,
         strong=None,
         likely=likely is not None,
-        tip=[*change.tip, LUCK_TIP.format(said=luck_said(luck.luck), so=luck.said)],
+        tip=[*change.tip, luck.said if luck.opposed else LUCK_TIP.format(said=luck.figure, so=luck.said)],
     )
 
 
@@ -304,7 +312,7 @@ def _draws_ranges(context: ChartContext, lucks: Iterable[ChangeLuck | None], *, 
 def _row_note(change: _Change) -> str:
     """A change's note as the picture prints it at the row's end: its value, then what it comes to, with its luck
     (``-10 pts, likely worse (luck 6%)``)."""
-    so = luck_beside(change.so, change.luck.luck) if change.luck is not None else change.so
+    so = change.luck.beside(change.so) if change.luck is not None else change.so
     return ", ".join(part for part in (change.note, so) if part)
 
 
@@ -314,7 +322,8 @@ def _short_note(change: _Change) -> str | None:
     is short already."""
     if change.luck is None:
         return None
-    return LUCK_TAGGED.format(change=change.note, tag=LUCK_TAGS[luck_band(change.luck.luck)])
+    tag = change.luck.said if change.luck.opposed else LUCK_TAGS[luck_band(change.luck.luck)]
+    return LUCK_TAGGED.format(change=change.note, tag=tag)
 
 
 def _table_read(change: _Change, lucky: bool) -> LuckRead | None:
@@ -322,7 +331,7 @@ def _table_read(change: _Change, lucky: bool) -> LuckRead | None:
     change holds one (``lucky``), whose table keeps the note as the picture prints it."""
     if not lucky:
         return None
-    said = luck_said(change.luck.luck) if change.luck is not None else LUCK_UNKNOWN
+    said = change.luck.figure if change.luck is not None else LUCK_UNKNOWN
     return LuckRead(said=said, so=change.so, note=change.note or None)
 
 
@@ -407,7 +416,7 @@ def _in_one_form(
 ) -> tuple[list[_Change], Quantity]:
     """A chart's money changes on one ruler (#993): the ruler of the amounts they compare (every mean the input holds
     of the chart's measures, by the one owner of money's scale), so a change chart scales as its source set does and
-    never because an interval end sits near zero; in the changes' own form, capped by their widest interval. Each
+    never because an interval end sits near zero. Each
     change is redrawn at that ruler's factor, its note and tip respelled in it, and its measure's words name what its
     money is drawn per. Changes of any other unit are returned as they are.
 
@@ -425,13 +434,7 @@ def _in_one_form(
     if amounts is None:
         return changes, drawn
     scale = amounts.factor / drawn.factor
-    settled = forms.chart_changes(
-        amounts,
-        [change.value * scale for change in changes],
-        [abs(change.interval[1] - change.interval[0]) * scale for change in changes if change.interval is not None],
-        measure=money[0],
-        kind=changes[0].kind,
-    )
+    settled = forms.chart_changes(amounts)
     names = {measure_words(report_input, key): money_words(report_input, key, settled) for key in money}
 
     def respelled(text: str, numbers: Sequence[float], change: _Change) -> str:
@@ -524,7 +527,8 @@ def _level_quantity(context: ChartContext, key: str, keys: Sequence[str]) -> Qua
 
 def _passes(context: ChartContext, aspect: str | None) -> tuple[str | None, str]:
     """The base arm's pass rate on an aspect (the lead's where None) as its scoreboard counts it, its passes over its
-    usable trials beside it: what a reading or a pass-rate contrast is compared with."""
+    usable trials beside it, and how many it ran that nothing graded where there are some: what a reading or a pass-rate
+    contrast is compared with."""
     control = context.base
     try:
         board = aspect_board(context.report_input, aspect)
@@ -534,13 +538,16 @@ def _passes(context: ChartContext, aspect: str | None) -> tuple[str | None, str]
     row = board.get(control.id) if control is not None else None
     if row is None or row.passed is None or not row.usable:
         return None, ""
+    ungraded = max((row.ran or 0) - row.usable, 0)
     # The control's pass rate, its passes and trials counts of no measure.
     forms, rate = context.forms, TRIAL_PASS_NAME
     drawn = forms.chart_quantity("share", measure=rate, kind="trial")
     return (
         forms.chart_note(row.passed / row.usable * drawn.factor, drawn, measure=rate, kind="trial").text,
-        TRIALS_COUNT_TEMPLATE.format(
-            passed=context.forms.count_alone(row.passed).text, trials=context.forms.count_alone(row.usable).text
+        (GRADED_COUNT_TEMPLATE if ungraded else TRIALS_COUNT_TEMPLATE).format(
+            passed=forms.count_alone(row.passed).text,
+            trials=forms.count_alone(row.usable).text,
+            ungraded=forms.count_alone(ungraded).text,
         ),
     )
 
@@ -746,7 +753,7 @@ def _contrast_change(
         level = forms.chart_quantity("share", measure=key, kind=kind) if share else _level_quantity(context, key, keys)
         base: str | None = forms.chart_level(levels[0] * level.factor, level, measure=key, kind=kind).text
         cases = contrast.baseline_n_cases
-        count = SHARED_CASES.format(cases=forms.count_alone(cases).text) if cases else ""
+        count = SHARED_CASES.format(cases=cases_counted(cases, forms.count_alone(cases).text)) if cases else ""
     elif kind == "trial":
         base, count = _passes(context, contrast.aspect)
     else:
@@ -922,7 +929,7 @@ def _figure_changes(context: ChartContext) -> tuple[list[_Change], Quantity, tup
         if (contrast := arms_contrast(report_input, arm, control, key, aspect=aspect, kind=figure_kind(context, key)))
         is not None
         and contrast.delta is not None
-        and (contrast.luck is not None or contrast.luck_withheld is not None)
+        and (contrast_luck(report_input, contrast) is not None or contrast.luck_withheld is not None)
     }
     ranged = _draws_ranges(context, [contrast_luck(report_input, contrast) for contrast in held.values()])
     changes: list[_Change] = []
@@ -1326,7 +1333,11 @@ def setting_value(context: ChartContext, setting: str, arm: str) -> str | None:
     report_input = context.report_input
     control = next((held for held in report_input.arms if held.role == "control"), None)
     stated = next(
-        (held for held in (*(one for one in report_input.arms if one.id == arm), control) if held and setting in held.settings),
+        (
+            held
+            for held in (*(one for one in report_input.arms if one.id == arm), control)
+            if held and setting in held.settings
+        ),
         None,
     )
     value = stated.settings[setting] if stated is not None else None

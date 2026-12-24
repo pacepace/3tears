@@ -463,14 +463,16 @@ def test_off_the_pool_route_the_integration_step_is_not_run_and_the_gate_says_so
         pytest.param({"CI": ""}, True, True, id="ci-empty"),
         pytest.param({"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "a test"}, True, False, id="testament-off"),
         pytest.param({"TESTAMENT": "OFF"}, True, True, id="testament-off-upper-case"),
-        pytest.param({"RECORD": "1"}, True, False, id="record"),
-        pytest.param({"RECORD": ""}, True, False, id="record-empty"),
-        pytest.param({"RECORDING": "1"}, True, True, id="recording"),
+        pytest.param({"THREETEARS_EVALS_RECORD": "1"}, True, False, id="record"),
+        pytest.param({"THREETEARS_EVALS_RECORD": ""}, True, False, id="record-empty"),
+        pytest.param({"THREETEARS_EVALS_RECORDING": "1"}, True, True, id="recording"),
         pytest.param({"THREETEARS_LIVE_CLAUDE_CLI": "1"}, True, False, id="live"),
         pytest.param({"THREETEARS_LIVEX": "1"}, True, True, id="livex"),
         pytest.param({"TAVILY_API_KEY": "a-key"}, True, False, id="tavily"),
         pytest.param({"CLAUDE_CODE_OAUTH_TOKEN": "a-token"}, True, True, id="claude-token"),
-        pytest.param({"TESTAMENT": "off", "RECORD": "1"}, True, False, id="gate-and-off-without-a-reason"),
+        pytest.param(
+            {"TESTAMENT": "off", "THREETEARS_EVALS_RECORD": "1"}, True, False, id="gate-and-off-without-a-reason"
+        ),
     ],
 )
 def test_the_gate_says_the_unit_suite_runs_where_test_sh_runs_it(

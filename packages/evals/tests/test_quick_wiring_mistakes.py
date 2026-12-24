@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals import Answer, Eval, World
 from threetears.evals.analysis.report.verdict import MIN_CASES
 from threetears.evals.run import list_results
@@ -375,12 +376,12 @@ async def test_the_line_on_a_world_s_recording_claims_only_what_the_run_was_aske
         return _right(case)
 
     ev = Eval(CASES, World(tools=[_look], recording=recording)(looks), ["label"], k=1)
-    monkeypatch.setenv("RECORD", "1")
+    monkeypatch.setenv(RECORD_ENV, "1")
     await ev.run(store=":memory:")
     if asked is None:
-        monkeypatch.delenv("RECORD")
+        monkeypatch.delenv(RECORD_ENV)
     else:
-        monkeypatch.setenv("RECORD", asked)
+        monkeypatch.setenv(RECORD_ENV, asked)
     result = await ev.run(store=":memory:")
 
     (said,) = [line for line in result.disclosures if str(recording) in line]

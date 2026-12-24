@@ -24,10 +24,10 @@ a criterion reworded) is no longer found, and it is never dropped in silence. A 
 hold fails that arm's run at the miss, and the eval exits 1. The pairwise pass stops at the first call it does not
 hold and ends `failed`, so the run prints no share and exits 1. Either way the message names `judge.jsonl`, the call's
 inputs, its key, and each input that differs from the nearest recorded call, by its path
-(`evidence.pair[0].document`). If you meant the change, record the judge again with the `RECORD=1` command below, and
+(`evidence.pair[0].document`). If you meant the change, record the judge again with the `THREETEARS_EVALS_RECORD=1` command below, and
 re-pin the tests that read its shares, saying why.
 
-The judge was recorded again on 2026-12-10 with the `RECORD=1` command below, its writer turns replayed: the shipped
+The judge was recorded again on 2026-12-10 with the `THREETEARS_EVALS_RECORD=1` command below, its writer turns replayed: the shipped
 editor rubric renamed item 1 from "First screen" to "Most important takeaway", which changed every scoring prompt for
 that item and the pairwise pass's prompt.
 
@@ -41,7 +41,7 @@ A file deleted or gone stale is refused by name, with the key that would record 
 ANTHROPIC_API_KEY=... OPENROUTER_API_KEY=... uv run python -m threetears.evals examples/5-writer/writer.py
 ```
 
-No `RECORD=1`: a recording that is missing is made when its key is set, and one that exists is replayed. The run
+No `THREETEARS_EVALS_RECORD=1`: a recording that is missing is made when its key is set, and one that exists is replayed. The run
 writes:
 
 | File | What it holds | Key |
@@ -81,14 +81,14 @@ file is never recorded again over itself, so delete it by hand (the path matches
 `recordings/turns/<arm>-<skill12>-claude-sonnet-5-5-medium-r<revisions>/<case>-<snapshot12>.jsonl`), then run the
 record command again: every finished report replays free, and the deleted one is written and paid for again.
 
-**`judge.jsonl`.** Without `RECORD=1` a judge file that exists is replayed, and every call it lacks is refused. Once
+**`judge.jsonl`.** Without `THREETEARS_EVALS_RECORD=1` a judge file that exists is replayed, and every call it lacks is refused. Once
 the turn files are whole, record it again from the start, from `packages/evals/`:
 
 ```bash
-RECORD=1 ANTHROPIC_API_KEY=... OPENROUTER_API_KEY=... uv run python -m threetears.evals examples/5-writer/writer.py
+THREETEARS_EVALS_RECORD=1 ANTHROPIC_API_KEY=... OPENROUTER_API_KEY=... uv run python -m threetears.evals examples/5-writer/writer.py
 ```
 
-`RECORD=1` starts a judge file written before this run afresh and makes every judge call again, the pass's included.
+`THREETEARS_EVALS_RECORD=1` starts a judge file written before this run afresh and makes every judge call again, the pass's included.
 It never records over a turn file, so the reports replay free. The judge's settings (`temperature`, `max_tokens`) are
 part of what each call is matched on: change one after recording, and record the judge again with this command.
 
@@ -101,3 +101,9 @@ longer found: a run with no key refuses again, and one with both keys records th
 **Shortened to page one's caps, 2026-12-22.** Report documents are held to a short page one (a headline of 90 characters as printed, at most four entries, one-clause conditions, `compare`). These documents were written before it, so every submission in `turns/` was cut by rule at its own sentence and clause ends, its cut sentences moved into the first claim's text, and `compare` and `also_tested` filled from the snapshot. The retired undecided phrases were replaced one for one. No figure, block, caveat, ending or cost moved, and a draft that was sent back for a fault still holds it. The words are no longer verbatim what a model wrote: read them for shape, not for style.
 
 The judge's calls were keyed again to the shortened documents and nothing was sent: every line's answer, cost and cell are as recorded. So a judge's words may quote a headline the page no longer prints, and the shares below are its opinion of the pages as they read then. Recording both again is the paid command above.
+
+**A few words cut, 2026-12-24.** Money came to print cents under $100, so an amount runs longer (`$6.01` for `$6`) and
+entries of three reports ran past page one's caps: `r1 without its gates` on both arms and `r1 reading only bars` on
+the shipped one. Each lost a word or two and no figure ("the order is the same in every task" reads "the order holds
+in every task"), and the 18 judge calls about the two documents that moved are keyed to them as they read now, nothing
+sent.

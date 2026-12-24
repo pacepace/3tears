@@ -77,7 +77,12 @@ from threetears.conversations.requests.policies import (
     Verdict,
     policy_for,
 )
-from threetears.conversations.requests.store import MemoryRequestStore, RequestStore, StaleRequestError
+from threetears.conversations.requests.store import (
+    DuplicatePendingError,
+    MemoryRequestStore,
+    RequestStore,
+    StaleRequestError,
+)
 from threetears.conversations.requests.stream import Authenticate, stream_app
 from threetears.conversations.requests.words import read_yes_no
 from threetears.conversations.requests.yolo import (
@@ -119,6 +124,7 @@ __all__ = [
     "DeliveryRefused",
     "DeliverySender",
     "DeliveryStatus",
+    "DuplicatePendingError",
     "HeldCallRunner",
     "MemoryRequestStore",
     "NewRequest",

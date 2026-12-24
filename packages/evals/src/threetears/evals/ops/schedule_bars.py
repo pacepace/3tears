@@ -48,6 +48,7 @@ from threetears.evals.analysis.judge_profiles import judges_tiers
 from threetears.evals.analysis.reads import hold_to_read_budget
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.stats import interval_clears
+from threetears.evals.analysis.style import unread_trials_said
 from threetears.evals.kernel.analysis_measures import BarAdjudication, BarDecision, BarVerdict
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.host import Bar, BarRegistry, EvalHost
@@ -393,12 +394,18 @@ def _verdict(
         span = f"[{forms.lone(interval[0]).text}, {forms.lone(interval[1]).text}]"
         at = forms.lone(line).text
         cleared = interval_clears(interval, adjudication.threshold, margin=margin, higher_is_better=higher)
-        if cleared is True:
+        failed = 0 if verdict is None else verdict.n_failed_left_out
+        if cleared is True and failed:
+            decision = "undecided"
+            reason = f"its interval {span} lies wholly on the good side of {at} only over the trials that were read"
+        elif cleared is True:
             decision, reason = "cleared", f"its interval {span} lies wholly on the good side of {at}"
         elif cleared is False:
             decision, reason = "missed", f"its interval {span} lies wholly on the bad side of {at}"
         else:
             decision, reason = "undecided", f"its interval {span} straddles {at}"
+        if verdict is not None and (unread := unread_trials_said(verdict.n_unread, verdict.n_unread_left_out, failed)):
+            reason += f" ({unread})"
     return ScheduleBarVerdict(
         behavior=behavior,
         measure=adjudication.measure_id,

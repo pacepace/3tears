@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.quick import EXIT_OK, EXIT_REFUSED, EXIT_RUN_DID_NOT_COMPLETE
 from threetears.evals.quick.files import main
 
@@ -73,7 +74,7 @@ def _working_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     # Loading a Python file puts its directory on sys.path for the process; the test's process gets its own back.
     monkeypatch.setattr(sys, "path", [*sys.path])
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     monkeypatch.delenv("EXAMPLES", raising=False)
 
 
@@ -99,16 +100,16 @@ def test_a_recording_without_the_judge_s_example_calls_is_refused_by_name_then_c
     said = capsys.readouterr().err
     assert "Traceback" not in said
     assert "a call 3tears-evals makes itself (a judge grading 'answer.helpful'" in said
-    assert "as the grading of a Judge's examples is" in said and "RECORD=missing" in said
+    assert "as the grading of a Judge's examples is" in said and f"{RECORD_ENV}=missing" in said
     assert _sent() == 0, "a miss with no recording mode set sends nothing"
     assert Path("judge.jsonl").read_bytes() == held
 
-    monkeypatch.setenv("RECORD", "missing")
+    monkeypatch.setenv(RECORD_ENV, "missing")
     assert main(["judged.py"]) == EXIT_OK
     assert _sent() == 2, "the example, once per repeat: the answers' grades are replayed"
     assert Path("judge.jsonl").read_bytes().startswith(held)
 
-    monkeypatch.delenv("RECORD")
+    monkeypatch.delenv(RECORD_ENV)
     capsys.readouterr()
     assert main(["judged.py"]) == EXIT_OK
     assert _sent() == 0
@@ -160,7 +161,7 @@ def test_a_miss_the_runner_catches_still_fails_the_run_naming_the_call(
     assert main(["catching.py"]) == EXIT_RUN_DID_NOT_COMPLETE
 
     said = capsys.readouterr().out
-    assert "no call is recorded for the prompt 'one'" in said and "RECORD=missing" in said
+    assert "no call is recorded for the prompt 'one'" in said and f"{RECORD_ENV}=missing" in said
     assert "passed" not in said
 
 

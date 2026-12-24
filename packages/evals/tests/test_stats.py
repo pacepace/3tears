@@ -16,22 +16,42 @@ import pytest
 from threetears.evals.analysis.stats import (
     ChangeVerdict,
     EQUIVALENCE_NEEDS_RANGE,
+    INTERVAL_LEVEL,
     PAIRED_TEST_NAME,
     SIGNIFICANCE_ALPHA,
     UNIFORM_MOVE_NEEDS_RANGE,
     UNPAIRED_TEST_NAME,
     bounded_mean_interval,
     bounded_separation_p,
+    clustered_standard_error,
     composite_significance,
     difference_interval,
+    exact_decimal,
     hedges_j,
     level_difference,
+    paired_case_variance,
     paired_change,
+    no_spread_p,
+    pairing_correlation,
+    prediction_powered_mean,
     separation_p,
     SeparationTest,
     separation_test,
     standard_error_of_mean,
     t_critical_two_sided,
+    variance_components,
+)
+
+from packages.evals.tests.frozen_stats_reference import (
+    FrozenTStatistic,
+    frozen_clustered_standard_error,
+    frozen_no_spread_p,
+    frozen_paired_case_variance,
+    frozen_pairing_correlation,
+    frozen_prediction_powered_mean,
+    frozen_standard_error_of_mean,
+    frozen_t_statistic,
+    frozen_variance_components,
 )
 
 
@@ -599,6 +619,316 @@ class TestPairedChange:
         assert verdict.n_pairs == 4
 
 
+#: Magnitudes the screen's agreement is drawn at: subnormal, tiny, everyday, huge, and one past the screen's limit.
+_SCREEN_MAGNITUDES = (3e-323, 1e-310, 1e-300, 1e-6, 0.01, 1.0, 3.7, 1e9, 1e300, 2.0**1019)
+
+
+def _float_samples(rng: random.Random) -> tuple[list[float], list[float], bool]:
+    """Two float samples of a seeded shape: wide spread, a constant shift, a shift nudged a few units in the last place
+    per case, per-case means of shifted repeats, or zeros of both signs; paired or not, at a seeded magnitude."""
+    paired = rng.random() < 0.5
+    n_a = rng.choice((2, 3, 5, 12, 40))
+    n_b = n_a if paired else rng.choice((2, 4, 12))
+    scale = rng.choice(_SCREEN_MAGNITUDES)
+    shift = rng.choice((0.0, rng.uniform(-1.0, 1.0) * scale))
+    kind = rng.choice(("spread", "shift", "nudged", "means", "zeros"))
+    if kind == "spread":
+        return (
+            [rng.gauss(0.0, 1.0) * scale for _ in range(n_a)],
+            [rng.gauss(0.0, 1.0) * scale for _ in range(n_b)],
+            paired,
+        )
+    if kind == "zeros":
+        return (
+            [rng.choice((0.0, -0.0)) for _ in range(n_a)],
+            [rng.choice((0.0, -0.0, shift)) for _ in range(n_b)],
+            paired,
+        )
+    if kind == "means":
+        repeats = rng.choice((3, 5, 8))
+        before = [[rng.uniform(0.001, 2.0) * scale for _ in range(repeats)] for _ in range(n_a)]
+        a = [math.fsum(case) / repeats for case in before]
+        b = [math.fsum(value + shift for value in case) / repeats for case in before]
+        return (a, b, True) if paired else (a[:1] * n_a, b[:1] * n_b, False)
+    reach = 0 if kind == "shift" else 12
+    if paired:
+        a = [rng.uniform(-1.0, 1.0) * scale for _ in range(n_a)]
+        b = [math.nextafter(x + shift, math.inf, steps=rng.randint(0, reach)) for x in a]
+        return a, b, True
+    level = rng.uniform(-1.0, 1.0) * scale
+    a = [math.nextafter(level, math.inf, steps=rng.randint(0, reach)) for _ in range(n_a)]
+    b = [math.nextafter(level + shift, -math.inf, steps=rng.randint(0, reach)) for _ in range(n_b)]
+    return a, b, False
+
+
+def _exact_samples(rng: random.Random) -> tuple[list[Fraction], list[Fraction], bool]:
+    """Two exact samples: a float shape's shortest decimals, or its binary values each moved by a seeded number of
+    quarter units in the last place, up to twelve units either way, so the exact spread straddles both the rounding
+    tolerance and the screen's margin."""
+    a, b, paired = _float_samples(rng)
+    if rng.random() < 0.5:
+        return [exact_decimal(x) for x in a], [exact_decimal(y) for y in b], paired
+    unit = Fraction(math.ulp(max(map(abs, (*a, *b)))))
+
+    def moved(values: list[float]) -> list[Fraction]:
+        return [Fraction(value) + Fraction(rng.randint(-48, 48), 4) * unit for value in values]
+
+    return moved(a), moved(b), paired
+
+
+def _exact_spread_in_ulps(a: list[Fraction], b: list[Fraction], *, paired: bool) -> Fraction:
+    """How wide the generated exact spread is, in units in the last place of the largest value: paired, the range of
+    the differences; unpaired, the wider side's range."""
+    unit = Fraction(math.ulp(max(abs(float(value)) for value in (*a, *b))))
+    if paired:
+        differences = [y - x for x, y in zip(a, b)]
+        return (max(differences) - min(differences)) / unit
+    return max(max(a) - min(a), max(b) - min(b)) / unit
+
+
+#: A spread at least this many units in the last place wide is one the float screen must decide.
+_WIDE_ULPS = 10**6
+#: A spread at most this many units wide lies inside the rounding tolerance (four units): only the exact read decides it,
+#: and it reads no spread.
+_NEAR_ULPS = 3
+#: The fewest seeded samples on each side of the screen each test must draw (the seeds give 939 and 1,165 of 4,000 exact
+#: samples, 721 and 1,628 of 3,000 float ones): enough that both the screen and the exact read are read.
+_WIDE_NO_SPREAD, _NEAR_NO_SPREAD = 800, 1000
+_WIDE_SEPARATION, _NEAR_SEPARATION = 600, 1300
+
+
+def _as_fractions(sample: list[Any]) -> list[Fraction]:
+    """A sample as exact values, so :func:`separation_test` takes its exact route: a Fraction passes through, a float
+    becomes its shortest decimal."""
+    return [value if isinstance(value, Fraction) else Fraction(repr(float(value))) for value in sample]
+
+
+class TestSpreadScreenAgreesWithTheExactRead:
+    """The float screen in front of the exact spread read (#1668) changes no result: :func:`no_spread_p` reads what
+    the read frozen before the screen reads, and :func:`separation_test` on floats reads what it reads on the same
+    values given exactly, over seeded samples that straddle the rounding tolerance as well as samples with spread."""
+
+    def test_no_spread_p_reads_what_the_frozen_exact_read_reads(self) -> None:
+        rng = random.Random(1668)
+        wide = near = 0
+        for _ in range(4000):
+            a, b, paired = _exact_samples(rng)
+            read = no_spread_p(a, b, paired=paired)
+            assert read == frozen_no_spread_p(a, b, paired=paired), (a, b, paired)
+            width = _exact_spread_in_ulps(a, b, paired=paired)
+            if width >= _WIDE_ULPS:
+                wide += 1
+                assert read is None, (a, b, paired)
+            elif width <= _NEAR_ULPS:
+                near += 1
+                assert read is not None, (a, b, paired)
+        assert wide >= _WIDE_NO_SPREAD, f"{wide} wide spreads: too few for the screen to be read"
+        assert near >= _NEAR_NO_SPREAD, f"{near} spreads within rounding: too few for the exact read to be read"
+
+    def test_separation_test_on_floats_reads_what_it_reads_on_the_same_values_exactly(self) -> None:
+        """Every sample reads, none raises, values near 1e300 included: their squared deviations pass the float range,
+        and the t-test reads them scaled."""
+        rng = random.Random(16680)
+        wide = near = 0
+        for _ in range(3000):
+            a, b, paired = _float_samples(rng)
+            value_range = rng.choice((None, (min(*a, *b) - 1.0, max(*a, *b) + 1.0)))
+            read = separation_test(a, b, paired=paired, value_range=value_range)
+            exact_a, exact_b = _as_fractions(a), _as_fractions(b)
+            assert read == separation_test(exact_a, exact_b, paired=paired, value_range=value_range), (a, b, paired)
+            frozen = frozen_no_spread_p(exact_a, exact_b, paired=paired)
+            assert (read.basis == "identical") is (frozen == 1.0), (a, b, paired)
+            assert (read.basis in ("t", None) and read.refusal is None) is (frozen is None), (a, b, paired)
+            width = _exact_spread_in_ulps(exact_a, exact_b, paired=paired)
+            if width >= _WIDE_ULPS:
+                wide += 1
+                # The t route decides; its p is None only where the t statistic vanishes in floating point.
+                assert read.basis in ("t", None) and read.refusal is None, (a, b, paired)
+            elif width <= _NEAR_ULPS:
+                near += 1
+                assert read.basis != "t", (a, b, paired)
+        assert wide >= _WIDE_SEPARATION, f"{wide} wide spreads: too few for the fast path to be read"
+        assert near >= _NEAR_SEPARATION, f"{near} spreads within rounding: too few for the exact route to be read"
+
+    @pytest.mark.parametrize(
+        ("a", "b"),
+        [
+            ([-0.0, 0.5, 0.3], [0.0, 0.25, 0.9]),
+            ([-0.0, -0.0, 0.0], [0.0, -0.0, -0.0]),
+            ([1, 5, 3], [2, 4, 9]),
+            ([Fraction(1, 3), 0.5, 0.3], [0.2, 0.4, 0.9]),
+            ([0.1], [0.2]),
+        ],
+    )
+    def test_values_the_screen_does_not_read_read_as_given_exactly(self, a: list[Any], b: list[Any]) -> None:
+        """Signed zeros, ints, Fractions and too few values read as the same values given exactly read."""
+        for paired in (True, False):
+            assert separation_test(a, b, paired=paired) == separation_test(
+                _as_fractions(a), _as_fractions(b), paired=paired
+            ), paired
+
+    @pytest.mark.parametrize(
+        ("a", "b"),
+        [([0.1, math.nan, 0.3], [0.2, 0.4, 0.9]), ([0.1, 0.5, 0.3], [0.2, math.inf, 0.9])],
+    )
+    def test_a_value_not_finite_raises_as_it_always_did(self, a: list[float], b: list[float]) -> None:
+        for paired in (True, False):
+            with pytest.raises(ValueError):
+                separation_test(a, b, paired=paired)
+
+
+#: A power of two, so scaling by it is exact and every quantity read on the scaled values is that power times (or
+#: squared) the same quantity read on the plain ones: 2**1000 is about 1e301, where a squared deviation passes 1e308.
+_HUGE = 2.0**1000
+#: The scale at which a variance (about 2**1020) is representable while the sum of a few dozen squares is not.
+_SQUARE_EDGE = 2.0**510
+#: Scales at which every read below gives a finite answer before the overflow fallback, so it must give the same one.
+_ORDINARY_SCALES = (1e-50, 1e-6, 1.0, 37.0, 1e9, 1e50)
+
+
+def _fraction_std(values: list[float]) -> float:
+    """The sample standard deviation in exact arithmetic, rounded once: the reference the scaled read is held to."""
+    exact = [Fraction(value) for value in values]
+    mean = sum(exact, Fraction(0)) / len(exact)
+    variance = sum(((value - mean) ** 2 for value in exact), Fraction(0)) / (len(exact) - 1)
+    scale = Fraction(2) ** 2000
+    return math.sqrt(float(variance / scale)) * 2.0**1000
+
+
+def _scaled_run(run: list[list[float]], scale: float) -> list[list[float]]:
+    """One run's repeats, each multiplied by ``scale``."""
+    return [[value * scale for value in case] for case in run]
+
+
+def _frozen_t_reads(a: list[float], b: list[float], *, paired: bool) -> tuple[Any, Any]:
+    """What :func:`composite_significance` and :func:`difference_interval` gave before the overflow fallback, from the
+    frozen t statistic: its effect size or no-test result, and its interval at :data:`INTERVAL_LEVEL`."""
+    statistic = frozen_t_statistic(a, b, paired=paired)
+    if not isinstance(statistic, FrozenTStatistic):
+        return statistic, None
+    half = t_critical_two_sided(INTERVAL_LEVEL, statistic.df) * statistic.se
+    return statistic.hedges_g, (statistic.delta - half, statistic.delta + half)
+
+
+class TestSpreadPastTheSquareRange:
+    """Values whose squared deviations pass the float range read as the same quantities do on values in it; a quantity
+    that is itself past the range raises an error naming the values' range; every result in range is unchanged."""
+
+    def test_a_standard_error_near_1e300_matches_the_exact_one(self) -> None:
+        rng = random.Random(300)
+        for _ in range(300):
+            n = rng.choice((2, 3, 7, 40))
+            values = [rng.uniform(-1.0, 1.0) * rng.choice((1e300, 1e306, 3e307)) for _ in range(n)]
+            expected = _fraction_std(values) / math.sqrt(n)
+            assert standard_error_of_mean(values) == pytest.approx(expected, rel=1e-12), values
+
+    def test_ordinary_values_read_as_the_frozen_reads_bit_for_bit(self) -> None:
+        rng = random.Random(301)
+        for _ in range(1500):
+            scale = rng.choice(_ORDINARY_SCALES)
+            n = rng.choice((3, 5, 12, 40))
+            a = [rng.gauss(rng.uniform(-3.0, 3.0), rng.choice((1e-9, 1.0))) * scale for _ in range(n)]
+            b = [x + rng.gauss(0.2, 1.0) * scale for x in a]
+            c = [rng.gauss(0.5, 2.0) * scale for _ in range(rng.choice((2, 4, 9)))]
+            cases = [index // 2 for index in range(n)]
+            human = [value + 0.1 * scale if index % 2 else None for index, value in enumerate(a)]
+            runs = [
+                [[rng.gauss(0, 1) * scale for _ in range(rng.choice((1, 2, 4)))] for _ in range(6)] for _ in range(2)
+            ]
+
+            assert standard_error_of_mean(a) == frozen_standard_error_of_mean(a)
+            for left, right, paired in ((a, b, True), (a, c, False)):
+                effect, interval = _frozen_t_reads(left, right, paired=paired)
+                result = composite_significance(left, right, paired=paired)
+                assert (result if isinstance(effect, tuple) else result.hedges_g) == effect
+                assert difference_interval(left, right, paired=paired) == interval
+            assert clustered_standard_error(a, cases) == frozen_clustered_standard_error(a, cases)
+            assert pairing_correlation(a, b) == frozen_pairing_correlation(a, b)
+            assert prediction_powered_mean(a, cases, human) == frozen_prediction_powered_mean(a, cases, human)
+            assert variance_components(runs) == frozen_variance_components(runs)
+            within = 0.5 * scale * scale
+            pairs = [(runs[0], runs[1])]
+            assert paired_case_variance(pairs, within) == frozen_paired_case_variance(pairs, within)
+
+    def test_a_standard_error_near_1e150_is_the_frozen_one_bit_for_bit(self) -> None:
+        """Squares near 1e300 stay in range, so the plain form reads them and nothing moves."""
+        rng = random.Random(305)
+        for _ in range(500):
+            values = [rng.gauss(0.0, 1.0) * 1e150 for _ in range(rng.choice((2, 5, 40)))]
+            assert standard_error_of_mean(values) == frozen_standard_error_of_mean(values)
+
+    def test_the_t_test_reads_huge_values_as_it_reads_them_scaled_down(self) -> None:
+        rng = random.Random(302)
+        for _ in range(200):
+            paired = rng.random() < 0.5
+            a = [rng.gauss(0.0, 1.0) for _ in range(rng.choice((3, 8, 20)))]
+            b = [x + rng.gauss(0.3, 1.0) for x in a] if paired else [rng.gauss(0.3, 2.0) for _ in range(9)]
+            plain = composite_significance(a, b, paired=paired)
+            huge = composite_significance([x * _HUGE for x in a], [y * _HUGE for y in b], paired=paired)
+            assert huge.p_value == pytest.approx(plain.p_value, rel=1e-9)
+            assert huge.hedges_g == pytest.approx(plain.hedges_g, rel=1e-9)
+            assert huge.significant is plain.significant
+
+    def test_every_spread_read_on_huge_values_is_the_plain_one_scaled(self) -> None:
+        rng = random.Random(303)
+        for _ in range(100):
+            values = [rng.gauss(0.0, 1.0) for _ in range(12)]
+            cases = [index // 3 for index in range(12)]
+            other = [value + rng.gauss(0.0, 0.5) for value in values]
+            human = [value + 0.1 if index % 2 else None for index, value in enumerate(values)]
+            huge, huge_other = [v * _HUGE for v in values], [v * _HUGE for v in other]
+            huge_human = [None if v is None else v * _HUGE for v in human]
+
+            sem = standard_error_of_mean(values)
+            assert sem is not None
+            assert standard_error_of_mean(huge) == pytest.approx(sem * _HUGE, rel=1e-12)
+            clustered = clustered_standard_error(values, cases)
+            assert clustered is not None
+            assert clustered_standard_error(huge, cases) == pytest.approx(clustered * _HUGE, rel=1e-12)
+            assert pairing_correlation(huge, huge_other) == pytest.approx(pairing_correlation(values, other), rel=1e-12)
+            powered = prediction_powered_mean(values, cases, human)
+            huge_powered = prediction_powered_mean(huge, cases, huge_human)
+            assert powered is not None and powered.sem is not None
+            assert huge_powered is not None
+            assert huge_powered.sem == pytest.approx(powered.sem * _HUGE, rel=1e-12)
+
+    def test_variance_components_whose_sums_of_squares_overflow_are_the_plain_ones_scaled(self) -> None:
+        rng = random.Random(304)
+        for _ in range(50):
+            runs = [
+                [[level + rng.gauss(0.0, 1.0) for _ in range(5)] for level in [rng.gauss(0.0, 1.0) for _ in range(10)]]
+                for _ in range(2)
+            ]
+            plain = variance_components(runs)
+            huge_runs = [_scaled_run(run, _SQUARE_EDGE) for run in runs]
+            deviations = [v - math.fsum(case) / len(case) for run in huge_runs for case in run for v in case]
+            assert sum(d**2 for d in deviations) == math.inf, "the plain sum of squares must overflow here"
+            huge = variance_components(huge_runs)
+            assert plain is not None and huge is not None
+            squared = _SQUARE_EDGE**2
+            assert huge.within_case == pytest.approx(plain.within_case * squared, rel=1e-12)
+            assert huge.between_case == pytest.approx(plain.between_case * squared, rel=1e-9)
+            assert huge[1:2] + huge[3:] == plain[1:2] + plain[3:]
+            plain_paired = paired_case_variance([(runs[0], runs[1])], plain.within_case)
+            huge_paired = paired_case_variance([(huge_runs[0], huge_runs[1])], huge.within_case)
+            assert plain_paired is not None and huge_paired is not None
+            assert huge_paired[0] == pytest.approx(plain_paired[0] * squared, rel=1e-9)
+            assert huge_paired[1] == plain_paired[1]
+
+    def test_a_quantity_past_the_float_range_names_the_values_range(self) -> None:
+        with pytest.raises(ValueError, match=r"standard deviation of values from -1\.7e\+308 to 1\.7e\+308 is past"):
+            standard_error_of_mean([-1.7e308, 1.7e308])
+        runs = [_scaled_run([[1.0, -1.0, 2.0], [3.0, 0.0, 1.0]], 2.0**600)]
+        with pytest.raises(ValueError, match="within-case variance of values from .* is past the float range"):
+            variance_components(runs)
+
+    def test_values_not_finite_read_as_before(self) -> None:
+        """Untested, as a non-finite value always was: the fallback reads only finite values."""
+        sem = standard_error_of_mean([math.nan, 1.0, 2.0])
+        assert sem is not None and math.isnan(sem)
+        assert composite_significance([math.inf, 1.0, 2.0], [1.0, 2.0, 3.0], paired=False) == (None, None, None)
+
+
 class TestEquivalence:
     """The TOST against the measure's declared margin — the only route to a claim of no meaningful change (#592)."""
 
@@ -775,6 +1105,13 @@ class TestLevelDifference:
         tested = level_difference({"c1": 1.0}, {"c1": 2.0, "c2": 3.0})
         assert (tested.separated, tested.p_value, tested.test) == (None, None, None)
         assert tested.untested_reason == "fewer than two cases on a side"
+
+    @pytest.mark.parametrize("n", [519, 520, 5_000])
+    def test_two_flat_sides_are_read_however_many_cases_there_are(self, n: int) -> None:
+        """Past about 520 cases a side the ways to split them are past what a float holds, and the reading crashed."""
+        assert no_spread_p([Fraction(1)] * n, [Fraction(2)] * n, paired=False) == pytest.approx(0.0, abs=1e-300)
+        sides = ({f"{side}{case}": level for case in range(n)} for side, level in (("a", 1.0), ("b", 2.0)))
+        assert level_difference(*sides).delta == 1.0
 
     @pytest.mark.parametrize("n", [2, 6, 40])
     def test_an_alike_shift_with_no_range_is_not_separated_and_says_why(self, n: int) -> None:

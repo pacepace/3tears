@@ -16,7 +16,7 @@ truth is. The draw is the product's (``draw_claim_read``) and so is the reading 
 Each row reports, per draw: whether kappa's one-sided 95% lower end sat above the campaign's own kappa, whether its
 one-sided 97.5% upper end fell short of it, the same of the first arm's recall against the instrument's recall on that
 arm (its rate, of which the campaign's claims are one draw), where the read gives that interval at all, and whether
-the lean test across arms read a lean (p at most 5%). Read by the statistics certificate (``stats_certificate.py``),
+the lean test across arms read a lean (p at most 5%). Read by the statistics certification (``stats_certificate.py``),
 never by the unit suite; ``tests/test_simulated_claim_read.py`` keeps a fast seeded case of each.
 """
 
@@ -63,7 +63,7 @@ class Arm:
 
 @dataclass(frozen=True)
 class Row:
-    """One row of draws: its arms, the question read, the items planned, and how many draws the certificate reads."""
+    """One row of draws: its arms, the question read, the items planned, and how many draws the certification reads."""
 
     arms: tuple[Arm, ...]
     question: ClaimQuestion
@@ -79,7 +79,7 @@ def _mixed(arms: int) -> tuple[Arm, ...]:
     return tuple(researched if at % 2 == 0 else bare for at in range(arms))
 
 
-#: The rows the certificate counts, by name: equal arms at two, three and four arms on the truth question; arms whose
+#: The rows the certification counts, by name: equal arms at two, three and four arms on the truth question; arms whose
 #: verdict mixes, base rates and cell sizes differ sharply, the instrument fair, on truth and on groundedness; each
 #: at the planned 200 labels, four thousand draws (a false lean's rate sits at the test's 5% level, so the 95% upper
 #: bound a claim reads needs that many to show a one-point tolerance), and eight thousand for groundedness at four arms,

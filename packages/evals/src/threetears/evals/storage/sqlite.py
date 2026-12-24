@@ -700,7 +700,7 @@ class SqliteDocumentStore:
             ]
             ranked.sort(key=lambda pair: pair[0], reverse=descending)
             top = [seq for _, seq in ranked[:limit]]
-            bodies: dict[int, str] = {}
+            found: dict[int, dict[str, Any]] = {}
             for batch in read_keyed_statements(
                 "documents",
                 keys=KeyBatch(("seq",), [list(top)], as_list=True),
@@ -708,8 +708,8 @@ class SqliteDocumentStore:
                 by={"scope_id": scope_id, "doc_type": doc_type},
                 batch=_ID_BATCH,
             ):
-                bodies.update((row[0], row[1]) for row in _cursor(self._db, batch))
-        return [omit_paths(json.loads(bodies[seq]), exclude) for seq in top]
+                found.update((row[0], omit_paths(json.loads(row[1]), exclude)) for row in _cursor(self._db, batch))
+        return [found[seq] for seq in top]
 
     def iter_narrowed(
         self,

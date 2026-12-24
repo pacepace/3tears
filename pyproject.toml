@@ -233,11 +233,11 @@ dev-dependencies = [
 # the first release that surfaces OpenRouter's served `provider` in response_metadata, and admits
 # nothing newer. It stops mattering on its own once the 14-day window passes that date.
 "langchain-openrouter" = "2026-09-22T05:00:00Z"
-# claude-agent-sdk (owner, 2026-10-04): admits 0.2.163 (published 2026-09-30T19:46Z), the first
-# release whose bundled CLI knows claude-sonnet-5-5; 0.2.118's sends thinking "disabled", which that
-# model refuses, so every structured call on it failed. Admits nothing newer, and stops mattering on its
+# claude-agent-sdk (owner, 2026-12-22): admits 0.2.201 (published 2026-12-21T20:18Z), the first
+# release whose bundled CLI (2.1.354) knows claude-sonnet-5-6; older CLIs log every call on it as
+# unrecognized_model. Admits nothing newer (0.2.202 is 2026-12-22T06:44Z), and stops mattering on its
 # own once the 14-day window passes that date.
-"claude-agent-sdk" = "2026-09-30T20:00:00Z"
+"claude-agent-sdk" = "2026-12-21T21:00:00Z"
 
 [tool.ruff]
 line-length = 120
@@ -364,6 +364,10 @@ ignore = ["N818", "N811"]
 # the one owner of the mcp SDK private member the CLI pool needs (a copied server's own handler
 # table under mcp 2.x); its entries are in tests/enforcement/_underscore_exemptions.txt
 "packages/models/src/threetears/models/_mcp_sdk_internals.py" = ["SLF001"]
+# the one owner of the langchain-openai private members the request negotiation needs (its default
+# HTTP-client builders and socket-option resolution, so the clients handed to ChatOpenAI are
+# LangChain's own); its entries are in tests/enforcement/_underscore_exemptions.txt
+"packages/models/src/threetears/models/providers/_langchain_openai_internals.py" = ["SLF001"]
 # the one owner of the mcp SDK private member 3tears-mcp needs (a request session's connection, for
 # pushing list changes and dropping a closed session); its entry is in tests/enforcement/_underscore_exemptions.txt
 "packages/mcp/src/threetears/mcp/_mcp_sdk_internals.py" = ["SLF001"]
@@ -461,6 +465,10 @@ filterwarnings = [
     # discord.py 2.7.1, the newest release, calls ``asyncio.iscoroutinefunction`` inside its own
     # ``Client.event``; nothing on our side can change the call. Remove when discord.py does.
     "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:discord.client",
+    # langchain-claude-code 0.1.0, the only release, declares a pydantic v1 ``class Config`` on ``ClaudeChatModel``,
+    # which pydantic 2 warns about when threetears.models.providers.claude_cli imports it; nothing on our side can
+    # change the class. Remove when langchain-claude-code moves to ``model_config = ConfigDict(...)``.
+    "ignore:Support for class-based `config` is deprecated:pydantic.warnings.PydanticDeprecatedSince20:langchain_claude_code.claude_chat_model",
 ]
 markers = [
     "integration: marks tests that require docker-backed services; run with -m integration",

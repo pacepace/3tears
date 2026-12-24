@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 from markdown_it import MarkdownIt
+from pydantic import ValidationError
 
 from packages.evals.tests.clock_support import frozen_clock
 from packages.evals.tests.hostile_page_support import HOSTILE, hostile_campaign_page, hostile_report
@@ -430,18 +431,37 @@ def _marked(node: Any, path: str = "", key: str = "") -> Any:
     return node
 
 
+def _restore_closed_words(marked: dict[str, Any], written: dict[str, Any]) -> None:
+    """Put back, in ``marked``, each field the page's model holds to a closed set of words, which no text can enter.
+
+    The model says which those are, by refusing the marked string as none of its literals, so a field opened to free
+    text is marked again with nothing edited here. Any other refusal is left for the caller's own validation to raise."""
+    try:
+        DocPage.model_validate(marked)
+    except ValidationError as refused:
+        for error in refused.errors():
+            if error["type"] == "literal_error":
+                *parents, field = error["loc"]
+                into, source = marked, written
+                for step in parents:
+                    into, source = into[step], source[step]  # type: ignore[index]
+                into[field] = source[field]  # type: ignore[index]
+
+
 #: The fields a written report's page prints as text, which each must show as the hostile string it holds.
 _PRINTED = [
     "masthead.system",
     "headline",
+    "strip[0].title",
+    "strip[0].text",
     "lede",
     "flag",
     "confidence.words",
     "confidence.leads[0].label",
-    "confidence.leads[0].text",
+    "confidence.leads[1].remark",
     "confidence.rest[0].label",
     "confidence.rest[0].text",
-    "compare.groups[0].measure",
+    "compare.groups[0].head",
     "compare.groups[0].rows[0].aspect",
     "compare.groups[0].rows[0].so",
     "compare.notes[0]",
@@ -486,6 +506,8 @@ def _hostile_doc_page() -> DocPage:
             held,
             strict=True,
         )
-    dump = _marked(page.model_dump(mode="json"))
+    written = page.model_dump(mode="json")
+    dump = _marked(written)
+    _restore_closed_words(dump, written)
     dump["checks"] = [{"name": HOSTILE, "expression": f"{HOSTILE} > 1"}]
     return DocPage.model_validate(dump)

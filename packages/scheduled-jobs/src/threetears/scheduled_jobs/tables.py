@@ -17,6 +17,10 @@ for the CHECK constraints these tables carry (the ``status`` /
 the JSONB columns. The factories construct the ``Table`` directly,
 matching the canonical migration DDL.
 
+Each index is declared inside its ``Table`` with no notes of its own: its purpose, plan test and reason are its
+migration's (or the index ledger's), which the index walk applies to it by name, so they are written once
+(``tests/enforcement/test_index_factories_carry_no_notes.py``).
+
 **Registration order.** ``job_fires`` carries a composite-target FK on
 ``scheduled_jobs(job_id)`` (``job_fires_job_fk``). SQLAlchemy resolves
 cross-``Table`` references lazily at DDL-emit / reflection time, but the
@@ -146,10 +150,6 @@ def scheduled_jobs_table(metadata: MetaData) -> Table:
             sa_text("next_fire_at ASC"),
             sa_text("job_id ASC"),
             postgresql_where=sa_text("status = 'active' AND next_fire_at IS NOT NULL"),
-            info={
-                "purpose": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py::ScheduledJobCollection.list_due_for_tick",
-                "plan_test": "packages/scheduled-jobs/tests/integration/test_index_plans.py::test_scheduled_jobs_next_fire",
-            },
         ),
         # v007: the admin listing's order completed by the key, then the status a filter checks on the entry
         Index(
@@ -158,13 +158,6 @@ def scheduled_jobs_table(metadata: MetaData) -> Table:
             sa_text("name ASC NULLS LAST"),
             sa_text("job_id ASC"),
             sa_text("status ASC"),
-            info={
-                "purpose": (
-                    "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py::ScheduledJobCollection.list_jobs; "
-                    "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py::ScheduledJobCollection.count_jobs"
-                ),
-                "plan_test": "packages/scheduled-jobs/tests/integration/test_index_plans.py::test_scheduled_jobs_kind_name",
-            },
         ),
         info={
             L1_EVICTION_INFO: Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills")
@@ -236,15 +229,6 @@ def job_fires_table(metadata: MetaData) -> Table:
             "job_id",
             sa_text("actual_fired_at DESC"),
             sa_text("fire_id DESC"),
-            info={
-                "purpose": (
-                    "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py::JobFireCollection.latest_for_jobs; "
-                    "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py::JobFireCollection.list_for_job; "
-                    # a job's delete reads the fires its ON DELETE CASCADE takes, by the job (DeleteCascade)
-                    "packages/core/src/threetears/core/collections/delete_cascade.py::_children"
-                ),
-                "plan_test": "packages/scheduled-jobs/tests/integration/test_index_plans.py::test_job_fires_job_time",
-            },
         ),
         # v002: the fires in flight, the reaper's sweep
         Index(
@@ -252,10 +236,6 @@ def job_fires_table(metadata: MetaData) -> Table:
             "status",
             "actual_fired_at",
             postgresql_where=sa_text("status = 'dispatching'"),
-            info={
-                "purpose": "packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py::JobFireCollection.reap_stale_dispatching",
-                "plan_test": "packages/scheduled-jobs/tests/integration/test_index_plans.py::test_job_fires_dispatching",
-            },
         ),
         info={
             L1_EVICTION_INFO: Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills")

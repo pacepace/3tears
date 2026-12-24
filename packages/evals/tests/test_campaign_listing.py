@@ -38,6 +38,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
+from packages.evals.tests.fixtures.toyhost.campaign import TOYHOST_AXIS
 from packages.evals.tests.factories import analysed_aspect, empty_bundle, make_analysis
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import (
@@ -53,7 +54,6 @@ import pytest
 from threetears.evals.analysis.service import assemble_campaign_bundle, campaign_report, report_doc_report
 from threetears.evals.analysis.report.doc_page.text import doc_page_text
 from threetears.evals.analysis.report.serialize import serialize_report
-from threetears.evals.analysis.campaigns import list_campaigns
 from threetears.evals.analysis.campaign_readings import (
     AspectReading,
     BarStatus,
@@ -70,7 +70,8 @@ from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.declaration import CampaignCall, printed_aspect_name
 from threetears.evals.schema.models import DECLARED_NAME_CHARS
 from threetears.evals.kernel.judge_cases import JUDGE_KIND
-from threetears.evals.kernel.campaign import EvalAnalysis, EvalCampaign
+from threetears.evals.kernel.campaign import EvalAnalysis, EvalCampaign, PlannedArm
+from threetears.evals.schema import SweepableValue
 from threetears.evals.ops import analysis as ops_analysis
 from threetears.evals.ops import (
     CampaignChanges,
@@ -105,15 +106,15 @@ def _opening(host: EvalHost, campaign_id: str) -> tuple[str, str, str, str]:
     )
 
 
-def _opens_with(line: str, markdown: str, html_page: str, text: str) -> None:
+def _opens_with(line: str, markdown: str, html_page: str, text: str, *, part: str = "moved") -> None:
     """``line`` is said once in every form, before the headline, and before a draft's line where there is one."""
     md_lines = markdown.splitlines()
     assert md_lines.index(f"**{line}**") < next(i for i, said in enumerate(md_lines) if said.startswith("# "))
     text_lines = text.splitlines()
     assert text_lines.index(line) < next(i for i, said in enumerate(text_lines) if said.startswith("# "))
-    callout = html_page.index('<p class="callout warn" data-part="moved">')
-    assert html_page.count('data-part="moved"') == 1 and callout < html_page.index('class="bluf"')
-    assert html_page[callout:].startswith(f'<p class="callout warn" data-part="moved">{html.escape(line)}</p>')
+    callout = html_page.index(f'<p class="callout warn" data-part="{part}">')
+    assert html_page.count(f'data-part="{part}"') == 1 and callout < html_page.index('class="bluf"')
+    assert html_page[callout:].startswith(f'<p class="callout warn" data-part="{part}">{html.escape(line)}</p>')
     if 'data-part="draft"' in html_page:
         assert callout < html_page.index('data-part="draft"'), "what moved is said before a draft's line"
 
@@ -179,6 +180,35 @@ async def test_a_written_report_lists_its_headline_and_cost_and_reads_stale_once
     status = await settled(fixture.host, job.job_id)
     host = fixture.host.eval_host
     await run_blocking(host.blocking_executor, _written_then_stale, host, fixture.campaign.id, status.analysis_id)
+
+
+async def test_a_written_report_names_the_arm_declared_ahead_that_nothing_ran() -> None:
+    """Without the line the arm is nowhere on the page: its rows are absent, and absence says nothing."""
+    fixture = off_loop(ops_fixture)
+    host = fixture.host.eval_host
+    awaited = PlannedArm(
+        label="widest",
+        role="candidate",
+        coordinates={TOYHOST_AXIS: SweepableValue.of(4096, display="4096")},
+        named_at="2026-10-01T00:00:00+00:00",
+    )
+    measured = await run_blocking(
+        host.blocking_executor, lambda: assemble_campaign_bundle(host, fixture.campaign.id, TOYHOST_SCOPE).arms
+    )
+    campaign = fixture.campaign.model_copy(update={"arms": measured, "planned_arms": [awaited]})
+    await run_blocking(host.blocking_executor, host.storage.save_campaign, campaign)
+    (job,) = (await generate(fixture.host, campaign.id, TOYHOST_SCOPE)).jobs
+    await settled(fixture.host, job.job_id)
+
+    def opens() -> None:
+        markdown, html_page, text, _ = _opening(host, campaign.id)
+        said = (
+            "Declared, and not measured: widest (a candidate). The campaign holds no run of it, so nothing on this page "
+            "is about it."
+        )
+        _opens_with(said, markdown, html_page, text, part="awaited")
+
+    await run_blocking(host.blocking_executor, opens)
 
 
 def _written_then_stale(host: EvalHost, campaign_id: str, analysis_id: str | None) -> None:
@@ -675,7 +705,7 @@ def test_one_corrupt_analysis_lists_its_report_as_needing_regeneration_and_fails
     assert listed.needs_regeneration is not None and listed.verdict.startswith("Needs regeneration: ")
 
 
-def test_a_listing_puts_each_frozen_bundle_back_together_once_and_a_declared_write_lists_no_other_campaign(
+def test_a_listing_puts_an_unlisted_bundle_back_together_once_and_a_declared_write_lists_no_other_campaign(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fixture = ops_fixture()
@@ -693,24 +723,28 @@ def test_a_listing_puts_each_frozen_bundle_back_together_once_and_a_declared_wri
 
     holding = host.storage.declared_campaigns_holding
 
+    whole_scope = host.storage.list_campaigns
+
     def counted_list(*args: Any, **kwargs: Any) -> Any:
         listed.append("listed")
-        return list_campaigns(*args, **kwargs)
+        return whole_scope(*args, **kwargs)
 
     def counted_holding(*args: Any, **kwargs: Any) -> Any:
         listed.append("holding")
         return holding(*args, **kwargs)
 
     monkeypatch.setattr(ops_analysis, "analysis_campaign_bundle", counted_bundle)
-    monkeypatch.setattr(ops_analysis, "list_campaigns", counted_list)
+    monkeypatch.setattr(host.storage, "list_campaigns", counted_list)
     monkeypatch.setattr(host.storage, "declared_campaigns_holding", counted_holding)
 
     campaigns_list(host, TOYHOST_SCOPE)
-    assert built == [analysis.id], "one bundle per analysis, whatever the line reads off it"
+    assert built == [analysis.id], "one bundle per analysis stored before its words were kept, whatever is read off it"
     built.clear()
     listed.clear()
     campaign_update(host, stored.id, CampaignChanges(name="renamed"), TOYHOST_SCOPE, updated_by="op")
-    assert built == [analysis.id] and listed == [], "a declared campaign feeds none, so no other campaign is read"
+    assert listed == [], "a declared campaign feeds none, so no other campaign is read"
+    campaigns_list(host, TOYHOST_SCOPE)
+    assert built == [], "what the first listing kept is read, never the bundle again"
 
 
 async def test_a_run_id_that_never_resolved_does_not_read_as_the_runs_having_moved() -> None:

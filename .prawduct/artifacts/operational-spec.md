@@ -121,10 +121,10 @@ Limits stated in the sources: a kick lost for good, or a partition from the serv
 Source for the whole section: `docs/releasing.md` and `CLAUDE.md`.
 
 1. `./scripts/bump-version.sh minor` for new public API, `patch` otherwise. It moves every lockstep location, moves `## Unreleased` in `CHANGELOG.md`, relocks, and refuses an untagged base, an existing tag or empty notes (`scripts/bump-version.sh`).
-2. In the same PR: rename the `unreleased` section of `packages/evals/MIGRATIONS.toml`, and roll `packages/evals/tests/test_judge_identity_pins.py` forward. Run `packages/evals/scripts/certify_stats.py` and commit the certificate it writes only where a file the certified claims are counted over changed since the certificate was written (`stats_certificate.COUNTED`; `test_stats_certificate.py` says so), not for every tag (owner ruling, 2026-12-23).
+2. In the same PR: rename the `unreleased` section of `packages/evals/MIGRATIONS.toml`, and roll `packages/evals/tests/test_judge_identity_pins.py` forward. The statistics certification (`packages/evals/scripts/certify_stats.py`) is run by choice and holds no release (owner ruling, 2026-12-24).
 3. PR into `develop`, then PR `develop` into `main` with no bump. Merges use a real merge commit, never squash or rebase, never force-push (`CLAUDE.md`).
 4. Push a tag from `main`: `git tag -a vX.Y.Z <commit>` then `git push origin vX.Y.Z`. The tag push is the only trigger that creates the GitHub Release.
-5. `release.yml` runs `tag-on-main` (the commit must be an ancestor of `main`), the unit shards, `check` (which refuses a stale statistics certificate), and `live-claude-cli` (needs secret `CLAUDE_CODE_OAUTH_TOKEN`; a missing token fails the job). Then `build` (lockstep verify, `scripts/verify-dist-complete.sh`), `pypi-publish` (the `pypi` environment gate, `skip-existing`), `npm-publish` (only when variable `NPM_PUBLISH` is `true`), `github-release` (tag pushes only) and `sidecar-image`.
+5. `release.yml` runs `tag-on-main` (the commit must be an ancestor of `main`), the unit shards, `check`, and `live-claude-cli` (needs secret `CLAUDE_CODE_OAUTH_TOKEN`; a missing token fails the job). Then `build` (lockstep verify, `scripts/verify-dist-complete.sh`), `pypi-publish` (the `pypi` environment gate, `skip-existing`), `npm-publish` (only when variable `NPM_PUBLISH` is `true`), `github-release` (tag pushes only) and `sidecar-image`.
 6. Confirm with `git ls-remote --tags origin` and that `github-release` did not skip. A green run alone proves nothing.
 7. At once, PR `main` back into `develop`, so the release's records (MIGRATIONS.toml, CHANGELOG) reach every branch before its checks go red on them.
 
@@ -149,7 +149,7 @@ The tag does not move and the version is not bumped (`docs/releasing.md`; v0.18.
 | `static` | Lint, typecheck, the CHANGELOG check, the OTel and MCP floors, beside the unit route | `.github/workflows/ci.yml` |
 | Unit route | Testament pool when the key, event and a probe allow it; otherwise eleven GitHub shards (`evals-1`..`evals-8`, `core`, `tests`, `rest`). A pool lost mid-run falls back to the shards | `.github/workflows/ci.yml`, `docs/testing.md` |
 | `loop-timing` job | The `loop_timing` suite on the pool's quiet runner, beside `unit-pool`; serial on a GitHub runner as the fallback | `.github/workflows/ci.yml`, `.testament.toml` |
-| `yugabyte` job and nightly | The integration suites on YugabyteDB, on the pool: pull requests into develop or main, and `yugabyte-nightly.yml` over develop and evals/main. Not part of `check` | `.github/workflows/ci.yml`, `.github/workflows/yugabyte-nightly.yml` |
+| YugabyteDB on merge and nightly | The integration suites on YugabyteDB, on the pool: `yugabyte-on-merge.yml` on a merge into develop or main, and `yugabyte-nightly.yml` over develop and evals/main. No push to a pull request starts them. Not part of `check` | `.github/workflows/yugabyte-on-merge.yml`, `.github/workflows/yugabyte-nightly.yml` |
 | `integration` job | core, nats, epoch, scheduled-jobs, agent/acl against Postgres (pgvector pg16) and NATS 2.11 with JetStream | `.github/workflows/ci.yml` |
 | Doc-only changes | Skip lint, typecheck and the suites | `scripts/ci-scope.sh` |
 | Concurrency | A newer run of the same ref cancels the older | `.github/workflows/ci.yml` |

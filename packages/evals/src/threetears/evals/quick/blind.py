@@ -42,7 +42,7 @@ from threetears.evals.analysis.blind_read import (
     exact_sign_test_p,
     pass_fail_counts,
 )
-from threetears.evals.analysis.report.blind_rates import BlindRates, blind_rates
+from threetears.evals.analysis.report.blind_rates import SAME_CASE, BlindRates, blind_rates
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.words import judged_heading
 from threetears.evals.analysis.style import UNDECIDED_TERM
@@ -627,8 +627,8 @@ async def answer_sheet(
             return "the reviewer's calls spent what nobody priced, which the eval's cost cap cannot bound"
         if (landed := landed_usd + spent) > max_cost_usd:
             return (
-                f"the eval's cost cap stopped it, the eval having landed {forms.money_total(landed).text}, over "
-                f"its {forms.money_total(max_cost_usd).text} cap"
+                f"the eval's cost cap stopped it, the eval having landed {forms.money_limit(landed).text}, over "
+                f"its {forms.money_limit(max_cost_usd).text} cap"
             )
         return None
 
@@ -729,22 +729,20 @@ def _sample_words(sample: BlindSample, *, labels_name: str | None) -> str:
 
 
 def _counts_clause(table: BlindVerdictTable, *, reader: str, judge: str) -> str:
-    """One check as counts (#1208), in the words the host's response serves (:func:`blind_rates`): on pass/fail the
-    catch rate and the false-fail rate, each named for ``judge`` and with its exact interval, or why it does not
-    exist; on 1-5, why neither rate exists, then the cross-table. Last, a side that gave one verdict."""
+    """A check's counts, said after how many the two agreed on (#1208), in the words the host's response serves
+    (:func:`blind_rates`): on pass/fail the catch rate and the false-fail rate, each named for ``judge`` and with its
+    exact interval, or why it does not exist; on 1-5, why neither rate exists, then the cross-table. Last, a side that
+    gave one verdict."""
     rates = blind_rates(table, reader=reader, judge=judge)
     said: list[str] = []
     if pass_fail_counts(table) is None:
-        total = sum(map(sum, table.counts))
         rows = "; ".join(
             f"{score}: {' '.join(str(count) for count in row)}"
             for score, row in zip(table.scores, table.counts, strict=True)
         )
         assert rates.no_catch is not None  # a 1-5 criterion has neither rate
         said.append(rates.no_catch)
-        said.append(
-            f"the same score on {agreed_pairs(table)} of {total}; by {reader}'s score, {judge}'s 1 to 5: {rows}"
-        )
+        said.append(f"by {reader}'s score, {judge}'s 1 to 5: {rows}")
     else:
         said += _rate_clauses(rates, judge)
     said.extend(rates.single)
@@ -757,18 +755,19 @@ def _rate_clauses(rates: BlindRates, judge: str) -> list[str]:
     return [f"{judge} {rate.said}" if rate is not None else str(none) for rate, none in pairs]
 
 
-def _agreement_clause(reading: BlindAgreementReading) -> str:
-    """One dimension's agreement as counts, with no kappa, bar, tier or estimate of results still needed (#1208)."""
+def agreement_clause(reading: BlindAgreementReading) -> str:
+    """One dimension's agreement as counts, first of all how many answers the two agreed on, with no kappa, bar, tier
+    or estimate of results still needed (#1208)."""
     reader = "the model" if reading.anchor == "model" else "the reader"
     if reading.anchor == "person" and len(reading.anchor_names) > 1:
         reader = "the readers"
-    counted = f"{reading.pairs} results from {reading.cases} cases"
+    counted = f"agreed on {agreed_pairs(reading.table)} of {reading.pairs} results from {reading.cases} cases"
     said = _counts_clause(reading.table, reader=reader, judge="the judge")
     if reading.pairs > reading.cases:
         # A pair item gives two results of one case, and several readers give several answers on one result: the
         # exact interval counts each answer as independent, which answers on one case are not.
-        said += "; the intervals count each answer as independent, which answers on one case are not"
-    return f"{counted}: {said}"
+        said += f"; {SAME_CASE}"
+    return f"{counted}; {said}"
 
 
 def _preference_line(preference: BlindPreference, shown: Mapping[str, str], *, split: bool = False) -> str:
@@ -912,7 +911,7 @@ def judge_lines(
     lines += not_read
     # A dimension is named as every surface names it (``answer grounded (judged)``), never by its stored id.
     width = max((len(judged_heading(reading.dim)) for reading in closed.agreement), default=0)
-    lines += [f"  {judged_heading(reading.dim).ljust(width)}  {_agreement_clause(reading)}" for reading in by_person]
+    lines += [f"  {judged_heading(reading.dim).ljust(width)}  {agreement_clause(reading)}" for reading in by_person]
     by_model = [reading for reading in closed.agreement if reading.anchor == "model"]
     reviewers = dict.fromkeys(reading.anchor_names[0] for reading in by_model)
     for reviewer in reviewers:
@@ -932,9 +931,7 @@ def judge_lines(
             against = "" if checked else ", not yet against people"
             heading = f"{'beside it, ' if by_person else ''}checked against {_who('model', reviewer)}{by}{against}:"
             lines += under(heading, "  ")
-            lines += [
-                f"    {judged_heading(reading.dim).ljust(width)}  {_agreement_clause(reading)}" for reading in own
-            ]
+            lines += [f"    {judged_heading(reading.dim).ljust(width)}  {agreement_clause(reading)}" for reading in own]
             if any(reading.shares_family for reading in own):
                 lines += under(
                     f"{reviewer} and the judge are one provider's models: a lean they share would not show here",
@@ -942,8 +939,11 @@ def judge_lines(
                 )
             for check in checked:
                 counts = _counts_clause(check.table, reader="people", judge="the model")
-                on = judged_heading(check.dim)
-                lines += under(f"{reviewer} against people on {on}: {check.outputs} outputs: {counts}", "    ")
+                on, agreed = judged_heading(check.dim), agreed_pairs(check.table)
+                lines += under(
+                    f"{reviewer} against people on {on}: agreed on {agreed} of {check.outputs} outputs; {counts}",
+                    "    ",
+                )
     lines += [f"judge: {_sample_words(s, labels_name=labels_name)}" for s in models if s.rater not in reviewers]
     for reviewer, reason in ((reviewer, reason) for reviewer, why in report.not_checked.items() for reason in why):
         lines += under(f"not checked against {_who('model', reviewer)}: {reason}", "  ")
@@ -965,6 +965,7 @@ def judge_lines(
 
 #: What the quick result calls.
 __all__ = [
+    "agreement_clause",
     "answer_sheet",
     "judge_lines",
     "keep_reviewed",

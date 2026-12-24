@@ -83,6 +83,8 @@ from threetears.evals.analysis.bundle.schema import (
 )
 from threetears.evals.analysis.bundle.trials import (
     PassCount,
+    cases_ended,
+    counts_every_trial,
     declared_kind,
     declared_readings,
     holds_a_check,
@@ -101,7 +103,14 @@ from threetears.evals.analysis.completeness import (
 from threetears.evals.analysis.floors import definitions_moved, margin_held
 from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR
 from threetears.evals.analysis.style import left_undecided, measure_name
-from threetears.evals.analysis.report.luck_words import NO_SIGN_FROM
+from threetears.evals.analysis.report.keys.luck import comparison_change
+from threetears.evals.analysis.report.luck_words import (
+    HALF_THE_TIME,
+    NO_CLEAR_DIFFERENCE,
+    TOO_FEW,
+    TOO_FEW_ONE,
+    luck_band,
+)
 from threetears.evals.analysis.report.words import PASS_RATE, comparison_words, judged_heading
 from threetears.evals.kernel.metrics import (
     ACCURACY_MEASURE,
@@ -113,6 +122,7 @@ from threetears.evals.schema.reading_states import Coordinate
 
 if TYPE_CHECKING:
     from threetears.evals.analysis.report.blocks import Verdict
+    from threetears.evals.analysis.report.keys.luck import ChangeLuck
 
 #: The fewest independent cases with a usable trial an arm needs before a rate on it is estimated, charted or
 #: compared: below it a t interval is too wide and unstable to read (:data:`~threetears.evals.analysis.stats.SMALL_N_BAND_FLOOR`),
@@ -138,7 +148,7 @@ class CauseWords:
     short: str = ""
 
 
-#: Why a trial was lost to the test setup, in words, by :data:`~threetears.evals.kernel.result_condition.ExclusionCause`.
+#: Why a trial was lost, in words, by :data:`~threetears.evals.kernel.result_condition.ExclusionCause`.
 #: ``truncated``'s words and remedy name the cap the judge was sent, filled in by :func:`loss_words`.
 LOSS_CAUSE_WORDS: Final[dict[str, CauseWords]] = {
     "infra": CauseWords(
@@ -184,6 +194,14 @@ LOSS_CAUSE_WORDS: Final[dict[str, CauseWords]] = {
         words="the judge's reply was truncated at its output cap ({cap})",
         remedy="raise the judge's max_tokens ({sent}), then rerun {every}",
         short="judge truncated",
+    ),
+    "pass_unread": CauseWords(
+        words="a check a pass is made of here was not read on it",
+        remedy=(
+            "make the test record every check the pass is made of on each trial it applies to, or declare a pass made"
+            " of checks it does record, then rerun {every}"
+        ),
+        short="pass not read",
     ),
 }
 
@@ -591,7 +609,8 @@ _FAILED_ROLE_WORDS: Final[dict[str, str]] = {
 
 def ungraded_sentence(count: PassCount, case_name: Callable[[str], str], *, arm: str | None = None) -> str:
     """`` Not graded: c0, c1, c2 (`the grader right raised TypeError: ...`).`` — after :func:`passed_clause`, the
-    cases of the trials nothing graded, the first :data:`_MISSES_NAMED` by name and a count of the rest, and why, in
+    cases of the trials nothing graded, the first :data:`_MISSES_NAMED` by name and a count of the rest (``and
+    others`` where the evidence names only some of them), and why, in
     the words the run recorded and whose failure it was: a grader's own error as it reads (``the grader right
     raised ...``), a judge's as ``the judge's call failed`` (its error names dimensions by stored ids no page prints),
     any other with its role (``the test setup failed: ...``), and where no trial's error is held, the census's cause in
@@ -623,28 +642,35 @@ def ungraded_sentence(count: PassCount, case_name: Callable[[str], str], *, arm:
     cases = count.ungraded_cases
     shown = [case_name(case) or case for case in cases[:_MISSES_NAMED]]
     more = f", and {len(cases) - _MISSES_NAMED} more" if len(cases) > _MISSES_NAMED else ""
+    if count.ungraded_cases_in_part:
+        # Fewer lost trials are held than were lost, so how many more cases there are is not known.
+        more = " and others"
     return f" Not graded{on}: {', '.join(shown)}{more} ({why})."
 
 
-def not_graded_words(count: PassCount) -> str:
+def not_graded_words(count: PassCount, ungraded: int | None = None) -> str:
     """``3 not graded``, or ``6 trials not graded`` where cases ran more than once: a cell's note beside a count over
     the graded trials, from the same count as :func:`passed_clause`; empty where every trial was graded.
 
     :param count: The arm's count.
+    :param ungraded: How many of its trials nothing graded on the reading the cell is over, where that is one grader's
+        and not the pass rate; None for the pass rate's, the count's own.
     :return: The words, or empty.
     """
-    if not count.ungraded:
+    lost = count.ungraded if ungraded is None else ungraded
+    if not lost:
         return ""
     if count.ran == count.cases:
-        return f"{count.ungraded} not graded"
-    return f"{count.ungraded} trial{'' if count.ungraded == 1 else 's'} not graded"
+        return f"{lost} not graded"
+    return f"{lost} trial{'' if lost == 1 else 's'} not graded"
 
 
 def ungraded_sentences(
     bundle: AnalysisContextBundle, arm: Callable[[str], str], case_name: Callable[[str], str]
 ) -> str:
     """For each arm of a comparison with trials nothing graded, that its figures are over its graded trials and how
-    many were not (``a's figures are over its graded trials: 3 of 10 were not graded.``), then which and why
+    many were not (``a's figures are over its graded trials: 3 of 10 were not graded.``), or that it has none, then
+    which and why
     (:func:`ungraded_sentence`); empty where every trial was graded. Every comparison's verdict line and a page's lead
     on a compared aspect say it through this.
 
@@ -656,11 +682,13 @@ def ungraded_sentences(
     said = ""
     for board in bundle.scoreboard:
         count = pass_count(bundle, board)
-        if count.ungraded and count.graded:
+        if count.ungraded:
             lost = count.ungraded
             said += (
                 f" {arm(board.variant_key)}'s figures are over its graded trials: {lost} of {count.ran} "
                 f"{'was' if lost == 1 else 'were'} not graded."
+                if count.graded
+                else f" {arm(board.variant_key)} has no graded trial."
             )
             said += ungraded_sentence(count, case_name, arm=arm(board.variant_key))
     return said
@@ -939,6 +967,8 @@ def verdict_line(
         result, undecided = "; ".join(said), False
     elif declared_question and not any(family.aspect is not None for family in bundle.multiple_comparisons.families):
         result, undecided = "The declared question is untested", False
+    elif read and (leaning := _leaning_costs(bundle, verdicts)):
+        result = f"{_undecided(bundle, arm, verdicts, ' on every reading but cost')}; " + "; ".join(leaning)
     elif read:
         result = _undecided(
             bundle, arm, verdicts, " on any reading the question asks" if declared_question else " on any reading"
@@ -1005,8 +1035,12 @@ def caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> li
 #: groundedness readings lost beyond the ones its truth readings lost, said apart since they cost no truth reading.
 _GROUND_LOST: Final = "n_ground_lost"
 
+#: The one count that is of claims, not of cells: those the extraction dropped.
+_DROPPED_CLAIMS: Final = "n_claims_dropped"
+
 #: The page's line for each way a claim criterion's cells are not what they appear, by the count on a claim reading's
-#: arm that raises it: ``{criterion}`` the criterion, ``{who}`` each arm with its cells (``3 cells of v2``). The
+#: arm that raises it: ``{criterion}`` the criterion, ``{who}`` each arm with its cells (``3 cells of v2``) or, for the
+#: dropped ones, its claims (``3 claims of v2``). The
 #: caveat list's claim kinds (:mod:`~threetears.evals.analysis.caveats`), said on the page under the scoreboard.
 _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
     ("n_claim_lost", "Claim grading lost {who} on {criterion}, so its readings there rest on the cells it graded."),
@@ -1028,6 +1062,17 @@ _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
         "n_claim_silent",
         "The candidate said nothing in {who} on {criterion}, so its claim readings there rest on the cells it spoke in; "
         "a silent cell is no loss and never reads as 0 false claims.",
+    ),
+    (
+        "n_claim_unchecked",
+        "Nothing on record checked whether the claims on {criterion} are true in {who}: no key fact, case document or "
+        "web search. Its false claims there read as not checked, never as 0. Give the cases evidence, or the "
+        "criterion a web search, and run again.",
+    ),
+    (
+        _DROPPED_CLAIMS,
+        "Claim grading dropped {who} on {criterion}, since the words it quoted for each did not match the output, so "
+        "none was checked and its false claims there may be undercounted.",
     ),
     (
         "n_web_skipped",
@@ -1054,8 +1099,8 @@ _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
 
 def claim_caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> list[str]:
     """What qualifies a claim criterion's readings, said under the scoreboard: a line for each criterion whose cells
-    were lost, lost its ground step alone, are pending, went unread by its claim reader, said nothing, or had claims
-    the web left unchecked (past its budget, or, in a re-grade from what was stored, with no stored check), naming
+    were lost, lost its ground step alone, are pending, went unread by its claim reader, said nothing, had nothing able
+    to check their claims, had claims dropped by the extraction, or had claims the web left unchecked (past its budget, or, in a re-grade from what was stored, with no stored check), naming
     each arm.
 
     Each count is an arm's most over the criterion's readings, so a cell is named once however many readings it
@@ -1092,7 +1137,10 @@ def claim_caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str])
     other_missing = {
         measure.instrument
         for measure in bundle.judged_measures
-        if any(arm.n_claim_lost or arm.n_claim_silent or arm.n_claim_unread for arm in measure.arms)
+        if any(
+            arm.n_claim_lost or arm.n_claim_silent or arm.n_claim_unread or arm.n_claim_unchecked
+            for arm in measure.arms
+        )
     }
     backlogged = withheld - other_missing
     lines: list[str] = []
@@ -1102,7 +1150,8 @@ def claim_caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str])
             if not held:
                 continue
             ranked = sorted(held, key=lambda key: order.get(key, len(order)))
-            who = ", ".join(f"{held[key]} {'cell' if held[key] == 1 else 'cells'} of {arm(key)}" for key in ranked)
+            noun = "claim" if field == _DROPPED_CLAIMS else "cell"
+            who = ", ".join(f"{held[key]} {noun if held[key] == 1 else f'{noun}s'} of {arm(key)}" for key in ranked)
             said = line.format(criterion=criterion, who=who)
             if field == "n_claim_pending" and criterion in backlogged:
                 # Pending is missing data the withholding test counts: an uneven backlog withholds, and settles.
@@ -1129,19 +1178,54 @@ def _control_of(bundle: AnalysisContextBundle) -> str:
     return _control_key(bundle) or bundle.scoreboard[0].variant_key
 
 
-def _least_lucky(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> Verdict | None:
-    """The undecided contrast luck is least likely to give, a cost's aside: what a line with no reading decided leads
-    on. None where none holds a luck figure, or a bet read them, whose words grade its evidence."""
-    held = [
+def _open_contrasts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[Verdict]:
+    """The contrasts the strict test leaves undecided, a cost's aside, and those a bet read, whose words grade its
+    evidence."""
+    return [
         verdict
         for verdict in verdicts
         if verdict.kind == "contrast"
         and verdict.outcome == "not_separated"
-        and verdict.luck is not None
         and not _is_cost(verdict.name, bundle)
         and not graded_contrast(bundle, verdict)
     ]
+
+
+def _least_lucky(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> Verdict | None:
+    """The undecided contrast luck is least likely to give (:func:`_open_contrasts`): what a line with no reading decided
+    leads on. None where none holds a luck figure."""
+    held = [verdict for verdict in _open_contrasts(bundle, verdicts) if verdict.luck is not None]
     return min(held, key=lambda verdict: verdict.luck or 0.0, default=None)
+
+
+def _changes(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[ChangeLuck | None]:
+    """What each contrast comes to by its luck, as its row reads it; None where it holds none."""
+    held = {
+        (one.reading, one.name, one.contrast.variant_key, one.contrast.apparatus_class_id): one
+        for family in bundle.multiple_comparisons.families
+        for one in family.comparisons
+    }
+    return [
+        comparison_change(bundle, one)
+        if (one := held.get((said.reading, said.name, said.variant_key, said.apparatus_class_id))) is not None
+        else None
+        for said in verdicts
+    ]
+
+
+def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[str]:
+    """Each cost the strict test leaves undecided and luck is unlikely to give, as its row says it: a line that said no
+    reading differs would deny it."""
+    return [
+        f"{verdict.heading}: {verdict.words}"
+        for verdict in verdicts
+        if verdict.kind == "contrast"
+        and verdict.outcome == "not_separated"
+        and _is_cost(verdict.name, bundle)
+        and verdict.luck is not None
+        and luck_band(verdict.luck) != "chance"
+        and not graded_contrast(bundle, verdict)
+    ]
 
 
 def _undecided(
@@ -1149,15 +1233,23 @@ def _undecided(
 ) -> str:
     """What a line says where the strict test calls no reading, ``where`` naming the readings: the reading luck is least
     likely to give and what it comes to, since "undecided" beside a luck of 2% says less than is known; where none
-    holds a luck figure, that the evidence leaves them undecided (:func:`_left_undecided`)."""
+    holds a luck figure, that the evidence leaves them undecided (:func:`_left_undecided`).
+
+    What it says of every reading holds of each row: too few cases to tell only where every one says so, and no clear
+    difference only where none reads undecided or over too few."""
     least = _least_lucky(bundle, verdicts)
-    if least is None:
-        return _left_undecided(bundle, arm) + where
-    if least.luck is not None and least.luck >= NO_SIGN_FROM:
-        named, control = [arm(key) for key in _read_against_control(bundle)], arm(_control_of(bundle))
+    read = _changes(bundle, _open_contrasts(bundle, verdicts))
+    named, control = [arm(key) for key in _read_against_control(bundle)], arm(_control_of(bundle))
+    if read and all(change is not None and change.too_few and not change.undecided for change in read):
+        cases = max(change.cases or 0 for change in read if change is not None)
+        few = TOO_FEW_ONE if cases == 1 else TOO_FEW.format(cases=cases)
+        return f"{few} {' or '.join(named)} from {control}{where}"
+    if least is None or (least.luck or 0.0) >= HALF_THE_TIME:
+        if least is None or any(change is None or change.undecided or change.too_few for change in read):
+            return _left_undecided(bundle, arm) + where
         if len(named) == 1:
-            return f"no sign of a difference between {named[0]} and {control}{where}"
-        return f"no sign of a difference from {control} for {' or '.join(named)}{where}"
+            return f"{NO_CLEAR_DIFFERENCE} between {named[0]} and {control}{where}"
+        return f"{NO_CLEAR_DIFFERENCE} from {control} for {' or '.join(named)}{where}"
     said = f"The least likely to be luck is {least.heading}: {least.words}"
     return f"the stricter test calls no difference{where}. {said}"
 
@@ -1277,6 +1369,8 @@ def _one_arm(bundle: AnalysisContextBundle, board: ArmScoreboard, arm: Callable[
     (``graded`` False), how many it ran and that no grader says pass or fail, with no pass count, which would count
     trials nothing judged: its readings carry what was measured."""
     if not board.usable:
+        if set(board.lost) == {"pass_unread"}:
+            return f"{arm(board.variant_key)} ran {board.ran} trials, each missing a check a pass is made of here"
         return f"{arm(board.variant_key)} ran {board.ran} trials, all lost to the test setup"
     count = pass_count(bundle, board)
     if count.none_answered:
@@ -1312,11 +1406,11 @@ _MISSES_NAMED = 5
 def _missed_cases(bundle: AnalysisContextBundle, case_name: Callable[[str], str]) -> str:
     """`` Cases that failed a trial: crash, both.`` — the cases one arm failed on at least one usable trial, in the
     trials' order, the first :data:`_MISSES_NAMED` by name and a count of the rest, a sentence of its own so the
-    count line before it keeps its three figures; empty where it failed on none, or where the bundle holds only some
-    of its failed trials (``trials_omitted``)."""
-    if bundle.trials_omitted:
+    count line before it keeps its three figures; empty where it failed on none, or where the bundle does not say how
+    every trial ended (:func:`~threetears.evals.analysis.bundle.trials.counts_every_trial`)."""
+    if not counts_every_trial(bundle):
         return ""
-    missed = list(dict.fromkeys(trial.case_id for trial in bundle.trials if trial.state == "failed"))
+    missed = cases_ended(bundle, "failed")
     if not missed:
         return ""
     shown = [case_name(case) or case for case in missed[:_MISSES_NAMED]]
@@ -1478,6 +1572,7 @@ def _setup_gate(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> str
     # Said once: in the lead when no arm measured anything, else on each arm that measured nothing.
     every_arm = all(nothing(board) for board in boards)
     parts = []
+    causes: set[str] = set()
     remedies: list[str] = []
     for board in named:
         lost = sum(board.lost.values())
@@ -1490,7 +1585,11 @@ def _setup_gate(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> str
         )
         most = "all" if board.lost[cause] == lost else "most"
         alone = " Its run failed before it measured a trial." if nothing(board) and not every_arm else ""
-        parts.append(f"{arm(board.variant_key)} lost {lost} of {board.ran} trials, {most} because {said.words}.{alone}")
+        short = "has no pass or fail on" if cause == "pass_unread" else "lost"
+        parts.append(
+            f"{arm(board.variant_key)} {short} {lost} of {board.ran} trials, {most} because {said.words}.{alone}"
+        )
+        causes.add(cause)
         if said.remedy not in remedies:
             remedies.append(said.remedy)
     apart = (
@@ -1499,6 +1598,8 @@ def _setup_gate(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> str
         else ["The arms lost different shares of their trials, so their losses differ too much to compare them."]
     )
     lead = "The test setup failed: it measured the setup instead of the models"
+    if causes == {"pass_unread"}:
+        lead = "Too few trials have a pass or fail to compare the arms on"
     if every_arm:
         lead = "The test setup failed or the provider declined every call, so every trial was lost"
     return " ".join([f"{lead}.", *parts, *apart, f"Fix: {'; '.join(remedies)}."])

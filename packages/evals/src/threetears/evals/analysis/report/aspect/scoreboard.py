@@ -18,7 +18,8 @@ from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.bundle.trials import holds_a_check, reads_answered
 from threetears.evals.analysis.cells import split_arms
 from threetears.evals.analysis.report.aspect.common import _at, _control_key, _cost_ruler, _per_reply
-from threetears.evals.analysis.report.figures import MeasureRuler, report_rulers
+from threetears.evals.analysis.report.aspect.pass_rule import pass_rule_blocks
+from threetears.evals.analysis.report.figures import MeasureRuler, bundle_rulers
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.model import (
     CellValue,
@@ -170,7 +171,7 @@ def _scoreboard_blocks(
     other_causes = sorted({cause for board in boards for cause in board.failed if cause not in ("check", "judged")})
     cost = _cost_ruler(bundle)
     # The share of each arm's trials that passed, on the pass rate's ruler, as the scorecard states the rate.
-    passing = report_rulers(bundle_decision_surface(bundle), bundle.measure_catalog).of(TRIAL_PASS_NAME, "trial")
+    passing = bundle_rulers(bundle).of(TRIAL_PASS_NAME, "trial")
     split = split_arms(bundle.cells)
     # Each arm's cost per reply as the row reads it: none for an arm the answering model splits, whose replies are
     # two models' (a definition reads what a reply scored, never what it cost).
@@ -287,6 +288,8 @@ def _scoreboard_blocks(
             else []
         ),
     ]
+    # What the pass counts above are of, where the aspect declares it: else every check, as a reader takes them.
+    blocks += pass_rule_blocks(bundle, arm, forms=forms)
     blocks += [
         DisclosureBlock(section="scoreboard", source="caveat", text=line, term="case floor")
         for line in caveat_lines(bundle, arm)

@@ -5,45 +5,95 @@ mean, so a verdict, a gate, a floor, a margin or a stopping rule read on it woul
 
 - **Only the readers named here import it**, anywhere in the package, however the import is written and wherever it
   sits; a module that starts to is red until someone says it decides nothing.
-- **No file that decides is, or imports, luck or one of those readers**, so no decision reaches luck through one. The
-  figure's own error rate is certified (``stats_certificate.py``, ``luck.*``), which makes it a file the certificate is
-  counted on (``FOR_A_READER``) and not one that decides (``DECIDES``).
+- **No module that decides reaches luck or one of those readers**, through any run of imports.
 """
 
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
 
-from packages.evals.tests.stats_certificate import DECIDES, imported_files
-
 _SRC = Path(__file__).resolve().parents[1] / "src"
 _LUCK = "threetears.evals.analysis.luck"
-_ANALYSIS = "packages/evals/src/threetears/evals/analysis/"
 
 #: The modules that read luck, each with what it does with it.
 _READERS = {
     "threetears/evals/analysis/aa_check.py": "states how often luck would part two identical arms, beside the check",
     "threetears/evals/analysis/comparison_luck.py": "reads a stored comparison's luck, for the report input and code's page",
     "threetears/evals/analysis/report_input_build.py": "carries each contrast's luck to the report's analyst",
+    "threetears/evals/analysis/report/doc_page/compare.py": (
+        'reads the edge of "likely" alone, to say under the table how big a gap the page\'s luck words could miss'
+    ),
     "threetears/evals/analysis/report/luck_words.py": "says it in words",
 }
 
 
-def _reads_luck(source: str, package: str) -> bool:
-    """Whether a module's source imports the luck module, at any depth, absolutely or relative to ``package``."""
+#: The modules that compute a reading a decision is made on. One split out of these, or that comes to decide, goes here.
+_DECIDES = (
+    # every reading's arithmetic, the bets and the intervals
+    "analysis/stats.py",
+    "analysis/significance.py",
+    "analysis/permutation.py",
+    "kernel/seeded_draw.py",
+    # which readings a family is made of, over which cells and trials, in which committed order
+    "analysis/bundle/comparisons.py",
+    "analysis/bundle/measures.py",
+    "analysis/bundle/design.py",
+    "analysis/bundle/cell_reads.py",
+    "analysis/bundle/trials.py",
+    "analysis/cells.py",
+    "schema/hashing.py",
+    # which measures a question's family holds (family_measure)
+    "kernel/declaration.py",
+    # which runs the bet reads as one comparison (QUICK_PATH_KINDS)
+    "kernel/candidate_kind.py",
+    # which results count, and what a cell's figure is
+    "kernel/result_condition.py",
+    "kernel/metrics.py",
+    "kernel/scoring.py",
+    "kernel/claims/readings.py",
+    "kernel/unit_rubric.py",
+    "analysis/reporting.py",
+    "analysis/confusion.py",
+    # a claim read's draw, interval and lean test
+    "analysis/claim_read.py",
+    # the strata it draws over and the most claims it takes of one cell (STRATA_OF, CLAIMS_PER_CELL)
+    "schema/claim_read.py",
+    # the digest of a cell's evidence, which seeds its draw (claim_evidence_digest)
+    "kernel/claims/grading.py",
+)
+
+#: A module named in a string: a lazy export's table, or ``import_module("threetears...")``.
+_NAMED = re.compile(r"threetears(?:\.\w+)+")
+
+
+def _imports(source: str, package: str) -> set[str]:
+    """Every module a module's source imports, at any depth, absolutely or relative to ``package``: each ``from x import
+    y`` as both ``x`` and ``x.y``, since ``y`` may be a module."""
+    found: set[str] = set()
     for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Import) and any(name.name == _LUCK for name in node.names):
-            return True
+        if isinstance(node, ast.Import):
+            found.update(name.name for name in node.names)
         if isinstance(node, ast.ImportFrom):
             parts = package.split(".")
             base = ".".join(parts[: len(parts) - node.level + 1]) if node.level else ""
             module = ".".join(part for part in (base, node.module) if part)
-            if module == _LUCK or any(f"{module}.{name.name}" == _LUCK for name in node.names):
-                return True
-    return False
+            found.update((module, *(f"{module}.{name.name}" for name in node.names)))
+    return found
+
+
+def _reads_luck(source: str, package: str) -> bool:
+    """Whether a module's source imports the luck module."""
+    return _LUCK in _imports(source, package)
+
+
+def _names(source: str) -> set[str]:
+    """Every module of the framework a source names in a string of its own."""
+    strings = (node.value for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Constant))
+    return {value for value in strings if isinstance(value, str) and _NAMED.fullmatch(value)}
 
 
 def test_only_the_named_readers_import_luck() -> None:
@@ -55,10 +105,24 @@ def test_only_the_named_readers_import_luck() -> None:
     assert found == set(_READERS), "luck is a figure for a reader: name the module here with what it does, or stop"
 
 
-def test_no_file_that_decides_is_or_imports_a_reader_of_luck() -> None:
-    reached = set(imported_files(DECIDES)) | set(DECIDES)
-    assert _ANALYSIS + "stats.py" in reached, "the files that decide are not found, so this checks nothing"
-    assert not reached & {_ANALYSIS + "luck.py", *(f"packages/evals/src/{reader}" for reader in _READERS)}
+def test_no_file_that_decides_reaches_luck_through_any_import() -> None:
+    """Followed to the end, so a module split out of a deciding one is held to it with no list to add it to."""
+    kept_apart = {_LUCK, *(reader.removesuffix(".py").replace("/", ".") for reader in _READERS)}
+    reached_from = {"threetears.evals." + path.removesuffix(".py").replace("/", "."): "" for path in _DECIDES}
+    waiting = list(reached_from)
+    while waiting:
+        module = waiting.pop()
+        assert module not in kept_apart, f"a decision reaches {module}, which reads luck, from {reached_from[module]}"
+        path = _SRC / (module.replace(".", "/") + ".py")
+        if not path.is_file():
+            continue  # a package, or a name a module holds
+        source = path.read_text(encoding="utf-8")
+        named = _names(source) if reached_from[module] == "" else set()
+        for found in _imports(source, module.rpartition(".")[0]) | named:
+            if found.startswith("threetears.evals.") and found not in reached_from:
+                reached_from[found] = module
+                waiting.append(found)
+    assert "threetears.evals.schema.models" in reached_from, "no import is followed, so this checks nothing"
 
 
 @pytest.mark.parametrize(

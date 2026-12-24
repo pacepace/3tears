@@ -3,7 +3,9 @@
 **For** anyone about to spend on a campaign, choose its arms, k and a case count, pick a judge, or decide whether to
 believe a surprising result. **Answers:** which design answers which question and what it cannot answer; how to
 declare a campaign, its question, arms, aspects and floors; how cases and repeats trade off; which read gives the answer; which levers
-are worth sweeping; and which practices keep an eval's numbers honest, with what went wrong without them. Arm, lever, variant, k and campaign are as
+are worth sweeping; and which practices keep an eval's numbers honest, with what went wrong without them. New to this? Do
+[the ladder](ladder.md) first, and size a comparison from
+[this table](building-an-inventory.md#how-many-cases). Arm, lever, variant, k and campaign are as
 [Concepts](concepts.md) defines them.
 
 The second half is practice notes from building the engine against one production host between May and October
@@ -58,7 +60,7 @@ matters more than either lever. Each `against` is its own Holm family. The bundl
 (`bundle.coverage`) lists in `confounded_by` every other lever that varied across its runs. While that list
 is non-empty, the row is a comparison averaged over the other levers, not a controlled one.
 [`examples/3-invoices/grid.py`](../examples/3-invoices/grid.py) names the arms of a grid, prompt by reasoning
-effort, and reads the prompt's effect at high effort with `against`.
+effort, and reads what high effort adds to the better prompt with `against`.
 
 **The winner of a grid needs a test against the runner-up.** The contrasts test every combination against the
 control, never against each other. To test the leader against the rest, `await comparison.against(leader)`. You
@@ -109,18 +111,91 @@ print(design.shape, [arm.moved for arm in design.contrasts])  # one_factor_at_a_
 measures it on one or more **aspects**: an aspect is one template, the runs gathered on it, the margin a candidate
 may fall below the control by there, and the design those runs were gathered under. A decision that rests on two
 behaviours (routing and the replies, say) is one campaign of two aspects, not two campaigns. Call `create_campaign`
-(the `campaign_create` action takes the same fields) with the `question`, the `arms` (name the control by one of
-its runs with `from_run_ids`, so you never type a digest; a candidate nobody names is read off the runs) and the
-`aspects`, each with its runs, a `margin` and a `design`. A campaign you create without a design is one you say is
+(the `campaign_create` action takes the same fields, the arms as `campaign_arms`) with the `question`, the `arms`
+and the `aspects`, each with a `margin` and a `design`. A campaign you create without a design is one you say is
 exploratory (`exploratory=True`); creating one that says neither is refused, so no campaign is exploratory by
 accident. A design that names an axis your host cannot vary, or a bar looser than the registered one, is refused
-when the campaign is created. Create it before you launch, with no runs, then add each run to its aspect with
-`add_runs_to_campaign` (the `campaign_runs_add` action; a run goes to the aspect of the template it ran, or the one
-you name). This declares the runs above by hand:
+when the campaign is created.
+
+**Declare it before any run exists: declare, launch, join.** A control and a margin you name before the first result
+are a planned test; named after it, they are reported as set late. An arm with no run yet is named by its
+`coordinates`: one declared level of every axis your designs declare. Here a ferry company asks whether a reworded
+assistant answers timetable questions as well as today's:
 
 ```python
-from threetears.evals.analysis import create_campaign
+from threetears.evals.analysis import add_runs_to_campaign, create_campaign
 
+SAILINGS = [
+    {"asked": "First boat on Sunday?", "sails": "09:15"},
+    {"asked": "Last boat on Sunday?", "sails": "18:40"},
+    {"asked": "First boat on Monday?", "sails": "06:30"},
+    {"asked": "Last boat on Monday?", "sails": "21:10"},
+]
+
+def assistant(wording):  # an offline stand-in for a model call under each wording
+    async def answer(case):
+        return "09:15" if wording == "today" and case["asked"] == "First boat on Monday?" else case["sails"]
+    return answer
+
+ferries = Eval(SAILINGS, {"today": assistant("today"), "reworded": assistant("reworded")}, ["sails"], k=3, name="ferries")
+ferry_host = ferries.host(":memory:")
+
+# 1. Declare: the question, both arms by their levels, and the margin. No run exists.
+planned = await run_blocking(
+    ferry_host.blocking_executor,
+    create_campaign,
+    ferry_host.storage,
+    {
+        "name": "sailing times", "subject_id": "ferries", "behavior": "timetable",
+        "question": "Does the reworded assistant give sailing times as well as today's?",
+        "arms": [
+            {"label": "today's wording", "role": "control", "coordinates": {"candidate": "today"}},
+            {"label": "reworded", "coordinates": {"candidate": "reworded"}},
+        ],
+        "aspects": [
+            {
+                "label": "times", "margin": 5.0,
+                "design": {
+                    "axes": [{"axis_id": "candidate", "values": [
+                        {"content": "today", "display": "today"}, {"content": "reworded", "display": "reworded"},
+                    ]}],
+                    "held_fixed": {"stimulus": "controlled", "apparatus": "commissioned"},
+                },
+            }
+        ],
+    },
+    scope_id="ferries", created_by="you", profile=ferry_host.profile,
+)
+# 2. Launch the arms.
+sailed = await ferries.run(host=ferry_host, scope="ferries")
+# 3. Join each run: it goes to the arm at its levels.
+planned = await run_blocking(
+    ferry_host.blocking_executor,
+    add_runs_to_campaign,
+    ferry_host.storage, planned.id, "ferries", [arm.run_id for arm in sailed.arms.values()],
+    profile=ferry_host.profile,
+)
+print([(arm.label, arm.role) for arm in planned.arms])  # [("today's wording", 'control'), ('reworded', 'candidate')]
+```
+
+- **The first run fixes the arm's stack.** Every lever it ran with is then the arm's, prompts and settings you did
+  not declare included. A later run at the same levels that differs in any of them is refused, naming the lever, since
+  pooling the two would read two contestants as one.
+- **A run at no declared arm is refused**, naming the arms you declared. Nothing in that call is attached.
+- **A run launched wrong** can be taken out (the `campaign_runs_remove` action) before it
+  holds a result, and the next run fixes the stack instead. Once a result could be seen, the stack stays.
+- **An arm no run joins** is named on the page as declared and not measured. If it is the control, its margin and
+  floors wait, and the page says so.
+- **An A/A check** (one arm set up twice, to test the rig) is declared the same way: add an arm at the control's levels
+  with `"replicate": 2` in its `coordinates`, and launch it with `replicate: 2`.
+- **While no run has joined you can still change your mind**: `update_campaign` replaces the `arms` whole, dated then.
+
+**Over runs you already have, name an arm by one of them** with `from_run_ids`: the server reads its stack, so you
+never type a digest, and a candidate nobody names is read off the runs. The control and margin are then dated after
+those runs' results, and the page says so. A run joins the aspect of the template it ran, or the one you name. This
+declares the triage runs above by hand:
+
+```python
 runs = {arm: summary.run_id for arm, summary in comparison.arms.items()}
 levels = [{"content": arm, "display": arm} for arm in runs]
 campaign = await run_blocking(  # a store write, so it runs off the event loop too
@@ -150,13 +225,15 @@ campaign = await run_blocking(  # a store write, so it runs off the event loop t
 | Field | What it does | Needed for |
 |---|---|---|
 | `question` | The one thing the campaign asks of its arms, in your words: what would make a candidate the one to adopt. Empty, it asks nothing, and every reading is [exploratory](reading-reports.md#readings-no-question-asked-about-exploratory) though a design is declared. | a confirmatory answer |
-| `arms` | `{label, role, from_run_ids, short_name?, reference?}` each, the control (or an exploratory campaign's reference) first. The server reads each arm's variant key from its runs and refuses runs of one arm that carry two keys, naming each. The arms decide the [kind](concepts.md#campaign-kind): one arm is a measurement, several with no control a choice (every pair read both ways), a control and candidates a change. | A/B, single changes, grid |
+| `arms` | `{label, role, short_name?, reference?}` each, with `coordinates` (one level of every declared axis, before any run) or `from_run_ids` (runs it already ran), the control (or an exploratory campaign's reference) first. The server reads each arm's variant key from its runs and refuses runs of one arm that carry two keys. The arms decide the [kind](concepts.md#campaign-kind): one arm is a measurement, several with no control a choice (every pair read both ways), a control and candidates a change. | A/B, single changes, grid |
 | `aspects[].margin` | How far, in points of the pass rate, a candidate may fall below the control on this aspect before it is shown worse. Optional, and never assumed: a question with one is a non-inferiority question, and a question with none a superiority question, its drop read against zero; with no control a margin is refused, and the remedy is an absolute bar. | a change |
 | `aspects[].design.axes` (required) | The levers and levels you meant to compare. Each declared axis gets a row in `bundle.coverage`, `unswept` if it held one level; compare the row's `levels` with yours. | every declared aspect |
 | `aspects[].design.held_fixed` (required) | Whether the cases held the stimulus fixed, and whether the rig was commissioned or found. | every declared aspect |
 | `aspects[].design.merit_axes` | Which axes the question asks about on this aspect: they set the aspect's Holm family. Omitted, the question asks about every axis. | a scoped question |
 | `aspects[].design.primary_readings` | The readings the question is decided on, declared before the results: each a measure key, a goal-state check's verbatim text, a judged dimension, or `passed` for the pass rate, on an asked merit axis. The decision family (`bundle.multiple_comparisons.families`) is then those alone, Holm-corrected together; every other reading on the asked axes is reported as exploratory in `bundle.multiple_comparisons.exploratory`, corrected by Holm as a family of its own, and decides nothing. A name no family on those axes could hold, or one on a campaign asking no question, is refused, listing the names offered. Omitted, every reading on the asked axes and the pass rate is the decision family. To set them on a campaign whose runs have finished, create one that adopts its aspects and names them in `primary_readings` (below). | a question resting on a few readings |
 | `primary_readings` (beside `aspects_from`) | An adopted aspect's label to its primary readings, as a design names them: set on the adopted aspect's design and dated now, as a `margins` entry is. The adopted aspect keeps its own times, so where its results were already stored only the primary readings are named as set after their readings; the decision family narrows to them all the same. The source campaign is left as it was. | deciding a finished round on the readings that matter |
+| `aspects[].design.pass_checks` | The checks a pass is made of on this aspect, declared before the results: a goal-state check's verbatim text, a check measure's key, or a judged dimension that is no guardrail. A trial then passes when the arm answered and each of these that applies to its case held. One applies to a case where any trial of the case, on any arm, was read on it, so a check may be about some cases only. A trial that failed one has failed, whatever else went unread. One that failed none and is missing one that applies is unknown: no pass rate counts it, the page says how many each arm has, and an arm is called better or worse only where that holds with every unknown trial passed and with every one failed. So declare checks the test records whatever the arm does: one it records only after some answers leaves more trials unknown, and fewer differences can be called. Every other check is still graded and reported, in the scoreboard's line and once a campaign under Also graded, and fails no trial; the count with every check held is printed beside the pass count. A guardrail or a number is refused, listing the names offered. Omitted, a pass holds every check. To set them on a campaign whose runs have finished, create one that adopts its aspects and names them in `pass_checks` (below): the stored trials are read again, with no rerun. | a pass rate about the thing the aspect tests |
+| `pass_checks` (beside `aspects_from`) | An adopted aspect's label to the checks its pass is made of, dated now: where its results were already stored, every page names the pass as chosen after them. The source campaign is left as it was. | re-reading a finished round |
 | `aspects[].design.intended_repetitions` | The repeats per case you meant each cell to get. A cell that falls short is named in `bundle.short_cells`. | the frontier, and any cell you want checked |
 | `aspects[].design.bars`, `merit_priority` | Thresholds tighter than the host's, and the tie-break order between merit axes. | a bar verdict, a tie-break |
 | `aspects[].design.crossing`, `skipped_cells` | Which combinations of levels (cells) you meant to run: `full`, or `star` (each axis's first level is the centre; cells moving more than one axis from it are skipped), less any `skipped_cells`. `bundle.declared_crossing` then reads a skipped cell as `skipped_by_design`, never a gap, and an unrun cell you meant to run as `not_run`. With neither, no cell is read either way. | a partial grid |
@@ -165,14 +242,14 @@ campaign = await run_blocking(  # a store write, so it runs off the event loop t
 **A criterion set after its readings is said, not demoted; data age is never a defect.** What pre-registration
 guards against is criterion selection: a margin, floor, bar, control or aspect chosen once the readings it judges
 could be seen. Each is dated where it is stored (the aspect's `asked_at`, which also dates its bars and a margin or
-floor declared with it, and its primary readings; `margin_declared_at`; `primary_readings_declared_at`; `Floor.declared_at`; the control's `named_at`) and read against the
+floor declared with it, and its primary readings; `margin_declared_at`; `primary_readings_declared_at`; `pass_checks_declared_at`; `Floor.declared_at`; the control's `named_at`) and read against the
 first stored result of its aspect. One set later reads as one set before, since the operator is trusted to have
 fixed it in good faith, and every page saying the aspect's readings names it once with its time
 (`reading_scope.late_criteria`); one stored by an older build with no time says its time is not recorded. When the
 runs ran, or when the campaign holding them was declared, never counts: a run whose measurement context is unchanged
 reads exactly like a fresh one, and rerunning it to make it count only buys the same reading again. The declaration
 is frozen once any aspect holds a run: `update_campaign` (the `campaign_update` action) refuses `question`,
-`aspects` and `floors` in any form from then on, and names a control only while none is. To amend a question after
+`aspects`, `arms` and `floors` in any form from then on, and names a control only while none is. To amend a question after
 the runs, create a new campaign that adopts the aspects it keeps (`aspects_from`): each adopted aspect keeps its
 times, so it reads as the campaign declared before the runs did, and whatever the new campaign adds (a margin, a
 floor, an arm) is dated now and named on the page where it came after its readings. A host that adopts the quick
@@ -214,8 +291,13 @@ and `short_cells` names the cells that got fewer repeats than intended.
 ## How many cases, how many repeats
 
 **For a difference in means, add cases first.** That covers the A/B, the single changes and the grid. Every
-interval is computed over cases, so six cases at k = 3 are as wide as six draws, not eighteen. Repeats only
-steady each case's mean, and k = 1 to 3 is enough. Size the bank from an effect you have measured:
+interval is computed over cases, and each case is read by its mean over its repeats. Where cases differ from one
+another far more than repeats of one case do, six cases at k = 3 are about as wide as six draws, not eighteen:
+repeats only steady each case's mean, and k = 1 to 3 is enough. Where the noise is mostly within a case (a pass
+rate near the middle, on cases that are much alike), a repeat narrows the interval about as much as a new case
+does, and a trial costs the same either way; new cases still win, because only they tell you about situations the
+bank does not hold yet. A report states the split (the between-case share of a comparison's variance). Size the
+bank from an effect you have measured:
 [Variance, k and how many cases](#variance-k-and-how-many-cases) gives the numbers. A grid
 multiplies the cost, since each combination is a cell: 2 × 3 levels at 20 cases and k = 3 is 360 trials.
 [Cost and budgets](cost-and-budgets.md) prices a launch before it runs.
@@ -347,8 +429,39 @@ magnitude. Off the lognormal with values near zero (uniform, exponential) it sta
 width however many cases there are. The interval reads a case far below the
 rest as skew too, so one near-free case widens the upper end; it errs wide
 ([open problems](open-problems.md#an-interval-on-a-mean-cost-is-wide-and-holds-only-up-to-the-skew-tested-accepted-limit)).
-An interval on a difference between two arms' costs is still the paired t interval, and a count's (tokens, turns,
-calls) still the t interval clipped at zero.
+An interval on a difference between two arms' costs is still the paired t interval.
+
+**A score's interval reaches further from the nearer end of its scale.** A 1-to-5 score near 5, or a share near 0,
+is lopsided: a sample with no bad case has a high mean and a small standard error together, so the t interval's
+flattering end stops short. A mean on a declared range that is no yes/no rate takes Wilson's interval on its place in
+the range, at the sample size its own standard error implies (the trials a yes/no rate would need for that standard
+error), capped near an end at the observations, and never inside the t interval. Mid-scale it is the t interval.
+Nineteen cases at 5 and one at 3 read `[4.2, 5]` where the t interval read `[4.7, 5]`; twenty cases all at 5 read
+`[4.3, 5]`, never `[5, 5]`.
+*Evidence:* in simulation (2026-12), on a score that is 5 unless a trial slips to 1 to 4 (8% of trials), the clipped
+t interval covered 70% at 5 cases of 6 tries, 86% at 20 and 91% at 50, every miss flattering; the engine's covered at
+least 93.8% at 5 to 50 cases of 1 and 6 tries on that score, on one slipping 20% of trials, on fours among fives, on
+perfect cases with one in twenty low, mid-scale, two-humped half and half, and on shares zero on most trials, the
+truth past its flattering end at most 3.6% of the time (`tests/test_simulated_ranged_mean.py`, 1,000 replicates each,
+pooled 98%). Near the ceiling it is 1.1 to 1.4 times the t interval's width at 20 cases of 6 tries. It does not cover
+a kind of case the sample lacks
+([open problems](open-problems.md#an-interval-on-a-score-holds-its-level-on-the-spread-it-sees-accepted-limit)).
+
+**A count's interval reaches further up than the t interval's.** Turns, calls, findings and tokens are skewed too,
+the more so the fewer there are: a sample that happens to hold few events has a small mean and a small standard error
+together, so the t interval's upper end stops short. A count keeps the t interval's lower end, and its upper end is
+the largest mean at which the observed one is still within t standard errors, the standard error taken to grow with
+the root of the mean as a count's does (the score bound, which is to a count what Wilson's interval is to a rate).
+One event in five cases reads `[0, 1.9]` where the t interval read `[0, 0.76]`; turns of 3 to 5 over ten cases read
+`[3.5, 4.5]` either way. A count that read zero on every case states no interval, and the page says so
+(`no interval: every case read zero, so nothing shows how far above it a case can be`).
+*Evidence:* in simulation (2026-12), the clipped t interval covered 87% at 50 Poisson cases of mean 0.1 and 78% at 5
+cases of mean 0.3 (22% of those samples are all zeros, and read `[0, 0]`); the engine's covered at least 95%, less
+Monte-Carlo error, from 5 to 50 cases on Poisson counts at mean 0.1 to 10, negative-binomial counts of size 2,
+counts zero in seven cases of ten, and cases repeated three times, at 1.02 to 1.5 times the t interval's width from a
+mean of 1 up (`tests/test_simulated_count_mean.py`, 1,000 replicates each). It covers 88% to 96% where the variance is
+far above the mean, and not where rare large cases dominate
+([open problems](open-problems.md#an-interval-on-a-mean-count-holds-its-level-on-count-like-spreads-only-accepted-limit)).
 *Evidence:* in simulation (2026-11), the clipped t interval covered a lognormal mean 83% of the time at 10 cases and 91% at 50 (log-SD 1.0), and 72% at 10 cases at log-SD 1.5; the engine's interval covered at least 96% from 5 to 50 cases on lognormal values up to log-SD 1.5, on gamma, exponential and normal values, on cases repeated three times with and without lost repeats, and with a fifth of cases free (`tests/test_simulated_floored_mean.py`, 1,000 replicates each, held to 95% less Monte-Carlo error and to 95% pooled); with one case in ten 30 times the rest it covered 40%, 66%, 89% and 94% at 5, 10, 30 and 100 cases, the clipped t interval's own coverage (the same file, a strict xfail).
 
 **A small bank misses whole failure classes.** A hand-picked handful covers the cases its author thought of. See
@@ -385,7 +498,9 @@ keeps the drop within the margin, as a guardrail's `held` does. A t interval ove
 rate's few coarse per-case shares: a candidate that breaks one case in ten leaves most small samples agreeing with the
 control. So the Contrasts table draws a rate on the bounded interval too, at its family's corrected level, and
 separates it only where that interval excludes zero. The price is honest: on seven cases nothing short of a sweep shows a 10-point
-floor held, and an unclear floor's `To show the floors hold` table says how many cases would.
+floor held, and an unclear floor's `To show the floors hold` table says about how many cases would. That count is sized
+for the bounded test too, so that about four simulated reruns in five of it show the floor held
+(`tests/test_rerun_sizes_deliver.py`).
 *Evidence:* simulated at a true drop of exactly the 10-point margin, 3 repeats per case, 20,000 replicates per row,
 2026-10; how often the t interval read held, against the one tail it states (`tests/test_simulated_switch.py`
 checks the 12-case row at 1,000 replicates: about 14% on the t interval, none on the bounded):
@@ -437,7 +552,8 @@ label matches, every check the host declares holds (a guardrail check too) and e
 reaches the pass threshold (`compute_pass_hat_k`): 3 of 5 unless the host declares another for the behavior
 (`PassThreshold`, registered with its `BarRegistry`), and every pass^k records the threshold it was computed at (`rubric_threshold`). So pass^k collapses to its weakest member, and
 judge noise counts as candidate unreliability. Conjoin checks a competent candidate clears and dimensions
-whose retest agreement you have measured. Ranking and diagnosis are two jobs.
+whose retest agreement you have measured. Ranking and diagnosis are two jobs: where an aspect's checks are not all
+about what it tests, declare the ones a pass is made of (`design.pass_checks`), and the rest are read on their own.
 *Evidence:* agent with tools, 2 campaigns, 2026-07 and 2026-08, one never-clearing dimension held pass^k to 0.0 or 0.2 for every arm, and a strict check set pinned it at 0 for every arm; in simulation (2026-09) a perfect candidate with five dimensions, each falsely failing 5% of the time, shows pass^3 ≈ 0.46.
 
 **Pair quality with coverage and latency with a delivery rate, and read the floor.** An arm delivering
@@ -492,7 +608,8 @@ failure but the provider declining to serve it, as it would any request, so it i
 ([design](design.md#a-failure-is-charged-to-whoever-caused-it)); its lost trials are given their best and worst outcomes wherever a floor or a
 campaign reading is decided (`held`, `broken`, a gain or a drop shown), and nowhere else: a bar, the frontier's
 pass^k and an aspect page's contrasts read the trials that were left, and a cell a budget stop never started is in
-no count of lost trials at all. An
+no count of lost trials at all. A trial the arm answered and one check or the judge did not read is not lost: every
+reading of that check counts it [both ways](reading-reports.md#excluded-trials-by-cause). An
 arm that loses more than a tenth of its trials to one cause is flagged.
 
 - **The candidate was told something the seed contradicted.** A "you were just restarted" notice fired at

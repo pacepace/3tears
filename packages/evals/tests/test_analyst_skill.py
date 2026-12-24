@@ -298,7 +298,9 @@ def test_both_roles_read_a_luck_in_the_pages_three_bands_and_never_as_the_engine
     for row, luck in (("| under 1% |", 0.005), ("| 1% to 10% |", 0.05), ("| over 10% |", 0.2)):
         assert f"{row} {LUCK_TAGS[luck_band(luck)]} |" in statistics
     assert '**High luck is never "the same".**' in statistics
-    assert 'without one, write "no sign of a difference"' in statistics
+    assert 'without one, write "no clear difference"' in statistics
+    assert '| "No clear difference", naming no direction. |' in statistics
+    assert "this run can't show one, not that there is none" in statistics, "never read as the same"
     assert "Otherwise it is a **lead**: kept off page one" in statistics
     assert "never dropped and never written as a fact" in statistics
 

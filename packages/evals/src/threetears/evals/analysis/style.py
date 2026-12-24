@@ -586,6 +586,56 @@ UNDO_LOWERING_IGNORED_SENTENCE = (
     "undo before them, so the advice reads strong evidence."
 )
 
+
+def unknown_passes_said(
+    control: str, arm: str, *, unknown: tuple[int, int], ran: tuple[int, int], whole_pass: bool = False
+) -> str:
+    """Why a claim the graded trials alone would make is not made, or is made more weakly: the trials the reading holds
+    nothing of, by arm, are enough to change it.
+
+    :param control: What the sentence calls the control.
+    :param arm: What it calls the arm.
+    :param unknown: The control's unread trials, and the arm's; at least one.
+    :param ran: The trials each ran.
+    :param whole_pass: Whether the reading is the pass rate, whose trials are read on some checks and not on others.
+    :return: The sentence, with no closing stop.
+    """
+    sides = [
+        (name, count, of)
+        for name, count, of in zip((arm, control), reversed(unknown), reversed(ran), strict=True)
+        if count
+    ]
+    counted = " and ".join(
+        f"{count} of {name}'s {of}{' trials' if place == 0 else ''}" for place, (name, count, of) in enumerate(sides)
+    )
+    was = "was" if sum(unknown) == 1 else "were"
+    return f"{counted} {was} not read on {'every check' if whole_pass else 'it'}, enough to change this"
+
+
+def unread_trials_said(both_ends: int, left_out: int = 0, failed: int = 0, *, on: str = "it") -> str:
+    """What a claim on a measure makes of the trials not read on it, those the candidate failed first among them: how many
+    its interval counts at both ends of the measure's range, or how many it leaves out, since a measure that declares no
+    range bounds none of them.
+
+    :param both_ends: How many are counted at both ends.
+    :param left_out: How many are left out.
+    :param failed: How many of those the candidate failed, where they keep a claim from being made: the clause then says
+        so and names the remedy. 0 where none does.
+    :param on: What the sentence calls the measure, where nothing beside it names it.
+    :return: The clause, with no closing stop; empty where every trial was read.
+    """
+
+    def said(count: int, became: str) -> str:
+        return f"{count} trial{' was' if count == 1 else 's were'} not read on {on}{became}" if count else ""
+
+    out = f" and {'is' if left_out == 1 else 'are'} left out, since the measure declares no range"
+    if failed:
+        who = "it" if left_out == 1 else "all of them" if failed == left_out else f"{failed} of them"
+        counted = "it" if failed == 1 else "them"
+        out += f"; {who} failed, so declare a range on the measure to have {counted} counted"
+    return "; ".join(filter(None, (said(both_ends, ", counted at both ends"), said(left_out, out))))
+
+
 #: The graded evidence a bet holds, in the reader's words, from weakest: below the first of
 #: :data:`~threetears.evals.analysis.stats.EVIDENCE_STEPS` weak, from it moderate, from the second strong.
 _EVIDENCE_GRADES: tuple[str, str, str] = ("weak", "moderate", "strong")
@@ -684,10 +734,10 @@ GLOSSARY: dict[str, str] = {
         "the control."
     ),
     "case": "One input the eval feeds every arm; repeats of a case are not independent.",
-    "usable": "A trial the test setup did not spoil; only usable trials count for or against an arm.",
+    "usable": "A trial that could be scored; only usable trials count for or against an arm.",
     "lost": (
-        "A trial that could not be scored because the test setup broke (a tool, simulator or judge), so it counts "
-        "for no arm."
+        "A trial that could not be scored, as the test setup broke or a check of its pass was not read, so it "
+        "counts for no arm."
     ),
     "failed by check": "A trial that broke a rule code checks, such as a required tool call.",
     "failed by judge": "A trial the judge model scored below the bar on some dimension.",
@@ -760,13 +810,13 @@ GLOSSARY: dict[str, str] = {
     "judge": "The model that scores each trial's transcript against a rubric.",
     "judged score": ("A judge's score on one dimension of a trial, from 1 to 5 where 5 is best, or pass or fail."),
     "calibrated": "A judge whose scores have been shown to agree with people's.",
-    "marks": "✓ passed, ✗ failed, – lost to the test setup; one mark per repeat.",
+    "marks": "✓ passed, ✗ failed, – lost; one mark per repeat.",
     "ran": "Every trial the arm ran, usable or not.",
     "verdict": (
         "What a contrast came to for the arm against the control: shown better or worse, within the margin, or "
         "undecided."
     ),
-    "passed": "Usable trials that met every check and cleared every judged bar.",
+    "passed": "Usable trials that met every check a pass is made of and cleared every judged bar in it.",
     "answered": (
         "Usable trials the candidate answered in full; where nothing graded can fail a trial, the arms are compared on "
         "how often they answered, never on a pass rate."
@@ -782,8 +832,8 @@ GLOSSARY: dict[str, str] = {
         "Regression marks a case a candidate passed on a smaller share of its usable trials than the control; a tie "
         "or a gain never flags."
     ),
-    "outcome": "How a trial ended: passed, failed, or lost to the test setup.",
-    "why": "Which check or judged dimension failed the trial, or what the test setup broke.",
+    "outcome": "How a trial ended: passed, failed, or lost.",
+    "why": "Which check or judged dimension failed the trial, or why it was lost.",
     "floor": "A line an arm is warned for crossing, such as a pass rate dropping too far; it warns and never decides.",
     "reading": "One thing measured on a trial: a check, a judged dimension, a cost or a time.",
     "confidence": "How sure the analysis's writer was of the finding: low, medium, high or very high.",
@@ -990,6 +1040,8 @@ __all__ = [
     "EVIDENCE_TERM",
     "UNDO_LOWERING_IGNORED_SENTENCE",
     "UNDECIDED_PHRASE",
+    "unread_trials_said",
+    "unknown_passes_said",
     "CASE_LABEL_CHARS",
     "CHECK_LINK_TITLE",
     "GLOSSARY",

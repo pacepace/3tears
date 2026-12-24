@@ -33,8 +33,10 @@
 - ``refused``: a submission still had faults after its round's bounces; nothing is stored, the faults are returned;
 - ``review_failed``: the editor's answer could not be read twice; nothing is stored;
 - ``failed``: the model refused, a reply stopped short, the client failed (the provider, after its own retries), or
-  the package's own code raised (an internal error: a tool call's handler or parameters, the submission check, the
-  review's reading); nothing is stored. The tally is the caller's and keeps every turn sent, and the sessions are on
+  the package's own code raised (an internal error: the submission check, the review's reading, or one tool action for
+  the second time in the report, since the first is answered and the report goes on,
+  :mod:`~threetears.evals.ops.report_writer.session`); nothing is stored, but for an internal error in a revision a
+  cleared review sent (below). The tally is the caller's and keeps every turn sent, and the sessions are on
   the outcome. A client's failure is :attr:`WritingOutcome.failure`, described through the host's describer; an
   internal error is :attr:`WritingOutcome.defect`, which names where it was raised and the last tool call, and is
   never described as the client's or the provider's.
@@ -48,8 +50,9 @@ structured findings.
 passed with only findings open that block nothing), a revision that ends without a review of its own on the
 budget, on its faults or on an unreadable review (``over_budget``, ``refused``, ``review_failed``) ends the loop
 ``stored`` instead, with that review's document and findings: what cleared is never lost, nor made a draft, by the
-chance taken to improve it. A ``failed`` round still ends the loop ``failed``, its failure reaching the caller: a
-client's failure, or a recorded run asked a turn its recording lacks, is never stored over.
+chance taken to improve it. So does one the package's own code broke, the internal error in the outcome's reason and on
+the log. Any other ``failed`` round still ends the loop ``failed``, its failure reaching the caller: a client's failure,
+or a recorded run asked a turn its recording lacks, is never stored over.
 
 **A stored document is finished or a draft, and code says which.** Owner rulings 2026-10-29: the loop revises until
 no blocking finding is open, and a page is never served as finished while one is. Only ``stored`` stores a finished
@@ -94,7 +97,8 @@ log = get_logger(__name__)
 #: How the writing loop ended (the module docstring says when, and what is stored).
 WriterEnding = Literal["stored", "stored_with_findings", "over_budget", "refused", "review_failed", "failed"]
 
-#: How a revision a cleared review sent may end and still leave that review's report stored finished.
+#: How a revision a cleared review sent may end and still leave that review's report stored finished; so does one ended
+#: by the package's own failure (:attr:`WritingOutcome.defect`).
 _CHANCE_ENDINGS: Final[frozenset[WriterEnding]] = frozenset({"over_budget", "refused", "review_failed"})
 
 #: The most revisions a report is given (ANALYST §4): so at most three reviews.
@@ -316,18 +320,20 @@ async def write_rounds(
         if defect is None:
             contain(exc, log=log, what="the report writing loop failed and ends failed", level="error")
             return _outcome("failed", seen, analyst, reason=f"{type(exc).__name__}: {exc}", failure=exc)
-        contain(exc, log=log, what=f"the report writing loop ends failed on {defect.line()}", level="error")
-        return _outcome("failed", seen, analyst, reason=defect.line(), defect=defect)
+        contain(exc, log=log, what=f"the report writing loop broke on {defect.line()}", level="error")
+        return _kept_if_cleared(_outcome("failed", seen, analyst, reason=defect.line(), defect=defect), seen, analyst)
 
 
 def _kept_if_cleared(ended: WritingOutcome, seen: _Rounds, analyst: AnalystSession) -> WritingOutcome:
     """``ended``, or ``stored`` with the last reviewed document where the review that sent this revision cleared it
-    and the revision ended on the budget, on its faults or on an unreadable review; a ``failed`` one is kept.
+    and the revision ended on the budget, on its faults, on an unreadable review or on the package's own failure; one
+    its client failed is kept.
 
     Only a review that clears with findings open sends a revision it does not need (:attr:`Review.settles`), so a
     cleared last review means the round that ended short was that revision.
     """
-    if ended.ending not in _CHANCE_ENDINGS or not seen.reviews or not seen.reviews[-1].clears:
+    ended_short = ended.ending in _CHANCE_ENDINGS or ended.defect is not None
+    if not ended_short or not seen.reviews or not seen.reviews[-1].clears:
         return ended
     cleared = seen.reviews[-1].round
     log.warning(

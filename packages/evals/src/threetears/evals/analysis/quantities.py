@@ -9,11 +9,10 @@ change in it ``-1.1 pts``, that a missing value is a dash rather than a zero, th
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Sequence
 from typing import Any
 
-from threetears.evals.kernel.numbers import format_number, format_signed
+from threetears.evals.kernel.numbers import format_number, format_signed, spell_dollars
 
 #: Restatement ladder for durations, largest unit first: ``(unit, in terms of, factor)``.
 #:
@@ -40,7 +39,7 @@ POINTS = "pts"
 _ONE_DECIMAL_UNITS: frozenset[str] = frozenset({PERCENT, POINTS})
 
 #: Money's unit as a measure declares it. A figure in it is written with the currency sign on the number
-#: (``$0.0031``), as the scoreboard writes its cost: one money format on every surface of a page.
+#: (``$1.89``), as the scoreboard writes its cost: one money format on every surface of a page.
 MONEY = "usd"
 
 #: The package's own units, each with the names a sentence spells it by: its symbol, its abbreviations and its words.
@@ -119,8 +118,11 @@ def with_unit(value: float | None, unit: str) -> str:
     """Join a number to its unit, spaced the way the unit is actually written.
 
     ``42 ms`` takes a space and ``42%`` does not; getting it wrong is small but it
-    is the kind of small that makes a generated report read as machine output.
+    is the kind of small that makes a generated report read as machine output. Money reads by its one rule
+    (:func:`~threetears.evals.kernel.numbers.spell_dollars`).
     """
+    if is_money(unit) and value is not None:
+        return spell_dollars(value)
     return _joined(number_in(value, unit), value, unit)
 
 
@@ -131,6 +133,8 @@ def signed_with_unit(value: float | None, unit: str) -> str:
     :data:`~threetears.evals.kernel.numbers.WRITTEN_FROM` reads as its bound (``< 0.000001 ms``), which carries its
     direction already, and never as a signed bound (``+< 0.000001 ms``).
     """
+    if is_money(unit) and value is not None:
+        return spell_dollars(value, signed=True)
     return _joined(format_signed(_at_precision(value, unit)), value, unit)
 
 
@@ -146,16 +150,10 @@ def _at_precision(value: float | None, unit: str) -> float | None:
     return value if rounded == 0 and value != 0 else rounded
 
 
-#: A spelled number split at its sign, so the currency sign goes on the number: after the sign, inside a bound.
-_DOLLARS = re.compile(r"^(?P<sign>[<>]?\s?[+\-−]?)(?P<number>.*)$")
-
-
 def _joined(text: str, value: float | None, unit: str) -> str:
     """A number's spelled ``text`` joined to its unit; an absent or non-finite value (a dash) states none."""
     if not unit or value is None or not math.isfinite(value):
         return text
-    if is_money(unit) and (money := _DOLLARS.match(text)) is not None:
-        return f"{money['sign']}${money['number']}"
     return f"{text}{unit}" if unit in UNSPACED_UNITS else f"{text} {unit}"
 
 

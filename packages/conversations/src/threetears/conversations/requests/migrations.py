@@ -23,6 +23,20 @@ version history:
 - v003 -- the indexes the store's listings read through: a tenant's requests by
   status (``addressed_to``), the deliveries no sender has taken yet, oldest first
   (``pending_deliveries``), and one recipient's sent rows (``unread_deliveries``).
+- v004 -- ``dedupe_key`` on requests (nullable, so every earlier row has none)
+  and the partial unique index ``uq_conv_requests_pending_dedupe`` on
+  ``(customer_id, dedupe_key)`` over pending rows with a key: no two requests
+  with one key are pending in a tenant at once, however close the two inserts.
+  a request that settles, expires or is withdrawn leaves the index and frees
+  the key. additive: a column and an index, both ``IF NOT EXISTS``.
+- v005 -- a closed request frees its key too. a close leaves the request
+  ``pending`` (it never expires, and nobody answers it), so v004's index kept
+  its key held for good. ``uq_conv_requests_unclosed_dedupe`` is v004's index
+  with ``closed_by IS NULL`` added to its predicate; it is built first and
+  v004's dropped after, so one pending request per key is refused at every
+  moment of the run. its rows are a subset of v004's, so building it can find
+  no duplicate v004 let in. both statements are guarded (``IF NOT EXISTS``,
+  ``IF EXISTS``), so a second runner, or a rerun, changes nothing.
 
 Forward-only: 3tears migrations do not declare downgrades.
 """
@@ -78,12 +92,15 @@ CREATE TABLE IF NOT EXISTS conversation_requests (
 _CREATE_REQUESTS_OPEN_IDX_SQL = (
     "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.open_requests\n"
     "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_requests_open\n"
+    "-- reason: the only index serving CollectionRequestStore.open_requests's read by "
+    "(customer_id, conversation_id, status)\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_requests_open ON conversation_requests (customer_id, conversation_id, status)"
 )
 
 _CREATE_REQUESTS_DUE_IDX_SQL = (
     "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.due\n"
     "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_requests_due\n"
+    "-- reason: the only index serving CollectionRequestStore.due's read by (status) ordered by expires_at\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_requests_due ON conversation_requests (status, expires_at)"
 )
 
@@ -158,6 +175,8 @@ async def _add_request_life(store: DataStore) -> None:
 _ADD_LISTING_INDEXES_SQL: tuple[str, ...] = (
     "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.addressed_to; packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.open_requests\n"
     "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_requests_addressed\n"
+    "-- reason: the only index serving CollectionRequestStore.addressed_to and CollectionRequestStore.open_requests's "
+    "read by (customer_id, status) ordered by date_created\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_requests_addressed "
     "ON conversation_requests (customer_id, status, date_created, request_id)",
     "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.pending_deliveries\n"
@@ -184,6 +203,60 @@ async def _add_listing_indexes(store: DataStore) -> None:
     for sql in _ADD_LISTING_INDEXES_SQL:
         await store.execute(sql)
     log.info("conversation_requests v003: complete")
+
+
+_ADD_PENDING_DEDUPE_SQL: tuple[str, ...] = (
+    "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS dedupe_key TEXT",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.pending_with_key\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_within.py::test_uq_conv_requests_pending_dedupe\n"
+    "-- reason: one request per dedupe key is pending in a tenant at once: the database refuses the second, "
+    "however close the two inserts, and the pending one is read back through it to be named\n"
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_conv_requests_pending_dedupe "
+    "ON conversation_requests (customer_id, dedupe_key) "
+    "WHERE status = 'pending' AND dedupe_key IS NOT NULL",
+)
+
+
+async def _add_pending_dedupe(store: DataStore) -> None:
+    """
+    add ``dedupe_key`` and the index that keeps one pending request per key (v004).
+
+    :param store: DataStore bound to the target schema via search_path
+    :ptype store: DataStore
+    :return: nothing
+    :rtype: None
+    """
+    log.info("conversation_requests v004: adding dedupe_key and its pending-unique index")
+    for sql in _ADD_PENDING_DEDUPE_SQL:
+        await store.execute(sql)
+    log.info("conversation_requests v004: complete")
+
+
+_UNCLOSED_DEDUPE_SQL: tuple[str, ...] = (
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.pending_with_key\n"
+    "-- plan_test: packages/conversations/tests/integration/test_requests_within.py::test_uq_conv_requests_unclosed_dedupe\n"
+    "-- reason: one request per dedupe key is pending and unclosed in a tenant at once: the database refuses the "
+    "second, however close the two writes, and the one holding the key is read back through it to be named\n"
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_conv_requests_unclosed_dedupe "
+    "ON conversation_requests (customer_id, dedupe_key) "
+    "WHERE status = 'pending' AND dedupe_key IS NOT NULL AND closed_by IS NULL",
+    "DROP INDEX IF EXISTS uq_conv_requests_pending_dedupe",
+)
+
+
+async def _free_the_key_on_close(store: DataStore) -> None:
+    """
+    build the pending-key index without closed requests, then drop v004's (v005).
+
+    :param store: DataStore bound to the target schema via search_path
+    :ptype store: DataStore
+    :return: nothing
+    :rtype: None
+    """
+    log.info("conversation_requests v005: a closed request frees its dedupe key")
+    for sql in _UNCLOSED_DEDUPE_SQL:
+        await store.execute(sql)
+    log.info("conversation_requests v005: complete")
 
 
 async def _create_conversation_request_tables(store: DataStore) -> None:
@@ -220,5 +293,7 @@ def register_requests(runner: MigrationRunner, *, scope: MigrationScope = Migrat
     pkg.version(1)(_create_conversation_request_tables)
     pkg.version(2)(_add_request_life)
     pkg.version(3)(_add_listing_indexes)
+    pkg.version(4)(_add_pending_dedupe)
+    pkg.version(5)(_free_the_key_on_close)
     runner.register(pkg)
     return pkg

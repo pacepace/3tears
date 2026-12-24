@@ -94,11 +94,23 @@ async with repo.change("aria: bank 3 keepers") as cs:   # ONE commit
   tail = OpLogTail(oplog, scope="stories/one", decode=decode_op, apply=rebuild_from_head)
   await repo.add_tail(tail)
   await tail.save(repo, payload=op_bytes, op_id=op_id)        # on the writer: logged + written, no commit
-  await repo.commit_intent("stories/one", "edit")              # one commit, trailer "Op-Seq: <n>"
+  await repo.commit_intent("stories/one", "edit")              # one commit, trailers "Op-Seq: <n>", "Op-Seq-Hash: <digest>"
   ```
 
   The ops after the folder's newest `Op-Seq` trailer are uncommitted; a new writer rebuilds them on
-  HEAD, so a pod that dies before the commit loses nothing.
+  HEAD, so a pod that dies before the commit loses nothing. `Op-Seq-Hash` is a digest of the id and
+  bytes of the op `<n>` names: the trailer counts only while the log holds that op at that number, so
+  a log made again (its stream deleted or wiped by a memory-only broker's restart, numbering from 1)
+  never reads as already committed, and is replayed whole. A trailer from before the digest
+  (`Op-Seq` alone) is stale when the stream stored the op at its number more than 60 seconds after
+  that commit's committer time (`OpRecord.stored_at`, JetStream's own timestamp), so keep the broker's
+  and the pods' clocks within that. Keep the op the newest trailer names in the log, with every op
+  after it. A trim of a folder's op-log must never pass the newest trailer's op: keep seq N and above
+  for `Op-Seq: N` (a JetStream purge with `keep`/`seq` up to N, so `first_seq` is N). A purge that
+  keeps the stream's numbering and removes that op is refused on every save, commit and sweep of the
+  folder (`OpLogError`, "purged or trimmed"; the sweep logs it and goes on to the other folders). To
+  recover, delete the stream: the next `OpLog.open` makes it again, the tail reads it as a log made
+  again, and the ops the purged stream still held (saved, never committed) are lost.
 
 Two things to get right when wiring it:
 

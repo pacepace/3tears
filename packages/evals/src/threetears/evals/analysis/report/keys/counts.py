@@ -20,6 +20,7 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _refuse,
     _text,
     _unstated,
+    at_each_look,
 )
 from threetears.evals.analysis.report.keys.weakest import _cell_name
 from threetears.evals.analysis.report_input import Criterion, FailedTrials, ReportInput
@@ -302,14 +303,16 @@ def _pair(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figu
         raise _refuse(path, f"names the pair {first} and {second}, which aspect {aspect_id} holds {len(held)} times")
     pair = held[0]
     if statistic == "change":
-        return _number(path, pair.change, "the pair's change", "points", change=True)
+        # As a reading's: no figure where an arm had no graded trial to read one on.
+        read = None if 0 in (pair.cases or ()) else pair.change
+        return _number(path, read, "the pair's change", "points", change=True)
     if statistic == "interval":
         return _interval(path, pair.interval, "the pair's interval", "points", change=True)
     if statistic in ("low", "high"):
         end = _end(path, pair.interval, statistic, "the pair's interval")
         return _number(path, end, f"the interval's {statistic} end", "points", change=True)
     if statistic == "confidence":
-        return _level(path, pair.confidence, "the interval's level")
+        return at_each_look(report_input, aspect_id, _level(path, pair.confidence, "the interval's level"))
     if statistic == "p_holm":
         return _number(path, pair.p_holm, "the Holm-adjusted p", "plain")
     if statistic == "ahead":
@@ -370,7 +373,8 @@ def _floor(report_input: ReportInput, values: tuple[str, ...], path: str) -> Fig
         return _number(path, -float(end), f"the floor's {field}", "points")
     if field in ("worst_drop", "margin", "short_by"):
         return _number(path, getattr(read, field), f"the floor's {field}", "points")
-    return _text(path, getattr(read, field), f"the floor's {field}")
+    said = getattr(read, field)
+    return _text(path, arms_shown(said, report_input) if said is not None else None, f"the floor's {field}")
 
 
 _BAR_FIELDS = ("status", "value", "bar", "interval", "low", "high", "why")

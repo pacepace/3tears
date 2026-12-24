@@ -37,6 +37,7 @@ from threetears.evals.analysis.bundle.schema import (
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.campaign_readings import (
     CampaignReadings,
+    projection_by_repeats,
 )
 from threetears.evals.analysis.kinds import CampaignKind, campaign_kind
 from threetears.evals.analysis.errors import UnresolvableReference
@@ -82,6 +83,10 @@ _CAMPAIGN_FINGERPRINT_PREFIX: Final[str] = "v3:"
 #: The version a ``v3:`` campaign fingerprint named each aspect's bundle in.
 _ASPECT_NAMED_IN_V3: Final[str] = "v2:"
 
+#: Figures a reading gained since version 4 replaced version 3. A frame frozen before one reads back holding it as null,
+#: so version 3 leaves each out, or the fingerprint stored with that frame would stop matching it.
+_FIGURES_SINCE_V3: Final[frozenset[str]] = frozenset({"case_spread", "paired_cases", "to_settle"})
+
 #: What each kind of campaign asks of its report, as the report input says it (``report_input_build``).
 KIND_MEANS: dict[str, str] = {
     "measurement": "One arm, measured: there is nothing to choose between, so the report recommends no arm.",
@@ -94,6 +99,17 @@ KIND_MEANS: dict[str, str] = {
         "A control and candidates: the report recommends a candidate the evidence separated, or keeps the control."
     ),
 }
+
+
+def _without_later_figures(node: Any) -> Any:
+    """A campaign's frame as version 3 digests it: without :data:`_FIGURES_SINCE_V3`, at any depth.
+
+    :param node: The frame, or any value inside it.
+    :return: The same value without those figures.
+    """
+    if isinstance(node, dict):
+        return {key: _without_later_figures(value) for key, value in node.items() if key not in _FIGURES_SINCE_V3}
+    return [_without_later_figures(value) for value in node] if isinstance(node, list) else node
 
 
 class ArmSpelling(EvalDocumentModel):
@@ -273,12 +289,25 @@ class CampaignBundle(EvalDocumentModel):
             return campaign_fingerprint(
                 self._declared_evidence(), [(bundle.aspect, bundle.fingerprint()) for bundle in self.aspects]
             )
-        frame = self.model_dump(mode="json", exclude={"aspects"})
+        then = self.model_copy(update={"readings": self._readings_in_v3()})
+        frame = then.model_dump(mode="json", exclude={"aspects"})
         frame["aspects"] = [
             {"aspect": bundle.aspect, "fingerprint": bundle.fingerprint(like=_ASPECT_NAMED_IN_V3)}
             for bundle in self.aspects
         ]
-        return _campaign_digest(frame)
+        return _campaign_digest(_without_later_figures(frame))
+
+    def _readings_in_v3(self) -> CampaignReadings:
+        """The readings as version 3 digested them: each unsettled row's cases counted the way they were while it was
+        the version stored, since version 4 has none of them to count another way."""
+        held = {bundle.aspect: bundle for bundle in self.aspects}
+        rows = [
+            row
+            if row.projection is None
+            else row.model_copy(update={"projection": projection_by_repeats(row, held[row.aspect])})
+            for row in self.readings.readings
+        ]
+        return self.readings.model_copy(update={"readings": rows})
 
     def _declared_evidence(self) -> dict[str, Any]:
         """The campaign's own evidence: its ids and what it declares, rendered without any field that holds its
@@ -572,6 +601,8 @@ def _evidence_of(frame: Mapping[str, Any]) -> dict[str, Any]:
         ]
     if isinstance(declaration.get("arms"), list):
         declaration["arms"] = _unpresented(declaration["arms"], ARM_PRESENTATION_FIELDS)
+    if isinstance(declaration.get("planned_arms"), list):
+        declaration["planned_arms"] = _unpresented(declaration["planned_arms"], ARM_PRESENTATION_FIELDS)
     return {**frame, "declaration": declaration}
 
 

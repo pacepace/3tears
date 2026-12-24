@@ -17,9 +17,12 @@ arithmetic and its design note are :mod:`~threetears.evals.analysis.separation`.
   the result says so.
 - *A candidate's reading against its aspect's margin, or a floor read on it* (``against``: ``margin:<aspect>`` or
   ``floor:<aspect>/<floor>``, as ``decision_sensitivity`` names them): the change from the control, in points, against
-  minus the margin, one-sided at the reading's own level, its spread read off the reading's own interval
-  (:func:`~threetears.evals.analysis.separation.difference_spread`), each arm running the size; a floor on another
-  rate than the aspect's reads the candidate's rate on that measure minus the control's, as independent arms. With
+  minus the margin, one-sided at the level the rerun is judged at, each arm running the size. The size is for the
+  strict test that reads the rerun, from the spread of one case's change the reading states
+  (:func:`~threetears.evals.analysis.separation.difference_spread`,
+  :func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), never from its interval's width; a floor
+  on another rate than the aspect's reads the change in that rate, by the spread of one case's change the floor states.
+  With
   one arm and nothing named, every line the arm is judged by: each declared criterion, each margin a reading of it is
   read against, each floor read on it. Every figure is keyed ``settle.margin.`` or ``settle.floor.``.
 - *Two arms apart* (two ``arm_ids`` and a ``measure_key``): overall and in each slice holding both, two-sided at the
@@ -29,9 +32,12 @@ arithmetic and its design note are :mod:`~threetears.evals.analysis.separation`.
 - *Two arms apart on an aspect's pass rate* (two ``arm_ids`` and ``measure_key`` ``passed``, the name the snapshot's
   contrasts give a trial's pass, where no measure of that key is held): a row per aspect whose scoreboard states both
   arms' trials passed over usable (``where`` ``aspects.<aspect>``), keyed ``settle.passed.<aspect>.``, two-sided.
-  Paired where the aspect's reading of a candidate against the control states its interval (its own change and
-  interval, at its level, over the cases each arm ran); otherwise each arm's binomial spread from its own trials, read
-  on its distinct cases where its scoreboard states them (the widest its repeats allow), combined as independent. The
+  Paired where the aspect's reading of a candidate against the control states its interval and one case's spread
+  (its own change, at its level, over the cases both arms ran); otherwise each arm's binomial spread from its own
+  trials, read on its distinct cases where its scoreboard states them (the widest its repeats allow), the two counted
+  as if they ran different cases. Either way the size is for the strict test that reads a rerun. A row says about what
+  each size costs
+  (``cost_needed``, ``cost_needed_80``): the cases, each run as often as today, at each arm's measured spend. The
   row cites each arm's usable trials and cases from the aspect's scoreboard, its repeats, and the basis: the count
   basis the sizes rest on, per arm where one arm's scoreboard states its cases and the other's does not. Its two
   estimates are each arm's pooled rate on the scoreboard; on an independent row the difference is their difference,
@@ -47,7 +53,8 @@ cases a design needs for an interval at the level, centred on today's estimate, 
 line (``cases_needed``: if the truth equals today's estimate, half such designs do, so it is the size at which
 settling is a coin toss; ``cases_needed_80``: four in five do), how often a fresh run of today's size lands on the
 other side, and the count and spread basis it rests on. The variance is the binomial one for a pass/fail rate with a
-count, else the arm's own stated spread times the root of its count.
+count, else the arm's own stated spread times the root of its count; a pass/fail rate's size is for the interval a
+rate is read on (:func:`~threetears.evals.analysis.separation.line_cases_to_settle`).
 
 - *Which way it settles* (``settles``): the sizes are read on the distance's size, so they settle whichever side
   today's estimate is on. A row whose estimate passes says ``clears`` (the size would show the line cleared); one whose
@@ -120,9 +127,11 @@ _SHOWN = 24
 
 #: What every result says it is.
 _READS_AS = (
-    "code's arithmetic on the frozen input: the cases a design needs, sized on today's estimate and its spread "
-    "(a normal approximation), and how often today's design would read the other way if the truth equals today's "
-    "estimate; it plans a run, it tests nothing"
+    "code's arithmetic on the frozen input: the cases a design needs, sized on today's estimate and its spread (a "
+    "normal approximation, except against a margin or a floor and between two arms on an aspect's pass rate, whose size "
+    "is the cases the strict test that reads the rerun needs, and for a pass/fail rate against a line, whose size is "
+    "for the interval a rate is read on), and how often today's design would read the other way if the "
+    "truth equals today's estimate; it plans a run, it tests nothing"
 )
 
 #: What a row against a line reads, and what one between two arms reads.
@@ -149,11 +158,21 @@ _TWO_SIDED = (
 
 #: What a row against a margin or a floor reads.
 _AGAINST_MARGIN = (
-    "one-sided at the reading's own level: the candidate's change from the control, in points, against minus the "
-    "margin, its spread read off the reading's own interval (a floor on another rate: the candidate's rate on that "
-    "measure minus the control's, as independent arms); each arm running cases_needed. Settles says which side today's "
-    "change is on"
+    "the candidate's change from the control, in points, against minus the margin, each arm running the size, sized "
+    "for the strict test that reads the rerun (the bounded interval at the level) from the spread of one case's "
+    "change the reading states, never from its interval's width (a floor on another rate: from the change in that "
+    "rate the floor states). A floor that leaves several rates open is sized on the one that needs most, since it "
+    "holds only when each does. Two arms that share too few cases to pair are counted as if they "
+    "ran different cases, which asks for more. Where every case read alike no size can be promised: unsettled says "
+    "the fewest cases that could settle it. The level is the one the rerun is judged at, which level states: inside "
+    "the line 95%, tighter under a plan of looks; past a margin the reading's family level, past a floor 95%. The "
+    "two-sided "
+    "sizes are the ones a page reads; the one-sided are smaller and no page reads a claim on them. Settles says which "
+    "side today's change is on; cost_needed and its siblings say about what each size costs"
 )
+
+#: The fields a row reads beside its sizes where a run can be priced: about what each size costs.
+_COST_FIELDS = ("cost_needed", "cost_needed_80", "cost_needed_two_sided", "cost_needed_two_sided_80")
 
 #: The fields every row against a line reads, in the key's spelling.
 _LINE_FIELDS = (
@@ -181,9 +200,11 @@ _PAIR_FIELDS = (
     "level",
 )
 
-#: The fields a row is read without, where its figure states no count of trials over fewer cases.
+#: The fields a row is read without, where its figure states no count of trials over fewer cases, or no spend to
+#: price a run by.
 _UNREPEATED = frozenset(
     {"trials_needed", "trials_needed_80", "trials_needed_two_sided", "trials_needed_two_sided_80", "level"}
+    | set(_COST_FIELDS)
 )
 
 #: What an assumed count is, as the caller gives it: a number of cases, or ``share`` (the arm's own distinct cases times
@@ -252,6 +273,18 @@ class SettleRow(BaseModel):
     )
     trials_needed_two_sided_80: CitedFigure | None = Field(
         description="Against a line, the trials cases_needed_two_sided_80 takes."
+    )
+    cost_needed: CitedFigure | None = Field(
+        default=None,
+        description="On a pass-rate, margin or floor row, about what a run of cases_needed costs: the cases, each run "
+        "as often as today, at each arm's measured spend a case, judging included; None where no spend is stated.",
+    )
+    cost_needed_80: CitedFigure | None = Field(default=None, description="About what a run of cases_needed_80 costs.")
+    cost_needed_two_sided: CitedFigure | None = Field(
+        default=None, description="Against a margin or a floor, about what a run of cases_needed_two_sided costs."
+    )
+    cost_needed_two_sided_80: CitedFigure | None = Field(
+        default=None, description="Against a margin or a floor, about what a run of cases_needed_two_sided_80 costs."
     )
     wrong_side: CitedFigure | None = Field(
         description="How often a fresh run of today's size reads the other way, if the truth equals today's estimate."
@@ -404,6 +437,10 @@ def _row(
         trials_needed_80=read.get("trials_needed_80"),
         trials_needed_two_sided=read.get("trials_needed_two_sided"),
         trials_needed_two_sided_80=read.get("trials_needed_two_sided_80"),
+        cost_needed=read.get("cost_needed"),
+        cost_needed_80=read.get("cost_needed_80"),
+        cost_needed_two_sided=read.get("cost_needed_two_sided"),
+        cost_needed_two_sided_80=read.get("cost_needed_two_sided_80"),
         wrong_side=read["wrong_side"],
         level=read["level"],
         counts=spread.get("n", []),
@@ -528,7 +565,7 @@ def _margin_rows(report_input: ReportInput, arm: str, named: Sequence[str]) -> l
                 key="",
                 estimate=[change] if change is not None else [],
                 line=cite(f"{prefix}.line", report_input),
-                fields=_LINE_FIELDS,
+                fields=(*_LINE_FIELDS, *_COST_FIELDS),
             )
         )
     return rows
@@ -539,10 +576,13 @@ _PASSED_SIDED = (
     "two-sided at the level, on each aspect's pass rate (trials passed over usable, its scoreboard's): each arm running "
     "cases_needed, an interval on the difference centred on today's excludes zero, half such designs at "
     "cases_needed and four in five at cases_needed_80 if the truth equals today's difference; basis says the count "
-    "the spread rests on: paired, the aspect's reading of a candidate against the control (its own change and "
-    "interval, over the cases each arm ran; the change need not equal the two pooled rates' difference, and the "
-    "sizes rest on it), else each arm's binomial spread from its own trials, read on its distinct cases where "
-    "its scoreboard states them; trials_needed counts the trials that takes at today's repeats"
+    "the spread rests on: paired, the aspect's reading of a candidate against the control (its own change, over the "
+    "cases both arms ran; the change need not equal the two pooled rates' difference, and the sizes rest on it); else "
+    "each arm's binomial spread from its own trials, read on its distinct cases where its scoreboard states them, the "
+    "two counted as if they ran different cases, which asks for far more than a paired comparison of the same two "
+    "usually needs. The sizes are for the strict test that reads a rerun, the bounded interval at the level, which "
+    "needs more cases than a plain test; trials_needed counts the trials that takes at today's repeats, and "
+    "cost_needed and cost_needed_80 say about what each size costs at each arm's measured spend a case"
 )
 
 
@@ -561,7 +601,7 @@ def _passed_rows(report_input: ReportInput, first: str, second: str) -> list[Set
             key="",
             estimate=[cite(f"{prefix}.first", report_input), cite(f"{prefix}.second", report_input)],
             line=None,
-            fields=_PAIR_FIELDS,
+            fields=(*_PAIR_FIELDS, *_COST_FIELDS[:2]),
         )
         boards = [f"aspects.{aspect}.scoreboard.{arm}" for arm in (first, second)]
         counts = [figure for board in boards if (figure := cite_or_why(f"{board}.usable", report_input)[0])]

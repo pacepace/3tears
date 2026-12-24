@@ -425,13 +425,14 @@ class AspectRow(_Fact):
         "written from.",
     )
     graded_by: str | None = Field(description="judged (a judge, with any checks beside it) or checked (checks alone).")
-    # The five below are left out where the input states no pass rule, so an older snapshot's overview reads as it did;
+    # The six below are left out where the input states no pass rule, so an older snapshot's overview reads as it did;
     # the rule's sentence is `aspects.<aspect>.description` and its level `.pass_threshold`, cited where written.
     pass_rule: CitedFigure | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description="How a trial on it passes, as the pages label it (`aspects.<aspect>.pass_rule`): the depth, every "
-        "goal check, each other check in `checks`, and the level each counted judged dimension must reach.",
+        "goal check, each other check in `checks`, and the level each counted judged dimension must reach; where the "
+        "aspect declares its pass, how many checks it is made of.",
     )
     checks: list[str] = Field(
         default_factory=list,
@@ -449,6 +450,12 @@ class AspectRow(_Fact):
         default_factory=list,
         exclude_if=lambda value: not value,
         description="The judged dimensions a pass counts, by key.",
+    )
+    outside: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="Where the aspect declares what a pass is made of, the checks and judged dimensions graded too that "
+        "it leaves out, by key: they fail no trial, and each has readings of its own.",
     )
     guardrails: list[str] = Field(
         default_factory=list,
@@ -556,7 +563,8 @@ class LateRow(_Fact):
 #: What a caveat's kind is, as a row's field describes it: the kinds the input states, then the kinds its figures imply.
 _CAVEAT_KINDS = (
     "stated: late, judge_uncalibrated, confound, apparatus, short_run, unsettled, latency or unreported; implied: "
-    "judge_unstated, judge_partly_uncalibrated, no_control, nothing_declared, point_estimate, borderline or best_of_n."
+    "judge_unstated, judge_partly_uncalibrated, no_control, nothing_declared, pass_check_unread, "
+    "point_estimate, borderline or best_of_n."
 )
 
 #: Where a caveat comes from, as a row's field describes it.
@@ -939,6 +947,7 @@ def campaign_overview(
             no_criterion=cite_if(f"aspects.{aspect.id}.no_criterion", report_input),
             checks=aspect.pass_rule.named_checks if aspect.pass_rule is not None else [],
             counted=aspect.pass_rule.dimensions if aspect.pass_rule is not None else [],
+            outside=aspect.pass_rule.outside if aspect.pass_rule is not None else [],
             guardrails=aspect.pass_rule.boundary if aspect.pass_rule is not None else [],
             margin=cite_if(f"aspects.{aspect.id}.margin", report_input),
             cases=cite_if(f"aspects.{aspect.id}.cases", report_input),
@@ -2046,7 +2055,8 @@ def _implied_touch(report_input: ReportInput, caveat: ImpliedCaveat) -> _Touch:
             place = task if cell is None else f"{report_input.cells[cell].row}.{report_input.cells[cell].column}"
             single = sum(held == arm for held, _task, _cell in caveat.at) == 1 and place is None
             keys.append(f"criteria.{criterion}.{arm}.gap" if single else f"criteria.{criterion}.{arm}.{place}.gap")
-    return _Touch(arms=list(caveat.arms), measures=list(caveat.measures), keys=keys)
+    aspects = [caveat.id.partition(":")[2]] if caveat.kind == "pass_check_unread" else []
+    return _Touch(arms=list(caveat.arms), aspects=aspects, measures=list(caveat.measures), keys=keys)
 
 
 def caveats_list(report_input: ReportInput, *, limit: int | None = None, offset: int = 0) -> CaveatListing:

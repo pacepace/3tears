@@ -47,19 +47,51 @@ too, so it is checked against people's labels before its scores are leaned on, a
 ### Comparison
 
 A runner given as a mapping, `{"v1": ..., "v2": ...}`: each runner is an arm, every arm runs over the same cases, and
-the first key is the **control** the others are tested against. Each reading gets a delta, an interval, and a
-**verdict**, naming both arms: separated (`v2 better than v1`, `v2 worse than v1`), undecided (`v2 ahead of v1,
-undecided`, or on the question's own reading `v2 ahead of v1, proof pending`, with the change, its interval and how
-strong the evidence is: weak, moderate or strong; which never means "no difference"), `equivalent` (shown inside a margin you declared), or `untested`. With a question asked, only the
-question's own reading, its first grader's, is decided; every other reading is shown and decides nothing. A guardrail is
-decided apart, `held`, `breached` or `undecided`, so a gain elsewhere cannot pay for it.
+the first key is the **control** the others are tested against. The first line is **advice**: switch, or keep what you
+run. Under it each reading gets a difference, an interval and a **verdict** that names both arms: `v2 better than v1`,
+`v2 worse than v1`, `equivalent` (shown inside a margin you declared), `untested`, or undecided (`v2 ahead of v1, proof
+pending`), which never means "no difference". Only the question's own reading, its first grader's, is decided; every
+other reading is shown and decides nothing. A guardrail is decided apart, `held`, `breached` or `undecided`, so a gain
+elsewhere cannot pay for it.
 
 ### Report
 
-What a run tells you. Printed, it is quiet: the verdict, each arm's readings, the top misses, and where the runs and
+What a run tells you. Printed, it is short: the advice and the verdict, each arm's readings, the top misses, and where the runs and
 the report are kept. Written, it is one page, result first ([Reading reports](reading-reports.md)). Never quieted:
 errors, exclusions and their causes, truncation, unpriced spend, the self-judging warning, and how the judge stands
 against people.
+
+## `Eval` and its result, on one screen
+
+`Eval(cases, runner, grader, ...)`:
+
+| Argument | What it is |
+|---|---|
+| `cases` | A list of dicts, or a `.jsonl`, `.json`, `.csv` or `.toml` file. |
+| `runner` | Your function; a `World`'s agent; or a mapping of versions, the first one the control. |
+| `grader` | One or a list: a field name, a function `(case, answer)`, a `Judge`, a goal check. The first decides the question. |
+| `k` | How many times each case is played: 3 unless you say. |
+| `name` | Names the page, and where the runs are kept. |
+| `question` | What a comparison answers, written before it runs. |
+| `margin` | How much worse a version may be and still pass, on the question ([rung 3b](ladder.md#rung-3b-good-enough-within-a-margin)). |
+| `undo` | `"hard"` where a switch is hard to take back: the advice then asks for strong evidence. |
+| `max_cost_usd` | Stops it before the next case once it has spent this much ([cost](cost-and-budgets.md#an-eval-of-your-own)). |
+| `cell_timeout_s` | The longest one case may take: 600 seconds unless you say. |
+| `measure_latency` | Plays one case at a time, so that speed can be compared. |
+
+`python -m threetears.evals FILE` runs it. In code, `result = await my_eval.run()`, and then:
+
+| Call | What it gives |
+|---|---|
+| `print(result)` | What the command line prints. |
+| `result.misses("v2")` | Every trial v2 got wrong, each with its `input`, `answer` and why. |
+| `result.results("v2")` | Every trial, right or wrong, with its `scores`. |
+| `result.contrasts()`, `result.guardrails()` | The rows of those tables, as dicts. |
+| `result.against("v2")` | The same runs read against another control, with nothing run again (`await` it). |
+| `result.write("report")` | The page, in a directory. |
+| `result.exit_code()` | What a build should exit with ([rung 3d](ladder.md#rung-3d-the-gate-in-ci)). |
+
+With one version, leave the name out: `result.misses()`.
 
 ## Every other word is a rung
 
@@ -68,9 +100,10 @@ against people.
 | k | how many times each case is played, because model answers vary | [rung 1](ladder.md#rung-1-your-own-function) |
 | miss | a result the runner got wrong, with why; read them before the means | [rung 1](ladder.md#rung-1-your-own-function) |
 | stratum | a case's kind, so each reading is split by kind | [rung 1](ladder.md#rung-1-your-own-function) |
-| labels, κ, evidence tier | a person's ratings of judged answers, the judge's agreement with them, and how far its scores can be leaned on | [rung 2](ladder.md#rung-2-a-judge-checked-against-a-person) |
-| arm, control, verdict | one version; the version the others are tested against; what the evidence supports | [rung 3a](ladder.md#rung-3a-two-prompts-compared) |
-| margin, guardrail, gate | the difference too small to matter; a reading no arm may get worse on; the CI check over the verdicts | rungs [3b](ladder.md#rung-3b-a-margin-on-a-reading-the-question-does-not-decide), [3c](ladder.md#rung-3c-a-guardrail-decided-on-its-own) and [3d](ladder.md#rung-3d-the-gate-in-ci) |
+| labels, catch rate | a person's verdicts on the answers a judge graded; how many of the bad ones the judge caught | [rung 2](ladder.md#rung-2-a-judge-checked-against-a-person) |
+| arm, control | one version; the version the others are tested against, which is what you run today | [rung 3a](ladder.md#rung-3a-two-prompts-compared) |
+| advice, luck, proof | what to do now; how often two identical versions would differ this much; the evidence a verdict takes | [rung 3a](ladder.md#rung-3a-two-prompts-compared) |
+| margin, guardrail, gate | how much worse you would accept; a reading no arm may get worse on, whatever else it gains; the CI check over both | rungs [3b](ladder.md#rung-3b-good-enough-within-a-margin), [3c](ladder.md#rung-3c-a-guardrail-decided-on-its-own) and [3d](ladder.md#rung-3d-the-gate-in-ci) |
 | factor | one lever of a grid, its arms named as `k=v` pairs | [rung 3e](ladder.md#rung-3e-two-levers-at-once) |
 | world, goal check, did-nothing control | the state an agent acts on; a check of the state it left; the proof that a check can fail | [rung 4a](ladder.md#rung-4a-an-agent-graded-on-the-world-it-leaves) |
 | store, scope, host | where runs are kept; the name they are found by; the value that serves them | [serving](serving.md#keep-your-runs-and-read-them-back) |
@@ -554,9 +587,10 @@ arm from any reading.
 #### Control
 The arm every other arm in a campaign is tested against: usually what runs today. It is a variant, not a run,
 so any run of that configuration counts toward it. An `Eval` comparison sets it from its runner mapping's first
-key; elsewhere it is the campaign's first arm, with role `control` (`CampaignArm`), addressed from a run: an arm's
-`from_run_ids` at creation, or `set_campaign_control` (`control_from_run_id` on the `campaign_update` action)
-afterwards. The server records the run's variant key beside its lever map and identity version, as a run records
+key; elsewhere it is the campaign's first arm, with role `control` (`CampaignArm`). Declare it before any run by its
+`coordinates`, a level of each axis the campaign declares (`PlannedArm`): the first run at those levels fixes its
+stack. Or address it from a run: an arm's `from_run_ids` at creation, or `set_campaign_control`
+(`control_from_run_id` on the `campaign_update` action) afterwards. The server records the run's variant key beside its lever map and identity version, as a run records
 its own; nobody types those. A control named after an aspect's first result is named on that aspect's pages as a
 criterion set after its readings were visible.
 Every read resolves it through `resolve_control_arm` to the
@@ -587,9 +621,10 @@ What to do on a comparison, said above its verdict on the first grader's reading
 evidence that it is better reaches moderate (strong where the switch was declared hard to undo, `Eval(undo="hard")`),
 while it is still ahead, and whenever the verdict has decided it better; `keep` the control otherwise. However often
 anyone looks, if the candidate is not really better (on a question with a margin: if it is worse by more than the
-margin), the advice says switch at most one time in three, or one time in ten for a switch declared hard to undo. A
+margin, read as that share of the reading's scale: 5 points are 0.2 of a 1 to 5 score), the advice says switch at most one time in three, or one time in ten for a switch declared hard to undo. A
 program reads
-it as `Result.contrasts()`'s `advice`; the gate reads the verdict, never the advice. See
+it as `Result.contrasts()`'s `advice`; the gate reads the verdict, and fails too on advice to
+keep the control that rests on strong evidence the candidate is worse. See
 [reading a comparison](reading-reports.md#a-small-comparison-on-the-quick-path).
 
 #### Verdict
@@ -606,8 +641,8 @@ rendered from. See [reading a comparison](reading-reports.md#reading-a-compariso
 A trial the pass rule failed: the runner failed outright (it raised, say), or a goal check failed, the label was
 wrong, a check the host declares fell on its wrong side (on the quick path, a function grader annotated `-> bool` or
 not annotated and given no range, guarded or not), or a judged capability dimension scored under the bar. A grader that is no check is never a miss, whatever it returns, and an
-excluded result never is. `summary.misses()` lists them, each with its reason; [rung 1](ladder.md#rung-1-your-own-function) says how
-to read them.
+excluded result never is. `result.misses()` lists them, each with its reason (`result.misses("v2")` for one arm of a
+comparison); [rung 1](ladder.md#rung-1-your-own-function) says how to read them.
 
 #### Analysis bundle
 Everything code computed about one aspect of a campaign, assembled once and fingerprinted

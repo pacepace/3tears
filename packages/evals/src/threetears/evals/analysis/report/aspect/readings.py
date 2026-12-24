@@ -44,7 +44,7 @@ from threetears.evals.analysis.report.words import (
     one_figure_each,
     reading_heading,
 )
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, SKEWED_INTERVAL_WITHHELD
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, interval_withheld
 from threetears.evals.analysis.style import ArmName, declared_check_name
 from threetears.evals.kernel.analysis_measures import MeasureSummary
 from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE, ClassifierStatistic, classifier_label_of
@@ -203,10 +203,11 @@ def _value_text(summary: MeasureSummary, ruler: MeasureRuler, forms: PageForms) 
         mean = _unit_on(forms.ruled_level(ruler, summary.mean, measure=name, kind="measure").text, ruler)
         return f"{mean}{_interval(summary.ci_low, summary.ci_high, ruler, forms, measure=name, kind='measure')}"
     if summary.sem is not None:
-        # A standard error and no interval is a spend or a time on too few cases above zero. Its mean ± that error
-        # would read as the interval the engine withheld, so the mean stands alone beside the reason.
+        # A standard error and no interval is a spend or a time on too few cases above zero, or a measure every case
+        # of which read zero. Its mean ± that error would read as the interval the engine withheld, so the mean
+        # stands alone beside the reason.
         mean = _unit_on(forms.ruled_level(ruler, summary.mean, measure=name, kind="measure").text, ruler)
-        return f"{mean} ({SKEWED_INTERVAL_WITHHELD})"
+        return f"{mean} ({interval_withheld(summary.sem)})"
     return _figure_text(summary.mean, None, ruler, forms, measure=name, kind="measure")
 
 
@@ -516,7 +517,7 @@ def _summary_text(summary: MeasureSummary, ruler: MeasureRuler, forms: PageForms
 
     A rate is a share by its shape, so it reads as a percent (:data:`SHARE`) whatever the catalog said of its
     measure; a mean is stated with its unit on the figure, and its spread as a bare number beside it on the same
-    scale, money in the mean's one form (``98.9% ± 6.5``, ``$0.046 ± $0.007``).
+    scale, money with its ``$`` (``98.9% ± 6.5``, ``$4.60 ± $0.70``).
     """
     n = _n_text(summary.n, summary.n_independent)
     name = summary.name

@@ -47,6 +47,8 @@ one.
                                           a question asks of a control (one with no margin declares shown better
                                           than the control as good enough): nothing says what is good enough, so code
                                           ranks options on cost alone (a bar only warns)
+``pass_check_unread:<aspect>``            a check the aspect declares its pass is made of was read on a smaller
+                                          share of one arm's trials than of another's
 ``point_estimate:<criterion>``            a gate or guardrail a surviving option clears only on a point estimate:
                                           the figure it reads holds no interval there, stated or derived from its
                                           cells (:mod:`~threetears.evals.analysis.cell_mean`; a percentile never
@@ -98,9 +100,14 @@ from threetears.evals.analysis.caveats import (
     uncalibrated_judges,
     unstated_judges,
 )
-from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
+from threetears.evals.analysis.bundle.schema import (
+    REASONING_SHARE_DIVERGENCE,
+    TRIAL_PASS_NAME,
+    observed_mechanism_key,
+)
 from threetears.evals.analysis.report.level_words import level_of
-from threetears.evals.analysis.report_input import CaveatEntry, ReportInput
+from threetears.evals.analysis.report_input import Arm, CaveatEntry, ReportInput
+from threetears.evals.kernel.covariates import REASONING_RATIO_KEY
 from threetears.evals.schema.reading_states import CaveatReach
 
 __all__ = [
@@ -154,6 +161,10 @@ _MATTERS_IF = {
         "it matters for any call: with no gate, floor or margin declared, nothing says what is good enough, so "
         "code's dominance ranks options on cost alone and the trade is the owner's to price"
     ),
+    "pass_check_unread": (
+        "it matters where a call rests on the aspect's pass rates: a trial missing the check is left out unless "
+        "another check failed it, so an arm read on it less often keeps its failures and loses trials that may have passed"
+    ),
     "point_estimate": (
         "it matters where a surviving option clears the line by little: no interval says whether the clearance is "
         "more than noise, so a clearance inside its noise reads as a pass"
@@ -205,7 +216,7 @@ class ImpliedCaveat:
 
     :ivar id: Its stable id.
     :ivar kind: The id's kind: ``judge_unstated``, ``judge_partly_uncalibrated``, ``no_control``,
-        ``nothing_declared``, ``point_estimate``, ``borderline`` or ``best_of_n``.
+        ``nothing_declared``, ``pass_check_unread``, ``point_estimate``, ``borderline`` or ``best_of_n``.
     :ivar reach: ``report`` (a call may rest on it) or ``scoped`` (said beside the claims it touches).
     :ivar matters_if: When it matters, in one sentence: the condition a report's ``material_if`` weighs.
     :ivar arms: The arms it touches, in the input's order; empty for every arm.
@@ -261,7 +272,8 @@ def implied_caveats(report_input: ReportInput) -> list[ImpliedCaveat]:
     implied raiser (:func:`~threetears.evals.analysis.caveats.implied`), read off the input as it stands.
 
     :param report_input: The report input.
-    :return: The judge's, then no control, nothing declared, each gate cleared on a point estimate, each gate cleared
+    :return: The judge's, then no control, nothing declared, each aspect whose arms were not read on the same checks of
+        its declared pass, each gate cleared on a point estimate, each gate cleared
         on a borderline figure, then a pick among many; each once, in that order.
     """
     return [_implied(report_input, entry) for entry in implied(report_input, from_legacy(report_input))]
@@ -320,7 +332,7 @@ class CaveatTouch:
 
 
 #: The kinds that question what a figure means: an instrument no person has checked, a second change on the same arm, a
-#: reading that sits on its line.
+#: pass not made of the same checks on every arm, a reading that sits on its line.
 _QUESTIONS = frozenset(
     {
         "judge_uncalibrated",
@@ -329,17 +341,27 @@ _QUESTIONS = frozenset(
         "confound",
         "apparatus",
         "unsettled",
+        "pass_check_unread",
         "point_estimate",
         "borderline",
     }
 )
 
 
-def _moved_settings(report_input: ReportInput) -> dict[str, frozenset[str]]:
-    """The settings each arm runs at another value than the arm it is read against (the control, else the reference), by
-    arm; empty where the campaign names neither. An arm leaves out a setting it shares with a control, and one the arm it
-    is read against does not state is a difference."""
+def _read_against(report_input: ReportInput, against: str | None) -> Arm | None:
+    """The arm the others are read against: the control; with none, the arm the page's table reads them against, else
+    the campaign's reference."""
     base = report_input.base_arm
+    if base is not None and base.role == "control":
+        return base
+    return next((arm for arm in report_input.arms if arm.id == against), base)
+
+
+def _moved_settings(report_input: ReportInput, against: str | None = None) -> dict[str, frozenset[str]]:
+    """The settings each arm runs at another value than the arm it is read against (:func:`_read_against`), by arm; empty
+    where nothing names one. An arm leaves out a setting it shares with a control, and one the arm it is read against
+    does not state is a difference."""
+    base = _read_against(report_input, against)
     if base is None:
         return {}
     return {
@@ -372,13 +394,32 @@ def _setting_named(dimension: str) -> str:
     return dimension.rsplit(":", 1)[-1]
 
 
-def _confound_touch(report_input: ReportInput, dimension: str, caveat_id: str) -> CaveatTouch:
+def _reasoned_apart(report_input: ReportInput, against: str | None) -> set[str]:
+    """The arms whose share of output spent reasoning is as far from the arm they are read against as the confound names
+    it from, in a campaign with no control, whose comparisons name no confound."""
+    base = _read_against(report_input, against)
+    if base is None or base.role == "control" or base.reasoning_ratio is None:
+        return set()
+    return {
+        arm.id
+        for arm in report_input.arms
+        if arm.reasoning_ratio is not None
+        and abs(float(arm.reasoning_ratio) - float(base.reasoning_ratio)) >= REASONING_SHARE_DIVERGENCE
+    }
+
+
+def _confound_touch(
+    report_input: ReportInput, dimension: str, caveat_id: str, against: str | None = None
+) -> CaveatTouch:
     """What a confound touches: the candidates whose contrasts name it, and, where it is a setting, those that differ
-    from the control in it and in another setting. One no contrast names and no arm sets could be on any arm."""
+    from the arm they are read against in it and in another setting. One no contrast names and no arm sets could be on
+    any arm. None of them where each arm that moved the setting moved nothing else: that is the change compared."""
     named = {contrast.arm for contrast in report_input.contrasts if dimension in contrast.confounds}
+    if dimension == observed_mechanism_key(REASONING_RATIO_KEY):
+        named |= _reasoned_apart(report_input, against)
     # A resolved setting folded into the one written into it is that one's change, so the two are one cause.
     knob = report_input.caveats.knobs.get(dimension)
-    moved, setting = _moved_settings(report_input), knob or _setting_named(dimension)
+    moved, setting = _moved_settings(report_input, against), knob or _setting_named(dimension)
     cause = f"confound:{knob}" if knob is not None else caveat_id
     if any(setting in settings for settings in moved.values()):
         tangled = {arm for arm, settings in moved.items() if setting in settings and settings - {setting}}
@@ -415,10 +456,12 @@ def _judge_touch(report_input: ReportInput, dimensions: tuple[str, ...], caveat_
     )
 
 
-def caveat_touches(report_input: ReportInput) -> dict[str, CaveatTouch]:
+def caveat_touches(report_input: ReportInput, against: str | None = None) -> dict[str, CaveatTouch]:
     """What each caveat code assigns could move, by its id (this module's account).
 
     :param report_input: The report input.
+    :param against: The arm the page's table reads the others against, by id, which stands for a control the campaign
+        does not name; None for the reference it marks.
     :return: Every caveat :func:`every_caveat` lists, in its order.
     """
     control = next((arm.id for arm in report_input.arms if arm.role == "control"), None)
@@ -431,14 +474,14 @@ def caveat_touches(report_input: ReportInput) -> dict[str, CaveatTouch]:
         elif isinstance(caveat, ImpliedCaveat) and caveat.kind in ("judge_unstated", "judge_partly_uncalibrated"):
             found[caveat.id] = _judge_touch(report_input, caveat.measures, caveat.id)
         elif caveat.kind in ("confound", "apparatus"):
-            found[caveat.id] = _confound_touch(report_input, caveat.id.partition(":")[2], caveat.id)
+            found[caveat.id] = _confound_touch(report_input, caveat.id.partition(":")[2], caveat.id, against)
         elif caveat.kind == "late":
             measure = subjects.get(caveat.id)
             found[caveat.id] = CaveatTouch(None, (measure,) if measure else None, False, "late")
         else:
             named = caveat.arms if isinstance(caveat, ImpliedCaveat) else tuple(stated[caveat.id].arms)
             arms = None if not named or control in named else named
-            measures = (TRIAL_PASS_NAME,) if caveat.kind == "unsettled" else None
+            measures = (TRIAL_PASS_NAME,) if caveat.kind in ("unsettled", "pass_check_unread") else None
             cause = caveat.kind if caveat.kind == "short_run" else caveat.id
             found[caveat.id] = CaveatTouch(arms, measures, caveat.kind in _QUESTIONS, cause)
     return found

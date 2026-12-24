@@ -3,14 +3,18 @@
 A **trial** is one case run once on one arm: one stored result. It ends in exactly one of three states, decided here
 once for every reader:
 
-- **lost** — the test setup failed, so it says nothing about the candidate: the harness faulted it, the judge could
-  not tell on a dimension it needs, or the judge's reply was cut off at its output cap
-  (:func:`~threetears.evals.kernel.result_condition.trial_exclusion` names which);
+- **lost** — it says nothing about the candidate: the harness faulted it, the judge could not tell on a dimension it
+  needs, the judge's reply was cut off at its output cap, or a check its aspect declares its pass is made of was not
+  read on it (:data:`~threetears.evals.kernel.result_condition.ExclusionCause` names which);
 - **failed** — the candidate failed: its own model or budget failed it
   (:func:`~threetears.evals.kernel.result_condition.candidate_failure_cause`), a check it was graded on failed (a goal
   check, or a pass/fail scorer on the wrong side), or a judged dimension scored under the bar;
 - **passed** — none of that. A trial that carried no pass criterion at all (no check, no scorer, no judge) passes
   because nothing could fail it, and the census counts those apart (:attr:`ArmScoreboard.no_criterion`).
+
+An aspect may declare the checks its pass is made of (``AspectDesign.pass_checks``): a trial then fails, or is lost for
+want of a grade, on those alone, each other check it failed is named beside it, and the arm's count with every check
+held stands beside its pass count (:class:`EveryCheckCount`).
 
 A judge that could not tell on one dimension does not lose a trial that a failed check or a sub-bar dimension has
 already decided: that trial is the fail it is, as pass^k reads it. That is the census's one departure from the
@@ -21,7 +25,9 @@ trial ``trial_exclusion`` leaves out of the measures needing every dimension, th
 The census (:class:`ArmScoreboard`) is a count, never a score: it says how many trials each arm ran, lost, could
 use, passed and failed. The rows (:class:`TrialRow`) carry what a reader needs to see why — the failed checks, the
 judge's scores and reasons, what the case asked and the tail of what the judge was handed — each capped by
-:mod:`~threetears.evals.analysis.bundle.caps`, and the rows themselves capped with the lost and failed kept first.
+:mod:`~threetears.evals.analysis.bundle.caps`, and the rows themselves capped with the lost and failed kept first. Where
+the cap leaves rows out, every case's outcomes are carried beside them, so no per-case reading is made of the rows that
+happen to be held (:func:`case_outcomes`, the one reader of a case's states).
 Part of the bundle assembler (:mod:`threetears.evals.analysis.bundle.assemble`).
 """
 
@@ -31,9 +37,10 @@ import hashlib
 import math
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from fractions import Fraction
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 
 from threetears.evals.analysis.cells import unread_arms
 from threetears.evals.analysis.bundle.caps import (
@@ -53,7 +60,11 @@ from threetears.evals.analysis.bundle.schema import (
     ArmCostSources,
     ArmPricing,
     ArmScoreboard,
+    UnreadPassCheck,
+    CaseOutcomes,
     CostSourceSpend,
+    EveryCheckCount,
+    OutsideCheckCount,
     FailCause,
     JudgedMeasure,
     RoleUnanswered,
@@ -65,19 +76,26 @@ from threetears.evals.analysis.bundle.schema import (
 from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER, QUICK_PATH_KINDS
 from threetears.evals.kernel.errors import ConflictError
 from threetears.evals.kernel.metrics import (
+    ACCURACY_MEASURE,
     MATCH_MEASURE,
     METRIC_DESCRIPTORS,
     RUBRIC_FAMILY,
-    MetricDescriptor,
+    goal_check_measure,
+    goal_check_of,
     reads_as_rate,
 )
 from threetears.evals.kernel.result_condition import (
-    candidate_failure_cause,
     delivered_a_turn,
     runs_again,
-    trial_exclusion,
 )
-from threetears.evals.kernel.scoring import capability_scores, failed_checks, has_pass_criterion
+from threetears.evals.kernel.scoring import (
+    FailedCheck,
+    PassStandard,
+    TrialVerdict,
+    failed_checks,
+    outside_checks,
+    trial_verdict,
+)
 from threetears.evals.kernel.usage_capture import (
     ProductionCostSource,
     SourceCost,
@@ -87,9 +105,11 @@ from threetears.evals.kernel.usage_capture import (
     production_rows,
 )
 from threetears.evals.kernel.provider import sum_optional_tokens
+from threetears.evals.schema.goal_grammar import speaks_the_goal_language
 from threetears.evals.schema.models import USAGE_ROLES, rubric_dim_scale
 
 if TYPE_CHECKING:  # runtime models — TYPE_CHECKING-only to keep the runtime import graph minimal.
+    from threetears.evals.analysis.aspects import AspectDeclaration
     from threetears.evals.kernel.result_reading import ResultView, UsageView
     from threetears.evals.schema.models import EvalResult, EvalRun, JudgeEvidence, RubricScale, RubricScore
 
@@ -104,22 +124,91 @@ _STALE_TRIALS_REMEDY = "a member run changed while the report was read; read it 
 _NUMBERED_ID = re.compile(r"(.*)-(\d+)")
 
 
-def trial_order(case_id: str, arm_position: int, repeat: int) -> tuple[str, int, str, int, int]:
-    """A trial's place in the order the page's Trials table lists them and the console lists its misses: case by
-    case, then arm, then repeat.
+def trial_order(
+    places: Mapping[str, int | None], case_ids: Collection[str]
+) -> Callable[[str, int, int], tuple[int, str, int, str, int, int]]:
+    """The order the page's Trials table lists trials in and the console lists its misses: case by case, then arm,
+    then repeat. Cases go by their stored place (:func:`case_places`), the number a page calls an unnamed case by.
 
-    A case id ending in ``-<number>`` sorts by that number under its prefix, so a generated ``{template}-2``
-    precedes ``{template}-10``; any other id sorts as its text.
+    Where some case carries no place (a bundle assembled before places were carried, or a case no member run's list
+    holds), every case goes by its id instead, so one list holds one order: an id ending in ``-<number>`` sorts by that
+    number under its prefix, so a generated ``{template}-2`` precedes ``{template}-10``; any other as its text.
 
-    :param case_id: The trial's stored test case id.
-    :param arm_position: Its arm's place among the arms as the bundle lists them.
-    :param repeat: Which repeat of the case it is.
-    :return: The sort key.
+    :param places: Each case's place, by case id.
+    :param case_ids: Every case the list holds.
+    :return: The sort key of a trial: its stored test case id, its arm's place among the arms as the bundle lists
+        them, and which repeat of the case it is.
     """
-    numbered = _NUMBERED_ID.fullmatch(case_id)
-    if numbered is None:
-        return (case_id, -1, case_id, arm_position, repeat)
-    return (numbered.group(1), int(numbered.group(2)), case_id, arm_position, repeat)
+    placed = all(places.get(case) is not None for case in case_ids)
+
+    def order(case_id: str, arm_position: int, repeat: int) -> tuple[int, str, int, str, int, int]:
+        place = (places.get(case_id) or 0) if placed else 0
+        numbered = _NUMBERED_ID.fullmatch(case_id)
+        prefix, number = (case_id, -1) if numbered is None else (numbered.group(1), int(numbered.group(2)))
+        return (place, prefix, number, case_id, arm_position, repeat)
+
+    return order
+
+
+def counts_every_trial(bundle: AnalysisContextBundle) -> bool:
+    """Whether the bundle says how every trial of every case ended, so a per-case reading can be made: it holds every
+    trial's row, or every case's outcomes beside the rows it holds. False only for a bundle past the trial cap that was
+    assembled before those were carried: no page states a case's state from it."""
+    return not bundle.trials_omitted or bool(bundle.case_outcomes)
+
+
+def holds_every_failure(bundle: AnalysisContextBundle) -> bool:
+    """Whether the bundle holds the row of every trial that failed, which alone says what failed it and shows its
+    reply. The cap keeps every lost and failed trial before any that passed, so it is False only where they number more
+    than :data:`~threetears.evals.analysis.bundle.caps.MAX_TRIALS`."""
+    return not bundle.trials_omitted or sum(trial.state == "failed" for trial in bundle.trials) == sum(
+        sum(board.failed.values()) for board in bundle.scoreboard
+    )
+
+
+def case_outcomes(bundle: AnalysisContextBundle) -> list[CaseOutcomes]:
+    """How each case's trials ended on each arm, in the trials' order: over every trial that ran, whether the bundle
+    holds its row or not, so every per-case state a page or a report's input gives is read here and never off the rows,
+    which stop at :data:`~threetears.evals.analysis.bundle.caps.MAX_TRIALS`. Over the rows held alone where
+    :func:`counts_every_trial` is False, which only names cases may read.
+
+    :param bundle: The aspect's evidence.
+    :return: The cases.
+    """
+    if bundle.case_outcomes:
+        return bundle.case_outcomes
+    position = {board.variant_key: index for index, board in enumerate(bundle.scoreboard)}
+    cases: dict[str, CaseOutcomes] = {}
+    # By repeat where a case ran twice on one arm at one repeat, as the rows are; stable, so ties keep the rows' order.
+    for trial in sorted(bundle.trials, key=lambda trial: trial.repeat):
+        held = cases.get(trial.case_id)
+        if held is None:
+            held = cases[trial.case_id] = CaseOutcomes(
+                case_id=trial.case_id,
+                label=trial.case_label,
+                place=trial.case_place,
+                stratum=trial.stratum,
+                arms=[[] for _ in position],
+            )
+        if trial.arm in position:
+            held.arms[position[trial.arm]].append((trial.state, trial.cause))
+    return [cases[case] for case in dict.fromkeys(trial.case_id for trial in bundle.trials)]
+
+
+def cases_ended(bundle: AnalysisContextBundle, state: TrialState, *, arm: str | None = None) -> list[str]:
+    """The cases with a trial that ended in ``state``, by id, in the trials' order (:func:`case_outcomes`).
+
+    :param bundle: The aspect's evidence.
+    :param state: How the trial ended.
+    :param arm: The arm that ran it, by variant key; any arm where None.
+    :return: The cases, each once.
+    """
+    read = [index for index, board in enumerate(bundle.scoreboard) if arm is None or board.variant_key == arm]
+    return [
+        case.case_id
+        for case in case_outcomes(bundle)
+        if any(ended == state for index in read for ended, _ in case.arms[index])
+    ]
 
 
 #: The roles a trial's recorded errors are written under, in the order :attr:`TrialRow.error_words` lists them.
@@ -155,12 +244,15 @@ def holds_a_check(bundle: AnalysisContextBundle) -> bool:
     The readings are those its design lists (``AspectDesign.measure_order``, its graders' measures) and those the
     catalog describes, with every judged dimension. A reading whose kind this evidence does not state is no check, and
     the aspect's verdict line says so: it is never guessed to be one. Never by the eval's kind: a measure no trial can
-    fail on (a number) decides no pass, nor does a claim reading, which never enters a trial's pass. Where this is
+    fail on (a number) decides no pass, nor does a claim reading, which never enters a trial's pass. An aspect that
+    declares the checks its pass is made of has one, read on a trial or not. Where this is
     False no surface states a pass rate: every trial the setup kept and the candidate answered reads as passed, so the
     rate would count nothing."""
+    if declared_pass_checks(bundle.declared):
+        return True
     readings = [*declared_readings(bundle), *bundle.measure_catalog]
     return any(declared_kind(bundle, name) == "check" for name in readings) or any(
-        _counts(measure) for measure in bundle.judged_measures
+        _counts(bundle, measure) for measure in bundle.judged_measures
     )
 
 
@@ -192,9 +284,25 @@ def declared_readings(bundle: AnalysisContextBundle) -> list[str]:
     return list(design.measure_order) if design is not None else []
 
 
-def _counts(measure: JudgedMeasure) -> bool:
-    """Whether a judged dimension can fail a trial: a rubric dimension on the capability axis."""
-    return measure.family == RUBRIC_FAMILY and measure.axis == "capability"
+def declared_pass_checks(declared: AspectDeclaration | None) -> frozenset[str]:
+    """The checks an aspect's design declares a pass is made of (``AspectDesign.pass_checks``); empty where it declares
+    none, or no design, and a pass holds every check."""
+    return frozenset(declared.design.pass_checks) if declared is not None else frozenset()
+
+
+def _counts(bundle: AnalysisContextBundle, measure: JudgedMeasure) -> bool:
+    """Whether a judged dimension can fail a trial: a rubric dimension on the capability axis, in the declared pass."""
+    return measure.family == RUBRIC_FAMILY and measure.axis == "capability" and _in_the_pass(bundle, measure.name)
+
+
+def _in_the_pass(bundle: AnalysisContextBundle, name: str) -> bool:
+    """Whether the aspect's pass holds the check read as ``name``; a classifier's accuracy is its label match, read."""
+    standard = PassStandard(
+        threshold=bundle.frontier.rubric_threshold,
+        catalog=bundle.measure_catalog,
+        pass_checks=declared_pass_checks(bundle.declared),
+    )
+    return standard.holds(MATCH_MEASURE if name == ACCURACY_MEASURE else name)
 
 
 def declared_kind(bundle: AnalysisContextBundle, name: str) -> Literal["check", "number", "unstated"]:
@@ -202,15 +310,17 @@ def declared_kind(bundle: AnalysisContextBundle, name: str) -> Literal["check", 
 
     A judged dimension by its axis; a goal check, the classifier's accuracy and its label match by what they are; any
     other measure by its declared description (the host's descriptor the catalog carries, else the engine's core one),
-    whether it reads as a rate (:func:`~threetears.evals.kernel.metrics.reads_as_rate`). ``unstated`` where this
-    evidence holds no description of it: a host measure no trial scored, whose descriptor the catalog does not carry.
+    whether it reads as a rate (:func:`~threetears.evals.kernel.metrics.reads_as_rate`). One the aspect's declared pass
+    leaves out (``AspectDesign.pass_checks``) can fail no trial. ``unstated`` where
+    this evidence holds no description of it: a host measure no trial scored, whose descriptor the catalog does not
+    carry.
     """
     judged = next((measure for measure in bundle.judged_measures if measure.name == name), None)
     if judged is not None:
-        return "check" if _counts(judged) else "number"
+        return "check" if _counts(bundle, judged) else "number"
     descriptor = bundle.measure_catalog.get(name) or METRIC_DESCRIPTORS.get(name)
     if name == MATCH_MEASURE or reads_as_rate("measure", name, descriptor=descriptor):
-        return "check"
+        return "check" if _in_the_pass(bundle, name) else "number"
     return "number" if descriptor is not None else "unstated"
 
 
@@ -227,8 +337,9 @@ class PassCount:
     :ivar ran: Trials that ran.
     :ivar cases: Distinct cases that ran.
     :ivar graded_cases: Distinct cases with a graded trial.
-    :ivar ungraded_cases: The cases of the trials not graded that the bundle holds, in the trials' order (a bundle
-        that holds only some trials keeps the lost ones first); ``ran - graded`` counts them all.
+    :ivar ungraded_cases: The cases of the trials not graded, in the trials' order.
+    :ivar ungraded_cases_in_part: Whether those are only some of them: the bundle holds fewer lost trials than were
+        lost, and no outcome of the rest (:func:`counts_every_trial`).
     :ivar ungraded_role: The role the first held ungraded trial's error was recorded under (``judge``, ``test setup``,
         ...); None where none is held, or it names none.
     :ivar ungraded_error: That error, in its own words; None where none is held.
@@ -248,12 +359,13 @@ class PassCount:
     ungraded_role: str | None
     ungraded_error: str | None
     ungraded_causes: tuple[str, ...] = ()
+    ungraded_cases_in_part: bool = False
     candidate_failed: int = 0
     candidate_error: str | None = None
 
     @property
     def ungraded(self) -> int:
-        """Trials that ran and were not graded: lost to the test setup (a grader that raised, a declined call)."""
+        """Trials that ran and were not graded: lost (a grader that raised, a declined call, a check of the pass not read)."""
         return self.ran - self.graded
 
     @property
@@ -269,7 +381,7 @@ def pass_count(bundle: AnalysisContextBundle, board: ArmScoreboard) -> PassCount
     :param board: The arm's scoreboard row in it.
     :return: The count.
     """
-    # Lost trials are kept first where a bundle holds only some trials, so the held ones are the lost ones it has.
+    # Lost trials are kept first where a bundle holds only some trials, so an error is held wherever one was lost.
     lost = [trial for trial in bundle.trials if trial.arm == board.variant_key and trial.state == "lost"]
     recorded = next((trial.error_words for trial in lost if trial.error_words), None)
     role, words = first_recorded_error(recorded) if recorded is not None else (None, None)
@@ -290,7 +402,8 @@ def pass_count(bundle: AnalysisContextBundle, board: ArmScoreboard) -> PassCount
         ran=board.ran,
         cases=board.cases,
         graded_cases=board.usable_cases,
-        ungraded_cases=tuple(dict.fromkeys(trial.case_id for trial in lost)),
+        ungraded_cases=tuple(cases_ended(bundle, "lost", arm=board.variant_key)),
+        ungraded_cases_in_part=not counts_every_trial(bundle) and len(lost) < board.ran - board.usable,
         ungraded_role=role,
         ungraded_error=words,
         ungraded_causes=tuple(sorted(board.lost, key=lambda cause: (-board.lost[cause], cause))),
@@ -301,42 +414,66 @@ def pass_count(bundle: AnalysisContextBundle, board: ArmScoreboard) -> PassCount
 
 @dataclass(frozen=True)
 class TrialReading:
-    """How one trial ended: its state, why, and the checks it failed."""
+    """How one trial ended: its state, why, and the checks it failed.
+
+    :ivar no_criterion: Whether it passed with nothing to fail it.
+    :ivar outside_checks: The checks it failed that its aspect's declared pass leaves out; empty where none is declared.
+    :ivar every_check: How it would have ended with every check held, where its aspect declares its pass checks; None
+        where none are declared, when ``state`` is that.
+    :ivar outside_held: Each check that pass leaves out and whether it held it, by name, guardrails aside
+        (:func:`~threetears.evals.kernel.scoring.outside_checks`).
+    :ivar graded_on: What of its pass graded it, by the name each is read under, whatever each read.
+    :ivar unknown: Whether it is lost only because a part of its pass went unread
+        (:attr:`~threetears.evals.kernel.scoring.TrialVerdict.unknown`).
+    """
 
     state: TrialState
     cause: str | None
     failed_checks: tuple[TrialCheck, ...] = ()
     no_criterion: bool = False
+    outside_checks: tuple[TrialCheck, ...] = ()
+    every_check: TrialState | None = None
+    outside_held: tuple[tuple[str, bool], ...] = ()
+    graded_on: tuple[str, ...] = ()
+    unknown: bool = False
 
 
-def read_trial(result: ResultView, *, rubric_threshold: int, catalog: Mapping[str, MetricDescriptor]) -> TrialReading:
-    """Decide how one trial ended: lost, failed or passed, and why.
+def _with_every_check(result: ResultView, standard: PassStandard, verdict: TrialVerdict) -> TrialState | None:
+    """How a trial would have ended with every check held; None where none are declared, whose pass holds every one. One
+    lost for a declared check it is missing did not hold every check: it is lost here too, unless one it was read on
+    failed it."""
+    if not standard.pass_checks:
+        return None
+    every = trial_verdict(result, replace(standard, pass_checks=frozenset())).state
+    return "lost" if every == "passed" and verdict.cause == "pass_unread" else every
+
+
+def read_trial(result: ResultView, standard: PassStandard) -> TrialReading:
+    """How one trial ended, as :func:`~threetears.evals.kernel.scoring.trial_verdict` decides it: lost, failed or
+    passed, and why, each check by its measure's key (a page names it when it is rendered, never the bundle).
 
     :param result: The stored result.
-    :param rubric_threshold: The 1–5 level a judged dimension must reach to pass, as pass^k reads it.
-    :param catalog: The bundle's measure catalog, which names each check and says which scorers are pass/fail.
+    :param standard: What the aspect holds a trial to.
     :return: The trial's reading.
     """
-    checks = _failed_checks(result, catalog)
-    below = [score for score in capability_scores(result) if not score.clears(rubric_threshold)]
-    decided: FailCause | None = "check" if checks else "judged" if below else None
-    exclusion = trial_exclusion(result)
-    if exclusion is not None and not (exclusion in ("judge_cannot_tell", "cost_cap") and decided is not None):
-        # A judge that could not tell on one dimension, or was kept from being asked by the cost cap, cannot rescue a
-        # trial a failed check or a sub-bar dimension has already decided; every other cause loses the trial,
-        # whatever its scores say.
-        return TrialReading(state="lost", cause=exclusion)
-    if (cause := candidate_failure_cause(result)) is not None:
-        return TrialReading(state="failed", cause=cause, failed_checks=tuple(checks))
-    if decided is not None:
-        return TrialReading(state="failed", cause=decided, failed_checks=tuple(checks))
-    return TrialReading(state="passed", cause=None, no_criterion=not has_pass_criterion(result, catalog=catalog))
+    verdict: TrialVerdict = trial_verdict(result, standard)
+    outside = [check for check in failed_checks(result, standard.catalog) if not standard.holds(check.measure)]
+    return TrialReading(
+        state=verdict.state,
+        cause=verdict.cause,
+        failed_checks=_trial_checks(verdict.failed_checks),
+        # Said of a passed trial alone: one its candidate failed counts against it, graded or not.
+        no_criterion=verdict.state == "passed" and verdict.no_criterion,
+        outside_checks=_trial_checks(outside),
+        every_check=_with_every_check(result, standard, verdict),
+        outside_held=tuple(outside_checks(result, standard).items()),
+        graded_on=verdict.graded_on,
+        unknown=verdict.unknown,
+    )
 
 
-def _failed_checks(result: ResultView, catalog: Mapping[str, MetricDescriptor]) -> list[TrialCheck]:
-    """Every check the trial failed, as pass^k reads them (:func:`~threetears.evals.kernel.scoring.failed_checks`),
-    each by its measure's key: a page names it when it is rendered, never the bundle."""
-    return [TrialCheck(name=check.measure, expression=check.expression) for check in failed_checks(result, catalog)]
+def _trial_checks(checks: Iterable[FailedCheck]) -> tuple[TrialCheck, ...]:
+    return tuple(TrialCheck(name=check.measure, expression=check.expression) for check in checks)
 
 
 @dataclass(frozen=True)
@@ -346,6 +483,8 @@ class TrialsAndCensus:
     scoreboard: list[ArmScoreboard]
     trials: list[TrialRow]
     trials_omitted: int
+    #: How every trial of every case ended, where ``trials`` leaves some out; else empty.
+    case_outcomes: list[CaseOutcomes]
     #: Whether the member runs' case lists differ, so a case's place is where it first stands in their union, in run
     #: order, and no one run's list need hold it at that line (``AnalysisContextBundle.case_lists_differ``).
     case_lists_differ: bool = False
@@ -357,8 +496,7 @@ def trials_and_census(
     arm_order: Sequence[str],
     strata: Mapping[str, str | None],
     criteria: Mapping[str, str],
-    rubric_threshold: int,
-    catalog: Mapping[str, MetricDescriptor],
+    standard: PassStandard,
     load_judge_evidence: Callable[[Sequence[str]], Mapping[str, JudgeEvidence]],
     load_results: Callable[[Sequence[str]], Sequence[EvalResult]],
     rubric_scales: Mapping[str, Mapping[str, RubricScale]],
@@ -379,8 +517,7 @@ def trials_and_census(
         (:attr:`~threetears.evals.analysis.bundle.schema.TrialRow.case_place`), and whether they differ is
         ``case_lists_differ``. Empty carries no place.
     :param criteria: Each judged dimension's rubric criterion as the judge was asked it, by dimension name.
-    :param rubric_threshold: The 1–5 level a judged dimension must reach to pass.
-    :param catalog: The bundle's measure catalog.
+    :param standard: What the aspect holds a trial to.
     :param load_judge_evidence: Reads what each named result's judge was handed, by result id, omitting a result with
         none. Called once, with every kept result that records a trace (``EvalResult.has_trace``), so the trials cost
         one read however many are kept; not called when none does.
@@ -392,18 +529,20 @@ def trials_and_census(
         what a dim the judge could not tell on is shown on, since that answer carries no score of its own.
     :return: The census, the kept rows and how many were left out. The losses by cause and the differential-loss flag
         are the bundle's ``exclusions`` and ``differential_exclusions``, which the assembler counts off the same
-        :func:`~threetears.evals.kernel.result_condition.trial_exclusion`, never counted again here.
+        results under the same declared pass, never counted again here.
     :raises ConflictError: A kept trial's result was no longer stored when it was read whole (409).
     """
-    readings = {result.id: read_trial(result, rubric_threshold=rubric_threshold, catalog=catalog) for result in results}
+    readings = {result.id: read_trial(result, standard) for result in results}
     position = {variant: index for index, variant in enumerate(arm_order)}
     arms = sorted({result.variant_key for result in results}, key=lambda key: (position.get(key, len(position)), key))
     by_arm = {arm: [result for result in results if result.variant_key == arm] for arm in arms}
-    scoreboard = [_census(arm, by_arm[arm], readings) for arm in arms]
+    scoreboard = [_census(arm, by_arm[arm], readings, standard) for arm in arms]
+    places = case_places(case_lists)
+    order = trial_order(places, {result.test_case_id for result in results})
     ordered = sorted(
         results,
         key=lambda result: (
-            trial_order(result.test_case_id, position.get(result.variant_key, len(position)), result.k_iteration),
+            order(result.test_case_id, position.get(result.variant_key, len(position)), result.k_iteration),
             result.eval_run_id,
             result.id,
         ),
@@ -411,9 +550,10 @@ def trials_and_census(
     kept, omitted = capped(ordered, MAX_TRIALS, weight=lambda result: _KEEP_WEIGHT[readings[result.id].state])
     traced = [result.id for result in kept if result.has_trace]
     evidence = load_judge_evidence(traced) if traced else {}
-    labels = _case_labels(kept, strata, evidence, names or {})
+    # A case whose trials were all left out is labelled too where no transcript would label it, as a held one is.
+    left_out = [result for result in ordered if not result.has_trace] if omitted else []
+    labels = _case_labels([*kept, *left_out], strata, evidence, names or {})
     whole = _whole(kept, load_results)
-    places = case_places(case_lists)
     rows = [
         _row(
             f"T{index}",
@@ -432,6 +572,7 @@ def trials_and_census(
         scoreboard=scoreboard,
         trials=rows,
         trials_omitted=omitted,
+        case_outcomes=_outcomes(ordered, arms, readings, labels, strata, names or {}, places) if omitted else [],
         case_lists_differ=len({tuple(cases) for cases in case_lists}) > 1,
     )
 
@@ -637,6 +778,35 @@ def taken_up(created_by: str, runs: Sequence[EvalRun], results: Sequence[ResultV
     )
 
 
+def _outcomes(
+    ordered: Sequence[ResultView],
+    arms: Sequence[str],
+    readings: Mapping[str, TrialReading],
+    labels: Mapping[str, str],
+    strata: Mapping[str, str | None],
+    names: Mapping[str, str],
+    places: Mapping[str, int],
+) -> list[CaseOutcomes]:
+    """How every trial of every case ended, in the trials' order (``ordered``), each arm's in ``arms``' order: a state
+    and a cause a trial, with what names the case. A case no held trial labels (``labels``) carries the name its author
+    gave it, or none: what it asked was not read."""
+    by_case: dict[str, dict[str, list[tuple[TrialState, str | None]]]] = {}
+    for result in ordered:
+        reading = readings[result.id]
+        by_arm = by_case.setdefault(result.test_case_id, {arm: [] for arm in arms})
+        by_arm[result.variant_key].append((reading.state, reading.cause))
+    return [
+        CaseOutcomes(
+            case_id=case,
+            label=labels.get(case) or names.get(case),
+            place=places.get(case),
+            stratum=strata.get(case),
+            arms=list(by_arm.values()),
+        )
+        for case, by_arm in by_case.items()
+    ]
+
+
 def _whole(
     kept: Sequence[ResultView], load_results: Callable[[Sequence[str]], Sequence[EvalResult]]
 ) -> dict[str, EvalResult]:
@@ -656,7 +826,9 @@ def _whole(
     return whole
 
 
-def _census(arm: str, results: Sequence[ResultView], readings: Mapping[str, TrialReading]) -> ArmScoreboard:
+def _census(
+    arm: str, results: Sequence[ResultView], readings: Mapping[str, TrialReading], standard: PassStandard
+) -> ArmScoreboard:
     """One arm's census over its trials, with what they cost."""
     states = [readings[result.id] for result in results]
     lost = Counter(reading.cause or "unknown" for reading in states if reading.state == "lost")
@@ -684,6 +856,9 @@ def _census(arm: str, results: Sequence[ResultView], readings: Mapping[str, Tria
         usable=len(usable),
         passed=sum(1 for reading in states if reading.state == "passed"),
         failed=dict(failed),
+        held_every_check=_held_every_check(states),
+        outside_checks=_outside_counts(states),
+        unread_pass_checks=_unread_pass_checks(results, readings, standard),
         cases=len({result.test_case_id for result in results}),
         usable_cases=len({result.test_case_id for result in usable}),
         no_criterion=sum(1 for reading in states if reading.state == "passed" and reading.no_criterion),
@@ -695,6 +870,97 @@ def _census(arm: str, results: Sequence[ResultView], readings: Mapping[str, Tria
         pricing=_pricing(results),
         cost_sources=_cost_sources(results),
     )
+
+
+def _held_every_check(states: Sequence[TrialReading]) -> EveryCheckCount | None:
+    """An arm's count with every check held, where its aspect declares its pass checks; None where it declares none."""
+    ended = [reading.every_check for reading in states if reading.every_check is not None]
+    if not ended:
+        return None
+    return EveryCheckCount(passed=ended.count("passed"), usable=len(ended) - ended.count("lost"))
+
+
+def _unread_pass_checks(
+    results: Sequence[ResultView], readings: Mapping[str, TrialReading], standard: PassStandard
+) -> dict[str, UnreadPassCheck]:
+    """How far one arm was read on each declared pass check it was not read on at every trial its candidate answered, by
+    the name each is read under; none where its candidate answered no trial the setup kept, which left nothing to read
+    them on."""
+    if not standard.pass_checks:
+        return {}
+    answered = [
+        (result.test_case_id, {goal_check_of(name) or name for name in reading.graded_on})
+        for result in results
+        if (reading := readings[result.id]).state == "passed" or reading.cause in ("check", "judged", "pass_unread")
+    ]
+    ran = {result.test_case_id for result in results}
+    short: dict[str, UnreadPassCheck] = {}
+    for name in standard.pass_checks:
+        if all(name in read for _case, read in answered):
+            continue
+        about = {case for case in ran if name in standard.case_checks[case]}
+        held = [name in read for case, read in answered if case in about]
+        goal = goal_check_measure(name)
+        key = goal if goal in standard.catalog or speaks_the_goal_language(name) else name
+        short[key] = UnreadPassCheck(read=sum(held), trials=len(held), cases=len(about))
+    return dict(sorted(short.items()))
+
+
+class _ReadOn(Protocol):
+    """How far an arm was read on one check of its aspect's pass, in a bundle or a report's input."""
+
+    @property
+    def read(self) -> int: ...
+
+    @property
+    def trials(self) -> int: ...
+
+
+class _PassRow(Protocol):
+    """An arm's row as a scoreboard holds it, in a bundle or a report's input: how its trials came out under the pass."""
+
+    @property
+    def passed(self) -> int | None: ...
+
+    @property
+    def failed(self) -> Mapping[str, int]: ...
+
+    @property
+    def lost(self) -> Mapping[str, int]: ...
+
+    @property
+    def unread_pass_checks(self) -> Mapping[str, _ReadOn]: ...
+
+
+def arms_short_of_a_check(board: Mapping[str, _PassRow]) -> list[str]:
+    """The arms of one aspect read on a check its declared pass is made of over a smaller share of the trials it applies
+    to than another arm was, so their pass rates leave out different shares of their trials. An arm whose every trial short
+    of a check failed another lost none, and is not one.
+
+    :param board: Each arm's scoreboard row on the aspect.
+    :return: The arms, in the board's order.
+    """
+    shares: dict[str, dict[str, Fraction]] = {}
+    for name in {name for row in board.values() for name in row.unread_pass_checks}:
+        for arm, row in board.items():
+            short = row.unread_pass_checks.get(name)
+            if short is not None and short.trials:
+                shares.setdefault(name, {})[arm] = Fraction(short.read, short.trials)
+            elif short is None and (row.passed or {"check", "judged"} & set(row.failed)):
+                shares.setdefault(name, {})[arm] = Fraction(1)
+    return [
+        arm
+        for arm, row in board.items()
+        if row.lost.get("pass_unread")
+        and any(arm in held and held[arm] < max(held.values()) for held in shares.values())
+    ]
+
+
+def _outside_counts(states: Sequence[TrialReading]) -> list[OutsideCheckCount]:
+    """How often an arm held each check its aspect's declared pass leaves out, by the check's name."""
+    graded = Counter(name for reading in states for name, _ in reading.outside_held)
+    passed = Counter(name for reading in states for name, held in reading.outside_held if held)
+    return [OutsideCheckCount(name=name, passed=passed[name], graded=graded[name]) for name in sorted(graded)]
 
 
 def _cost_sources(results: Sequence[ResultView]) -> ArmCostSources | None:
@@ -855,20 +1121,20 @@ def _unanswered(results: Sequence[ResultView]) -> list[RoleUnanswered]:
 
 
 def _case_labels(
-    kept: Sequence[ResultView],
+    results: Sequence[ResultView],
     strata: Mapping[str, str | None],
     evidence: Mapping[str, JudgeEvidence],
     names: Mapping[str, str],
 ) -> dict[str, str]:
-    """Each kept case's label: the name its author gave it; else its stratum, then the first input its first kept
-    trial's transcript recorded, else its id.
+    """Each case's label, over ``results``, the kept trials first: the name its author gave it; else its stratum, then
+    the first input its first trial's transcript recorded, else its id.
 
     A given name is the one label a person chose, and the report names the case by it. The rest is derived rather
     than declared: a generated test case carries no human label, and the first thing it asked, as the judge was shown
     it, is evidence of what it is, where a guessed name would not be.
     """
     labels: dict[str, str] = {}
-    for result in kept:
+    for result in results:
         if result.test_case_id in labels:
             continue
         if (given := names.get(result.test_case_id)) is not None:
@@ -940,6 +1206,7 @@ def _row(
         state=reading.state,
         cause=reading.cause,
         failed_checks=list(reading.failed_checks),
+        outside_checks=list(reading.outside_checks),
         judged={score.dim: score.score for score in scores},
         judge=judge,
         first_input=capped_text(evidence.case_material, MAX_INPUT_CHARS) if evidence is not None else "",

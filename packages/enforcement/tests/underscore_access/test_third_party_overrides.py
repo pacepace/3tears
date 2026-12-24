@@ -201,7 +201,7 @@ class TestTheLedger:
 
 class TestTheRunner:
     def test_shape_j_fails_the_gate_and_is_part_of_all(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("UNDERSCORE_AUDIT_MODE", raising=False)
+        monkeypatch.delenv("THREETEARS_UNDERSCORE_AUDIT_MODE", raising=False)
         repo, _ = _repo(tmp_path, {"acme/fmt.py": _OVERRIDE})
         config = UnderscoreAccessConfig(repo_root=repo, enable_shape_b_ruff=False)
         with pytest.raises(pytest.fail.Exception, match="underscore_access.J"):
@@ -210,7 +210,7 @@ class TestTheRunner:
             run_underscore_enforcement(config, walker="all")
 
     def test_a_scope_keyed_entry_exempts_it(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("UNDERSCORE_AUDIT_MODE", raising=False)
+        monkeypatch.delenv("THREETEARS_UNDERSCORE_AUDIT_MODE", raising=False)
         repo, _ = _repo(tmp_path, {"acme/fmt.py": _OVERRIDE})
         ledger = _write(
             repo / "exemptions.txt",

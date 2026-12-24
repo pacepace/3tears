@@ -436,6 +436,15 @@ def test_the_appendix_opens_as_a_list_of_closed_folds_and_a_link_s_target_sits_i
         assert f'id="{check_anchor(check.name)}"' in _fold(written, "checks")
 
 
+def test_a_finding_that_quotes_a_rerun_s_price_or_a_missed_gap_by_a_placeholder_key_reads_in_words() -> None:
+    name, keys = "prototype3/kairo", "settle.passed.<aspect>.<arm>.<arm>"
+    asked = _FINDINGS[1].model_copy(update={"finding": f"State `{keys}.cost_needed_80` by `{keys}.detectable_gap`."})
+    written = doc_page_markdown(build(_doc(name), _input(name), strict=True, findings=[asked]))
+
+    assert "what a rerun that settles it four times in five costs" in written
+    assert "the smallest gap a run of this size usually finds" in written and "cost_needed" not in written
+
+
 def test_the_findings_left_open_read_at_the_appendix_s_type_size_and_measure() -> None:
     """Discodon's re-shoot of host pass 5: "Review findings left open" printed its list at the body's size across the
     page's full width, beside Method and Checks at the appendix's. Its list is set as theirs are (the kit's

@@ -24,7 +24,6 @@ import pytest
 
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.serialize import ReportFormat
-from threetears.evals.kernel.numbers import MoneyForm
 from threetears.evals.analysis import build_code_only_report, campaign_report, campaign_report_html, report_html
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
@@ -180,11 +179,11 @@ def test_every_table_names_each_check_by_its_name(page: str) -> None:
 @pytest.mark.parametrize(
     ("page", "lead"),
     [
-        # An engine campaign asking a question opens its lead on why it gives no advice, then names the check.
+        # An engine campaign asking a question opens its lead on what to read, then names the check.
         (
             "campaign",
-            "No advice: this comparison's test is read once at a fixed count, which keeps no running evidence to "
-            f"advise on, so read what is proven. {LONG_NAME}: v2 worse than production.",
+            "Decide by what is proven: this comparison is tested at a set number of cases. "
+            f"{LONG_NAME}: v2 worse than production.",
         ),
         ("aspect", f"{LONG_NAME}: v2 worse than production; Pass rate: v2 worse than production."),
     ],
@@ -379,7 +378,7 @@ def test_no_glossary_term_is_linked_inside_a_measure_s_name_wherever_a_line_prin
             {
                 "aspect": TableCell(value="Research quality"),
                 "budget": PageForms.off_page().unit_cell(0.0, "", (0.0, 0.0)),
-                "spend": PageForms.off_page().money_cell(MoneyForm(decimals=1), 2.7, (2.5, 3.0)),
+                "spend": PageForms.off_page().money_cell(2.7, (2.5, 3.0)),
             }
         ],
         order="aspect by aspect",

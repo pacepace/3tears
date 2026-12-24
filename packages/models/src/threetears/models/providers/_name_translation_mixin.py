@@ -129,6 +129,7 @@ class NameTranslatingChatMixin:
         # declarations are not flagged as shadowing a base private.
         _name_reverse_map: dict[str, str]
         recover_written_tool_calls: bool
+        drop_unpromoted_written_calls: bool
 
     def _written_call_names(self, kwargs: dict[str, Any]) -> list[str]:
         """The wire names of the tools this call bound, when written calls are to be promoted.
@@ -154,7 +155,9 @@ class NameTranslatingChatMixin:
         if names:
             for generation in result.generations:
                 if isinstance(generation.message, AIMessage):
-                    promote_written_tool_calls(generation.message, names)
+                    promote_written_tool_calls(
+                        generation.message, names, drop_unpromoted=self.drop_unpromoted_written_calls
+                    )
 
     def bind_tools(
         self,
@@ -308,7 +311,9 @@ class NameTranslatingChatMixin:
         names = self._written_call_names(kwargs)
         stream = super()._astream(messages, stop=stop, **kwargs)  # type: ignore[misc]
         junk = JunkToolCallStreamFilter()
-        written = WrittenToolCallStreamFilter(names) if names else None
+        written = (
+            WrittenToolCallStreamFilter(names, drop_unpromoted=self.drop_unpromoted_written_calls) if names else None
+        )
         extras = StreamExtraResolver()
         try:
             ended = False
@@ -361,7 +366,9 @@ class NameTranslatingChatMixin:
         """
         names = self._written_call_names(kwargs)
         junk = JunkToolCallStreamFilter()
-        written = WrittenToolCallStreamFilter(names) if names else None
+        written = (
+            WrittenToolCallStreamFilter(names, drop_unpromoted=self.drop_unpromoted_written_calls) if names else None
+        )
         extras = StreamExtraResolver()
         stream: Iterator[ChatGenerationChunk] = super()._stream(messages, stop=stop, **kwargs)  # type: ignore[misc]
 

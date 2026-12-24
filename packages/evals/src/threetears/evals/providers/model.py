@@ -23,6 +23,7 @@ from datetime import datetime
 from functools import cache
 from types import MappingProxyType
 from typing import Any, Final, Self, get_args
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel
@@ -54,9 +55,9 @@ from threetears.evals.providers.wire import (
     PriceSource,
     Reply,
     TurnRead,
-    declared_facts,
     directive_of,
     fallback_key_variables,
+    fallback_list_variable,
     in_body_error,
     read_reply,
     read_turn,
@@ -66,6 +67,7 @@ from threetears.evals.providers.wire import (
     turn_settings_refusal,
 )
 from threetears.evals.run import JUDGE_REQUEST_SETTINGS, SIMULATOR_REQUEST_SETTINGS
+from threetears.interfaces.negotiation import declared_facts, endpoint_provider, shared_learned_settings
 from threetears.evals.schema import (
     BoundCompletionClient,
     ClientRequestSettings,
@@ -82,6 +84,8 @@ from threetears.evals.schema import (
 )
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.testing import RecordedCompletions, RecordedTurns, RecordingRefused
+from threetears.evals.kernel import recording_missing
+from threetears.evals.kernel import rerecording as rerecording_asked
 
 __all__ = ["DEFAULT_MAX_TOKENS", "Clients", "Completion", "Model"]
 
@@ -122,7 +126,7 @@ def _spent_id(key: tuple[str, str]) -> tuple[str, str]:
 
 @dataclass(frozen=True, slots=True)
 class _KeyChain:
-    """The keys a model sends on, in order: its provider's variable, then each variable ``<VARIABLE>_FALLBACKS`` names.
+    """The keys a model sends on, in order: its provider's variable, then each variable ``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` names.
 
     One key (one passed as ``api_key=``, or a variable with no fallbacks) never fails over. Every model whose chain
     holds a key reads the same :data:`_SPENT_KEYS`, and marking a key spent is idempotent and runs without an
@@ -139,8 +143,9 @@ class _KeyChain:
     def spend(self, key: tuple[str, str], *, provider: Provider, model: str) -> tuple[str, str] | None:
         """Mark ``key`` spent: the key to send on next, or ``None`` when every key in the chain is spent.
 
-        The switch is logged at WARNING by the call that first found the key spent, naming the two variables and
-        never a value; a call that meets the same refusal after it moves to the same key, unlogged.
+        The switch is logged at WARNING by the call that first found the key spent, naming the two variables and the
+        fallback list that named the next (``listed``), never a value; a call that meets the same refusal after it
+        moves to the same key, unlogged.
         """
         spent = _spent_id(key)
         first = spent not in _SPENT_KEYS
@@ -148,11 +153,12 @@ class _KeyChain:
         after = next((other for other in self.keys if _spent_id(other) not in _SPENT_KEYS), None)
         if first and after is not None:
             log.warning(
-                "eval.providers a key's credit is spent, failing over provider=%s model=%s from=%s to=%s",
+                "eval.providers a key's credit is spent, failing over provider=%s model=%s from=%s to=%s listed=%s",
                 provider,
                 model,
                 key[0],
                 after[0],
+                fallback_list_variable(self.keys[0][0]),
             )
         return after
 
@@ -162,7 +168,7 @@ class _KeyChain:
 
 
 def _keys_from_environment(variable: str) -> _KeyChain | None:
-    """The chain ``variable`` and ``<variable>_FALLBACKS`` name (:func:`fallback_key_variables`, which refuses a list
+    """The chain ``variable`` and ``THREETEARS_EVALS_<variable>_FALLBACKS`` name (:func:`fallback_key_variables`, which refuses a list
     naming an unset variable, ``variable`` itself or one twice), read from the environment; ``None`` when ``variable``
     itself is unset, which the caller refuses as a missing key."""
     primary = os.environ.get(variable)
@@ -174,9 +180,9 @@ def _keys_from_environment(variable: str) -> _KeyChain | None:
 
 @cache
 def _run_started_at() -> float:
-    """When this run first built a model to record under ``RECORD=1``, read once and kept.
+    """When this run first built a model to record under ``THREETEARS_EVALS_RECORD=1``, read once and kept.
 
-    Under ``RECORD=1`` a recording last written before it is from an earlier run and is started afresh; one written
+    Under ``THREETEARS_EVALS_RECORD=1`` a recording last written before it is from an earlier run and is started afresh; one written
     since is this run's, and is added to. The clock is read on the first call, never at import, so importing the
     module is a pure definition. A file system stamps a write with a clock coarser than ``time.time()``, so the
     instant is taken one second early: a recording written just after the first call is never read as older than it.
@@ -311,6 +317,15 @@ def _provider_of(model_id: str, provider: Provider | None, base_url: str | None)
     )
 
 
+def _address(base_url: str) -> str:
+    """An endpoint's address as a record may keep it: its scheme, host and port, and a digest of its path, so another path
+    is another address, never the path, user, password or query a URL can carry a credential in."""
+    parts = urlsplit(base_url)
+    host = f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
+    path = parts.path.rstrip("/")
+    return f"{host} (path {hashlib.sha256(path.encode()).hexdigest()[:16]})" if path else host
+
+
 def _asked(
     provider: Provider, max_tokens: int | None, effort: str | int | None, temperature: float | None
 ) -> WireSettings:
@@ -411,6 +426,48 @@ class _CatalogueRoute:
         return (why, False) if why is not None else None
 
 
+def _known_layers(
+    provider: str, key: str, model: str, catalogue: Catalogue | None
+) -> tuple[SettingFacts, SettingFacts]:
+    """What the client knows of ``model`` under ``key`` before a request, split where ``catalogue``'s own lessons go:
+    a deployment's override above them, and below them what the process's refusals taught, then what the provider
+    published, then, for the router, the catalogue's row (what no endpoint takes, and the top endpoint's cap).
+
+    The one statement of the order. A completion's negotiation is handed the two halves and reads the catalogue's
+    store between them itself; :func:`_known_facts` joins them over that store for a tool turn and the pre-send check.
+    Read at each call, on purpose: a lesson another client of the process learned, or a refreshed list, applies from
+    the next call.
+
+    :param provider: The provider (the router adds the catalogue's row).
+    :param key: The key the model's facts are kept under (``endpoint_provider``).
+    :param model: The model id.
+    :param catalogue: The catalogue the client reads, or ``None`` for none.
+    :return: The override, and what lies below the catalogue's own lessons.
+    """
+    declared = declared_facts(key, model)
+    below = shared_learned_settings().facts(key, model).over(declared.published)
+    if provider == "openrouter" and catalogue is not None:
+        listed = facts_from_router_catalogue(catalogue.supported_parameters(model))
+        below = below.over(listed).over(SettingFacts(max_output_tokens=catalogue.max_output_tokens(model)))
+    return declared.override, below
+
+
+def _known_facts(provider: str, key: str, model: str, catalogue: Catalogue | None) -> SettingFacts:
+    """Everything the client knows of ``model`` under ``key`` before a request: :func:`_known_layers`' override, then
+    what refusals taught ``catalogue``'s own store, then the rest of those layers. A completion, a tool turn and the
+    pre-send check all read in this order, so a lesson one learned reaches the others.
+
+    :param provider: The provider.
+    :param key: The key the model's facts are kept under (``endpoint_provider``).
+    :param model: The model id.
+    :param catalogue: The catalogue whose store the model's completions learn into, or ``None`` for none.
+    :return: The facts.
+    """
+    override, below = _known_layers(provider, key, model, catalogue)
+    own = catalogue.learned.facts(key, model) if catalogue is not None else SettingFacts()
+    return override.over(own).over(below)
+
+
 class _Live:
     """The model over HTTP: what :class:`Model` sends through when it is not replaying a recording."""
 
@@ -439,6 +496,9 @@ class _Live:
         self._keys = keys
         self._url = (base_url or BASE_URLS[provider]).rstrip("/")
         self._direct_openai = provider == "openai" and base_url is None
+        #: The key the model's request facts are kept under: the provider on its own API, else per endpoint host, as
+        #: every chat model ``threetears.models`` builds keys them.
+        self._facts_key = endpoint_provider(provider, base_url)
         self._asked = asked
         self._catalogue = catalogue
         #: Where a call no pricer answers rates for is priced and bounded: the default's catalogue route.
@@ -464,7 +524,7 @@ class _Live:
 
     def turn_refusal(self) -> str | None:
         """Why the model's settings send no tool turn (:func:`turn_settings_refusal`), or ``None``."""
-        return turn_settings_refusal(self.model_name, self._asked)
+        return turn_settings_refusal(self._declared(), self.model_name, self._asked)
 
     def http_client(self) -> httpx.AsyncClient:
         """The client it sends through: the one handed in, else the one it opens, once, and :meth:`aclose` closes."""
@@ -519,13 +579,15 @@ class _Live:
             return made.read
         return await self._catalogue.read(timeout=self._catalogue_fetch_timeout)
 
+    def _layers(self) -> tuple[SettingFacts, SettingFacts]:
+        """What is known of the model before a call, as the override and what lies below this catalogue's own
+        lessons (:func:`_known_layers`); each completion records the settings it sent (``sent_settings``)."""
+        return _known_layers(self.provider, self._facts_key, self.model_name, self._catalogue)
+
     def _declared(self) -> SettingFacts:
-        facts = declared_facts(self.model_name)
-        if self.provider != "openrouter":
-            return facts
-        listed = facts_from_router_catalogue(self._catalogue.supported_parameters(self.model_name))
-        cap = SettingFacts(max_output_tokens=self._catalogue.max_output_tokens(self.model_name))
-        return facts.over(listed).over(cap)
+        """What is known of the model, every layer: what a completion's negotiation reads, a tool turn's body is
+        built from and the pre-send check refuses by (:func:`_known_facts`)."""
+        return _known_facts(self.provider, self._facts_key, self.model_name, self._catalogue)
 
     def _json_mode(self) -> bool:
         listed = self._catalogue.supported_parameters(self.model_name)
@@ -752,7 +814,7 @@ class _Live:
     ) -> Completion:  # Any: a JSON directive
         directive = directive_of(response_format)
         read = await self._read_for_call()
-        declared = self._declared()
+        override, declared = self._layers()
         asked = replace(self._asked, strict_output=directive.asks_strict(self.provider))
         refused: list[tuple[dict[str, Any], ProviderError]] = []  # Any: a JSON body
         resent: list[str] = []
@@ -782,12 +844,13 @@ class _Live:
         negotiated = await negotiate(
             asked,
             provider_family=FAMILIES[self.provider],
-            provider=self.provider,
+            provider=self._facts_key,
             model=self.model_name,
             send=send,
             read_refusal=lambda exc: exc.refusal() if isinstance(exc, ProviderError) else None,
             learned=self._catalogue.learned,
             declared=declared,
+            override=override,
         )
         self._log_moves(negotiated.notes)
         status, body = negotiated.reply
@@ -983,7 +1046,7 @@ class Model:
     (``Completion.maybe_billed_sends``), which its usage row counts in turn (``RoleUsage.maybe_billed_sends``).
 
     **Keys.** A model handed no ``api_key=`` reads its provider's variable (``ANTHROPIC_API_KEY``), then the
-    variables ``<VARIABLE>_FALLBACKS`` names, a comma list tried in order
+    variables ``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` names, a comma list tried in order
     (``ANTHROPIC_API_KEY_LUMENS,ANTHROPIC_API_KEY_3``).
     When the provider says a key's credit is spent (:attr:`ProviderError.credit_spent
     <threetears.evals.providers.ProviderError>`), the same request is sent again on the next key, which the refused
@@ -991,10 +1054,10 @@ class Model:
     WARNING naming the two variables, never a key. When every key is spent, the account failure is raised naming every
     variable tried. No other failure fails over. A fallback the environment does not set is refused at construction.
 
-    **Recording.** Given ``recording=``, a file that exists is replayed, offline and free, and ``RECORD=1`` in the
-    environment records it again live (started afresh by the first model built on it in the run).
-    ``RECORD=missing`` replays every call the file holds and records only those it lacks, rewriting none (what
-    completes a recording after a release, or your code, asks something more). A file that does
+    **Recording.** Given ``recording=``, a file that exists is replayed, offline and free, and
+    ``THREETEARS_EVALS_RECORD=1`` in the environment records it again live (started afresh by the first model built on it in the
+    run). ``THREETEARS_EVALS_RECORD=missing`` replays every call the file holds and records only those it lacks, rewriting none
+    (what completes a recording after a release, or your code, asks something more). A file that does
     not exist yet is recorded live. A replay serves only calls recorded under the same model and request settings,
     and refuses any other by name (:class:`~threetears.evals.testing.RecordingRefused`). **A replay serves each
     recorded call once per model, so build a model per eval:** one model shared by two evals in a process, or by one
@@ -1009,7 +1072,7 @@ class Model:
     :class:`~threetears.evals.schema.ToolTurnClient` port) and :meth:`turn_price_ceiling` bounds it; any other route
     is refused, naming the one that works. ``turn_recording=`` records or replays them per named session
     (:meth:`turn_session`, through :class:`~threetears.evals.testing.RecordedTurns`): a file that exists is always
-    replayed, whatever ``RECORD`` says, and one that does not is recorded live; a turn recording is never recorded
+    replayed, whatever ``THREETEARS_EVALS_RECORD`` says, and one that does not is recorded live; a turn recording is never recorded
     again. With one set, :meth:`turn` itself refuses and names :meth:`turn_session`.
 
     **Pricing.** Every call, a completion and a tool turn alike, is bounded before it is sent and priced after it
@@ -1062,7 +1125,7 @@ class Model:
         :param id: The model id: ``vendor/model`` for OpenRouter, the provider's own id otherwise.
         :param provider: ``"openrouter"``, ``"anthropic"`` or ``"openai"``; required for a bare id with no ``base_url``.
         :param api_key: The key, or ``None`` to read the provider's variable and the fallback keys
-            ``<VARIABLE>_FALLBACKS`` names (the class docstring's **Keys**). A key passed here never fails over:
+            ``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` names (the class docstring's **Keys**). A key passed here never fails over:
             which key a call spends is then the host's choice.
         :param base_url: An OpenAI-compatible endpoint's root (``https://api.deepseek.com/v1``), or ``None``.
         :param max_tokens: The output cap, reasoning included; ``None`` sends :data:`DEFAULT_MAX_TOKENS`. Above the
@@ -1078,7 +1141,7 @@ class Model:
         :param recording: A JSONL recording to replay, or to record into; a relative path is read beside the eval
             file being loaded (``python -m threetears.evals FILE``), else in the working directory.
         :param turn_recording: A tool-turn recording, per session (:meth:`turn_session`): replayed when the file exists,
-            whatever ``RECORD`` says, else recorded live; read where ``recording`` is. Anthropic only. A model replaying
+            whatever ``THREETEARS_EVALS_RECORD`` says, else recorded live; read where ``recording`` is. Anthropic only. A model replaying
             one still sends its completions live, so it still needs a key unless ``recording`` replays those.
         :param catalogue: The price catalogue to share with other models, or ``None`` for one of its own.
         :param http: An ``httpx.AsyncClient`` to send through, used as it is built, or ``None`` to open one.
@@ -1106,7 +1169,7 @@ class Model:
             standalone and development use, :class:`~threetears.evals.providers.AnthropicPublishedRates`; ``None``
             beside a ``catalogue`` prices every call from that catalogue, as before.
         :raises ValueError: A bare id with no provider, an unknown provider, no key for a live model (naming the
-            variable), a ``<VARIABLE>_FALLBACKS`` naming a variable the environment does not set, the primary itself
+            variable), a ``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` naming a variable the environment does not set, the primary itself
             or one variable twice, ``transport``, ``timeout`` or ``headers`` beside ``http``, ``own_http`` without it,
             or a setting that is the caller's error (an effort that is neither a word nor a budget, a budget not below
             ``max_tokens``, an Anthropic budget below 1024), or a ``catalogue_fetch_timeout`` that is not above zero;
@@ -1149,16 +1212,24 @@ class Model:
         #: The client handed in that :meth:`aclose` closes, live or replaying: ``http`` when the model owns it.
         self._owned_http = http if own_http else None
         asked = _asked(self.provider, max_tokens, effort, temperature)
+        #: What every request asks beside its text, for whoever records what a call was made with.
+        self.asked: Final[dict[str, Any]] = {  # Any: a JSON object
+            "model": [self.provider, id, None if base_url is None else _address(base_url)],
+            "settings": {
+                "max_tokens": asked.max_tokens,
+                "effort": effort,
+                "temperature": temperature,
+            },
+        }
         self._settings = ClientRequestSettings(
             max_tokens=asked.max_tokens or DEFAULT_MAX_TOKENS,
             reasoning_effort=asked.reasoning_effort,
             reasoning_max_tokens=asked.reasoning_max_tokens,
         )
-        record = os.environ.get("RECORD")
-        rerecording = record == "1"
+        rerecording = rerecording_asked()
         held = self.recording is not None and self.recording.exists() and not rerecording
         #: Over a file that is there: its calls replayed, and only those it lacks sent and appended.
-        completing = held and record == "missing"
+        completing = held and recording_missing()
         replaying = held and not completing
         self._client: _Live | RecordedCompletions
         self._live: _Live | None = None
@@ -1168,9 +1239,10 @@ class Model:
         self._turns_replay = False
         if self.turn_recording is not None:
             self._refuse_turns_off_anthropic()
-            if (refused := turn_settings_refusal(id, asked)) is not None:
+            known = _known_facts(self.provider, endpoint_provider(self.provider, base_url), id, catalogue)
+            if (refused := turn_settings_refusal(known, id, asked)) is not None:
                 raise ValueError(refused)
-            # A turn recording that exists is only ever replayed, whatever RECORD says: it is never recorded again.
+            # A turn recording that exists is only ever replayed, whatever THREETEARS_EVALS_RECORD says: it is never recorded again.
             if self.turn_recording.exists():
                 self._turns = RecordedTurns.replay(self.turn_recording)
                 self._turns_replay = True
@@ -1317,7 +1389,10 @@ class Model:
         :param template: The user message, with ``{field}`` placeholders.
         :param schema: The pydantic model each answer must be, or ``None`` for text.
         :param system: A system message, or ``None``.
-        :return: ``async (case) -> answer``, whose docstring is the template's first line.
+        :return: ``async (case) -> answer``, whose docstring is the template's first line, and whose ``asked`` is
+            everything it sends beside the case, as JSON: the template, the system message, the schema, and the
+            model's own ``asked``. An eval records it with each run, so an edit to any of it is never read as the
+            version that ran before.
         :raises ValueError: A placeholder that is not a plain name (``{0}``, ``{a.b}``, ``{a!r}``), or an unbalanced
             brace.
         """
@@ -1339,6 +1414,12 @@ class Model:
             return await self.json(user, schema, system=system)
 
         run.__doc__ = next((line.strip() for line in template.splitlines() if line.strip()), None)
+        run.__dict__["asked"] = {
+            "template": template,
+            "system": system or "",
+            "schema": None if schema is None else [schema.__name__, schema.model_json_schema()],
+            **self.asked,
+        }
         return run
 
     async def turn(

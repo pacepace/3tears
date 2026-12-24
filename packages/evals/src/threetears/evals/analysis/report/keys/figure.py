@@ -53,24 +53,22 @@ _FILTER_MEANS: dict[str, str] = {
     "abs": "the magnitude, without its sign",
     "signed": "a change with its sign, `+` on a rise: a criterion's gap or the weakest margin, which reads without "
     "one as a distance the prose's own words place (`inside the margin`), in any unit",
-    "usd": "dollars, in one form for the key's whole family: each amount to two significant figures, cents at least, "
-    "and the family moved per 1,000 more of what it counts where any of its amounts is under a cent",
+    "usd": "dollars: cents under $100, whole dollars from it, and the family moved per 1,000 more of what it counts "
+    "where any of its amounts is under a cent, all are under ten cents, or, all under a dollar, a change between "
+    "them is under a cent",
     "int": "the nearest whole number, its thousands separated; a multiple keeps its unit (`21 times`), every other "
     "unit is left for the prose to write",
     "pct10": "a rate rounded to the nearest 10%",
     "interval": "an interval's two ends, joined by 'to'",
     "usd_per_1k": "dollars per 1,000 of what the cost counts, with the words (`per 1,000 conversations` where the "
-    "measure's label counts conversations); per 1,000,000 where the family's least cost is under a cent per 1,000",
-    "usd_whole": "dollars to the whole dollar, thousands grouped, for a monthly or other large amount whose cents are "
-    "noise; refused under $10, which it would round away",
+    "measure's label counts conversations); per 1,000,000 where, per 1,000, any of the family's costs is "
+    "under a cent, all are under ten cents, or, all under a dollar, a change between them is under a cent",
+    "usd_whole": "the same as `usd`, which writes whole dollars from $100",
     "words": "a count spelled as a word up to twenty, in grouped digits above",
     "said": "on a luck figure alone, the figure as it completes `luck alone would do this`",
     "tag": "on a luck figure alone, its band as the short tag a finding carries in parentheses: `clear` (under 1%), "
     "`likely` (1% to 10%) or `could be chance` (over 10%)",
 }
-
-#: The least amount :data:`Filter` ``usd_whole`` reads: under it, whole dollars round away too much of the figure.
-_WHOLE_DOLLARS_FROM = 10.0
 
 #: The unit a cost read as a multiple of another is written in.
 MULTIPLE_UNIT = "times"
@@ -152,18 +150,18 @@ class Figure:
     two significant figures (``97.5%``, ``99.69%``, ``98.3%`` for 98.33%), so two levels that differ past those
     figures print alike while the figure keeps them apart.
 
-    A money figure also carries the set it is spelled with (#993): ``amounts``, its statistic's amount for every arm of its
-    family, on its scale, or, for a change, the amounts it compares, from which
-    :func:`~threetears.evals.kernel.numbers.money_form` chooses one form for the whole family, so ``cost_per_1k.*`` never
-    reads ``$0.008`` beside ``$0.11``; and ``spread``, the width of the interval a change is read with, which caps its
-    decimals. :func:`resolve` fills both; a figure made without them is spelled as a set of its own value. ``total``
-    marks money that counts nothing (a month's cost, a run's), which reads to cents whatever its size, where money per
-    something reads in whole dollars from $10; ``reconciles`` marks the page's cost per 1,000 where a monthly volume is
-    declared, so its figures take a third where two would leave it off the month printed beside it
-    (:class:`~threetears.evals.kernel.numbers.MoneyForm`). None of these takes part in a figure's equality: they say
-    how it reads, not what it is. Nor does ``priced_in_part``: beside a cost of an
+    A money figure also carries the set it is scaled with (#993): ``amounts``, its statistic's amount for every arm of
+    its family, on its scale, or, for a change, the amounts it compares, from which
+    :func:`~threetears.evals.analysis.report.cost_unit.money_ruler` chooses one scale for the whole family.
+    :func:`resolve` fills it, with ``beside``, the changes and range ends the page prints on that scale; a figure made
+    without it is scaled as a set of its own value. ``total`` marks money that counts nothing (a month's, a run's, a
+    rerun's), which is never scaled and names no count. ``stated_per`` is the count the prose around a key types for the
+    amount itself (``{...} per 1k calls``), which it is then written on, whatever its family's scale; 0 where the prose
+    types none. None of the four takes part in a figure's equality: it says how the figure reads, not what it is. Nor does ``priced_in_part``: beside a cost of an
     arm whose cost counts only part of its calls, the words its pricing gives (``850 of 897 calls priced``), which
-    :func:`format_figure` prints after the amount, so no key states a smaller total bare. Nor do ``statistic`` and
+    :func:`format_figure` prints after the amount, so no key states a smaller total bare. Nor does ``read_on``: beside a
+    figure read on one aspect alone where several hold one, that aspect in words (``on refunds alone``), printed after
+    the amount too, so no key passes one aspect's figure off as the campaign's. Nor do ``statistic`` and
     ``set_of``: the statistic a plain figure's path names last (None where it names none), and the measure whose set
     the page's tables print the figure in, by key and kind (``judged`` for a 1–5 score), from which the page's forms
     read the decimals a key prints the figure at (:meth:`~threetears.evals.analysis.report.forms.PageForms.key_number`),
@@ -209,10 +207,11 @@ class Figure:
     per: str = ""
     level: bool = False
     amounts: tuple[float, ...] = field(default=(), compare=False, repr=False)
-    spread: float | None = field(default=None, compare=False, repr=False)
-    priced_in_part: str = field(default="", compare=False, repr=False)
+    beside: tuple[float, ...] = field(default=(), compare=False, repr=False)
     total: bool = field(default=False, compare=False, repr=False)
-    reconciles: bool = field(default=False, compare=False, repr=False)
+    stated_per: int = field(default=0, compare=False, repr=False)
+    priced_in_part: str = field(default="", compare=False, repr=False)
+    read_on: str = field(default="", compare=False, repr=False)
     statistic: str | None = field(default=None, compare=False, repr=False)
     set_of: tuple[str, str] | None = field(default=None, compare=False, repr=False)
     measure: str = field(default="", compare=False, repr=False)

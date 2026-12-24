@@ -165,6 +165,7 @@ from threetears.nats.errors import (
 )
 from threetears.nats.kv import (
     DEFAULT_KV_TIMINGS,
+    KeyWatchMove,
     NatsChangeLog,
     NatsKvBucket,
     ReconnectSignal,
@@ -1121,15 +1122,12 @@ class Subscription:
 class JetStreamPushConsumer:
     """opaque handle returned by :meth:`NatsClient.jetstream_subscribe_durable`.
 
-    fixes a type mismatch bug: :meth:`jetstream_subscribe_durable` used to
-    return nats-py's raw JetStream push-subscription object directly (see
-    ``js.subscribe(cb=...)``), which callers naturally tried to hand back
-    to :meth:`NatsClient.unsubscribe` — but that method expects a
-    :class:`Subscription` (``.is_closed`` / ``.mark_closed()``), which the
-    raw object does not have, raising ``AttributeError`` at teardown. every
-    caller following the pattern documented on :meth:`subscribe` (get a
-    handle, pass it to ``unsubscribe()``) hit this the first time they
-    actually stopped a durable push consumer.
+    :meth:`jetstream_subscribe_durable` returns this, never nats-py's raw
+    JetStream push-subscription object (``js.subscribe(cb=...)``): a caller
+    following the pattern documented on :meth:`subscribe` hands its handle
+    back to tear it down, and the raw object has none of a handle's
+    ``.is_closed`` / ``.mark_closed()``, so teardown would raise
+    ``AttributeError``.
 
     this class is NOT a :class:`Subscription` and is NOT passed to
     :meth:`NatsClient.unsubscribe` — call :meth:`stop` directly on the
@@ -4427,10 +4425,12 @@ class NatsClient:
            here changes nothing and raises, and the caller retries while the current credential
            is still valid;
         2. subscribe every :class:`Subscription` on it, in the same queue group it holds on the
-           current connection, and round-trip it so the server has registered them all. Both
+           current connection, and every key watch's inbox (:class:`~threetears.nats.kv.KeyWatchMove`),
+           and round-trip it so the server has registered them all. Both
            connections are now listening, and each message goes to exactly one of them (see
-           :class:`Subscription`). A failure here closes the successor and raises, again changing
-           nothing;
+           :class:`Subscription`); a key watch's consumer pushes each delivery to both inboxes, and
+           the watch takes it once, by the consumer's delivery number. A failure here closes the
+           successor and raises, again changing nothing;
         3. make it current: every publish, request, subscribe, KV operation and JetStream call
            from here on uses it -- but only once the old connection has proved that everything
            already published on it reached the server (:meth:`_settle_publishes`), so a message
@@ -4439,7 +4439,8 @@ class NatsClient:
            routing to it (:func:`_stop_routing`) -- a server drops a message matched to members that
            have all left by its delivery, so a member leaves only once no match that old remains --
            its receiver taking whatever the server had already routed to the old connection until
-           that connection is drained at its retirement, and
+           that connection is drained at its retirement; after the same hold move each key watch onto
+           its successor inbox, taking first what its old inbox holds, and drop the old inbox; and
            rebind each durable push consumer;
         5. keep the old connection open a further ``retire_after`` after its members left -- the
            longest request it may be carrying, and a message matched to a leaving member just before
@@ -4447,9 +4448,9 @@ class NatsClient:
            drops it first (see below), a request sent on it still receives its
            reply there, a reply this client owes for a request that arrived there still leaves
            there (:meth:`publish_reply`), and a JetStream message received there is acknowledged
-           there. Anything that outlives the old connection and is bound to it -- a KV handle, a
-           key watch, a result waiter, a pull consumer -- rebinds to the current connection on its
-           own the next time it is used or its connection closes.
+           there. Anything else that outlives the old connection and is bound to it -- a KV handle,
+           a result waiter, a pull consumer, a key watch the handover could not move -- rebinds to the
+           current connection on its own the next time it is used or its connection closes.
 
         The replaced connection is never reconnected: when its server drops it -- a lame-duck server
         closing it, a network fault -- it closes. Its subscriptions already moved to the successor, and
@@ -4501,21 +4502,27 @@ class NatsClient:
         self._lifecycle.begin_renewal()
         successor: _NatsPyClient | None = None
         moving: list[tuple[Subscription, Any]] = []
+        watches: list[KeyWatchMove] = []
         try:
             successor = await self._open_successor(opener)
             async with self._handover_lock:
                 for sub in [s for s in self._subscriptions if not s.is_closed]:
                     # sender-posture: primitive -- moves every caller's subscription to a successor connection
                     moving.append((sub, await sub.subscribe_on(successor)))
+                # every key watch's inbox too: its consumer pushes to whichever connections hold the inbox
+                await self._reconnect_signal.move_watches_onto(successor, watches)
                 await _round_trip(successor, timeout=REAUTH_CONNECT_TIMEOUT_SECONDS)
                 # the one step that changes the current connection, refused once the client stopped
                 # serving: an abandon or a shutdown that landed during any await above wins.
                 previous = self._lifecycle.promote(successor)
-                await self._hand_over(previous, successor, moving, retire_after=retire_after, hold=hold)
+                await self._hand_over(previous, successor, moving, watches, retire_after=retire_after, hold=hold)
         finally:
             # a candidate that never became current is closed on every path out -- an error, a
             # cancellation, an abandon or a shutdown -- because nothing else will ever reach it.
             for stranded in self._lifecycle.end_renewal():
+                if stranded is successor:
+                    for watch in watches:
+                        await watch.give_up()
                 await self._discard_candidate(
                     stranded, moving if stranded is successor else [], retire_after=retire_after
                 )
@@ -4525,6 +4532,7 @@ class NatsClient:
                 "extra_data": {
                     "client_name": self._client_name,
                     "subscriptions_moved": len(moving),
+                    "key_watches_moved": len(watches),
                     "retire_after_seconds": retire_after.total_seconds(),
                 }
             },
@@ -4599,6 +4607,7 @@ class NatsClient:
         previous: _NatsPyClient,
         successor: _NatsPyClient,
         moving: list[tuple[Subscription, Any]],
+        watches: list[KeyWatchMove],
         *,
         retire_after: timedelta,
         hold: timedelta,
@@ -4617,9 +4626,12 @@ class NatsClient:
         :ptype successor: nats.aio.client.Client
         :param moving: each subscription with its nats-py subscription on the successor
         :ptype moving: list[tuple[Subscription, Any]]
+        :param watches: each key watch with its inbox subscribed on the successor
+        :ptype watches: list[KeyWatchMove]
         :param retire_after: how long to keep ``previous`` open for the work it carries
         :ptype retire_after: timedelta
-        :param hold: how long each subscription's old half stays in its group beside its successor
+        :param hold: how long each subscription's old half stays in its group beside its successor, and each key
+            watch's old inbox beside its successor's
         :ptype hold: timedelta
         :return: nothing
         :rtype: None
@@ -4647,6 +4659,8 @@ class NatsClient:
                     sub.move_to(raw_sub, successor, hold=min(hold, retire_after).total_seconds())
                     for sub, raw_sub in moving
                 ]
+                # each key watch reads its successor's inbox once its hold is over, before the old one drains
+                handovers.extend(watch.move_to(hold=min(hold, retire_after).total_seconds()) for watch in watches)
                 self._push_consumers = tuple(consumer for consumer in self._push_consumers if not consumer.is_closed)
                 js = successor.jetstream()
                 handovers.extend(
@@ -4854,9 +4868,9 @@ class NatsClient:
 
         For the requests whose reply never goes through :meth:`_reply_connection`: one handed on with its
         return address (someone else answers), one still in a dropped subscription's backlog, one whose reply
-        left on a pinned run's connection. Each used to keep its entry until its connection retired, which a
-        process that never hands over never does: on the prod hub (2026-12-09, 0.96.5, up for days) the map had
-        grown so large that about 20 s of every minute went to rebuilding it in :func:`with_reply_route`.
+        left on a pinned run's connection. Each leaves the map here, not at its connection's retirement, because a
+        process that never hands over never retires one: the map would grow without bound, and every
+        :func:`with_reply_route` rebuilds it whole (the prod hub, 2026-12-09, spent about 20 s of every minute so).
 
         :param reply_subject: the request's reply subject
         :ptype reply_subject: str
@@ -5105,7 +5119,7 @@ class NatsClient:
         :ptype is_mine: Callable[[CredentialRenewalRequest], bool]
         :param admits: whether the request's bytes prove the minter sent them (the runner's
             :class:`~threetears.core.security.service_envelope.ServiceEnvelopeDoor`), asked before
-            ``is_mine``; ``None`` takes every request, as before the door existed
+            ``is_mine``; ``None`` asks nothing, and every request is taken
         :ptype admits: Callable[[bytes], Awaitable[bool]] | None
         :return: the subscription, for :meth:`unsubscribe`
         :rtype: Subscription
@@ -5225,7 +5239,7 @@ class NatsClient:
         :ptype is_mine: Callable[[CredentialRefusal], bool]
         :param admits: whether the refusal's bytes prove the hub sent them (the runner's
             :class:`~threetears.core.security.service_envelope.ServiceEnvelopeDoor`), asked before
-            ``is_mine``; ``None`` takes every refusal, as before the door existed
+            ``is_mine``; ``None`` asks nothing, and every refusal is taken
         :ptype admits: Callable[[bytes], Awaitable[bool]] | None
         :return: the subscription, for :meth:`unsubscribe`
         :rtype: Subscription
@@ -5708,7 +5722,7 @@ class NatsClient:
             else:
                 connection = await self._pinned_connection(pin)
                 # a pinned publish to a request's reply subject is that request's reply: its route is spent, as on
-                # every other reply path (the connection stays the run's, as before)
+                # every other reply path (the connection stays the run's: the reply leaves where the run started)
                 self._drop_reply_route(subject.path)
             # a publish handing the running request on with its return address carries its expectation of an
             # answer, so the responder it reaches answers a failure (failure_answer.forwarded_headers)
@@ -5783,7 +5797,7 @@ class NatsClient:
         JetStream publish's acknowledgement inbox, a raw nats-py request), a
         subscription set ``one_of_several_answerers``, and a callback
         cancelled by :meth:`unsubscribe`, send nothing. the dead letter and the log line
-        are as before; a failure answer that cannot be sent is logged.
+        are sent whether or not an answer is; a failure answer that cannot be sent is logged.
 
         :param subject: subject (point or wildcard pattern) to subscribe on
         :ptype subject: Subject
@@ -5799,7 +5813,7 @@ class NatsClient:
             request with no shared queue group (every replica hears every request, and the first answer wins). a
             failure answer from the one that failed would then race, and could beat, a real answer from a replica
             that did not fail, so this subscription sends none: the caller hears the others, or waits out its
-            timeout as before. default False: every request whose callback fails is answered (see above)
+            timeout. default False: every request whose callback fails is answered (see above)
         :ptype one_of_several_answerers: bool
         :return: opaque subscription handle for later :meth:`unsubscribe`
         :rtype: Subscription
@@ -6516,10 +6530,10 @@ class NatsClient:
     ) -> NatsKvBucket:
         """DECLARE a KV bucket's configuration, reconciling a live one.
 
-        the KV counterpart of :meth:`ensure_jetstream_stream`, and the answer to
-        the create-or-BIND defect: opening a bucket that already existed used to
-        drop the caller's whole requested config with nothing above a
-        ``log.debug`` to say so. this declares instead -- it creates the bucket
+        the KV counterpart of :meth:`ensure_jetstream_stream`. an open that only
+        creates or binds keeps a live bucket as it is, so the caller's requested
+        config would be dropped with nothing above a ``log.debug`` to say so.
+        this declares instead -- it creates the bucket
         when absent and updates the live stream in place when it carries a
         different value for one of
         :data:`threetears.nats.kv.RECONCILED_KV_STREAM_FIELDS` -- and, for a
@@ -7638,7 +7652,7 @@ class NatsClient:
         The answer is two headers and an empty body (:mod:`threetears.nats.failure_answer`): the kind, ``busy``
         only for a failure that declares a resource it waits for ran out, and ``reference``, which is on the handler's log line. It
         leaves on the connection that received the request, as any reply does (:meth:`_reply_connection`). A send
-        that fails is logged and goes no further: the caller then waits out its timeout, as before.
+        that fails is logged and goes no further: the caller then waits out its timeout.
 
         :param latch: the request's latch, ``None`` for a message with no return address
         :ptype latch: AnswerLatch | None

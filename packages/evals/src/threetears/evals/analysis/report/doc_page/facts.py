@@ -48,6 +48,14 @@ already hold:
   (``four of five``, ``two of the three``). That is a count a reader reads as a number. A lone count word (``one
   arm``) reads as an article or a name, and is not one; nor is ``one`` before ``of``, which picks an item (``the only
   one of {n_candidates|words} configurations``).
+- ``arm_not_named``: a page-one entry cites figures of two arms or more, or of any where page one compares several
+  candidates, and names none of them as the page does, by key or by the name in its text ("61% of trials passed, against
+  88%"). It reads keys and names alone, so an entry that tells the arms apart in words of its own holds it too: whether
+  a reader can tell whose each figure is, is the editor's. One fact per entry.
+- ``condition_no_clause``: an open caveat's ``material_if`` finishes no "which matters if", which is how the page says it
+  (:func:`~threetears.evals.analysis.report.doc_page.caveats.reads_as_condition`): it says what the caveat bears on
+  ("only for the lean"), or states a fact. The page prints it as a remark beside the caveat, and never under "What would
+  change this". One fact per caveat.
 - ``caveat_not_carried``: code attaches a caveat to a contrast a claim's evidence reads (a confound the contrast
   names, as ``caveats_list`` ids it: ``confound:<dimension>``, or ``apparatus:<dimension>`` where the apparatus
   confound is that dimension), and neither the claim nor the confidence carries it. A claim's evidence reads a
@@ -148,14 +156,16 @@ from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.keys.cost_sources import set_rate_tools
 from threetears.evals.analysis.report.keys.figure import Figure
 from threetears.evals.analysis.report_margins import higher_is_better
-from threetears.evals.analysis.report.keys.names import reader_name
-from threetears.evals.analysis.report.keys.resolve import cost_arms, format_figure, resolve
+from threetears.evals.analysis.report.keys.names import page_arm_names, reader_name
+from threetears.evals.analysis.report.keys.resolve import cost_arms, format_figure, key_subjects, resolve
 from threetears.evals.analysis.report.keys.weakest import WEAKEST_PREFIX
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.doc_page.words import PASS_RATE_NAME
 from threetears.evals.analysis.report.luck_words import luck_band
 from threetears.evals.analysis.report.parts.appendix_words import listed
+from threetears.evals.analysis.report.doc_page.caveats import reads_as_condition
 from threetears.evals.analysis.report.doc_page.compare import compared_with
+from threetears.evals.analysis.report.doc_page.words import STRIP_TITLES
 from threetears.evals.analysis.report.keys.luck import read_against, read_from
 from threetears.evals.analysis.report.call import (
     asked_standing,
@@ -184,6 +194,8 @@ EditorFactKind = Literal[
     "settled_loss_unasked",
     "undecided_implied",
     "count_in_words",
+    "arm_not_named",
+    "condition_no_clause",
     "caveat_not_carried",
     "cost_served_by",
     "cost_unexplained",
@@ -232,6 +244,8 @@ def editor_facts(doc: ReportDoc, report_input: ReportInput) -> list[EditorFact]:
     facts += [fact for path, arm in recommended for fact in _settled_loss_facts(report_input, path, arm)]
     facts += _undecided_facts(doc, report_input, options, keys)
     facts += _count_facts(doc)
+    facts += _whose_facts(doc, report_input)
+    facts += _condition_facts(doc)
     facts += _caveat_facts(doc, report_input)
     facts += _served_facts(doc, report_input)
     facts += _cost_facts(doc, report_input, keys)
@@ -630,6 +644,38 @@ def _count_facts(doc: ReportDoc) -> Iterator[EditorFact]:
                 fact=f'The text writes the count "{written}" in words, with no figure key for it.',
                 figures=[],
             )
+
+
+def _condition_facts(doc: ReportDoc) -> Iterator[EditorFact]:
+    for index, caveat in enumerate(doc.confidence.caveats):
+        if caveat.material_if is not None and not reads_as_condition(caveat.material_if):
+            yield EditorFact(
+                kind="condition_no_clause",
+                path=f"confidence.caveats[{index}].material_if",
+                fact=f'What the document writes as the condition of {caveat.id} does not finish "which matters if", so the '
+                f'page prints it as a remark beside the caveat, and "{STRIP_TITLES["change"]}" passes it over.',
+                figures=[],
+            )
+
+
+def _whose_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[EditorFact]:
+    names = page_arm_names(report_input)
+    several = len(_compared(doc)[0]) > 1
+    for index, entry in enumerate(doc.decision):
+        cited: dict[str, None] = {}
+        # prose-canary: allow — reads the typed figure keys an entry holds; the editor, told of it, judges the words
+        for match in _KEY.finditer(entry.text):
+            if _resolves(match.group(1), report_input):
+                cited.update(dict.fromkeys(key_subjects(match.group(1), report_input).arms))
+        said = f"{entry.title or ''} {entry.text}"
+        # A key's path holds its arm's id, which is no name a reader sees.
+        typed = _KEY.sub("", said)
+        if any(f"{{arm:{arm}}}" in said or names[arm] in typed for arm in cited):
+            continue
+        if len(cited) > 1 or (cited and several):
+            whose = [part for arm in cited for part in (" and ", _arm(arm))][1:]
+            parts = ["The entry gives figures of ", *whose, ", and names no arm by the page's name for it."]
+            yield _fact("arm_not_named", f"decision[{index}].text", parts, report_input)
 
 
 # --- a caveat code attaches to a contrast a claim reads ------------------------------------------------------------

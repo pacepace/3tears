@@ -8,7 +8,7 @@ a working eval to an unfamiliar app, from the docs and the error messages alone?
   held-out set, which only a committed plan that names it runs (below). Their defects are in `held-out-defects.md`,
   which no trial sees.
 - **Arms:** docs builds. Each arm is a wheel of `3tears-evals` and the `llms.txt` inside it. The control arm is the
-  wheel built from `ONRAMP_CONTROL_REF` (default `f9ab6f74d`).
+  wheel built from `THREETEARS_EVALS_ONRAMP_CONTROL_REF` (default `f9ab6f74d`).
 - **Runner:** a model acting as the agent. It reads, writes and runs `python` in a Docker container with no network,
   as a non-root user, holding only a copy of the app and the installed wheel (`isolation.py`).
 - **Checks** (`checks.py`), each re-run by the harness after the agent stops, with no model call:
@@ -33,9 +33,9 @@ the agent's commands and every re-grade run only in trial containers, never on t
 | `./scripts/onramp-agent.sh --scripted stuck --k 1` | a fixed transcript that gets stuck: every check fails, and the command exits 0, because failed checks are a measurement | free |
 | `... --scripted succeeds --host` | the same, with commands run on this machine (scripted only) | free |
 | `./scripts/onramp-agent.sh --regrade packages/evals/onramp/runs/<stamp>` | grades a stored run again with today's checks | free |
-| `ONRAMP_LIVE=1 ./scripts/onramp-agent.sh --cap 4.50 --k 7 --arm docs@candidate=PATH.whl` | the live comparison: cheap tier, 3 apps, 2 arms | see below |
+| `THREETEARS_EVALS_ONRAMP_LIVE=1 ./scripts/onramp-agent.sh --cap 4.50 --k 7 --arm docs@candidate=PATH.whl` | the live comparison: cheap tier, 3 apps, 2 arms | see below |
 | `./scripts/onramp-agent.sh --plan packages/evals/onramp/plans/<plan>.toml --dry-run` | a committed plan's arms, and each tier's quote | free |
-| `ONRAMP_LIVE=1 ./scripts/onramp-agent.sh --plan packages/evals/onramp/plans/<plan>.toml --cap <its total>` | a plan, run as committed: its arms, apps, `k`, and every tier | the plan's caps |
+| `THREETEARS_EVALS_ONRAMP_LIVE=1 ./scripts/onramp-agent.sh --plan packages/evals/onramp/plans/<plan>.toml --cap <its total>` | a plan, run as committed: its arms, apps, `k`, and every tier | the plan's caps |
 | `./scripts/onramp-agent.sh --read packages/evals/onramp/runs/<stamp>` | the package's reading of a stored run, apps as cases, tier by tier (a run that continues another, read with it as one comparison) | free |
 | `... --read packages/evals/onramp/runs/<stamp> --today` | the same, each trial graded again by today's checks over its stored facts; says what moved, and that the primary did not; the run is unchanged | free |
 | `./scripts/onramp-agent.sh --power-continued packages/evals/onramp/runs/<stamp> ADD SCALE` | how often continuing a stored run with ADD apps separates, at its observed effect times SCALE, simulated | free |
@@ -65,7 +65,7 @@ The live runs of 2026-11-15 and 2026-11-16, all at `--cap 4.50`, cheap tier:
 
 How the cap holds:
 
-- A live run is refused unless `ONRAMP_LIVE=1` is set and `--cap` names a dollar amount. It is also refused when a
+- A live run is refused unless `THREETEARS_EVALS_ONRAMP_LIVE=1` is set and `--cap` names a dollar amount. It is also refused when a
   key-fallback variable is set, since a fallback key could resend a call.
 - Each trial gets the smaller of the tier's limit ($0.50 cheap, $1.50 ceiling) and its share of the cap.
 - Before each model call, the harness prices the call's most expensive reply. It sends the call only if what the trial
@@ -146,8 +146,8 @@ its own comparison, the plan's primary first; the others are leads. Each tier is
 The primary check is the comparison's question, which the package tests alone and one-sided, toward the candidate;
 the other checks are read with no question, as leads. The error rate the reading holds under the on-ramp's null (apps
 as cases, three trials each, an arm-by-app spread) is the package's certified claim (`small-n.once.onramp` and
-`small-n.continued.onramp.separates` in `tests/fixtures/stats_certificate.json`). `tests/test_onramp_reading.py`
-reads those claims, and guards on seeded noise-only runs that the replay hands the package apps, not trials: read with
+`small-n.continued.onramp.separates` in `tests/stats_certificate.py`). `tests/test_onramp_reading.py`
+holds those claims to the 5% level, and guards on seeded noise-only runs that the replay hands the package apps, not trials: read with
 each trial as its own case, the same runs separate where the apps do not.
 
 What it costs to read a difference this way is apps. `--power APPS K EFFECT` simulates a plan through the same

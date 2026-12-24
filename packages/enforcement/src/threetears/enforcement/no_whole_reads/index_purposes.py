@@ -557,13 +557,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     entries = _manifest(decisions)
     manifest = repo_root / manifest_path
     if manifest.is_file():
-        # a test generated before stays while the ledger still names it as its index's plan test
+        # a test generated before stays while the ledger, or the comment beside its index's DDL, still names it as
+        # the index's plan test
         made = {entry["index"] for entry in entries}
         ledger_text = (config.ledger_dir / DECLARATIONS_NAME).read_text(encoding="utf-8")
+        inline = {site.plan_test for site in scan.schema.sites if site.plan_test}
         entries += [
             entry
             for entry in json.loads(manifest.read_text(encoding="utf-8"))
-            if entry["index"] not in made and f"plan_test={module}::{_test_name(entry['index'])}" in ledger_text
+            if entry["index"] not in made
+            and (
+                f"plan_test={module}::{_test_name(entry['index'])}" in ledger_text
+                or f"{module}::{_test_name(entry['index'])}" in inline
+            )
         ]
         entries.sort(key=lambda entry: entry["index"])
     drops = [f"{table}.{index}  ({origin})" for table, index, origin in sorted(decisions.drop)]

@@ -69,7 +69,7 @@ from threetears.evals.quick.one_call import (
     refuse_an_unusable_cap,
     refuse_an_unusable_time_limit,
 )
-from threetears.evals.quick.claims import Claims, unchecked_truth
+from threetears.evals.quick.claims import Claims
 from threetears.evals.quick.continuation import (
     MEMORY_WHERE,
     design_facts,
@@ -77,6 +77,8 @@ from threetears.evals.quick.continuation import (
     new_comparison_sentence,
     same_margin,
 )
+from threetears.evals.quick.ran import asked_of
+from threetears.evals.quick.source import written_in
 from threetears.evals.quick.result import (
     CREATED_BY,
     Result,
@@ -87,11 +89,12 @@ from threetears.evals.quick.result import (
     read_blind,
     refuse_an_unusable_margin,
     refuse_an_unusable_undo,
-    with_judge_examples,
-    with_said,
+    with_code_since,
+    with_judge_checks,
+    with_prompts,
 )
 from threetears.evals.quick.signatures import CannotTell, signature_as_called
-from threetears.evals.quick.tools import RECORD_ENV
+from threetears.evals.kernel.record_switch import record_asked, rerecording
 from threetears.evals.quick.world import World, WorldRunner
 from threetears.evals.run.curation import set_run_archived
 from threetears.evals.storage import InMemoryDocumentStore, SqliteDocumentStore
@@ -399,7 +402,8 @@ class Eval:
         :param margin: How far a candidate's pass rate may fall below the control's before it is shown worse, in the
             measure's units as ``grader(margin=)``'s are (``0.05`` is 5 points): the author's own, which makes the
             question a non-inferiority one, its pass rate reading no worse than the margin, shown worse or neither.
-            Needs ``question``; ``None`` declares none, and the package never assumes one.
+            The advice reads it on the first grader's own scale: on a score from 1 to 5, ``0.05`` is 5% of that scale,
+            0.2 of a point. Needs ``question``; ``None`` declares none, and the package never assumes one.
         :param undo: How hard switching to a candidate would be to undo, declared with the question before anything
             runs. The first line advises what to do on the first grader's reading, beside what is proven (the glossary's "advice"): ``"easy"`` (the default: a prompt, a model, a config a revert undoes) switches at
             moderate evidence, ``"hard"`` (a migration, a published claim) at strong.
@@ -475,6 +479,7 @@ class Eval:
         self.question = question
         self.margin = margin
         self.undo: Literal["easy", "hard"] = undo
+        self._written_in = written_in()
 
     def __repr__(self) -> str:
         """The eval, by name, cases and arms."""
@@ -692,6 +697,7 @@ class Eval:
                     undo=self.undo,
                     measure_order=self.plan.readings,
                     runs=runs_of,
+                    code_since=launched.code_since,
                 )
 
             return keyed, control, runs_of, filed
@@ -729,6 +735,7 @@ class Eval:
             # A comparison cancelled while it runs is filed as a stopped one is, before the cancel goes on: every result
             # it recorded is kept, and a run again runs only the cells it never recorded.
             on_cancel=file_cancelled if self.comparison else None,
+            written_in=self._written_in,
         )
         summaries = launched.summaries
         if (
@@ -777,7 +784,7 @@ class Eval:
             result = filed()
             closed, _loose = read_blind(judge, host, keyed, control, scope_id, self.name, runs=runs_of)
             drawn.extend([closed.read.id] if closed is not None else [])
-            said_result = with_judge_examples(
+            said_result = with_judge_checks(
                 replace(
                     result,
                     store=where,
@@ -788,11 +795,11 @@ class Eval:
                 ),
                 examples,
             )
-            claims = self.plan.claims
-            if claims is not None and not claims.checks_truth:
-                # Nothing decided a claim's truth, so its false claims read 0 whatever the answers say: said beside them.
-                said_result = with_said(said_result, unchecked_truth(claims.name), anchor="claims-unchecked")
-            return said_result
+            asked = {
+                name: sent for name, given in zip(keyed, self.arms.values(), strict=True) if (sent := asked_of(given))
+            }
+            said_result = with_prompts(said_result, asked)
+            return said_result if launched.code_since is None else with_code_since(said_result, launched.code_since)
 
         # Filing the campaign and reading its report and labels are store reads and writes, so they run off the loop.
         drawn: list[str] = []
@@ -810,14 +817,13 @@ class Eval:
         """What the result must say about how the runner's answers were come by, beside its readings."""
         said: list[str] = []
         if self.world is not None and self.world.recording is not None:
-            asked = os.environ.get(RECORD_ENV)
             # Said before the run, so only what holds of every answer: a mode that replays the calls the file holds and
             # records the rest does both, and which it did of each is not known here.
             come_by = (
                 "recorded to"
-                if asked == "1" or not self.world.recording.is_file()
+                if rerecording() or not self.world.recording.is_file()
                 else "replayed from"
-                if not asked
+                if not record_asked()
                 else "held in"
             )
             said.append(f"tool answers {come_by} {self.world.recording}: every arm faced the same answers")

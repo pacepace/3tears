@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from uuid import uuid4
 
@@ -35,6 +36,7 @@ from threetears.models.capabilities import (
     unregister_published_capabilities,
 )
 from threetears.models.enums import ModelStatus, ModelTier, ModelType
+from threetears.models.registry_loader import register_model_capabilities_bulk
 
 
 class TestModelCapabilities:
@@ -703,51 +705,29 @@ class TestRequestSettingsFields:
 class TestRegisteredRequestSettings:
     """the static entries carry the facts the providers' docs state, and nothing more."""
 
-    def test_the_large_and_chat_defaults_refuse_temperature_and_budgets(self) -> None:
-        """the adaptive-only Anthropic models: sampling and budget_tokens removed.
+    def test_no_provider_s_entry_states_what_a_request_may_carry(self) -> None:
+        """what a request may carry comes from the provider (its catalogue, or a refusal), never a row here.
+
+        Read in a fresh interpreter, so the registry holds what the package's import path registers and nothing a
+        test registered.
 
         :return: nothing
         :rtype: None
         """
-        for model_id in (DEFAULT_LARGE_MODEL, DEFAULT_CHAT_MODEL):
-            caps = get_capabilities(model_id)
-            assert caps is not None
-            assert caps.accepts_temperature is False
-            assert caps.reasoning_budget is False
-            assert caps.adaptive_reasoning is True
-            assert caps.reasoning_disable is True
-            assert caps.reasoning_efforts == ["low", "medium", "high", "xhigh", "max"]
-            assert caps.structured_output is True
-
-    def test_the_fast_default_takes_a_budget_and_no_effort_word(self) -> None:
-        """the budget-only Anthropic model: effort is a 400, so the list is empty.
-
-        temperature is "allowed" in the docs, which is not recorded as True:
-        only a documented removal is a static fact.
-
-        :return: nothing
-        :rtype: None
-        """
-        caps = get_capabilities(DEFAULT_FAST_MODEL)
-        assert caps is not None
-        assert caps.reasoning_efforts == []
-        assert caps.reasoning_budget is True
-        assert caps.adaptive_reasoning is False
-        assert caps.accepts_temperature is None
-
-    def test_openai_chat_models_are_not_reasoning_models(self) -> None:
-        """gpt-4o takes no effort parameter and does take a strict schema.
-
-        :return: nothing
-        :rtype: None
-        """
-        for model_id in ("gpt-4o", "gpt-4o-mini"):
-            caps = get_capabilities(model_id)
-            assert caps is not None
-            assert caps.reasoning_efforts == []
-            assert caps.reasoning_budget is False
-            assert caps.structured_output is True
-            assert caps.accepts_temperature is None
+        probe = (
+            "import json, threetears.models\n"
+            "from threetears.models.capabilities import list_capabilities\n"
+            "fields = ('accepts_temperature', 'reasoning_efforts', 'reasoning_budget', 'adaptive_reasoning',\n"
+            "          'reasoning_disable', 'structured_output')\n"
+            "rows = list_capabilities()\n"
+            "stated = {i: {f: getattr(c, f) for f in fields if getattr(c, f) is not None} for i, c in rows.items()}\n"
+            "print(json.dumps({'ids': sorted(rows), 'stated': {i: s for i, s in stated.items() if s}}))\n"
+        )
+        result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False, timeout=120)
+        assert result.returncode == 0, result.stderr
+        read = json.loads(result.stdout)
+        assert {DEFAULT_LARGE_MODEL, DEFAULT_CHAT_MODEL, DEFAULT_FAST_MODEL, "gpt-4o"} <= set(read["ids"])
+        assert read["stated"] == {}, f"static rows state request facts of their own: {read['stated']}"
 
 
 class TestPublishedLayer:
@@ -970,3 +950,68 @@ class TestRegisterCapabilitiesBatch:
         layered = get_capabilities(model_id)
         assert layered is not None
         assert layered.context_window == 5
+
+
+def _entry(model_id: str, fields: dict[str, object]) -> ModelCapabilities:
+    return ModelCapabilities.model_validate(
+        {"model_name": model_id, "model_type": ModelType.CHAT, "model_tier": ModelTier.SMALL, **fields}
+    )
+
+
+#: each way a static entry is registered: one model, a batch, and a host's catalogue rows
+def _one(model_id: str, **fields: object) -> None:
+    register_capabilities(model_id, _entry(model_id, fields))
+
+
+def _batch(model_id: str, **fields: object) -> None:
+    register_capabilities_batch({model_id: _entry(model_id, fields)})
+
+
+def _rows(model_id: str, **fields: object) -> None:
+    register_model_capabilities_bulk([{"model_name": model_id, **fields}])
+
+
+@pytest.mark.parametrize("register", [_one, _batch, _rows], ids=["register_capabilities", "batch", "bulk_loader"])
+class TestARequestFieldOnAStaticEntryWarns:
+    """a static entry's request-setting fields are read by no request, so registering one says so, once a model."""
+
+    def test_it_names_the_fields_and_the_override_once_a_model(
+        self, register: Callable[..., None], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """the warning names each field set and points at a CapabilityOverride; a second registration is quiet.
+
+        :param register: the way the entry is registered
+        :ptype register: Callable[..., None]
+        :param caplog: log capture
+        :ptype caplog: pytest.LogCaptureFixture
+        :return: nothing
+        :rtype: None
+        """
+        model_id = f"test-static-request-fields-{uuid4().hex}"
+        with caplog.at_level(logging.WARNING, logger="threetears.models.capabilities"):
+            register(model_id, accepts_temperature=False, reasoning_efforts=["low"], max_output_tokens=10)
+            register(model_id, accepts_temperature=False, reasoning_efforts=["low"], max_output_tokens=10)
+
+        warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and model_id in r.getMessage()]
+        assert len(warned) == 1
+        assert "accepts_temperature, reasoning_efforts" in warned[0]
+        assert "max_output_tokens" not in warned[0], "a static cap is the key pool's last fallback, not ignored"
+        assert "CapabilityOverride" in warned[0]
+
+    def test_an_entry_with_no_request_field_is_quiet(
+        self, register: Callable[..., None], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """an entry setting only what describes the model warns of nothing.
+
+        :param register: the way the entry is registered
+        :ptype register: Callable[..., None]
+        :param caplog: log capture
+        :ptype caplog: pytest.LogCaptureFixture
+        :return: nothing
+        :rtype: None
+        """
+        model_id = f"test-static-no-request-fields-{uuid4().hex}"
+        with caplog.at_level(logging.WARNING, logger="threetears.models.capabilities"):
+            register(model_id, max_output_tokens=10, context_window=100)
+
+        assert not [r for r in caplog.records if model_id in r.getMessage()]

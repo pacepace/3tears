@@ -6,7 +6,10 @@
    fetched, and every stack ends in a generic family.
    Contrast, in each theme: text at 4.5:1 or more on every ground the page paints, quiet text included, and an axis and
    an arm's colour at 3:1 (WCAG 1.4.3, 1.4.11). The arms' hues (blue, magenta, teal, indigo, violet) stand 40 degrees or more from pass,
-   warn and fail, so a colour means one thing, and each carries its tag's on-fill letter at 4.5:1.
+   warn and fail, so a colour means one thing, and each carries its tag's letter (on-fill or the surface, whichever reads
+   better there) at 4.5:1. Any two arms, and any arm and the control's ink-gray, stay apart for a reader who sees no red or
+   no green: 8 or more in OKLab x100 as those eyes see them, and 15 for the first two, the pair most pages draw. To full
+   colour vision any two arms stand 15 or more apart.
    Type: five steps, 12 px (ticks, captions, chart labels), 14 (tables, notes), 16 (body), 20 (h2, a title that is a
    label) and 28 (the headline); nothing is set between them. */
 :root{
@@ -21,7 +24,7 @@
   --accent-wash:color-mix(in srgb,var(--accent) 12%,var(--surface));
   --shade:color-mix(in srgb,var(--ink) 18%,transparent);
   --ground:var(--bg);
-  --s1:#2874d2; --s2:#b8388f; --s3:#13788a; --s4:#4a4fb8; --s5:#7c4fc0;
+  --s1:#0476dd; --s2:#83177f; --s3:#227068; --s4:#403bb0; --s5:#8e64a3;
   --good:#0a7a0a; --good-wash:#e3f3e3; --warn:#8f5a00; --warn-wash:#fbf0d9; --bad:#c22f2f; --bad-wash:#fbe5e5;
   --seq-0:#eef4fc; --seq-1:#cde2fb; --seq-2:#9ec5f4; --seq-3:#5598e7; --seq-4:#256abf; --seq-5:#104281;
   --seq-t0:#11151b; --seq-t1:#11151b; --seq-t2:#11151b; --seq-t3:#11151b; --seq-t4:#ffffff; --seq-t5:#ffffff;
@@ -45,7 +48,7 @@
   --line:color-mix(in srgb,var(--ink) 11%,var(--surface));
   --base:color-mix(in srgb,var(--ink) 22%,var(--surface));
   --accent-wash:color-mix(in srgb,var(--accent) 12%,var(--surface));
-  --s1:#2873d1; --s2:#c23f99; --s3:#147f93; --s4:#676bc3; --s5:#8860c6;
+  --s1:#2794fb; --s2:#b02e9a; --s3:#4a938b; --s4:#5757cf; --s5:#d9a2fb;
   --good:#3cbf3c; --good-wash:#15291a; --warn:#e0a32e; --warn-wash:#2e2512; --bad:#ef6a6a; --bad-wash:#331a1b;
   --seq-0:#18202b; --seq-1:#173252; --seq-2:#1c4b84; --seq-3:#2a6cc0; --seq-4:#5598e7; --seq-5:#a8cdf6;
   --seq-t0:#eef1f5; --seq-t1:#eef1f5; --seq-t2:#eef1f5; --seq-t3:#ffffff; --seq-t4:#0e1115; --seq-t5:#0e1115;
@@ -60,7 +63,7 @@
   --line:color-mix(in srgb,var(--ink) 11%,var(--surface));
   --base:color-mix(in srgb,var(--ink) 22%,var(--surface));
   --accent-wash:color-mix(in srgb,var(--accent) 12%,var(--surface));
-  --s1:#2873d1; --s2:#c23f99; --s3:#147f93; --s4:#676bc3; --s5:#8860c6;
+  --s1:#2794fb; --s2:#b02e9a; --s3:#4a938b; --s4:#5757cf; --s5:#d9a2fb;
   --good:#3cbf3c; --good-wash:#15291a; --warn:#e0a32e; --warn-wash:#2e2512; --bad:#ef6a6a; --bad-wash:#331a1b;
   --seq-0:#18202b; --seq-1:#173252; --seq-2:#1c4b84; --seq-3:#2a6cc0; --seq-4:#5598e7; --seq-5:#a8cdf6;
   --seq-t0:#eef1f5; --seq-t1:#eef1f5; --seq-t2:#eef1f5; --seq-t3:#ffffff; --seq-t4:#0e1115; --seq-t5:#0e1115;
@@ -123,25 +126,53 @@ code,.mono{font-family:var(--f-mono)}
 .tests dt{font-weight:600;color:var(--ink);overflow-wrap:anywhere}
 .tests dd{margin:0;min-width:0;text-wrap:pretty}
 .tests .n{color:var(--muted);white-space:nowrap}
-.versus{display:grid;gap:.45rem;min-width:0}
-.versus table{font-size:var(--t-base);line-height:1.4}
-.versus .tbl :is(th,td){padding:.28rem .75rem;min-width:0;vertical-align:baseline}
+/* the strip: the four answers a decider asks for, side by side under the headline, ruled off above and below; as many
+   columns as there are answers, one under another on a phone, each question beside its answer */
+[data-page="doc"]>.bluf>:is(.strip,.versus.wide){max-width:var(--wide)}
+.strip{margin:.15rem 0 0;min-width:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(13rem,1fr));gap:.8rem 1.75rem;
+  border-block:1px solid var(--line);padding-block:.75rem .85rem}
+.strip dt{font-size:var(--t-sm);font-weight:600;color:var(--muted)}
+.strip dd{margin:.1rem 0 0;line-height:1.42;min-width:0;overflow-wrap:anywhere;text-wrap:pretty}
+.strip strong{font-weight:600}
+.strip dd p{margin:0}
+.strip dd p+p{margin-top:.3rem}
+/* the table: a row per test, its measures side by side, a rule before each measure after the first. What a row could be
+   is drawn where it is said, on one scale down its column, against an upright line at no change */
+.versus{display:grid;gap:.5rem;min-width:0}
+.versus table{font-size:var(--t-base);line-height:1.35;width:100%}
+.versus .tbl :is(th,td){padding:.5rem .55rem;min-width:0;vertical-align:middle;white-space:normal;max-width:none}
 .versus .tbl :is(th,td):first-child{padding-left:0;min-width:0;width:auto;box-shadow:none}
 .versus .tbl :is(th,td):last-child{padding-right:0}
-.versus .tbl td:not(.r){white-space:normal}
-@media (min-width:561px){.versus .tbl td.luck{white-space:nowrap}}
-.versus thead th{font-size:var(--t-sm);color:var(--ink-2);vertical-align:bottom}
-@media (min-width:561px){.versus .tbl thead th.luck{width:8rem;white-space:normal;text-wrap:balance}}
-.versus tbody th{color:var(--ink)}
-.versus tbody th span:not(.id){color:var(--muted);margin-left:.6rem}
-.versus tbody th .over{display:block;margin-left:0;font-size:var(--t-xs);font-weight:400}
-.versus .tbl tr.of th{font-size:var(--t-sm);font-weight:600;color:var(--ink-2);padding-top:.65rem;border-bottom:0;max-width:none}
-.versus .tbl tbody:first-of-type tr.of th{padding-top:.4rem}
-.versus tbody:not(:last-child) tr:last-child :is(th,td){border-bottom:0}
-.versus tr.quiet td{color:var(--ink-2)}
-.versus :is(.luck,.so){color:var(--ink-2)}
-.versus [data-luck="likely"] .so{color:var(--ink)}
-.versus [data-luck="clear"] .so{color:var(--ink);font-weight:600}
+.versus .tbl thead :is(th,td){font-size:var(--t-sm);line-height:1.3;font-weight:600;color:var(--ink-2);vertical-align:bottom;padding-block:.2rem .35rem}
+.versus .tbl thead .heads :is(th,td){color:var(--ink);border-bottom:0;padding-block:0;text-align:left}
+.versus .tbl thead tr:last-child>*{border-bottom:1px solid var(--ink-2)}
+.versus .tbl tbody tr:last-child>*{border-bottom:1px solid var(--line)}
+.versus .tbl tbody th{color:var(--ink);font-weight:400;line-height:1.35}
+.versus tbody th b{font-weight:600}
+.versus :is(.what,.over,.against){display:block;font-size:var(--t-sm);line-height:1.4;color:var(--ink-2)}
+.versus tbody .over{color:var(--muted)}
+.versus .n{color:var(--muted);white-space:nowrap}
+.versus.wide .tbl .first:not(:nth-child(2)){border-left:1px solid var(--line);padding-left:.9rem}
+.versus.wide:not(.several) .tbl :is(th[scope="row"],thead th:first-child){width:14rem}
+.versus .tbl td.r{white-space:nowrap}
+.versus .tbl .range{width:10.5rem}
+.versus .range svg.viz-glyph{display:block;width:9.5rem;max-width:none;height:1.11rem;margin:0}
+.versus .range .viz-track{stroke:var(--line)}
+.versus .range .viz-zero{stroke:var(--muted);stroke-width:1}
+.versus .range .viz-whisker{stroke:var(--arm);stroke-width:3.2}
+.versus .range .viz-point{fill:var(--arm);r:4;stroke:var(--bg);stroke-width:1.6}
+.versus .ends{display:block;font-size:var(--t-xs);line-height:1.4;color:var(--ink-2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.versus .range .ends{width:9.5rem;text-align:center}
+.versus .range .none{font-size:var(--t-sm);color:var(--muted)}
+.versus .so{color:var(--ink-2)}
+.versus .so[data-luck="likely"]{color:var(--ink)}
+.versus .so[data-luck="clear"]{color:var(--ink);font-weight:600}
+.versus .so{min-width:9rem!important}
+.versus .so .luck{display:block;white-space:nowrap;font-size:var(--t-sm);line-height:1.4;font-weight:400;color:var(--muted)}
+.versus.several .tbl tr.of th{border-bottom:0;padding-block:.75rem .1rem}
+.versus.several .tbl tbody tr:not(:last-child):not(.of) :is(th,td){border-bottom:0}
+.versus.several .tbl tbody tr:not(.of) :is(th,td){padding-block:.35rem}
+.versus.several .against{color:var(--ink)}
 .versus .how,.also{font-size:var(--t-sm);line-height:1.45;color:var(--muted)}
 .versus .how+.how{margin-top:-.3rem}
 .versus+.also{margin-top:-.75rem}
@@ -183,37 +214,34 @@ section>header .body{color:var(--ink-2)}
 .evidence .title{font-size:var(--t-sm);font-weight:600;color:var(--ink);max-width:var(--col)}
 [data-part="claim"] .cap{font-size:var(--t-sm);color:var(--ink-2)}
 [data-part="claim"]>header .cap{color:var(--muted)}
-/* a phone keeps the table's five columns where every name is short: figures a step smaller, a luck figure without the
-   words its head says, and a verdict without the arm its column names. Where a name is long, or each row names its own
-   arm, a row stacks: what it is about and what it comes to on one line, whose figure is whose and the luck on the next,
-   so the verdict is never past the edge */
+/* a phone sets each test as a block: what it tests, whose figure is whose on one line, what is drawn under it, then
+   what it comes to with its luck beside it, one measure after another, so nothing is ever past the edge */
 @media (max-width:560px){
   [data-page="doc"]>.bluf>h1 .id{white-space:normal}
   .tests dl{grid-template-columns:minmax(0,1fr);gap:0}
   .tests dd{margin-bottom:.3rem}
   .points dl>div,.caveats.weigh dl>div{grid-template-columns:minmax(0,1fr)}
   .caveats.weigh>:not(dl){margin-left:0}
-  .versus table{font-size:var(--t-sm)}
-  .versus .tbl :is(th,td){padding-inline:.3rem}
-  .versus .tbl :is(thead th,tr.of th){font-size:var(--t-xs)}
-  .versus .tbl .so{min-width:6.2rem}
-  .versus td>.said{display:none}
-  .stacks :is(table,thead,tbody){display:block}
-  .versus.stacks .tbl thead th:not(:first-child){display:none}
-  .stacks:has(tr.of) thead{display:none}
-  .stacks tr{display:flex;flex-wrap:wrap;gap:.1rem .9rem;padding-block:.4rem;border-bottom:1px solid var(--line)}
-  .versus.stacks .tbl tr>*{display:block;border:0;padding:0;min-width:0;max-width:none;text-align:left;white-space:normal}
-  .versus.stacks .tbl tr>th{flex:1 1 28%;width:auto}
-  .versus.stacks .tbl tr>.so{order:1;flex:0 1 auto;max-width:66%;text-align:right;text-wrap:balance}
-  .versus.stacks .tbl tr::after{content:"";order:2;flex-basis:100%}
-  .versus.stacks .tbl tr>:is(.r,.luck){order:3;color:var(--ink-2);font-size:var(--t-xs)}
-  .versus.stacks .tbl td.r::before{content:attr(data-of) " ";color:var(--muted)}
-  .versus.stacks .tbl :is(tr.of,tr.quiet)::after{display:none}
-  .versus.stacks .tbl td.luck::before{content:"luck ";color:var(--muted)}
-  .versus.stacks .tbl tr>*{overflow-wrap:anywhere}
-  .versus.stacks .tbl thead tr{padding-block:0;border:0}
-  .versus.stacks .tbl thead tr>*{flex-basis:100%;border-bottom:1px solid var(--ink-2);padding-bottom:.3rem}
-  .versus.stacks .tbl .id{white-space:normal}
+  .strip{grid-template-columns:minmax(0,1fr);gap:.6rem}
+}
+@media (max-width:900px){
+  .versus :is(.tbl,table,tbody){display:block;overflow:visible}
+  .versus thead{display:block;border-bottom:1px solid var(--ink-2);padding-bottom:.35rem}
+  .versus thead tr:not(.heads),.versus .tbl thead .heads>td{display:none}
+  .versus thead .heads{display:flex;flex-wrap:wrap;gap:0 1.5rem}
+  .versus tbody tr{display:flex;flex-wrap:wrap;gap:.25rem 1.1rem;align-items:center;padding-block:.75rem;border-bottom:1px solid var(--line)}
+  .versus.several tbody tr{padding-block:.45rem}
+  .versus.several tbody tr:not(:last-child){border-bottom:0}
+  .versus.several tbody tr.of{padding-block:.75rem 0}
+  .versus .tbl tr>:is(th,td),.versus.wide:not(.several) .tbl :is(th[scope="row"],thead th:first-child){display:block;width:auto;min-width:0!important;max-width:none!important;border-inline:0!important;padding:0!important;text-align:left}
+  .versus .tbl tbody tr>:is(th,td){border-bottom:0!important}
+  .versus .tbl tbody :is(th,.range,.so){flex:0 0 100%}
+  .versus td.r::before{content:attr(data-of) " ";color:var(--ink-2);font-size:var(--t-sm)}
+  .versus .tbl tbody .so~.first{margin-top:.45rem}
+  .versus .tbl tbody .so~.r:not(.first){margin-top:.45rem}
+  .versus .so .luck{display:inline-block;margin-left:.6rem}
+  .versus .tbl .range{display:flex!important;flex-wrap:wrap;align-items:center;gap:0 .8rem}
+  .versus .range .ends{width:auto}
 }
 
 /* sections */

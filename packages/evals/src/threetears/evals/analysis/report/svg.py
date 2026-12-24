@@ -55,6 +55,7 @@ svg.viz-glyph .viz-band { fill: var(--line); }
 svg.viz-glyph .viz-margin { stroke: var(--muted); stroke-width: 1; }
 svg.viz-glyph .viz-whisker { stroke: var(--ink); stroke-width: 1.5; stroke-linecap: round; }
 svg.viz-glyph .viz-point { fill: var(--ink); }
+svg.viz-bars { display: block; width: 5.25rem; height: auto; }
 """
 
 
@@ -126,6 +127,37 @@ def interval_glyph_svg(
     )
 
 
+#: The two bars' own coordinates: their box, a bar's height, and the least width an amount above zero is drawn at.
+_BARS_WIDTH = 84
+_BARS_HEIGHT = 21
+_BAR_HEIGHT = 8
+_BAR_LEAST = 2
+
+
+def amount_bars_svg(amounts: tuple[float, float], *, top: float, tokens: tuple[str, str], said: str) -> str:
+    """Two amounts as one bar over the other, from zero to a top every row of the column shares, each in its arm's
+    colour: how many times one is the other, at a glance, beside the two figures it draws.
+
+    :param amounts: The two amounts, the arm read against first.
+    :param top: The column's largest amount.
+    :param tokens: The two arms' kit colour tokens (``--s1``).
+    :param said: What its title states: the two amounts as the row prints them.
+    :return: The ``<svg>`` element.
+    """
+
+    def bar(place: int, amount: float, token: str) -> str:
+        width = max(_BAR_LEAST, amount / top * _BARS_WIDTH) if amount > 0 and top > 0 else 0
+        y = place * (_BARS_HEIGHT - _BAR_HEIGHT)
+        size = f'width="{tenth_px(width)}" height="{_BAR_HEIGHT}"'
+        return f'<rect y="{y}" {size} rx="2" style="fill:var({_escape(token)})"></rect>'
+
+    drawn = bar(0, amounts[0], tokens[0]) + bar(1, amounts[1], tokens[1])
+    return (
+        f'<svg class="viz-bars" viewBox="0 0 {_BARS_WIDTH} {_BARS_HEIGHT}" role="img">'
+        f"<title>{_escape(said)}</title>{drawn}</svg>"
+    )
+
+
 def _escape(text: str) -> str:
     """Escape text for an SVG element or attribute."""
     return html.escape(text, quote=True)
@@ -133,6 +165,7 @@ def _escape(text: str) -> str:
 
 __all__ = [
     "GLYPH_STYLE",
+    "amount_bars_svg",
     "interval_glyph_svg",
     "tenth_px",
 ]

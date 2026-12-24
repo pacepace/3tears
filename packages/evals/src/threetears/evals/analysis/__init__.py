@@ -162,7 +162,7 @@ from threetears.evals.analysis.gate import (
     GateToken,
     gate_verdicts,
 )
-from threetears.evals.analysis.floors import CasesNeeded, NeedKind, SampleProjection
+from threetears.evals.analysis.floors import FloorRate, CasesNeeded, NeedKind, SampleProjection
 from threetears.evals.analysis.report import (
     BarRow,
     BarSegment,
@@ -262,6 +262,8 @@ from threetears.evals.analysis.report import (
     DocNext,
     DocOmitted,
     DocPage,
+    DocRange,
+    DocStripPart,
     DocTerm,
     PageArmsKey,
     PageSettingText,
@@ -280,6 +282,8 @@ from threetears.evals.analysis.bundle.assemble import CampaignReadStore
 from threetears.evals.analysis.bundle.schema import (
     AliasedFactors,
     UnexercisedFactor,
+    UnknownPasses,
+    UnreadPassCheck,
     ComparisonReading,
     ArmExclusions,
     ArmMechanismReading,
@@ -287,8 +291,11 @@ from threetears.evals.analysis.bundle.schema import (
     ArmCostSources,
     ArmPricing,
     ArmScoreboard,
+    CaseOutcomes,
     CostSourceSpend,
     DescriptiveContrast,
+    EveryCheckCount,
+    OutsideCheckCount,
     NegativeValues,
     LossCause,
     TrialCheck,
@@ -444,6 +451,7 @@ __all__ = [
     "campaign_kind",
     "FloorState",
     "FloorDecision",
+    "FloorRate",
     "FloorStatus",
     "ShownReading",
     "campaign_readings",
@@ -472,6 +480,8 @@ __all__ = [
     "DocOmitted",
     "DocCheck",
     "DocPage",
+    "DocRange",
+    "DocStripPart",
     "DocTerm",
     # The cases an unclear reading would need to settle, which a campaign's readings carry per row.
     "CasesNeeded",
@@ -597,11 +607,16 @@ __all__ = [
     # debt: retires when the English moves to one renderer
     "AliasedFactors",
     "UnexercisedFactor",
+    "UnknownPasses",
+    "UnreadPassCheck",
     "ArmExclusions",
     "ArmCases",
     "ArmCostSources",
     "ArmPricing",
     "ArmScoreboard",
+    "CaseOutcomes",
+    "EveryCheckCount",
+    "OutsideCheckCount",
     "CostSourceSpend",
     "DescriptiveContrast",
     "NegativeValues",

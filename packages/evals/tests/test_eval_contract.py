@@ -25,6 +25,7 @@ from threetears.evals.analysis import scope_out_of_run_spend
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.campaigns import get_campaign
 from threetears.evals.analysis.report.blocks import DisclosureBlock
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.quick import as_host
 from threetears.evals.quick.graders import UNUSABLE_ANSWER
 from threetears.evals.quick.logged import NOT_LOGGED
@@ -368,7 +369,7 @@ def test_a_world_refuses_a_state_field_with_no_reason_or_a_tool_with_no_types() 
 async def test_a_world_of_lookups_records_its_answers_once_and_replays_them_after(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     asked: list[str] = []
 
     def search(query: str) -> dict[str, int]:
@@ -459,7 +460,7 @@ async def test_a_single_arm_s_first_line_says_what_its_page_says_of_the_trials_l
 async def test_a_runner_calling_model_reports_its_spend_with_no_answer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     path = tmp_path / "recordings" / "label.jsonl"
     await record_model(path, "scripted/labeller", [str(t["text"]) for t in TICKETS], lambda _: "billing", repeats=2)
     model = Model("scripted/labeller", recording=path)
@@ -579,7 +580,7 @@ async def test_a_judge_is_a_grader_its_answers_written_to_read_blind_and_read_ba
     (calibration,) = again.calibrations
     # Each label pairs once with the judge's score of the byte-identical answer in the replayed run.
     assert (calibration.dimension, calibration.labels) == ("answer.billing", 4)
-    assert calibration.kappa == pytest.approx(1.0)
+    assert (calibration.agreed, calibration.raters) == (4, ("owner",))
     read, _ = _blind(again)
     assert read is not None and read.report is not None
     assert [(s.rater, s.made_by, s.sample, s.answered) for s in read.report.samples] == [
@@ -589,7 +590,7 @@ async def test_a_judge_is_a_grader_its_answers_written_to_read_blind_and_read_ba
     assert lines[0] == "judge: 4 of 4 cases read blind by owner, in the drawn order (a random sample)"
     # Counts and exact rates (#1208): no kappa, tier word or count of results still needed.
     assert lines[1] == (
-        "  answer billing (judged)  4 results from 4 cases: the judge caught 2 of the 2 the reader failed "
+        "  answer billing (judged)  agreed on 4 of 4 results from 4 cases; the judge caught 2 of the 2 the reader failed "
         "(exact 95% interval 16 to 100%); the judge failed 0 of the 2 the reader passed (exact 95% interval 0 to 84%)"
     )
     assert len(lines) == 2
@@ -631,7 +632,7 @@ async def test_an_older_to_label_sheet_still_reads_and_counts_as_not_drawn_at_ra
     again = await ev.run(store=":memory:")
 
     (calibration,) = again.calibrations
-    assert (calibration.labels, calibration.kappa) == (4, cast(Any, pytest.approx(1.0)))
+    assert (calibration.labels, calibration.agreed) == (4, 4)
     read, loose = _blind(again)
     assert len(loose) == 4 and read.report is not None and read.report.samples == []
     (reading,) = read.report.agreement
@@ -775,7 +776,7 @@ async def test_a_model_answers_the_blind_read_and_is_read_as_a_model_never_as_a_
     ) in lines
     # Its calls are spend: on the ledger under their own purpose, and on the print with what they cost.
     assert (
-        "reviewer: a model (scripted/reviewer) read the blind read for $0.00080 over 8 call(s); the cost of checking "
+        "reviewer: a model (scripted/reviewer) read the blind read for under $0.01 over 8 call(s); the cost of checking "
         "the judge, in no candidate's cost"
     ) in str(result).splitlines()
     ledger = off_loop(scope_out_of_run_spend, result.host, result.scope_id, purpose="reviewer")

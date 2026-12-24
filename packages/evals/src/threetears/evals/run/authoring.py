@@ -714,9 +714,8 @@ _RUNS_PAGE: Final[int] = 200
 def _run_launched_from(host: EvalHost, template: EvalTemplate) -> str | None:
     """The id of a run of ``template``, or None when no stored run names it.
 
-    Read a page at a time, archived runs too, newest first, and stopped at the first found: a scope holds every run of
-    every template, and each run carries its host's payload. A run this build cannot read says nothing of which
-    template it ran, so it holds no edit back; how many were passed over is logged.
+    The store finds the template's runs, archived ones too, so a template no run names costs one empty read however many
+    runs the scope holds. A run this build cannot read holds no edit back; how many were passed over is logged.
     """
     after: tuple[Any, str] | None = None
     unreadable = 0
@@ -726,10 +725,11 @@ def _run_launched_from(host: EvalHost, template: EvalTemplate) -> str | None:
             limit=_RUNS_PAGE,
             after=after,
             include_archived=True,
+            template_id=template.id,
             elide_payload=host.profile.listing_elisions,
         )
-        if (found := next((run.id for run in page.runs if run.template_id == template.id), None)) is not None:
-            return found
+        if page.runs:
+            return page.runs[0].id
         unreadable += len(page.unreadable)
         after = page.after
         if after is None:

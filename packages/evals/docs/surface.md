@@ -151,7 +151,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `providers.describe_failure`: What the engine may know of a call through the client that raised: the host's `failure_describer`.
 - `providers.Model`: the same as `Model`.
 
-## Functions a host's code calls: 97
+## Functions a host's code calls: 98
 
 Each is `invoked`: your code imports it and calls it. None is an action; the actions follow.
 
@@ -231,12 +231,13 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `run.update_template`: Apply a partial update to a template and persist it.
 - `run.WitnessedJudging`: One judged witnessed run's judging in this process: its ceiling checks, one cell at a time, and what it judged unsaved.
 
-### `analysis` (17)
+### `analysis` (18)
 
+- `analysis.add_runs_to_campaign`: Attach runs to one aspect of a campaign each (de-duplicated, order-preserving) and persist.
 - `analysis.campaign_report`: The campaign's page — THE answer to "what is this campaign's report", for every caller and every campaign.
 - `analysis.create_campaign`: Create and persist a campaign: one question, its arms, its aspects and its floors.
 - `analysis.declarable_axes`: The axes a campaign may declare on this host, read off the registry the gate decides with.
-- `analysis.dollars_text`: Spend as a person reads it: two significant figures, and dollars and cents from ten cents up.
+- `analysis.dollars_text`: Spend as a person reads it, by the one money rule (`spell_dollars`): cents under $100, whole dollars from it, so a sentence and the table beside it read one amount alike.
 - `analysis.format_number`: Spell a number for a reader, the same way on every analysis surface.
 - `analysis.frontier`: Rank each subject's variants on quality x cost x latency, cheapest above bar.
 - `analysis.humanize`: An identifier as a reader is shown it after its first mention.
@@ -284,7 +285,7 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 Each is `action`: the function an action of the catalogue (below) runs, under the same name. An agent or an
 operator invokes the action by name; a host's code may also call the function.
 
-- `ops.campaign_create`: Create a campaign over runs already in the scope, declared as it is created when the definition says so.
+- `ops.campaign_create`: Create a campaign, over runs already in the scope or before any, declared as it is created when the definition says so.
 - `ops.campaign_disposition`: Record what was decided about one arm of a campaign — advanced, not advanced or stopped — why, and who decided.
 - `ops.campaign_record`: Record a call on a campaign — the arm decided, why, who made it, and each broken floor and missed bar it overrides.
 - `ops.campaigns_list`: One page of the scope's campaigns, newest first, and the next page's cursor.
@@ -531,7 +532,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `run.SeedJudgeCase`: One authored judge case a seed corpus writes: `judge_case_author`'s arguments, its templates named by name.
 - `analysis.Verdict`: One verdict the report states, typed: what a program reads instead of the words printed from it.
 - `quick.Grader`: A function or a field with what its reading declares: a margin, a guardrail, or a range.
-- `quick.JudgeCalibration`: How a judge's scores on one dimension agree with a person's labels, and the evidence tier that bears.
+- `quick.JudgeCalibration`: How a judge's scores on one dimension agree with people's labels, as counts (#1208).
 - `ops.JudgeCaseAuthor`: What authoring one judge case by hand names: the judge template, the output, its criterion and its verdict.
 - `ops.JudgeProfilesRecord`: What recording judge profiles names: the judge campaign's runs whose trials make up the measurement.
 - `ops.LabelItem`: One item as a blind page shows it: what to read, what to answer, and the handle to answer it by.
@@ -654,12 +655,12 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `analysis.SentSettingsShare`: One value a role's calls were sent with, and how many of the role's units carried it.
 - `analysis.SentSettingsState`: What a role's calls were sent with, read across a run's (or a campaign's) calls, for display only — never stored: `as_asked` (every call reported, one value, the one asked for), `sent_otherwise` (every call reported, one value, not the one asked for), `mixed` (every call reported, more than one value), `unverified` (some call's client did not report what it sent).
 - `actions.Refusal`: Why a call was refused, as data: the kind of error and the status it carries.
-- `negotiation.Negotiated`: A served request: the caller's reply, and what the request that produced it carried.
+- `negotiation.Negotiated`: A served request: the caller's reply, what the request that produced it carried, and that as a completion reports it.
 - `negotiation.ProviderFamily`: The request shape a client speaks, which decides how a setting goes on the wire: `anthropic` (Anthropic's Messages API: thinking budgets, adaptive thinking with effort words, no temperature beside thinking), `openai` (OpenAI's `reasoning_effort`, no budget) and `router` (a router's chat completions: `reasoning.effort` with all seven words or a `reasoning.max_tokens` budget, never both, and enforcement as `provider.require_parameters`, under which a router that finds no endpoint taking every parameter refuses the request).
 - `negotiation.RefusedSetting`: What a provider refused:
 - `negotiation.SettingFacts`: What is known of the request settings one model accepts: each fact `None` while nothing says.
 - `negotiation.SettingRefusal`: A provider refusing a request for one setting it carried, in the provider's own words.
-- `negotiation.WireSettings`: Request settings as a client is asked for them, or as one request carries them.
+- `negotiation.WireSettings`: Request settings as a client is asked for them, or as one request carries them, reported as a completion's.
 - `providers.Completion`: One reply: the completion port's ten members, and seven of the client's own.
 
 ### Measures (4)
@@ -803,7 +804,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `ops.ANALYSIS_PREPARATION_BUDGET_S`: The default wall-clock ceiling on a generation job's preparation, used when a host supplies none (`AnalysisGeneration.preparation_budget_s`, read on every call): building the `analyst` client, holding it to the host's allowed writers and asking whether its turns can be priced — in seconds.
 - `ops.LIST_PAGE_MAX`: The most rows one listing page reads; a caller wanting more reads the next page.
 - `ops.LIST_PAGE_SIZE`: How many rows a listing page reads when its caller names no `limit`.
-- `negotiation.MAX_RESENDS`: The most times one call is resent for a refused setting: one per setting a client can drop or move (the temperature, the reasoning parameter, the reply format, enforcement).
+- `negotiation.MAX_RESENDS`: The most times one call is resent for a refused setting.
 - `providers.CATALOGUE_FETCH_TIMEOUT_S`: How long the catalogue fetch may take, in seconds, on a client the catalogue opens itself.
 
 ## Awaiting demotion (#1199): 21
@@ -882,10 +883,10 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | `typed` | 12 | a newcomer writes it in an eval file |
 | `bound` | 114 | a host implements it or hands it to the engine |
 | `action` | 20 | the function behind a catalogue action, which an agent or operator invokes by name |
-| `invoked` | 111 | a function a host's own code calls, to make the engine act or do one step its way |
+| `invoked` | 112 | a function a host's own code calls, to make the engine act or do one step its way |
 | `received` | 292 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 568 | |
+| all | 569 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.

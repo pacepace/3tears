@@ -66,6 +66,7 @@ from threetears.evals.analysis.report.charts import (
 )
 from threetears.evals.analysis.report.kit_colours import ink_on
 from threetears.evals.analysis.report.svg import tenth_px
+from threetears.evals.kernel.numbers import spell_dollars
 from threetears.evals.schema.hashing import round_floats
 from threetears.evals.analysis.report.unit_once import interval_beside
 
@@ -163,30 +164,13 @@ def _grouped(value: float, digits: int) -> str:
 
 
 def _usd(value: float) -> str:
-    """The kit's money by its size: whole dollars from $10, cents from ten cents, three significant figures below."""
-    size = abs(value)
-    if size >= 10:
-        text = f"{_rounded(size):,}"
-    elif size == 0:
-        text = "0"
-    elif size >= 0.1:
-        text = _grouped(size, 2)
-    else:
-        text = _fixed(size, 2 - math.floor(math.log10(size)))
-    return ("-" if value < 0 and size != 0 else "") + "$" + text
-
-
-def _usd_at(value: float, digits: int | None) -> str:
-    """The kit's ``usd`` format, at its own rounding or at ``digits`` decimals."""
-    if digits is None:
-        return _usd(value)
-    return ("-" if value < 0 else "") + "$" + _grouped(abs(value), digits)
+    return spell_dollars(value)
 
 
 def _usdk(value: float) -> str:
     if abs(value) >= 1000:
         return "$" + _fixed(value / 1000, 1) + "k"
-    return "$" + f"{_rounded(value):,}"
+    return _usd(value)
 
 
 def _ms(value: float, digits: int | None) -> str:
@@ -203,7 +187,7 @@ _FORMATS: dict[str, Callable[[float, int | None], str]] = {
     "int": lambda value, _digits: f"{_rounded(value):,}",
     "pct": lambda value, digits: _short(value, digits) + "%",
     "pts": lambda value, digits: _short(value, digits) + " pts",
-    "usd": _usd_at,
+    "usd": lambda value, _digits: _usd(value),
     "usdk": lambda value, _digits: _usdk(value),
     "ms": _ms,
     "s": lambda value, digits: _short(value, digits) + " s",
@@ -220,13 +204,13 @@ def _tick_format(spec: str) -> Callable[[float], str]:
 
 
 #: The formats whose digits are decimals of the value drawn, which a tick takes from its axis's step (``K_STEP_FMTS``).
-_STEP_FORMATS = frozenset({"num", "pct", "pts", "usd", "ms", "s", "x"})
+_STEP_FORMATS = frozenset({"num", "pct", "pts", "ms", "s", "x"})
 
 
 def _tick_labels(spec: str, ticks: Sequence[float]) -> Callable[[float], str]:
-    """The labels of the ticks placed (``kTickLabels``), every one at the decimals the axis's step needs (``$0.00``,
-    ``$0.05``, ``$0.10``; ``0.0%``, ``0.5%``, ``1.0%``; ``0%``, ``50%``, ``100%``), so one axis reads at one precision,
-    never at the decimals a value is stated to; a format whose digits mean something else keeps its own."""
+    """The labels of the ticks placed (``kTickLabels``), every one at the decimals the axis's step needs (``0.0%``,
+    ``0.5%``, ``1.0%``; ``0%``, ``50%``, ``100%``), so one axis reads at one precision, never at the decimals a value is
+    stated to; money, and a format whose digits mean something else, keeps its own rule."""
     match = _FORMAT_SPEC.fullmatch(spec)
     if match is None or match[2] not in _STEP_FORMATS:
         return _tick_format(spec)
@@ -303,20 +287,26 @@ def _ticks(a: float, b: float, n: int = 5) -> list[float]:
     return _ticks_raw(a, b, n)
 
 
+def _once(values: Sequence[float], f: Callable[[float], str]) -> list[float]:
+    """Ticks, each label once (``kOnce``): one whose label repeats the label before it names no second position, so it is
+    dropped."""
+    return [value for i, value in enumerate(values) if not i or f(value) != f(values[i - 1])]
+
+
 def _format_ticks(a: float, b: float, n: int, f: Callable[[float], str]) -> list[float]:
     """Nice ticks whose labels are all distinct: the step widens until each label names one position."""
     for k in range(n, 1, -1):
         found = _ticks(a, b, k)
         if len({f(v) for v in found}) == len(found):
             return found
-    return _ticks(a, b, 2)
+    return _once(_ticks(a, b, 2), f)
 
 
 def _thin_ticks(values: Sequence[float], x: _Scale, f: Callable[[float], str]) -> list[float]:
     """Explicit tick values, thinned left to right so no two labels touch at the drawn width."""
     out: list[float] = []
     last = -1e9
-    for value in values:
+    for value in _once(values, f):
         half = len(f(value)) * 3.2
         if x(value) - half < last + 6:
             continue
@@ -1222,7 +1212,7 @@ def _log_ticks(a: float, b: float, f: Callable[[float], str], x: _Scale) -> list
         return found
 
     def fits(found: list[float]) -> bool:
-        return all(
+        return len(_once(found, f)) == len(found) and all(
             not i or x(v) - x(found[i - 1]) >= (len(f(v)) + len(f(found[i - 1]))) * 3.2 + 6 for i, v in enumerate(found)
         )
 
@@ -1499,7 +1489,7 @@ def _scatter(d: _ScatterLike, w: float, gate: bool) -> _Drawn:
     xf, yf = _kit_format(_need(d.x_fmt, "x_fmt")), _kit_format(_need(d.y_fmt, "y_fmt"))
     (x0, x1), (y0, y1) = _need(d.x_domain, "x_domain"), _need(d.y_domain, "y_domain")
     narrow = w < 560
-    y_ticks = d.y_ticks or _format_ticks(y0, y1, 5, yf)
+    y_ticks = _once(d.y_ticks, yf) if d.y_ticks else _format_ticks(y0, y1, 5, yf)
     h = d.height or round(min(380, max(300, w * 0.45)))
     # a y title takes a line of its own above the plot, top left, so no mark is ever drawn over it (kScatter)
     head = drawn_head(d)

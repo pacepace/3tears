@@ -10,7 +10,7 @@ whether the false claims per unit is withheld (``trials_lost``). Under equal los
 by more than one point at two, three and four arms. Under a lopsided loss a withhold is the test's power, which one
 claim floors.
 
-Read by the statistics certificate (``stats_certificate.py``), never by the unit suite: a row of four thousand draws
+Read by the statistics certification (``stats_certificate.py``), never by the unit suite: a row of four thousand draws
 runs for minutes on the pool. ``tests/test_claim_ranking.py`` keeps one fast seeded case of the permutation branch.
 """
 
@@ -52,7 +52,7 @@ def _sparse_clustered(case: int) -> float:
 @dataclass(frozen=True)
 class Row:
     """One row of draws: each arm's loss (a share, or a share by case), the repeats each case runs, how many draws
-    the certificate reads of it, and the cases each draw runs."""
+    the certification reads of it, and the cases each draw runs."""
 
     losses: tuple[float | Callable[[int], float], ...]
     repeats: int
@@ -60,7 +60,7 @@ class Row:
     cases: int = CASES
 
 
-#: The rows the certificate counts, by name: equal loss at two, three and four arms, at 10% over two repeats, at 3%, at
+#: The rows the certification counts, by name: equal loss at two, three and four arms, at 10% over two repeats, at 3%, at
 #: one repeat a case and where a few cases carry most of it; then one arm losing nothing against one losing 30%; then
 #: the rows that lose many cells. :data:`NULL_DRAWS` a null row; a thousand for the power row.
 ROWS: Final[Mapping[str, Row]] = MappingProxyType(

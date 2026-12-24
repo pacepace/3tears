@@ -2,7 +2,7 @@
 # held-out apps, committed before any run of it.
 #
 # `./scripts/onramp-agent.sh --plan packages/evals/onramp/plans/held-out-2.toml --dry-run` quotes it.
-# `ONRAMP_LIVE=1 ./scripts/onramp-agent.sh --plan packages/evals/onramp/plans/held-out-2.toml --cap 9.60` runs it, once
+# `THREETEARS_EVALS_ONRAMP_LIVE=1 ./scripts/onramp-agent.sh --plan packages/evals/onramp/plans/held-out-2.toml --cap 9.60` runs it, once
 # the owner approves the spend. A live run is refused while the plan or anything under packages/evals is uncommitted,
 # while any app below is a placeholder, when the command line says anything the plan does not, or when the run it
 # continues is missing, is not the one named below, or differs from this plan in any term of the comparison (the

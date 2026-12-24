@@ -157,8 +157,8 @@ async def test_no_store_fails_closed() -> None:
 
 
 async def test_ttl_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    """DELIVER_PRESIGN_TTL_SECONDS overrides the presign validity."""
-    monkeypatch.setenv("DELIVER_PRESIGN_TTL_SECONDS", "120")
+    """THREETEARS_DELIVER_PRESIGN_TTL_SECONDS overrides the presign validity."""
+    monkeypatch.setenv("THREETEARS_DELIVER_PRESIGN_TTL_SECONDS", "120")
     store = _FakeStore()
     async with enter_call_scope(_scope(resolver=_FakeResolver(handle=_handle()), store=store)):
         await DeliverObjectTool().execute(object_id=str(_OBJECT))

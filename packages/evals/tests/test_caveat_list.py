@@ -73,10 +73,13 @@ from threetears.evals.analysis.report.call import (
     implied_caveats,
     report_caveats,
 )
+from threetears.evals.analysis.depth import precision
+from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report_input import (
     CaveatEntry,
     Gate,
     LateCriterion,
+    Precision,
     Remedy,
     RemedyStep,
     ReportInput,
@@ -575,7 +578,8 @@ def test_every_call_a_step_makes_is_one_its_catalogue_action_accepts(remedied: R
             if rule.new_campaign:
                 assert actions[0] == "campaign_create" and join.after["campaign_id"] == "created_campaign"
                 assert "floors" in step.needs, "a floor a late criterion names is declared in the new campaign"
-                assert {"this_report_stays_flagged", "control_may_read_late"} <= set(step.limits)
+                assert "campaign_arms" in step.needs, "its control and candidates are declared before their runs"
+                assert "this_report_stays_flagged" in step.limits
             else:
                 assert "campaign_id" in join.needs, "the report holds its campaign by name"
             if rule.replaces:
@@ -887,14 +891,14 @@ def test_a_confirmation_creates_its_campaign_before_any_result_then_launches_its
         "name",
         "behavior",
         "question",
+        "campaign_arms",
         "aspects",
         "floors",
     ]
-    assert planned.limits == ["this_report_stays_flagged", "control_may_read_late", "axis_may_not_generate"], (
-        "the caveat is read off this report's results, which nothing lifts; the control is named from a run that "
-        "exists only once the launch starts; and the reading holds no template's axes"
+    assert planned.limits == ["this_report_stays_flagged", "axis_may_not_generate"], (
+        "the caveat is read off this report's results, which nothing lifts, and the reading holds no template's axes"
     )
-    launch, join, control = planned.then
+    launch, join = planned.then
     assert (launch.action, launch.calls) == (
         "run_launch",
         [
@@ -910,10 +914,6 @@ def test_a_confirmation_creates_its_campaign_before_any_result_then_launches_its
     assert (join.action, join.after) == (
         "campaign_runs_add",
         {"campaign_id": "created_campaign", "run_ids": "launched_runs"},
-    )
-    assert (control.action, control.after) == (
-        "campaign_update",
-        {"campaign_id": "created_campaign", "control_from_run_id": "launched_control_run"},
     )
     assert planned.spends and planned.priced_by == "launch_estimate"
     sweep = _CATALOGUE["sweep_launch"].params.model_fields
@@ -1056,16 +1056,24 @@ def _standardized(rng: Draws, count: int, mean: float, spread: float) -> list[fl
     return [mean + spread * (value - centre) / scale for value in drawn]
 
 
-def _gate_input(values: list[float]) -> ReportInput:
-    """r1 with the gated arm's figure on the gate read from ``values`` by the pipeline's own mean interval (its
-    clustered standard error and :func:`~threetears.evals.analysis.stats.mean_interval`, at the table's 95%), and the
-    other survivor's figure cleared, so the borderline caveat is that arm's alone."""
+def _gate_input(values: list[float], *, scored: bool = False) -> ReportInput:
+    """r1 with the gated arm's figure on the gate read from ``values`` by the pipeline's own interval at the table's
+    95%, and the other survivor's figure cleared, so the borderline caveat is that arm's alone. The gate reads a pass
+    rate, each value 0 or 100, whose interval is :func:`~threetears.evals.analysis.stats.proportion_interval`'s; with
+    ``scored``, a score's mean on the same scale, read from its clustered standard error by
+    :func:`~threetears.evals.analysis.stats.mean_interval`."""
     held = _stored_inputs()["stored:report_inputs/r1/input.json"]
     count = len(values)
     mean = sum(values) / count
     sem = stats.clustered_standard_error(values, list(range(count)))
     assert sem is not None
-    interval = stats.mean_interval(mean, sem, count)
+    if scored:
+        interval = stats.mean_interval(mean, sem, count)
+        judged = held.judged["resolves"].model_copy(update={"scale": "ordinal"})
+        held = held.model_copy(update={"judged": {**held.judged, "resolves": judged}})
+    else:
+        share = stats.proportion_interval([value == 100.0 for value in values], range(count))
+        interval = None if share is None else (100 * share[0], 100 * share[1])
     assert interval is not None
     figure = {"mean": mean, "ci": interval, "half_width": None, "sem": sem, "n": count, "n_cases": count}
     tasks = []
@@ -1079,26 +1087,17 @@ def _gate_input(values: list[float]) -> ReportInput:
     return held.model_copy(update={"tasks": tasks, "caveat_list": None})
 
 
-def _gate_lifted(values: list[float]) -> bool:
+def _gate_lifted(values: list[float], *, scored: bool = False) -> bool:
     """Whether a design reading ``values`` lifts the borderline caveat by the code that raises it, on its passing side:
     the gate's status there is ``pass``, and the list's implied raiser raises no borderline on it."""
-    held = _gate_input(values)
+    held = _gate_input(values, scored=scored)
     raised = {entry.id for entry in implied(held)}
     (read,) = criteria.criterion_reads(held, _GATED, criterion=_GATE)
     return read.status == "pass" and f"borderline:{_GATE}" not in raised
 
 
-def test_a_borderline_gate_s_planned_cases_lift_it_four_times_in_five_at_today_s_estimate() -> None:
-    """Seeded simulation through the real path, 2,000 designs. Today: 180 cases with a mean of 93 and a per-case spread
-    of 25 against a gate at 90, its 95% interval reaching below the line: borderline. Drawing the planned new cases
-    from today's estimate, pooling them with today's and reading the figure with the pipeline's own mean interval, the
-    list raises no borderline and the gate passes in 84.7% of designs (held: at least 77.5%); a fresh design of the
-    whole planned size lifts it in 80.5% (held within 2.5 points of 80%). Sized one-sided as before (z = 1.645 +
-    0.842, 256 cases to add, not 373), the fresh design lifted it in 69.1% and the pooled one in 77.4%, which both
-    bounds refuse."""
-    rng = SeededDraws(_SEED)
-    today = _standardized(rng, 180, 93.0, 25.0)
-    held = _gate_input(today)
+def _planned_for(held: ReportInput) -> int:
+    """The new cases a borderline gate's step plans, launched by its one call."""
     caveat = next(entry for entry in implied(held) if entry.id == f"borderline:{_GATE}")
     assert caveat.arms == [_GATED]
     plan = plan_of(held, caveat)
@@ -1110,10 +1109,52 @@ def test_a_borderline_gate_s_planned_cases_lift_it_four_times_in_five_at_today_s
         [{"n_variations": plan.cases}],
         True,
     )
+    return plan.cases
+
+
+def test_a_borderline_pass_rate_gate_s_planned_cases_lift_it_four_times_in_five_at_today_s_estimate() -> None:
+    """Seeded simulation through the real path, 2,000 designs. Today: 167 of 180 cases passed (92.8%) against a gate at
+    90, the rate's own interval reaching below the line: borderline. Drawing pass or fail for the planned new cases at
+    today's rate, pooling them with today's and reading the rate as the pipeline does, the gate passes and the list
+    raises no borderline in 85% of designs, and in 83% of fresh ones of the whole size (held: four in five less 2.5
+    points, and no more than five over, since a count of passes moves in whole cases). The plan is the size the
+    report's own key states, 886, less the cases held. Sized on the spread of today's own rate, 706 in all, a fresh
+    design lifted it in 69%."""
+    rng = SeededDraws(_SEED)
+    today = [100.0] * 167 + [0.0] * 13
+    held = _gate_input(today)
+    planned = _planned_for(held)
+    stated = resolve(f"settle.criteria.{_GATE}.{_GATED}.task.{_GATE_TASK}.cases_needed_two_sided_80", held).value
+    assert planned + len(today) == stated, "the step, the key and the settle table state one size"
+
+    def drawn(count: int) -> list[float]:
+        return [100.0 if rng.random() < 167 / 180 else 0.0 for _ in range(count)]
 
     designs = 2000
-    pooled = sum(_gate_lifted(today + [rng.gauss(93.0, 25.0) for _ in range(plan.cases)]) for _ in range(designs))
-    fresh = sum(_gate_lifted([rng.gauss(93.0, 25.0) for _ in range(180 + plan.cases)]) for _ in range(designs))
+    pooled = sum(_gate_lifted(today + drawn(planned)) for _ in range(designs))
+    fresh = sum(_gate_lifted(drawn(180 + planned)) for _ in range(designs))
+    assert pooled / designs >= 0.80 - _TOLERANCE, pooled / designs
+    assert 0.80 - _TOLERANCE <= fresh / designs <= 0.85, fresh / designs
+
+
+def test_a_borderline_score_gate_s_planned_cases_lift_it_four_times_in_five_at_today_s_estimate() -> None:
+    """Seeded simulation through the real path, 2,000 designs. Today: 180 cases with a mean of 93 and a per-case spread
+    of 25 against a gate at 90, its 95% interval reaching below the line: borderline. Drawing the planned new cases
+    from today's estimate, pooling them with today's and reading the figure with the pipeline's own mean interval, the
+    list raises no borderline and the gate passes in 84.7% of designs (held: at least 77.5%); a fresh design of the
+    whole planned size lifts it in 80.5% (held within 2.5 points of 80%). Sized one-sided as before (z = 1.645 +
+    0.842, 256 cases to add, not 373), the fresh design lifted it in 69.1% and the pooled one in 77.4%, which both
+    bounds refuse."""
+    rng = SeededDraws(_SEED)
+    today = _standardized(rng, 180, 93.0, 25.0)
+    planned = _planned_for(_gate_input(today, scored=True))
+
+    def lifted(values: list[float]) -> bool:
+        return _gate_lifted(values, scored=True)
+
+    designs = 2000
+    pooled = sum(lifted(today + [rng.gauss(93.0, 25.0) for _ in range(planned)]) for _ in range(designs))
+    fresh = sum(lifted([rng.gauss(93.0, 25.0) for _ in range(180 + planned)]) for _ in range(designs))
     assert pooled / designs >= 0.80 - _TOLERANCE, pooled / designs
     assert abs(fresh / designs - 0.80) <= _TOLERANCE, fresh / designs
 
@@ -1138,6 +1179,9 @@ def _paired_input(pairs: list[tuple[int, int]]) -> ReportInput:
     assert bounded is not None
     interval = (bounded[0] * 100, bounded[1] * 100)
     change = (sum(candidate) - sum(control)) / len(pairs) * 100
+    # What limits the interval, as the pipeline states it: one case's spread of the change is what a rerun is sized by.
+    limits = precision((control, candidate), None, keys=("control", "candidate"), interval=bounded, paired=True)
+    assert limits is not None and limits.case_spread is not None
     update = {
         "change": change,
         "within_interval": interval,
@@ -1145,6 +1189,7 @@ def _paired_input(pairs: list[tuple[int, int]]) -> ReportInput:
         "gain_confidence": stats.INTERVAL_LEVEL,
         "margin": _MARGIN,
         "cases": [len(pairs), len(pairs)],
+        "precision": Precision(half_width=limits.half_width, case_spread=limits.case_spread),
     }
     aspects = [
         aspect.model_copy(
@@ -1167,18 +1212,14 @@ def test_an_unsettled_reading_s_planned_cases_lift_it_at_least_four_times_in_fiv
     10-point margin, its nominal (bounded) interval reaching past the margin's line: unsettled. Drawing the planned new
     cases from today's estimate, pooling them with today's and reading the interval with the pipeline's own bounded
     function, :func:`~threetears.evals.analysis.answer.unsettled_arms` (what raises the caveat) no longer raises it in
-    94.4% of designs, and a fresh design of the whole planned size in 89.9% (each held at least 77.5%). The size reads
-    its spread off today's bounded interval, which is wider than its cases' own spread at a small count, so it lifts
-    more often than four in five: a size, never a shortfall. The excess is bounded by the method: a spread read ``k``
-    times too wide asks for about ``k**2`` times the cases, which a closing interval as many times wider clears in
-    about ``Phi(z * k)`` of designs (``z`` the quantile of four in five). Today's interval is ``k = 1.40`` times the
-    normal one at the cases' own spread, so the fresh rate is held at most ``Phi(0.84 * 1.40) = 88.1%`` plus 2.5 points,
-    an approximate ceiling: the bounded interval's width is not exactly ``k`` times the normal one at the larger count,
-    and the part that shrinks with the count puts the true rate a little above ``Phi(z * k)``, which the 2.5 points
-    cover. A size a third too large passes, a doubled one (about 99%) does not. (The one-sided size this replaced reached
-    80.6% and 82.0% here; the borderline simulation above, on a t interval, is the one that refuses it.) The plan is
-    read from the nominal interval at its own level, never the gain interval at a corrected one, so a corrected gain
-    level changes nothing; the step names the control, whose new cases pair with the candidates'."""
+    at least four designs of five, pooled or as a fresh design of the whole planned size (each held at least 77.5%).
+    The size is the cases the bounded test itself needs, read from the spread of one case's change the reading states
+    (:func:`~threetears.evals.analysis.separation.bounded_cases_to_separate`), so it is a size and no more than one:
+    the fresh rate is held under 88%. The size this replaced read its spread off today's bounded interval as if that
+    were a standard error, which is 1.40 times too wide here and asked for about twice the cases (a fresh design then
+    lifted 89.9%); at 20 cases the same reading asked for 219 where about 100 do. The plan is read at the nominal
+    interval's level, never the gain interval's corrected one, so a corrected gain level changes nothing; the step
+    names the control, whose new cases pair with the candidates'."""
     today = [pair for pair, weight in _PAIRS for _ in range(weight)]
     held = _paired_input(today)
     caveat = next(entry for entry in raise_caveats(held) if entry.id == f"unsettled:{_UNSETTLED}")
@@ -1216,17 +1257,22 @@ def test_an_unsettled_reading_s_planned_cases_lift_it_at_least_four_times_in_fiv
     fresh = sum(lifted(_draw_pairs(rng, len(today) + plan.cases)) for _ in range(designs))
     assert pooled / designs >= 0.80 - _TOLERANCE, pooled / designs
     assert fresh / designs >= 0.80 - _TOLERANCE, fresh / designs
-    # The method's upper bound: today's interval against a normal one at the truth's own per-case spread.
+    assert fresh / designs <= 0.88, fresh / designs
+    # What the size no longer reads: today's interval as a standard error, 1.40 times the cases' own spread here.
     weights = sum(weight for _pair, weight in _PAIRS)
     drift = sum((second - first) * weight for (first, second), weight in _PAIRS) / weights
     spread = math.sqrt(sum(((second - first) - drift) ** 2 * weight for (first, second), weight in _PAIRS) / weights)
     reading = next(reading for aspect in held.aspects if aspect.id == _UNSETTLED for reading in aspect.readings)
-    assert reading.within_interval is not None
+    assert reading.within_interval is not None and reading.precision is not None
+    assert reading.precision.case_spread == pytest.approx(100 * spread, rel=0.01)
     width = (reading.within_interval[1] - reading.within_interval[0]) / 2 / 100
     normal = statistics.NormalDist()
     wide = width / (normal.inv_cdf(0.5 + stats.INTERVAL_LEVEL / 2) * spread / math.sqrt(len(today)))
     assert 1.3 < wide < 1.5, wide
-    assert fresh / designs <= normal.cdf(normal.inv_cdf(0.80) * wide) + _TOLERANCE, fresh / designs
+    as_a_standard_error = (normal.inv_cdf(0.5 + stats.INTERVAL_LEVEL / 2) + normal.inv_cdf(0.80)) ** 2 * (
+        wide * 100 * spread / (drift * 100 + _MARGIN)
+    ) ** 2
+    assert len(today) + plan.cases < 0.8 * as_a_standard_error, (plan.cases, as_a_standard_error)
 
 
 def test_a_gate_cleared_on_a_point_estimate_is_sized_to_the_floor_or_says_no_case_gives_it_an_interval() -> None:

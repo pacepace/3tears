@@ -25,12 +25,10 @@ score           a judged score                                               ``n
 (other)         the number, its unit beside it                               ``num``
 ==============  ===========================================================  ==================
 
-**Money has one form within a chart, chosen from every amount it draws** (#993): its notes and its ticks alike, thousands
-grouped, in the set's :func:`~threetears.evals.kernel.numbers.money_form` (each amount to two significant figures,
-cents at least), the kit drawing its ticks to the decimals of the set's finest amount (``usd:<decimals>``). Where some amount is under a cent, the chart draws every amount a thousand times over, per 1,000
-more of what it counts (``counted``), as money per reply is drawn per 1,000 replies, so its ticks and notes read in
-dollars alike. A quantity made without its drawn values (a change read alone) spells each amount as the package
-spells money (:func:`~threetears.evals.kernel.numbers.spell_dollars`), by the kit's ``usd``.
+**Money reads by its one rule** (:func:`~threetears.evals.kernel.numbers.spell_dollars`) in a chart's notes and on its
+ticks alike: cents under $100, whole dollars from it. Where cents would say too little of an amount or of a
+change beside it (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`), the chart draws every amount a thousand times over, per 1,000 more of what it counts (``counted``), as money per reply is drawn per
+1,000 replies, so its ticks and notes read in dollars alike.
 Money per reply is its own quantity (``per`` ``reply``): drawn per 1,000 replies, which another cost's thousand may not
 count, so it never shares an axis with one.
 
@@ -63,11 +61,9 @@ from typing import TYPE_CHECKING
 
 from threetears.evals.kernel.numbers import (
     POINT_PLACES,
-    MoneyForm,
     format_number,
     group_thousands,
     spell_at,
-    spell_dollars,
 )
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS, signed_with_unit, with_unit
@@ -175,19 +171,15 @@ def _slot_shape(slot: int) -> ChartShape:
     return _CONTROL_SHAPE if slot == _CONTROL_SLOT else _SHAPES[slot % len(_SHAPES)]
 
 
-def cost_axis_format(top: float, *, money: bool) -> str:
-    """The kit format of a cost axis running from zero to ``top``: as many decimals as a tick a fifth of the way up
-    needs to print a digit of its own, so no two ticks read alike and none reads as zero; money keeps at least the
-    cents and drops them from $100.
+def cost_axis_format(top: float) -> str:
+    """The kit format of the axis of a cost in no money unit, running from zero to ``top``: as many decimals as a tick a
+    fifth of the way up needs to print a digit of its own, so no two ticks read alike and none reads as zero. Money's
+    axis is the kit's ``usd``.
 
     :param top: The axis's top, in the cost's unit, above zero.
-    :param money: Whether the cost is money (``usd``) rather than a plain number (``num``).
-    :return: The format, e.g. ``usd:2`` for an axis to $0.48, ``usd:4`` for one to $0.0048.
+    :return: The format, e.g. ``num:2`` for an axis to 0.48.
     """
-    digits = max(0, math.ceil(-math.log10(top / 5)))
-    if money:
-        digits = 0 if top >= 100 else max(2, digits)
-    return f"{'usd' if money else 'num'}:{min(digits, 9)}"
+    return f"num:{min(max(0, math.ceil(-math.log10(top / 5))), _MOST_KIT_DECIMALS)}"
 
 
 @dataclass(frozen=True)
@@ -310,9 +302,6 @@ class Quantity:
     :ivar rate: Whether the values are a rate in percent (or a change in one), whose axis never runs past 0 to 100.
     :ivar per: What money's thousand counts where it is not the measure's own (``reply``: money per reply, drawn per
         1,000 replies); empty otherwise.
-    :ivar money: The one form money is spelled in on the chart, chosen from its drawn values (this module's money);
-        None where the quantity was made without them, or is no money. Never per 1,000: a set under a cent is drawn
-        at a thousand times its factor instead.
     :ivar counted: How many of what money counts each drawn amount is per (``1000`` for money per reply drawn per
         1,000 replies, ``1000000`` for a price per 1,000 drawn per 1,000,000), so its words name the count it is drawn
         at; ``0`` for money that counts nothing (a run's total, a month's price) and for any other quantity.
@@ -327,7 +316,6 @@ class Quantity:
     change: bool = False
     rate: bool = False
     per: str = ""
-    money: MoneyForm | None = field(default=None, compare=False)
     counted: int = field(default=0, compare=False)
     own: int = field(default=0, compare=False)
 
@@ -340,16 +328,13 @@ class Quantity:
         :param noun: What the money counts, as a plural noun.
         :return: The label.
         """
-        if self.unit != MONEY or self.money is None:
+        if self.unit != MONEY:
             return label
-        return MoneyRuler(form=self.money, scale=self.factor, counted=self.counted).label(label, noun, self.own)
+        return MoneyRuler(scale=self.factor, counted=self.counted).label(label, noun, self.own)
 
 
 #: The money units a cost is stated in, per reply and per a number of replies, and dollars as they are (a run's total).
 _PER_REPLY, _PER_THOUSAND, _PER_MILLION, _DOLLARS = "usd", "usd_per_1k", "usd_per_1m", "dollars"
-
-#: The magnitude from which money drops its cents on a chart: every amount drawn at it or above.
-_WHOLE_DOLLARS_FROM = 10.0
 
 #: How many of what it counts each money unit's figure is per; a run's total and a month's price count nothing.
 _UNIT_COUNTS = {_PER_REPLY: 1, _PER_THOUSAND: 1000, _PER_MILLION: 1_000_000, _DOLLARS: 0}
@@ -359,59 +344,44 @@ _UNIT_COUNTS = {_PER_REPLY: 1, _PER_THOUSAND: 1000, _PER_MILLION: 1_000_000, _DO
 _MONEY_UNITS = frozenset({_PER_REPLY, _PER_THOUSAND, _PER_MILLION, _DOLLARS})
 _REPLY = "reply"
 
-#: Money's format: each amount by its size (this module's money).
+#: Money's format: every amount by its one rule (this module's money).
 _MONEY_FORMAT = "usd"
 
 
-#: The most decimals the kit's format names (``usd:<digit>``).
+#: The most decimals the kit's format names (``num:<digit>``).
 _MOST_KIT_DECIMALS = 9
 
 
-def _money_fmt(sign: str, form: MoneyForm | None) -> str:
-    """The kit's format for a chart's money: to the form's decimals (``usd:2``), so its ticks read as its notes; by the
-    kit's sizes (``usd``) where the chart's money has no form."""
-    if form is None:
-        return f"{sign}{_MONEY_FORMAT}"
-    return f"{sign}{_MONEY_FORMAT}:{min(form.decimals, _MOST_KIT_DECIMALS)}"
-
-
-def _money_text(value: float, drawn: Quantity) -> str:
-    """An amount as the chart's money spelling writes it (this module's money): in the chart's one form where the
-    quantity holds one; else as the kit's ``usd`` draws it: whole dollars, grouped, from :data:`_WHOLE_DOLLARS_FROM`;
-    under it the package's money spelling (:func:`~threetears.evals.kernel.numbers.spell_dollars`)."""
-    if drawn.money is not None:
-        return drawn.money.spell(value, signed=drawn.change)
-    size = abs(value)
-    if size >= _WHOLE_DOLLARS_FROM:
-        text = f"${group_thousands(format_number(float(round(size))))}"
-    else:
-        text = spell_dollars(size)
-    sign = "-" if value < 0 and size else "+" if drawn.change and value > 0 else ""
-    return f"{sign}{text}"
-
-
 #: The kit's formats whose digits a measure's decimals name (``pct:0``, ``+num:1``, ``ms:0``): every one a chart draws
-#: a measured figure in but money's, whose digits are its one form's (this module's money).
+#: a measured figure in but money's, whose digits are its one rule's (this module's money).
 _PLACED_FORMATS = frozenset({"num", "pct", "pts", "ms", "s"})
 
 
-def quantity(unit: str, values: Sequence[float] = (), *, change: bool = False, places: int | None = None) -> Quantity:
+def quantity(
+    unit: str,
+    values: Sequence[float] = (),
+    *,
+    change: bool = False,
+    places: int | None = None,
+    beside: Sequence[float] = (),
+) -> Quantity:
     """How a quantity in ``unit`` is drawn (this module's table).
 
     :param unit: The figure's unit, as the page reads it: ``share``, ``percent`` (or ``pct``), ``points``, ``usd``,
         ``usd_per_1k``, ``usd_per_1m``, ``ms``, ``s``, ``score``, empty for a bare number, or any other unit, written
         beside the number.
-    :param values: The drawn values, in display units (after the factor ``quantity(unit).factor`` gives): money's one
-        form on the chart is chosen from them (this module's money), and where one is under a cent the quantity draws
-        every amount a thousand times over (its factor and ``counted`` say so) in dollars and cents, its ticks and its
-        notes alike, never with the per-1,000 mark beside its count; a set of totals under a cent, which counts
-        nothing, reads in plain dollars to two significant figures. No other format reads them.
+    :param values: The drawn values, in display units (after the factor ``quantity(unit).factor`` gives): where cents
+        say too little of money the quantity draws every one a thousand times over (its factor and ``counted``
+        say so), its ticks and its notes alike; a total, which counts nothing, is never scaled. No other format reads
+        them.
     :param change: Whether the values are changes (an arm less the control), read signed.
     :param places: The decimals its measure reads at on the page, which its format names, so a value the kit writes
         with no text beside it (a host's re-render) reads as the page prints it; None for the unit's own format.
+    :param beside: The changes and range ends printed beside money's values, in the values' own units; no other unit
+        reads them.
     :return: The quantity.
     """
-    drawn = _unplaced(unit, values, change=change)
+    drawn = _unplaced(unit, values, change=change, beside=beside)
     return drawn if places is None else _at_places(drawn, places)
 
 
@@ -425,7 +395,7 @@ def _at_places(drawn: Quantity, places: int) -> Quantity:
     return replace(drawn, fmt=f"{sign}{name}:{places}")
 
 
-def _unplaced(unit: str, values: Sequence[float], *, change: bool) -> Quantity:
+def _unplaced(unit: str, values: Sequence[float], *, change: bool, beside: Sequence[float] = ()) -> Quantity:
     """:func:`quantity`'s quantity at its unit's own format."""
     sign = "+" if change else ""
     if unit in ("share", "percent", "pct"):
@@ -439,14 +409,14 @@ def _unplaced(unit: str, values: Sequence[float], *, change: bool) -> Quantity:
         base = 1000 if unit == _PER_REPLY else 1
         drawn = Quantity(
             float(base),
-            _money_fmt(sign, None),
+            f"{sign}{_MONEY_FORMAT}",
             MONEY,
             change=change,
             per=_REPLY if unit == _PER_REPLY else "",
             counted=_UNIT_COUNTS[unit] * base,
             own=_UNIT_COUNTS[unit],
         )
-        return _in_one_form(drawn, values) if values else drawn
+        return _on_its_ruler(drawn, values, beside) if values else drawn
     if unit == "ms":
         return Quantity(1.0, f"{sign}ms", "ms", change=change)
     if unit == "s":
@@ -456,76 +426,74 @@ def _unplaced(unit: str, values: Sequence[float], *, change: bool) -> Quantity:
     return Quantity(1.0, f"{sign}num", unit, change=change)
 
 
-def _in_one_form(drawn: Quantity, values: Iterable[float]) -> Quantity:
-    """A money quantity stated by the one owner of money's scale (:func:`~threetears.evals.analysis.report.cost_unit.
-    money_ruler`) over the amounts it draws: their one form for its notes and its ticks alike, and, where one is under a
-    cent, every amount drawn a thousand times over, per a thousand times more of what it counts (its ``factor`` and
-    ``counted``), so ticks and notes read in dollars. A total (``counted`` 0) is never scaled: a set of totals under a
-    cent reads in plain dollars to two significant figures, on its ticks as in its notes and its values table. Any
-    other quantity is returned as it is.
+def _on_its_ruler(drawn: Quantity, values: Iterable[float], beside: Iterable[float]) -> Quantity:
+    """A money quantity scaled by the one owner of money's scale (:func:`~threetears.evals.analysis.report.cost_unit.
+    money_ruler`) over the amounts it draws: where cents say too little of them, every amount drawn a thousand times over, per a
+    thousand times more of what it counts (its ``factor`` and ``counted``), so ticks and notes read in dollars. A total
+    (``counted`` 0) is never scaled.
 
     :param drawn: The quantity, as :func:`quantity` makes it without values.
     :param values: Every amount it draws, at its factor.
-    :return: The quantity in one form; what was drawn at ``drawn.factor`` is drawn at the returned one.
+    :param beside: Every change and range end printed beside them, at its factor.
+    :return: The quantity on its ruler; what was drawn at ``drawn.factor`` is drawn at the returned one.
     """
-    if drawn.unit != MONEY:
-        return drawn
     ruler = money_ruler(
-        (value / drawn.factor for value in values if math.isfinite(value)), per=drawn.own, start=drawn.counted
+        (value / drawn.factor for value in values),
+        per=drawn.own,
+        start=drawn.counted,
+        beside=(value / drawn.factor for value in beside),
     )
-    return replace(
-        drawn,
-        factor=ruler.scale,
-        fmt=_money_fmt("+" if drawn.change else "", ruler.form),
-        money=ruler.form,
-        counted=ruler.counted,
-    )
+    return replace(drawn, factor=ruler.scale, counted=ruler.counted)
 
 
-def in_change_form(amounts: Quantity, changes: Iterable[float], widths: Iterable[float] = ()) -> Quantity:
-    """How changes between some money amounts are drawn: on the amounts' own ruler (``amounts``, from
-    :func:`quantity` over the amounts compared), so a change chart scales as its source set does and never because
-    an interval end sits near zero, in the changes' form (their own precision, capped by their widest interval:
-    :meth:`~threetears.evals.kernel.numbers.MoneyForm.for_changes`). Any other quantity is the change quantity of its
-    unit, as it is.
+def in_change_form(amounts: Quantity) -> Quantity:
+    """How changes between some amounts are drawn: on the amounts' own ruler, signed, so a change chart scales as its
+    source set does and never because an interval's end sits near zero.
 
-    :param amounts: The quantity the compared amounts are drawn as, in one form.
-    :param changes: Every change drawn, at the amounts' factor.
-    :param widths: The widths of their intervals, at the amounts' factor.
-    :return: The changes' quantity, signed.
+    :param amounts: The quantity the compared amounts are drawn as.
+    :return: The changes' quantity.
     """
-    if amounts.unit != MONEY or amounts.money is None:
-        return replace(amounts, change=True, fmt=amounts.fmt if amounts.fmt.startswith("+") else f"+{amounts.fmt}")
-    form = amounts.money.for_changes(changes, widths)
-    return replace(amounts, change=True, fmt=_money_fmt("+", form), money=form)
+    return replace(amounts, change=True, fmt=amounts.fmt if amounts.fmt.startswith("+") else f"+{amounts.fmt}")
 
 
-def quantity_of(unit: str, figures: Iterable[float], *, change: bool = False, places: int | None = None) -> Quantity:
+def quantity_of(
+    unit: str,
+    figures: Iterable[float],
+    *,
+    change: bool = False,
+    places: int | None = None,
+    beside: Iterable[float] = (),
+) -> Quantity:
     """How a quantity in ``unit`` is drawn, from the figures it draws as the input states them (before any factor):
-    :func:`quantity` over them at the unit's own factor, so its money is spelled in the one form of the whole set
-    (this module's money), drawn a thousand times over where some amount is under a cent.
+    :func:`quantity` over them at the unit's own factor, so its money is drawn a thousand times over where cents say
+    too little of it (this module's money).
 
     :param unit: The figures' unit, as :func:`quantity` reads it.
     :param figures: Every figure the chart or table column draws in it, in the input's units.
     :param change: Whether the figures are changes, read signed.
     :param places: The decimals its measure reads at, as :func:`quantity` takes them.
+    :param beside: The changes and range ends printed beside money's figures, in the figures' units.
     :return: The quantity; draw each figure at its ``factor``.
     """
     factor = quantity(unit, change=change).factor
-    return quantity(unit, [figure * factor for figure in figures], change=change, places=places)
+    return quantity(
+        unit,
+        [figure * factor for figure in figures],
+        change=change,
+        places=places,
+        beside=[figure * factor for figure in beside],
+    )
 
 
 def figure_text(value: float, drawn: Quantity) -> str:
     """A drawn value as a chart's note writes it: by the package's number rule, in its unit, signed where the
-    quantity is a change (never "+0" for a change that rounds there: the rule keeps its digits); money in the chart's
-    one money spelling, as its ticks read it (this module's money).
+    quantity is a change (never "+0" for a change that rounds there: the rule keeps its digits); money by its one rule, as
+    its ticks read (this module's money).
 
     :param value: The value, in display units.
     :param drawn: Its quantity.
     :return: The text.
     """
-    if drawn.unit == MONEY:
-        return _money_text(value, drawn)
     if drawn.unit == POINTS:
         # A change in points that names no measure (a host's figure, or one no page's forms decide) reads at a
         # point's tenth, a whole one and a zero too (``-3.0 pts``, ``0.0 pts``): a measure's own figures read at the

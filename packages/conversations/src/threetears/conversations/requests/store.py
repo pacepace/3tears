@@ -8,6 +8,18 @@ made against a version that is no longer current raises
 what makes an answer settle a request once, a claim go to one sender, and a held
 call run at most once, with any number of workers.
 
+**joining a caller's transaction.** the writes the broker makes for :meth:`RequestBroker.record` and
+:meth:`RequestBroker.answer`, and the reads those decide on, take a keyword ``conn``: the connection of a
+transaction the caller opened with :class:`~threetears.core.collections.CallerTransaction`, so the request
+commits or rolls back with the caller's own rows. the broker passes ``conn`` only when its caller gave it a
+transaction (``within``); without one the call is made exactly as before, with no ``conn``, so a store
+written before the parameter existed keeps working for every caller that does not ask for one. a store that
+cannot join a transaction refuses a ``conn`` rather than ignoring it.
+
+**one pending request per key.** a write that would leave a request with a ``dedupe_key`` pending and unclosed while
+another request with the same key is pending and unclosed in the tenant is refused with :class:`DuplicatePendingError`:
+recording one, and reopening a settled or closed one, alike. a closed request stays pending but holds no key.
+
 two stores implement it:
 
 - :class:`MemoryRequestStore` here, the in-memory tier: one process, no database.
@@ -22,7 +34,7 @@ import asyncio
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
 from threetears.conversations.requests.model import (
@@ -36,6 +48,7 @@ from threetears.conversations.requests.model import (
 from threetears.core.frozen_state import frozen, with_entry
 
 __all__ = [
+    "DuplicatePendingError",
     "MemoryRequestStore",
     "RequestStore",
     "StaleRequestError",
@@ -50,24 +63,73 @@ class StaleRequestError(Exception):
     """
 
 
-class RequestStore(Protocol):
-    """the operations the broker needs, each one atomic on its own row."""
+class DuplicatePendingError(StaleRequestError):
+    """a new request's ``dedupe_key`` is held by a request still pending in the tenant.
 
-    async def insert(self, request: ConversationRequest, deliveries: Sequence[Delivery]) -> None:
+    :param what: the message
+    :ptype what: str
+    :param existing_request_id: the pending request holding the key, or ``None`` when it settled before it could be
+        read back
+    :ptype existing_request_id: UUID | None
+    """
+
+    def __init__(self, what: str, *, existing_request_id: UUID | None) -> None:
         """
-        store a new request and its delivery rows.
+        keep the pending request's id.
+
+        :param what: the message
+        :ptype what: str
+        :param existing_request_id: the pending request holding the key, or ``None``
+        :ptype existing_request_id: UUID | None
+        """
+        self.existing_request_id = existing_request_id
+        super().__init__(what)
+
+
+def duplicate_pending(dedupe_key: str, holder: UUID | None) -> DuplicatePendingError:
+    """
+    the refusal of a write that would leave a second request pending under ``dedupe_key``.
+
+    :param dedupe_key: the key
+    :ptype dedupe_key: str
+    :param holder: the pending request holding it, or ``None`` when it settled before it could be read back
+    :ptype holder: UUID | None
+    :return: the error, naming the holder when there is one
+    :rtype: DuplicatePendingError
+    """
+    held = (
+        f"pending request {holder}"
+        if holder is not None
+        else "a pending request that settled before it could be read back"
+    )
+    return DuplicatePendingError(f"dedupe key {dedupe_key!r} is held by {held}", existing_request_id=holder)
+
+
+class RequestStore(Protocol):
+    """the operations the broker needs, each one atomic on its own row.
+
+    ``conn`` (on the writes and reads :meth:`RequestBroker.record` and :meth:`RequestBroker.answer` make) is the
+    connection of a caller's ``CallerTransaction``; the broker passes it only when its caller asked to join one.
+    """
+
+    async def insert(self, request: ConversationRequest, deliveries: Sequence[Delivery], *, conn: Any = None) -> None:
+        """
+        store a new request and its delivery rows, all of them or none.
 
         :param request: the request
         :ptype request: ConversationRequest
         :param deliveries: one row per recipient
         :ptype deliveries: Sequence[Delivery]
+        :param conn: the caller's transaction's connection, or ``None`` for the store's own
+        :ptype conn: Any
         :return: nothing
         :rtype: None
+        :raises DuplicatePendingError: when its ``dedupe_key`` is held by a pending request
         :raises StaleRequestError: when a request with the same key exists
         """
         ...
 
-    async def get(self, customer_id: UUID, request_id: UUID) -> ConversationRequest | None:
+    async def get(self, customer_id: UUID, request_id: UUID, *, conn: Any = None) -> ConversationRequest | None:
         """
         read one request.
 
@@ -75,12 +137,16 @@ class RequestStore(Protocol):
         :ptype customer_id: UUID
         :param request_id: the request
         :ptype request_id: UUID
+        :param conn: the caller's transaction's connection, read as it sees the row, or ``None``
+        :ptype conn: Any
         :return: the request, or ``None``
         :rtype: ConversationRequest | None
         """
         ...
 
-    async def replace(self, request: ConversationRequest, *, expected: datetime) -> ConversationRequest:
+    async def replace(
+        self, request: ConversationRequest, *, expected: datetime, conn: Any = None
+    ) -> ConversationRequest:
         """
         write a changed request if its stored version is still ``expected``.
 
@@ -88,24 +154,32 @@ class RequestStore(Protocol):
         :ptype request: ConversationRequest
         :param expected: the version it was read at
         :ptype expected: datetime
+        :param conn: the caller's transaction's connection, or ``None`` for the store's own
+        :ptype conn: Any
         :return: the request as stored, with its new version
         :rtype: ConversationRequest
+        :raises DuplicatePendingError: when it leaves the request pending while another pending request holds its
+            ``dedupe_key``
         :raises StaleRequestError: when the stored version moved on
         """
         ...
 
-    async def add_answer(self, answer: Answer) -> bool:
+    async def add_answer(self, answer: Answer, *, conn: Any = None) -> bool:
         """
         store an answer unless its answerer already answered this revision of the request.
 
+        a second answer refused on ``conn`` leaves the caller's transaction usable.
+
         :param answer: the answer
         :ptype answer: Answer
+        :param conn: the caller's transaction's connection, or ``None`` for the store's own
+        :ptype conn: Any
         :return: ``True`` when stored, ``False`` when the answerer had answered this revision already
         :rtype: bool
         """
         ...
 
-    async def answers(self, customer_id: UUID, request_id: UUID) -> list[Answer]:
+    async def answers(self, customer_id: UUID, request_id: UUID, *, conn: Any = None) -> list[Answer]:
         """
         a request's answers, oldest first.
 
@@ -113,6 +187,8 @@ class RequestStore(Protocol):
         :ptype customer_id: UUID
         :param request_id: the request
         :ptype request_id: UUID
+        :param conn: the caller's transaction's connection, read as it sees the rows, or ``None``
+        :ptype conn: Any
         :return: the answers
         :rtype: list[Answer]
         """
@@ -256,11 +332,31 @@ def next_version(previous: datetime, now: datetime) -> datetime:
     return now if now > previous else previous + timedelta(microseconds=1)
 
 
+def _refuse_conn(conn: Any, operation: str) -> None:
+    """
+    refuse a caller's transaction the in-memory tier cannot join.
+
+    :param conn: what the broker was handed
+    :ptype conn: Any
+    :param operation: the store method, for the message
+    :ptype operation: str
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when ``conn`` is not ``None``
+    """
+    if conn is not None:
+        raise ValueError(
+            f"MemoryRequestStore.{operation} cannot join a caller's transaction: nothing it holds rolls back with "
+            f"one, so a rolled-back caller would leave the write standing"
+        )
+
+
 class MemoryRequestStore:
     """the in-memory tier of :class:`RequestStore`.
 
     one lock covers every operation, so each compare-and-set is atomic within
-    the process. nothing survives the process.
+    the process. nothing survives the process. it joins no caller's
+    transaction: handed a ``conn`` it raises ``ValueError``.
     """
 
     def __init__(self) -> None:
@@ -271,7 +367,7 @@ class MemoryRequestStore:
         self._answers: Mapping[tuple[UUID, UUID], tuple[Answer, ...]] = frozen()
         self._deliveries: Mapping[tuple[UUID, UUID], Mapping[str, Delivery]] = frozen()
 
-    async def insert(self, request: ConversationRequest, deliveries: Sequence[Delivery]) -> None:
+    async def insert(self, request: ConversationRequest, deliveries: Sequence[Delivery], *, conn: Any = None) -> None:
         """
         store a new request and its delivery rows.
 
@@ -279,21 +375,27 @@ class MemoryRequestStore:
         :ptype request: ConversationRequest
         :param deliveries: one row per recipient
         :ptype deliveries: Sequence[Delivery]
+        :param conn: must be ``None``
+        :ptype conn: Any
         :return: nothing
         :rtype: None
+        :raises DuplicatePendingError: when its ``dedupe_key`` is held by a pending request
         :raises StaleRequestError: when the key is taken
+        :raises ValueError: when handed a ``conn``
         """
+        _refuse_conn(conn, "insert")
         key = (request.customer_id, request.request_id)
         async with self._lock:
             if key in self._requests:
                 raise StaleRequestError(f"request {request.request_id} exists")
+            self._refuse_a_held_key(request)
             self._requests = with_entry(self._requests, key, request)
             self._answers = with_entry(self._answers, key, ())
             self._deliveries = with_entry(
                 self._deliveries, key, frozen((str(item.recipient), item) for item in deliveries)
             )
 
-    async def get(self, customer_id: UUID, request_id: UUID) -> ConversationRequest | None:
+    async def get(self, customer_id: UUID, request_id: UUID, *, conn: Any = None) -> ConversationRequest | None:
         """
         read one request.
 
@@ -301,12 +403,18 @@ class MemoryRequestStore:
         :ptype customer_id: UUID
         :param request_id: the request
         :ptype request_id: UUID
+        :param conn: must be ``None``
+        :ptype conn: Any
         :return: the request, or ``None``
         :rtype: ConversationRequest | None
+        :raises ValueError: when handed a ``conn``
         """
+        _refuse_conn(conn, "get")
         return self._requests.get((customer_id, request_id))
 
-    async def replace(self, request: ConversationRequest, *, expected: datetime) -> ConversationRequest:
+    async def replace(
+        self, request: ConversationRequest, *, expected: datetime, conn: Any = None
+    ) -> ConversationRequest:
         """
         compare-and-set one request.
 
@@ -314,28 +422,64 @@ class MemoryRequestStore:
         :ptype request: ConversationRequest
         :param expected: the version it was read at
         :ptype expected: datetime
+        :param conn: must be ``None``
+        :ptype conn: Any
         :return: the stored request
         :rtype: ConversationRequest
+        :raises DuplicatePendingError: when it leaves the request pending while another pending request holds its
+            ``dedupe_key``
         :raises StaleRequestError: when the stored version moved on
+        :raises ValueError: when handed a ``conn``
         """
+        _refuse_conn(conn, "replace")
         key = (request.customer_id, request.request_id)
         async with self._lock:
             current = self._requests.get(key)
             if current is None or current.version != expected:
                 raise StaleRequestError(f"request {request.request_id} changed")
+            self._refuse_a_held_key(request)
             stored = replace(request, version=next_version(current.version, request.version))
             self._requests = with_entry(self._requests, key, stored)
         return stored
 
-    async def add_answer(self, answer: Answer) -> bool:
+    def _refuse_a_held_key(self, request: ConversationRequest) -> None:
+        """
+        refuse writing ``request`` pending and unclosed while another such request in its tenant holds its ``dedupe_key``.
+
+        called under the lock by every write of a whole request, so the rule holds whichever write would break it,
+        as the database's partial unique index holds it for the production tier.
+
+        :param request: the request about to be written
+        :ptype request: ConversationRequest
+        :return: nothing
+        :rtype: None
+        :raises DuplicatePendingError: naming the pending request that holds the key
+        """
+        if request.dedupe_key is None or request.status is not RequestStatus.PENDING or request.is_closed:
+            return
+        for (customer, request_id), held in self._requests.items():
+            if (
+                customer == request.customer_id
+                and request_id != request.request_id
+                and held.dedupe_key == request.dedupe_key
+                and held.status is RequestStatus.PENDING
+                and not held.is_closed
+            ):
+                raise duplicate_pending(request.dedupe_key, held.request_id)
+
+    async def add_answer(self, answer: Answer, *, conn: Any = None) -> bool:
         """
         store an answer once per answerer per revision.
 
         :param answer: the answer
         :ptype answer: Answer
+        :param conn: must be ``None``
+        :ptype conn: Any
         :return: whether it was stored
         :rtype: bool
+        :raises ValueError: when handed a ``conn``
         """
+        _refuse_conn(conn, "add_answer")
         key = (answer.customer_id, answer.request_id)
         async with self._lock:
             answers = self._answers.get(key, ())
@@ -344,7 +488,7 @@ class MemoryRequestStore:
                 self._answers = with_entry(self._answers, key, (*answers, answer))
         return stored
 
-    async def answers(self, customer_id: UUID, request_id: UUID) -> list[Answer]:
+    async def answers(self, customer_id: UUID, request_id: UUID, *, conn: Any = None) -> list[Answer]:
         """
         a request's answers, oldest first.
 
@@ -352,9 +496,13 @@ class MemoryRequestStore:
         :ptype customer_id: UUID
         :param request_id: the request
         :ptype request_id: UUID
+        :param conn: must be ``None``
+        :ptype conn: Any
         :return: the answers
         :rtype: list[Answer]
+        :raises ValueError: when handed a ``conn``
         """
+        _refuse_conn(conn, "answers")
         return list(self._answers.get((customer_id, request_id), ()))
 
     async def deliveries(self, customer_id: UUID, request_id: UUID) -> list[Delivery]:

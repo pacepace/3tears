@@ -674,8 +674,8 @@ def test_after_a_lost_pool_the_shards_verdict_stands_whatever_loop_timing_did(
 
 def test_static_runs_beside_the_unit_route_and_check_reads_it() -> None:
     """``static`` (lint, typecheck, the CHANGELOG check, the dependency floors) needs nothing, so it never waits
-    for the unit route, and ``check`` needs it. The YugabyteDB job is not among ``check``'s needs: reported, not
-    required (its own wiring: tests/enforcement/test_ci_yugabyte_boundary.py).
+    for the unit route, and ``check`` needs it. No YugabyteDB job is among ``check``'s needs (where those suites
+    run: tests/enforcement/test_ci_yugabyte_boundary.py).
     """
     jobs = _jobs("ci.yml")
     static = jobs["static"]
@@ -694,7 +694,7 @@ def test_static_runs_beside_the_unit_route_and_check_reads_it() -> None:
         assert any(wanted in run for run in runs), f"static no longer runs {wanted}"
     check = jobs["check"]
     assert "static" in _needs(check)
-    assert "yugabyte" not in _needs(check), "the YugabyteDB job is reported, never part of check's verdict"
+    assert "yugabyte" not in _needs(check), "a YugabyteDB run is never part of check's verdict"
     check_steps = check["steps"]
     assert isinstance(check_steps, list)
     check_runs = [str(step.get("run", "")) for step in check_steps]

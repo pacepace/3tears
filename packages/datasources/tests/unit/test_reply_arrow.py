@@ -187,8 +187,10 @@ def test_a_hundred_thousand_rows_are_built_with_no_python_call_a_row() -> None:
     ``json_safe_row`` made one a row)."""
     small = [_row(index) for index in range(1, 1_001)]
     large = [_row(index) for index in range(1, 100_001)]
-    # built once unmeasured: a process's first build also pays what it loads once (alone in a fresh process the first
-    # count read 282 against 154), which is no part of what a row costs
+    # one build first, uncounted: the first isinstance check of a value's type against an abstract base fills that
+    # ABC's subclass cache (abc.__subclasscheck__, _collections_abc.__subclasshook__), once a process, and how much of
+    # it is left depends on what ran before in the worker (128 calls alone, 10 after this file's other tests). It is
+    # not per row, and counting it made the first count the larger one
     rows_table(_NAMES, small, _SCHEMA)
     few = _python_calls(lambda: rows_table(_NAMES, small, _SCHEMA))
     many = _python_calls(lambda: rows_table(_NAMES, large, _SCHEMA))

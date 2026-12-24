@@ -22,6 +22,7 @@ __all__ = [
     "FROM_LEVEL_TEMPLATE",
     "LEVEL_COUNT_TEMPLATE",
     "TRIALS_COUNT_TEMPLATE",
+    "GRADED_COUNT_TEMPLATE",
     "CASES_MEAN_TEMPLATE",
     "OPEN_MARKS_NOTE",
     "MARGIN_BAND_TEMPLATE",
@@ -30,7 +31,12 @@ __all__ = [
     "PLAN_PAST_CLAUSE",
     "PLAN_SIZED_CLAUSE",
     "PLAN_UNCOUNTED_CLAUSE",
+    "ONE_LOOK_LEVEL_TEMPLATE",
+    "ONE_LOOK_PAST_CLAUSE",
+    "AT_EACH_LOOK",
+    "PLANNED_ALPHA_TEMPLATE",
     "UNSHOWN_PLAN_LEVEL",
+    "UNSHOWN_LOOKS_LEVEL",
     "BETTER_WORDS",
     "CASES_WORD",
     "COMPUTED_REPEATS_NOTE",
@@ -40,6 +46,7 @@ __all__ = [
     "SETTLE_MARGIN_TEMPLATE",
     "SETTLE_EACH",
     "SETTLE_NO_SIZE",
+    "SETTLE_ON_THE_LINE",
     "COMPARE_NARROW_NOTE",
     "COMPARE_NESTED_TEMPLATE",
     "COMPARE_STATED_COUNT",
@@ -131,6 +138,7 @@ __all__ = [
     "LUCK_WITHHELD_NOTE",
     "NO_RANGE_NOTE",
     "explains_strict_intervals",
+    "cases_counted",
     "change_words",
     "luck_status",
     "reading_words",
@@ -163,7 +171,7 @@ __all__ = [
 NOT_RUN = "not run"
 
 #: Beside figures read over the cases both arms ran, in place of the arms' own.
-SHARED_CASES = "over the {cases} cases both ran"
+SHARED_CASES = "over the {cases} both ran"
 
 #: The same as a change chart's caption, where its rows' levels differ, so its zero line can state none.
 SHARED_CHANGES_NOTE = "Each change is over the cases both arms ran."
@@ -197,7 +205,7 @@ ALL_PRICED_TEMPLATE = "all {calls} calls priced"
 AT_LEAST_COUNT_TEMPLATE = "at least {count}"
 
 #: Code's line under a chart whose money is drawn per more of what it counts than its figures state: money per reply
-#: drawn per 1,000 replies, a price per 1,000 drawn per 1,000,000 where one is under a cent (#993).
+#: drawn per 1,000 replies, a price per 1,000 drawn per 1,000,000 where cents say too little of one (#993).
 MONEY_DRAWN_NOTE = "{name}, in dollars."
 
 #: The same as a chart's unit, where everything it draws is in one: printed once in its head.
@@ -356,6 +364,8 @@ FROM_LEVEL_TEMPLATE = "{change} from {level}"
 #: A reference level and what it counts: a pass rate's passes of its trials, a figure's mean of its cases, as the scorecard says it.
 LEVEL_COUNT_TEMPLATE = "{level}, {count}"
 TRIALS_COUNT_TEMPLATE = "{passed} of {trials} trials"
+#: The same count where some of the arm's trials were not graded: over the graded ones, with the rest beside it.
+GRADED_COUNT_TEMPLATE = "{passed} of {trials} graded trials, {ungraded} not graded"
 CASES_MEAN_TEMPLATE = "mean of {cases} cases"
 
 #: A change chart drawn as dots where some row carries no interval: its open mark says so.
@@ -387,9 +397,25 @@ PLAN_PAST_CLAUSE = "; the most looks any contrast behind {readings} had is {take
 PLAN_UNCOUNTED_CLAUSE = (
     "; not every look behind {readings} was counted, so more than planned may have been taken, and it is not shown"
 )
-#: A written page's interval head and level cell where a plan's level is not shown held (``interval_level``): no level,
-#: since each interval's own holds no better over several looks; the caveat on looks says why.
+#: The same where the design plans no second look, so the level was only ever one look's: read again, it is not the
+#: level over the looks taken.
+ONE_LOOK_LEVEL_TEMPLATE = "{level} is the level {intervals} are read to hold together at each look{clause}."
+#: Read more than once with no second look planned.
+ONE_LOOK_PAST_CLAUSE = (
+    "; the most looks any contrast behind {readings} had is {taken}, and the design plans no second one, so it is not "
+    "shown to hold over them"
+)
+#: What a figure key's level is said with where the comparison was read more than its plan allows, or is not shown to
+#: keep it (``vocabulary.at_each_look``): each look's interval holds at it, and nothing says they do together.
+AT_EACH_LOOK = " at each look"
+#: The same for a family's alpha under a plan, which is the plan's over all its looks.
+PLANNED_ALPHA_TEMPLATE = " over the {planned} looks planned, which is not shown to hold"
+#: A written page's interval head and level cell where the level is not shown to hold over the looks taken
+#: (``interval_level``): no level, since each interval's own holds no better over several looks; the caveat on looks
+#: says why.
 UNSHOWN_PLAN_LEVEL = "multiplicity-corrected"
+#: The same for an interval nothing corrects (a family of one with no plan): whose it is, and still no level.
+UNSHOWN_LOOKS_LEVEL = "each look's own"
 
 #: The words under a change chart's two ends, the left end's first, by whether higher is better.
 BETTER_WORDS: dict[bool, tuple[str, str]] = {True: ("worse", "better"), False: ("better", "worse")}
@@ -446,6 +472,12 @@ COMPARE_UNSTATED_COUNT = (
 
 #: What a settle table's size reads on a row whose estimate sits exactly on its line: no size settles it there.
 SETTLE_NO_SIZE = "none settles it at today's estimate"
+#: What a settle chart or table says of such a row: why no size does, and what a run could be sized for. The tool call
+#: that sizes one is the analyst's to read (``settle_cases``' ``what_would``), never a page's reader's.
+SETTLE_ON_THE_LINE = (
+    "Where today's estimate sits exactly on its line, no size settles it: a rerun of any size centred there reads "
+    "either side alike. A rerun can be sized only for a result some way off the line."
+)
 
 #: How a compare chart's intervals were read, in the analysis's own words.
 BASIS_NOTE = "The interval is {basis}."
@@ -510,6 +542,18 @@ STATISTIC_NOTE = "Each bar is the arm's {statistic}."
 #: GENERATOR §3: which way a change with no luck figure reads, by the direction of the change, never by the margin. An
 #: interval across zero is undecided, which the chart's caption says no luck figure is held for (:data:`NO_LUCK_NOTE`).
 _CHANGE_WORDS: dict[str, str] = {"worse": "worse", "better": "better", "": UNDECIDED}
+
+
+def cases_counted(count: int | None, spelled: str) -> str:
+    """Cases as a page counts them.
+
+    :param count: How many; None where the input does not say.
+    :param spelled: The count as the page prints it.
+    :return: ``1 case``, ``20 cases``, or ``cases``.
+    """
+    if count is None:
+        return "cases"
+    return f"{spelled} {'case' if count == 1 else 'cases'}"
 
 
 def change_words(direction: str) -> str:

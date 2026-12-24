@@ -32,7 +32,13 @@ from threetears.evals.analysis.bundle.assemble import assemble_context_bundle
 from threetears.evals.analysis.bundle.cell_reads import judged_rows_with_nulls
 from threetears.evals.analysis.bundle.measures import measure_collection
 from threetears.evals.analysis.frozen_cases import FrozenCaseReading
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, SKEWED_INTERVAL_WITHHELD, bar_seed, mean_interval
+from threetears.evals.analysis.stats import (
+    INTERVAL_LEVEL,
+    bar_seed,
+    interval_withheld,
+    mean_interval,
+    reading_mean_interval,
+)
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.host.bars import Bar, BarProposal, BarRegistrationError, BarRegistry, no_better_end
 from threetears.evals.kernel.numbers import format_number, spell_share
@@ -50,6 +56,54 @@ log = get_logger(__name__)
 
 #: How a rationale says what moving the seed by its own error buys, on an interval the move is calibrated for.
 _NOMINAL_MISS_RATE = ", so its own measurement error misses an unchanged incumbent only at the interval's nominal rate"
+
+#: What a seed's interval is called where it is the clustered t interval and the bar is read on a wider one.
+_T_INTERVAL = f"{spell_share(INTERVAL_LEVEL)} clustered t interval over the cases"
+
+
+def _widened_claim(stated_end: float) -> str:
+    """What a rationale says where the seed's end is the t interval's and a bar is read on an end further out."""
+    return (
+        f"; the interval a bar on it is read on is widened for skew, to {format_number(stated_end)} at that "
+        "end, and no miss rate is claimed for an unchanged incumbent at this seed"
+    )
+
+
+def _ranged_seed_interval(
+    mean: float,
+    sem: float | None,
+    n_cases: int,
+    n: int,
+    stated: tuple[float, float],
+    value_range: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    """The clustered t interval a bar on a mean on a declared range is seeded from, where the interval it states is
+    the wider one such a mean takes; None where the stated interval is the one to seed from.
+
+    A 1-to-5 score or a share that is no yes/no rate states an interval that reaches further from the nearer end of
+    its range than the t interval does (``stats.reading_mean_interval``), because the t interval's flattering end
+    was too near. A seed moved toward that further end sits lower: a 4.8 mean over 10 cases seeded at 4.46 where the
+    t interval's end gave 4.67, and a real fall to 4.5 missed it 0.7% of the time, where it had missed 7.9%. A seed
+    is a threshold, not a claim about the incumbent, so it is placed from the t interval, as a spend's is; the bar
+    is still read on the wider interval. A yes/no rate's interval is its own rule's, and cases that all scored alike
+    have no t interval of any width: both are seeded from what they state.
+
+    :param mean: The cell's mean.
+    :param sem: Its standard error over the cases; None where it states none.
+    :param n_cases: The cases behind it.
+    :param n: The observations behind it.
+    :param stated: The interval the cell's reading states.
+    :param value_range: The measure's declared range; None where it declares none.
+    :return: The clustered t interval, clipped to the range; None where the seed keeps the stated interval.
+    """
+    if value_range is None or sem is None or sem <= 0.0:
+        return None
+    ranged = reading_mean_interval(mean, sem, n_cases, n_observations=n, value_range=value_range)
+    if ranged is None or not all(
+        math.isclose(end, said, rel_tol=1e-9, abs_tol=1e-12) for end, said in zip(ranged, stated, strict=True)
+    ):
+        return None
+    return mean_interval(mean, sem, n_cases, value_range=value_range)
 
 
 @dataclass(frozen=True)
@@ -108,18 +162,22 @@ def propose_bars(
 
     The interval is over the cell's non-faulted observations — the
     same population every bar is later adjudicated over, so a proposed bar and the verdict that will read
-    it describe one set of observations. For a measure with a declared range it is the one the cell's summary
-    states. For a measure with none it is the clustered t interval, which is what the summary states except on a
-    spend or a time: those state a wider one, read on the log scale as well, whose upper end on a few skewed cases
-    is many times the mean, so a bar moved toward it is one no regression breaks. The bar is still read on the wider
-    interval, and no miss rate is claimed for an unchanged incumbent at such a seed. A cost or latency measure is over the turns the incumbent took
+    it describe one set of observations. A seed is placed from the clustered t interval over the cases. That is
+    not what every summary states: a spend or a time states a wider one, read on the log scale as well, whose upper
+    end on a few skewed cases is many times the mean; a count's upper end reaches past the t interval's; and a
+    score's or a share's reaches further from the nearer end of its range. A bar moved toward such an end is one
+    fewer real falls break, so the seed keeps the t interval's end. The bar is still read on the wider
+    interval, and no miss rate is claimed for an unchanged incumbent at such a seed. A yes/no rate is seeded from
+    the interval it states (its own rule's), and so are cases that all read alike, which have no t interval of any
+    width. A cost or latency measure is over the turns the incumbent took
     (population ``delivered``), as its bar will be read; an incumbent none of whose calls took a turn has
     no such interval, and nothing is proposed on it. Nor is anything proposed on a measure observed fewer
     than two times: one value has no interval to account for its own error; nor on a spend or a time with under
-    five cases above zero, which states none (``stats.SKEWED_INTERVAL_WITHHELD`` is the reason given).
+    five cases above zero, or on a measure every case of which read zero, which state none
+    (``stats.interval_withheld`` is the reason given).
 
     A judged dimension's mean and interval are its bar adjudication's on the cell — the judge's scores over the
-    cell's non-faulted results, on the dimension's scale — and the same two refusals hold: none on one scored
+    cell's non-faulted results, on the dimension's scale, seeded by the same rule — and the same two refusals hold: none on one scored
     fewer than two times, nor on one whose scores all repeat one case.
 
     :param host: The host whose measures, bars and storage this reads.
@@ -211,7 +269,7 @@ def _propose_on_measures(
             continue
         if summary.ci_low is None or summary.ci_high is None:
             not_proposed[summary.name] = (
-                f"{SKEWED_INTERVAL_WITHHELD} ({summary.n_independent} cases), so nothing would account for the "
+                f"{interval_withheld(summary.sem)} ({summary.n_independent} cases), so nothing would account for the "
                 "seed's own error"
                 if summary.sem is not None
                 else f"it was observed {summary.n} time(s), and a single observation has no interval to seed a "
@@ -221,22 +279,26 @@ def _propose_on_measures(
         higher_is_better = bool(descriptor.higher_is_better)
         stated = (summary.ci_low, summary.ci_high)
         interval, end_note, claim = stated, f"{spell_share(INTERVAL_LEVEL)} interval", _NOMINAL_MISS_RATE
-        # A measure with no declared range is seeded from the clustered t interval, never from the interval a spend or
-        # a time states: that one is widened for skew and on few cases reaches many times the mean, so a bar moved
-        # toward its end is one no regression breaks. A measure that is neither states the t interval already.
+        # A seed is placed from the clustered t interval, never from an interval widened for skew: a spend's or a
+        # time's reaches many times the mean on few cases, a count's reaches further up, and a score's or a share's
+        # reaches further from the nearer end of its range (`_ranged_seed_interval`), so a bar moved toward such an
+        # end is one fewer real falls break. A yes/no rate, and cases that all read alike, keep what they state.
+        t_interval: tuple[float, float] | None
         if descriptor.value_range is None:
             assert summary.sem is not None, "a summary with an interval states the standard error it was built on"
             t_interval = mean_interval(
                 summary.mean, summary.sem, summary.n_independent, floor=descriptor.interval_floor
             )
             assert t_interval is not None, "a summary with an interval has two cases or more"
-            interval, end_note = t_interval, f"{spell_share(INTERVAL_LEVEL)} clustered t interval over the cases"
+        else:
+            t_interval = _ranged_seed_interval(
+                summary.mean, summary.sem, summary.n_independent, summary.n, stated, descriptor.value_range
+            )
+        if t_interval is not None:
+            interval, end_note = t_interval, _T_INTERVAL
             end, stated_end = (interval[0], stated[0]) if higher_is_better else (interval[1], stated[1])
             if not math.isclose(end, stated_end, rel_tol=1e-9, abs_tol=1e-12):
-                claim = (
-                    f"; the interval a bar on it is read on is widened for skew, to {format_number(stated_end)} at that "
-                    "end, and no miss rate is claimed for an unchanged incumbent at this seed"
-                )
+                claim = _widened_claim(stated_end)
         seed = bar_seed(summary.mean, interval, higher_is_better=higher_is_better)
         proposals.append(
             host.profile.bars.propose(
@@ -468,7 +530,17 @@ def _propose_on_judged(
             )
             continue
         scale = _rubric_scale(dimension, ranges.get(dimension))
-        seed = bar_seed(verdict.value, (verdict.ci_low, verdict.ci_high), higher_is_better=True)
+        stated = (verdict.ci_low, verdict.ci_high)
+        # A mean score is seeded from its clustered t interval, as a measure on a range is; a pass rate from its own.
+        t_interval = _ranged_seed_interval(
+            verdict.value, verdict.sem, verdict.n_independent, verdict.n, stated, ranges.get(dimension)
+        )
+        interval, end_note, claim = stated, f"{spell_share(INTERVAL_LEVEL)} interval", _NOMINAL_MISS_RATE
+        if t_interval is not None:
+            interval, end_note = t_interval, _T_INTERVAL
+            if not math.isclose(interval[0], stated[0], rel_tol=1e-9, abs_tol=1e-12):
+                claim = _widened_claim(stated[0])
+        seed = bar_seed(verdict.value, interval, higher_is_better=True)
         proposals.append(
             host.profile.bars.propose(
                 behavior=campaign.behavior,
@@ -480,9 +552,8 @@ def _propose_on_judged(
                     f"the incumbent's judged baseline in campaign {campaign.id}: "
                     f"{'a pass rate' if scale == 'pass_fail' else 'a mean 1-5 score'} of "
                     f"{format_number(verdict.value)} over {verdict.n} scores of {verdict.n_independent} cases, moved "
-                    f"√2 − 1 of the way to the low end of its {spell_share(INTERVAL_LEVEL)} interval "
-                    f"({format_number(verdict.ci_low)}) to {format_number(seed)}, so its own measurement error misses "
-                    "an unchanged incumbent only at the interval's nominal rate"
+                    f"√2 − 1 of the way to the low end of its {end_note} "
+                    f"({format_number(interval[0])}) to {format_number(seed)}{claim}"
                 ),
             )
         )

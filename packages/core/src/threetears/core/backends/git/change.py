@@ -76,11 +76,14 @@ class CommitResult:
     :ivar sha: the new commit, or ``None`` when nothing changed (the files already said it)
     :ivar paths: the files the commit changed
     :ivar pushed: whether origin took it before this returned
+    :ivar swept: whether the store's own sweep made it (saved edits left idle past ``safety_idle``), not a caller's
+        intent or change set: a host that counts its users' commits counts this one apart or not at all
     """
 
     sha: str | None
     paths: tuple[str, ...] = ()
     pushed: bool = False
+    swept: bool = False
 
 
 #: one row's identity, as :func:`change_key` gives it

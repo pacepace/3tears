@@ -651,7 +651,16 @@ def _where(site: str) -> str:
 
 
 #: Every attribute path each family reads of a result, over every campaign it is read over (see the module
-#: docstring for the path syntax). Sizes: bundle 205, aggregates 105, planning 133.
+#: docstring for the path syntax). Sizes: bundle 205, aggregates 105, planning 134.
+#:
+#: Planning reads ``rubric_scores[].clears()`` and the names of the dimensions a judge could not tell on
+#: (``judge_cannot_tell`` at ``kernel/scoring.py _capability_cannot_tell``, :data:`PROSE_SITES`) since the launch
+#: estimate came to plan the trial pass rate: it ends each earlier trial as the bundle's census does
+#: (``kernel.scoring.trial_verdict``), so a score under the bar fails it and a judge that could not tell loses it. Both
+#: are carried by every reading on the planning read's path, which leaves out only the verbatim fields and the judge's
+#: reasoning; ``test_rerun_size.py`` holds the estimate's pass rate to the bundle's trial rows on a run with such
+#: trials. The names are read, not only whether there are any: a declared pass check is lost only where the judge
+#: could not tell on that dimension.
 #:
 #: The measure walk reads each model type's declared fields, never the judge's prose
 #: (``analysis/bundle/measures.py``), so no family reads ``judge_reasoning``, ``world_events`` or ``kind_payload``
@@ -1082,6 +1091,7 @@ PINNED: dict[str, frozenset[str]] = {
             "precondition_outcomes[].presumes",
             "rubric_scores",
             "rubric_scores[].axis",
+            "rubric_scores[].clears()",
             "rubric_scores[].criterion_fingerprint",
             "rubric_scores[].dim",
             "rubric_scores[].judge_sent_settings",
@@ -1873,12 +1883,6 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
         ),
         "toyhost": frozenset(
             {
-                "unit_scores",
-                "candidate_code_raised",
-                "claim_cut",
-                "claim_failures",
-                "claim_tallies",
-                "written_over",
                 "async_deliveries",
                 "async_deliveries[].acknowledged_turn",
                 "async_deliveries[].cost_usd",
@@ -1900,9 +1904,13 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "async_deliveries[].substituted",
                 "async_deliveries[].summary",
                 "async_deliveries[].tool",
+                "candidate_code_raised",
                 "candidate_error",
                 "candidate_instance_id",
                 "candidate_kind",
+                "claim_cut",
+                "claim_failures",
+                "claim_tallies",
                 "cost_roles",
                 "cost_usd",
                 "covariates",
@@ -1922,6 +1930,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "judge_cut_short",
                 "judge_error",
                 "judge_model",
+                "judging_set_aside",
                 "k_iteration",
                 "latency",
                 "latency.async_wait_ms",
@@ -1935,7 +1944,6 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "model",
                 "model_copy()",
                 "model_unserved",
-                "judging_set_aside",
                 "outcome_score",
                 "outcome_score.axis",
                 "outcome_score.criterion_fingerprint",
@@ -1954,6 +1962,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "precondition_outcomes[].presumes",
                 "rubric_scores",
                 "rubric_scores[].axis",
+                "rubric_scores[].clears()",
                 "rubric_scores[].criterion_fingerprint",
                 "rubric_scores[].dim",
                 "rubric_scores[].judge_sent_settings",
@@ -1986,12 +1995,14 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "transcript_score.score",
                 "transcript_score.served_model",
                 "turns_delivered",
+                "unit_scores",
                 "usage",
                 "usage[].actor_id",
                 "usage[].answers_nothing",
                 "usage[].call_count",
                 "usage[].completion_tokens",
                 "usage[].cost_usd",
+                "usage[].maybe_billed_sends",
                 "usage[].model",
                 "usage[].price_source",
                 "usage[].prompt_tokens",
@@ -2006,9 +2017,9 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "usage[].served_model",
                 "usage[].served_provider",
                 "usage[].unanswered_lost",
-                "usage[].maybe_billed_sends",
                 "usage[].unanswered_retried",
                 "variant_key",
+                "written_over",
             }
         ),
         "courierhost": frozenset(
@@ -2060,6 +2071,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "precondition_outcomes[].expression",
                 "precondition_outcomes[].presumes",
                 "rubric_scores[].axis",
+                "rubric_scores[].clears()",
                 "rubric_scores[].criterion_fingerprint",
                 "rubric_scores[].dim",
                 "rubric_scores[].judge_sent_settings",
@@ -2097,7 +2109,8 @@ PROSE_SITES: dict[str, dict[str, frozenset[str]]] = {
                 "analysis/bundle/trials.py _row",
                 "analysis/reporting.py project_score_records",
                 "kernel/result_condition.py judged_on_every_dim",
-                "kernel/scoring.py has_pass_criterion",
+                "kernel/scoring.py _capability_cannot_tell",
+                "kernel/scoring.py unread_readings",
             }
         ),
         "judge_repeats[].scores[].cannot_tell": frozenset(
@@ -2126,7 +2139,7 @@ PROSE_SITES: dict[str, dict[str, frozenset[str]]] = {
             {
                 "analysis/reporting.py project_score_records",
                 "kernel/result_condition.py judged_on_every_dim",
-                "kernel/scoring.py has_pass_criterion",
+                "kernel/scoring.py _capability_cannot_tell",
             }
         ),
         "judge_repeats[].scores[].cannot_tell": frozenset(
@@ -2140,6 +2153,7 @@ PROSE_SITES: dict[str, dict[str, frozenset[str]]] = {
             {
                 "analysis/reporting.py project_score_records",
                 "kernel/result_condition.py judged_on_every_dim",
+                "kernel/scoring.py _capability_cannot_tell",
             }
         ),
     },
@@ -2150,21 +2164,25 @@ PROSE_UNREAD: dict[str, dict[str, frozenset[str]]] = {
     "bundle": {
         "scaled": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
         "scaled_two_aspects": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
         "toyhost": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
                 "outcome_score.reasoning at analysis/bundle/trials.py _row",
                 "transcript_score.reasoning at analysis/bundle/trials.py _row",
             }
         ),
+        "enriched": frozenset({"judge_cannot_tell at kernel/scoring.py _capability_cannot_tell"}),
         "courierhost": frozenset(
             {
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
@@ -2177,19 +2195,23 @@ PROSE_UNREAD: dict[str, dict[str, frozenset[str]]] = {
     "aggregates": {
         "scaled": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
         "scaled_two_aspects": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
         "toyhost": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
+        "enriched": frozenset({"judge_cannot_tell at kernel/scoring.py _capability_cannot_tell"}),
         "courierhost": frozenset(
             {
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
@@ -2198,16 +2220,19 @@ PROSE_UNREAD: dict[str, dict[str, frozenset[str]]] = {
         "regressed": frozenset(
             {
                 "judge_cannot_tell at analysis/reporting.py project_score_records",
-                "judge_cannot_tell at kernel/scoring.py has_pass_criterion",
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
     },
     "planning": {
+        "enriched": frozenset({"judge_cannot_tell at kernel/scoring.py _capability_cannot_tell"}),
+        "scaled": frozenset({"judge_cannot_tell at kernel/scoring.py _capability_cannot_tell"}),
         "toyhost": frozenset(
             {
                 "judge_cannot_tell at analysis/reporting.py project_score_records",
                 "judge_cannot_tell at kernel/result_condition.py judged_on_every_dim",
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
             }
         ),
     },
@@ -2425,7 +2450,7 @@ PIECE_PROSE: dict[str, frozenset[str]] = {
     _FRONTIERS: frozenset(
         {
             _JUDGED,
-            "judge_cannot_tell at kernel/scoring.py has_pass_criterion",
+            "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
             "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
         }
     ),

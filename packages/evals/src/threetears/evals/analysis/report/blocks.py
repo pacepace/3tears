@@ -160,9 +160,12 @@ FOLD_SECTION_TITLES: dict[str, str] = {"methods": "Aspect methods"}
 #: The sections the first screen is made of: a campaign's answer and warnings are on it too.
 FIRST_SCREEN: frozenset[str] = frozenset({"header", "answer", "warnings", "scoreboard"})
 
-#: The report-wide caveat a page sets apart as its one flag, by the id it carries: criteria set after their results
-#: existed, which changes how every reading is read. Every other report-wide caveat is a plain line under it.
-FLAGGED_CAVEATS: frozenset[str] = frozenset({"caveat-late"})
+#: The id of the line an eval's page opens with where a runner's or a grader's code changed after its cases ran.
+CHANGED_SINCE_ANCHOR = "changed-since"
+
+#: The report-wide caveats a page sets apart as a flag, by the id each carries: criteria set after their results
+#: existed, and code changed since the cases ran, each of which changes how every reading is read. Every other report-wide caveat is a plain line under it.
+FLAGGED_CAVEATS: frozenset[str] = frozenset({"caveat-late", CHANGED_SINCE_ANCHOR})
 
 
 #: Who a disclosure speaks for. ``arms``: the first screen's arms line, each arm named in full once by the version
@@ -235,7 +238,8 @@ VERDICT_OUTCOMES: dict[str, frozenset[str]] = {
 #: it inside the margin), ``untestable`` (no test could run), ``too_few_cases`` (an arm had fewer cases than a rate
 #: is read on, so the report states no difference). A bar: ``interval_clears``, ``interval_misses``,
 #: ``interval_straddles``, ``too_few_observations``, ``no_observations``. A guardrail: ``within_margin`` (held),
-#: ``beyond_margin`` (breached), ``interval_straddles`` or ``no_interval`` (undecided).
+#: ``beyond_margin`` (breached), ``interval_straddles`` or ``no_interval`` (undecided). Any of the three:
+#: ``failed_left_out`` (the measure declares no range, and the side the claim would favour failed trials it leaves out).
 VerdictReason = Literal[
     "separated",
     "inside_margin",
@@ -252,6 +256,7 @@ VerdictReason = Literal[
     "within_margin",
     "beyond_margin",
     "no_interval",
+    "failed_left_out",
 ]
 
 
@@ -309,6 +314,15 @@ class Verdict(EvalDocumentModel):
             "How often luck alone would give two identical arms a contrast's difference, 0 to 1: what `words` says an "
             "undecided contrast by, never what `outcome` was decided on. None where the arms were not paired case by "
             "case, or ran too different numbers of repeats, and for a bar or guardrail."
+        ),
+    )
+    strong_evidence_worse: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether an undecided contrast on the reading the advice is read on holds strong evidence that the arm is "
+            "worse than the control (10 or more), while its advice is to keep the control. "
+            "Never a decision: `outcome` is. An arm identical to the control reads so at most one time in ten."
         ),
     )
     value: float | None = Field(default=None, description="A bar's cell value; None otherwise.")
@@ -1141,26 +1155,24 @@ class ChartBlock(_Block):
         ]
         return BarsChart(rows=rows, domain=(0, 100), fmt="pct", legend=legend)
 
-    def _cost_drawn(self) -> tuple[Callable[[float], str], float, str, int | None]:
+    def _cost_drawn(self) -> tuple[Callable[[float], str], float, str]:
         """How a cost/quality chart draws its costs: the speller of one cost as stored, the scale it is drawn at, and
         the words of the count it is drawn per. Money is on the one owner's ruler over every point's cost and its
         interval's ends (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`, #993): per 1,000 replies, or
-        per 1,000,000 where a cost is under a cent per 1,000, every amount in the chart's one form; any other unit per
-        1,000 replies by the number rule. The last is money's decimals, which the axis's ticks are written to; None for
-        any other unit."""
+        per 1,000,000 where cents say too little of a cost per 1,000; any other unit per 1,000 replies by the number rule."""
         if not is_money(self.unit):
             return (
                 lambda amount: with_unit(amount * _REPLIES_PER_COST_UNIT, self.unit),
                 _REPLIES_PER_COST_UNIT,
                 per_count(REPLIES),
-                None,
             )
         ruler = money_ruler(
-            (amount for point in self.points for amount in (point.cost, point.cost_low, point.cost_high)),
+            (point.cost for point in self.points),
             per=1,
             start=_REPLIES_PER_COST_UNIT,
+            beside=(end for point in self.points for end in (point.cost_low, point.cost_high)),
         )
-        return ruler.spell, ruler.scale, ruler.words(REPLIES), ruler.form.decimals
+        return ruler.spell, ruler.scale, ruler.words(REPLIES)
 
     def _cost_quality_scatter(self) -> ScatterChart:
         """A cost/quality chart as the kit's scatter: each arm a point in its colour and mark at its cost per 1,000
@@ -1169,11 +1181,11 @@ class ChartBlock(_Block):
         little below the lowest interval end to a little above the highest, the cost never below zero and the pass
         rate within 0 to 100%, so arms that sit close are drawn apart and their intervals show whether they overlap
         (the review's P46); a scatter reads positions, never lengths from a baseline. Cost is drawn per 1,000 replies,
-        since a reply's own cost is a fraction of a cent an axis cannot print, its ticks in the chart's one money form.
+        since a reply's own cost is a fraction of a cent an axis cannot print.
         No frontier is drawn, since none is tested. Money's ruler is the one owner's over every point's cost and
         interval (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`, #993): per 1,000 replies, or per
-        1,000,000 where a cost is under a cent per 1,000, each tip's cost and its interval in the chart's one form."""
-        cost, scale, per, decimals = self._cost_drawn()
+        1,000,000 where cents say too little of a cost per 1,000."""
+        cost, scale, per = self._cost_drawn()
         x_domain = _data_domain(
             [end * scale for point in self.points for end in (point.cost_low, point.cost_high, point.cost)], floor=0.0
         )
@@ -1230,7 +1242,7 @@ class ChartBlock(_Block):
             points=points,
             x_domain=x_domain,
             y_domain=y_domain,
-            x_fmt=f"usd:{decimals}" if decimals is not None else cost_axis_format(x_domain[1], money=False),
+            x_fmt="usd" if is_money(self.unit) else cost_axis_format(x_domain[1]),
             y_fmt="pct",
             x_title=f"Cost {per}{unit}",
             y_title=self.rate_heading or "Pass rate",
@@ -1268,7 +1280,7 @@ class ChartBlock(_Block):
             # other unit is named once in the head.
             money = is_money(self.unit)
             cost = f" ({self.unit})" if self.unit and not money else ""
-            spelled, scale, per, _ = self._cost_drawn()
+            spelled, scale, per = self._cost_drawn()
 
             def said(amount: float) -> str:
                 return spelled(amount) if money else number_in(amount * scale, self.unit)
@@ -1316,8 +1328,8 @@ class ChartBlock(_Block):
         return headers, body
 
 
-#: The replies a cost/quality chart states each cost over: a reply's cost per 1,000 replies, as the scoreboard's
-#: cost ruler states a cost under a cent.
+#: The replies a cost/quality chart states each cost over at the least: a reply's cost per 1,000 replies, as the
+#: scoreboard's cost ruler states it.
 _REPLIES_PER_COST_UNIT = 1000
 
 #: How far past the data's ends a scatter's axis runs, as a share of the data's span, so no mark sits on its edge.
@@ -1565,6 +1577,7 @@ ReportBlock = Annotated[TableBlock | ChartBlock | TrialBlock | DisclosureBlock, 
 
 
 __all__ = [
+    "CHANGED_SINCE_ANCHOR",
     "FIRST_SCREEN",
     "FLAGGED_CAVEATS",
     "FOLD_SECTION_TITLES",

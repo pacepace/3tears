@@ -652,11 +652,18 @@ async def test_a_record_naming_a_file_the_volume_lost_reads_nothing_from_l3_and_
 
     # the writer saves the file again under its name (test_delta_recreate.py runs the writer's side)
     assert _save(_volume, "lost", ("rows", [updated], list(_NAMES))) == lost
-    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=_HANG_SECONDS)
     assert await follower.catch_up()
 
     assert await _same_now(backend, l3)
     assert l3.statements == 0
+
+
+#: how long a wait in this file gives what it waits for before it is called a hang: every ``_until`` condition, every
+#: fold's ``folds.wait()`` and ``_until_current``'s passes. It bounds nothing the tests claim: most of what they wait
+#: for writes a file, and the write fsyncs the file and its directory, which on a runner whose disk other work shares
+#: took past 5 s (stacks taken at the stall sat in ``os.fsync`` in ``write_table_file``)
+_HANG_SECONDS = 60.0
 
 
 async def _until(done: Callable[[], bool]) -> None:
@@ -1173,14 +1180,15 @@ async def test_lost_files_of_commits_too_big_to_list_carry_their_states_to_the_f
         lock.commit("state:VA")
         await follower.catch_up()
         assert follower.status().full_reach == {_TABLE: ("state:VA",)}
-        await asyncio.wait_for(_until(lambda: f"{_TABLE}/a.arrow" in asked), timeout=5)
+        await asyncio.wait_for(_until(lambda: f"{_TABLE}/a.arrow" in asked), timeout=_HANG_SECONDS)
         await asyncio.wait_for(
-            _until(lambda: "file_covered" in follower.status().waiting_for_full.get(_TABLE, "")), timeout=5
+            _until(lambda: "file_covered" in follower.status().waiting_for_full.get(_TABLE, "")), timeout=_HANG_SECONDS
         )
         # once a look found no full, the status still says what the table waits for: a status read a poll late lost
         # it (8 of 54 runs on the pool, 2026-11-25)
         await asyncio.wait_for(
-            _until(lambda: "no full on the volume" in follower.status().waiting_for_full.get(_TABLE, "")), timeout=5
+            _until(lambda: "no full on the volume" in follower.status().waiting_for_full.get(_TABLE, "")),
+            timeout=_HANG_SECONDS,
         )
         assert "file_covered" in follower.status().waiting_for_full[_TABLE]
         assert follower.status().full_reach == {_TABLE: ("state:VA",)}, "the writer's covered answer keeps them"
@@ -1789,8 +1797,8 @@ async def test_a_waited_for_commit_too_big_to_list_hears_its_keys_in_short_turns
 ) -> None:
     """Flips if a table waiting for a commit too big to list hears its file's keys in one turn of the loop once it
     reads (the audit's 337,000 keys, the copy answering nothing else meanwhile), or reads the file's rows on the loop:
-    the reach is read on a thread and the keys spelled in the copy's worker process. The change then applies whole, with
-    no L3 statement."""
+    the reach is read on a thread, and the keys spelled and the states they name found in the copy's worker process.
+    The change then applies whole, with no L3 statement."""
     monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
     world = _world()
     l3, log, lock, backend, follower = world
@@ -1823,16 +1831,33 @@ async def test_a_waited_for_commit_too_big_to_list_hears_its_keys_in_short_turns
         return texts(rows, key, instants)
 
     monkeypatch.setattr(copy_key_work, "key_text_table", watched_texts)
+    # the states the file's keys name, found here (heard_scopes_of, under _files_named): on the loop they held one turn
+    # 9.5 ms of the 10 ms bar (the pool host brooks-nas, 2026-12-24); they belong in the worker process
+    named_on_loop: list[int] = []
+    scopes_of = copy_key_work.heard_scopes_of
+
+    def watched_scopes(prefix: str, column: Any) -> tuple[str, ...]:
+        if threading.get_ident() == loop_thread:
+            named_on_loop.append(len(column))
+        return scopes_of(prefix, column)
+
+    monkeypatch.setattr(copy_follower, "heard_scopes_of", watched_scopes)
     with turn_holds() as holds:
         # the writer's file lands whole under its name, as its rename lands it
         (staging / lost).replace(_volume / lost)
-        await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=60)
+        await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=_HANG_SECONDS)
     assert on_loop == [], f"the file's keys were spelled on the event loop: {on_loop}"
     assert "heard_job" in _WORKERS.jobs, (
         f"the file's keys were not spelled in the copy's worker process: {_WORKERS.jobs}"
     )
-    longest = max(seconds for seconds, _ in holds)
-    assert longest < _WAIT_TURN_SECONDS, f"a turn held the loop {longest * 1000:.1f} ms hearing the file's keys"
+    assert named_on_loop == [], f"the states the file's keys name were found on the event loop: {named_on_loop}"
+    assert "heard_scopes_job" in _WORKERS.jobs, (
+        f"the states the file's keys name were not found in the copy's worker process: {_WORKERS.jobs}"
+    )
+    longest, held_by = max(holds)
+    assert longest < _WAIT_TURN_SECONDS, (
+        f"a turn held the loop {longest * 1000:.1f} ms hearing the file's keys ({held_by})"
+    )
     assert await follower.catch_up()
     assert await _same_now(backend, l3)
     assert l3.statements == 0
@@ -2318,7 +2343,7 @@ async def test_a_load_from_files_hands_each_committed_request_its_file_and_gener
         )
         for files, generations in told.commits:
             folds.committed(files, generations, version=2, in_flight_from=None)
-        await folds.wait()
+        await asyncio.wait_for(folds.wait(), timeout=_HANG_SECONDS)
         await folds.close()
     finally:
         await workers.close()
@@ -2359,7 +2384,7 @@ async def test_a_copy_lagging_its_writer_applies_every_delta_file_a_published_fu
         # the writer folds and publishes before its copy has applied any of the three: the copy lags
         for file, token in tokens.items():
             folds.committed({_TABLE: file}, {_TABLE: token}, version=2, in_flight_from=None)
-            await folds.wait()
+            await asyncio.wait_for(folds.wait(), timeout=_HANG_SECONDS)
         await folds.close()
     finally:
         await workers.close()
@@ -2510,7 +2535,7 @@ async def test_a_load_writing_two_runs_drops_the_older_from_the_copy_and_the_fol
         )
         for files, generations in told.commits:
             folds.committed(files, generations, version=2, in_flight_from=None)
-        await folds.wait()
+        await asyncio.wait_for(folds.wait(), timeout=_HANG_SECONDS)
         await folds.close()
     finally:
         await workers.close()
@@ -2697,7 +2722,7 @@ async def test_a_load_failing_after_a_commit_leaves_copies_waiting_with_no_l3_re
 
     assert l3.statements == 0, "a copy never reads a failed load request's rows from L3"
     assert _copy(backend) == held, "nothing of the request's file is applied before the writer confirms it"
-    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=_HANG_SECONDS)
     assert await follower.catch_up()
 
     assert await _same_now(backend, l3), "the copy holds what L3 holds: the first file's row, not the second's"
@@ -3017,7 +3042,7 @@ async def test_a_fold_told_a_confirmed_file_holds_its_rows(_volume: Path) -> Non
         delta.rows([_row("VA", 100, 1, "new", _LATER)], list(_NAMES))
         name = write_delta_file(_volume, delta, "confirmed", confirmed=True)
         folds.confirmed(_TABLE, file=name, epoch="inc:2")
-        await folds.wait()
+        await asyncio.wait_for(folds.wait(), timeout=_HANG_SECONDS)
         await folds.close()
     finally:
         await workers.close()
@@ -3105,7 +3130,7 @@ async def test_a_hub_crash_after_one_commit_leaves_the_intent_copies_wait_with_n
     lock.commit("state:VA")
 
     await follower.catch_up()
-    await asyncio.wait_for(_until(lambda: answers.count("pending") >= 3), timeout=5)
+    await asyncio.wait_for(_until(lambda: answers.count("pending") >= 3), timeout=_HANG_SECONDS)
 
     assert "file_unconfirmed" in follower.status().waiting_for_file[_TABLE], "its own why, not key_not_in_file"
     assert _copy(backend) == held, "nothing of the request's file is applied while the hub may still be loading"
@@ -3114,7 +3139,7 @@ async def test_a_hub_crash_after_one_commit_leaves_the_intent_copies_wait_with_n
     assert set(answers) == {"pending"} and set(beats.asked) == {_HUB}
 
     beats.kept = frozenset()
-    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=_HANG_SECONDS)
     assert await follower.catch_up()
 
     assert await _same_now(backend, l3), "the copy holds what L3 holds: the committed row, not the one L3 never took"
@@ -3145,12 +3170,12 @@ async def test_a_normal_load_writes_the_intent_then_its_confirmed_record_and_is_
         _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_writer=_HUB
     )
     await follower.catch_up()
-    await asyncio.wait_for(_until(lambda: "pending" in answers), timeout=5)
+    await asyncio.wait_for(_until(lambda: "pending" in answers), timeout=_HANG_SECONDS)
     l3.insert(sent)
     confirmed = await log.advance_with_change(_TABLE, None, prefixes=[{"state": "VA"}], delta_file=file)
     lock.commit("state:VA")
 
-    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=_HANG_SECONDS)
     assert await follower.catch_up()
 
     assert await _same_now(backend, l3)
@@ -3206,7 +3231,7 @@ async def test_a_running_loads_intent_is_said_at_info_as_running_and_a_failed_lo
         )
         lock.commit("state:VA")
         await follower.catch_up()
-        await asyncio.wait_for(_until(lambda: "pending" in answers), timeout=5)
+        await asyncio.wait_for(_until(lambda: "pending" in answers), timeout=_HANG_SECONDS)
         said = _said(caplog)
         assert not [line for line in said if line[0] in _FAILED_LOAD_LINES], "a running load is said as no failure"
         assert not [line for line in said if "derived copies read it again" in line[0]], "the copy reads nothing"
@@ -3236,7 +3261,7 @@ async def test_a_running_loads_intent_is_said_at_info_as_running_and_a_failed_lo
     await log.advance_with_change(_TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file)
     lock.commit("state:VA")
     await follower.catch_up()
-    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=_HANG_SECONDS)
     said = _said(caplog)
     for line in _FAILED_LOAD_LINES:
         assert (line, logging.WARNING) in said, line
@@ -3264,7 +3289,7 @@ async def test_a_load_the_hub_answered_failed_after_its_intent_is_confirmed_at_t
     lock.commit("state:VA")
 
     await follower.catch_up()
-    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=_HANG_SECONDS)
     assert await follower.catch_up()
 
     assert await _same_now(backend, l3)
@@ -3288,7 +3313,7 @@ async def test_a_writer_given_no_beats_never_confirms_an_intent_the_hub_has_not_
     )
     lock.commit("state:VA")
     await follower.catch_up()
-    await asyncio.wait_for(_until(lambda: answers.count("pending") >= 2), timeout=5)
+    await asyncio.wait_for(_until(lambda: answers.count("pending") >= 2), timeout=_HANG_SECONDS)
     assert writer_l3.statements == 0 and not read_delta_file_keys(_volume / file).confirmed
     follower.stop()
 
@@ -3326,7 +3351,7 @@ async def test_a_failed_load_that_replaced_a_prefix_leaves_the_copy_equal_to_l3_
     beats.kept = frozenset()
 
     await follower.catch_up()
-    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=_HANG_SECONDS)
     assert await follower.catch_up()
 
     assert answers[-1] == "recreated", answers
@@ -3540,8 +3565,11 @@ async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_
 
     assert await follower.catch_up(), "current at once: nothing of the request landed"
     assert not follower.status().waiting_for_file, "nothing waited for"
-    await asyncio.sleep(0.05)  # a few of the copy's poll intervals
-    # 0.96.6: one ask, never waited on (the migrate step for a 0.96.5 writer), answered by the empty confirm
+    # 0.96.6: one ask, never waited on (the migrate step for a 0.96.5 writer), answered by the empty confirm. The copy
+    # sends it on a task of its own and the writer answers once its empty file is written and fsynced, so the test
+    # waits for the answer, not for a fixed time
+    await asyncio.wait_for(_until(lambda: bool(answers)), timeout=_HANG_SECONDS)
+    await asyncio.sleep(0.05)  # a few of the copy's poll intervals more, in which a second ask would be sent
     assert answers == ["recreated"], "one ask, never sent again"
     assert _waited() == waited
 
@@ -3613,7 +3641,7 @@ async def test_every_copys_one_ask_for_a_load_that_landed_nothing_costs_the_writ
     lock.commit("state:VA")
 
     assert await follower.catch_up()
-    await asyncio.wait_for(_until(lambda: bool(answers)), timeout=5)
+    await asyncio.wait_for(_until(lambda: bool(answers)), timeout=_HANG_SECONDS)
     # every other copy's one ask, some meeting, some after
     await asyncio.gather(*(recreate(_TABLE, file, stopped) for _ in range(5)))
     for _ in range(3):
@@ -3647,7 +3675,7 @@ async def test_a_stopped_load_that_landed_nothing_ends_the_wait_for_its_intent_w
         _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_writer=_HUB
     )
     await follower.catch_up()
-    await asyncio.wait_for(_until(lambda: "pending" in answers), timeout=5)
+    await asyncio.wait_for(_until(lambda: "pending" in answers), timeout=_HANG_SECONDS)
     waited = _waited()
     await log.advance_with_change(
         _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_outcome=_NOTHING_LANDED
@@ -3655,12 +3683,12 @@ async def test_a_stopped_load_that_landed_nothing_ends_the_wait_for_its_intent_w
     lock.commit("state:VA")
 
     await follower.catch_up()
-    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=_HANG_SECONDS)
     assert await follower.catch_up()
 
     assert _waited() == waited, "the stopped record is never waited for"
     # 0.96.6: the stop's one ask, never waited on, is answered by the empty confirm: nothing read, nothing folded
-    await asyncio.wait_for(_until(lambda: "recreated" in answers), timeout=5)
+    await asyncio.wait_for(_until(lambda: "recreated" in answers), timeout=_HANG_SECONDS)
     assert answers.count("recreated") == 1 and read_delta_file(_volume / file).changes == [], "confirmed empty"
     assert folds.told == [] and writer_l3.statements == 0 and l3.statements == 0
     delta_files.OWN_DELTA_SAVES.take_landed_nothing([_TABLE])
@@ -3745,7 +3773,7 @@ async def test_a_stopped_load_with_a_commit_in_doubt_is_still_confirmed_from_l3(
     lock.commit("state:VA")
 
     await follower.catch_up()
-    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=_HANG_SECONDS)
     assert await follower.catch_up()
 
     assert writer_l3.statements == 1, "the writer read the request's keys from L3 by key, once"
@@ -3900,14 +3928,19 @@ def _bytes_of(holders: Mapping[str, Any], name: str) -> int:
     return 0 if size is None else size.nbytes or 0
 
 
-async def _until_current(follower: CopyFollower, passes: int = 40) -> None:
-    """catch up until nothing of the table is pending, the passes a backlog past the bound takes."""
-    for _ in range(passes):
+async def _until_current(follower: CopyFollower) -> None:
+    """catch up until nothing of the table is pending, the passes a backlog past the bound takes, for at most
+    :data:`_HANG_SECONDS`: a count of passes bounds the polls, not the writer's fsynced files they wait for."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _HANG_SECONDS
+    passes = 0
+    while loop.time() < deadline:
         await follower.catch_up()
+        passes += 1
         await asyncio.sleep(0.02)  # a file waited for is looked for every poll
         if not follower.status().pending and not follower.status().waiting_for_file:
             return
-    raise AssertionError(f"still pending after {passes} passes: {follower.status()}")
+    raise AssertionError(f"still pending after {passes} passes in {_HANG_SECONDS:.0f} s: {follower.status()}")
 
 
 async def test_a_write_holding_every_state_keeps_the_changes_heard_in_their_files_and_no_key_in_memory(
