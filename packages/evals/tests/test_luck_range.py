@@ -25,6 +25,7 @@ from fractions import Fraction
 import pytest
 
 from packages.evals.tests.fixtures.report_inputs.dataset import kairo_bundle
+from threetears.evals import Eval
 from threetears.evals.analysis.analyst.snapshot import analyst_input
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.luck import LUCK_EDGE, luck_misled, luck_p, luck_range
@@ -174,3 +175,27 @@ def test_an_analysts_input_holds_it_beside_luck_and_a_pages_own_input_does_not()
             assert (low <= 0 <= high) is (contrast.luck > LUCK_EDGE), contrast
             assert contrast.delta is not None and low - 1e-9 <= contrast.delta <= high + 1e-9
     assert all(contrast.luck_range is None and contrast.baseline is None for contrast in report_input(bundle).contrasts)
+
+
+@pytest.mark.parametrize("cases", [1_023, 1_024, 5_000])
+def test_a_range_is_read_however_many_cases_there_are(cases: int) -> None:
+    """Two to the power of 1,024 is past what a float holds: a comparison of that many cases ended in a traceback once
+    every call was paid for."""
+    rng = random.Random(1024)
+    found = _range([float(rng.random() < 0.6) - float(rng.random() < 0.5) for _ in range(cases)])
+    assert found is not None and 0.0 < found[0] < 0.1 < found[1] < 0.2
+
+
+async def test_a_quick_comparison_of_over_a_thousand_cases_runs_and_prints() -> None:
+    async def today(case: dict[str, int]) -> str:
+        return "yes" if case["n"] % 3 else "no"
+
+    async def better(case: dict[str, int]) -> str:
+        return "yes" if case["n"] % 9 else "no"
+
+    def right(case: dict[str, int], answer: str) -> bool:
+        return answer == "yes"
+
+    compared = Eval([{"n": n} for n in range(1_100)], {"today": today, "better": better}, right, k=1, name="many")
+    result = await compared.run(store=":memory:")
+    assert "switch to better" in str(result)

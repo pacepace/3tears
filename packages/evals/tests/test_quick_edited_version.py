@@ -12,18 +12,24 @@ prompts' answers were pooled. Held here:
 - a comparison stored before runs recorded their arms is read as neither changed nor the same;
 - no gate passes on results about code that changed since, through any door, and one that cannot know says so;
 - nothing a process holds (a key, the hour, what an object came to hold) is ever called an edit, nor is it digested;
-- what a runner was built with is read as it is written, however it is written, and where it cannot be found that is said.
+- what a runner was built with is read as it is written, however it is written, and where it cannot be found that is said;
+- reading it costs a run one look at the caller's own modules, a file is parsed once while its text stands, and nothing a
+  library loads when first used is loaded by it.
 """
 
 from __future__ import annotations
 
+import ast
+import asyncio
 import functools
 import importlib.util
 import json
+import operator
+import os
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from types import ModuleType
+from types import CodeType, ModuleType
 from typing import Any
 
 import httpx
@@ -974,6 +980,191 @@ def test_an_edit_to_what_a_runner_was_built_with_is_noticed_however_it_is_writte
     one = _pieces(tmp_path, "one", source, "8")
     assert _pieces(tmp_path, "same", source, "8") == one and not pieces_unread(one, one), "nothing was edited"
     assert pieces_moved(one, _pieces(tmp_path, "edited", source, "9"))
+
+
+HOME = """
+import functools
+
+
+def wrapped(call):
+    @functools.wraps(call)
+    def inner(*args):
+        return call(*args)
+
+    return inner
+
+
+def build(prompt):
+    async def ask(case):
+        return prompt
+
+    return ask
+
+
+OTHER = build(str(1))
+"""
+
+
+@pytest.mark.parametrize(
+    ("taken", "build"),
+    [
+        ("from shop.home import build", "build"),
+        ("from shop.home import *", "build"),
+        ("from shop import home", "home.build"),
+        ("import shop.home", "shop.home.build"),
+        ("import shop.home as there", "there.build"),
+        ("from shop.home import made", "made"),
+    ],
+)
+def test_a_runner_built_by_another_modules_function_is_read_however_that_was_imported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, taken: str, build: str
+) -> None:
+    """Else the other call the function's own file makes was taken for the one that built it, and no edit was said."""
+    (tmp_path / "shop").mkdir()
+    (tmp_path / "shop" / "__init__.py").write_text("", encoding="utf-8")
+    home = f"{HOME}\n\n@wrapped\ndef made(prompt):\n    async def ask(case):\n        return prompt\n\n    return ask\n"
+    (tmp_path / "shop" / "home.py").write_text(home, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    read: list[dict[str, str]] = []
+    for said in ("a", "a", "b"):
+        name = f"arms_{len(read)}"
+        (tmp_path / f"{name}.py").write_text(f'{taken}\n\nARMS = [{build}("{said}")]\n', encoding="utf-8")
+        read.append(record_of(importlib.import_module(name).ARMS[0])["code"])
+        # Taken out for good: monkeypatch would put it back, and the next form would be given this one's module.
+        del sys.modules[name]
+    del sys.modules["shop.home"], sys.modules["shop"]
+    assert [(pieces_moved(read[0], each), pieces_unread(read[0], each)) for each in read] == [
+        ([], []),
+        ([], []),
+        (["prompt"], []),
+    ]
+
+
+def _steps(work: Callable[[], object]) -> int:
+    """How many lines, loops and calls the reader of code runs through in ``work``: its cost, whatever the clock says."""
+    monitoring, taken = sys.monitoring, 0
+    tool = next(each for each in range(6) if monitoring.get_tool(each) is None)
+
+    def step(code: CodeType, _at: int, *_more: object) -> object:
+        nonlocal taken
+        if not code.co_filename.endswith("/quick/source.py"):
+            return monitoring.DISABLE
+        taken += 1
+        return None
+
+    events = (monitoring.events.LINE, monitoring.events.JUMP, monitoring.events.PY_START)
+    monitoring.use_tool_id(tool, "the reader's steps")
+    try:
+        for event in events:
+            monitoring.register_callback(tool, event, step)
+        monitoring.set_events(tool, functools.reduce(operator.or_, events))
+        work()
+    finally:
+        monitoring.set_events(tool, 0)
+        monitoring.free_tool_id(tool)
+    return taken
+
+
+VALUES_HELD = 400
+
+
+def _loaded(monkeypatch: pytest.MonkeyPatch, folder: Path, name: str, source: str) -> ModuleType:
+    module = _written(folder, name, source)
+    monkeypatch.setitem(sys.modules, name, module)
+    return module
+
+
+def test_reading_a_runs_code_costs_a_look_at_the_callers_own_modules_and_none_at_a_librarys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every value of every module loaded was looked at for each parameter followed, which cost a run seconds."""
+    arms = "\n".join(f'    "v{n}": build(f"{n} {{N}}"),' for n in range(12))
+    module = _loaded(monkeypatch, tmp_path, "an_eval", f"{BUILDERS}\n\nARMS = {{\n{arms}\n}}\n")
+    values = "\n".join(f"def of_{n}(): ..." for n in range(VALUES_HELD))
+
+    async def judged(arms: Mapping[str, Any]) -> None:
+        await _run(InMemoryDocumentStore(), dict(arms))
+
+    def run(count: int) -> int:
+        """The steps of one whole run of ``count`` arms."""
+        return _steps(lambda: asyncio.run(judged(dict([*module.ARMS.items()][:count]))))
+
+    run(12)
+    two, twelve = run(2), run(12)
+
+    installed = tmp_path / "site-packages"
+    installed.mkdir()
+    for n in range(20):
+        _loaded(monkeypatch, installed, f"a_library_{n}", values)
+    assert run(2) - two < 20 * 40, "what a library's modules hold was looked at"
+
+    _loaded(monkeypatch, tmp_path, "of_the_callers", values)
+    # One look, at four lines or so a value, whatever number of functions a run reads.
+    looked = run(2) - two
+    assert VALUES_HELD < looked < 12 * VALUES_HELD
+    assert run(12) - twelve < looked + VALUES_HELD, "the caller's modules were looked through again for another arm"
+
+
+def test_a_file_is_parsed_again_only_where_its_text_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An edit is read whatever the file's size and date say, as an editor or a checkout can leave both as they were."""
+    module = _loaded(monkeypatch, tmp_path, "kept", f'{BUILDERS}\n\nv2 = build(f"8 {{N}}")\n')
+    path = tmp_path / "kept.py"
+    parsed: list[object] = []
+    parse = ast.parse
+
+    def counted(source: Any, *args: Any, **kwargs: Any) -> Any:
+        parsed.append(source)
+        return parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", counted)
+    then = record_of(module.v2)["code"]
+    assert len(parsed) == 1
+    assert record_of(module.v2)["code"] == then and len(parsed) == 1
+
+    was = path.stat()
+    path.write_text(path.read_text(encoding="utf-8").replace('f"8 ', 'f"9 '), encoding="utf-8")
+    os.utime(path, ns=(was.st_atime_ns, was.st_mtime_ns))
+    assert path.stat().st_size == was.st_size and path.stat().st_mtime_ns == was.st_mtime_ns
+    assert pieces_moved(then, record_of(module.v2)["code"]) == ["prompt"] and len(parsed) == 2
+
+
+def test_reading_a_runners_code_wakes_nothing_lazy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A library's stand-in loads what it stands for when asked for any attribute, ``isinstance`` asking for its class."""
+    woken: list[str] = []
+
+    class Lazy:
+        def __getattribute__(self, name: str) -> Any:
+            woken.append(name)
+            raise ImportError(name)
+
+    class LazyModule(ModuleType):
+        def __getattribute__(self, name: str) -> Any:
+            woken.append(name)
+            raise ImportError(name)
+
+    source = f"""{BUILDERS}
+
+
+def over(client, prompt):
+    async def ask(case):
+        return client, prompt, LIBRARY, CLIENT
+
+    return ask
+
+
+LIBRARY, CLIENT = None, None
+ARMS = []
+
+
+def fill():
+    ARMS.extend([over(CLIENT, f"q {{N}}"), Bot(CLIENT), functools.partial(base, CLIENT), CLIENT])
+"""
+    module = _loaded(monkeypatch, tmp_path, "holds_lazy", source)
+    vars(module).update(LIBRARY=LazyModule("a_lazy_library"), CLIENT=Lazy())
+    monkeypatch.setitem(sys.modules, "a_lazy_library", vars(module)["LIBRARY"])
+    module.fill()
+    assert all(record_of(arm)["code"] for arm in module.ARMS)
+    assert woken == []
 
 
 async def test_an_edited_text_of_another_module_is_noticed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

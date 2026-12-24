@@ -8,9 +8,9 @@ constructed with is followed the same way, to the expression that gave it: the a
 
 **Every name followed ends one of two ways: in source, which is digested, or marked not read.** Nothing is left out
 between them: what :meth:`_Reader.follow` finds no source for it marks (:meth:`_Reader.unread`), a call that is nowhere
-to be found, a parameter only another program fills, an attribute nothing written sets. Source never holds what the program works out as it runs (a key taken from the environment, the
-hour, an object's id), so none of these is ever an edit; that a file or a service it reads has changed is not seen
-either.
+to be found, a parameter only another program fills, an attribute nothing written sets. Source never holds what the
+program works out as it runs (a key taken from the environment, the hour, an object's id), so none of these is ever an
+edit; that a file or a service it reads has changed is not seen either.
 
 **Another module's code is not followed**, only its data: a text, a table or an object imported from a module of the
 caller's own is read where that module writes it. The standard library, installed packages and this one are read no
@@ -18,6 +18,11 @@ further than their name.
 
 **A value a process holds is used only to tell which of several calls built the function** (:meth:`_Reader._sites`): the
 one a module's name holds the result of, or whose written arguments come to the values it holds. It is never recorded.
+
+**Reading costs a run little, and wakes nothing.** One :class:`Loaded` serves a run: it looks once through the modules of
+the caller's own code, never an installed one, and at each value by its type alone, since asking a value for an attribute,
+or ``isinstance`` for its class, makes a library's lazy object load what it stands for. A file is read again each run and
+parsed again only where its text changed (:func:`_parsed`).
 """
 
 from __future__ import annotations
@@ -26,16 +31,19 @@ import ast
 import builtins
 import copy
 import functools
+import importlib.machinery
 import importlib.util
 import inspect
+import linecache
 import re
 import sys
 import sysconfig
 import textwrap
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import accumulate
 from pathlib import Path
-from types import FunctionType, MethodType, ModuleType
+from types import FunctionType, GetSetDescriptorType, MemberDescriptorType, MethodType, ModuleType
 from typing import Any
 
 from threetears.evals.schema.hashing import canonical_digest
@@ -74,28 +82,71 @@ _TEXT_METHODS = frozenset(
 #: What a call only looks at a function or a class with, so that its being handed one builds nothing.
 _LOOKS = frozenset("callable hasattr id isinstance issubclass print repr type".split())
 
-#: Where installed code is: the standard library, the installed packages, and this package.
+#: Where installed code is: the standard library, the installed packages, and this package, as written and as resolved.
 _INSTALLED = tuple(
     {
-        *(str(Path(sysconfig.get_path(each)).resolve()) for each in ("stdlib", "platstdlib", "purelib", "platlib")),
-        *(str(Path(each).resolve()) for each in sys.modules["threetears.evals"].__path__),
+        each
+        for path in (
+            *(sysconfig.get_path(each) for each in ("stdlib", "platstdlib", "purelib", "platlib")),
+            *sys.modules["threetears.evals"].__path__,
+        )
+        for each in (path, str(Path(path).resolve()))
     }
 )
+
+#: How the name of a compiled module's file ends.
+_COMPILED = (*importlib.machinery.EXTENSION_SUFFIXES, *importlib.machinery.BYTECODE_SUFFIXES)
+
+#: The kinds of value that are neither a module, nor code, nor an object of the caller's own: most of what a module holds.
+_PLAIN = frozenset({str, bytes, int, float, bool, type(None), tuple, list, dict, set, frozenset})
+
+#: What a module and a class hold, read past any attribute access they define: a lazy module loads itself on one.
+_IN_MODULE: Callable[[Any], dict[str, Any]] = vars(ModuleType)["__dict__"].__get__
+_IN_CLASS: Callable[[Any], Mapping[str, Any]] = vars(type)["__dict__"].__get__
+
+
+def _is(value: object, kind: type) -> bool:
+    """Whether a value is of a kind by its type alone: ``isinstance`` asks the value for its class, which wakes a lazy
+    one."""
+    return issubclass(type(value), kind)
+
+
+def _held_by(value: object) -> Mapping[str, Any]:
+    """What an object keeps in its own ``__dict__``, read past anything its class makes of it; empty where it keeps none."""
+    for kind in type.__getattribute__(type(value), "__mro__"):
+        if (own := _IN_CLASS(kind).get("__dict__")) is not None:
+            if type(own) not in (GetSetDescriptorType, MemberDescriptorType):
+                return {}
+            held: Mapping[str, Any] | None = own.__get__(value)
+            return {} if held is None else held
+    return {}
+
+
+@functools.lru_cache(maxsize=65536)
+def _installed(path: str) -> bool:
+    """Whether a file is installed code, not the caller's own."""
+    return "site-packages" in path or path.startswith(_INSTALLED) or str(Path(path).resolve()).startswith(_INSTALLED)
 
 
 def asked_of(value: object) -> dict[str, Any] | None:
     """What a ``Model.prompt`` runner or a ``Model`` states it sends (its ``asked``); ``None`` for anything else, a
     function wrapped around such a runner (``functools.wraps`` copies its attributes) among them."""
-    asked = None if hasattr(value, "__wrapped__") else getattr(value, "asked", None)
-    return asked if isinstance(asked, dict) else None
+    held = _held_by(value)
+    asked = None if "__wrapped__" in held else held.get("asked")
+    return asked if type(asked) is dict else None
 
 
-def pieces_of(function: object) -> dict[str, str] | None:
+def pieces_of(function: object, loaded: Loaded | None = None) -> dict[str, str] | None:
     """A digest of each piece of ``function``'s code, by name: the function itself (:data:`ITSELF`), each name it uses and
     each value it was built with, one whose source is not to be found as :data:`NOT_READ`. ``None`` where its own source
     cannot be read. A source is digested as parsed, so a comment or a reformatting moves nothing, while a docstring,
-    which a runner may send, does."""
-    reader = _Reader()
+    which a runner may send, does.
+
+    :param function: The function, or an object that is called.
+    :param loaded: What the process has loaded, where one run reads several functions; looked at afresh for ``None``.
+    :return: The digests.
+    """
+    reader = _Reader(Loaded() if loaded is None else loaded)
     reader.read(ITSELF, function)
     return reader.digests() if ITSELF in reader.texts else None
 
@@ -204,16 +255,23 @@ def _bound_in(node: ast.AST) -> Iterator[tuple[str, ast.expr]]:
             yield from _defaults(node).items()
 
 
-def _without_credentials(name: str, node: ast.AST) -> str:
-    """A node as source, laid out one way, each text bound to a credential's name left out, as ``name``'s own is."""
-    kept = copy.deepcopy(node)
-    for each in ast.walk(kept):
-        for bound, value in [*_bound_in(each), *([(name, kept)] if each is kept else [])]:
-            if _CREDENTIAL.search(bound):
-                for part in ast.walk(value):
-                    if isinstance(part, ast.Constant) and isinstance(part.value, str | bytes):
-                        part.value = "a credential"
-    return ast.unparse(kept)
+def _without_credentials(node: ast.AST, credential: bool) -> str:
+    """A node as source, laid out one way, each text bound to a credential's name left out, or every one where the node is
+    itself a ``credential``."""
+
+    def bound(held: ast.AST) -> list[ast.AST]:
+        return [
+            *([held] if credential else []),
+            *(value for each in ast.walk(held) for name, value in _bound_in(each) if _CREDENTIAL.search(name)),
+        ]
+
+    if bound(node):
+        node = copy.deepcopy(node)
+        for value in bound(node):
+            for part in ast.walk(value):
+                if isinstance(part, ast.Constant) and isinstance(part.value, str | bytes):
+                    part.value = "a credential"
+    return ast.unparse(node)
 
 
 @dataclass(frozen=True)
@@ -229,24 +287,64 @@ class _Unknown(Exception):
 
 
 class _File:
-    """A file as parsed, with what its module holds: what each of its names is bound by."""
+    """A file as parsed, with what its module holds: what each of its names is bound by. What is worked out of the tree is
+    kept with it, for every reading of the same text; what a module holds is one reading's (:meth:`of`)."""
 
-    def __init__(self, tree: ast.Module, held: Mapping[str, Any], installed: bool) -> None:
+    def __init__(self, tree: ast.Module) -> None:
         self.tree = tree
-        self.held = held
-        self.installed = installed
+        self.held: Mapping[str, Any] = {}
+        self.installed = False
         self.parents: dict[ast.AST, ast.AST] = {}
         self.names: dict[str, list[ast.Name]] = {}
         self.attributes: dict[str, list[ast.Attribute]] = {}
+        self.imports: dict[str, list[tuple[ast.ImportFrom, str]]] = {}
+        self._definitions: dict[tuple[str, int], list[_Defined]] = {}
         self._binders: dict[ast.AST, dict[str, list[ast.AST]]] = {}
         self._elsewhere: dict[ast.AST, dict[str, bool]] = {}
-        self._changers: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] | None = None
+        #: None until worked out, then one: a list, so that every reading's copy of the file shares it.
+        self._changing: list[dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]]] = []
+        self._changers: dict[str, list[ast.AST]] = {}
+        self._texts: dict[tuple[ast.AST, bool], str] = {}
+        self._used: dict[ast.AST, list[tuple[ast.Name, _Binding | None]]] = {}
         for node in ast.walk(tree):
-            self.parents.update((child, node) for child in ast.iter_child_nodes(node))
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                self.names.setdefault(node.id, []).append(node)
+            for child in ast.iter_child_nodes(node):
+                self.parents[child] = node
+            if isinstance(node, ast.Name):
+                if isinstance(node.ctx, ast.Load):
+                    self.names.setdefault(node.id, []).append(node)
             elif isinstance(node, ast.Attribute):
                 self.attributes.setdefault(node.attr, []).append(node)
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    self.imports.setdefault(alias.name, []).append((node, alias.asname or alias.name))
+            elif isinstance(node, (*_FUNCTIONS, ast.ClassDef)):
+                line = min(each.lineno for each in (node, *getattr(node, "decorator_list", ())))
+                self._definitions.setdefault((getattr(node, "name", "<lambda>"), line), []).append(node)
+
+    def of(self, held: Mapping[str, Any], installed: bool) -> _File:
+        """The file as one reading has it: what its module holds now, over the same tree and all worked out of it."""
+        now = copy.copy(self)
+        now.held, now.installed = held, installed
+        return now
+
+    def text(self, name: str, node: ast.AST) -> str:
+        """A node as source, what is bound to a credential's name left out, as the whole is where ``name`` is one."""
+        key = (node, _CREDENTIAL.search(name) is not None)
+        if (known := self._texts.get(key)) is None:
+            known = self._texts[key] = _without_credentials(node, key[1])
+        return known
+
+    def used(self, node: ast.AST) -> list[tuple[ast.Name, _Binding | None]]:
+        """Each name a node uses that is bound outside it, with what binds it, ``None`` for one nothing in the file does."""
+        if (known := self._used.get(node)) is None:
+            known = []
+            for each in ast.walk(node):
+                if isinstance(each, ast.Name) and isinstance(each.ctx, ast.Load):
+                    found = self.bound(each.id, each)
+                    if found is None or not self.within(found.scope, node):
+                        known.append((each, found))
+            self._used[node] = known
+        return known
 
     def above(self, node: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
         """Each node ``node`` is in, innermost first, with the child of it that leads to ``node``."""
@@ -258,16 +356,11 @@ class _File:
         """Whether ``node`` is ``holder`` or in it."""
         return node is holder or any(parent is holder for parent, _ in self.above(node))
 
-    def defined(self, kind: type[ast.AST] | tuple[type[ast.AST], ...], name: str, line: int | None) -> list[Any]:
+    def defined(self, kind: tuple[type[ast.AST], ...], name: str, line: int | None) -> list[Any]:
         """The definitions of ``name`` that open on ``line``, their decorators included. Two lambdas on one line are not
         told apart, so both are given, and a change to either is one to both."""
-        return [
-            node
-            for node in ast.walk(self.tree)
-            if isinstance(node, kind)
-            and getattr(node, "name", "<lambda>") == name
-            and min(each.lineno for each in (node, *getattr(node, "decorator_list", ()))) == line
-        ]
+        found = [] if line is None else self._definitions.get((name, line), [])
+        return [each for each in found if isinstance(each, kind)]
 
     def binders(self, scope: ast.AST) -> dict[str, list[ast.AST]]:
         """What binds each name in a scope's own body, inside its ``if``, ``for``, ``with`` and ``try`` blocks too, and
@@ -354,18 +447,10 @@ class _File:
     def changers(self, name: str) -> list[ast.AST]:
         """The functions of the file that change the module's ``name`` in place or bind it (``global``), and the statements
         of the module that call one, itself or through another function of the file."""
-        if self._changers is None:
-            self._changers = {}
-            for node in ast.walk(self.tree):
-                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                    self.binders(node)
-                    bound = {each for each, there in self._elsewhere[node].items() if there}
-                    for part in ast.walk(node):
-                        for each in _changed_by(part) | (bound & self._binds(part)):
-                            found = self.bound(each, part)
-                            if found is not None and isinstance(found.scope, ast.Module):
-                                self._changers.setdefault(each, []).append(node)
-        changing = list(dict.fromkeys(self._changers.get(name, [])))
+        if (known := self._changers.get(name)) is not None:
+            return known
+        first = self._changing_functions().get(name, [])
+        changing = list(dict.fromkeys(first))
         for function in changing:  # grows as it is read
             for call in self.names.get(function.name, []):
                 around = [
@@ -380,7 +465,26 @@ class _File:
             and isinstance(each, ast.Expr | ast.Assign)
             and any(_calls(each, function) for function in named)
         ]
-        return [*self._changers.get(name, []), *calling]
+        self._changers[name] = [*dict.fromkeys(first), *calling]
+        return self._changers[name]
+
+    def _changing_functions(self) -> dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]]:
+        """The functions that change each of the module's names in place, or bind it."""
+        if self._changing:
+            return self._changing[0]
+        found: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+        for node in self.parents:
+            if not isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign | ast.Expr | ast.Global):
+                continue
+            around = [each for each, _ in self.above(node) if isinstance(each, ast.FunctionDef | ast.AsyncFunctionDef)]
+            if not around:
+                continue
+            for name in set(node.names) if isinstance(node, ast.Global) else _changed_by(node):
+                bound = None if isinstance(node, ast.Global) else self.bound(name, node)
+                if isinstance(node, ast.Global) or (bound is not None and isinstance(bound.scope, ast.Module)):
+                    found.setdefault(name, []).extend(around)
+        self._changing.append(found)
+        return found
 
     def parts(self, binder: ast.AST) -> list[ast.AST]:
         """What of a statement decides the name it binds: the whole of it, but only the head of a loop, with the head of
@@ -511,18 +615,154 @@ class _Birth:
     def itself(self, name: str) -> bool:
         """Whether the value held under ``name`` is a function or a model, read as itself."""
         held = self.values.get(name)
-        return isinstance(held, FunctionType) or asked_of(held) is not None
+        return type(held) is FunctionType or asked_of(held) is not None
+
+
+def _defined_in(kind: type) -> str:
+    """The name of the module a class was defined in."""
+    name = _IN_CLASS(kind).get("__module__")
+    return name if type(name) is str else ""
+
+
+def _written_in(held: Mapping[str, Any]) -> str | None:
+    """The file a module holding ``held`` was written in; ``None`` for one that is compiled, or has none."""
+    path = held.get("__file__")
+    return path if type(path) is str and not path.endswith(_COMPILED) else None
+
+
+@functools.lru_cache(maxsize=256)
+def _parsed(text: bytes | str) -> _File:
+    """A file's text, parsed. Kept by the text itself, so what was read of a file is used again only while it is
+    unchanged to the byte, whatever its date says."""
+    return _File(ast.parse(text))
+
+
+class Loaded:
+    """What a process has loaded of the caller's own code, as one run looks at it, for every function the run reads.
+
+    The modules are looked through once, when something is first asked of them: only those whose file is not installed
+    code, and each value by its type, so that nothing is woken. What installed code holds is not looked at, so a runner
+    built only there is one whose building is not found.
+    """
+
+    def __init__(self) -> None:
+        self._looked = False
+        self._files: dict[tuple[str, int], _File | None] = {}
+        self._texts: dict[str, bytes | str] = {}
+        #: Each module of the caller's own: its file, what it holds, and the id of each value it holds.
+        self._own: list[tuple[str, dict[str, Any], frozenset[int]]] = []
+        #: The places in it of the modules that hold a module, by its dict's id, or something one defines, by its name.
+        self._using: dict[int | str | None, list[int]] = {}
+
+    def _look(self) -> None:
+        """Look once through the modules of the caller's own."""
+        if self._looked:
+            return
+        self._looked = True
+        for module in list(sys.modules.values()):
+            if not _is(module, ModuleType):
+                continue
+            held = _IN_MODULE(module)
+            path = _written_in(held)
+            if path is None or _installed(path):
+                continue
+            values = list(held.values())
+            self._own.append((path, held, frozenset(map(id, values))))
+            using: set[int | str | None] = set()
+            for value in values:
+                kind = type(value)
+                if kind is FunctionType:
+                    # A wrapped function keeps the module it was written in, and has its wrapper's globals.
+                    using.add(id(value.__globals__))
+                    using.add(value.__module__)
+                elif issubclass(kind, ModuleType):
+                    using.add(id(_IN_MODULE(value)))
+                elif kind not in _PLAIN:
+                    using.add(_defined_in(value if issubclass(kind, type) else kind))
+            for each in using:
+                self._using.setdefault(each, []).append(len(self._own) - 1)
+
+    def file(self, path: str, held: Mapping[str, Any]) -> _File | None:
+        """A file, parsed, with what its module holds; ``None`` where there is none to read, or it cannot be parsed."""
+        key = (path, id(held))
+        if key not in self._files:
+            try:
+                self._files[key] = _parsed(self._text(path, held)).of(held, _installed(path))
+            except SyntaxError, ValueError, RecursionError:
+                self._files[key] = None  # NOSILENT: what it was asked for is then marked not read
+        return self._files[key]
+
+    def module_file(self, name: str) -> _File | None:
+        """The file a module was written in (:meth:`file`), by the module's name."""
+        module = sys.modules.get(name)
+        held = _IN_MODULE(module) if _is(module, ModuleType) else {}
+        path = _written_in(held)
+        return None if path is None else self.file(path, held)
+
+    def _text(self, path: str, held: Mapping[str, Any]) -> bytes | str:
+        """A file's text as it is now, or as the interpreter keeps it for what no file holds (a notebook's cell).
+
+        :raises ValueError: There is none.
+        """
+        if path not in self._texts:
+            try:
+                self._texts[path] = Path(path).read_bytes()
+            except OSError, ValueError:
+                linecache.checkcache(path)
+                self._texts[path] = "".join(linecache.getlines(path, dict(held)))
+        if not self._texts[path]:
+            raise ValueError(f"{path} holds no source")
+        return self._texts[path]
+
+    def users(self, home: _File, name: str) -> list[_File]:
+        """The files of the caller's own that hold ``home``'s module or something it defines, and spell ``name``: the ones
+        that may call it."""
+        self._look()
+        defined = home.held.get("__name__")
+        keys: list[int | str] = [id(home.held)]
+        if type(defined) is str:
+            keys.append(defined)
+            # ``import a.b`` holds ``a``, through which ``a.b`` is reached.
+            for package in accumulate(defined.split(".")[:-1], "{}.{}".format):
+                if _is(module := sys.modules.get(package), ModuleType):
+                    keys.append(id(_IN_MODULE(module)))
+        places = {place for key in keys for place in self._using.get(key, ())}
+        found = []
+        for place in sorted(places):
+            path, held, _ = self._own[place]
+            if held is home.held:
+                continue
+            try:
+                text = self._text(path, held)
+            except ValueError:
+                continue  # NOSILENT: a module whose file is empty, or gone, calls nothing that can be read
+            spelled = name in text if isinstance(text, str) else not name.isascii() or name.encode() in text
+            # A module loaded twice, as a script and by its name, is one text, whose calls are read as ``home``'s.
+            if spelled and (file := self.file(path, held)) is not None and file.tree is not home.tree:
+                found.append(file)
+        return found
+
+    def holders(self, thing: object) -> list[tuple[_File, str]]:
+        """Each module of the caller's own that holds ``thing``, as its file, and the name it holds it by."""
+        self._look()
+        return [
+            (file, name)
+            for path, held, ids in self._own
+            if id(thing) in ids and (file := self.file(path, held)) is not None
+            for name, value in list(held.items())
+            if value is thing
+        ]
 
 
 class _Reader:
     """One function's code, read piece by piece: each piece's sources in :attr:`texts`, and the pieces some of whose
     source is not to be found in :attr:`missing`."""
 
-    def __init__(self) -> None:
+    def __init__(self, loaded: Loaded) -> None:
+        self._loaded = loaded
         self.texts: dict[str, set[str]] = {}
         self.missing: set[str] = set()
         self._seen: set[tuple[object, ...]] = set()
-        self._files: dict[str, _File | None] = {}
         self._births: list[_Birth] = []
         self._traced: list[tuple[_File, ast.AST]] = []
 
@@ -548,92 +788,62 @@ class _Reader:
 
     # --- files
 
-    def _file(self, thing: Any, held: Mapping[str, Any]) -> _File | None:
-        """The file a function, a class or a module was written in, parsed; ``None`` where there is none to read, or it
-        cannot be parsed."""
-        try:
-            path = inspect.getsourcefile(thing) or inspect.getfile(thing)
-            if path not in self._files:
-                installed = "site-packages" in path or str(Path(path).resolve()).startswith(_INSTALLED)
-                self._files[path] = _File(ast.parse("".join(inspect.findsource(thing)[0])), held, installed)
-        except OSError, TypeError, SyntaxError, ValueError, RecursionError:
-            return None  # NOSILENT: what has no source to read is marked not read by whoever asked for it
-        return self._files[path]
-
     def _class_file(self, kind: type) -> _File | None:
         """The file a class was written in: a method's, which knows its own, else its module's."""
-        for each in vars(kind).values():
-            if isinstance(each, FunctionType) and each.__qualname__.startswith(f"{kind.__qualname__}."):
-                if (file := self._file(each, each.__globals__)) is not None:
+        for each in _IN_CLASS(kind).values():
+            if type(each) is FunctionType and each.__qualname__.startswith(f"{kind.__qualname__}."):
+                if (file := self._loaded.file(each.__code__.co_filename, each.__globals__)) is not None:
                     return file
-        return self._file(kind, getattr(sys.modules.get(kind.__module__), "__dict__", {}))
+        return self._loaded.module_file(_defined_in(kind))
 
-    def _function_nodes(self, function: FunctionType) -> tuple[_File | None, list[Any]]:
-        file, code = self._file(function, function.__globals__), function.__code__
+    def _function_nodes(self, function: FunctionType) -> tuple[_File | None, Sequence[_Function]]:
+        """The file a function was written in, and its definition there."""
+        code = function.__code__
+        file = self._loaded.file(code.co_filename, function.__globals__)
         return file, [] if file is None else file.defined(_FUNCTIONS, code.co_name, code.co_firstlineno)
 
-    def _class_nodes(self, kind: type) -> tuple[_File | None, list[ast.ClassDef]]:
+    def _class_nodes(self, kind: type) -> tuple[_File | None, Sequence[ast.ClassDef]]:
+        """The file a class was written in, and its definition there."""
         file = self._class_file(kind)
-        line = getattr(kind, "__firstlineno__", None)
-        return file, [] if file is None else file.defined(ast.ClassDef, kind.__name__, line)
+        line = _IN_CLASS(kind).get("__firstlineno__")
+        return file, [] if file is None else file.defined((ast.ClassDef,), kind.__name__, line)
 
-    def _users(self, home: _File) -> list[_File]:
-        """The files of the caller's own that hold ``home``'s module or something it defines, so may call into it."""
-        name = home.held.get("__name__")
-
-        def held(value: object) -> bool:
-            if isinstance(value, ModuleType):
-                return value.__dict__ is home.held
-            defined = value.__module__ if isinstance(value, FunctionType | type) else type(value).__module__
-            return defined == name
-
-        users = [
-            self._file(module, module.__dict__)
-            for module in list(sys.modules.values())
-            if isinstance(module, ModuleType)
-            and module.__dict__ is not home.held
-            and any(map(held, list(module.__dict__.values())))
+    def _holding(self, thing: object, home: _File | None) -> list[tuple[str, _File, ast.AST]]:
+        """What binds each name that holds ``thing``, in ``home`` and in every module of the caller's own, by that name:
+        the statement that built it, or took it from where it was built."""
+        places = [] if home is None else [(home, name) for name, value in list(home.held.items()) if value is thing]
+        places += [
+            (file, name) for file, name in self._loaded.holders(thing) if home is None or file.held is not home.held
         ]
-        return [each for each in dict.fromkeys(users) if each is not None and each is not home and not each.installed]
-
-    def _holding(self, thing: object, home: Mapping[str, Any]) -> list[tuple[str, _File, ast.AST]]:
-        """What binds each module's name that holds ``thing``, by that name: the statement that built it, or took it from
-        where it was built."""
-        found: list[tuple[str, _File, ast.AST]] = []
-        modules = [each for each in list(sys.modules.values()) if isinstance(each, ModuleType)]
-        for held in [home, *(each.__dict__ for each in modules if each.__dict__ is not home)]:
-            for name in [name for name, value in list(held.items()) if value is thing]:
-                module = next((each for each in modules if each.__dict__ is held), None)
-                file = next((each for each in self._files.values() if each is not None and each.held is held), None)
-                file = file or (None if module is None else self._file(module, held))
-                if file is None:
-                    continue
-                for binder in file.binders(file.tree).get(name, []):
-                    if not isinstance(binder, ast.Import | ast.ImportFrom):
-                        found += [(name, file, part) for part in file.parts(binder)]
-        return found
+        return [
+            (name, file, part)
+            for file, name in places
+            for binder in file.binders(file.tree).get(name, [])
+            if not isinstance(binder, ast.Import | ast.ImportFrom)
+            for part in file.parts(binder)
+        ]
 
     # --- what is read
 
-    def read(self, name: str, given: object) -> None:
+    def read(self, name: str, given: Any) -> None:
         """Read a callable, or a model, under ``name``."""
         if not self._first_time("read", name, id(given)):
             return
         if (asked := asked_of(given)) is not None:
             self._put(name, canonical_digest(asked))
-        elif isinstance(given, functools.partial):
+        elif _is(given, functools.partial):
             self._partial(name, given)
-        elif isinstance(given, MethodType):
-            if isinstance(given.__self__, type):
+        elif _is(given, MethodType):
+            if _is(given.__self__, type):
                 self._class(name, given.__self__)
             else:
                 self._object(name, given.__self__)
             self.read(name, given.__func__)
-        elif isinstance(given, FunctionType):
+        elif _is(given, FunctionType):
             self._function(name, given)
-        elif (wrapped := getattr(given, "__wrapped__", None)) is not None:
+        elif (wrapped := _held_by(given).get("__wrapped__")) is not None:
             self.read(name, wrapped)
-        elif isinstance(given, type):
+        elif _is(given, type):
             self._class(name, given)
         else:
             self._object(name, given)
@@ -661,7 +871,7 @@ class _Reader:
         if file.installed:
             # Another's code, read no further than itself, around functions and values of the caller's.
             for node in nodes:
-                self._put(name, _without_credentials(name, node))
+                self._put(name, file.text(name, node))
             for key in code.co_freevars:
                 if birth.itself(key):
                     self.read(key, held[key])
@@ -689,12 +899,12 @@ class _Reader:
         if name in self.texts:
             # Which arguments it fixes is written code, whether or not each one's source is found.
             self._put(name, f"partial({', '.join(values)})")
-        function = given.func.__func__ if isinstance(given.func, MethodType) else given.func
+        function: Any = given.func.__func__ if type(given.func) is MethodType else given.func
         file: _File | None = None
         nodes: Sequence[_Defined] = []
-        if isinstance(function, FunctionType):
+        if _is(function, FunctionType):
             file, nodes = self._function_nodes(function)
-        elif isinstance(function, type):
+        elif _is(function, type):
             file, nodes = self._class_nodes(function)
         placed = [f"argument {n}" for n in range(1, len(given.args) + 1)]
         sites, sure = self._sites(file, nodes, birth, placed, partial=True)
@@ -723,7 +933,7 @@ class _Reader:
         change it: one nothing written sets is not read."""
         kind = type(given)
         file, nodes = self._class_nodes(kind)
-        attributes = dict(getattr(given, "__dict__", {}))
+        attributes = dict(_held_by(given))
         if file is None or not nodes or file.installed:
             # Another's class: what is the caller's is the statement that made this one of it.
             self._as_held(name, self._born(given, {}), file)
@@ -746,13 +956,13 @@ class _Reader:
             self.unread(kind.__name__)
         setting = [
             (holder, where, part)
-            for holder, where, part in self._holding(given, file.held)
+            for holder, where, part in self._holding(given, file)
             if not any(site.file is where and where.within(site.node, part) for site in sites)
         ]
         for holder, where, part in setting:
             self.trace(holder, where, part)
         for key, held in attributes.items():
-            if isinstance(held, FunctionType) or asked_of(held) is not None:
+            if type(held) is FunctionType or asked_of(held) is not None:
                 self.read(key, held)
             elif not self._written_attribute(key, kind) and not any(_names(key, part) for _, _, part in setting):
                 self.unread(key)
@@ -785,13 +995,10 @@ class _Reader:
         """Read a piece of a file under ``name``, and follow each name it uses."""
         if not self._first_time("trace", name, id(node), id(birth)):
             return
-        self._put(name, _without_credentials(name, node))
+        self._put(name, file.text(name, node))
         self._traced.append((file, node))
-        for used in ast.walk(node):
-            if isinstance(used, ast.Name) and isinstance(used.ctx, ast.Load):
-                found = file.bound(used.id, used)
-                if found is None or not file.within(found.scope, node):
-                    self.follow(used, file, found, birth)
+        for used, found in file.used(node):
+            self.follow(used, file, found, birth)
 
     def follow(self, used: ast.Name, file: _File, found: _Binding | None, birth: _Birth | None) -> None:
         """Follow a name to what binds it: each way ends in source (:meth:`trace`) or in the name marked not read, but a
@@ -837,7 +1044,7 @@ class _Reader:
         except ImportError, ValueError:
             return False  # NOSILENT: a module that cannot be named is marked by the caller, or was never imported
         module = sys.modules.get(source)
-        if module is None or there not in module.__dict__ or isinstance(module.__dict__[there], ModuleType):
+        if not _is(module, ModuleType) or there not in _IN_MODULE(module) or _is(_IN_MODULE(module)[there], ModuleType):
             return False
         self._data(name, module, there)
         return True
@@ -846,22 +1053,25 @@ class _Reader:
         """Read data named as a module's attribute (``prompts.V2``) where that module writes it."""
         value = file.held.get(used.id)
         node: ast.AST = used
-        while isinstance(value, ModuleType) and isinstance(parent := file.parents.get(node), ast.Attribute):
-            if not isinstance(held := value.__dict__.get(parent.attr), ModuleType):
+        while _is(value, ModuleType) and isinstance(parent := file.parents.get(node), ast.Attribute):
+            if not _is(held := _IN_MODULE(value).get(parent.attr), ModuleType):
                 self._data(parent.attr, value, parent.attr)
             value, node = held, parent
 
-    def _data(self, name: str, module: ModuleType, there: str) -> None:
+    def _data(self, name: str, module: Any, there: str) -> None:
         """A name of another module: a model as what it asks, data as that module writes it, and code not at all."""
-        held = module.__dict__.get(there)
+        inside = _IN_MODULE(module)
+        held = inside.get(there)
         if (asked := asked_of(held)) is not None:
             self._put(name, canonical_digest(asked))
             return
-        if isinstance(held, FunctionType | type) or module.__name__ in sys.builtin_module_names:
+        path = inside.get("__file__")
+        if _is(held, FunctionType) or _is(held, type) or inside.get("__name__") in sys.builtin_module_names:
             return
-        file = self._file(module, module.__dict__)
-        if file is not None and file.installed:
+        if type(path) is str and _installed(path):
             return
+        written = _written_in(inside)
+        file = None if written is None else self._loaded.file(written, inside)
         binders = [] if file is None else file.binders(file.tree).get(there, [])
         if file is None or not binders:
             self.unread(name)
@@ -922,7 +1132,7 @@ class _Reader:
 
     def _as_held(self, name: str, birth: _Birth, file: _File | None) -> None:
         """Read what built a thing of another's code by the statements that hold it, the only ones that are the caller's."""
-        holding = self._holding(birth.thing, {} if file is None else file.held)
+        holding = self._holding(birth.thing, file)
         for _, where, part in holding:
             self.trace(name, where, part)
         if not holding:
@@ -944,7 +1154,7 @@ class _Reader:
         Where a module's name holds the thing, what binds that name is where it was built. Otherwise it is any call whose
         written arguments do not come to something else than it holds, and only the ones that come to exactly that where
         there is one."""
-        holding = [] if birth is None else self._holding(birth.thing, {} if file is None else file.held)
+        holding = [] if birth is None else self._holding(birth.thing, file)
         sites: list[_Site] = []
         out_of_sight = False
         uses: list[tuple[_File, ast.expr]] = []
@@ -969,8 +1179,7 @@ class _Reader:
     def _leads(self, sites: Sequence[_Site], uses: Sequence[tuple[_File, ast.expr]]) -> bool:
         """Whether what is written at ``sites``, followed through, comes to a use of what built the thing: a table filled
         out of sight does not."""
-        followed = _Reader()
-        followed._files = self._files
+        followed = _Reader(self._loaded)
         for site in sites:
             followed.trace(ITSELF, site.file, site.node)
         return any(there is file and file.within(use, node) for file, node in followed._traced for there, use in uses)
@@ -1031,7 +1240,7 @@ class _Reader:
             if method:
                 found += [(home, each) for each in home.attributes.get(defined.name, [])]
             if method or defined in home.binders(home.tree).get(defined.name, []):
-                for file in self._users(home):
+                for file in self._loaded.users(home, defined.name):
                     found += self._uses_elsewhere(file, defined.name, method)
         done: set[ast.AST] = set()
         for file, use in found:  # grows as it is read
@@ -1043,14 +1252,15 @@ class _Reader:
 
     @staticmethod
     def _uses_elsewhere(file: _File, name: str, method: bool) -> Iterator[tuple[_File, ast.expr]]:
-        """Where a file of another module names ``name``: as it imported it, or as an attribute of a module it imported."""
-        for node in ast.walk(file.tree):
-            if isinstance(node, ast.ImportFrom):
-                for alias in node.names:
-                    if alias.name == name:
-                        for each in file.names.get(alias.asname or name, []):
-                            if (bound := file.bound(each.id, each)) is not None and node in bound.by:
-                                yield file, each
+        """Where a file of another module names ``name``: as it imported it, by name or with all a module
+        holds, or as an attribute of a module it imported."""
+        for node, called in file.imports.get(name, []):
+            for each in file.names.get(called, []):
+                if (bound := file.bound(called, each)) is not None and node in bound.by:
+                    yield file, each
+        for each in file.names.get(name, []) if "*" in file.imports else ():
+            if file.bound(name, each) is None:
+                yield file, each
         for whole in file.attributes.get(name, []):
             root = file.bound(_root(whole), whole)
             if method or (root and any(isinstance(each, ast.Import | ast.ImportFrom) for each in root.by)):
@@ -1089,8 +1299,9 @@ class _Reader:
                 return
 
     def _site(self, file: _File, use: ast.expr, partial: bool, kind: bool) -> _Site | None:
-        """What is done with the function, or with the class where ``kind``, at ``use``: a call of it, or a partial made of it; :data:`_NOWHERE` where nothing
-        is built by it; ``None`` where it is handed on, to be called out of sight."""
+        """What is done with the function, or with the class where ``kind``, at ``use``: a call of it, or a partial made
+        of it; :data:`_NOWHERE` where nothing is built by it; ``None`` where it is handed on, to be called out of
+        sight."""
         parent = file.parents.get(use)
         call = parent if isinstance(parent, ast.Call) else None
         nothing = _Site(file, _NOWHERE)
@@ -1137,13 +1348,13 @@ class _Reader:
         )
 
 
-def _may_come_to(node: ast.AST, value: object) -> bool:
+def _may_come_to(node: ast.AST, value: Any) -> bool:
     """Whether an expression worked out in part as the program runs can have come to a value: an f-string only to a text
     that holds its written words in their order, and anything else to any."""
     if not isinstance(node, ast.JoinedStr):
         return True
     words = [str(each.value) for each in node.values if isinstance(each, ast.Constant)]
-    return isinstance(value, str) and re.search(".*".join(map(re.escape, words)), value, re.DOTALL) is not None
+    return _is(value, str) and re.search(".*".join(map(re.escape, words)), value, re.DOTALL) is not None
 
 
 def _names(key: str, node: ast.AST) -> bool:
@@ -1170,4 +1381,4 @@ def _spelled(node: ast.keyword | ast.FunctionDef | ast.AsyncFunctionDef) -> str 
 _NOWHERE = ast.Pass()
 
 
-__all__ = ["ITSELF", "NOT_READ", "asked_of", "pieces_moved", "pieces_of", "pieces_unread"]
+__all__ = ["ITSELF", "NOT_READ", "Loaded", "asked_of", "pieces_moved", "pieces_of", "pieces_unread"]
