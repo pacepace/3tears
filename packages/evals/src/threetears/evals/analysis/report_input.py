@@ -893,9 +893,9 @@ class Judged(_Part):
 
 
 class UnknownTrials(_Part):
-    """On a contrast of the pass, a check or a score, the trials the arms answered that were not read on it: a check was
-    never recorded on them, or the judge could not tell or was never asked. Its luck and range hold with every one of
-    them at either end of the scale."""
+    """On a contrast of the pass, a check or a score, the trials that were not read on it: a check was never recorded on
+    them, the judge could not tell or was never asked, or the arm failed before they could be read (which fails the pass,
+    so it leaves no pass unknown). Its luck and range hold with every one of them at either end of the scale."""
 
     arm: int = Field(description="The arm's.")
     arm_ran: int = Field(description="The trials the arm ran.")
@@ -1016,8 +1016,14 @@ class Contrast(_Part):
     unknown_passes: UnknownTrials | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="The answered trials that were not read on it, which the luck and its range allow for; none where "
-        "every one was, and where its scale has no ends.",
+        description="The trials that were not read on it, which the luck and its range allow for; none where every one "
+        "was, and where its scale has no ends (`unread_left_out`).",
+    )
+    unread_left_out: tuple[int, int] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="On a measure that declares no range, the control's trials and the arm's that were not read on it, and "
+        "that the contrast leaves out, since nothing bounds them; none where every one was read.",
     )
     delta_note: Literal["paired_cases", "adjusted"] | None = Field(
         default=None,
@@ -1052,6 +1058,7 @@ class Contrast(_Part):
                 "interval": other_way(self.interval),
                 "luck_range": other_way(self.luck_range),
                 "unknown_passes": None if self.unknown_passes is None else self.unknown_passes.turned(),
+                "unread_left_out": None if self.unread_left_out is None else self.unread_left_out[::-1],
                 "baseline": baseline,
                 "verdict": flipped.get(self.verdict, self.verdict),
                 "n_cases": self.control_n_cases if self.control_n_cases is not None else self.n_cases,

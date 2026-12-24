@@ -42,7 +42,7 @@ from threetears.evals.kernel.declaration import (
     AspectDesign,
 )
 from threetears.evals.kernel.host.measures import MeasureRegistry
-from threetears.evals.kernel.metrics import MetricDescriptor
+from threetears.evals.kernel.metrics import MetricDescriptor, summary_population
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.claims.readings import (
     CLAIM_LOST_OUTCOME,
@@ -55,7 +55,7 @@ from threetears.evals.kernel.claims.readings import (
     claim_reading_ranks,
     describe_judged_reading,
 )
-from threetears.evals.schema.models import SCALES, unit_dim_reading_names
+from threetears.evals.schema.models import RESERVED_DIM_IDS, SCALES, unit_dim_reading_names
 from threetears.evals.schema.reading_states import StateOf
 from threetears.evals.kernel.result_reading import ResultView
 from threetears.evals.kernel.result_condition import (
@@ -83,7 +83,7 @@ from threetears.evals.analysis.bundle.schema import (
     JudgedArm,
     JudgedMeasure,
 )
-from threetears.evals.analysis.bundle.measures import measure_collection
+from threetears.evals.analysis.bundle.measures import in_population, measure_collection
 
 
 #: A cell's two coordinates, ``(variant_key, apparatus_class_id)`` — how the per-arm surfaces key it.
@@ -193,41 +193,76 @@ def judged_rows_with_nulls(records: list[ScoreRecord]) -> Iterator[tuple[str, Sc
 
 
 #: The outcomes of a judged row with no value whose cell the reading applies to: something was there to read and nothing
-#: read it. A cell whose candidate said nothing holds nothing for a claim reading to be about, so it is not one, nor is
-#: one the harness faulted, which answered nothing.
+#: read it. A cell whose candidate answered and said nothing holds nothing for a claim reading to be about, so it is not
+#: one, nor is one the harness faulted, which answered nothing.
 _UNREAD_JUDGED_OUTCOMES: frozenset[str] = _NULL_JUDGED_OUTCOMES - {
     ResultOutcome.INFRA_EXCLUDE.value,
     CLAIM_SILENT_OUTCOME,
 }
 
 
+def projected_readings(records: Iterable[ScoreRecord]) -> dict[str, frozenset[str]]:
+    """The judged readings each case holds a value of that only the projection carries: a claim's, a unit dimension's and
+    the two reserved axes'. What a trial's own rubric scores say of its case is
+    :func:`~threetears.evals.kernel.scoring.case_readings`.
+
+    :param records: The projected rows, of every arm.
+    :return: Their names, by case, for the cases with one.
+    """
+    cases: dict[str, set[str]] = {}
+    for name, record in judged_values(list(records)):
+        if record.instrument is not None or record.unit_dim is not None or name in RESERVED_DIM_IDS:
+            cases.setdefault(record.test_case_id, set()).add(name)
+    return {case: frozenset(names) for case, names in cases.items()}
+
+
 def unread_by_case(
     members: Iterable[ResultView],
     judged_rows: Mapping[str, list[ScoreRecord]],
     applying: Mapping[str, frozenset[CaseReading]],
+    projected: Mapping[str, frozenset[str]],
+    catalog: Mapping[str, MetricDescriptor],
 ) -> dict[CaseReading, dict[str, int]]:
-    """How many of a cell's answered trials each reading applies to and was not read on, by case: what a comparison, a
-    guardrail and a bar on the reading count at each end of its scale before they claim anything of it.
+    """How many of a cell's trials each reading applies to and was not read on, by case: what a comparison, a guardrail
+    and a bar on the reading count at each end of its scale before they claim anything of it.
 
     What a trial's own checks, measures and rubric dimensions left unread is
-    :func:`~threetears.evals.kernel.scoring.unread_readings`. A reading made from the projection alone, a claim's or a
-    unit dimension's, is unread where its row says so (:data:`_UNREAD_JUDGED_OUTCOMES`): a trial with no row of one
-    held nothing for it to read.
+    :func:`~threetears.evals.kernel.scoring.unread_readings`, a trial its candidate failed included. Two things only the
+    projection and the catalog say:
+
+    - **A claim reading or a unit dimension's** is a share or a rate of what the candidate said. An answered trial is
+      unread on it where its row says so (:data:`_UNREAD_JUDGED_OUTCOMES`); one that said nothing, or has no row, held
+      nothing for it to read, which is an answer. A trial its candidate failed gave no such answer: what it would have
+      said is as unknown as how it would have been judged, so it is unread on each its case was read on elsewhere, and
+      one that said something first is read on that.
+    - **A measure of a turn's time or spend** (:func:`~threetears.evals.analysis.bundle.measures.in_population`) does not
+      apply to a trial its candidate failed before taking a turn, so such a trial is not unread on it.
 
     :param members: The cell's results, faulted and failed ones included.
     :param judged_rows: Projected judged-score rows by result id.
     :param applying: What each case was read on, over every arm (:func:`~threetears.evals.kernel.scoring.case_readings`).
+    :param projected: The readings only the projection carries that each case holds, over every arm
+        (:func:`projected_readings`).
+    :param catalog: The measures the caller reads, described, by name.
     :return: ``{reading: {test_case_id: trials}}``, for the readings and cases with one, cases in order.
     """
     found: dict[CaseReading, dict[str, int]] = {}
     for result in sorted(members, key=lambda one: one.test_case_id):
-        if classify_result(result) is not ResultOutcome.OK:
+        outcome = classify_result(result)
+        if outcome is ResultOutcome.INFRA_EXCLUDE:
             continue
-        unread = unread_readings(result, applying)
-        for dimension, record in judged_rows_with_nulls(judged_rows.get(result.id, [])):
+        rows = judged_rows.get(result.id, [])
+        lacking = projected.get(result.test_case_id, frozenset()) - {name for name, _ in judged_values(rows)}
+        if outcome is ResultOutcome.OK:
+            lacking &= RESERVED_DIM_IDS
+        unread = {*unread_readings(result, applying), *(("judged", name) for name in lacking)}
+        for dimension, record in judged_rows_with_nulls(rows):
             if record.value is None and record.outcome in _UNREAD_JUDGED_OUTCOMES:
                 unread.add(("judged", dimension))
         for reading in sorted(unread):
+            measure = catalog.get(reading[1]) if reading[0] == "measure" else None
+            if measure is not None and not in_population(summary_population(measure, "scored"), result):
+                continue
             cases = found.setdefault(reading, {})
             cases[result.test_case_id] = cases.get(result.test_case_id, 0) + 1
     return found
@@ -1142,5 +1177,6 @@ __all__ = [
     "member_run_ids",
     "non_faulted",
     "took_no_turn",
+    "projected_readings",
     "unread_by_case",
 ]

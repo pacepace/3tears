@@ -119,7 +119,7 @@ from threetears.evals.analysis.stats import (
     UNPAIRED_PROJECTION_CAP,
     bet_decided_at,
 )
-from threetears.evals.analysis.style import evidence_grade
+from threetears.evals.analysis.style import evidence_grade, unread_trials_said
 from threetears.evals.kernel.claims.readings import claim_reading_is_share
 from threetears.evals.kernel.metrics import ACCURACY_MEASURE, METRIC_DESCRIPTORS
 from threetears.evals.kernel.seeded_draw import SeededDraw
@@ -615,9 +615,10 @@ def _no_variation(
 
 
 def _comparison_cases(bundle: AnalysisContextBundle, comparison: FamilyComparison, *, noun: str = "") -> str:
-    """The cases a contrast's test read; how many each side ran that it left out, and whether the other side never ran
-    them, lost some, or answered them and was not read on them; and the trials it was read both ways over. ``noun`` follows the count of
-    cases where a sentence says it; a table's heading says it already."""
+    """The cases a contrast's test read; how many each side was read on that it left out, and whether the other side never
+    ran them, lost some, failed on them without answering, or answered them and was not read on them; and the trials it
+    was read both ways over. ``noun`` follows the count of cases where a sentence says it; a table's heading says it
+    already."""
     control, contrast = comparison.control, comparison.contrast
     if comparison.test == "paired":
         text = f"{control.n_cases} paired{noun}"
@@ -630,7 +631,7 @@ def _comparison_cases(bundle: AnalysisContextBundle, comparison: FamilyCompariso
     lost = {board.variant_key for board in bundle.scoreboard if set(board.lost) - {"pass_unread"}}
     for counts, why in (
         (
-            [(side, cell.n_left_out - cell.n_left_unread) for side, cell in sides],
+            [(side, cell.n_left_out - cell.n_left_unread - cell.n_left_failed) for side, cell in sides],
             "not run, or lost, by the other side"
             if any(
                 other.variant_key in lost and cell.n_left_out
@@ -638,6 +639,7 @@ def _comparison_cases(bundle: AnalysisContextBundle, comparison: FamilyCompariso
             )
             else "not run by the other side",
         ),
+        ([(side, cell.n_left_failed) for side, cell in sides], "the other side failed on them without answering"),
         ([(side, cell.n_left_unread) for side, cell in sides], "not read on the other side"),
     ):
         if left_out := [f"{count} of the {side}'s" for side, count in counts if count]:
@@ -1079,7 +1081,7 @@ def _added_words(
     by_luck: bool,
 ) -> str:
     """What a contrast's words add to its decision: when its bet decided it, why it was not tested or not decided, its
-    margin, its materiality.
+    margin, its materiality, and the trials it was decided without, as its measure declares no range.
 
     :param by_luck: Whether the decision is said by its luck: why the stricter test did not call it is then that test's
         own (:func:`_strict_cell`), never the change's.
@@ -1100,6 +1102,7 @@ def _added_words(
             if comparison.materiality == "immaterial" and comparison.verdict != "equivalent"
             else ""
         )
+        + (f" ({left_out})" if (left_out := unread_trials_said(0, sum(comparison.unread_left_out or ()))) else "")
     )
 
 

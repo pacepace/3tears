@@ -29,6 +29,7 @@ from threetears.evals.analysis.stats import ReadingCounts, contrast_cases, cover
 
 __all__ = [
     "Observations",
+    "cells_left_out",
     "cells_read",
     "cells_unknown",
     "comparison_luck",
@@ -187,6 +188,20 @@ def cells_unknown(
     if ends is None:
         return None
     return unknown_passes_of(*(_reading_counts(cell, kind, name, ends) for cell in cells))
+
+
+def cells_left_out(
+    cells: tuple[ArmCases, ArmCases], kind: Literal["trial", "measure", "judged"], name: str
+) -> tuple[int, int] | None:
+    """How many trials of two arms' cells were not read on a reading whose scale has no ends, and so are left out.
+
+    :param cells: The cell read against, and the compared one.
+    :param kind: The kind of reading.
+    :param name: Its key.
+    :return: The first's and the second's; None where every one was read.
+    """
+    first, second = (sum(cell.unknown_passes.get(kind, {}).get(name, ())) for cell in cells)
+    return (first, second) if first or second else None
 
 
 def _reading_counts(

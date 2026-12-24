@@ -147,9 +147,9 @@ from threetears.evals.analysis.style import (
     UNDECIDED_TERM,
     all_left_undecided,
     as_clause,
-    counted_both_ends,
     left_undecided,
     unknown_passes_said,
+    unread_trials_said,
 )
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import RateDrop
@@ -2823,7 +2823,7 @@ def bar_blocks(
                     said
                     for said in (
                         BAR_WORDS[status.status],
-                        counted_both_ends(bar_unread(status, reports[status.aspect].bundle)),
+                        unread_trials_said(*bar_unread(status, reports[status.aspect].bundle)),
                     )
                     if said
                 ),

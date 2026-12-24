@@ -22,7 +22,7 @@ from threetears.evals.analysis.report.model import (
 )
 from threetears.evals.analysis.report.words import BAR_DECISION_WORDS, guardrail_words, reading_heading, reason_words
 from threetears.evals.analysis.stats import INTERVAL_LEVEL
-from threetears.evals.analysis.style import counted_both_ends, declared_check_name, humanize
+from threetears.evals.analysis.style import declared_check_name, humanize, unread_trials_said
 from threetears.evals.kernel.campaign import ReadingKind
 from threetears.evals.kernel.surface import DecisionSurface, GuardrailCheck, GuardrailReadings
 
@@ -53,7 +53,7 @@ def _straddled(check: GuardrailCheck, ruler: MeasureRuler, forms: PageForms) -> 
         line * ruler.factor, delta_unit(ruler.unit), role="declared", measure=check.name, kind=check.reading
     )
     said = f"{declared.text}, the declared margin" if check.margin_declared else "zero, as no margin is declared"
-    unread = counted_both_ends(check.control.n_unread + check.contrast.n_unread)
+    unread = unread_trials_said(check.control.n_unread + check.contrast.n_unread)
     return "; ".join(
         filter(
             None,
@@ -91,6 +91,7 @@ def guardrail_verdicts(
             if check.interval is None
             else "interval_straddles"
         )
+        left_out = unread_trials_said(0, check.control.n_unread_left_out + check.contrast.n_unread_left_out)
         verdicts.append(
             Verdict(
                 kind="guardrail",
@@ -125,7 +126,8 @@ def guardrail_verdicts(
                     else f" ({reason_words(check.undecided_reason)})"
                     if check.undecided_reason
                     else ""
-                ),
+                )
+                + (f" ({left_out})" if left_out else ""),
             )
         )
     return verdicts
@@ -172,7 +174,7 @@ def bar_verdicts(
                     margin=read.margin,
                     margin_source="measure" if read.margin is not None else None,
                     words=BAR_DECISION_WORDS[read.decision]
-                    + (f" ({said})" if (said := counted_both_ends(read.n_unread)) else ""),
+                    + (f" ({said})" if (said := unread_trials_said(read.n_unread, read.n_unread_left_out)) else ""),
                 )
             )
     return verdicts

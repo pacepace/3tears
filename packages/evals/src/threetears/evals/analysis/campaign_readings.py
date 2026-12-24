@@ -97,7 +97,7 @@ from threetears.evals.analysis.stats import (
     interval_withheld,
     pooled_rate_interval,
 )
-from threetears.evals.analysis.style import counted_both_ends, code, measure_name, unknown_passes_said
+from threetears.evals.analysis.style import code, measure_name, unknown_passes_said, unread_trials_said
 from threetears.evals.kernel.analysis_measures import BarDecision, BarVerdict
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import CampaignArm
@@ -496,19 +496,19 @@ class BarStatus(EvalDocumentModel):
         )
     )
 
-    def reason(self, measure: str, *, unread: int = 0) -> str:
+    def reason(self, measure: str, *, unread: tuple[int, int] = (0, 0)) -> str:
         """Why, in one plain sentence naming the arm and the measure, the measure called ``measure``: worded when a
         page is rendered, since the readings hold the measure by its key and no name is evidence (owner ruling,
         2026-11-11). A page names it as its aspect's catalog does (:func:`reading_name`), or a goal check by its
         declared display name.
 
         :param measure: What the page calls the bar's measure.
-        :param unread: The arm's trials that were not read on it (:func:`bar_unread`), which the interval counts at
-            both ends.
+        :param unread: The arm's trials that were not read on it (:func:`bar_unread`): those the interval counts at
+            both ends, and those left out since the measure declares no range.
         :return: The sentence.
         """
         why = _BAR_STATES[self.decision][1]
-        if said := counted_both_ends(unread):
+        if said := unread_trials_said(*unread):
             why = f"{why} ({said})"
         return _bar_reason(self.arm_label, self.status, measure, why)
 
@@ -1872,21 +1872,22 @@ def _bar_statuses(
     return statuses
 
 
-def bar_unread(status: BarStatus, bundle: AnalysisContextBundle) -> int:
-    """The arm's answered trials that were not read on a bar's measure (:attr:`~threetears.evals.kernel.
-    analysis_measures.BarVerdict.n_unread`), over every rig it was read under.
+def bar_unread(status: BarStatus, bundle: AnalysisContextBundle) -> tuple[int, int]:
+    """The arm's trials that were not read on a bar's measure, over every rig it was read under.
 
     :param status: The arm against the bar.
     :param bundle: The evidence of its aspect.
-    :return: How many; 0 where every trial was read.
+    :return: How many its interval counts at both ends, and how many it leaves out, as the measure declares no range
+        (:class:`~threetears.evals.kernel.analysis_measures.BarVerdict`); 0 and 0 where every trial was read.
     """
-    return sum(
-        verdict.n_unread
+    verdicts = [
+        verdict
         for bar in bundle.bar_adjudications
         if bar.measure_id == status.measure
         for verdict in bar.verdicts
         if verdict.variant_key == status.arm
-    )
+    ]
+    return sum(one.n_unread for one in verdicts), sum(one.n_unread_left_out for one in verdicts)
 
 
 def reading_name(bundle: AnalysisContextBundle, measure: str) -> str:
