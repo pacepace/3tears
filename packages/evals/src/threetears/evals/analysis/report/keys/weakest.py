@@ -7,7 +7,16 @@ from dataclasses import replace
 from threetears.evals.analysis.report.keys.figure import Figure, _listed
 from threetears.evals.analysis.report.keys.names import reader_name
 from threetears.evals.analysis.report.keys.reads import _floor_rate, _gap_figure, _scale_of, pass_rate_measure
-from threetears.evals.analysis.report.keys.vocabulary import _level, _number, _refuse, _text, joint_level, looks_of
+from threetears.evals.analysis.report.keys.vocabulary import (
+    _level,
+    _number,
+    _refuse,
+    _text,
+    joint_level,
+    looks_of,
+    plan_unshown,
+)
+from threetears.evals.analysis.report.parts.words import UNSHOWN_LOOKS_LEVEL
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_margins import Margin, undecided_arms, weakest_margin
 from threetears.evals.analysis.stats import INTERVAL_LEVEL
@@ -84,6 +93,9 @@ def _weakest_interval(report_input: ReportInput, margin: Margin, path: str) -> F
         return replace(
             read, said_between=("the ", f" interval, adjusted for {_COMPARISONS_SLOT} comparisons"), joint=joint
         )
+    if plan_unshown(looks_of(report_input, margin.aspect)) is not None:
+        # A plain interval read more than once is each look's own: no level is one it holds at over them.
+        return _text(path, f"{UNSHOWN_LOOKS_LEVEL} interval", "which interval the weakest margin is read on")
     return replace(_level(path, INTERVAL_LEVEL, what), said_between=("the ", " interval"))
 
 

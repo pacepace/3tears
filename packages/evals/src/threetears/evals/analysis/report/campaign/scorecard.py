@@ -52,6 +52,7 @@ from threetears.evals.analysis.campaign_readings import (
     MeasureReading,
     PairReading,
     PASSED_READING,
+    measure_interval_withheld,
     reading_name,
     reading_reason,
 )
@@ -112,8 +113,8 @@ from threetears.evals.analysis.report.verdict import (
     not_graded_words,
     passed_clause,
 )
-from threetears.evals.analysis.caveats import UnkeptPlan, unkept_plan
-from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition
+from threetears.evals.analysis.caveats import UnkeptPlan
+from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition, plan_unshown
 from threetears.evals.analysis.report.keys.luck import ChangeLuck, pass_rate_change
 from threetears.evals.analysis.report.luck_words import (
     LIKELY_RANGE,
@@ -962,7 +963,7 @@ def _glyph_key(
     drops = Counter(row.arm for row in readings.readings if row.drop_interval is not None)
     sizes = {max(gains[arm], drops[arm]) for arm in {row.arm for row in readings.readings}}
     guarantee = joint_guarantee(readings.alpha, max(sizes, default=0), corrected=corrected)
-    if not levels or (unkept and guarantee is not None):
+    if not levels or unkept:
         interval_said = "its interval"
     elif guarantee is None:
         interval_said = f"its {_level_text(forms, min(levels))} interval"
@@ -1277,15 +1278,14 @@ def _level_lines(
 
 
 def _unkept(readings: CampaignReadings, reports: Mapping[str, Report]) -> list[tuple[str, UnkeptPlan]]:
-    """Each aspect on which the campaign's plan (``planned_looks``) is not shown held on the bounded test every pass
-    rate here is read by (:func:`~threetears.evals.analysis.caveats.unkept_plan`), with why. A candidate's family runs
+    """Each aspect on which the campaign's level is not shown to hold over the looks taken, under its plan
+    (``planned_looks``) or with none, on the bounded test every pass rate here is read by
+    (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`), with why. A candidate's family runs
     across its aspects, so one aspect not shown is its family's level not shown."""
-    if readings.planned_looks is None:
-        return []
     found = []
     for aspect in readings.aspects:
         looks = reports[aspect].bundle.reading_scope.looks if aspect in reports else None
-        if looks is not None and (unkept := unkept_plan(looks, ("bounded",), planned=readings.planned_looks)):
+        if (unkept := plan_unshown(looks, ("bounded",), planned=readings.planned_looks)) is not None:
             found.append((aspect, unkept))
     return found
 
@@ -1299,10 +1299,10 @@ def _plan_lines(
 ) -> list[str]:
     """The plan's ``level`` with its condition (``plan_condition``), one per reason and count, naming each aspect's
     rate as its page names it (:func:`rate_words`)."""
-    grouped: dict[tuple[str, int | None], tuple[UnkeptPlan, list[str]]] = {}
+    grouped: dict[tuple[str, int | None, bool], tuple[UnkeptPlan, list[str]]] = {}
     for aspect, plan in unkept:
         noun = rate_words([reports[aspect].bundle]).noun if aspect in reports else PASS_WORDS.noun
-        grouped.setdefault((plan.why, plan.taken), (plan, []))[1].append(f"{noun} on {names(aspect)}")
+        grouped.setdefault((plan.why, plan.taken, plan.at_least), (plan, []))[1].append(f"{noun} on {names(aspect)}")
     return [plan_condition(level, plan, named, per_arm=per_arm) for plan, named in grouped.values()]
 
 
@@ -2025,12 +2025,12 @@ def pair_blocks(
         )
     )
     notes = [CHOICE_NOTE]
+    unkept = _unkept(readings, reports)
     if (guarantee := joint_guarantee(readings.alpha, len(levels))) is not None:
         # The package's own words state what the pairs' intervals guarantee together (owner ruling, level in
-        # headings): each pair's own step-down level is the Method's, never this line's. Where the plan of looks they
-        # are read under is not shown to hold it, the level is stated with its condition.
+        # headings): each pair's own step-down level is the Method's, never this line's. Where they are not shown to
+        # hold it over the looks taken, the level is stated with its condition.
         joint = FAMILY_LEVEL_TEMPLATE.format(joint=_level_text(forms, guarantee[0]), size=guarantee[1])
-        unkept = _unkept(readings, reports)
         notes += (
             _plan_lines(joint, unkept, names, False, reports)
             if unkept
@@ -2038,6 +2038,7 @@ def pair_blocks(
         )
     elif levels:
         notes.append(f"Each interval is read at {_level_text(forms, levels[0])}.")
+        notes += _plan_lines(_level_text(forms, 1 - readings.alpha), unkept, names, False, reports)
     notes += [
         _rig_line(names(pair.aspect), f"the difference between {pair.first_label} and {pair.second_label}", pair.rig)
         for pair in readings.pairs
@@ -2237,8 +2238,11 @@ def measure_blocks(
             else _measured(reading, forms, rate=rate, bundle=reports[reading.aspect].bundle)
             if ruler is None
             else _money_cell(forms, reading.measure, reading.value, None),
+            # A mean whose interval the engine withheld says why where the interval would stand (#1185).
             "interval": None
             if nothing
+            else measure_interval_withheld(reading, reports[reading.aspect].bundle)
+            if reading.interval is None
             else _measured_interval(forms, reading.measure, reading.interval)
             if ruler is None
             else _money_interval(forms, reading.measure, reading.interval),
@@ -2406,8 +2410,12 @@ def _turned_matrix(
             if key in rates and cell.is_number:
                 # A rate states its percent on the figure here, where no head names it.
                 cell = cell.model_copy(update={"unit": PERCENT, "value_text": forms.unit_on(cell.figure, PERCENT)})
+            # A mean whose interval the engine withheld says why in the interval's column, not beside its value.
+            withheld = measure_interval_withheld(reading, reports[aspect.label].bundle)
+            if withheld is not None and cell.flag == withheld:
+                cell = cell.model_copy(update={"flag": None})
             interval = (
-                None
+                withheld
                 if cell.low is None or reading.interval is None
                 else forms.bracketed(key, reading.value, *reading.interval)[1].text
             )
@@ -2467,8 +2475,10 @@ def _measure_cell(
     if len(found) > 1:
         return TableCell(value=None, flag="split by setup")
     (reading,) = found
+    # A mean whose interval the engine withheld says why beside it, as its aspect's page does (#1185).
+    withheld = None if bundle is None else measure_interval_withheld(reading, bundle)
     if ruler is not None:
-        return _money_cell(forms, reading.measure, reading.value, reading.interval)
+        return _money_cell(forms, reading.measure, reading.value, reading.interval, flag=withheld)
     if reading.value is None:
         return TableCell(value=None)
     figure = forms.level(reading.measure, reading.value)
@@ -2478,7 +2488,7 @@ def _measure_cell(
         _rate_count(reading.passed, reading.trials, reading.cases, ungraded=_ungraded(bundle, reading.arm))
         if reading.passed is not None and reading.trials is not None
         else (counts or {}).get((reading.aspect, reading.arm, reading.measure))
-    )
+    ) or withheld
     # Bare: a rate's head names its percent, and any other measure's head its name.
     if reading.interval is None:
         cell = TableCell(value=figure.held, value_text=figure.digits, flag=count)
@@ -2553,14 +2563,21 @@ def _money_label(ruler: MoneyRuler) -> str:
     return f", {ruler.words('replies')}"
 
 
-def _money_cell(forms: PageForms, key: str, value: float | None, interval: tuple[float, float] | None) -> TableCell:
+def _money_cell(
+    forms: PageForms,
+    key: str,
+    value: float | None,
+    interval: tuple[float, float] | None,
+    *,
+    flag: str | None = None,
+) -> TableCell:
     """A money figure on its measure's ruler, in its one form, its interval where given: drawn beside it, the form then
-    holding the interval's ends too."""
+    holding the interval's ends too; where the engine withheld its interval, the reason beside it (``flag``)."""
     if value is None:
         return TableCell(value=None)
     if interval is None:
         figure = forms.level(key, value)
-        cell = TableCell(value=figure.held, unit=figure.unit, value_text=figure.text)
+        cell = TableCell(value=figure.held, unit=figure.unit, value_text=figure.text, flag=flag)
     else:
         figure, ends = forms.bracketed(key, value, *interval)
         factor = forms.measure(key).factor

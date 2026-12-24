@@ -32,7 +32,7 @@ from threetears.evals.analysis.bundle.assemble import assemble_context_bundle
 from threetears.evals.analysis.bundle.cell_reads import judged_rows_with_nulls
 from threetears.evals.analysis.bundle.measures import measure_collection
 from threetears.evals.analysis.frozen_cases import FrozenCaseReading
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, SKEWED_INTERVAL_WITHHELD, bar_seed, mean_interval
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, bar_seed, interval_withheld, mean_interval
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.host.bars import Bar, BarProposal, BarRegistrationError, BarRegistry, no_better_end
 from threetears.evals.kernel.numbers import format_number, spell_share
@@ -111,12 +111,14 @@ def propose_bars(
     it describe one set of observations. For a measure with a declared range it is the one the cell's summary
     states. For a measure with none it is the clustered t interval, which is what the summary states except on a
     spend or a time: those state a wider one, read on the log scale as well, whose upper end on a few skewed cases
-    is many times the mean, so a bar moved toward it is one no regression breaks. The bar is still read on the wider
+    is many times the mean, so a bar moved toward it is one no regression breaks (a count's upper end reaches a
+    little past the t interval's too). The bar is still read on the wider
     interval, and no miss rate is claimed for an unchanged incumbent at such a seed. A cost or latency measure is over the turns the incumbent took
     (population ``delivered``), as its bar will be read; an incumbent none of whose calls took a turn has
     no such interval, and nothing is proposed on it. Nor is anything proposed on a measure observed fewer
     than two times: one value has no interval to account for its own error; nor on a spend or a time with under
-    five cases above zero, which states none (``stats.SKEWED_INTERVAL_WITHHELD`` is the reason given).
+    five cases above zero, or on a measure every case of which read zero, which state none
+    (``stats.interval_withheld`` is the reason given).
 
     A judged dimension's mean and interval are its bar adjudication's on the cell — the judge's scores over the
     cell's non-faulted results, on the dimension's scale — and the same two refusals hold: none on one scored
@@ -211,7 +213,7 @@ def _propose_on_measures(
             continue
         if summary.ci_low is None or summary.ci_high is None:
             not_proposed[summary.name] = (
-                f"{SKEWED_INTERVAL_WITHHELD} ({summary.n_independent} cases), so nothing would account for the "
+                f"{interval_withheld(summary.sem)} ({summary.n_independent} cases), so nothing would account for the "
                 "seed's own error"
                 if summary.sem is not None
                 else f"it was observed {summary.n} time(s), and a single observation has no interval to seed a "

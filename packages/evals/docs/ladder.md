@@ -373,16 +373,25 @@ Where its runs are kept in a store that outlives the run (a file, or a host's), 
   of cases declared ahead: a mixture of fixed betting fractions, weighted toward the larger ones so a few cases can
   grow it, over the cases in an order fixed before any answer. A reading after you add cases is the same bet read
   later, so stopping when it first decides keeps the error it states.
-- **What starts a new comparison.** Change an arm's name, model or levers, the control, a grader's name or what it
-  declares (its range, direction, margin or guard), a judge's model or criteria, the question or its margin, or the
-  repeats, or edit, move or remove an invoice already run, and every case runs again as a new comparison; the print
-  names what changed (`A new comparison: ...`).
-- **What does not.** An arm is known by its name, model and levers, and a grader by its name and declaration (a judge
-  by its model and criteria), never by its code. A runner or a grader function edited under the same name continues
-  the comparison, its new cases pooled with the ones run before, as the continuation's sentence says: after changing a
-  prompt or a grader's code, give the eval a new `name=` (or another scope or store) to compare it afresh. A store kept
-  in memory (`store=":memory:"`) keeps nothing between runs, so each run there is a new comparison, and the line under
-  the first line says so in place of the one above.
+- **What starts a new comparison.** Edit a `Model.prompt` arm (its prompt, system message, answer schema, model or
+  settings), or change an arm's name or levers, the control, a grader's name or what it declares (its range, direction,
+  margin or guard), a judge's model, its settings or criteria, the question or its margin, or the repeats, or edit, move
+  or remove an invoice already run, and every case runs again as a new comparison; the print names what changed
+  (`A new comparison: v2's prompt changed ...`). So does a `Log` whose outputs for the cases already graded changed.
+- **Why an edit runs the control again too.** You edited v2 after reading v1's answers. If v2 looked better by luck, an
+  edit no better than it looks better against the same stored answers far more often than against new ones.
+- **What does not.** A plain function's code is not all it depends on, so an edit to one, a runner's or a grader's, does
+  not start a new comparison by itself. Where the edit is in the function, or in a constant or helper of its own file
+  that it uses, the print and the page open with it (`v2's code (PROMPT) changed after these 24 cases ran ...`): the
+  figures below that line are about the code as it was, or about both together once cases are added. Give the eval a new
+  `name=` (or another scope or store) to test the edit. An edit to another module's code, or to a file the function
+  opens, is not noticed; a comment or a reformatting is no edit. Build an arm with `Model.prompt` and none of this is
+  yours to remember.
+- **A comparison stored by an earlier version** recorded none of this, which is neither "changed" nor "the same": a
+  `Model.prompt` arm, a log or a judge starts a new comparison once, and a function's continues, its print opening
+  with what is not known.
+- **A store kept in memory** (`store=":memory:"`) keeps nothing between runs, so each run there is a new comparison,
+  and the line under the first line says so in place of the one above.
 - **A run that stopped.** A run stopped by its cost cap, a replay miss or an interrupt is kept as it ran: every answer
   it recorded counts, and running it again (with the cap raised) runs only what it never recorded, a case's missing
   arms and repeats as well as the cases it never reached, and the comparison finishes. Interrupt it once (Ctrl+C) and
@@ -770,7 +779,7 @@ writer: lead-first against shipped, 7 held-out case(s) x 1, judged by google/gem
 | Report finished | 43% (3 of 7) | 86% (6 of 7) |
 | Bounces | 0.9 | 1.0 |
 ...
-| Must-fix findings open | 0.43 | 0.29 |
+| Must-fix findings open | 0.4 | 0.3 |
 | Should-fix findings open | 2.43 | 1.57 |
 ...
 | Writer turns | 12.57 | 12.29 |
@@ -809,7 +818,7 @@ Further down it reads the two code measures that moved most:
 
 ```text
 | Report finished | 43% (16 to 75) | 86% (49 to 97) | +43 pts | 25% of the time | only 7 cases, too few to tell | 0 to +100 pts | 7 paired |
-| Must-fix findings open | 0.43 (0 to 0.92) | 0.29 (0 to 0.98) | -0.14 | almost always | only 7 cases, too few to tell | -0.67 to +0.33 | 7 paired |
+| Must-fix findings open | 0.4 (0 to 1.3) | 0.3 (0 to 2.2) | -0.1 | almost always | only 7 cases, too few to tell | -0.7 to +0.3 | 7 paired |
 ```
 
 | What | Recorded |
@@ -831,7 +840,7 @@ its two orders agreed on only 4 of 7 cases: which page it read first moved its a
 reading is void. Recorded again and again on the same seven cases, a few lines of the pages
 apart each time, the judge has read between 43% and 73%, which is why seven cases decide nothing. Two code measures differ, and luck could easily
 give either: 6 of 7 lead-first reports finished against 3 of 7, with fewer must-fix findings left
-open (0.29 a report against 0.43). That preference is the promotion read's primary reading, fixed before the run: it
+open (0.3 a report against 0.4). That preference is the promotion read's primary reading, fixed before the run: it
 reads `promote` only when the preference favours the candidate on enough held-out cases, no gated reading regressed
 and every guardrail held, and it counts only while the judge's two orders agree on at least 0.7 of the cases. Here
 they do not, so the pass gives no size that would settle it, and 7 held-out cases, each written once (k=1), would

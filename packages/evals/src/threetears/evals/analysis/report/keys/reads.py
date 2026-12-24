@@ -52,10 +52,14 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _task,
     _text,
     _unstated,
+    at_each_look,
+    looks_of,
+    plan_unshown,
 )
 from threetears.evals.analysis.report.number_forms.kinds import Role
 from threetears.evals.analysis.report.setting_words import arm_setting_said
-from threetears.evals.analysis.report.words import given_name, written_reason
+from threetears.evals.analysis.report.parts.words import AT_EACH_LOOK, PLANNED_ALPHA_TEMPLATE
+from threetears.evals.analysis.report.words import disclosure_at_each_look, given_name, written_reason
 from threetears.evals.analysis.report_input import (
     Arm,
     Aspect,
@@ -84,6 +88,7 @@ from threetears.evals.analysis.report_margins import (
     lead_aspect,
     on_aspect,
 )
+from threetears.evals.analysis.significance import looks_confidence
 from threetears.evals.analysis.stats import INTERVAL_LEVEL
 from threetears.evals.analysis.style import lever_reader_name
 from threetears.evals.kernel.metrics import goal_check_of
@@ -289,10 +294,11 @@ def _reading_figure(report_input: ReportInput, aspect: Aspect, arm_id: str, stat
     if statistic == "margin":
         return _number(path, reading.margin, "the reading's margin", "points")
     if statistic == "level":
-        # The level of the interval `interval`, `low` and `high` read (within_interval): the nominal one, with no
-        # correction. gain_confidence is the gain interval's, which no reading key reads.
-        stated = INTERVAL_LEVEL if reading.within_interval is not None else None
-        return _level(path, stated, "the interval's level")
+        # The level of the interval `interval`, `low` and `high` read (within_interval): the nominal one, tightened by
+        # a plan of looks and by nothing else. gain_confidence is the gain interval's, which no reading key reads.
+        planned = aspect.looks.planned if aspect.looks is not None else None
+        stated = looks_confidence(INTERVAL_LEVEL, planned) if reading.within_interval is not None else None
+        return at_each_look(report_input, aspect.id, _level(path, stated, "the interval's level"))
     if statistic == "verdict":
         return _text(path, reading_said(report_input, aspect.id, reading), "the reading")
     if statistic == "why":
@@ -386,7 +392,7 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
             raise _unstated(path, "names a cost as a multiple of the control's, and the two are no money both spent")
         return Figure(path=path, kind="number", value=multiple, scale="plain", unit=MULTIPLE_UNIT)
     if statistic == "level":
-        return _text(path, contrast.level, "the interval's level")
+        return at_each_look(report_input, contrast.aspect, _text(path, contrast.level, "the interval's level"))
     if statistic in ("n_cases", "control_n_cases"):
         cases = getattr(contrast, statistic)
         if cases is None:
@@ -1004,7 +1010,7 @@ def _family(report_input: ReportInput, values: tuple[str, ...], path: str) -> Fi
         )
     if not families:
         raise _refuse(path, "reads the one contrast family, and the input holds 0")
-    return _family_figure(families[0], field, path)
+    return _family_figure(report_input, families[0], field, path)
 
 
 def _aspect_family(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
@@ -1017,7 +1023,7 @@ def _aspect_family(report_input: ReportInput, values: tuple[str, ...], path: str
         raise _refuse(
             path, f"names aspect {aspect_id}'s contrast family, and the input holds {len(held)} on it; name one: {keys}"
         )
-    return _family_figure(report_input.contrast_families[held[0]], field, path)
+    return _family_figure(report_input, report_input.contrast_families[held[0]], field, path)
 
 
 def _family_places(report_input: ReportInput, _: tuple[str, ...]) -> list[str]:
@@ -1026,15 +1032,32 @@ def _family_places(report_input: ReportInput, _: tuple[str, ...]) -> list[str]:
 
 def _indexed_family(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
     index, field = values
-    return _family_figure(report_input.contrast_families[int(index)], field, path)
+    return _family_figure(report_input, report_input.contrast_families[int(index)], field, path)
 
 
-def _family_figure(family: ContrastFamily, field: str, path: str) -> Figure:
-    if field == "alpha":
-        return _number(path, family.alpha, "the family's alpha", "plain")
+def _family_figure(report_input: ReportInput, family: ContrastFamily, field: str, path: str) -> Figure:
+    """One field of a family. Where its level is not shown to hold over the looks its comparisons had
+    (:func:`plan_unshown`), its alpha, its level and what its disclosure says they hold together at are each said of
+    what they do hold for: each look, or the looks planned."""
     if field == "family_size":
         return _number(path, family.family_size, "the family's size", "count")
-    return _text(path, getattr(family, field), f"the family's {field}")
+    unshown = plan_unshown(looks_of(report_input, family.aspect))
+    if field == "alpha":
+        read = _number(path, family.alpha, "the family's alpha", "plain")
+        if unshown is None:
+            return read
+        # Under a plan the family's alpha is the plan's, and each look reads at its share of it.
+        several = (unshown.planned or 1) > 1
+        return replace(
+            read,
+            said_between=("", PLANNED_ALPHA_TEMPLATE.format(planned=unshown.planned) if several else AT_EACH_LOOK),
+        )
+    read = _text(path, getattr(family, field), f"the family's {field}")
+    if field == "level":
+        return at_each_look(report_input, family.aspect, read)
+    if field == "disclosure" and unshown is not None:
+        return replace(read, value=disclosure_at_each_look(str(read.value)))
+    return read
 
 
 def _latency(report_input: ReportInput, _: tuple[str, ...], path: str) -> Figure:

@@ -1990,6 +1990,7 @@ def _departure(storage: CampaignStore, run_id: str, scope_id: str, *, at: str) -
         at=at,
         first_result_at=min(scored)[1] if scored and not unordered else None,
         launch=run.launch_group_id if run is not None else None,
+        empty=run is not None and not scored and not unordered,
     )
     return _Departure(change, unordered)
 

@@ -17,7 +17,9 @@ something to qualify adds a raiser and one row of :data:`CLASS_OF_KIND`, and ren
   counted, every arm whose identity is not one cell, and, where the builder holds the bundle, what only the bundle
   holds of an arm not being one cell (an arm read per answering model, an arm holding several cells of one rig), all
   grouped once; then every check of a judge that does not speak for it (a claim criterion's readings sharing one
-  caveat per question and rater), every claim criterion whose readings lost cells, hold cells still pending, hold
+  caveat per question and rater), every aspect an arm lost trials on whose bars, contrasts or pass^k read only the
+  trials that are left (``trials_lost:<aspect>``, reason ``trials_lost``), every claim criterion whose readings lost
+  cells, hold cells still pending, hold
   cells the host's claim reader could not read, hold cells whose candidate said nothing, or had claims skipped past
   the web budget (``claims_lost:<criterion>``, ``claims_pending:<criterion>``, ``claims_unread:<criterion>``,
   ``claims_silent:<criterion>``, ``claims_unchecked:<criterion>``, ``claims_dropped:<criterion>``,
@@ -141,6 +143,7 @@ from threetears.evals.analysis.report_margins import (
     aspect_board,
     criterion_figures,
     criterion_other_aspect,
+    lead_aspect,
 )
 from threetears.evals.analysis.separation import (
     POWER,
@@ -156,6 +159,7 @@ from threetears.evals.analysis.significance import MeasuredRate, SeparationTest,
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, SMALL_N_BAND_FLOOR
 from threetears.evals.kernel.declaration import ArmDisposition, CampaignCall
 from threetears.evals.kernel.host.profile import CANDIDATE_MODEL_LEVER
+from threetears.evals.kernel.metrics import FRONTIER_RANKING_MEASURE
 from threetears.evals.schema.reading_states import CaveatClass, CaveatReach, Coordinate, ReadingState, Reason
 
 #: Nothing is declared yet: the list's readers are the report input's builder and the page's thin reads of it.
@@ -188,6 +192,9 @@ CLASS_OF_KIND: Final[Mapping[str, CaveatClass | None]] = MappingProxyType(
         "claims_web_unstored": "B",  # a re-grade had no stored web check for some claims: read unverifiable
         "claims_web_lost": "B",  # some cells' web steps failed, a cause apart from the budget: read unverifiable
         "claims_web_replayed": "B",  # some cells' web checks read a recording, never a live search
+        # An arm lost trials to the test setup, and a verdict on its aspect reads only the trials that are left: no
+        # best and worst outcome was given the lost ones, as a floor and a reading against the control give them.
+        "trials_lost": "B",
         "request_settings": "B",  # default: the code page's "request settings not confirmed"
         # C: an instrument on an asked reading is unchecked, or checked against a model only.
         "judge_uncalibrated": "C",
@@ -268,6 +275,8 @@ _REMEDY_OF_KIND: Final[Mapping[str, Remedy]] = MappingProxyType(
         "claims_web_unstored": "run_live",
         "claims_web_lost": "repair_rig",
         "claims_web_replayed": "run_live",
+        # The rig lost the trials: what closes it is the rig's repair, as the reason it carries says.
+        "trials_lost": "repair_rig",
         "request_settings": "record_and_rerun",
         "judge_uncalibrated": "check_against_people",
         "judge_partly_uncalibrated": "check_against_people",
@@ -1036,19 +1045,21 @@ class UnkeptPlan(NamedTuple):
     :ivar why: More taken than planned (``past``), a count that may be short (``uncounted``), or within the plan a test
         :func:`~threetears.evals.analysis.significance.plan_kept` does not show (``sized``).
     :ivar tests: The tests it is not shown on: for ``sized`` those ``plan_kept`` does not show, else every test given.
+    :ivar at_least: Whether ``taken`` is a lower count, so a page says at least that many.
     """
 
     planned: int | None
     taken: int | None
     why: Literal["past", "uncounted", "sized"]
     tests: tuple[SeparationTest, ...]
+    at_least: bool = False
 
 
 def unkept_plan(
     looks: Looks, tests: Iterable[SeparationTest] | None = None, *, planned: int | None = None
 ) -> UnkeptPlan | None:
     """Whether an aspect's looks are shown to hold the level they are read for, the one decision of it: the caveat on
-    looks (:func:`_looks`) is raised where not, and a page prints a plan's level only where it is. Shown where the looks
+    looks (:func:`_looks`) is raised where not, and a page prints a level only where it is. Shown where the looks
     taken are at most the plan (one, with none), exactly counted, and kept on each test (``plan_kept``); looks not
     recorded where the stored evidence changed at most once. It decides what is said, never how a reading was read.
 
@@ -1065,7 +1076,7 @@ def unkept_plan(
         # Looks not recorded: a single change of the stored evidence is one look; more could be any number.
         return UnkeptPlan(plan, taken, "uncounted", used) if (looks.evidence_changes or 0) > 1 else None
     if taken > (plan or 1):
-        return UnkeptPlan(plan, taken, "past", used)
+        return UnkeptPlan(plan, taken, "past", used, looks.lower_bound)
     if plan is None:
         return None
     if looks.lower_bound:
@@ -1162,9 +1173,76 @@ def from_states(report_input: ReportInput, bundle: CampaignBundle | None = None)
         *_from_facts(report_input, facts),
         *_checks(report_input),
         *_aa_checks(report_input),
+        *_lost_trials(report_input),
         *_claims(report_input),
         *_looks(report_input),
     ]
+
+
+#: The bar statuses that claim something of an arm: unclear claims nothing a lost trial could overturn.
+_BAR_CLAIMS: Final = frozenset({"met", "missed"})
+
+
+def _lost_arms(report_input: ReportInput, aspect_id: str | None) -> set[str]:
+    """The arms that lost trials on an aspect (None: an input that holds none, on its one scoreboard): each whose
+    scoreboard row there counts a trial lost to the test setup, and each a run came up short for
+    (``caveats.short_runs``: cells that never started are in no row's lost count, and are lost all the same). A short
+    run names no aspect, so it counts on every aspect its arm has a row on; one that names no arm counts for every
+    arm."""
+    board = aspect_board(report_input, aspect_id)
+    lost = {arm for arm, row in board.items() if sum(row.lost.values()) > 0}
+    for short in report_input.caveats.short_runs:
+        lost |= set(board) if short.arm is None else {short.arm} & set(board)
+    return lost
+
+
+def _lost_trials(report_input: ReportInput) -> Iterator[CaveatEntry]:
+    """A caveat per aspect on which an arm lost trials and a verdict reads only the trials that are left (#1180).
+
+    A floor and a reading against the control give every lost trial its best and its worst outcome, and stand only
+    where both agree (:mod:`~threetears.evals.analysis.floors`, :mod:`~threetears.evals.analysis.campaign_readings`).
+    Three verdicts do not: a bar's (met or missed), a contrast's (a gain, a drop or an equivalence, of an arm that
+    lost trials or against one that did), and a comparison of pass^k. Each of those on the aspect is named in the
+    caveat's readings, with the arms that lost; a verdict that claims nothing (unclear, not separated, untested) is
+    not, since no lost trial could overturn it. The reason is ``trials_lost``, so it ranks with the evidence that is
+    not whole and its remedy is the rig's repair.
+
+    :param report_input: The report input.
+    :return: The caveats, in the aspects' order.
+    """
+    lead = lead_aspect(report_input)
+    asked = {aspect.id for aspect in asked_aspects(report_input)}
+    # An input that holds no aspect has one scoreboard and reads every bar and contrast on it.
+    places: list[Aspect | None] = list(report_input.aspects) or [None]
+    for aspect in places:
+        here = aspect.id if aspect is not None else None
+        lost = _lost_arms(report_input, here)
+        if not lost:
+            continue
+        touched: dict[str, set[str]] = {}
+        for bar in report_input.bars:
+            if (aspect is None or bar.aspect == here) and bar.arm in lost and bar.status in _BAR_CLAIMS:
+                touched.setdefault(bar.measure, set()).add(bar.arm)
+        for contrast in report_input.contrasts:
+            if (contrast.aspect or lead) != (here or lead) or contrast.verdict not in _CLAIMS:
+                continue
+            if sides := {contrast.arm, contrast.control} & lost:
+                touched.setdefault(contrast.measure, set()).update(side for side in sides if side is not None)
+        for compared in (aspect.pass_k if aspect is not None else None) or ():
+            if measured := lost - set(compared.unmeasured_for):
+                touched.setdefault(FRONTIER_RANKING_MEASURE, set()).update(measured)
+        if not touched:
+            continue
+        arms = set().union(*touched.values())
+        yield _entry(
+            report_input,
+            "trials_lost" if here is None else f"trials_lost:{here}",
+            "trials_lost",
+            "report" if not asked or here is None or here in asked else "scoped",
+            reason="trials_lost",
+            arms=[arm.id for arm in report_input.arms if arm.id in arms] or sorted(arms),
+            readings=[f"{here or ''}/{measure}" for measure in sorted(touched)],
+        )
 
 
 #: The claim caveats, by the count on a claim reading's input that raises each.

@@ -196,7 +196,6 @@ def kept_listed(head: AnalysisHead) -> ListedAnalysis | None:
 
 
 __all__ = [
-    "LISTED_VERSION",
     "ListedAnalysis",
     "ListedArm",
     "ListedEvidence",
