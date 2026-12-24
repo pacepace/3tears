@@ -7973,6 +7973,13 @@ class ClaimGrade(CoreShapeModel):
         "readings rest on the original run's searches and windows, a known input difference from a cell that searched "
         "live, so it joins the criterion's definitions coordinate and the two never pool. Left out while False.",
     )
+    truth_sourced: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Whether anything could check the cell's claims for truth: a key fact of the case, a case document, "
+        "or a web search the criterion declares. False: every claim reads unverifiable whatever it says, so the cell "
+        "carries no false-claims reading, never 0. None (left out) on a grade stored before it, and for a silent cell.",
+    )
 
     @model_validator(mode="after")
     def _references_resolve(self) -> Self:
@@ -7986,7 +7993,8 @@ class ClaimGrade(CoreShapeModel):
             twice, of a restatement, or for a claim not checked; a claim's verdict that is not the one its web check
             gives; a claim grounded where the ground step was lost, or unresolved where it was lost to anything but its
             unresolved ceiling, or an unresolved claim's grounded not False where the step stands and not None where
-            it was lost; a claim or a dropped item in a segment the grade digests none of; or a grade that made no
+            it was lost; a claim or a dropped item in a segment the grade digests none of; a claim whose truth something
+            decided, where the grade says nothing could; or a grade that made no
             call and holds anything but its identity (a silent cell's grade lists no claim, drops no item, numbers no
             evidence and loses no step).
         """
@@ -8005,6 +8013,8 @@ class ClaimGrade(CoreShapeModel):
                 "a claim grade that made no call is a silent cell's: it lists no claim, drops no item, numbers no "
                 "evidence, checks nothing on the web and loses no step"
             )
+        if self.truth_sourced is False and any(claim.graded_against is not None for claim in self.claims):
+            raise ValueError("a claim grade decides a claim's truth, and says nothing could check it (truth_sourced)")
         if self.ground_loss is not None and any(claim.grounded for claim in self.claims):
             raise ValueError(
                 f"a claim grade grounds a claim, and its ground step was lost ({self.ground_loss!r}), which grounds none"
@@ -8376,6 +8386,13 @@ class ClaimTally(CoreShapeModel):
         description="Its grade's `web_stored`: its web step read again the checks its cell stored, under a later "
         "definition, and searched nothing; its readings pool apart from a cell that searched live under the same "
         "definition (claim_definitions). Left out while False.",
+    )
+    truth_sourced: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Its grade's `truth_sourced`: whether a key fact, a case document or a web search could check the "
+        "cell's claims for truth. Where False the cell carries no false-claims reading, never 0. None (left out) on a "
+        "tally stored before it, and for a silent cell: not recorded, which is neither.",
     )
     maps_dropped: bool = Field(
         default=False,

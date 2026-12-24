@@ -1419,8 +1419,8 @@ reaches).
   it then cites decides it before any page can.
 
 A `Claims` with nothing to check a claim against (no `case_documents`, no `search`, no `grounded_in`) is refused,
-since its every reading would read 0. With `grounded_in="run"` alone, nothing decides truth, and the result says its
-false claims were not checked. The run's judge model is the grader's, so an eval graded by a `Judge` and `Claims`
+since its every reading would read 0. With `grounded_in="run"` alone, nothing decides truth, so the result shows no
+figure for its false claims and says they were not checked. The run's judge model is the grader's, so an eval graded by a `Judge` and `Claims`
 gives both one model, and calls the `Judge`'s client for both.
 
 ## What to read next

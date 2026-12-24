@@ -1021,6 +1021,28 @@ class JudgedArm(EvalDocumentModel):
             "different shares of cells unread."
         ),
     )
+    n_claim_unchecked: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a claim truth reading: cells with nothing on record as able to check their claims (no key fact, case "
+            "document or web search), left out of `n` and the mean and counted as no loss: not checked, never 0 false "
+            "claims. A cell stored before its tally recorded this counts only where no cell read with it shows any "
+            "claim was checked. Counted as unread, beside lost cells, by the test that withholds a reading whose arms "
+            "left different shares of cells unread."
+        ),
+    )
+    n_claims_dropped: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a claim reading that is no groundedness reading: claims (items, not cells) the extraction dropped over "
+            "the arm's cells, since what the model copied could not be found in the output. None has a verdict, so an "
+            "arm that lost more of them can read fewer false claims. Read off the tallies' `dropped`."
+        ),
+    )
     n_web_skipped: int = Field(
         default=0,
         ge=0,

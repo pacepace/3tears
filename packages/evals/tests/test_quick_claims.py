@@ -34,6 +34,7 @@ from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.off_loop import off_loop
 from threetears.evals import Answer, Eval, Judge, grader
 from threetears.evals.quick import ClaimReading, Claims, Document, as_host
+from threetears.evals.analysis import campaign_report
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.kernel import ValidationFailedError
@@ -362,12 +363,18 @@ async def test_what_the_candidate_read_grounds_its_claims_and_reading_nothing_re
     assert (read.provenance, read.title) == ("run", "archive notes")
     stored = cast(EvalTrace, off_loop(get_result_trace, result.host.storage, first))
     assert "archive" not in json.dumps(stored.trace), "the answer is stored as it was given, its documents apart"
-    unchecked = (
-        "False claims on answer.claims were not checked: no case evidence or web search decides a claim's truth, so "
-        "they read 0 whatever the answers say; its grounded share reads what the answers say."
-    )
+    # Nothing decided truth, which each cell's tally records: no false-claims figure, on this result's pages or on one
+    # read again from the store (#1303).
+    unchecked = "Nothing on record checked whether the claims on answer.claims are true in "
     assert unchecked in result.render()
-    assert unchecked in report_markdown(result.report) and unchecked in campaign_report_markdown(result.page)
+    again = off_loop(campaign_report, result.host, result.campaign_id, result.scope_id)
+    for page in (report_markdown(result.report), campaign_report_markdown(result.page), campaign_report_markdown(again)):
+        assert unchecked in page
+        assert "never as 0" in page
+    for cell in (*_results(result, "researched"), *_results(result, "recalled")):
+        tally = cell.claim_tallies["answer.claims"]
+        assert tally.truth_sourced is False
+        assert not any("false" in name for name in claim_readings("answer.claims", tally))
 
 
 async def test_an_answer_that_says_nothing_of_what_it_read_fails_a_run_grounded_in_it() -> None:

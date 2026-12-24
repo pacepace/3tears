@@ -1005,8 +1005,12 @@ def caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> li
 #: groundedness readings lost beyond the ones its truth readings lost, said apart since they cost no truth reading.
 _GROUND_LOST: Final = "n_ground_lost"
 
+#: The one count that is of claims, not of cells: those the extraction dropped.
+_DROPPED_CLAIMS: Final = "n_claims_dropped"
+
 #: The page's line for each way a claim criterion's cells are not what they appear, by the count on a claim reading's
-#: arm that raises it: ``{criterion}`` the criterion, ``{who}`` each arm with its cells (``3 cells of v2``). The
+#: arm that raises it: ``{criterion}`` the criterion, ``{who}`` each arm with its cells (``3 cells of v2``) or, for the
+#: dropped ones, its claims (``3 claims of v2``). The
 #: caveat list's claim kinds (:mod:`~threetears.evals.analysis.caveats`), said on the page under the scoreboard.
 _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
     ("n_claim_lost", "Claim grading lost {who} on {criterion}, so its readings there rest on the cells it graded."),
@@ -1028,6 +1032,17 @@ _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
         "n_claim_silent",
         "The candidate said nothing in {who} on {criterion}, so its claim readings there rest on the cells it spoke in; "
         "a silent cell is no loss and never reads as 0 false claims.",
+    ),
+    (
+        "n_claim_unchecked",
+        "Nothing on record checked whether the claims on {criterion} are true in {who}: no key fact, case document or "
+        "web search. Its false claims there read as not checked, never as 0. Give the cases evidence, or the "
+        "criterion a web search, and run again.",
+    ),
+    (
+        _DROPPED_CLAIMS,
+        "Claim grading dropped {who} on {criterion}, since the words it quoted for each did not match the output, so "
+        "none was checked and its false claims there may be undercounted.",
     ),
     (
         "n_web_skipped",
@@ -1054,8 +1069,8 @@ _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
 
 def claim_caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> list[str]:
     """What qualifies a claim criterion's readings, said under the scoreboard: a line for each criterion whose cells
-    were lost, lost its ground step alone, are pending, went unread by its claim reader, said nothing, or had claims
-    the web left unchecked (past its budget, or, in a re-grade from what was stored, with no stored check), naming
+    were lost, lost its ground step alone, are pending, went unread by its claim reader, said nothing, had nothing able
+    to check their claims, had claims dropped by the extraction, or had claims the web left unchecked (past its budget, or, in a re-grade from what was stored, with no stored check), naming
     each arm.
 
     Each count is an arm's most over the criterion's readings, so a cell is named once however many readings it
@@ -1092,7 +1107,10 @@ def claim_caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str])
     other_missing = {
         measure.instrument
         for measure in bundle.judged_measures
-        if any(arm.n_claim_lost or arm.n_claim_silent or arm.n_claim_unread for arm in measure.arms)
+        if any(
+            arm.n_claim_lost or arm.n_claim_silent or arm.n_claim_unread or arm.n_claim_unchecked
+            for arm in measure.arms
+        )
     }
     backlogged = withheld - other_missing
     lines: list[str] = []
@@ -1102,7 +1120,8 @@ def claim_caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str])
             if not held:
                 continue
             ranked = sorted(held, key=lambda key: order.get(key, len(order)))
-            who = ", ".join(f"{held[key]} {'cell' if held[key] == 1 else 'cells'} of {arm(key)}" for key in ranked)
+            noun = "claim" if field == _DROPPED_CLAIMS else "cell"
+            who = ", ".join(f"{held[key]} {noun if held[key] == 1 else f'{noun}s'} of {arm(key)}" for key in ranked)
             said = line.format(criterion=criterion, who=who)
             if field == "n_claim_pending" and criterion in backlogged:
                 # Pending is missing data the withholding test counts: an uneven backlog withholds, and settles.

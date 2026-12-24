@@ -20,7 +20,8 @@ something to qualify adds a raiser and one row of :data:`CLASS_OF_KIND`, and ren
   caveat per question and rater), every claim criterion whose readings lost cells, hold cells still pending, hold
   cells the host's claim reader could not read, hold cells whose candidate said nothing, or had claims skipped past
   the web budget (``claims_lost:<criterion>``, ``claims_pending:<criterion>``, ``claims_unread:<criterion>``,
-  ``claims_silent:<criterion>``, ``claims_web_skipped:<criterion>``, ``claims_web_unstored:<criterion>`` for claims
+  ``claims_silent:<criterion>``, ``claims_unchecked:<criterion>``, ``claims_dropped:<criterion>``,
+  ``claims_web_skipped:<criterion>``, ``claims_web_unstored:<criterion>`` for claims
   a re-grade from what was stored had no web check for, ``claims_web_lost:<criterion>`` for a web step
   that failed, and ``claims_web_replayed:<criterion>`` for web checks that read a recording, naming the arms; and
   ``claims_maps_dropped:<criterion>``, in the method section, for cells whose hosts' text maps were dropped at the
@@ -180,6 +181,8 @@ CLASS_OF_KIND: Final[Mapping[str, CaveatClass | None]] = MappingProxyType(
         "claims_unread": "B",  # the host's claim reader could not read some cells: its derived readings rest on fewer
         "claims_silent": "B",  # the candidate said nothing in some cells: the readings rest on the cells it spoke in,
         # and an arm silent on a different share of cells is withheld as a lopsided loss is
+        "claims_unchecked": "B",  # nothing is on record as able to check some cells' claims: not checked, never 0 false
+        "claims_dropped": "B",  # the extraction dropped some claims, which no truth reading counts
         "claims_web_skipped": "B",  # some cells' web checks left claims unchecked (the budget, the cost cap, the
         # criterion's hold or the deadline): unverifiable
         "claims_web_unstored": "B",  # a re-grade had no stored web check for some claims: read unverifiable
@@ -256,6 +259,10 @@ _REMEDY_OF_KIND: Final[Mapping[str, Remedy]] = MappingProxyType(
         # The candidate said nothing on some of the arm's cells: whether it declined or was given no turn is read off
         # those cells, and no rig is presumed at fault.
         "claims_silent": "inspect_arm",
+        # The cases hold no evidence and the criterion no web search: the set-up is given one, then run again.
+        "claims_unchecked": "repair_rig",
+        # The dropped claims are stored with each cell's grade: a person reads whether they hide false ones.
+        "claims_dropped": "inspect_arm",
         "claims_web_skipped": "resume_or_rerun",
         # Only a run searches live: a resume or a re-grade reads what was stored, which holds no check of the claim.
         "claims_web_unstored": "run_live",
@@ -1166,6 +1173,8 @@ _CLAIM_KINDS: Final[tuple[tuple[str, str], ...]] = (
     ("claims_pending", "pending"),
     ("claims_unread", "unread"),
     ("claims_silent", "silent"),
+    ("claims_unchecked", "unchecked"),
+    ("claims_dropped", "dropped"),
     ("claims_web_skipped", "web_skipped"),
     ("claims_web_unstored", "web_unstored"),
     ("claims_web_lost", "web_lost"),
@@ -1175,13 +1184,14 @@ _CLAIM_KINDS: Final[tuple[tuple[str, str], ...]] = (
 
 
 def _claims(report_input: ReportInput) -> Iterator[CaveatEntry]:
-    """A caveat per claim criterion whose readings lost cells, have cells still pending, had claims skipped past the
+    """A caveat per claim criterion whose readings lost cells, have cells still pending, hold cells nothing could check
+    for truth, had claims dropped by the extraction, had claims skipped past the
     web budget, had claims a re-grade from what was stored found no stored web check for, lost their web step to a
     failure, or read their web checks from a recording: one per criterion and kind, whichever of its readings hold
     it, naming each arm that does.
 
     Each is the evidence not being what it appears: a reading over fewer cells than ran, a population not yet whole,
-    claims a suspicious judge could not check, which read unverifiable and never false, or web verdicts a recording
+    0 false claims where none was looked for, claims a suspicious judge could not check, which read unverifiable and never false, or web verdicts a recording
     decided rather than a live search. The arms are named, so a reader sees which side of a comparison it touches.
     """
     lead = report_input.aspects[0].id if report_input.aspects else ""

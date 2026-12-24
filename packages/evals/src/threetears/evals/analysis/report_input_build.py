@@ -1675,8 +1675,8 @@ def _of_units(aspect: AnalysisContextBundle, tier: JudgeEvidenceTier) -> bool:
 
 
 def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str, Any]:
-    """A claim reading's criterion and its arms' cells lost, pending, unread by the host's reader, silent, past the
-    web budget, lost to a failed web step and read from a recorded web, by arm label, each where any arm has one; and
+    """A claim reading's criterion and its arms' cells lost, pending, unread by the host's reader, silent, with
+    nothing able to check their claims, past the web budget, lost to a failed web step and read from a recorded web, by arm label, each where any arm has one; and
     on a grounded share each arm's bracket, where it has one."""
 
     def by_arm(count: Callable[[JudgedArm], int]) -> dict[str, int]:
@@ -1692,6 +1692,8 @@ def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str
         "pending": by_arm(lambda held: held.n_claim_pending),
         "unread": by_arm(lambda held: held.n_claim_unread),
         "silent": by_arm(lambda held: held.n_claim_silent),
+        "unchecked": by_arm(lambda held: held.n_claim_unchecked),
+        "dropped": by_arm(lambda held: held.n_claims_dropped),
         "web_skipped": by_arm(lambda held: held.n_web_skipped),
         "web_unstored": by_arm(lambda held: held.n_web_unstored),
         "web_lost": by_arm(lambda held: held.n_web_lost),
