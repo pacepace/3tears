@@ -79,6 +79,13 @@ report, an earlier build can no longer list campaigns or read reports there, so 
   a control's does; the setting compared is no longer printed as a caveat on its own comparison, and one that moved with
   another names the arms it moved on. "The pick is the best of several candidates" prints only where a report recommends
   one or leans to one, and only there must a report list it.
+- "What would change this" takes a stored condition only where it finishes an "if". One that says what its caveat bears on
+  ("Only for the low-reasoning alternative") stays beside the caveat as a sentence of its own, the next is read, and the
+  editor is told of one in a new report.
+- "What switching costs" names the tests whose cost gap is not clear. It no longer says "depending on the test" of gaps
+  that are alike, or "about under $0.01".
+- On a phone, a judged measure's figure is named where several candidates are compared.
+- A check an aspect graded on an arm whose results are kept apart there says so, where it said "not graded".
 
 ### evals: a report is not made a draft by its editor's change of mind (#1675)
 

@@ -193,6 +193,30 @@ def test_an_arm_a_check_did_not_grade_on_one_test_has_no_pooled_rate() -> None:
     assert warm[f"arm:{BRISK}"] == "1 of 5 (not graded on Queue)"
 
 
+def test_an_arm_whose_results_are_kept_apart_on_a_test_is_said_so_and_never_not_graded() -> None:
+    """The check graded it there: its cells hold two answering models', which make no one count."""
+    campaign, bundle = _campaign(
+        asked_campaign(RULE, asked=True, label="arrival"),
+        asked_campaign(RULE, asked=True, label="queue", trials=_warmer),
+    )
+    arrival, queue = bundle.aspects
+    brisk = fixture_variant_key(BRISK)
+    cells = [
+        cell.model_copy(update={"split_on": ["served_model"]}) if cell.variant_key == brisk else cell
+        for cell in queue.cells
+    ]
+    split = bundle.model_copy(update={"aspects": [arrival, queue.model_copy(update={"cells": cells})]})
+
+    (warm,) = [check for check in report_input(split, counted=True).also_graded if WARM in check.check]
+    assert (warm.arms[BRISK].missing, warm.arms[BRISK].apart, warm.arms[BRISK].rate) == ([], ["queue"], None)
+    row = next(row for row in _tables(report_input(split, counted=True))["also_graded"] if "warmly" in row["check"])
+    assert row[f"arm:{BRISK}"] == "1 of 5 (results kept apart on Queue)" and row[f"arm:{STEADY}"] == "100% (10 of 10)"
+    # An input that keeps no arm apart holds nothing of it, so it digests as it did.
+    whole = report_input(bundle, counted=True).model_dump(mode="json", by_alias=True)
+    assert all("apart" not in arm for check in whole["also_graded"] for arm in check["arms"].values())
+    assert "results kept apart on" not in _code_page(campaign, bundle)
+
+
 def test_with_no_pass_checks_declared_a_page_says_none_of_it() -> None:
     campaign, bundle = _campaign(asked_campaign(asked=True))
     held = report_input(bundle, counted=True)

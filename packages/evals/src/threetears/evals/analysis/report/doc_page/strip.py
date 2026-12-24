@@ -31,6 +31,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     COST_MONTHS,
     COST_MONTH_OF,
     COST_NO_VOLUME,
+    COST_UNCLEAR,
     DO_EITHER,
     DO_KEEP,
     DO_NOTHING,
@@ -48,13 +49,14 @@ from threetears.evals.analysis.report.doc_page.words import (
     SURE_QUALITY,
 )
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.keys.luck import printed_change, read_from
+from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change, read_from
 from threetears.evals.analysis.report.keys.reads import cost_basis, held_means
-from threetears.evals.analysis.report.luck_words import LUCK_TAGS, NO_SIGN, LuckBand, luck_spent
+from threetears.evals.analysis.report.luck_words import LUCK_TAGS, NO_SIGN, LuckBand, luck_band, luck_spent
+from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.report.words import label_case
-from threetears.evals.analysis.report_input import ReportInput
+from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.kernel.report_doc import DecisionEntry, ReportDoc
 
 __all__ = ["SPENT", "from_the_document", "how_sure", "month_words", "switching_costs", "what_to_do"]
@@ -130,7 +132,8 @@ def _measure_sure(name: str, rows: Sequence[DocCompareRow], *, spend: bool, shor
             return f"**{head}** {every}." if every else f"**{head}.**"
         return f"**{head}.** {label_case(', '.join(parts))}."
     if kind not in ("clear", "likely"):
-        return f"**{name} {head}**"
+        # "Quality undecided" is a clause; a head that says why nothing is known is said after a colon.
+        return f"**{name}{':' if order[0][0] in ('few', 'none') and len(order) == 1 else ''} {head}**"
     if len(order) == 1 and spend:
         return f"**{only}** {every}".strip()
     if len(order) == 1:
@@ -200,6 +203,33 @@ def _gap(low: float, high: float, ruler: MoneyRuler, forms: PageForms) -> str:
     return COST_GAP["more" if high > 0 else "less"].format(amount=amount)
 
 
+def _shown(report_input: ReportInput, contrast: Contrast) -> bool:
+    """Whether a cost's change is clear or likely, in the table's own reading: its luck, or, with none held, what the
+    engine's test came to."""
+    read = contrast_luck(report_input, contrast)
+    if read is not None:
+        return luck_band(read.luck) != "chance"
+    return contrast.verdict not in ("not_separated", "untested")
+
+
+#: How an amount too small for cents opens, which is a bound and so never "about" one.
+_UNDER = "under "
+
+#: The most tests a cost is said to be unclear on by name; past it they are counted.
+_NAMED_TESTS = 2
+
+
+def _unclear(places: Sequence[str], tests: int, forms: PageForms) -> str:
+    """Which tests a cost is not shown on, in a few words; empty where it is on each."""
+    if not places:
+        return ""
+    if len(places) == tests:
+        return COST_UNCLEAR["one" if tests == 1 else "all"]
+    if len(places) <= _NAMED_TESTS:
+        return COST_UNCLEAR["named"].format(places=listed(list(places)))
+    return COST_UNCLEAR["some"].format(count=forms.count(len(places)).text, tests=forms.count(tests).text)
+
+
 def switching_costs(
     report_input: ReportInput,
     base: str,
@@ -230,6 +260,7 @@ def switching_costs(
         return ""
     factor = PER_THOUSAND_FACTORS[measure.unit or ""]
     gaps: dict[str, list[float]] = {}
+    unclear: dict[str, list[str]] = {}
     seen = set()
     for contrast in read_from(report_input, [*report_input.contrasts, *report_input.exploratory], base):
         if contrast.arm not in arms or contrast.measure != source or (contrast.arm, contrast.aspect) in seen:
@@ -241,6 +272,9 @@ def switching_costs(
         change = printed_change(report_input, contrast)
         if change is not None:
             gaps.setdefault(contrast.arm, []).append(change * factor)
+            if change and not _shown(report_input, contrast):
+                place = look.reader("aspect", contrast.aspect) if contrast.aspect is not None else ""
+                unclear.setdefault(contrast.arm, []).append(place)
     if not gaps:
         return ""
     volume, noun = report_input.meta.volume_per_month, per_noun(measure)
@@ -252,20 +286,24 @@ def switching_costs(
         months = {arm: [gap * thousands for gap in held] for arm, held in gaps.items()}
         monthly = forms.money_ruler_of([gap for held in months.values() for gap in held], per=0)
     several = len(gaps) > 1
-    lines, month = [], ""
+    lines, month, doubt = [], "", ""
     for arm in look.ordered(gaps):
         said = f"**{_gap(min(gaps[arm]), max(gaps[arm]), ruler, forms)}**"
         if monthly is not None:
             month = _gap(min(months[arm]), max(months[arm]), monthly, forms)
-            if any(months[arm]):
+            if any(months[arm]) and not month.startswith(_UNDER):
                 month = COST_ABOUT.format(gap=month)
+        doubt = _unclear(unclear.get(arm, []), len(gaps[arm]), forms)
         if several:
-            lines.append(f"{look.arm(arm).name}: {said}{COST_MONTH_OF.format(gap=month) if month else ''}.")
+            lines.append(f"{look.arm(arm).name}: {said}{doubt}{COST_MONTH_OF.format(gap=month) if month else ''}.")
         else:
             lines.append(said)
     than = "" if controlled else (COST_EACH if several else COST_AGAINST).format(arm=look.arm(base).name)
-    across = COST_ACROSS if any(len(held) > 1 for held in gaps.values()) else ""
-    per = f"{than} {ruler.words(noun)}{across}."
+    # Two gaps that print alike are one figure, which depends on nothing.
+    across = (
+        COST_ACROSS if any(len({_gap(gap, gap, ruler, forms) for gap in held}) > 1 for held in gaps.values()) else ""
+    )
+    per = f"{than} {ruler.words(noun)}{across}{'' if several else doubt}."
     if volume is not None:
         counted = month_words(volume, noun, forms)
         said = COST_MONTHS.format(**counted) if several else COST_MONTH.format(gap=label_case(month), **counted)
@@ -280,7 +318,9 @@ def month_words(volume: float, noun: str, forms: PageForms) -> dict[str, str]:
     """What a month's figure multiplies, in the words the strip and Method say it with: the volume, what it counts, and
     the cost of one."""
     noun = noun or "calls"
-    return {"volume": forms.count_cell(volume).value_text or "", "noun": noun, "one": per_one(noun)}
+    one = per_one(noun)
+    counted = one.removeprefix("per ") if volume == 1 else noun
+    return {"volume": forms.count_cell(volume).value_text or "", "noun": counted, "one": one}
 
 
 # --- what the document says -----------------------------------------------------------------------------------------

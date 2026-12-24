@@ -58,7 +58,12 @@ def also_graded_blocks(
                 TableCell(value=None)
                 if held is None
                 else also_graded_cell(
-                    held.passed, held.graded, held.rate, [names(aspect) for aspect in held.missing], forms=forms
+                    held.passed,
+                    held.graded,
+                    held.rate,
+                    [names(aspect) for aspect in held.missing],
+                    apart=[names(aspect) for aspect in held.apart],
+                    forms=forms,
                 )
             )
         if several:

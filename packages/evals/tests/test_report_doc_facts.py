@@ -406,6 +406,23 @@ _REASONING = "confound:observed:reasoning_ratio"
 _ON_1017 = "contrast.1017"
 
 
+def _conditions(*written: str) -> list[EditorFact]:
+    def write(doc: dict[str, Any]) -> None:
+        held = [caveat for caveat in doc["confidence"]["caveats"] if caveat.get("material_if")][: len(written)]
+        for caveat, text in zip(held, written, strict=True):
+            caveat["material_if"] = text
+        doc["confidence"]["caveats"] = held
+
+    return [fact for fact in _facts(_KAIRO, doc_change=write) if fact.kind == "condition_no_clause"]
+
+
+def test_a_condition_that_finishes_no_if_is_a_fact_and_one_that_does_is_none() -> None:
+    (fact,) = _conditions("Only for 1017.", "people would score the replies apart", "Material if the judge is lenient")
+
+    assert fact.path.startswith("confidence.caveats[") and fact.path.endswith("].material_if")
+    assert "does not finish" in fact.fact and fact.figures == []
+
+
 def test_a_caveat_on_a_contrast_a_claim_reads_that_nothing_carries_is_a_fact() -> None:
     """The stored Kairo document: the cost claim's bars read every arm's production cost, and 1017's cost contrast
     carries the reasoning-ratio confound, which neither the claim nor the confidence carries; the off-lane claim reads
@@ -1004,18 +1021,30 @@ def test_a_confidence_that_does_not_read_high_over_open_caveats_is_no_fact(form:
 #: - Every document but s2 reads high, if the caveats aren't material, over caveats it leaves open (``high_over_open``,
 #:   added 2026-10-29 after a stored page printed that line above four uncleared caveats). True of each: s2 is low,
 #:   and every other one's form is high_if_immaterial; whether each high stands is the editor's.
+#: - condition_no_clause on every document that wrote what a caveat bears on where its condition goes ("only for the
+#:   lean", "Material in the same direction"), before the page said it after "which matters if". True of each.
 _SERVED = "cost_served_by"
+_REMARK = "condition_no_clause"
 _EXPECTED: dict[str, list[str]] = {
-    "prototype2/r2-with-its-gates-read-in-each-task": [_SERVED, "high_over_open"],
-    "prototype2/r2-with-one-gate": [_SERVED, "high_over_open"],
-    "prototype2/r3-without-its-configs": [_SERVED, "high_over_open"],
-    "prototype2/s1": ["call_vs_dominance", "weakest_not_in_watch", _SERVED, _UNEXPLAINED, _UNTAGGED, "high_over_open"],
+    "prototype2/r2-with-its-gates-read-in-each-task": [_REMARK, _REMARK, _SERVED, "high_over_open"],
+    "prototype2/r2-with-one-gate": [_REMARK, _REMARK, _SERVED, "high_over_open"],
+    "prototype2/r3-without-its-configs": [_REMARK, _SERVED, "high_over_open"],
+    "prototype2/s1": [
+        "call_vs_dominance",
+        "weakest_not_in_watch",
+        _REMARK,
+        _REMARK,
+        _SERVED,
+        _UNEXPLAINED,
+        _UNTAGGED,
+        "high_over_open",
+    ],
     "prototype2/s2": ["call_vs_dominance", _SERVED, "clear_difference_unsaid", "aim_not_compared", _UNTAGGED],
     "prototype2/s3": ["high_over_open"],
-    "prototype3/kairo": ["weakest_not_in_watch", _SERVED, _UNEXPLAINED, _UNTAGGED, "high_over_open"],
-    "prototype3/r1": [_SERVED, "high_over_open"],
-    "prototype3/r2": [_SERVED, "high_over_open"],
-    "prototype3/r3": [_SERVED, "high_over_open"],
+    "prototype3/kairo": ["weakest_not_in_watch", _REMARK, _SERVED, _UNEXPLAINED, _UNTAGGED, "high_over_open"],
+    "prototype3/r1": [_REMARK, _SERVED, "high_over_open"],
+    "prototype3/r2": [_REMARK, _SERVED, "high_over_open"],
+    "prototype3/r3": [_REMARK, _SERVED, "high_over_open"],
     "prototype3/r4": ["weakest_not_in_watch", _SERVED, _UNEXPLAINED, _UNTAGGED, "high_over_open"],
 }
 
@@ -1054,6 +1083,7 @@ def test_an_arm_the_snapshot_does_not_hold_is_written_as_the_document_wrote_it()
     assert [fact.kind for fact in facts] == [
         "call_vs_dominance",
         "weakest_not_in_watch",
+        _REMARK,
         _SERVED,
         _UNEXPLAINED,
         _UNTAGGED,
@@ -1099,7 +1129,7 @@ def test_no_fact_tells_the_editor_what_to_conclude() -> None:
     # The seven planted kinds, cost_served_by, which every one of these documents' cost comparisons raises,
     # cost_unexplained, which every one against a control raises, high_over_open, which every one reading high over open
     # caveats raises, the planted clear difference, and untagged_difference.
-    assert len({fact.kind for fact in facts}) == 12
+    assert len({fact.kind for fact in facts}) == 13
     assert not [fact.fact for fact in facts if any(word in fact.fact.lower() for word in advice)]
 
 

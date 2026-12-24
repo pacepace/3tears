@@ -111,7 +111,7 @@ from threetears.evals.analysis.report.luck_words import (
 from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.parts.tables import pass_rate_cell
-from threetears.evals.analysis.report.parts.words import NOT_RUN, SHARED_CASES
+from threetears.evals.analysis.report.parts.words import NOT_RUN, SHARED_CASES, cases_counted
 from threetears.evals.analysis.report.setting_words import arm_is_said, left_alone
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import Contrast, Precision, ReportInput
@@ -275,7 +275,8 @@ def _ran(report_input: ReportInput, aspect: str | None, arm: str) -> bool:
 def _shared_said(contrast: Contrast, forms: PageForms) -> str:
     """That a row's two values are over the cases both arms ran, with how many where the input counts them."""
     count = contrast.baseline_n_cases
-    return " ".join(SHARED_CASES.format(cases=forms.count(count).text if count is not None else "").split())
+    counted = forms.count(count).text if count is not None else ""
+    return SHARED_CASES.format(cases=cases_counted(count, counted))
 
 
 def _row(
@@ -464,7 +465,10 @@ def _shared_notes(
         read.update({key: row.model_copy(update={"over": ""}) for key, row in rows.items()})
     return [
         (OVER_SHARED_ARM if several else OVER_SHARED).format(
-            places=listed(places), arm=look.arm(arm).name, base=base, cases=forms.count(cases).text
+            places=listed(places),
+            arm=look.arm(arm).name,
+            base=base,
+            cases=cases_counted(cases, forms.count(cases).text),
         )
         for (arm, cases), places in asides.items()
     ]

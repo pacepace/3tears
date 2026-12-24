@@ -30,6 +30,7 @@ from threetears.evals.analysis.report.blocks import TableBlock
 from threetears.evals.analysis.report.doc_page.words import (
     CAVEATS_TEMPLATE,
     CONDITION_TEMPLATE,
+    REMARK_SAID,
     DRAFT_OPEN,
     DRAFT_UNCLEARED,
     FINDINGS_OPEN,
@@ -87,6 +88,11 @@ class DocCaveatLine(EvalDocumentModel):
     text: str = Field(
         description="When it matters, as the clause after `which matters if` (the analyst's, keys written out), or "
         "code's checked line."
+    )
+    remark: str = Field(
+        default="",
+        description="What a stored document wrote as its condition that finishes no `if`, said as a sentence of its own "
+        "after the caveat; empty for none.",
     )
     checked: bool = Field(description="Whether code proved it immaterial, so the text is code's checked line.")
 
@@ -435,13 +441,15 @@ def caveat_parts(line: DocCaveatLine) -> tuple[str, str]:
 
     :param line: The caveat.
     :return: For an open caveat, its sentence and ``, which matters if ...``, which together read as one sentence with
-        its full stop; for a checked one, its sentence with its full stop, then code's checked line.
+        its full stop, then what it says in place of a condition; for a checked one, its sentence with its full stop,
+        then code's checked line.
     """
     if line.checked:
         return f"{one_line(line.label)}.", f" {one_line(line.text)}"
+    remark = REMARK_SAID.format(remark=one_line(line.remark)) if line.remark else ""
     if not line.text:
-        return f"{one_line(line.label)}.", ""
-    return one_line(line.label), f"{CONDITION_TEMPLATE.format(condition=one_line(line.text))}."
+        return f"{one_line(line.label)}.", remark
+    return one_line(line.label), f"{CONDITION_TEMPLATE.format(condition=one_line(line.text))}.{remark}"
 
 
 #: The words a caveat may open on that are no name, so that after a colon they read in lower case.
