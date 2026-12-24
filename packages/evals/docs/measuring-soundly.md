@@ -214,8 +214,13 @@ and `short_cells` names the cells that got fewer repeats than intended.
 ## How many cases, how many repeats
 
 **For a difference in means, add cases first.** That covers the A/B, the single changes and the grid. Every
-interval is computed over cases, so six cases at k = 3 are as wide as six draws, not eighteen. Repeats only
-steady each case's mean, and k = 1 to 3 is enough. Size the bank from an effect you have measured:
+interval is computed over cases, and each case is read by its mean over its repeats. Where cases differ from one
+another far more than repeats of one case do, six cases at k = 3 are about as wide as six draws, not eighteen:
+repeats only steady each case's mean, and k = 1 to 3 is enough. Where the noise is mostly within a case (a pass
+rate near the middle, on cases that are much alike), a repeat narrows the interval about as much as a new case
+does, and a trial costs the same either way; new cases still win, because only they tell you about situations the
+bank does not hold yet. A report states the split (the between-case share of a comparison's variance). Size the
+bank from an effect you have measured:
 [Variance, k and how many cases](#variance-k-and-how-many-cases) gives the numbers. A grid
 multiplies the cost, since each combination is a cell: 2 × 3 levels at 20 cases and k = 3 is 360 trials.
 [Cost and budgets](cost-and-budgets.md) prices a launch before it runs.

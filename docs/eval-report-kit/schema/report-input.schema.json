@@ -1384,6 +1384,10 @@
     "means": {
      "type": ["string", "null"],
      "description": "What the decomposition means, in one sentence."
+    },
+    "case_spread": {
+     "type": ["number", "null"],
+     "description": "One case's spread of the change at today's repeats, in points: the repeats' noise plus how far the arms disagree about a case, never below that noise. What a rerun is sized by."
     }
    },
    "additionalProperties": false,

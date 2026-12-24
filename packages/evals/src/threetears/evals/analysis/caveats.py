@@ -148,6 +148,7 @@ from threetears.evals.analysis.separation import (
     cases_to_separate,
     difference_spread,
     level_share,
+    reading_cases_to_settle,
     stat_spread,
 )
 from threetears.evals.analysis.checks import Check, Looks
@@ -1506,24 +1507,32 @@ def _criteria_plan(
 def _reading_plan(aspect: Aspect, reading: Reading, *, fresh: bool) -> Plan:
     """The plan that settles a candidate's reading against its margin's line (no margin: against no change) on its
     nominal interval, two-sided at :data:`~threetears.evals.analysis.stats.INTERVAL_LEVEL`: what an unsettled reading
-    is lifted by, and what one candidate against its control reads a gain on. Its spread is read from that interval
-    and the cases each arm ran; a reading with no margin holds no nominal interval, so its gain interval gives the
-    spread, read at that interval's own level."""
-    level: float | None
-    if reading.within_interval is not None:
-        interval, level = reading.within_interval, INTERVAL_LEVEL
-    elif reading.gain_interval is not None:
-        interval, level = reading.gain_interval, level_share(reading.gain_confidence)
-    else:
+    is lifted by, and what one candidate against its control reads a gain on. That interval is the strict test's, so
+    the size is the cases at which that test calls the change in four reruns of five
+    (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), from the spread of one case's change
+    the reading states and never from its interval's width; a reading that states none (an input built before
+    readings carried one) reads no size."""
+    if reading.within_interval is None and reading.gain_interval is None:
         return Plan(unsized="no_interval")
     counts = tuple(float(count) for count in reading.cases)
+    case_spread = None if reading.precision is None else reading.precision.case_spread
     try:
-        spread = difference_spread(float(reading.change), (float(interval[0]), float(interval[1])), level, counts)
+        spread = difference_spread(
+            float(reading.change), None if case_spread is None else float(case_spread), INTERVAL_LEVEL, counts
+        )
     except NoSpread:
         return Plan(unsized="no_interval")
     margin = reading.margin if reading.margin is not None else aspect.margin
     line = 0.0 if margin is None else -float(margin)
-    return _settling(spread, float(reading.change) - line, INTERVAL_LEVEL, fresh=fresh)
+    if spread.per_case is None:
+        return Plan(unsized="no_count")
+    if abs(spread.mean - line) <= _ON_THE_LINE * max(1.0, abs(spread.mean)):
+        return Plan(unsized="on_the_line")
+    try:
+        needed = reading_cases_to_settle(spread.per_case, spread.mean, line, INTERVAL_LEVEL, sided=2, power=POWER)
+    except NoSpread:
+        return Plan(unsized="no_spread")
+    return Plan(needed) if fresh else Plan(max(needed - math.ceil(spread.n or 0), 1))
 
 
 def _readings_plan(aspects: Iterable[Aspect], arms: Iterable[str], *, fresh: bool) -> Plan:
