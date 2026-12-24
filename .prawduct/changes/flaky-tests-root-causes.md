@@ -45,7 +45,6 @@ speed or memory grew. What a test now tolerates that it did not:
 
 ### Left open
 - #1642: its child process hung once and left nothing to read. The test now says where the child stood.
-- Two exclusive tests with a 5 ms bound (`test_refill_off_loop`, `test_delta_list_entries_off_loop`).
 - The standing-row tests freeze the cold rows they stand for, so they cannot see a collector's walk that a pod's own cold
   build of 100,000 rows may pay on its loop. Not measured in a pod-like process.
 - The hub names no SQLSTATE that this repository can see for a refused transaction: its reply is the hub's to change.
