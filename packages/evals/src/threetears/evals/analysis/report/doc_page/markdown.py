@@ -75,6 +75,7 @@ from threetears.evals.analysis.report.parts.appendix_words import (
 from threetears.evals.analysis.report.parts.full_results import LaidTable, arms_laid, laid_out
 from threetears.evals.analysis.report.parts.model import PageMasthead
 from threetears.evals.analysis.style import check_definition
+from threetears.evals.kernel.text_block import under
 
 #: The module's entry point, which the campaign page's serializer calls for a report document's page (the report
 #: read).
@@ -193,9 +194,9 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
         yield [inert(f"**{page.confidence.words}**")]
     if page.strip:
         yield [
-            f"  - {escaped(line)}" if place else f"- {escaped(line)}"
+            line
             for part in page.strip
-            for place, line in enumerate(strip_lines(part, bold=True))
+            for line in under("\n".join(f"- {escaped(said)}" for said in strip_lines(part, bold=True)), "  ", first="")
         ]
     if page.lede:
         yield paragraphs(page.lede)
