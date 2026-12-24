@@ -412,9 +412,9 @@ DECIDE_BY_PROOF_SENTENCE = "Decide by what is proven: this comparison is tested 
 def cases_to_decide_sentence(
     arm: str, control: str, needs: Sequence[tuple[str, bool, str]], *, paired: bool = True
 ) -> str:
-    """About how many cases would decide readings a comparison leaves undecided, said as an estimate to plan by:
-    ``Planning estimate for v2 against v1: if new cases come out like these, about 19 cases in all would decide A and
-    B; more than 500 cases, C.``
+    """About how many cases would decide readings a comparison leaves undecided, said as an estimate to plan by and
+    with how often a run of them does: ``Planning estimate for v2 against v1: if new cases come out like these, about
+    26 cases in all would decide A and B four times in five; more than 500 cases, C.``
 
     :param arm: The arm, as the page names it.
     :param control: The control, as the page names it.
@@ -426,7 +426,7 @@ def cases_to_decide_sentence(
     counted = "in all" if paired else "on each arm"
     said = [
         f"{'more than' if beyond else 'about'} {figure} cases"
-        + (f" {counted} would decide {readings}" if index == 0 else f", {readings}")
+        + (f" {counted} would decide {readings} four times in five" if index == 0 else f", {readings}")
         for index, (figure, beyond, readings) in enumerate(needs)
     ]
     return f"Planning estimate for {arm} against {control}: if new cases come out like these, {'; '.join(said)}."

@@ -32,11 +32,14 @@ import pytest
 
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.simulation_support import SeededDraws
 from threetears.evals import Answer, Eval, Judge, grader
 from threetears.evals.quick import ClaimReading, Claims, Document, as_host
 from threetears.evals.analysis import campaign_report
+from threetears.evals.analysis.bundle.schema import FamilyComparison
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
 from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.analysis.stats import bet_decided_at
 from threetears.evals.kernel import ValidationFailedError
 from threetears.evals.kernel.host import ClaimView
 from threetears.evals.kernel.claims.readings import claim_readings
@@ -283,46 +286,71 @@ async def test_a_comparison_ranks_its_arms_on_false_claims_and_the_page_reads_th
     assert "Readings not shown" not in page, "every claim reading is carried by both arms"
 
 
+async def _bridges(count: int) -> Any:
+    """``count`` cases on two arms, one of which states every other bridge's year wrong."""
+    cases = [
+        {"town": f"Town{index}", "source": f"The Town{index} bridge opened in {1900 + index}. It is old."}
+        for index in range(count)
+    ]
+
+    async def recalls(case: dict[str, Any]) -> str:
+        return cast(str, case["source"].split(" It ")[0])
+
+    async def guesses(case: dict[str, Any]) -> str:
+        index = int(case["town"].removeprefix("Town"))
+        return f"The {case['town']} bridge opened in {1900 + index + (index + 1) % 2 * 7}."
+
+    grading = Claims(cast(CompletionClient, _FakeClaimsGrader()), case_documents="source", grounded_in="case")
+    return await Eval(cases, {"recalls": recalls, "guesses": guesses}, [grading], k=1, name="bridges").run(store=MEMORY)
+
+
+def _claim_shares(result: Any) -> list[FamilyComparison]:
+    (family,) = result.report.bundle.multiple_comparisons.families
+    return [one for one in family.comparisons if one.name.endswith(("false_unit_share", "grounded_share"))]
+
+
 async def test_an_undecided_claim_share_says_about_how_many_cases_would_decide_it() -> None:
     """Eight cases, half of them wrong on one arm, leave both share readings undecided: the page and the print say about
-    how many cases would decide them, as an estimate to plan by, and a run of that many does (#1304)."""
-
-    async def compared(count: int) -> Any:
-        cases = [
-            {"town": f"Town{index}", "source": f"The Town{index} bridge opened in {1900 + index}. It is old."}
-            for index in range(count)
-        ]
-
-        async def recalls(case: dict[str, Any]) -> str:
-            return cast(str, case["source"].split(" It ")[0])
-
-        async def guesses(case: dict[str, Any]) -> str:
-            index = int(case["town"].removeprefix("Town"))
-            return f"The {case['town']} bridge opened in {1900 + index + (index + 1) % 2 * 7}."
-
-        grading = Claims(cast(CompletionClient, _FakeClaimsGrader()), case_documents="source", grounded_in="case")
-        return await Eval(cases, {"recalls": recalls, "guesses": guesses}, [grading], k=1, name="bridges").run(
-            store=MEMORY
-        )
-
-    def shares(result: Any) -> list[str]:
-        (family,) = result.report.bundle.multiple_comparisons.families
-        return [one.verdict for one in family.comparisons if one.name.endswith(("false_unit_share", "grounded_share"))]
-
-    few = await compared(8)
+    how many cases would decide them and how often a run of that many does, as an estimate to plan by, and one of that
+    many whose cases come out like these does (#1304)."""
+    few = await _bridges(8)
     said = (
-        "Planning estimate for guesses against recalls: if new cases come out like these, about 19 cases in all would "
+        "Planning estimate for guesses against recalls: if new cases come out like these, about 23 cases in all would "
         "decide Share of answers with a false claim (answer.claims, judged) and Grounded share of specific claims "
-        "(answer.claims, judged)."
+        "(answer.claims, judged) four times in five."
     )
-    assert shares(few) == ["not_separated", "not_separated"]
+    assert [one.verdict for one in _claim_shares(few)] == ["not_separated", "not_separated"]
     assert said in few.render().splitlines()
     assert said in report_markdown(few.report)
     assert said in campaign_report_markdown(few.page)
 
-    enough = await compared(19)
-    assert shares(enough) == ["regressed", "regressed"]
+    enough = await _bridges(23)
+    assert [one.verdict for one in _claim_shares(enough)] == ["regressed", "regressed"]
     assert "Planning estimate" not in enough.render(), "a decided reading, and one every arm reads alike, plan nothing"
+
+
+@pytest.mark.parametrize(("cases", "seed"), [(8, 20270101), (12, 20270102)])
+async def test_a_planning_estimate_is_the_run_its_own_test_has_decided_in_about_four_times_in_five(
+    cases: int, seed: int
+) -> None:
+    """Seeded simulation of what the sentence says. A quick reading's test is a bet read after every case, so a run
+    decides as soon as it does, at the level its family of readings is read at: each simulated run is today's cases
+    carried on to the printed count with new ones drawn from them. The estimate once stopped where today's cases,
+    repeated in order, decide, a count such a run decides by about half the time."""
+    ran = await _bridges(cases)
+    (family,) = ran.report.bundle.multiple_comparisons.families
+    share = _claim_shares(ran)[0]
+    assert share.evidence_better is not None and share.case_values is not None, "the control: the bet reads it"
+    assert family.interval_level is not None and family.interval_level > 0.95, "the control: several readings"
+    (counted,) = re.findall(r"about (\d+) cases in all would decide .+ four times in five\.", ran.render())
+    pairs = list(zip(*share.case_values, strict=True))
+    draws, runs, decided = SeededDraws(seed), 1000, 0
+    for _ in range(runs):
+        carried = [*pairs, *(pairs[int(draws.random() * cases)] for _ in range(int(counted) - cases))]
+        control, contrast = [a for a, _ in carried], [b for _, b in carried]
+        found = bet_decided_at(control, contrast, value_range=(0.0, 1.0), alpha=1 - family.interval_level)
+        decided += found is not None
+    assert 0.76 <= decided / runs <= 0.92, (counted, decided / runs)
 
 
 def _says_something(case: Mapping[str, Any], out: str) -> bool:
