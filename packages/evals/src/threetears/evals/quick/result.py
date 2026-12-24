@@ -110,7 +110,12 @@ from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
 from threetears.evals.analysis.report.figures import report_rulers
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.blocks import DisclosureBlock
-from threetears.evals.analysis.report.aspect.contrasts import aspect_verdict, contrast_rows, report_cell_labels
+from threetears.evals.analysis.report.aspect.contrasts import (
+    aspect_verdict,
+    claim_share_plans,
+    contrast_rows,
+    report_cell_labels,
+)
 from threetears.evals.analysis.report.build import build_code_only_report_in_forms
 from threetears.evals.analysis.report.campaign.provenance import calibration_sentences
 from threetears.evals.analysis.report.verdict import NOTHING_GRADED, VerdictLine, answered_nothing, claim_caveat_lines
@@ -674,10 +679,12 @@ class Result:
         re-grade, lost to a failed web step or read from a recorded web (:func:`~threetears.evals.analysis.report.verdict.claim_caveat_lines`), then each judge not yet
         calibrated, a rubric dimension's and a claim criterion's in the same words
         (:func:`~threetears.evals.analysis.report.campaign.provenance.calibration_sentences`), so no judge left unsaid
-        reads as calibrated; none for an unjudged eval."""
+        reads as calibrated; none for an unjudged eval. Ahead of them, about how many cases would decide each claim
+        share left undecided (:func:`~threetears.evals.analysis.report.aspect.contrasts.claim_share_plans`)."""
         bundle = self.report.bundle
         arm_of = {variant: arm for arm, variant in self.arm_variants.items()}
         return [
+            *claim_share_plans(bundle, forms=self._aspect_forms(), arm_labels=self.arm_labels or None),
             *claim_caveat_lines(bundle, lambda key: _shown_arm_name(arm_of.get(key, key))),
             *calibration_sentences(bundle, lambda key: _shown_arm_name(arm_of.get(key, key))),
         ]
@@ -1089,8 +1096,9 @@ class Result:
         """Gate a build on this comparison's verdicts, as ``python -m threetears.evals gate`` does on a campaign.
 
         :param fail_on: The outcomes that fail it (:data:`~threetears.evals.analysis.gate.GATE_TOKENS`). The default,
-            :data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`, fails on a regressed contrast, a breached
-            guardrail and an undecided guardrail.
+            :data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`, fails on a regressed contrast, one with strong
+            evidence that the arm is worse where the advice is to keep the control, a breached guardrail and an
+            undecided guardrail.
         :param readings: Only the verdicts on these readings, by key or heading; ``None`` gates every verdict.
         :return: The gate's result: ``failed`` when a named outcome occurred, ``passed`` only when every verdict was
             decided and none failed, ``undecided`` otherwise — never a pass.

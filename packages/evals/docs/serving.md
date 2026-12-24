@@ -207,13 +207,17 @@ outcome `--fail-on` names occurred:
 | Outcome | Fails on |
 |---|---|
 | `regressed` | a contrast shown worse than the control |
+| `strong-evidence-worse` | a contrast not decided, on the reading the advice is read on, where the advice is to keep the control and the evidence that the arm is worse is strong (10 or more) |
 | `not-separated`, `untested` | a contrast the evidence could not decide |
 | `breached` | a guardrail shown worse than the control by more than its margin |
 | `undecided-guardrail` | a guardrail neither shown held nor breached |
 | `missed`, `undecided-bar` | a bar a cell is shown to miss, or not shown to clear or miss |
 
-The default is `--fail-on regressed,breached,undecided-guardrail`: a regression and a breach must not ship, and a
-guardrail not shown held is not known to be safe. A verdict left undecided that `--fail-on` does not name exits
+The default is `--fail-on regressed,strong-evidence-worse,breached,undecided-guardrail`: a regression and a breach must
+not ship, strong evidence of a regression goes with advice to keep the control, and a guardrail not shown held is not
+known to be safe. Advice to keep the control on weaker evidence never fails a build. In simulation, strong evidence
+fails about one build in a hundred when the two versions are identical (8 to 100 cases), and it can never do so more
+than one time in ten for each candidate. To fail on the proof alone, leave `strong-evidence-worse` out of `--fail-on`. A verdict left undecided that `--fail-on` does not name exits
 `0`, and the gate prints it as undecided, never as passed. To require every arm be shown improved or equivalent,
 add `not-separated,untested`. `--reading` gates only the readings it names. A campaign with no verdict at all
 (no control, no bar, no guardrail) is refused. In code, `Result.gate()` and `gate_verdicts()` do the same.

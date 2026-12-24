@@ -490,6 +490,27 @@ def _measure_range(descriptor: MetricDescriptor) -> tuple[float, float] | None:
     return _TRIAL_PASS_RANGE if descriptor.data_type == "boolean" else descriptor.value_range
 
 
+def reading_range(
+    reading: tuple[ComparisonReading, str],
+    catalog: Mapping[str, MetricDescriptor],
+    measures_judged: Iterable[JudgedMeasure],
+) -> tuple[float, float] | None:
+    """The range a family reading's per-case values lie on: a measure's (:func:`_measure_range`), a judged dimension's
+    scale, or the pass rate's 0 to 1; None where it declares none.
+
+    :param reading: The reading's kind and name.
+    :param catalog: The bundle's measure catalog.
+    :param measures_judged: The bundle's judged measures.
+    :return: Its inclusive bounds, or None.
+    """
+    kind, name = reading
+    if kind == "trial":
+        return _TRIAL_PASS_RANGE
+    if kind == "measure":
+        return _measure_range(catalog[name])
+    return next((judged.value_range for judged in measures_judged if judged.name == name), None)
+
+
 def _trial_pass_counts(
     members: list[ResultView], *, rubric_threshold: int, catalog: Mapping[str, MetricDescriptor]
 ) -> dict[str, tuple[int, int]]:
@@ -1364,13 +1385,13 @@ def _primary_family(
 class _AdviceRule(NamedTuple):
     """How a quick-path comparison reads its advice: the reading it advises on (the first grader's, which the first
     line leads on; None where none is filed), the switch's ease of undoing as declared, whether a lowering declared
-    after the results was ignored (the disclosure says so), and the question's margin in the reading's units (0 where
-    it declares none)."""
+    after the results was ignored (the disclosure says so), and the question's margin as declared, in points of a
+    0-100 rate (None where it declares none), read on the reading's own range (:func:`question_margin`)."""
 
     reading: str | None = None
     undo: Literal["easy", "hard"] = "easy"
     ignored: bool = False
-    margin: float = 0.0
+    points: float | None = None
 
 
 def _advised(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceRule) -> ComparisonFamily:
@@ -1400,7 +1421,7 @@ def _advised(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceR
             comparisons.append(comparison)
             continue
         comparisons.append(
-            comparison.model_copy(update={"advice": _advice_of(one, bar, rule.margin, comparison.verdict)})
+            comparison.model_copy(update={"advice": _advice_of(one, bar, rule.points, comparison.verdict)})
         )
     disclosure = family.disclosure
     if rule.ignored:
@@ -1411,20 +1432,38 @@ def _advised(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceR
     return family.model_copy(update={"comparisons": comparisons, "advice_bar": bar, "disclosure": disclosure})
 
 
-def _advice_of(one: _Tested, bar: float, margin: float, verdict: ComparisonVerdict) -> Literal["switch", "keep"] | None:
+def question_margin(points: float, value_range: tuple[float, float]) -> float:
+    """A question's margin in the units of a reading scored on ``value_range``: the declared points as that share of
+    the range's width, so ``5`` is 0.05 of a 0 to 1 rate, 0.2 of a 1 to 5 score and 5 of a 0 to 100 one. A margin is
+    declared in points of a 0-100 pass rate whatever its first grader scores on, and a point is one hundredth of what
+    can be scored; read as a share of 1 on a wider scale it would ask for a difference no one declared.
+
+    :param points: The margin as the aspect declares it (``Aspect.margin``).
+    :param value_range: The reading's declared inclusive bounds.
+    :return: The margin, in the reading's units.
+    """
+    low, high = exact_decimal(value_range[0]), exact_decimal(value_range[1])
+    return float(exact_decimal(points) * (high - low) / 100)
+
+
+def _advice_of(
+    one: _Tested, bar: float, points: float | None, verdict: ComparisonVerdict
+) -> Literal["switch", "keep"] | None:
     """The advice on a primary the bet read (:func:`~threetears.evals.analysis.stats.advice_path`), toward the contrast
-    arm's better side: switch once its evidence has reached ``bar`` while it is still ahead (within ``margin``); keep
-    otherwise. A standing decision leads it (``verdict``), for every arm: decided better switches, decided worse keeps,
-    so the advice never points against the proof or the gate. For one arm a decision of better already holds its
-    evidence past either bar (the tilted capital at 1/α, carried by the upward side, puts that side's evidence at 10
-    over its share, at least 11); for several, an arm Holm decides at a later step may not have reached the bar times
-    the arms, and the advice still follows the decision (the certificate's ``advice.decided-arms`` claims measure what
-    that does to the family's switch rate). None where the bet cannot read it."""
+    arm's better side: switch once its evidence has reached ``bar`` while it is still ahead (within the question's
+    margin of ``points``, on the reading's own range: :func:`question_margin`); keep otherwise. A standing decision
+    leads it (``verdict``), for every arm: decided better switches, decided worse keeps, so the advice never points
+    against the proof or the gate. For one arm a decision of better already holds its evidence past either bar (the
+    tilted capital at 1/α, carried by the upward side, puts that side's evidence at 10 over its share, at least 11);
+    for several, an arm Holm decides at a later step may not have reached the bar times the arms, and the advice
+    still follows the decision (the certificate's ``advice.decided-arms`` claims measure what that does to the
+    family's switch rate). None where the bet cannot read it."""
     if one.bet_samples is None or one.value_range is None:
         return None
     control, contrast = one.bet_samples
     # The arm's better side is the falling mean where lower is better: read with the arms' roles swapped.
     pair = (control, contrast) if one.comparison.higher_is_better else (contrast, control)
+    margin = 0.0 if points is None else question_margin(points, one.value_range)
     path = advice_path(*pair, value_range=one.value_range, bar=bar, margin=margin)
     if not path:
         return None
@@ -1765,15 +1804,15 @@ def _question_advice(declared: AspectDeclaration | None) -> _AdviceRule:
     design's ``measure_order``, which the first line leads on), asked or not; at ``hard`` wherever the aspect declares
     it, whenever it did (a bar raised after the results can only make the advice say switch less often, so it is
     honoured); with the lowering its aspect records as ignored (``undo_ignored``: a declaration after the results that
-    would have lowered an earlier ``hard``, which the aspect keeps); and an asked question's margin, in points of a
-    0-100 pass rate, as the reading's share of 1."""
+    would have lowered an earlier ``hard``, which the aspect keeps); and an asked question's margin, in the points it
+    is declared in."""
     if declared is None or not declared.design.measure_order:
         return _AdviceRule()
     reading = declared.design.measure_order[0]
     asked = asks_a_question(declared)
-    margin = 0.0 if declared.margin is None or not asked else declared.margin / 100.0
+    points = declared.margin if asked else None
     undo: Literal["easy", "hard"] = "hard" if declared.undo == "hard" else "easy"
-    return _AdviceRule(reading=reading, undo=undo, ignored=declared.undo_ignored is not None, margin=margin)
+    return _AdviceRule(reading=reading, undo=undo, ignored=declared.undo_ignored is not None, points=points)
 
 
 def _one_check(members: Iterable[ResultView], catalog: Mapping[str, MetricDescriptor]) -> str | None:
@@ -2013,10 +2052,7 @@ def multiple_comparisons(
 
     def range_of(reading: tuple[ComparisonReading, str]) -> tuple[float, float] | None:
         """The range a family reading's per-case values lie on."""
-        kind, name = reading
-        if kind == "measure":
-            return _measure_range(catalog[name])
-        return _TRIAL_PASS_RANGE if kind == "trial" else judged_ranges.get(name)
+        return reading_range(reading, catalog, measures_judged)
 
     def tested_on(readings: dict[tuple[ComparisonReading, str], bool]) -> list[_Tested]:
         """Every contrast against the control on ``readings``, one family's, each tested and uncorrected."""
@@ -2243,10 +2279,7 @@ def identical_arms_readings(
     judged_ranges = {judged.name: judged.value_range for judged in measures_judged if judged.value_range is not None}
 
     def range_of(reading: tuple[ComparisonReading, str]) -> tuple[float, float] | None:
-        kind, name = reading
-        if kind == "measure":
-            return _measure_range(catalog[name])
-        return _TRIAL_PASS_RANGE if kind == "trial" else judged_ranges.get(name)
+        return reading_range(reading, catalog, measures_judged)
 
     tested: list[_Tested] = []
     for reading in sorted(readings):
@@ -2898,6 +2931,8 @@ __all__ = [
     "read_by_bet",
     "undo_lowering_ignored",
     "planning_readings",
+    "question_margin",
+    "reading_range",
     "reading_scope",
     "aspect_looks",
     "aspect_tests",
