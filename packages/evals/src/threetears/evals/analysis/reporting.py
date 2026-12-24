@@ -58,7 +58,7 @@ from threetears.evals.schema.models import (
     request_settings_words,
 )
 from threetears.evals.kernel.surface import FrontierDominance
-from threetears.evals.kernel.claims.readings import projected_claim_readings
+from threetears.evals.kernel.claims.readings import criteria_never_checked, projected_claim_readings
 from threetears.evals.kernel.unit_rubric import projected_unit_dim_readings
 from threetears.evals.kernel.result_condition import (
     JUDGE_CANNOT_TELL_OUTCOME,
@@ -1678,6 +1678,11 @@ def project_score_records(
     grounded = {
         criterion for _, result, _ in placed for criterion, tally in result.claim_tallies.items() if tally.grounded
     }
+    # The criteria no projected cell shows were ever checked for truth, some cell stored before a tally recorded it. Read
+    # over the whole projection too: one cell whose claims nothing settled says nothing, and all of them do.
+    never_checked = criteria_never_checked(
+        (criterion, tally) for _, result, _ in placed for criterion, tally in result.claim_tallies.items()
+    )
     # The readings the host derives from each criterion that rank: a lost or pending cell counts its loss on each, as on
     # the criterion's own ranked readings, so the loss test withholds them alike.
     derived_ranked: dict[str, list[str]] = {}
@@ -1850,6 +1855,7 @@ def project_score_records(
                 claimed[criterion],
                 grounded=criterion in grounded,
                 derived_ranked=derived_ranked.get(criterion, ()),
+                never_checked=criterion in never_checked,
             ):
                 records.append(
                     ScoreRecord(

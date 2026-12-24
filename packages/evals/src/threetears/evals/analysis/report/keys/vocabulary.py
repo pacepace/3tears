@@ -15,6 +15,9 @@ from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigu
 from threetears.evals.analysis.report.keys.figure import Figure, PERCENTILE_NAMES, Scale, _SCALE_COUNTS
 from threetears.evals.analysis.report.number_forms.kinds import Role
 from threetears.evals.analysis.report.parts.words import (
+    AT_EACH_LOOK,
+    ONE_LOOK_LEVEL_TEMPLATE,
+    ONE_LOOK_PAST_CLAUSE,
     PLAN_LEVEL_TEMPLATE,
     PLAN_PAST_CLAUSE,
     PLAN_SIZED_CLAUSE,
@@ -301,21 +304,31 @@ def joint_guarantee(alpha: float | None, size: int, *, corrected: bool = True) -
     return (1.0 - float(alpha), size)
 
 
-def plan_unshown(looks: Looks | None, tests: Iterable[SeparationTest] | None = None) -> UnkeptPlan | None:
-    """Why a plan of more than one look in force on an aspect is not shown to hold its level
-    (:func:`~threetears.evals.analysis.caveats.unkept_plan`); None where it is, or no such plan is in force.
+def plan_unshown(
+    looks: Looks | None, tests: Iterable[SeparationTest] | None = None, *, planned: int | None = None
+) -> UnkeptPlan | None:
+    """Why the level an aspect's comparisons are read for is not shown to hold over the looks taken, planned or not
+    (:func:`~threetears.evals.analysis.caveats.unkept_plan`); None where it is, as for every comparison read once.
+
+    An aspect with no plan whose looks were never recorded (``Looks.taken`` None) keeps its level: how its evidence
+    was stored is no sign anyone read it twice, so a page takes no hedge from it. The caveat on looks says, one step
+    down, that they were not recorded.
 
     :param looks: The aspect's looks (``reading_scope.looks``, or the report input's ``Aspect.looks``); None for none.
     :param tests: The tests the readings whose level is printed use; None for every test the aspect's readings use.
-    :return: Why the plan's level is not shown, or None.
+    :param planned: The plan the readings were read under where not the aspect's own; None for the aspect's.
+    :return: Why the level is not shown, or None.
     """
-    return None if looks is None or (looks.planned or 0) < 2 else unkept_plan(looks, tests)
+    if looks is None or (looks.taken is None and (planned or looks.planned or 1) < 2):
+        return None
+    return unkept_plan(looks, tests, planned=planned)
 
 
 def plan_condition(level: str, unkept: UnkeptPlan, readings: Sequence[str], *, per_arm: bool = False) -> str:
-    """The sentence a page states in place of a plan's level it cannot show held (:func:`plan_unshown`): the level, the
-    plan it is for, and why it is not shown, naming the readings behind that, every word from
-    :mod:`~threetears.evals.analysis.report.parts.words`. It never says the level holds for a reading.
+    """The sentence a page states in place of a level it cannot show held (:func:`plan_unshown`): the level, the plan it
+    is for (or that it is one look's, where the design plans no second), and why it is not shown, naming the readings
+    behind that, every word from :mod:`~threetears.evals.analysis.report.parts.words`. It never says the level holds
+    for a reading.
 
     :param level: The level as the page prints it (``95% (adjusted for 16 comparisons)``).
     :param unkept: The plan, and why its level is not shown.
@@ -324,12 +337,17 @@ def plan_condition(level: str, unkept: UnkeptPlan, readings: Sequence[str], *, p
     :return: The sentence.
     """
     named = readings[0] if len(readings) == 1 else f"{', '.join(readings[:-1])} and {readings[-1]}"
-    clause = {"sized": PLAN_SIZED_CLAUSE, "past": PLAN_PAST_CLAUSE, "uncounted": PLAN_UNCOUNTED_CLAUSE}[unkept.why]
-    return PLAN_LEVEL_TEMPLATE.format(
+    several = (unkept.planned or 1) > 1
+    clause = {
+        "sized": PLAN_SIZED_CLAUSE,
+        "past": PLAN_PAST_CLAUSE if several else ONE_LOOK_PAST_CLAUSE,
+        "uncounted": PLAN_UNCOUNTED_CLAUSE,
+    }[unkept.why]
+    return (PLAN_LEVEL_TEMPLATE if several else ONE_LOOK_LEVEL_TEMPLATE).format(
         level=level,
         intervals="each arm's intervals" if per_arm else "the intervals",
         planned=unkept.planned,
-        clause=clause.format(readings=named, taken=unkept.taken),
+        clause=clause.format(readings=named, taken=f"at least {unkept.taken}" if unkept.at_least else unkept.taken),
     )
 
 
@@ -337,8 +355,8 @@ def joint_level(family: ContrastFamily | None, looks: Looks | None = None) -> tu
     """What a written page's contrast family's intervals guarantee together (:func:`joint_guarantee`), which a figure
     in the package's words holds (:attr:`Figure.joint`) and every heading states
     (:func:`~threetears.evals.analysis.report.number_forms.intervals.interval_level`). None for no family, one that
-    corrects nothing (no correction, or ``none``), every family :func:`joint_guarantee` reads none for, and one whose
-    aspect's plan of looks is not shown held (:func:`plan_unshown`, on every test the aspect uses).
+    corrects nothing (no correction, or ``none``), every family :func:`joint_guarantee` reads none for, and one not
+    shown to hold it over the looks taken (:func:`plan_unshown`, on every test the aspect uses).
 
     :param family: The contrast family, or None.
     :param looks: The looks of the family's aspect (``Aspect.looks``, :func:`looks_of`); None for none.
@@ -353,11 +371,39 @@ def joint_level(family: ContrastFamily | None, looks: Looks | None = None) -> tu
 def looks_of(report_input: ReportInput, aspect: str | None) -> Looks | None:
     """The looks of the aspect a family or a contrast is read on, as the input carries them; None for none.
 
+    A family naming no aspect corrects the comparisons of every aspect no other family names, and holds only where it
+    holds on each: its looks are the first of theirs its level is not shown to hold over (:func:`plan_unshown`), else
+    the first any of them carries.
+
     :param report_input: The report input.
-    :param aspect: The aspect's id; None for none.
+    :param aspect: The aspect's id; None for a family that names none.
     :return: Its looks, or None.
     """
-    return next((held.looks for held in report_input.aspects if held.id == aspect), None)
+    named = {family.aspect for family in report_input.contrast_families if family.aspect is not None}
+    reads = [
+        read for read in report_input.aspects if (read.id == aspect if aspect is not None else read.id not in named)
+    ]
+    # A contrast naming no aspect, beside families that name every one, may be read on any of them.
+    held = [read.looks for read in (reads if aspect is not None else reads or report_input.aspects) if read.looks]
+    return next((looks for looks in held if plan_unshown(looks) is not None), held[0] if held else None)
+
+
+def at_each_look(report_input: ReportInput, aspect: str | None, figure: Figure) -> Figure:
+    """An interval's level as a key cites it: as it stands where it is shown to hold over the looks the aspect's
+    comparisons had, else said of each look (``97.5% at each look``), so no sentence citing it states a level repeated
+    reading has spent.
+
+    :param report_input: The report input.
+    :param aspect: The aspect the interval is read on; None for a family's that names none.
+    :param figure: The level, a number or as the input's text.
+    :return: The figure, said of each look where the level is not shown to hold over them all.
+    """
+    if plan_unshown(looks_of(report_input, aspect)) is None:
+        return figure
+    if figure.kind == "text":
+        return replace(figure, value=f"{figure.value}{AT_EACH_LOOK}")
+    before, after = figure.said_between
+    return replace(figure, said_between=(before, f"{after}{AT_EACH_LOOK}"))
 
 
 def _end(path: str, interval: tuple[float, float] | None, statistic: str, what: str) -> float:
@@ -424,6 +470,7 @@ def _printed_stratum(report_input: ReportInput, stratum: Stratum) -> str:
 
 
 __all__ = [
+    "at_each_look",
     "looks_of",
     "joint_guarantee",
     "joint_level",

@@ -392,7 +392,7 @@ def _classify_judging(result: EvalResult) -> JudgingState:
 
 def _claims_disclosure(result: ResultView) -> str | None:
     """Name the claim criteria that lost the result, those whose tally waits on its stored grade, those whose
-    host claim reader could not read it, and those it said nothing for.
+    host claim reader could not read it, those it said nothing for, and those nothing could check its claims for.
 
     Separate from the judging state for the reason the "cannot tell" line is: it says which criterion, and that the
     trial's pass, its rubric scores and every other reading keep the cell.
@@ -420,6 +420,11 @@ def _claims_disclosure(result: ResultView) -> str | None:
         parts.append(
             f"The candidate said nothing in this result for {', '.join(silent)} to grade, so it carries none of those "
             "criteria's readings; that is no loss."
+        )
+    if unchecked := sorted(c for c, tally in result.claim_tallies.items() if tally.truth_sourced is False):
+        parts.append(
+            f"Nothing could check whether this result's claims on {', '.join(unchecked)} are true (no key fact, case "
+            "document or web search), so it carries no count of false claims there: not checked, never 0."
         )
     return " ".join(parts) or None
 
@@ -601,7 +606,7 @@ def trial_exclusion(result: ResultView) -> ExclusionCause | None:
     else ``infra``. A result the harness did not fault is ``cost_cap`` when the run's cost cap set its judging aside,
     which leaves it out of the judged readings alone. pass^k narrows the
     ``judge_cannot_tell`` arm further — a trial a failed check or a sub-bar dim has already decided
-    counts as failed there (``scoring._already_failed``) — which needs the bar and so cannot live
+    counts as failed there (:func:`~threetears.evals.kernel.scoring.trial_verdict`) — which needs the bar and so cannot live
     here; the composite keeps the exclusion, since a mean over fewer dims is not the composite.
 
     :param result: The result.

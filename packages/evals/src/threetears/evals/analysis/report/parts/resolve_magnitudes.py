@@ -94,6 +94,7 @@ from threetears.evals.analysis.report.parts.words import (
     SETTLE_MARGIN_TEMPLATE,
     SETTLE_EACH,
     SETTLE_NOTE,
+    SETTLE_ON_THE_LINE,
     STATISTIC_NOTE,
 )
 from threetears.evals.analysis.analyst.settle import SettleRow
@@ -392,8 +393,8 @@ def _settle_bars(context: ChartContext) -> tuple[list[_Bar], Quantity, set[str]]
 
 def settle_notes(context: ChartContext) -> tuple[str, ...]:
     """What a settle chart or table says: a chart, what its bars are, at the level it is sized at; a table, whose
-    columns name what they are, nothing of its own; and either, once, what would settle a row whose estimate sits
-    exactly on its line, which no size settles.
+    columns name what they are, nothing of its own; and either, once, that no size settles a row whose estimate sits
+    exactly on its line.
 
     :param context: The chart being resolved, over the settle source.
     :return: The note.
@@ -403,14 +404,10 @@ def settle_notes(context: ChartContext) -> tuple[str, ...]:
         for row in context.rows()
         if isinstance(row.item, SettleRow) and row.item.level is not None
     }
-    # A row on its line has no size that settles it: what would (``what_would``) is said once, beneath.
-    would = tuple(
-        dict.fromkeys(
-            f"{row.item.what_would[0].upper()}{row.item.what_would[1:]}."
-            for row in context.rows()
-            if isinstance(row.item, SettleRow) and row.item.settles == "on_the_line" and row.item.what_would
-        )
-    )
+    # A row on its line has no size that settles it, which is said once beneath. Its own ``what_would`` names the tool
+    # call that sizes another, for the analyst: a page prints neither a call nor the ids it names.
+    on_line = any(isinstance(row.item, SettleRow) and row.item.settles == "on_the_line" for row in context.rows())
+    would = (SETTLE_ON_THE_LINE,) if on_line else ()
     if context.spec.kind == "table":
         return would
     return (SETTLE_NOTE.format(each=SETTLE_EACH, level=", ".join(sorted(levels)) or "the snapshot's level"), *would)

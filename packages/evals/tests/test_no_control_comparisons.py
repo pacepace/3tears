@@ -153,7 +153,8 @@ def test_the_table_reads_against_the_reference_and_says_what_the_rest_came_to() 
     table = _table(held, arms=[DEAR], measures=[TRIAL_PASS_NAME, FLOOR_COST_MEASURE])
     assert table is not None and (table.control, table.arm) == (FIRST, DEAR)
     passed, cost = table.groups
-    assert [(row.control_value, row.value, row.so) for row in passed.rows] == [("100%", "50%", f"{DEAR} likely worse")]
+    (row,) = passed.rows
+    assert (row.control_value, row.value, row.so) == ("100%", "50%", f"{DEAR} reads likely worse")
     # A cent or more a reply reads per 1,000 too, the one unit the page's charts draw.
     assert cost.measure.endswith(", per 1,000 replies") and cost.rows[0].control_value.startswith("$2")
     small = " ".join(table.notes)
@@ -168,7 +169,7 @@ def test_a_document_names_the_arm_its_table_reads_against_where_no_reference_is_
     table = _table(held, arms=[FIRST], measures=[TRIAL_PASS_NAME], against=DEAR)
     assert table is not None and table.control == DEAR
     (row,) = table.groups[0].rows
-    assert (row.control_value, row.value, row.so) == ("50%", "100%", f"{FIRST} likely better")
+    assert (row.control_value, row.value, row.so) == ("50%", "100%", f"{FIRST} reads likely better")
 
 
 def test_a_comparison_turned_twice_is_itself() -> None:
@@ -302,7 +303,8 @@ def test_a_measure_every_arm_reads_at_one_end_of_on_few_cases_is_a_line_not_the_
     assert table is not None and len(table.groups) == (1 if gathered else 2)
     said = f"Pass rate on {ASPECT.capitalize()}: only 5 cases, too few to tell (every version passed "
     assert any(said in note for note in table.notes) is gathered
-    assert any("passes when" in note or "per rate" in note for note in table.notes) is not gathered
+    assert any("5 cases tried" in note for note in table.notes) is gathered
+    assert ("5 cases tried" in table.groups[0].head) is not gathered
     # Alone, it is the table: a page with no row at all says less.
     alone = _table(changed, arms=[DEAR], measures=[TRIAL_PASS_NAME])
     assert alone is not None and len(alone.groups[0].rows) == 1

@@ -514,6 +514,17 @@ def within_the_trace(
     return grade, over if web.failure is None else f"{over}; and {web.failure}"
 
 
+def _truth_sourced(criterion: ClaimCriterion, evidence: ClaimEvidence, key: ReferenceKey | None) -> bool:
+    """Whether anything could check a cell's claims for truth: a key fact, a case document, or a web search the
+    criterion declares. Read off what the cell was given, never off what its calls were shown, so a cell that listed no
+    claim records it too."""
+    return (
+        criterion.web is not None
+        or (key is not None and any(entity.facts for entity in key.fact_entities))
+        or any(document.provenance == "case" for document in evidence.documents or ())
+    )
+
+
 async def grade_criterion(
     criterion: ClaimCriterion,
     evidence: ClaimEvidence,
@@ -627,6 +638,7 @@ async def grade_criterion(
                 web_loss=loss,
                 web_replayed=web.replayed and bool(records),
                 web_stored=stored_web is not None,
+                truth_sourced=_truth_sourced(criterion, evidence, key),
             )
 
         grade, failure = within_the_trace(

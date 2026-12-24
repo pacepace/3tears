@@ -18,7 +18,7 @@ call, and makes no model call. The assembly and the report input it builds run o
 
 **A draft check stores nothing.** It checks the draft with the one checker the writing loop and the store gate check
 by (:func:`~threetears.evals.analysis.report.doc_page.store.doc_verdicts_and_page`: the page built strict, as generation
-builds it, the invariants over the draft and that page's text above the appendix, a strict build's refusal a verdict at
+builds it, the invariants over the draft, a strict build's refusal a verdict at
 the field it names), and returns the verdicts whole, then a page of the page's text (:func:`~threetears.evals.analysis.report.doc_page.text.doc_page_text`,
 the function the editor's message is written by). It reads the snapshot and nothing else, so the same draft on the
 same snapshot always returns the same result.
@@ -557,7 +557,7 @@ async def report_check(
     """Read a draft report document on its snapshot as the store and the editor would; store nothing.
 
     Every verdict the one checker finds (:func:`~threetears.evals.analysis.report.doc_page.store.doc_verdicts_and_page`), on
-    the draft and on its page's text above the appendix, with a page that does not build as one more, at the field it
+    the draft, with a page that does not build as one more, at the field it
     stopped at; then a page of the page's text as the editor reads it
     (:func:`~threetears.evals.analysis.report.doc_page.text.doc_page_text`). A result always passes ``fits``: the
     verdicts come first, grouped so each remedy is stated once, as many as fit from ``verdict_offset``; where some are

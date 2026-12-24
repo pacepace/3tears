@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from dataclasses import dataclass
 import math
+import re
 from typing import Any, Final, Literal
 
 from pydantic import Field, ValidationInfo, computed_field, field_validator, model_validator
@@ -1019,6 +1020,28 @@ class JudgedArm(EvalDocumentModel):
             "mean and counted as no loss: with no unit and no claim the cell has no denominator, so it never reads as 0 "
             "false claims. Counted as unread, beside lost cells, by the test that withholds a reading whose arms left "
             "different shares of cells unread."
+        ),
+    )
+    n_claim_unchecked: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a claim truth reading: cells with nothing on record as able to check their claims (no key fact, case "
+            "document or web search), left out of `n` and the mean and counted as no loss: not checked, never 0 false "
+            "claims. A cell stored before its tally recorded this counts only where no cell read with it shows any "
+            "claim was checked. Counted as unread, beside lost cells, by the test that withholds a reading whose arms "
+            "left different shares of cells unread."
+        ),
+    )
+    n_claims_dropped: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a claim reading that is no groundedness reading: claims (items, not cells) the extraction dropped over "
+            "the arm's cells, since what the model copied could not be found in the output. None has a verdict, so an "
+            "arm that lost more of them can read fewer false claims. Read off the tallies' `dropped`."
         ),
     )
     n_web_skipped: int = Field(
@@ -2669,9 +2692,9 @@ class MultipleComparisons(EvalDocumentModel):
 
 #: What a criterion is: ``aspect``, the aspect put to the campaign's question; ``control``, the arm every other arm is
 #: read against; ``margin``; ``bar``, one of the aspect's absolute bars; ``primary_reading``, one of the readings its
-#: question is declared to be decided on; ``guardrail``, the margin of one of its judged guardrails; ``floor``, one of
+#: question is declared to be decided on; ``pass_rule``, the checks its pass is declared to be made of; ``guardrail``, the margin of one of its judged guardrails; ``floor``, one of
 #: its floors.
-CriterionKind = Literal["aspect", "control", "margin", "bar", "primary_reading", "guardrail", "floor"]
+CriterionKind = Literal["aspect", "control", "margin", "bar", "primary_reading", "pass_rule", "guardrail", "floor"]
 
 
 class LateCriterion(EvalDocumentModel):
@@ -2686,18 +2709,21 @@ class LateCriterion(EvalDocumentModel):
     """
 
     # Spelled out rather than through `CriterionKind`, which is this module's shorthand and no public name.
-    criterion: Literal["aspect", "control", "margin", "bar", "primary_reading", "guardrail", "floor"] = Field(
-        description=(
-            "Which kind of criterion: `aspect` (the aspect put to the campaign's question), `control`, `margin`, "
-            "`bar`, `primary_reading` (a reading the question is declared to be decided on), `guardrail` (a judged "
-            "guardrail's margin) or `floor`."
+    criterion: Literal["aspect", "control", "margin", "bar", "primary_reading", "pass_rule", "guardrail", "floor"] = (
+        Field(
+            description=(
+                "Which kind of criterion: `aspect` (the aspect put to the campaign's question), `control`, `margin`, "
+                "`bar`, `primary_reading` (a reading the question is declared to be decided on), "
+                "`pass_rule` (the checks a pass is declared to be made of), `guardrail` (a judged "
+                "guardrail's margin) or `floor`."
+            )
         )
     )
     name: str | None = Field(
         default=None,
         description=(
             "Which one: a bar's measure, a primary reading as the design names it, a guardrail's dimension, a floor's "
-            "key (`Floor.key`). None for the aspect, the control and the margin."
+            "key (`Floor.key`). None for the aspect, the control, the margin and the pass rule."
         ),
     )
     # The two below are left out of the document when unset, so a criterion that is no floor serializes as before.
@@ -2898,7 +2924,7 @@ def asks_a_question(declared: AspectDeclaration | None) -> bool:
 def late_criteria(declared: AspectDeclaration | None, first_result_at: str | None) -> list[LateCriterion]:
     """Each criterion ``declared`` judges the aspect's readings by that was set after the first of them was stored,
     or carries no time, in the order a page names them: the aspect and its control (where a question asks it), its
-    margin, its bars, its primary readings (where a question asks it), its guardrails' margins (where no question asks it: under one they carry the aspect's time, which
+    margin, its bars, its primary readings (where a question asks it), what its pass is made of, its guardrails' margins (where no question asks it: under one they carry the aspect's time, which
     its line names), its floors.
 
     **Disclosed, never enforced** (owner, 2026-10-21 and 2026-10-23): a criterion set once its readings were visible
@@ -2945,6 +2971,9 @@ def late_criteria(declared: AspectDeclaration | None, first_result_at: str | Non
     if asked_aspect:
         primaries_at = declared.primary_readings_declared_at or asked
         timed += [("primary_reading", reading, primaries_at) for reading in declared.design.primary_readings]
+    # What a pass is decides every pass rate the aspect states, asked or not, so it is timed always, once for the rule.
+    if declared.design.pass_checks:
+        timed.append(("pass_rule", None, declared.pass_checks_declared_at or asked))
     if not asked_aspect:
         timed += [("guardrail", guard.dimension, asked) for guard in declared.design.guardrail_margins]
     timed += [("floor", floor.key, floor.declared_at or asked) for floor in declared.floors]
@@ -3179,7 +3208,18 @@ class TrialRow(EvalDocumentModel):
         default=None,
         description="Why it failed (`FailCause`) or was lost (`LossCause`); None for a passed trial.",
     )
-    failed_checks: list[TrialCheck] = Field(default_factory=list, description="Each check it failed.")
+    failed_checks: list[TrialCheck] = Field(
+        default_factory=list, description="Each check it failed, of those the aspect's pass holds."
+    )
+    # Left out while empty, so a row of an aspect declaring no pass checks is the row it was.
+    outside_checks: list[TrialCheck] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Each check it failed that the aspect's declared pass leaves out (`AspectDesign.pass_checks`): none of "
+            "them failed the trial."
+        ),
+    )
     judged: dict[str, int] = Field(
         default_factory=dict, description="Each judged dimension's score, by its id (`RubricDim.name`, `__outcome__`)."
     )
@@ -3198,6 +3238,39 @@ class TrialRow(EvalDocumentModel):
         default=None, description="The recorded error, as the run wrote it, for a lost or failed trial; capped."
     )
     result_id: str = Field(min_length=1, description="The stored result, for `result_get`.")
+
+
+class CaseOutcomes(EvalDocumentModel):
+    """How every trial of one case ended, on every arm: what a page's per-case readings are made of where the bundle
+    holds a row for only some of the trials. States and causes alone, so thousands of trials stay a few hundred
+    kilobytes."""
+
+    case_id: str = Field(min_length=1, description="The test case.")
+    label: str | None = Field(
+        default=None,
+        exclude_if=lambda label: label is None,
+        description=(
+            "The case's label, as its trials' rows carry it (`TrialRow.case_label`). None where only what the case "
+            "asked could label it and no trial of it is held, so none was read; a page then numbers it."
+        ),
+    )
+    place: int | None = Field(
+        default=None,
+        ge=1,
+        exclude_if=lambda place: place is None,
+        description="The case's place from 1 in the member runs' case lists (`TrialRow.case_place`).",
+    )
+    stratum: str | None = Field(
+        default=None,
+        exclude_if=lambda stratum: stratum is None,
+        description="The case's stratum; None when it declares none.",
+    )
+    arms: list[list[tuple[TrialState, str | None]]] = Field(
+        description=(
+            "Each arm's trials of the case, in the order of `scoreboard`, each trial's state and its cause (None for "
+            "a passed one), repeat by repeat; an empty list for an arm that did not run it."
+        ),
+    )
 
 
 class RoleUnanswered(EvalDocumentModel):
@@ -3371,6 +3444,19 @@ class ArmCostSources(EvalDocumentModel):
         return math.fsum(part.usd or 0.0 for part in (self.candidate, self.inner_agent, self.external))
 
 
+class EveryCheckCount(EvalDocumentModel):
+    """An arm's pass count with every check held, beside the count its aspect's declared pass gives."""
+
+    passed: int = Field(ge=0, description="Trials that held every check they were graded on.")
+    usable: int = Field(
+        ge=0,
+        description=(
+            "Trials every check decided. It can be under `ArmScoreboard.usable`: a judge that could not tell on a "
+            "check the declared pass leaves out decides nothing here."
+        ),
+    )
+
+
 class ArmScoreboard(EvalDocumentModel):
     """One arm's census: how many trials it ran, lost, could use, passed and failed, and what it cost."""
 
@@ -3380,6 +3466,15 @@ class ArmScoreboard(EvalDocumentModel):
     usable: int = Field(ge=0, description="Trials not lost: `ran` less every lost one.")
     passed: int = Field(ge=0, description="Usable trials that passed.")
     failed: dict[str, int] = Field(default_factory=dict, description="Usable trials that failed, by cause.")
+    # Left out while unset, so an arm of an aspect declaring no pass checks is the document, and the evidence, it was.
+    held_every_check: EveryCheckCount | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The count with every check held, where the aspect declares the checks its pass is made of "
+            "(`AspectDesign.pass_checks`). None = none declared, and `passed` is that count."
+        ),
+    )
     cases: int = Field(ge=0, description="Distinct cases run.")
     usable_cases: int = Field(ge=0, description="Distinct cases with at least one usable trial.")
     no_criterion: int = Field(
@@ -3633,9 +3728,14 @@ class AnalysisContextBundle(EvalDocumentModel):
     # Unmoved by case places: each trial's `case_place` (#1209) is additive and optional, read off the member runs'
     # frozen case lists, which the evidence already holds, and no part of a version 2 pre-image (`_ADDED_SINCE_V2`).
     # Nor is `case_lists_differ`, written only when those lists differ, a top-level field outside `_V2_FIELDS`.
+    # Unmoved by every trial's outcome: `case_outcomes` (#1226) is written only when `trials` leaves some out, a
+    # top-level field outside `_V2_FIELDS`. Nor by the trials' order (#1243): a version 2 pre-image is read with its
+    # trials in the order version 2 listed them (`_with_v2_trials`).
     # Unmoved by primary readings: `multiple_comparisons.exploratory`, a family's `primary_readings` and a late
     # criterion of kind `primary_reading` are written only where the aspect's design declares primary readings, so a
     # bundle whose design declares none is this shape byte for byte and its fingerprint stays put.
+    # Unmoved by a declared pass: an arm's `held_every_check`, a trial's `outside_checks` and a late criterion of kind
+    # `pass_rule` are written only where the aspect's design declares its pass checks.
     schema_version: int = Field(
         default=66, ge=1, description="Bundle-shape version, for future evolution + fingerprint clarity."
     )
@@ -4148,12 +4248,28 @@ class AnalysisContextBundle(EvalDocumentModel):
         description=(
             "One row per trial — one case run once on one arm — with how it ended and why: its failed checks, the "
             "judge's scores and reasons, what the case asked, the tail of what the judge was handed and the recorded "
-            "error, each capped. Ordered by case, then arm, then repeat; capped, lost and failed trials kept first, "
-            "and `trials_omitted` counts the rest."
+            "error, each capped. Ordered by case (its place in the runs' case lists), then arm, then repeat; capped, "
+            "lost and failed trials kept first, `trials_omitted` counts the rest, and `case_outcomes` says how every "
+            "one ended."
         ),
     )
     trials_omitted: int = Field(
-        default=0, ge=0, description="Trials beyond the cap, left out of `trials`; the scoreboard counts every one."
+        default=0,
+        ge=0,
+        description=(
+            "Trials beyond the cap, left out of `trials`; the scoreboard and `case_outcomes` count every one."
+        ),
+    )
+    # Left out of the document while empty, so a bundle that holds every trial's row is this shape byte for byte.
+    case_outcomes: list[CaseOutcomes] = Field(
+        default_factory=list,
+        exclude_if=lambda cases: not cases,
+        description=(
+            "How every trial of every case ended, in the trials' order, where `trials` leaves some out: what each "
+            "per-case reading is computed from. Empty where `trials` holds every trial, which then says it, or in a "
+            "bundle assembled before it was carried, whose per-case readings are withheld. No part of the "
+            "fingerprint."
+        ),
     )
     case_lists_differ: bool = Field(
         default=False,
@@ -4869,6 +4985,9 @@ _ADDED_SINCE_V2: Final[frozenset[str]] = frozenset(
     # How many results each run of an aspect with an unfinished one was launched to produce, and how many are missing
     # (`run_summaries[]`), which a page says of what stopped.
     | {"n_planned", "n_missing"}
+    # An arm's cells whose claims nothing could check, and the items its claims extraction dropped
+    # (`judged_measures[].arms[]`), and the counts a judge's agreement is said in (`judge_evidence_tiers[]`).
+    | {"n_claim_unchecked", "n_claims_dropped", "agreed", "one_verdict"}
 )
 
 
@@ -4982,7 +5101,8 @@ def evidence_digest(document: Mapping[str, Any], *, like: str | None = None) -> 
         evidence = _without(evidence, _ADDED_SINCE_V2)
     if isinstance(manifest, Mapping):
         # Assembled since version 3 landed, so with the exact small-sample correction: version 2 read the earlier one.
-        evidence = _with_v2_hedges(evidence)
+        # Its trials are ordered by their cases' places, where version 2 listed them by the cases' ids.
+        evidence = _with_v2_trials(_with_v2_hedges(evidence))
     return fingerprint_digest(evidence)
 
 
@@ -5029,6 +5149,32 @@ def _with_v2_hedges(evidence: dict[str, Any]) -> dict[str, Any]:
             ],
         },
     }
+
+
+#: A case id ending in a number, by which version 2 ordered a bundle's trials.
+_V2_NUMBERED_CASE: Final = re.compile(r"(.*)-(\d+)")
+
+
+def _with_v2_trials(evidence: dict[str, Any]) -> dict[str, Any]:
+    """A version 2 pre-image with its trials in the order version 2 listed them, and so numbered: by the number a case
+    id ends in, else by its text, then by arm and repeat, never by the case's place (#1243).
+
+    Exact where the bundle holds every trial. Where it left some out, version 2 kept the first passed trials in its
+    own order, so a campaign past the trial cap whose cases' ids and places order differently fingerprints anew.
+    """
+    trials, boards = evidence.get("trials"), evidence.get("scoreboard")
+    if not isinstance(trials, list) or not isinstance(boards, list):
+        return evidence
+    position = {board["variant_key"]: index for index, board in enumerate(boards)}
+
+    def order(trial: Mapping[str, Any]) -> tuple[str, int, str, int, int]:
+        case = trial["case_id"]
+        numbered = _V2_NUMBERED_CASE.fullmatch(case)
+        prefix, number = (case, -1) if numbered is None else (numbered.group(1), int(numbered.group(2)))
+        return (prefix, number, case, position.get(trial["arm"], len(position)), trial["repeat"])
+
+    ordered = sorted(trials, key=order)
+    return {**evidence, "trials": [{**trial, "trial_id": f"T{n}"} for n, trial in enumerate(ordered, start=1)]}
 
 
 def _v2_comparison(comparison: Any) -> Any:
@@ -5309,6 +5455,7 @@ __all__ = [
     "ArmServedModel",
     "BundleInspection",
     "CANDIDATE_SERVED_MODEL_CONFOUND",
+    "CaseOutcomes",
     "CellCoordinate",
     "ComparedCell",
     "ComparisonFamily",

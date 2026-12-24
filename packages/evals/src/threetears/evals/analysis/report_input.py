@@ -710,6 +710,19 @@ class Judged(_Part):
         description="On a claim reading: the cells whose candidate said nothing, by arm; no loss, and in no mean, since "
         "a cell with nothing said has no denominator.",
     )
+    unchecked: dict[str, int] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="On a claim truth reading: the cells with nothing on record as able to check their claims (no key "
+        "fact, case document or web search), by arm; in no mean, since 0 false claims there would mean only that none "
+        "was looked for.",
+    )
+    dropped: dict[str, int] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="On a claim reading that is no groundedness reading: the claims the extraction dropped, by arm: "
+        "claims, not cells. None was graded, so an arm that lost more of them can read fewer false claims.",
+    )
     web_skipped: dict[str, int] = Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
@@ -995,7 +1008,7 @@ class CaseOverlap(_Part):
 class LateCriterion(_Part):
     """A criterion set after the results were visible."""
 
-    criterion: str = Field(description="What was set: aspect, control, margin, floor, gate.")
+    criterion: str = Field(description="What was set: aspect, control, margin, floor, gate, pass_rule.")
     name: str | None = Field(default=None, description="Which one, where several could be.")
     set_at: str = Field(description="When it was set.")
     # The two below are left out of the document when unset, so an input built before they existed digests as it did.
@@ -1474,8 +1487,8 @@ class DispositionRead(_Part):
 
 #: The one act that would close a caveat, as a closed kind; ``no_action`` where nothing the package knows of closes it,
 #: with the reason the step states (:data:`NoActionReason`). ``inspect_arm`` is a person reading the cells the caveat
-#: counts on the arms it names (the cells a candidate said nothing in) to tell whether the candidate declined or its
-#: session gave it no turn; no catalogue action takes it, and no rig is presumed at fault.
+#: counts on the arms it names: the cells a candidate said nothing in, to tell whether the candidate declined or its
+#: session gave it no turn, or the claims an extraction dropped, to tell what its arm's counts leave out; no catalogue action takes it, and no rig is presumed at fault.
 Remedy = Literal[
     "resume_or_rerun",
     "rerun_on_one_cell",
@@ -1584,16 +1597,14 @@ class RemedyStep(_Part):
         default_factory=dict,
         description="For a call that follows another of the step: each parameter only an earlier call's result holds, "
         "and which: launched_runs, the run ids job_poll names on the step's launch job once its runs start (run_ids); "
-        "launched_control_run, the one of them the control arm's model ran, named as soon as job_poll names it and "
-        "before any result is scored, or the campaign reads its control as named late; created_campaign, the id the "
-        "step's campaign_create returned.",
+        "created_campaign, the id the step's campaign_create returned; launched_control_run, on an input stored while "
+        "a new campaign's control was named from a launched run, the run the control arm's model ran.",
     )
     then: list[RemedyStep] = Field(
         default_factory=list,
         description="The calls that finish the act after this step's own, in order, each of one action and of this "
         "shape: the runs a launch makes joined to the campaign (campaign_runs_add), the runs a re-run replaces taken "
-        "out (campaign_runs_remove), the control named in a new campaign (campaign_update). Empty on a call that "
-        "follows another.",
+        "out (campaign_runs_remove). Empty on a call that follows another.",
     )
     arms: list[str] = Field(default_factory=list, description="The arms it is about, by id; empty for all.")
     runs: list[str] = Field(default_factory=list, description="The runs it is about, by id; empty for none named.")
@@ -1656,8 +1667,8 @@ class RemedyStep(_Part):
         "for a confirmation, unseen cases on such an axis are authored first. this_report_stays_flagged: the caveat "
         "is read off this report's own results (a criterion set after them, a pick among them), which nothing added "
         "anywhere lifts; the confirmation is read in the campaign the step creates, and that reading is the one to "
-        "trust. control_may_read_late: the control is named from a launched run, which exists only once the launch "
-        "starts; named after the first result is scored, the created campaign reads its control as named late.",
+        "trust. control_may_read_late: on an input stored while a new campaign's control was named from a launched "
+        "run; no step raises it now, since a campaign declares its control before it launches.",
     )
     unpaired_arms: list[str] = Field(
         default_factory=list,

@@ -91,6 +91,7 @@ from threetears.evals.kernel.judge_cases import JUDGE_KIND
 from threetears.evals.kernel.run_pages import VERBATIM_RESULT_FIELDS
 from threetears.evals.kernel.declaration import aware_instant, lever_names_of, resolve_control_arm
 from threetears.evals.kernel.host.profile import HostProfile
+from threetears.evals.kernel.scoring import PassStandard
 from threetears.evals.kernel.metrics import (
     MetricDescriptor,
     describe_measure,
@@ -186,7 +187,13 @@ from threetears.evals.analysis.bundle.comparisons import (
     reading_scope,
 )
 from threetears.evals.analysis.bundle.judges import judge_change
-from threetears.evals.analysis.bundle.trials import bet_places, redrawn_cells, taken_up, trials_and_census
+from threetears.evals.analysis.bundle.trials import (
+    bet_places,
+    declared_pass_checks,
+    redrawn_cells,
+    taken_up,
+    trials_and_census,
+)
 from threetears.evals.analysis.bundle.time_axis import time_axis
 from threetears.evals.analysis.bundle.surface import measure_catalog
 from threetears.evals.kernel.host.measures import MeasureRegistry
@@ -771,6 +778,9 @@ def _assembled(
         [insight for insight in ledger if insight.id not in retracted]
     )
 
+    # The checks the aspect's design says a pass is made of, so one declaration decides the frontier's pass^k, the
+    # census, the trials' rows and the exclusions counted beside them.
+    pass_checks = declared_pass_checks(declared)
     # The campaign's effective bar on the measure the frontier ranks on, or why it takes none.
     frontier_bar, frontier_bar_withheld = read_frontier_bar(view.behavior, declared_design, profile=profile)
     # Ratings are read once, because the agreement and the prediction-powered estimates both pair them with the
@@ -832,6 +842,7 @@ def _assembled(
             known_run_ids=known_run_ids,
             archived_run_ids=None,
             rubric_threshold=profile.bars.pass_threshold(view.behavior),
+            pass_checks=pass_checks,
             profile=profile,
             tiers=tiers,
             # The boundary pillar: each contestant's guardrail dimensions held against the campaign's control arm,
@@ -1168,7 +1179,14 @@ def _assembled(
     bundle.design_frozen_at = first_run_at
     bundle.first_result_at = first_result_at
     # Over the same grouping every per-arm read uses, so an arm's exclusions describe the trials its readings lost.
-    bundle.exclusions = cell_arm_exclusions(results_by_cell)
+    bundle.exclusions = cell_arm_exclusions(
+        results_by_cell,
+        PassStandard(
+            threshold=profile.bars.pass_threshold(view.behavior),
+            catalog=bundle.measure_catalog,
+            pass_checks=pass_checks,
+        ),
+    )
     bundle.differential_exclusions = differential_exclusions(bundle.exclusions, rigs=rigs)
     # Every trial and each arm's census of them, after the catalog, which names each check and says which scorers
     # are pass/fail: the countable half of the report, read off the same results every lens above read, each trial
@@ -1184,6 +1202,7 @@ def _assembled(
         criteria=_criteria(runs, templates),
         rubric_threshold=profile.bars.pass_threshold(view.behavior),
         catalog=bundle.measure_catalog,
+        pass_checks=pass_checks,
         load_judge_evidence=lambda result_ids: storage.load_judge_evidence(result_ids, scope_id),
         # Without the verbatim fields (a world's event log, a kind's payload), which no trial row shows.
         load_results=lambda result_ids: storage.load_eval_results(result_ids, scope_id, elide=VERBATIM_RESULT_FIELDS),
@@ -1193,6 +1212,7 @@ def _assembled(
     bundle.scoreboard = census.scoreboard
     bundle.trials = census.trials
     bundle.trials_omitted = census.trials_omitted
+    bundle.case_outcomes = census.case_outcomes
     bundle.case_lists_differ = census.case_lists_differ
     bundle.case_sets = sorted(
         {run.case_set for run in runs if run.case_set is not None}, key=lambda ref: (ref.name, ref.version)

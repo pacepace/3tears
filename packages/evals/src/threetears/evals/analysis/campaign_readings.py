@@ -93,6 +93,7 @@ from threetears.evals.analysis.stats import (
     SMALL_N_BAND_FLOOR,
     bounded_difference_interval,
     holm_adjust,
+    interval_withheld,
     pooled_rate_interval,
 )
 from threetears.evals.analysis.style import code, measure_name
@@ -123,6 +124,7 @@ __all__ = [
     "ShownReading",
     "campaign_kind",
     "campaign_readings",
+    "measure_interval_withheld",
     "PASSED_READING",
     "reading_name",
     "reading_reason",
@@ -503,7 +505,9 @@ class MeasureReading(EvalDocumentModel):
     interval: tuple[float, float] | None = Field(
         description=(
             "The value's interval: the cell summary's own, or for the pass rate the Wilson interval on its count with "
-            "the cases as the independent draws (`stats.pooled_rate_interval`). None below two cases."
+            "the cases as the independent draws (`stats.pooled_rate_interval`). None below two cases, and where the "
+            "cell's summary has a standard error and withholds its interval (a spend or a time with under five cases "
+            "above zero, a measure that read zero on every case): `measure_interval_withheld` gives the reason."
         )
     )
     passed: int | None = Field(default=None, description="For the pass rate, the trials passed; None otherwise.")
@@ -1772,9 +1776,13 @@ def _measure_readings(
     """A measurement's measures on every aspect: each arm's pass rate where anything there can fail a trial, or its
     share answered where nothing can and it failed to answer some (:func:`~threetears.evals.analysis.bundle.trials.reads_a_rate`), its count over every rig with the Wilson
     interval on it, the cases the independent draws (:func:`~threetears.evals.analysis.stats.pooled_rate_interval`);
-    then each measure each of its cells (one per rig) summarises with an interval, the summary's own. An arm whose
-    results on an aspect were answered by more than one candidate model has no reading there (``answer_splits`` names
-    it): its pass rate would pool the models its cells keep apart, and a cell's figure is one model's, not the arm's."""
+    then each measure each of its cells (one per rig) summarises with an interval, the summary's own, or with a
+    standard error and no interval: a spend or a time with under five cases above zero, or a measure every case of
+    which read zero, whose row a page keeps with the reason (:func:`measure_interval_withheld`; #1185: such a mean
+    left the readings unsaid). A figure with neither is a derived one (an F1 over the cells) or a single case's, and
+    is no reading. An arm whose results on an aspect were answered by more than one candidate model has no reading
+    there (``answer_splits`` names it): its pass rate would pool the models its cells keep apart, and a cell's figure
+    is one model's, not the arm's."""
     labels = {arm.variant_key: arm.label for arm in arms}
     found: list[MeasureReading] = []
     for aspect in campaign.aspects:
@@ -1805,8 +1813,11 @@ def _measure_readings(
                     continue
                 for summary in cell.measures.measures:
                     value = summary.rate if summary.rate is not None else summary.mean
-                    # A figure with no interval is a derived one (an f1 over the cells), not a reading to report.
-                    if value is None or summary.ci_low is None or summary.ci_high is None:
+                    stated = summary.ci_low is not None and summary.ci_high is not None
+                    # A figure with no interval and no standard error is a derived one (an f1 over the cells) or one
+                    # case's, not a reading to report. One with a standard error is a mean whose interval the engine
+                    # withheld, and stays.
+                    if value is None or not (stated or summary.sem is not None):
                         continue
                     found.append(
                         MeasureReading(
@@ -1824,6 +1835,27 @@ def _measure_readings(
                         )
                     )
     return found
+
+
+def measure_interval_withheld(reading: MeasureReading, bundle: AnalysisContextBundle) -> str | None:
+    """Why a measure's reading states no interval, in the sentence its aspect's page gives
+    (:func:`~threetears.evals.analysis.stats.interval_withheld`): read off the cell summary the reading was read off,
+    so the campaign's row and the aspect's cell say one thing.
+
+    :param reading: One arm's reading of a measure.
+    :param bundle: The evidence of the reading's aspect.
+    :return: The reason, with no closing stop; None where the reading states an interval, is the trials' pass rate,
+        or its cell's summary carries no standard error.
+    """
+    if reading.interval is not None or reading.value is None or reading.measure == PASSED_READING:
+        return None
+    for cell in bundle.cell_measures:
+        if cell.variant_key != reading.arm or cell.apparatus_class_id != reading.rig:
+            continue
+        for summary in cell.measures.measures:
+            if summary.name == reading.measure and summary.sem is not None:
+                return interval_withheld(summary.sem)
+    return None
 
 
 def _holm(

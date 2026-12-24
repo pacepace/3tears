@@ -19,7 +19,7 @@ import asyncio
 import json
 import math
 import uuid
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Final, Literal, NamedTuple, Protocol, cast
 
@@ -30,7 +30,6 @@ from threetears.evals.analysis.bar_proposals import BaselineBarProposals, propos
 from threetears.evals.analysis.campaigns import (
     add_runs_to_campaign,
     create_campaign,
-    list_campaigns,
     remove_runs_from_campaign,
     update_campaign,
 )
@@ -52,7 +51,7 @@ from threetears.evals.analysis.analyst.skill import load_skill
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.analysis.campaign_readings import CampaignReadings
 from threetears.evals.analysis.doc_analysis import DocAnalysis, doc_analysis
-from threetears.evals.analysis.evidence_moved import evidence_moved
+from threetears.evals.analysis.evidence_moved import ReportRuns, moved_since, runs_read
 from threetears.evals.analysis.generation_tally import GenerationTally
 from threetears.evals.analysis.service import (
     AnalysisGenerationEstimate,
@@ -60,7 +59,6 @@ from threetears.evals.analysis.service import (
     campaign_report,
     describe_insight_id_filters,
     get_analysis,
-    list_insights,
     record_campaign_call,
     record_arm_disposition,
     record_written_generation,
@@ -72,11 +70,13 @@ from threetears.evals.analysis.campaign_title import (
     TITLE_ASPECTS,
     campaign_title,
     declared_title,
+    named_title,
     title_arm_name,
 )
 from threetears.evals.analysis.style import UNDECIDED_TERM, arm_name
 from threetears.evals.analysis.report.campaign.answer_blocks import NO_LONGER_READS, retired_generation
 from threetears.evals.kernel.report_doc import EvalReportDoc, ReportDoc
+from threetears.evals.schema.versioning import REPORT_DOC_SCHEMA_VERSION
 from threetears.evals.schema.base import EvalBaseModel, VerbatimText
 from threetears.evals.kernel.declaration import (
     ArmRole,
@@ -93,6 +93,7 @@ from threetears.evals.kernel.campaign import (
     AttemptOutcome,
     ConfidenceTier,
     EvalAnalysis,
+    EvalAnalysisAttempt,
     EvalCampaign,
     EvalInsight,
 )
@@ -122,6 +123,15 @@ from threetears.evals.kernel.provider import describe_failure, traceback_is_safe
 from threetears.evals.kernel.refusals import job_refusal
 from threetears.evals.kernel.host import EvalHost, HostProfile, PersonOperation
 from threetears.evals.ops.analyst import snapshot_input
+from threetears.evals.ops.analysis_listed import (
+    AnalysisHead,
+    ListedAnalysis,
+    ListedArm,
+    ListedEvidence,
+    ListedReportDoc,
+    kept_listed,
+    regenerate_words,
+)
 from threetears.evals.ops.host import AnalysisGeneration, OpsHost
 from threetears.evals.ops.jobs import JobHandle, JobsStarted, analysis_job_id, generation_key
 from threetears.evals.ops.report_writer.loop import TurnModel, WriterLimits
@@ -134,8 +144,8 @@ from threetears.evals.run.curation import delete_analysis, delete_insight, set_a
 from threetears.evals.schema.completion import BoundCompletionClient
 from threetears.evals.schema.out_of_run_spend import OutOfRunSpend
 from threetears.evals.schema.models import DECLARED_NAME_CHARS, EvalRun, utc_now_iso
-from threetears.evals.schema.logs import contain, get_logger
-from threetears.evals.kernel.remedies import FIND_CAMPAIGN, FIND_INSIGHT, FIND_RUN, WRITER_REMEDY
+from threetears.evals.schema.logs import contain, contained, get_logger
+from threetears.evals.kernel.remedies import FIND_ANALYSIS, FIND_CAMPAIGN, FIND_INSIGHT, FIND_RUN, WRITER_REMEDY
 
 
 log = get_logger(__name__)
@@ -280,7 +290,7 @@ class CampaignLine(EvalBaseModel):
     arms: list[CampaignLineArm] = Field(
         default_factory=list,
         description=(
-            "Its declared arms, control first. A campaign that declares no candidate reads each other variant among "
+            "Its declared arms, control first, one declared before its runs included. A campaign that declares no candidate reads each other variant among "
             "its runs as one, which only its report lists."
         ),
     )
@@ -358,9 +368,12 @@ QUESTION_DESCRIPTION = (
 
 #: What a campaign's arms are, said once.
 ARMS_DESCRIPTION = (
-    "The arms, each {label, role: control|candidate (default candidate), reference?, from_run_ids: [run id, ...], "
-    "short_name?}: a contestant stack, read from the first of its runs, each a run one of the campaign's aspects "
-    "holds, all carrying one variant key. short_name is what a page prints for the arm where space is tight (chart "
+    "The arms, each {label, role: control|candidate (default candidate), reference?, short_name?, and coordinates or "
+    "from_run_ids}: a contestant stack. coordinates declares it before any run, one declared level of every axis the "
+    "aspects' designs declare ({model: model-a, temperature: 0.2}); its first run to join fixes its stack, and "
+    "replicate: 2 beside them declares an arm's A/A arm. from_run_ids reads it from runs one of the campaign's aspects "
+    "holds, all carrying one variant key. Declare the control ahead: one named after its results are in is reported "
+    "as set late. short_name is what a page prints for the arm where space is tight (chart "
     f"labels, table cells), at most {DECLARED_NAME_CHARS} characters and no other arm's label or short name; omitted, "
     "the page computes one from what differs from the control. One control at most, read first, on a declared "
     "campaign only. An exploratory campaign names no control; reference: true marks one candidate as its reference "
@@ -379,10 +392,13 @@ ASPECTS_DESCRIPTION = (
     "name the host declares for it), held_fixed ({stimulus: controlled|uncontrolled, stimulus_reason "
     "(required when uncontrolled), apparatus: commissioned|witnessed}), and optionally merit_axes, bars "
     "([{measure_id, threshold, direction}], no looser than the registered ones), guardrail_margins, merit_priority, "
-    "intended_repetitions and primary_readings ([reading, ...]: the readings the question is decided on, declared "
+    "intended_repetitions, primary_readings ([reading, ...]: the readings the question is decided on, declared "
     "before the results, each a measure key, a goal-state check's verbatim text, a judged dimension or passed for the "
     "pass rate, on an asked merit axis; the decision family is then those alone, every other reading is reported as "
-    "exploratory under its own correction, and one declared after the first result is named as set late). margin, in points of a 0-100 pass rate, is how far a candidate may fall below the control "
+    "exploratory under its own correction, and one declared after the first result is named as set late), and "
+    "pass_checks ([check, ...]: what a pass is made of here, each a goal-state check's verbatim text, a judged "
+    "dimension or a check measure's key; a trial passes when each of these it was graded on holds, every other check "
+    "is reported on its own and fails no trial, and omitted, a pass holds every check). margin, in points of a 0-100 pass rate, is how far a candidate may fall below the control "
     "there before it is shown worse: optional and never assumed, it makes a question of a control a non-inferiority "
     "one, a question without it is a superiority question read against zero, and a campaign naming no control never "
     "states one (it holds its arms to bars). template_id "
@@ -413,6 +429,14 @@ PRIMARY_READINGS_DESCRIPTION = (
     "reported as exploratory, carrying the time they were set. Set after the aspect's first stored result, each is "
     "named as set late; the adopted aspect keeps its own times. A reading the aspect's asked axes cannot decide on is "
     "refused, listing the ones offered."
+)
+
+#: What pass checks given at adoption are, said once.
+PASS_CHECKS_DESCRIPTION = (
+    "An adopted aspect's label to the checks its pass is made of ([check, ...], as an aspect's design names them): set "
+    "on the aspect's design at adoption, so its stored results are read under them with nothing run again. Set after "
+    "the aspect's first stored result, they are named as set late; the adopted aspect keeps its own times. A name that "
+    "is no check a trial there passes or fails is refused, listing the ones offered."
 )
 
 #: What adopting another campaign's aspects means, said once.
@@ -490,14 +514,15 @@ class CampaignDefinition(EvalBaseModel):
     floors: list[dict[str, Any]] = Field(default_factory=list, description=FLOORS_DESCRIPTION)
     margins: dict[str, Margin] = Field(default_factory=dict, description=MARGINS_DESCRIPTION)
     primary_readings: dict[str, list[str]] = Field(default_factory=dict, description=PRIMARY_READINGS_DESCRIPTION)
+    pass_checks: dict[str, list[str]] = Field(default_factory=dict, description=PASS_CHECKS_DESCRIPTION)
     aspects_from: list[str | dict[str, str]] = Field(default_factory=list, description=ASPECTS_FROM_DESCRIPTION)
     exploratory: bool = Field(default=False, description=EXPLORATORY_DESCRIPTION)
 
 
 class CampaignChanges(EvalBaseModel):
-    """What an update of a campaign may change: its name, its description, its declaration and its control, and an
-    exploratory campaign's arms (``arms``, replacing them whole, refused on a declared campaign) — each only when
-    given.
+    """What an update of a campaign may change: its name, its description, its declaration and its control, and its
+    arms (``arms``, replacing them whole: an exploratory campaign's at any time, a declared one's while it holds no
+    run) — each only when given.
 
     Membership is not here: runs join and leave through :func:`campaign_runs_add` and :func:`campaign_runs_remove`,
     whose rules a generic update would skip. An omitted field is left as stored; ``aspects`` replaces the aspects
@@ -518,8 +543,8 @@ class CampaignChanges(EvalBaseModel):
     floors: list[dict[str, Any]] | None = Field(default=None, description=FLOORS_DESCRIPTION)
     short_names: dict[str, str | None] | None = Field(default=None, description=SHORT_NAMES_DESCRIPTION)
     arm_short_names: dict[str, str | None] | None = Field(default=None, description=ARM_SHORT_NAMES_DESCRIPTION)
-    # One description with the create's, since the action names both `campaign_arms`: on an update they are an
-    # exploratory campaign's arms, replacing those it names whole at any time, and refused on a declared campaign.
+    # One description with the create's, since the action names both `campaign_arms`: on an update they replace those
+    # the campaign names whole, at any time on an exploratory one, and on a declared one only while it holds no run.
     arms: list[dict[str, Any]] | None = Field(default=None, description=ARMS_DESCRIPTION)
     exploratory: bool = Field(default=False, description=EXPLORATORY_DESCRIPTION)
     control_from_run_id: str | None = Field(default=None, min_length=1, description=CONTROL_RUN_DESCRIPTION)
@@ -602,10 +627,11 @@ class AnalysisLine(EvalBaseModel):
 
 
 class AnalysisListing(EvalBaseModel):
-    """A campaign's stored analyses."""
+    """One page of a campaign's stored analyses, newest first by created_at and id."""
 
     campaign_id: str
     analyses: list[AnalysisLine]
+    next: str | None = Field(description=NEXT_DESCRIPTION)
 
 
 class ReportDocument(EvalBaseModel):
@@ -699,12 +725,13 @@ class InsightLine(EvalBaseModel):
 
 
 class InsightListing(EvalBaseModel):
-    """The scope's insights, newest observation first, and the filters they were read under."""
+    """One page of the scope's insights, newest observation first, and the filters they were read under."""
 
     subject_id: str | None = Field(description="The subject filter, when one narrowed the read.")
     source_campaign_id: str | None = Field(description="The campaign filter, when one narrowed the read.")
     filters: str = Field(description="The id filters that narrowed the read, in words; empty when none did.")
     insights: list[InsightLine]
+    next: str | None = Field(description=NEXT_DESCRIPTION)
 
 
 class InsightDetail(EvalBaseModel):
@@ -730,7 +757,8 @@ def _standing_of(insight: EvalInsight, standing: InsightStanding) -> InsightStan
 
 
 def _insight_standing(host: EvalHost, insights: list[EvalInsight], scope_id: str) -> InsightStanding:
-    return insight_standing(insights, lambda analysis_id: host.storage.analysis_archived(analysis_id, scope_id))
+    archived = host.storage.analyses_archived([insight.source_analysis_id for insight in insights], scope_id)
+    return insight_standing(insights, archived.get)
 
 
 def _campaign_line(campaign: EvalCampaign) -> CampaignLine:
@@ -747,7 +775,9 @@ def _campaign_line(campaign: EvalCampaign) -> CampaignLine:
         created_at=campaign.created_at,
         question=campaign.question,
         question_short=_whole_question(campaign.question),
-        arms=[CampaignLineArm(label=arm.label, short_name=arm.short_name, role=arm.role) for arm in campaign.arms],
+        arms=[
+            CampaignLineArm(label=arm.label, short_name=arm.short_name, role=arm.role) for arm in campaign.named_arms
+        ],
         call=(
             CampaignLineCall(
                 arm=campaign.call.arm,
@@ -778,8 +808,7 @@ def _frozen(analysis: EvalAnalysis) -> _Frozen:
         return _Frozen(analysis_campaign_bundle(analysis), None)
     except RefusedInput as unreadable:
         # NOSILENT: a bundle of another shape; the line names it and the regeneration in needs_regeneration.
-        why = f"{unreadable.fault}; {unreadable.remedy}" if unreadable.remedy else unreadable.fault
-        return _Frozen(None, why)
+        return _Frozen(None, regenerate_words(unreadable))
     except ValueError as corrupt:
         # NOSILENT: the frame names other aspect bundles than the analysis holds, or a frozen bundle fails its own
         # model; the line names it and the regeneration in needs_regeneration, where an operator reads it.
@@ -798,43 +827,41 @@ def _reader_arms(frozen: CampaignBundle) -> list[CampaignArm]:
 
 
 def _named_arm(
-    variant_key: str | None, label: str | None, campaign: EvalCampaign, frozen: CampaignBundle | None
+    variant_key: str | None, label: str | None, campaign: EvalCampaign, evidence: ListedEvidence | None
 ) -> str | None:
     """``Keep <arm>`` when an arm is the control, else ``Adopt <arm>``, the arm printed as the title prints it
     (:func:`~threetears.evals.analysis.campaign_title.title_arm_name`); None where no arm matches.
 
     The arm is found by its variant key, which is what a call or a recommendation decided: among the campaign's
-    declared arms, then among the arms its report resolved (the frozen bundle's, each of whose keys names it). Only
+    declared arms, then among the arms its report resolved (its evidence's, each of whose keys names it). Only
     where no key matches is it found by its label."""
-    held: list[tuple[CampaignArm, frozenset[str], Collection[str] | None]] = [
-        (arm, frozenset({arm.variant_key}), None) for arm in campaign.arms
-    ]
-    if frozen is not None:
-        given = {arm.label for arm in frozen.declaration.arms}
-        held += [(arm, frozen.arm_keys(arm), given) for arm in _reader_arms(frozen)]
-    found = next(((arm, names) for arm, keys, names in held if variant_key is not None and variant_key in keys), None)
-    found = found or next(((arm, names) for arm, _, names in held if label is not None and arm.label == label), None)
+    held = [(arm.role, arm.label, frozenset({arm.variant_key}), title_arm_name(arm)) for arm in campaign.arms]
+    if evidence is not None:
+        held += [(arm.role, arm.label, frozenset(arm.keys), arm.said) for arm in evidence.arms]
+    found = next(
+        ((role, said) for role, _, keys, said in held if variant_key is not None and variant_key in keys), None
+    )
+    found = found or next(((role, said) for role, held_as, _, said in held if held_as == label), None)
     if found is None:
         return None
-    arm, names = found
-    declared = frozen.lever_names if frozen is not None else None
-    return f"{'Keep' if arm.role == 'control' else 'Adopt'} {title_arm_name(arm, names, declared)}"
+    role, said = found
+    return f"{'Keep' if role == 'control' else 'Adopt'} {said}"
 
 
-def _decided(call: CampaignCall, campaign: EvalCampaign, frozen: CampaignBundle | None, profile: HostProfile) -> str:
+def _decided(call: CampaignCall, campaign: EvalCampaign, evidence: ListedEvidence | None, profile: HostProfile) -> str:
     """A recorded call in a few words (:func:`_named_arm`); an arm no longer found reads as a candidate, by its label
     as pages print a computed one (``careful``, never ``candidate=careful``), its levers by their stored reader names:
-    the frozen bundle's, else the campaign's declared axes' and the host's (:func:`_lever_names`)."""
-    named = _named_arm(call.variant_key, call.arm, campaign, frozen)
-    return named or f"Adopt {arm_name(call.arm, declared=_lever_names(campaign, frozen, profile)).label}"
+    the evidence's, else the campaign's declared axes' and the host's (:func:`_lever_names`)."""
+    named = _named_arm(call.variant_key, call.arm, campaign, evidence)
+    return named or f"Adopt {arm_name(call.arm, declared=_lever_names(campaign, evidence, profile)).label}"
 
 
-def _lever_names(campaign: EvalCampaign, frozen: CampaignBundle | None, profile: HostProfile) -> dict[str, str]:
-    """What every page calls each lever of ``campaign``, by id: as its frozen bundle stores them where it has one; else
-    as its declared axes store them, and the host declares the levers its arms set
+def _lever_names(campaign: EvalCampaign, evidence: ListedEvidence | None, profile: HostProfile) -> dict[str, str]:
+    """What every page calls each lever of ``campaign``, by id: as its report's evidence stores them where it has one;
+    else as its declared axes store them, and the host declares the levers its arms set
     (:func:`~threetears.evals.kernel.declaration.lever_names_of`)."""
-    if frozen is not None:
-        return frozen.lever_names
+    if evidence is not None:
+        return evidence.lever_names
     return lever_names_of(
         {lever for arm in campaign.arms for lever in arm.levers or {}},
         [aspect.design for aspect in campaign.aspects if aspect.design is not None],
@@ -922,14 +949,13 @@ def _outcome(readings: CampaignReadings, arms: Sequence[CampaignArm]) -> str:
     return qualified(answer, set(better))
 
 
-def _recommended(analysis: EvalAnalysis, campaign: EvalCampaign, frozen: CampaignBundle | None) -> str:
+def _recommended(key: str | None, campaign: EvalCampaign, evidence: ListedEvidence | None) -> str:
     """What a report recommends in a few words: the arm its recommended variant is (:func:`_named_arm`, by key
-    alone), or ``No call``. A bundle this build cannot read (``frozen`` None) names no arm the campaign does not
-    declare; the line's report says it needs regeneration."""
-    key = analysis.recommended_variant_key
+    alone), or ``No call``. Evidence this build cannot read (None) names no arm the campaign does not declare; the
+    line's report says it needs regeneration."""
     if key is None:
         return "No call"
-    return _named_arm(key, None, campaign, frozen) or "No call"
+    return _named_arm(key, None, campaign, evidence) or "No call"
 
 
 def _refuse_long_name(name: str) -> None:
@@ -957,25 +983,32 @@ DRAFT_HEADLINE = "Draft: {headline}"
 
 
 def _with_report(
-    host: EvalHost, line: CampaignLine, analysis: EvalAnalysis, campaign: EvalCampaign, read: _Frozen
+    host: EvalHost,
+    line: CampaignLine,
+    held: _HeldAnalysis,
+    campaign: EvalCampaign,
+    attempt: EvalAnalysisAttempt | None,
 ) -> CampaignLine:
     """The line with its reported analysis: what it says, what code reads of it, whether it needs regeneration, and
-    its cost, all off the one frozen bundle ``read`` holds.
+    its cost, all off what a listing keeps of it.
 
     Its headline is the stored document's own, its figure keys written out, where the document reads, a draft's
-    marked (:data:`DRAFT_HEADLINE`); else code's verdict, and the regenerate line where the bundle does not read. Code's
-    warnings and timing caveats are listed beside it, never in it, and so is the line saying the evidence is of an
-    earlier shape read as stored."""
-    reading = _analysis_reading(host, analysis, campaign, read)
-    listed = reading.line
-    headline, unread = _headline(host, reading)
+    marked (:data:`DRAFT_HEADLINE`); else code's verdict, and the regenerate line where the evidence does not read.
+    Code's warnings and timing caveats are listed beside it, never in it."""
+    listed = _analysis_line(host, held, campaign)
+    evidence, lead = held.listed.evidence, held.lead
+    headline, unread = _headline(held, listed)
     why = listed.needs_regeneration
     if why is None and unread is not None:
         why = f"{NO_LONGER_READS} ({unread})"
-    # What moved since the report was written, decided once for the listing and the page alike (evidence_moved).
+    # What moved since the report was written, decided by the one rule the page reads too (evidence_moved).
     moved = (
-        evidence_moved(host.storage, analysis.observation_refs, campaign, read.bundle)
-        if read.bundle is not None
+        moved_since(
+            host.storage,
+            campaign,
+            ReportRuns(held=evidence.runs_held, unfinished=evidence.runs_unfinished, stopped=evidence.stopped),
+        )
+        if evidence is not None
         else None
     )
     if why is None and moved is not None and moved.runs_moved:
@@ -983,23 +1016,15 @@ def _with_report(
     # Written over a run that did not finish. While that run still stands unfinished the line says so; once every such
     # run has finished or left the campaign, the report's frozen evidence is no longer the campaign's, and the line
     # says to generate it again, never that a run now finished did not finish.
-    stopped = reading.lead is not None and reading.lead.stopped
+    stopped = lead is not None and lead.stopped
     finished_since = stopped and moved is not None and moved.finished_since
     if finished_since:
         if why is None:
             why = FINISHED_SINCE
         headline = f"Needs regeneration: {FINISHED_SINCE}"
-    caveats = list(reading.lead.caveats) if reading.lead is not None else []
-    attempt = next(
-        (
-            attempt
-            for attempt in host.storage.list_analysis_attempts_by_campaign(campaign.id, campaign.scope_id)
-            if attempt.analysis_id == analysis.id
-        ),
-        None,
-    )
+    caveats = list(lead.caveats) if lead is not None else []
     report = CampaignLineReport(
-        analysis_id=analysis.id,
+        analysis_id=held.head.id,
         headline=headline,
         caveats=caveats,
         why_regenerate=why,
@@ -1019,14 +1044,16 @@ def _with_report(
                 if finished_since
                 else DID_NOT_FINISH
                 if stopped
-                else _outcome(read.bundle.readings, _reader_arms(read.bundle))
-                if read.bundle is not None
+                else evidence.outcome
+                if evidence is not None
                 else None
             ),
             # A person's recorded call stands. A report written over a run that did not finish recommends no arm a
             # row may lead with: its recommendation was drawn from the results recorded before the run stopped.
             "verdict_short": line.verdict_short
-            or _drafted("No call" if stopped else _recommended(analysis, campaign, read.bundle), report),
+            or _drafted(
+                "No call" if stopped else _recommended(held.head.recommended_variant_key, campaign, evidence), report
+            ),
         }
     )
 
@@ -1038,28 +1065,24 @@ def _drafted(verdict: str, report: CampaignLineReport) -> str:
     return DRAFT_HEADLINE.format(headline=verdict) if report.draft else verdict
 
 
-def _headline(host: EvalHost, reading: _AnalysisReading) -> tuple[str, str | None]:
+def _headline(held: _HeldAnalysis, line: AnalysisLine) -> tuple[str, str | None]:
     """What a listed report says in one line, and why its document no longer reads where it was found not to.
 
     Its stored document's headline, every figure key written out
     (:func:`~threetears.evals.analysis.report.doc_page.store.stored_headline`), a draft's marked (:data:`DRAFT_HEADLINE`),
-    where the document and the frozen bundle read; else code's verdict alone, or the regenerate line where the bundle
-    does not read. A headline whose snapshot no longer reads is listed by code's verdict, never by its braces, and why
-    is returned, so the line says to regenerate as the report read does. Blocking."""
-    code = reading.lead.verdict if reading.lead is not None else reading.line.verdict
-    if reading.doc is None or reading.lead is None:
-        return code, None
-    if reading.lead.stopped:
+    where the document and the evidence read; else code's verdict alone, or the regenerate line where the evidence
+    does not read. A headline whose snapshot does not read is listed by code's verdict, never by its braces, and why
+    is returned, so the line says to regenerate as the report read does."""
+    lead, doc = held.lead, held.doc
+    if lead is None:
+        return line.verdict, None
+    if doc is None or lead.stopped:
         # Written over a run that did not finish: listed by what stopped it, in code's words, never by the headline a
         # writer drew from the results recorded before it stopped.
-        return code, None
-    try:
-        headline = stored_headline(host.storage, reading.doc)
-    except RefusedInput as unread:
-        # NOSILENT: the line lists code's verdict and says to regenerate (why_regenerate), as the report read lays this
-        # document out code-only with the one regenerate line.
-        return code, unread.fault
-    return (DRAFT_HEADLINE.format(headline=headline) if reading.doc.draft else headline), None
+        return lead.verdict, None
+    if doc.headline is None:
+        return lead.verdict, doc.headline_unread
+    return (DRAFT_HEADLINE.format(headline=doc.headline) if doc.draft else doc.headline), None
 
 
 def _runs_title(campaign: EvalCampaign, runs: Sequence[EvalRun]) -> str:
@@ -1075,52 +1098,66 @@ def _runs_title(campaign: EvalCampaign, runs: Sequence[EvalRun]) -> str:
     )
 
 
-def _stored_title(host: EvalHost, campaign: EvalCampaign) -> str:
-    """A stored campaign's title (:func:`campaign_title`); its runs are read only for a campaign that declares no arm,
-    whose title names their candidate models."""
-    return _runs_title(
-        campaign, [] if campaign.arms else host.storage.load_eval_runs(campaign.run_ids, campaign.scope_id)
-    )
+def _title_runs(host: EvalHost, campaign: EvalCampaign) -> list[EvalRun]:
+    """The runs a title names: a campaign's own where it declares no arm, else none. Read without the payload the host
+    leaves out of its listings."""
+    if campaign.named_arms:
+        return []
+    return host.storage.load_eval_runs(campaign.run_ids, campaign.scope_id, elide_payload=host.profile.listing_elisions)
 
 
-def _line_title(host: EvalHost, campaign: EvalCampaign, frozen: CampaignBundle | None) -> str:
+def _line_title(host: EvalHost, campaign: EvalCampaign, evidence: ListedEvidence | None) -> str:
     """A listed campaign's title: its declared arms'; else, for a campaign declaring none, the arms its report
     resolved, as its page and analysis line are titled, where its report reads, and its runs' candidate models where it
     does not. A judge campaign counts its judges either way (``N judges``), never naming them from a report."""
-    if campaign.arms:
+    if campaign.named_arms:
         return campaign_title(campaign)
-    runs = host.storage.load_eval_runs(campaign.run_ids, campaign.scope_id)
-    if frozen is None or any(run.candidate_kind == JUDGE_KIND for run in runs):
+    runs = _title_runs(host, campaign)
+    if evidence is None or any(run.candidate_kind == JUDGE_KIND for run in runs):
         return _runs_title(campaign, runs)
-    return declared_title(
+    return named_title(
         campaign.name,
-        _reader_arms(frozen),
-        [(aspect.label, aspect.short_name) for aspect in campaign.aspects],
-        given={arm.label for arm in frozen.declaration.arms},
-        declared=frozen.lever_names,
+        control=[arm.said for arm in evidence.arms if arm.role == "control"],
+        candidates=[arm.said for arm in evidence.arms if arm.role != "control"],
+        aspects=[(aspect.label, aspect.short_name) for aspect in campaign.aspects],
     )
 
 
-def _listed(host: EvalHost, campaign: EvalCampaign, holders: list[EvalCampaign] | None = None) -> CampaignLine:
-    """A campaign's whole line: its title, declared fields, report, and the declared campaigns it feeds.
+def _listed(host: EvalHost, campaign: EvalCampaign) -> CampaignLine:
+    """One campaign's line (:func:`_campaign_lines`). The declared campaigns holding its runs are read only where it is
+    exploratory, the one kind that feeds another, so a write of a declared one reads no other campaign."""
+    holders = (
+        host.storage.declared_campaigns_holding(campaign.run_ids, campaign.scope_id) if campaign.exploratory else []
+    )
+    (line,) = _campaign_lines(host, [campaign], campaign.scope_id, holders)
+    return line
 
-    Its reported analysis is read once, and its frozen bundle put back together once, for the verdict, the title, the
-    short verdict, the outcome and the report's state alike. Its runs are read only for a campaign that declares no
-    arm, whose title names their candidate models or counts its judges. ``holders`` are declared campaigns of the
-    scope holding a run of it (:meth:`~threetears.evals.kernel.EvalStorage.declared_campaigns_holding`), read once
-    for a whole page by a listing; they are read here only where the campaign is exploratory, the one kind that feeds
-    another, and none is given: a declared campaign feeds none, so a write of one reads nothing else."""
-    line = _campaign_line(campaign)
-    analysis = host.storage.load_reported_analysis(campaign.id, campaign.scope_id)
-    read = _frozen(analysis) if analysis is not None else _Frozen(None, None)
-    if campaign.call is not None:
-        line = line.model_copy(update={"verdict_short": _decided(campaign.call, campaign, read.bundle, host.profile)})
-    if analysis is not None:
-        line = _with_report(host, line, analysis, campaign, read)
-    if campaign.exploratory and holders is None:
-        holders = host.storage.declared_campaigns_holding(campaign.run_ids, campaign.scope_id)
-    feeds = _feeds(campaign, holders) if campaign.exploratory and holders is not None else []
-    return line.model_copy(update={"feeds": feeds, "title": _line_title(host, campaign, read.bundle)})
+
+def _campaign_lines(
+    host: EvalHost, campaigns: Sequence[EvalCampaign], scope_id: str, holders: list[EvalCampaign]
+) -> list[CampaignLine]:
+    """Each campaign's whole line, in the order given: its title, declared fields, report, and the declared campaigns
+    it feeds.
+
+    What the reports say is read once for all of them, without their evidence (:func:`_held_analyses`), and so are the
+    attempts that stored them. A campaign's runs are read only where it declares no arm, whose title names their
+    candidate models or counts its judges. ``holders`` are the declared campaigns of the scope holding a run of an
+    exploratory one (:meth:`~threetears.evals.kernel.EvalStorage.declared_campaigns_holding`)."""
+    heads = host.storage.reported_analysis_heads([campaign.id for campaign in campaigns], scope_id)
+    held = {one.head.campaign_id: one for one in _held_analyses(host, list(heads.values()), scope_id)}
+    attempts = host.storage.load_attempts_storing([one.head.id for one in held.values()], scope_id)
+    lines = []
+    for campaign in campaigns:
+        line = _campaign_line(campaign)
+        report = held.get(campaign.id)
+        evidence = report.listed.evidence if report is not None else None
+        if campaign.call is not None:
+            line = line.model_copy(update={"verdict_short": _decided(campaign.call, campaign, evidence, host.profile)})
+        if report is not None:
+            line = _with_report(host, line, report, campaign, attempts.get(report.head.id))
+        feeds = _feeds(campaign, holders) if campaign.exploratory else []
+        lines.append(line.model_copy(update={"feeds": feeds, "title": _line_title(host, campaign, evidence)}))
+    return lines
 
 
 def _feeds(campaign: EvalCampaign, campaigns: list[EvalCampaign]) -> list[str]:
@@ -1150,13 +1187,15 @@ def campaigns_list(
     :param limit: The campaigns a page reads, 1 to :data:`~threetears.evals.kernel.list_pages.LIST_PAGE_MAX`.
     :return: The page: each campaign with its question, declared arms, recorded call, its report's state, headline
         and cost, and the declared campaigns an exploratory one feeds, read among every campaign of the scope,
-        archived or not, on any page. One read of the page's campaigns, and where the page holds an exploratory
-        campaign, one of the declared campaigns holding its runs
-        (:meth:`~threetears.evals.kernel.EvalStorage.declared_campaigns_holding`), whatever page they are on. Per
-        campaign: one read of its reported analysis, whose frozen bundle is put back together once for everything the
-        line reads off it, and one of its analysis attempts where it has a report; for a campaign declaring no arm,
-        one read of its runs, which its title names. An analysis that does not read back (a bundle of another shape,
-        a corrupt record) lists its report as needing regeneration, with why, and fails nothing else.
+        archived or not, on any page. One read of the page's campaigns, one of their reported analyses without the
+        evidence frozen in them, one of the attempts that stored those and two of which of their documents and
+        snapshots are still stored, whatever the page's size; where the page holds an exploratory
+        campaign, one of the scope's campaigns, for the declared ones holding its runs
+        (:meth:`~threetears.evals.kernel.EvalStorage.declared_campaigns_holding`); and for each campaign declaring no
+        arm, one read of its runs, which its title names. An analysis stored before a listing's words were kept with
+        it is read whole, once (:mod:`~threetears.evals.ops.analysis_listed`). One that does not read back (a bundle
+        of another shape, a corrupt record) lists its report as needing regeneration, with why, and fails nothing
+        else.
     :raises ValidationFailedError: ``cursor`` is not one ``campaigns_list`` returned, or ``limit`` is out of range.
     """
     page: CampaignsPage = host.storage.list_campaigns_page(
@@ -1168,13 +1207,14 @@ def campaigns_list(
     explored = [run_id for campaign in page.campaigns if campaign.exploratory for run_id in campaign.run_ids]
     holders = host.storage.declared_campaigns_holding(explored, scope_id)
     return CampaignListing(
-        campaigns=[_listed(host, campaign, holders) for campaign in page.campaigns],
+        campaigns=_campaign_lines(host, page.campaigns, scope_id, holders),
         next=None if page.after is None else encode_list_cursor("campaigns_list", {"archived": archived}, *page.after),
     )
 
 
 def campaign_create(host: EvalHost, definition: CampaignDefinition, scope_id: str, *, created_by: str) -> CampaignLine:
-    """Create a campaign over runs already in the scope, declared as it is created when the definition says so.
+    """Create a campaign, over runs already in the scope or before any, declared as it is created when the definition
+    says so.
 
     :param host: The host whose store the campaign is written to.
     :param definition: What the campaign is.
@@ -1184,7 +1224,8 @@ def campaign_create(host: EvalHost, definition: CampaignDefinition, scope_id: st
     :raises NotFoundError: A campaign it adopts from, or a template an aspect names, is not in the scope.
     :raises ValidationFailedError: The definition declares neither a design nor ``exploratory``, or both; fails
         campaign validation; holds a run outside the scope or in two aspects; declares an aspect without a margin, or
-        a design this host cannot honour; or names an arm from runs no aspect holds, or that carry two keys.
+        a design this host cannot honour; names an arm from runs no aspect holds, or that carry two keys; or by
+        coordinates that are not one declared level of every axis; or holds a run of no arm it declares.
     :raises StorageError: The campaign failed to persist.
     """
     _refuse_long_name(definition.name)
@@ -1220,7 +1261,7 @@ def campaign_update(
         control.
     :raises ValidationFailedError: No field is set; a design this host cannot honour, an aspect with runs or with no
         margin; a withdrawal without ``exploratory``, or ``exploratory`` beside a design; ``arms`` on a declared
-        campaign or naming a control; or a control run on an exploratory campaign or that the campaign does not hold.
+        campaign holding a run, or naming a control on an exploratory one; or a control run on an exploratory campaign or that the campaign does not hold.
     :raises LeverCoordinateError: The control run recorded no lever map, and the host's variant map disagrees with
         its own registry — whether or not the run has results.
     :raises StorageError: The write failed.
@@ -1265,11 +1306,16 @@ def campaign_runs_add(
     :return: The campaign as persisted.
     :raises NotFoundError: No campaign with that id in the scope.
     :raises ValidationFailedError: No run is named; the aspect is not the campaign's; a run does not exist in the
-        scope, is held by another aspect, or ran a template no aspect or several aspects are gathered on.
+        scope, is held by another aspect, or ran a template no aspect or several aspects are gathered on; or, where
+        the campaign declares its arms by coordinates, a run is at no arm's levels, or carries another stack than its
+        arm's first run.
     :raises StorageError: The write failed.
     """
     _refuse_no_runs(run_ids, "add")
-    return _listed(host, add_runs_to_campaign(host.storage, campaign_id, scope_id, run_ids, aspect=aspect))
+    return _listed(
+        host,
+        add_runs_to_campaign(host.storage, campaign_id, scope_id, run_ids, profile=host.profile, aspect=aspect),
+    )
 
 
 def campaign_runs_remove(
@@ -1492,123 +1538,236 @@ def campaign_archive(host: EvalHost, campaign_id: str, scope_id: str, *, archive
     return _listed(host, set_campaign_archived(host.storage, campaign_id, scope_id, archived=archived))
 
 
-def _analysis_title(host: EvalHost, analysis: EvalAnalysis, campaign: EvalCampaign | None, read: _Frozen) -> str:
-    """The title the analysis is listed by: built from the campaign bundle frozen with it, so the line reads what the
-    analysis was written over. Where that bundle does not read, the stored campaign's title, else the campaign's id."""
-    frozen = read.bundle
-    if frozen is None:
-        # The line says so in needs_regeneration; the title is read from the campaign as it stands, or from its id
-        # where the campaign is gone, and is no claim of the bundle.
-        stored = (
-            campaign if campaign is not None else host.storage.load_campaign(analysis.campaign_id, analysis.scope_id)
+class _HeldAnalysis(NamedTuple):
+    """A stored analysis as a listing reads it: its head, what is kept of its evidence, and its report document's words
+    where the document reads, else why it does not (both None for a retired writer's, which links none)."""
+
+    head: AnalysisHead
+    listed: ListedAnalysis
+    doc: ListedReportDoc | None
+    unread: str | None
+
+    @property
+    def lead(self) -> ListedEvidence | None:
+        """The evidence where code writes a verdict over it and this build reads its shape; None otherwise."""
+        evidence = self.listed.evidence
+        return evidence if evidence is not None and evidence.refused is None else None
+
+
+def _held_analyses(host: EvalHost, rows: Sequence[Mapping[str, Any]], scope_id: str) -> list[_HeldAnalysis]:
+    """The analyses a listing names, in the order given, each with what is kept of its evidence.
+
+    No evidence is read for one that keeps it (:func:`~threetears.evals.ops.analysis_listed.kept_listed`). One that does
+    not is read whole here, a few at a time, and keeps it from then on. One deleted since its head was read is left out.
+    """
+    heads = [AnalysisHead.of_row(row) for row in rows]
+    kept = {head.id: kept_listed(head) for head in heads}
+    unkept = [analysis_id for analysis_id, listed in kept.items() if listed is None]
+    for analysis in host.storage.iter_analyses(unkept, scope_id):
+        kept[analysis.id] = _keep_listed(host, analysis)
+    found = [(head, listed) for head in heads if (listed := kept[head.id]) is not None]
+    docs, snapshots = host.storage.report_docs_standing(
+        {
+            head.report_doc_id: listed.doc.snapshot_id
+            for head, listed in found
+            if head.report_doc_id is not None and listed.doc is not None
+        },
+        scope_id,
+    )
+    held = []
+    for head, listed in found:
+        kept_doc = doc = listed.doc
+        unread: str | None = None
+        if listed.another_shape(head.id) is not None:
+            # Evidence of a shape this build does not read says nothing here, whatever an earlier build kept of it.
+            listed = listed.model_copy(update={"evidence": None, "corrupt": None})
+        if head.report_doc_id is not None:
+            if kept_doc is None or docs.get(head.report_doc_id, REPORT_DOC_SCHEMA_VERSION) != REPORT_DOC_SCHEMA_VERSION:
+                doc, unread = _read_report_doc(host, head.report_doc_id, scope_id)
+            elif head.report_doc_id not in docs:
+                doc, unread = None, _deleted_apart(head.report_doc_id)
+            elif kept_doc.snapshot_id not in snapshots:
+                doc, unread = None, _snapshot_gone(head.report_doc_id, kept_doc.snapshot_id)
+        held.append(_HeldAnalysis(head=head, listed=listed, doc=doc, unread=unread))
+    return held
+
+
+def _keep_listed(host: EvalHost, analysis: EvalAnalysis) -> ListedAnalysis:
+    """Work out what a listing says of an analysis from its whole evidence, and keep it with the analysis, so the next
+    listing reads none of it. Blocking.
+
+    A store that refuses the write costs the next listing the same whole read, never this one its answer: it is
+    recorded and the words are returned."""
+    listed = _listed_analysis(host, analysis)
+    try:
+        host.storage.keep_analysis_listed(analysis.id, analysis.scope_id, listed.to_dict())
+    except StorageError as unkept:
+        contain(
+            unkept,
+            log=log,
+            what=f"eval.analysis_listed analysis={analysis.id}: what a listing says of it was not kept, so the next "
+            "listing reads the whole analysis again",
         )
-        return _stored_title(host, stored) if stored is not None else f"Campaign {analysis.campaign_id}"
-    return declared_title(
-        frozen.name,
-        _reader_arms(frozen),
-        [(bundle.aspect, bundle.short_name) for bundle in frozen.aspects],
-        given={arm.label for arm in frozen.declaration.arms},
-        declared=frozen.lever_names,
+    return listed
+
+
+def _listed_analysis(host: EvalHost, analysis: EvalAnalysis) -> ListedAnalysis:
+    """What a listing says of an analysis (:class:`~threetears.evals.ops.analysis_listed.ListedAnalysis`), read off its
+    whole evidence, whose frozen bundle is put back together once, and its report document."""
+    read = _frozen(analysis)
+    frozen = read.bundle
+    shapes = [held.bundle.get("schema_version") for held in analysis.aspects]
+    campaign_shape = analysis.campaign_bundle.get("schema_version")
+    # `levels_unavailable` set, even to an empty reason, is the admission; None is a describable arm.
+    index = {entry.variant_key: entry for aspect in analysis.aspects for entry in aspect.variant_index}
+    unavailable = [entry.levels_unavailable for entry in index.values() if entry.levels_unavailable is not None]
+    listed = ListedAnalysis(
+        bundle_shapes=[shape if isinstance(shape, int) else None for shape in shapes],
+        campaign_shape=campaign_shape if isinstance(campaign_shape, int) else None,
+        campaign_reads="readings" in analysis.campaign_bundle,
+        evidence=_listed_evidence(analysis, frozen) if frozen is not None else None,
+        corrupt=None,
+        arms=len(index),
+        undescribable_arms=len(unavailable),
+        undescribable_reasons=sorted({reason for reason in unavailable if reason}),
+        doc=(
+            _read_report_doc(host, analysis.report_doc_id, analysis.scope_id)[0]
+            if analysis.report_doc_id is not None
+            else None
+        ),
+    )
+    if frozen is None and listed.another_shape(analysis.id) is None:
+        return listed.model_copy(update={"corrupt": read.unreadable})
+    return listed
+
+
+def _listed_evidence(analysis: EvalAnalysis, frozen: CampaignBundle) -> ListedEvidence:
+    """What an analysis's evidence says in the few words a listing shows, over the bundle put back together."""
+    lead, refused = AnalysisLead(caveats=[], verdict=""), None
+    try:
+        lead = analysis_lead(analysis, bundle=frozen)
+    except RefusedInput as unreadable:
+        # NOSILENT: the line names it and the regeneration in needs_regeneration.
+        refused = regenerate_words(unreadable)
+    arms, given = _reader_arms(frozen), {arm.label for arm in frozen.declaration.arms}
+    runs = runs_read(analysis.observation_refs, frozen)
+    return ListedEvidence(
+        title=declared_title(
+            frozen.name,
+            arms,
+            [(bundle.aspect, bundle.short_name) for bundle in frozen.aspects],
+            given=given,
+            declared=frozen.lever_names,
+        ),
+        verdict=lead.verdict,
+        caveats=lead.caveats,
+        stopped=runs.stopped,
+        refused=refused,
+        outcome=_outcome(frozen.readings, arms),
+        arms=[
+            ListedArm(
+                label=arm.label,
+                role=arm.role,
+                said=title_arm_name(arm, given, frozen.lever_names),
+                keys=sorted(frozen.arm_keys(arm)),
+            )
+            for arm in arms
+        ],
+        lever_names=frozen.lever_names,
+        runs_held=sorted(runs.held),
+        runs_unfinished=sorted(runs.unfinished),
     )
 
 
-def _analysis_line(
-    host: EvalHost, analysis: EvalAnalysis, campaign: EvalCampaign | None = None, read: _Frozen | None = None
-) -> AnalysisLine:
-    return _analysis_reading(host, analysis, campaign, read).line
+def _analysis_line(host: EvalHost, held: _HeldAnalysis, campaign: EvalCampaign | None = None) -> AnalysisLine:
+    """One analysis's line, over what is kept of it.
 
-
-class _AnalysisReading(NamedTuple):
-    """A stored analysis as a listing reads it: its line, the lead code's verdict line was written from (None where
-    the frozen bundle does not read), and its report document's record where it is a document that reads."""
-
-    line: AnalysisLine
-    lead: AnalysisLead | None
-    doc: EvalReportDoc | None
-
-
-def _analysis_reading(
-    host: EvalHost, analysis: EvalAnalysis, campaign: EvalCampaign | None = None, read: _Frozen | None = None
-) -> _AnalysisReading:
-    # One analysis frozen over a bundle this build cannot read or that does not read back together, or whose document
-    # no longer reads, is listed as needing regeneration, never allowed to refuse the listing of every other one. A
-    # document that no longer reads is one the report read renders code-only: its line leads with the one regenerate
-    # line. One a retired writer wrote (every memo and every plan) leads with that writer's line, counts no findings,
-    # and its memo or plan is never read. The frozen bundle is put back together once (``read``, where the caller has).
-    read = read if read is not None else _frozen(analysis)
-    needs_regeneration: str | None = read.unreadable
-    lead: AnalysisLead | None = None
-    if read.bundle is not None:
-        try:
-            lead = analysis_lead(analysis, bundle=read.bundle)
-        except RefusedInput as unreadable:
-            needs_regeneration = f"{unreadable.fault}; {unreadable.remedy}" if unreadable.remedy else unreadable.fault
-    verdict = lead.line() if lead is not None else ""
-    if needs_regeneration is not None:
-        lead, verdict = None, f"Needs regeneration: {needs_regeneration}"
-    unread: str | None = None
-    draft = False
-    findings = 0
-    doc: EvalReportDoc | None = None
-    if analysis.report_doc_id is not None:
-        findings, draft, unread, doc = _doc_claims(host, analysis.report_doc_id, analysis.scope_id)
-    if (retired := retired_generation(analysis.basis)) is not None:
-        needs_regeneration = f"{retired} ({needs_regeneration})" if needs_regeneration is not None else retired
-    elif unread is not None:
-        why = "; ".join(reason for reason in (unread, needs_regeneration) if reason is not None)
+    One whose evidence this build cannot read or that does not read back together, or whose document no longer reads,
+    is listed as needing regeneration, never allowed to refuse the listing of every other one. A document that no longer
+    reads is one the report read renders code-only: its line leads with the one regenerate line. One a retired writer
+    wrote (every memo and every plan) leads with that writer's line and counts no findings."""
+    head, listed, lead = held.head, held.listed, held.lead
+    evidence = listed.evidence
+    unreadable = listed.another_shape(head.id) or listed.corrupt or (evidence.refused if evidence is not None else None)
+    verdict = (
+        AnalysisLead(caveats=lead.caveats, verdict=lead.verdict, stopped=lead.stopped).line()
+        if lead is not None
+        else f"Needs regeneration: {unreadable}"
+    )
+    needs_regeneration = unreadable
+    if (retired := retired_generation(head.basis)) is not None:
+        needs_regeneration = f"{retired} ({unreadable})" if unreadable is not None else retired
+    elif held.unread is not None:
+        why = "; ".join(reason for reason in (held.unread, unreadable) if reason is not None)
         needs_regeneration = f"{NO_LONGER_READS} ({why})"
-    line = AnalysisLine(
-        id=analysis.id,
-        campaign_id=analysis.campaign_id,
-        title=_analysis_title(host, analysis, campaign, read),
-        basis=analysis.basis,
-        report_plan_id=analysis.report_plan_id,
-        report_doc_id=analysis.report_doc_id,
+    return AnalysisLine(
+        id=head.id,
+        campaign_id=head.campaign_id,
+        title=evidence.title if evidence is not None else _campaign_title_of(host, head, campaign),
+        basis=head.basis,
+        report_plan_id=head.report_plan_id,
+        report_doc_id=head.report_doc_id,
         verdict=verdict,
         needs_regeneration=needs_regeneration,
-        findings=findings,
-        recommendations=0 if analysis.recommended_variant_key is None else 1,
-        draft=draft,
-        generator_model=analysis.generation.generator_model,
-        generated_at=analysis.generation.generated_at,
-        archived=analysis.archived,
+        findings=held.doc.findings if held.doc is not None else 0,
+        recommendations=0 if head.recommended_variant_key is None else 1,
+        draft=held.doc.draft if held.doc is not None else False,
+        generator_model=head.generator_model,
+        generated_at=head.generated_at,
+        archived=head.archived,
     )
-    return _AnalysisReading(line=line, lead=lead, doc=doc if unread is None and retired is None else None)
 
 
-def _doc_claims(
-    host: EvalHost, report_doc_id: str, scope_id: str
-) -> tuple[int, bool, str | None, EvalReportDoc | None]:
-    """How many claims a ``doc`` analysis's document holds, whether it is a draft, why it does not read when it does
-    not, and its record when it does. Blocking.
+def _campaign_title_of(host: EvalHost, head: AnalysisHead, campaign: EvalCampaign | None) -> str:
+    """The title of an analysis whose evidence does not read: its campaign's as it stands, or the campaign's id where
+    the campaign is gone. No claim of the evidence: the line says in needs_regeneration that it does not read."""
+    stored = campaign if campaign is not None else host.storage.load_campaign(head.campaign_id, head.scope_id)
+    return _runs_title(stored, _title_runs(host, stored)) if stored is not None else f"Campaign {head.campaign_id}"
+
+
+def _deleted_apart(report_doc_id: str) -> str:
+    return f"its report document {report_doc_id!r} was deleted apart from it"
+
+
+def _snapshot_gone(report_doc_id: str, snapshot_id: str) -> str:
+    return f"its report document {report_doc_id!r} was written from snapshot {snapshot_id!r}, which is gone"
+
+
+def _read_report_doc(host: EvalHost, report_doc_id: str, scope_id: str) -> tuple[ListedReportDoc | None, str | None]:
+    """What a stored report document says of itself, or why it does not read. Blocking.
 
     A document that no longer reads (its shape moved, it was deleted apart from its analysis, or the snapshot it was
-    written from is gone) counts no claims, is no draft (its line leads with the regenerate line) and says why, never
-    refusing the listing of every other analysis. The snapshot is only checked for (one read of its id alone), never
-    read: a snapshot stored but no longer reading is left to the report read.
-    """
+    written from is gone) says why, never refusing the listing of every other analysis. A headline whose figure keys
+    its snapshot no longer resolves is kept as unread, with why: the document's claims still count."""
     try:
         stored = host.storage.load_report_doc(report_doc_id, scope_id)
     except ValidationError as unread:
         # NOSILENT: the line leads with the one regenerate line and counts no claims, so nothing reads it as whole.
         return (
-            0,
-            False,
-            f"its report document {report_doc_id!r} does not read under this build ({unread.error_count()} fault(s))",
             None,
+            f"its report document {report_doc_id!r} does not read under this build ({unread.error_count()} fault(s))",
         )
     if stored is None:
-        return 0, False, f"its report document {report_doc_id!r} was deleted apart from it", None
-    # Only that the snapshot is still stored, never the snapshot itself: reading every listed analysis's snapshot was
-    # judged not worth its cost (#1020), and a gone one is what the report read would render code-only for.
+        return None, _deleted_apart(report_doc_id)
     if not host.storage.report_snapshot_stored(stored.snapshot_id, scope_id):
-        return (
-            0,
-            False,
-            f"its report document {report_doc_id!r} was written from snapshot {stored.snapshot_id!r}, which is gone",
-            None,
-        )
-    return len(ReportDoc.model_validate(stored.doc).claims), stored.draft, None, stored
+        return None, _snapshot_gone(report_doc_id, stored.snapshot_id)
+    headline, headline_unread = None, None
+    try:
+        headline = stored_headline(host.storage, stored)
+    except RefusedInput as unread_headline:
+        # NOSILENT: the campaign's line lists code's verdict and says to regenerate (why_regenerate), as the report read
+        # lays this document out code-only with the one regenerate line.
+        headline_unread = unread_headline.fault
+    return (
+        ListedReportDoc(
+            snapshot_id=stored.snapshot_id,
+            findings=len(ReportDoc.model_validate(stored.doc).claims),
+            draft=stored.draft,
+            headline=headline,
+            headline_unread=headline_unread,
+        ),
+        None,
+    )
 
 
 def analysis_archive(
@@ -1629,27 +1788,46 @@ def analysis_archive(
     :raises NotFoundError: No analysis with that id in the scope.
     :raises StorageError: The write failed.
     """
-    return _analysis_line(
-        host, set_analysis_archived(host.storage, analysis_id, scope_id, archived=archived, reason=reason)
-    )
+    set_analysis_archived(host.storage, analysis_id, scope_id, archived=archived, reason=reason)
+    held = _held_analyses(host, host.storage.load_analysis_heads([analysis_id], scope_id), scope_id)
+    if not held:
+        raise NotFoundError("analysis", analysis_id, remedy=FIND_ANALYSIS)
+    return _analysis_line(host, held[0])
 
 
-def analyses_list(host: EvalHost, campaign_id: str, scope_id: str) -> AnalysisListing:
-    """A campaign's stored analyses.
+def analyses_list(
+    host: EvalHost,
+    campaign_id: str,
+    scope_id: str,
+    *,
+    cursor: str | None = None,
+    limit: int = LIST_PAGE_SIZE,
+) -> AnalysisListing:
+    """One page of a campaign's stored analyses, newest first, archived ones included, and the next page's cursor.
 
     :param host: The host whose store is read.
     :param campaign_id: The campaign.
     :param scope_id: The scope it lives in.
-    :return: The listing, newest first. The campaign's analyses are read a page at a time
-        (:meth:`~threetears.evals.kernel.storage.EvalStorage.iter_analyses_by_campaign`), each kept only as its line,
-        so the listing holds one page of whole analyses at once however many the campaign has archived. Each line's
-        verdict and title are written by code from the bundle frozen with its analysis, so no lighter read serves it.
+    :param cursor: The ``next`` of the page before; None reads the first page.
+    :param limit: The analyses a page reads, 1 to :data:`~threetears.evals.kernel.list_pages.LIST_PAGE_MAX`.
+    :return: The page. No analysis's evidence is read: each line is what was worked out from it once and kept with it
+        (:mod:`~threetears.evals.ops.analysis_listed`), so a page costs the same however large its analyses are. An
+        analysis stored before that was kept is read whole by the first listing that reaches it, a few at a time, and
+        keeps it from then on.
+    :raises ValidationFailedError: ``cursor`` is not one ``analyses_list`` returned for this campaign, or ``limit`` is
+        out of range.
     """
+    filters = {"campaign_id": campaign_id}
+    heads, after = host.storage.list_analysis_heads_page(
+        scope_id,
+        limit=check_page_limit(limit),
+        after=None if cursor is None else decode_list_cursor("analyses_list", filters, cursor),
+        campaign_id=campaign_id,
+    )
     return AnalysisListing(
         campaign_id=campaign_id,
-        analyses=[
-            _analysis_line(host, analysis) for analysis in host.storage.iter_analyses_by_campaign(campaign_id, scope_id)
-        ],
+        analyses=[_analysis_line(host, held) for held in _held_analyses(host, heads, scope_id)],
+        next=None if after is None else encode_list_cursor("analyses_list", filters, *after),
     )
 
 
@@ -1677,37 +1855,38 @@ class UndescribableArmsListing(EvalBaseModel):
 def analyses_undescribable(host: EvalHost, scope_id: str) -> UndescribableArmsListing:
     """The scope's analyses holding an arm whose levels this build cannot describe, with each one's count and reasons.
 
-    Derived from each stored analysis's frozen variant index on every read and never stored: a tally kept beside
-    the rows would be a second derivation that drifts. The fleet view of the per-arm disclosure, which matters
+    Read off what each analysis keeps of its frozen variant index, which nothing writes again, so the count cannot
+    drift from the rows and no evidence is read. The fleet view of the per-arm disclosure, which matters
     most after an ``IDENTITY_VERSION`` bump, when every arm stamped before it may become undescribable at once.
-    Every campaign in the scope is read, archived ones and archived analyses included, since an archived analysis
+    Every analysis in the scope is read, archived ones and archived campaigns' included, since an archived analysis
     can still be read and restored.
 
     :param host: The host whose store is read.
     :param scope_id: The scope.
-    :return: The listing. Each campaign's analyses are read a page at a time, as :func:`analyses_list` reads them.
+    :return: The listing. The scope's analyses are read :data:`LIST_PAGE_SIZE` at a time, each without its evidence, as
+        :func:`analyses_list` reads them.
     """
     lines: list[UndescribableArmsLine] = []
     read = 0
-    for campaign in list_campaigns(host.storage, scope_id):
-        for analysis in host.storage.iter_analyses_by_campaign(campaign.id, scope_id):
-            read += 1
-            # `levels_unavailable` set, even to an empty reason, is the admission; None is a describable arm.
-            index = list(
-                {entry.variant_key: entry for aspect in analysis.aspects for entry in aspect.variant_index}.values()
+    after: tuple[Any, str] | None = None
+    while True:
+        heads, after = host.storage.list_analysis_heads_page(scope_id, limit=LIST_PAGE_SIZE, after=after)
+        held = _held_analyses(host, heads, scope_id)
+        read += len(held)
+        lines += [
+            UndescribableArmsLine(
+                analysis_id=one.head.id,
+                campaign_id=one.head.campaign_id,
+                archived=one.head.archived,
+                undescribable_arms=one.listed.undescribable_arms,
+                arms=one.listed.arms,
+                reasons=one.listed.undescribable_reasons,
             )
-            reasons = [entry.levels_unavailable for entry in index if entry.levels_unavailable is not None]
-            if reasons:
-                lines.append(
-                    UndescribableArmsLine(
-                        analysis_id=analysis.id,
-                        campaign_id=analysis.campaign_id,
-                        archived=analysis.archived,
-                        undescribable_arms=len(reasons),
-                        arms=len(index),
-                        reasons=sorted({reason for reason in reasons if reason}),
-                    )
-                )
+            for one in held
+            if one.listed.undescribable_arms
+        ]
+        if after is None:
+            break
     lines.sort(key=lambda line: (-line.undescribable_arms, line.campaign_id, line.analysis_id))
     return UndescribableArmsListing(scope_id=scope_id, analyses_read=read, analyses=lines)
 
@@ -2413,6 +2592,7 @@ async def _write_doc_analysis(
         bundle_fingerprint=minted.analysis.generation.bundle_fingerprint,
         stored=(minted.analysis, minted.insights),
     )
+    await _keep_written(eval_host, minted.analysis)
     log.info(
         "eval.generate_analysis stored campaign=%s analysis=%s report_doc=%s ending=%s insights=%d turns=%d model=%s",
         attempt.campaign_id,
@@ -2504,7 +2684,17 @@ async def link_written_report(
         bundle_fingerprint=minted.analysis.generation.bundle_fingerprint,
         stored=(minted.analysis, minted.insights),
     )
+    await _keep_written(eval_host, minted.analysis)
     return minted.analysis
+
+
+async def _keep_written(host: EvalHost, analysis: EvalAnalysis) -> None:
+    """Keep what a listing says of an analysis just stored (:func:`_keep_listed`), so no listing reads its evidence.
+
+    The analysis is stored and its ending recorded, so a failure here changes neither: it is recorded, and the first
+    listing that reaches the analysis works the words out instead."""
+    with contained(f"eval.analysis_listed analysis={analysis.id}: not kept when it was generated", log=log):
+        await run_blocking(host.blocking_executor, _keep_listed, host, analysis)
 
 
 async def _note_gaps_not_stored(host: EvalHost, attempt: WrittenAttempt, written: ReportWritten) -> None:
@@ -2875,20 +3065,38 @@ def analysis_delete(host: EvalHost, analysis_id: str, scope_id: str, *, confirm:
 
 
 def insights_list(
-    host: EvalHost, scope_id: str, *, subject_id: str | None = None, source_campaign_id: str | None = None
+    host: EvalHost,
+    scope_id: str,
+    *,
+    subject_id: str | None = None,
+    source_campaign_id: str | None = None,
+    cursor: str | None = None,
+    limit: int = LIST_PAGE_SIZE,
 ) -> InsightListing:
-    """The scope's insight ledger, newest observation first, each with where it stands.
+    """One page of the scope's insight ledger, newest observation first, each with where it stands, and the next page's
+    cursor.
 
-    Over :func:`~threetears.evals.analysis.service.list_insights`: both filters match ids exactly, and an id that
-    matches nothing is an answer (that campaign minted no insights), not a refusal.
+    Both filters match ids exactly, and an id that matches nothing is an answer (that campaign minted no insights), not
+    a refusal.
 
     :param host: The host whose store holds the ledger.
     :param scope_id: The scope whose ledger is read.
     :param subject_id: Only insights about this subject.
     :param source_campaign_id: Only insights an analysis of this campaign minted.
-    :return: The listing.
+    :param cursor: The ``next`` of the page before; None reads the first page. It is bound to both filters.
+    :param limit: The insights a page reads, 1 to :data:`~threetears.evals.kernel.list_pages.LIST_PAGE_MAX`.
+    :return: The page.
+    :raises ValidationFailedError: ``cursor`` is not one ``insights_list`` returned under these filters, or ``limit``
+        is out of range.
     """
-    insights = list_insights(host.storage, scope_id, subject_id=subject_id, source_campaign_id=source_campaign_id)
+    filters = {"subject_id": subject_id, "source_campaign_id": source_campaign_id}
+    insights, after = host.storage.query_insights_page(
+        scope_id,
+        limit=check_page_limit(limit),
+        after=None if cursor is None else decode_list_cursor("insights_list", filters, cursor),
+        subject_id=subject_id,
+        source_campaign_id=source_campaign_id,
+    )
     standing = _insight_standing(host, insights, scope_id)
     return InsightListing(
         subject_id=subject_id,
@@ -2908,6 +3116,7 @@ def insights_list(
             )
             for insight in insights
         ],
+        next=None if after is None else encode_list_cursor("insights_list", filters, *after),
     )
 
 

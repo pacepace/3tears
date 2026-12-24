@@ -1104,6 +1104,16 @@
      "additionalProperties": {"type": "integer"},
      "description": "On a claim reading: the cells whose candidate said nothing, by arm; no loss, and in no mean, since a cell with nothing said has no denominator."
     },
+    "unchecked": {
+     "type": "object",
+     "additionalProperties": {"type": "integer"},
+     "description": "On a claim truth reading: the cells with nothing on record as able to check their claims (no key fact, case document or web search), by arm; in no mean, since 0 false claims there would mean only that none was looked for."
+    },
+    "dropped": {
+     "type": "object",
+     "additionalProperties": {"type": "integer"},
+     "description": "On a claim reading that is no groundedness reading: the claims the extraction dropped, by arm: claims, not cells. None was graded, so an arm that lost more of them can read fewer false claims."
+    },
     "web_skipped": {
      "type": "object",
      "additionalProperties": {"type": "integer"},

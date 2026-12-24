@@ -587,8 +587,8 @@ def _agent_lines(surface: Surface) -> Iterator[str]:
     for line in printed_first_line("Rung 3a: two prompts, compared", 2):
         yield from _wrapped(line, "  ")
     yield from _wrapped(
-        "Run again with cases appended, it continues, its error kept; a runner or grader is known by its name (a "
-        "judge by model and criteria), not its code: rename it to compare an edit."
+        "Run again with cases appended, it continues, its error kept; a Model.prompt arm edited starts afresh. A "
+        "function edited does not: the first line says so, and a new name= tests the edit."
     )
     yield from _wrapped(
         "Below: each measure's rate, the top misses and why, where the report is. A refusal goes to stderr, "

@@ -160,9 +160,12 @@ FOLD_SECTION_TITLES: dict[str, str] = {"methods": "Aspect methods"}
 #: The sections the first screen is made of: a campaign's answer and warnings are on it too.
 FIRST_SCREEN: frozenset[str] = frozenset({"header", "answer", "warnings", "scoreboard"})
 
-#: The report-wide caveat a page sets apart as its one flag, by the id it carries: criteria set after their results
-#: existed, which changes how every reading is read. Every other report-wide caveat is a plain line under it.
-FLAGGED_CAVEATS: frozenset[str] = frozenset({"caveat-late"})
+#: The id of the line an eval's page opens with where a runner's or a grader's code changed after its cases ran.
+CHANGED_SINCE_ANCHOR = "changed-since"
+
+#: The report-wide caveats a page sets apart as a flag, by the id each carries: criteria set after their results
+#: existed, and code changed since the cases ran, each of which changes how every reading is read. Every other report-wide caveat is a plain line under it.
+FLAGGED_CAVEATS: frozenset[str] = frozenset({"caveat-late", CHANGED_SINCE_ANCHOR})
 
 
 #: Who a disclosure speaks for. ``arms``: the first screen's arms line, each arm named in full once by the version
@@ -309,6 +312,15 @@ class Verdict(EvalDocumentModel):
             "How often luck alone would give two identical arms a contrast's difference, 0 to 1: what `words` says an "
             "undecided contrast by, never what `outcome` was decided on. None where the arms were not paired case by "
             "case, or ran too different numbers of repeats, and for a bar or guardrail."
+        ),
+    )
+    strong_evidence_worse: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether an undecided contrast on the reading the advice is read on holds strong evidence that the arm is "
+            "worse than the control (10 or more), while its advice is to keep the control. "
+            "Never a decision: `outcome` is. An arm identical to the control reads so at most one time in ten."
         ),
     )
     value: float | None = Field(default=None, description="A bar's cell value; None otherwise.")
@@ -1565,6 +1577,7 @@ ReportBlock = Annotated[TableBlock | ChartBlock | TrialBlock | DisclosureBlock, 
 
 
 __all__ = [
+    "CHANGED_SINCE_ANCHOR",
     "FIRST_SCREEN",
     "FLAGGED_CAVEATS",
     "FOLD_SECTION_TITLES",
