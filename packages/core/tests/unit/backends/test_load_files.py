@@ -303,7 +303,7 @@ async def test_a_load_the_database_refused_part_way_is_not_the_error_that_asks_t
     """Flips if a load stopped by a conflict in one of its transactions raises the asyncpg error a caller runs its unit
     again on: the transactions before it stay committed, so run again it would write their rows twice."""
     refused = {"success": False, "error_code": "QUERY_FAILED", "error_message": "conflict", "sqlstate": sqlstate}
-    with pytest.raises(DataLayerUnavailableError, match=f"L3 load_files failed: QUERY_FAILED: conflict .*{sqlstate}"):
+    with pytest.raises(DataLayerUnavailableError, match=f"L3 load_files failed: conflict .*{sqlstate}"):
         await _load(_Broker(refused).proxy())
 
 

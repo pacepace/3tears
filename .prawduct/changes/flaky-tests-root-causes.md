@@ -26,7 +26,8 @@ speed or memory grew. What a test now tolerates that it did not:
 - The unusable-index repair, run by every migrate run, did the same with a schema version mismatch (#1577).
 - What these run again was silent; it is now logged and counted.
 - A keyed read's page of composite keys (#1666) and a keep record's rows (#1628) were worked through on the event loop.
-  A keyed read `run_inline` drives stays inline, and no longer fails from 10,000 keys.
+  A keyed read `run_inline` drives stays inline, and no longer fails from 10,000 keys, or for changed rows asked in
+  Arrow.
 - The loop-stall guard dropped every stall of a suite whose wall clock is pinned, so it judged nothing in the pool's
   unit suite from 2026-12-22; and it charged a failed import with what had loaded inside it (#1557).
 
@@ -52,7 +53,10 @@ speed or memory grew. What a test now tolerates that it did not:
 ## Consumer note
 - The hub should name `sqlstate` on a failed reply refused with 40001 or 40P01, as it does for a constraint violation.
   Until it does, a pod's delete of the prefixes a load replaces still stops at the first refusal.
-- Code that catches only `DataLayerUnavailableError` around a write, to run it again, should also catch
-  `asyncpg.SerializationError` and `asyncpg.DeadlockDetectedError`.
+- Once the hub names it, code that catches only `DataLayerUnavailableError` around any statement, a read or a write, to
+  try it again, should also catch `asyncpg.SerializationError` and `asyncpg.DeadlockDetectedError` (a pod's
+  `start_when_needed(retry_on=...)` among them).
+- A load, and a batch run statement by statement, raise `DataLayerUnavailableError` for those two on every store, a
+  direct pool and BigQuery too: what ran before the refusal stays committed.
 - A suite that loads the loop-stall guard and pins its wall clock starts judging stalls again, and may show one that was
   hidden.

@@ -23,11 +23,10 @@ immutable, so a custom plan holds the array as a constant and plans as it does a
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Sequence
 from typing import Any, Final
 
-from threetears.core.keyed._inline_drive import DRIVEN_INLINE
+from threetears.core._inline_drive import DRIVEN_INLINE, off_loop
 from threetears.core.keyed.inline import InlineDuckDB
 from threetears.core.keyed.threaded import ThreadedDuckDB
 from threetears.core.process_workers import ProcessWorkers
@@ -306,11 +305,11 @@ async def key_chunks_off_loop(keys: KeyBatch, batch: int, binder: KeyBinder) -> 
     named = len(keys.keys[0]) if isinstance(binder, _ArrowKeys) and keys.keys else 0
     if named < _INLINE_DISTINCT_KEYS:
         if len(keys.keys) > 1 and named >= _INLINE_COMPOSITE_KEYS:
-            return await asyncio.to_thread(key_chunks, keys, batch, binder)
+            return await off_loop(key_chunks, keys, batch, binder)
         return key_chunks(keys, batch, binder)
     if batch < 1:
         raise ValueError(f"a keyed read names at least one key a statement, got {batch}")
-    data = await asyncio.to_thread(_ipc_of, keys.keys)
+    data = await off_loop(_ipc_of, keys.keys)
     unique: KeyChunk = _columns_of(await _WORKERS.run(_distinct_job, data))
     total = len(unique[0])
     return [tuple(column[start : start + batch] for column in unique) for start in range(0, total, batch)]

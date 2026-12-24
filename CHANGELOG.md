@@ -18,14 +18,20 @@ second. PostgreSQL refuses none of these for a conflict.
 
 **Changed:** through the hub's broker, a failed reply that names one of those two SQLSTATEs (`sqlstate`) is now raised
 as `asyncpg.SerializationError` or `asyncpg.DeadlockDetectedError`, as on a direct pool, where it was
-`DataLayerUnavailableError`. An `l3.load_files` reply is not: that request's earlier transactions stay committed, so
-running it again could write them twice.
+`DataLayerUnavailableError`: a read as well as a write, a statement as well as a COMMIT.
+
+**Changed:** a call that commits as it goes raises `DataLayerUnavailableError` for those two refusals, on every store,
+because what ran before the refusal stays committed and running the call again could write it twice: a load from files
+(`load_files`), and a batch run statement by statement (`execute_batch(..., transaction=False)`). Through the broker
+both did already; a direct pool and BigQuery raised the asyncpg error. The refusal is the error's `__cause__`.
 
 **Consumers:** the hub must name `sqlstate` on the failed reply of a statement or a COMMIT refused with 40001 or 40P01
 (`l3.tx.*` and the statement doors), as it does for a constraint violation. Until it does, a pod still sees
 `DataLayerUnavailableError` and the delete of a load's replaced prefixes still stops at the first refusal. Code that
-catches only `DataLayerUnavailableError` around a write, to run it again on a conflict, catches the two asyncpg types as
-well. A `CallerTransaction` cannot run its caller's body again, so it still raises the refusal; a caller whose body is
+catches only `DataLayerUnavailableError` around any statement, a read or a write, to try it again, catches
+`asyncpg.SerializationError` and `asyncpg.DeadlockDetectedError` as well: the `retry_on=` a pod gives
+`BackgroundOperation.start_when_needed` or `CoalescedOperation.start_when_needed` among them. Code over a direct pool
+that ran a whole load again on one of the two types catches `DataLayerUnavailableError`, and first reads what landed. A `CallerTransaction` cannot run its caller's body again, so it still raises the refusal; a caller whose body is
 safe to run again wraps the block in `threetears.core.utils.retry_serialization_conflicts`, as its docstring now says.
 
 ### core: work the database refused and that is run again says so
@@ -53,8 +59,10 @@ serialization conflict or a deadlock, six times at most, with 3.1 s of waits. An
 event loop, and `read_spans`, `read_heads` and `read_decisions` decoded every row they read there. Both cost about a
 millisecond on a quiet host and held the loop 0.36-3.1 s and 0.47 s on a busy virtual machine. Both now run on a thread.
 
-**Fixed:** a keyed read driven by `run_inline` does all its work where it stands, whatever its size. From 10,000 Arrow
-keys on it raised "no running event loop", its distinct keys being found in a worker process.
+**Fixed:** a keyed read driven by `run_inline` does its work where it stands, whatever its size or its answer's form. It
+raised "no running event loop" from 10,000 Arrow keys on, whose distinct keys were found in a worker process, and for
+`read_changed(types=...)` with a changed row, whose table was made on a thread. (`ThreadedDuckDB` and `ThreadedSQLite`
+send each statement to a thread by design; `run_inline` takes `InlineDuckDB` and `InlineSQLite`.)
 
 **Consumers:** nothing to change.
 

@@ -51,7 +51,9 @@ Usage::
                                          operation=lambda: load.operation, status_tool="enr.load_status"))
     server.register(OperationStatusTool(name="enr.load_status", description="...",
                                         operation=lambda: load.operation, render_result=rendered))
-    load.start_when_needed(refresher.needs_load, retry_on=(DataLayerUnavailableError,), retry_seconds=30)
+    # out of reach, or refused by the database with a conflict or a deadlock: ask again
+    not_yet = (DataLayerUnavailableError, asyncpg.SerializationError, asyncpg.DeadlockDetectedError)
+    load.start_when_needed(refresher.needs_load, retry_on=not_yet, retry_seconds=30)
     ...
     load.report_progress(progress.render)   # from the unit, as it moves: rendered only when written or shown
     ...

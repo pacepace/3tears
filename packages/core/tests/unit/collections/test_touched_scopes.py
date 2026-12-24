@@ -54,6 +54,7 @@ from threetears.core.ddl.row_epoch import (
     restore_declaration,
     restore_floor,
 )
+from threetears.core.exceptions import DataLayerUnavailableError
 
 
 class _L3:
@@ -315,13 +316,14 @@ async def test_a_load_whose_touch_yugabytedb_refuses_with_a_conflict_runs_that_t
     assert l3.last_epoch == {"state:TX": epoch}
 
 
-async def test_a_load_refused_every_time_raises_the_conflict_with_nothing_committed(
+async def test_a_load_refused_every_time_is_no_error_that_asks_to_run_the_load_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Flips if a load whose every run is refused answers as though it loaded, or keeps running it."""
+    """Flips if a load whose every run is refused answers as though it loaded, keeps running it, or raises the conflict
+    itself: a load commits as it goes, so its caller must not take the refusal of one transaction for the load's."""
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     l3 = _RefusingL3(refusals=100)
-    with pytest.raises(asyncpg.SerializationError):
+    with pytest.raises(DataLayerUnavailableError, match="could not serialize access .*40001"):
         await _load_two_transactions(l3, tmp_path, next_epoch())
     assert l3.commits == [] and l3.rows == [], (l3.commits, l3.rows)
     assert l3.refusals == 95, "five runs of the one transaction, then the refusal"

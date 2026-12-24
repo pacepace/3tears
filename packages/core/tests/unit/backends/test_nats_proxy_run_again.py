@@ -58,3 +58,30 @@ async def test_any_other_refusal_stays_unavailable(fields: dict[str, Any]) -> No
     reads like one: the type comes from the SQLSTATE, never from the message's words."""
     with pytest.raises(DataLayerUnavailableError):
         await scripted_proxy(_refused(**fields)).execute("UPDATE t SET v = 1")
+
+
+_BATCH = [{"query": "UPDATE t SET v = v + 1", "params": []}, {"query": "UPDATE u SET v = v + 1", "params": []}]
+
+
+@pytest.mark.parametrize("sqlstate", ["40001", "40P01"])
+async def test_a_batch_refused_part_way_is_sent_once(sqlstate: str) -> None:
+    """Flips if a batch run statement by statement raises the error that says nothing landed, run it again: the
+    statements before the refused one stay committed, so sent again it would write them twice."""
+    proxy = scripted_proxy(_refused(sqlstate=sqlstate), {"success": True, "results": ["UPDATE 1", "UPDATE 1"]})
+
+    async def unit() -> list[Any]:
+        return await proxy.execute_batch(_BATCH, transaction=False)
+
+    with pytest.raises(DataLayerUnavailableError, match=f"could not serialize access .*{sqlstate}") as raised:
+        await retry_serialization_conflicts(unit, attempts=2, first_wait=0)
+    assert isinstance(raised.value.__cause__, asyncpg.PostgresError)
+
+
+async def test_a_batch_in_one_transaction_is_run_again() -> None:
+    """Flips if a refused batch in one transaction, none of which landed, is reported as one that may have."""
+    proxy = scripted_proxy(_refused(sqlstate="40001"), {"success": True, "results": ["UPDATE 1", "UPDATE 1"]})
+
+    async def unit() -> list[Any]:
+        return await proxy.execute_batch(_BATCH)
+
+    assert await retry_serialization_conflicts(unit, attempts=2, first_wait=0) == ["UPDATE 1", "UPDATE 1"]

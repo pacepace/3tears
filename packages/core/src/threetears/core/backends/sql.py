@@ -110,6 +110,7 @@ from threetears.interfaces.keyed.filters import Fragment, Selected
 from threetears.interfaces.keyed.point import Nearest
 from threetears.core.keyset import read_keyset_pages
 from threetears.core.sql_fragments import as_written, quote_identifier
+from threetears.core.utils._run_again import committing_in_parts
 from threetears.core.utils.serialization_retry import retry_serialization_conflicts
 
 try:
@@ -1742,7 +1743,9 @@ class SqlL3Backend:
     async def execute_batch(
         self, queries: list[dict[str, Any]], *, namespace: str | None = None, transaction: bool = True
     ) -> list[Any]:
-        """Run ``{query, params}`` dicts atomically in one transaction when ``transaction``."""
+        """Run ``{query, params}`` dicts atomically in one transaction when ``transaction``; else each commits as it
+        runs, and the batch never raises an error that asks for it to be run again (:func:`committing_in_parts`).
+        """
         bound = _request_l3_conn.get()
         if bound is not None:
             # already inside the request transaction; run every statement on the bound conn so
@@ -1754,8 +1757,9 @@ class SqlL3Backend:
         out: list[Any] = []
         with _unmask_asyncpg_release_race():
             if not transaction:
-                for q in queries:
-                    out.append(await self._pool.execute(q["query"], *q.get("params", [])))
+                with committing_in_parts("a batch run statement by statement"):
+                    for q in queries:
+                        out.append(await self._pool.execute(q["query"], *q.get("params", [])))
             else:
                 async with self._pool.acquire() as conn, conn.transaction():
                     for q in queries:
@@ -2665,6 +2669,8 @@ class SqlL3Backend:
             open, or a file lacks a column or holds a different number of rows than declared; when ``lane`` is not
             a lane's name or comes without ``write_version``
         :raises asyncpg.UniqueViolationError: when a row names a key the table already holds
+        :raises DataLayerUnavailableError: when the database refuses one of the load's transactions with a conflict or
+            a deadlock every time it is run: the transactions before it stay committed (:func:`committing_in_parts`)
         """
         if _request_l3_conn.get() is not None:
             raise ValueError(f"a load of {table!r} commits its own transactions; a request's bound connection is open")
@@ -2753,27 +2759,28 @@ class SqlL3Backend:
                 )
                 counts.append(held)
             records.sort(key=lambda record: tuple(record[position] for position in key_positions))
-            for start in range(0, len(records), rows_per_transaction):
-                # a transaction YugabyteDB refused with a conflict left nothing written, so the whole of it is run again
-                await retry_serialization_conflicts(
-                    partial(
-                        self._load_batch,
-                        table,
-                        records[start : start + rows_per_transaction],
-                        names,
-                        # a versioned table's group touches every scope its rows name in the transaction that first
-                        # commits them
-                        touching=records if start == 0 else (),
-                        schema=schema,
-                        timeout_ms=timeout_ms,
-                        lane=lane,
-                        version=write_version,
-                    ),
-                    attempts=_LOAD_CONFLICT_ATTEMPTS,
-                    first_wait=_LOAD_CONFLICT_FIRST_WAIT,
-                    what="a load's transaction",
-                    extra={"table": table},
-                )
+            with committing_in_parts(f"a load of {table!r}"):
+                for start in range(0, len(records), rows_per_transaction):
+                    # a transaction YugabyteDB refused with a conflict left nothing written, so the whole of it is run again
+                    await retry_serialization_conflicts(
+                        partial(
+                            self._load_batch,
+                            table,
+                            records[start : start + rows_per_transaction],
+                            names,
+                            # a versioned table's group touches every scope its rows name in the transaction that first
+                            # commits them
+                            touching=records if start == 0 else (),
+                            schema=schema,
+                            timeout_ms=timeout_ms,
+                            lane=lane,
+                            version=write_version,
+                        ),
+                        attempts=_LOAD_CONFLICT_ATTEMPTS,
+                        first_wait=_LOAD_CONFLICT_FIRST_WAIT,
+                        what="a load's transaction",
+                        extra={"table": table},
+                    )
             loaded.extend(FileLoad(index=index, rows_loaded=count) for index, count in zip(group, counts))
         result = LoadResult(row_count=sum(file.rows_loaded for file in loaded), files=tuple(loaded))
         _logger.info(
