@@ -112,8 +112,9 @@ def _split_uri(uri: str) -> _Uri:
     """``uri`` cut by libpq's rules (``conninfo_uri_parse_options``).
 
     The user info is what stands before the first ``@`` when no ``/`` comes before it. The host list runs
-    to the first ``/`` or ``?`` outside a bracketed IPv6 address; the path to the first ``?``; the query to
-    the end, ``&``-separated. ``#`` is nothing special to libpq, so it stays in whatever part holds it.
+    to the first ``/`` or ``?`` outside a bracketed IPv6 address, a bracket opening one only as a host's
+    first character, as libpq reads it; the path to the first ``?``; the query to the end, ``&``-separated.
+    ``#`` is nothing special to libpq, so it stays in whatever part holds it.
 
     :param uri: a connection string that starts with one of :data:`URI_SCHEMES`
     :ptype uri: str
@@ -126,15 +127,17 @@ def _split_uri(uri: str) -> _Uri:
     at, slash = rest.find("@"), rest.find("/")
     if at != -1 and (slash == -1 or at < slash):
         userinfo, rest = rest[:at], rest[at + 1 :]
-    end, bracketed = len(rest), False
+    end, bracketed, host_starts = len(rest), False, True
     for index, char in enumerate(rest):
-        if char == "[":
+        if bracketed:
+            bracketed = char != "]"
+            continue
+        if char == "[" and host_starts:
             bracketed = True
-        elif char == "]":
-            bracketed = False
-        elif not bracketed and char in "/?":
+        elif char in "/?":
             end = index
             break
+        host_starts = char == ","
     hosts, rest = rest[:end], rest[end:]
     path, _, query = rest.partition("?")
     parameters = tuple(parameter for parameter in query.split("&") if parameter) if query else ()

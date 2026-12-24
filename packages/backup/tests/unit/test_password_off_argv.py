@@ -98,6 +98,9 @@ def test_without_password_leaves_a_string_naming_none_as_given(dsn: str) -> None
         ("postgresql://u:pw@[::1],[::2]/db", "postgresql://u@[::1],[::2]/db", "pw"),
         ("postgresql://u:pw@[fe80::1%25eth0]:5432/db", "postgresql://u@[fe80::1%25eth0]:5432/db", "pw"),
         ("postgres://u:pw@h/db#frag", "postgres://u@h/db#frag", "pw"),
+        # a bracket opens an IPv6 address only as a host's first character
+        ("postgresql://h[x/db?password=pw", "postgresql://h[x/db", "pw"),
+        ("postgresql://u@h1,[::1]:5433,h[x/db?password=pw", "postgresql://u@h1,[::1]:5433,h[x/db", "pw"),
     ],
 )
 def test_without_password_splits_a_uri_as_libpq_does(dsn: str, kept: str, password: str) -> None:
@@ -112,6 +115,7 @@ def test_without_password_splits_a_uri_as_libpq_does(dsn: str, kept: str, passwo
         ("postgresql://u:pa?ss@h/app", "app"),
         ("postgresql://u:p[w@h/app?dbname=other", "other"),
         ("postgresql://u@[::1],[::2]/app", "app"),
+        ("postgresql://h[x/app?sslmode=require", "app"),
         ("postgresql://u@h/my%20db", "my db"),
         ("postgresql://u@h/a+b", "a+b"),
         ("postgresql://u@h/?dbname=postgres%3A%2F%2Fu%40h2", "postgres://u@h2"),
