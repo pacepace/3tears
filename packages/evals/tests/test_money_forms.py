@@ -347,7 +347,8 @@ def test_a_cost_still_under_a_cent_at_the_rulers_cap_reads_there_with_no_mark() 
 
 def test_r2s_cost_reads_in_its_tables_as_its_key_reads_in_prose() -> None:
     """r2's brisk-s.low.r1 costs $0.302 per 1,000 calls: its key and every table read ``$0.30``, exactly two decimals
-    under $100 (owner ruling, 2026-12-24), and 4,000,000 calls a month at $0.302 is the ``$1,208`` its month reads."""
+    under $100 (owner ruling, 2026-12-24), and its 4,000,000 calls a month cost ``$1,208``, in whole dollars from $100
+    by the same rule: the month is worked out from the cost, not from its rounded text."""
     held = INPUTS["r2"]
     said = format_figure(resolve("cost_per_1k.brisk-s.low.r1", held), ("usd",), forms=PageForms.of(held))
     assert said == "$0.30"

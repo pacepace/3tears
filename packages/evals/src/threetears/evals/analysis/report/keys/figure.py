@@ -155,7 +155,7 @@ class Figure:
     figure's equality: it says how the figure reads, not what it is. Nor does ``priced_in_part``: beside a cost of an
     arm whose cost counts only part of its calls, the words its pricing gives (``850 of 897 calls priced``), which
     :func:`format_figure` prints after the amount, so no key states a smaller total bare. Nor does ``read_on``: beside a
-    figure read on one aspect alone where several hold one, that aspect in words (``on arrival alone``), printed after
+    figure read on one aspect alone where several hold one, that aspect in words (``on refunds alone``), printed after
     the amount too, so no key passes one aspect's figure off as the campaign's. Nor do ``statistic`` and
     ``set_of``: the statistic a plain figure's path names last (None where it names none), and the measure whose set
     the page's tables print the figure in, by key and kind (``judged`` for a 1–5 score), from which the page's forms

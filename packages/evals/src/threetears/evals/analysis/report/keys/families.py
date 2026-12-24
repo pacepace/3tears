@@ -1043,7 +1043,7 @@ _FAMILIES: tuple[_Family, ...] = (
         _keyed("<arm>", costs_per_thousand),
         _Statistic(_UNREPORTED_FIELDS, "<field>"),
         what="an arm's cost where some of its trials' cost is not counted (withheld where part of a trial's work "
-        "was seeded or replayed and never paid for, such as a research delivery, or where none was reported; never "
+        "was seeded or replayed and never paid for, such as a substituted delivery, or where none was reported; never "
         "say they 'reported no cost'): `missing` how many (trials run less the cost's "
         "observations), `free` the cost per 1,000 had each cost nothing (the least the mean over every trial can be), "
         "`at_p95` had each cost the arm's own 95th percentile (a what-if, not a ceiling: the snapshot holds no "

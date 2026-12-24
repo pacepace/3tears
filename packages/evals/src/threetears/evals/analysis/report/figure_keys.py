@@ -31,7 +31,7 @@ over them and the second are refused, since the volume is the whole campaign's. 
 
 **A cost some trials do not count.** ``cost.unreported.<arm>.<field>`` reads the page's cost
 (``cost_per_1k.<arm>``) where some of the arm's trials have no cost counted: one is withheld where part of the trial's
-work was seeded or replayed and never paid for (a research delivery;
+work was seeded or replayed and never paid for (a substituted delivery;
 :func:`~threetears.evals.kernel.usage_capture.production_replicating_cost`), as well as where none was reported, so a
 page says "no cost counted", never "reported no cost". ``missing`` counts them (the trials the arm's
 scoreboard says ran, less the cost measure's observations), ``free`` is the cost per 1,000 had each of them cost

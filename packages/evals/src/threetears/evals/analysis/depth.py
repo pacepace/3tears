@@ -28,6 +28,9 @@ every trial pins, over each side's repeats) plus how far the sides disagree abou
 that noise: a few dozen case differences pin a spread poorly, and by luck they read under the noise their own trials
 show about as often as over it, which would size a rerun too small. Where the differences spread wider than the noise
 explains, the two are the same number. With no repeats to read the noise from, it is the differences' own spread.
+**It is stated only where the two sides pair by case**: sides that share too few cases to pair have no case
+differences, so a reader that finds none sizes them as independent arms, and one that finds it knows the comparison
+was paired.
 """
 
 from __future__ import annotations
@@ -445,7 +448,7 @@ def precision(
         return None
     first, second = sides[0], sides[1]
     limited = None if first == second else keys[0] if first > second else keys[1]
-    observed = _observed_case_variance(samples, paired=paired)
+    observed = _observed_case_variance(samples) if paired else None
     attribution = Precision(
         half_width=whole,
         half_widths={keys[0]: first, keys[1]: second},
@@ -472,34 +475,28 @@ def precision(
         noise = within * math.fsum(1 / len(a) + 1 / len(b) for a, b in zip(*cases, strict=True)) / len(cases[0])
         signal = between
         # One case's difference varies by how far the sides disagree about it and by both sides' repeat noise.
-        modelled = between + noise
+        case_spread: float | None = 100 * math.sqrt(max(between + noise, observed or 0.0))
     else:
         between = components.between_case
         # Each side's mean varies by the case levels over its cases and by its repeats' noise.
         signal = between * sum(1 / len(side) for side in cases)
         noise = within * sum(math.fsum(1 / len(case) for case in side) / len(side) ** 2 for side in cases)
-        # One case a side: its level, and its repeats' noise at the repeats the side's cases ran.
-        modelled = sum(between + within * math.fsum(1 / len(case) for case in side) / len(side) for side in cases)
+        case_spread = None
     total = signal + noise
     return attribution.model_copy(
         update={
             "within_case": within,
             "between_case": between,
             "between_share": signal / total if total > 0 else None,
-            "case_spread": 100 * math.sqrt(max(modelled, observed or 0.0)),
+            "case_spread": case_spread,
         }
     )
 
 
-def _observed_case_variance(samples: tuple[Sequence[float], Sequence[float]], *, paired: bool) -> float | None:
-    """The variance of one case's difference as the per-case shares show it: of the paired differences, else the sum
-    of each side's own (one case a side); None where a side, or the pairs, hold fewer than two cases."""
-    if paired:
-        differences = [b - a for a, b in zip(*samples, strict=True)]
-        return statistics.variance(differences) if len(differences) >= 2 else None
-    if any(len(side) < 2 for side in samples):
-        return None
-    return sum(statistics.variance(side) for side in samples)
+def _observed_case_variance(samples: tuple[Sequence[float], Sequence[float]]) -> float | None:
+    """The variance of one case's difference as the paired per-case shares show it; None under two pairs."""
+    differences = [b - a for a, b in zip(*samples, strict=True)]
+    return statistics.variance(differences) if len(differences) >= 2 else None
 
 
 # =============================================================================

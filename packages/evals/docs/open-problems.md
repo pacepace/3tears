@@ -113,6 +113,9 @@ place in the range, at the sample size its own standard error implies, united wi
   five cases near the ceiling read several times the t interval's width, and 20 cases of one try up to 2.5 times.
   The t interval's narrowness there was the error (it covered 34% to 93%), but a score of fours among fives is
   covered 97% to 100% where 95% is stated.
+  The cap loosens toward the middle of the range and is gone only there, so tight values part of the way up read wide
+  too: field accuracies close together around 78% read 68 to 85%, where the t interval read 75.5 to 80.5%. It errs
+  toward saying less than the cases show.
 - **Cases that all scored alike read as a rate over the cases.** Twenty cases at 5 of 5 read `[4.3, 5]`: at most
   that share of cases could differ, and one that did is taken to fall anywhere in the range. Twenty cases all at 4
   read `[3.1, 4.6]` by the same rule, wider than nineteen at 4 and one at 5.

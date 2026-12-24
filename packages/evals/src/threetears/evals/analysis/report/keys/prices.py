@@ -494,7 +494,7 @@ def _costed_aspects(report_input: ReportInput) -> list[str | None]:
 
 
 def priced_on(report_input: ReportInput) -> str:
-    """The one aspect a price reads its costs on, in words (``on arrival alone``), where several hold a cost: a price
+    """The one aspect a price reads its costs on, in words (``on refunds alone``), where several hold a cost: a price
     sets one aspect's cost beside its gain, so it is never a figure of them all.
 
     :param report_input: The report input.

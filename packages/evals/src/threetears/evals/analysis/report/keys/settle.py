@@ -479,27 +479,71 @@ def _board_repeats(rows: Sequence[ScoreboardRow]) -> float | None:
     return repeats.pop() if len(repeats) == 1 and all(row.cases for row in rows) else None
 
 
-def _passed_reading(
-    report_input: ReportInput, aspect_id: str, arm_id: str, other: str
-) -> tuple[Reading, tuple[float, float], float] | None:
-    """The reading that pairs the two arms on the aspect, its interval, and the sign that makes it the first minus the
-    second: one of them is the control, and the other's reading states an interval at a level; None otherwise."""
-    control = _control(report_input)
-    if control is None or control.id not in (arm_id, other):
-        return None
-    candidate = other if arm_id == control.id else arm_id
+@dataclass(frozen=True)
+class _Pairing:
+    """What pairs two arms case by case on an aspect's pass rate: a candidate's reading against the control, or, with
+    no control, the pair reading of the two arms.
+
+    :ivar change: The first arm minus the second, in points, as the pairing states it.
+    :ivar level: The level its interval states, as a share.
+    :ivar case_spread: The spread of one case's difference it states, in points; None where a reading states none.
+    :ivar cases: The cases each arm ran.
+    :ivar said: What it is, in words: whose reading, or which pair's.
+    """
+
+    change: float
+    level: float
+    case_spread: float | None
+    cases: tuple[float, ...]
+    said: str
+
+
+def _pairing(report_input: ReportInput, aspect_id: str, arm_id: str, other: str) -> _Pairing | None:
+    """What pairs the two arms on the aspect, the first minus the second: where one of them is the control, the
+    other's reading against it, stating an interval at a level; with neither the control, the aspect's pair reading
+    of the two (a campaign with no control states one per two arms) where it states the spread of the case
+    differences, which it does only where the two arms were paired case by case. None otherwise: the two arms share
+    too few cases to pair, or nothing pairs them, and they are read as independent."""
     aspect = aspect_of(report_input, aspect_id)
-    held = [
-        reading
-        for reading in aspect.readings
-        if reading.arm == candidate
-        and reading.gain_interval is not None
-        and level_share(reading.gain_confidence) is not None
+    control = _control(report_input)
+    if control is not None and control.id in (arm_id, other):
+        candidate = other if arm_id == control.id else arm_id
+        held = [
+            reading
+            for reading in aspect.readings
+            if reading.arm == candidate
+            and reading.gain_interval is not None
+            and level_share(reading.gain_confidence) is not None
+        ]
+        if len(held) != 1:
+            return None
+        (reading,) = held
+        stated = None if reading.precision is None else reading.precision.case_spread
+        return _Pairing(
+            change=(1.0 if candidate == arm_id else -1.0) * float(reading.change),
+            level=level_share(reading.gain_confidence) or 0.0,
+            case_spread=None if stated is None else float(stated),
+            cases=tuple(float(count) for count in reading.cases),
+            said=f"{reading.arm}'s reading on {aspect_id} against the control",
+        )
+    pairs = [
+        pair
+        for pair in aspect.pairs
+        if set(pair.arms) == {arm_id, other} and pair.interval is not None and level_share(pair.confidence) is not None
     ]
-    if len(held) != 1 or held[0].gain_interval is None:
+    if len(pairs) != 1:
         return None
-    low, high = held[0].gain_interval
-    return held[0], (float(low), float(high)), 1.0 if candidate == arm_id else -1.0
+    (pair,) = pairs
+    spread = None if pair.precision is None else pair.precision.case_spread
+    if spread is None:
+        return None
+    return _Pairing(
+        change=(1.0 if pair.arms == (arm_id, other) else -1.0) * float(pair.change),
+        level=level_share(pair.confidence) or 0.0,
+        case_spread=float(spread),
+        cases=tuple(float(count) for count in pair.cases or ()),
+        said=f"the pair reading of {pair.arms[0]} and {pair.arms[1]} on {aspect_id}",
+    )
 
 
 #: Why an arm's spread read on its trials may be too narrow.
@@ -516,54 +560,43 @@ _PAIRED_ESTIMATES = (
 
 
 def _passed_apart(report_input: ReportInput, aspect_id: str, arm_id: str, other: str, path: str) -> _PassedApart:
-    """Two arms apart on an aspect's pass rate (its scoreboard's trials passed over usable), in points: paired where the
-    aspect's reading of a candidate against the control states its interval (its own change, interval and level, the
-    cases each arm ran), else each arm's binomial spread from its own count, read on its distinct cases where its
-    scoreboard states them, combined as independent."""
+    """Two arms apart on an aspect's pass rate (its scoreboard's trials passed over usable), in points: paired where
+    something pairs them case by case (:func:`_pairing`: a candidate's reading against the control, or with no control
+    the two arms' pair reading), sized from the spread of the case differences by the one rule either way, so the same
+    two arms over the same cases read one size with a control or without; else each arm's binomial spread from its own
+    count, read on its distinct cases where its scoreboard states them, combined as independent, which is the size
+    only where the arms share too few cases to pair."""
     board = _passing_board(report_input, aspect_id)
     rows = (board[arm_id], board[other])
     repeats = _board_repeats(rows)
-    paired = _passed_reading(report_input, aspect_id, arm_id, other)
+    paired = _pairing(report_input, aspect_id, arm_id, other)
     if paired is not None:
-        reading, _interval, sign = paired
-        level = level_share(reading.gain_confidence)
-        stated = None if reading.precision is None else reading.precision.case_spread
         try:
-            spread = difference_spread(
-                float(reading.change),
-                None if stated is None else float(stated),
-                level,
-                tuple(float(count) for count in reading.cases),
-            )
+            spread = difference_spread(paired.change, paired.case_spread, paired.level, paired.cases)
         except NoSpread as none:
-            if level is None:
-                raise _unstated(
-                    path, f"reads {reading.arm}'s reading on {aspect_id}, which has no spread: {none}"
-                ) from none
-            # The change, its level and what the row is are still the reading's; only its sizes need the spread.
+            # The change, its level and what the row is are still the pairing's; only its sizes need the spread.
             return _PassedApart(
-                difference=sign * float(reading.change),
+                difference=paired.change,
                 se=None,
                 per_case=None,
-                level=level,
+                level=paired.level,
                 repeats=repeats,
                 basis=(
-                    f"paired: {reading.arm}'s reading on {aspect_id} against the control, its own change at its "
-                    f"interval's level; no size is read, since {none}. {_PAIRED_ESTIMATES}"
+                    f"paired: {paired.said}, its own change at its interval's level; no size is read, since {none}. "
+                    f"{_PAIRED_ESTIMATES}"
                 ),
                 strict=True,
-                unsized=f"reads {reading.arm}'s reading on {aspect_id}, which has no spread: {none}",
+                unsized=f"reads {paired.said}, which has no spread: {none}",
             )
         return _PassedApart(
-            difference=sign * spread.mean,
+            difference=spread.mean,
             se=spread.se,
             per_case=spread.per_case,
             level=spread.level,
             repeats=repeats,
             basis=(
-                f"paired: {reading.arm}'s reading on {aspect_id} against the control, its own change at its "
-                f"interval's level, over the cases each arm ran (the reading's cases); {_STRICT_SIZES}. "
-                f"{_PAIRED_ESTIMATES}"
+                f"paired: {paired.said}, its own change at its interval's level, over the cases each arm ran; "
+                f"{_STRICT_SIZES}. {_PAIRED_ESTIMATES}"
             ),
             strict=True,
         )
@@ -603,7 +636,9 @@ def _passed_apart(report_input: ReportInput, aspect_id: str, arm_id: str, other:
         repeats=repeats,
         basis=(
             f"independent: each arm's trials passed over usable on {aspect_id}'s scoreboard, a pass/fail rate's "
-            f"binomial spread {counted}; combined as if the arms ran different cases"
+            f"binomial spread {counted}; combined as if the arms ran different cases, since nothing here pairs them "
+            "case by case (no reading of one against the other states the spread of their case differences: they "
+            "share too few cases to pair, or the input was built before a pair carried one)"
         ),
     )
 
@@ -670,8 +705,8 @@ def _detectable_gap(
     if not apart.strict or apart.per_case is None:
         raise _unstated(
             path,
-            "names the gap a run of today's size could show, which is read on a candidate's paired reading against "
-            "the control: these two arms hold none",
+            "names the gap a run of today's size could show, which is read on two arms paired case by case (a "
+            "candidate's paired reading against the control, or a pair reading): these two arms hold none",
         )
     today = _cases_today(report_input, aspect_id, arms, path).value
     cases = int(today) if isinstance(today, int | float) else 0
@@ -965,11 +1000,13 @@ _SEPARATION_FAMILIES: tuple[_Family, ...] = (
         "in points, a run of today's size usually shows (a plain paired test at 95% finds it four times in five; "
         "smaller ones could be missed) and `detectable_gap_strict` the same for the strict test that "
         "decides the reading, each on a paired row; "
-        "`repeats` the trials each case ran today; `basis` the count basis: paired where the aspect's reading of a "
-        "candidate against the control states its interval and one case's spread, and then the sizes are the cases "
-        "at which the strict test that reads the rerun calls a change as large as today's (half of reruns, and four "
-        "in five), more than a plain paired test needs; else each arm's binomial spread from its own trials, read "
-        "on its distinct cases where its scoreboard states them, combined as independent",
+        "`repeats` the trials each case ran today; `basis` the count basis, and it says which: paired where the "
+        "two arms ran the same cases and something states the spread of their case differences (a candidate's "
+        "reading against the control, or with no control the two arms' pair reading), and then the sizes are the "
+        "cases at which the strict test that reads the rerun calls a change as large as today's (half of reruns, "
+        "and four in five), more than a plain paired test needs, and the same with a control or without; "
+        "independent only where the arms share too few cases to pair: each arm's binomial spread from its own "
+        "trials, read on its distinct cases where its scoreboard states them, which asks for more cases",
         resolve=_settle_passed_figure,
         derived=True,
         derived_note=_SEPARATION_NOTE,

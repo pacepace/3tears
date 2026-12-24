@@ -28,6 +28,9 @@ _READERS = {
     "threetears/evals/analysis/aa_check.py": "states how often luck would part two identical arms, beside the check",
     "threetears/evals/analysis/comparison_luck.py": "reads a stored comparison's luck, for the report input and code's page",
     "threetears/evals/analysis/report_input_build.py": "carries each contrast's luck to the report's analyst",
+    "threetears/evals/analysis/report/doc_page/compare.py": (
+        'reads the edge of "likely" alone, to say under the table how big a gap the page\'s luck words could miss'
+    ),
     "threetears/evals/analysis/report/luck_words.py": "says it in words",
 }
 
