@@ -237,6 +237,7 @@ def _bundle(
     recorded: bool = True,
     unrecorded: Collection[int] = (),
     left: Sequence[MembershipChange] = (),
+    record: Sequence[MembershipChange] | None = None,
     declared: float = -1440.0,
     pass_rates: tuple[float, float] | None = None,
     costs: tuple[float, float] | None = None,
@@ -257,7 +258,7 @@ def _bundle(
     ``pass_rates`` share and costs its ``costs`` per reply (plus noise). Each run joins the aspect a minute before it
     starts, or at ``joined[launch index]``, as the membership record says (none where not ``recorded``, nor for the
     launches in ``unrecorded``); ``left`` is
-    appended. The design, its plan and the question are declared at ``declared``. The candidate makes up to one
+    appended, and ``record`` replaces it whole. The design, its plan and the question are declared at ``declared``. The candidate makes up to one
     destructive call a case, read as a guardrail on its declared range at ``guardrail_margin``. With ``second_check``
     every trial is graded on a second check too, which it always passes: its pass rate is then no one check's, so the
     family holds it beside the checks. ``amend_run`` and ``amend_result`` rewrite each run and result as stored, for a
@@ -391,9 +392,9 @@ def _bundle(
         subject_kind="s",
         looks_rule=1 if stamped else None,
     )
-    record = [*membership, *left] if recorded else list(left)
+    changes = [*membership, *left] if recorded else list(left)
     # One id for every campaign built, so two that differ in one stored fact differ in nothing else.
-    held = campaign.aspects[0].model_copy(update={"membership": record})
+    held = campaign.aspects[0].model_copy(update={"membership": changes if record is None else list(record)})
     campaign = campaign.model_copy(update={"id": "looks-campaign", "aspects": [held]})
     profile = _unranged_accuracy() if guardrail_margin is None else _with_guardrail(guardrail_margin)
     if ranged:
@@ -538,6 +539,121 @@ def test_an_arm_extended_after_it_finished_is_a_look_however_long_the_other_arm_
         amend_result=hour,
     )
     assert _counted(extended) == Looks(planned=None, taken=2)
+
+
+def test_a_batch_launched_alone_once_the_first_had_results_is_a_look_though_the_first_still_runs() -> None:
+    """The control ran for the hour and the candidate's first cases were in when more of them were launched: what the
+    second launch could be chosen by was there to see, so running beside the first makes it no part of it."""
+
+    def slowly(result: EvalResult) -> EvalResult:
+        case = int(result.test_case_id.removeprefix("tc-"))
+        first = case if result.eval_run_id.startswith("run-0") else case - 15
+        return result.model_copy(update={"scored_at": _stamp(first + 5 * result.eval_run_id.endswith(_CANDIDATE))})
+
+    extended, _, _ = _bundle([(None, 0, range(40)), (None, 20, range(40, 60))], amend_result=slowly)
+    assert _counted(extended) == Looks(planned=None, taken=2)
+
+
+# --- runs that join as they finish, leave and come back ------------------------------------------------------------------
+
+
+def _joins(at: dict[str, float], change: Literal["joined", "left"] = "joined") -> list[MembershipChange]:
+    """Each run joining (or leaving) the aspect at its minute."""
+    return [MembershipChange(run_id=run, change=change, at=_stamp(minute)) for run, minute in at.items()]
+
+
+_FOUR = ("run-0-control-model", "run-0-candidate-model", "run-1-control-model", "run-1-candidate-model")
+
+
+def _ending(ends: dict[str, float]) -> Callable[[EvalResult], EvalResult]:
+    """Each run's results a second apart, its last at the minute given."""
+
+    def amend(result: EvalResult) -> EvalResult:
+        back = 19 - int(result.test_case_id.removeprefix("tc-")) % 20
+        at = _at(ends[result.eval_run_id]) - timedelta(seconds=back)
+        return result.model_copy(update={"scored_at": at.isoformat()})
+
+    return amend
+
+
+@pytest.mark.parametrize("groups", [("g1", "g1"), ("g1", "g2"), (None, None)], ids=["group", "groups", "alone"])
+def test_runs_launched_together_and_joined_one_at_a_time_as_they_finish_are_one_look(
+    groups: tuple[str | None, str | None],
+) -> None:
+    """Four runs launched before any had a result, each joined a minute after it finished. Nothing read on the way
+    chose what was collected, whether one launch group holds them, two, or none."""
+    joined_late, _, _ = _bundle(
+        [(groups[0], 0, range(20)), (groups[1], 0, range(20, 40))],
+        amend_result=_ending(dict(zip(_FOUR, (30, 40, 50, 60)))),
+        record=_joins(dict(zip(_FOUR, (31, 41, 51, 61)))),
+    )
+    assert joined_late.reading_scope.looks is None, "one look, as if each had joined when it was launched"
+
+
+def test_a_second_batch_launched_after_the_first_had_results_is_a_second_look_however_its_runs_join() -> None:
+    second, _, _ = _bundle(
+        [("g1", 0, range(20)), ("g2", 45, range(20, 40))],
+        amend_result=_ending(dict(zip(_FOUR, (30, 40, 70, 80)))),
+        record=_joins(dict(zip(_FOUR, (31, 41, 71, 81)))),
+    )
+    assert _counted(second) == Looks(planned=None, taken=2)
+    chosen_early, _, _ = _bundle(
+        [("g1", 0, range(20)), ("g2", 35, range(20, 40))],
+        amend_result=_ending(dict(zip(_FOUR, (30, 40, 70, 80)))),
+        record=_joins(dict(zip(_FOUR, (31, 41, 71, 81)))),
+    )
+    assert _counted(chosen_early) == Looks(planned=None, taken=2), "one arm's results were there to choose by"
+
+
+def test_finished_runs_left_out_of_the_first_comparison_and_joined_later_are_a_look() -> None:
+    """All four finished within the hour; two were compared and the others put in afterwards. They were left out with
+    their results there to see, so putting them in is a second chance to separate."""
+    held_back, _, _ = _bundle(
+        [("g1", 0, range(20)), ("g1", 0, range(20, 40))],
+        amend_result=_ending(dict(zip(_FOUR, (30, 40, 50, 60)))),
+        record=_joins(dict(zip(_FOUR, (100, 100, 200, 200)))),
+    )
+    assert _counted(held_back) == Looks(planned=None, taken=2)
+
+
+def test_a_launch_whose_time_cannot_be_ordered_is_never_excused_as_made_with_another() -> None:
+    def unordered(run: EvalRun) -> EvalRun:
+        return run.model_copy(update={"created_at": _UNORDERED}) if run.id.startswith("run-1") else run
+
+    bundle, _, _ = _bundle([("g1", 0, range(20)), ("g2", 0, range(20, 40))], amend_run=unordered)
+    assert _counted(bundle) == Looks(planned=None, taken=2)
+
+
+def test_runs_taken_out_and_put_back_are_the_same_evidence_and_no_look() -> None:
+    """Every run removed and joined again after they finished: with none held there was nothing to read, and what came
+    back had been read. One run taken out leaves a comparison nobody had read, so that is a look, its return is none,
+    and a run left out with others put back is one."""
+    two = [("g1", 0.0, range(20)), ("g1", 0.0, range(20, 40))]
+    in_once = _joins(dict.fromkeys(_FOUR, 100))
+    all_back, _, _ = _bundle(
+        two, record=[*in_once, *_joins(dict.fromkeys(_FOUR, 200), "left"), *_joins(dict.fromkeys(_FOUR, 201))]
+    )
+    assert all_back.reading_scope.looks is None
+    one_out, _, _ = _bundle(two, record=[*in_once, *_joins({_FOUR[3]: 200}, "left"), *_joins({_FOUR[3]: 201})])
+    assert _counted(one_out) == Looks(planned=None, taken=2)
+    in_parts, _, _ = _bundle(
+        two,
+        record=[
+            *in_once,
+            *_joins(dict.fromkeys(_FOUR, 200), "left"),
+            *_joins(dict.fromkeys(_FOUR[:2], 201)),
+            *_joins(dict.fromkeys(_FOUR[2:], 202)),
+        ],
+    )
+    assert _counted(in_parts) == Looks(planned=None, taken=2), "the first two alone had not been read; all four had"
+
+
+def test_a_removed_run_that_held_no_result_is_no_look() -> None:
+    """It brought no evidence, so neither its joining nor its leaving changed what was read, and the count is exact.
+    A departure that does not say it held none stays a look and a lower bound."""
+    gone = MembershipChange(run_id="gone", change="left", at=_stamp(300), empty=True)
+    bundle, _, _ = _bundle([("g1", 0, range(20))], left=[*_joins({"gone": -1}), gone])
+    assert bundle.reading_scope.looks is None
 
 
 def _taken_up(*, lost: bool) -> Callable[[EvalRun], EvalRun]:
@@ -746,7 +862,7 @@ def test_a_campaign_created_before_looks_were_counted_says_its_looks_could_not_h
 
 def test_the_engine_stamps_a_campaign_it_creates_and_records_each_run_joining_and_leaving() -> None:
     storage, _ = memory_storage()
-    for run_id in ("run-1", "run-2", "run-3"):
+    for run_id in ("run-1", "run-2", "run-3", "run-4"):
         storage.save_eval_run(make_eval_run(id=run_id, scope_id="scope-a", launch_group_id="g"))
     storage.save_eval_result(make_eval_result(id="r-2", eval_run_id="run-2", scope_id="scope-a", scored_at=_stamp(-30)))
     definition = {
@@ -775,6 +891,14 @@ def test_the_engine_stamps_a_campaign_it_creates_and_records_each_run_joining_an
     ]
     assert (record[-1].first_result_at, record[-1].launch) == (_stamp(-30), "g"), "the look it made is kept"
     assert record[1].at == record[2].at, "one write, one time"
+    assert "empty" not in record[-1].model_dump(), "written only where a run held no result"
+    emptied = campaigns.remove_runs_from_campaign(
+        storage,
+        campaigns.add_runs_to_campaign(storage, created.id, "scope-a", ["run-4"], profile=toyhost_profile()).id,
+        "scope-a",
+        ["run-4"],
+    )
+    assert emptied.aspects[0].membership[-1].empty, "run-4 held no result when it left"
     delete_run(storage, storage.load_eval_run("run-3", "scope-a"), "scope-a", confirm="run-3")  # type: ignore[arg-type]
     after = storage.load_campaign(created.id, "scope-a")
     assert after is not None and after.run_ids == ["run-1"]
