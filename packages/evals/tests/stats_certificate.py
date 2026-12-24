@@ -1170,9 +1170,9 @@ def _claims() -> list[Claim]:
             claims.append(
                 Claim(
                     f"advice.margin.{family}.{undo}.every-look",
-                    f"On a question with a margin of {advice.MARGIN:g}, a candidate exactly the margin worse than the "
-                    f"control ({family}), the switch {undo} to undo, read after every case from the second to "
-                    f"{advice.HORIZON}: the advice ever says switch at most one time in {tag}.",
+                    f"On a question with a margin of {advice.MARGIN:g} of the reading's range, a candidate exactly the "
+                    f"margin worse than the control ({family}), the switch {undo} to undo, read after every case from the "
+                    f"second to {advice.HORIZON}: the advice ever says switch at most one time in {tag}.",
                     f"advice-margin-{family}",
                     f"ever{tag}",
                     "at_most",

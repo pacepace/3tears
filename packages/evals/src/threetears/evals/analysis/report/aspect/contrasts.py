@@ -5,6 +5,7 @@ the contrasts table and its rows (:func:`contrast_rows`).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, NamedTuple
 
@@ -15,9 +16,10 @@ from threetears.evals.analysis.bundle.schema import (
     FamilyComparison,
     JudgedArm,
 )
-from threetears.evals.analysis.bundle.comparisons import read_by_bet
+from threetears.evals.analysis.bundle.comparisons import question_margin, read_by_bet, reading_range
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.cells import cell_ref, unread_arms
+from threetears.evals.analysis.completeness import bundle_stopped_short
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.quantities import PERCENT, delta_unit
 from threetears.evals.analysis.references import resolve_reading
@@ -70,6 +72,7 @@ from threetears.evals.analysis.report.parts.appendix_words import (
     STRICT_CALL_HEADER,
     STRICT_CALLS,
     STRICTER_LEAD,
+    listed,
 )
 from threetears.evals.analysis.report.parts.words import (
     FAMILY_LEVEL_TEMPLATE,
@@ -84,11 +87,13 @@ from threetears.evals.analysis.report.verdict import (
     verdict_line,
 )
 from threetears.evals.analysis.report.words import (
-    NO_ADVICE_SENTENCE,
+    DECIDE_BY_PROOF_SENTENCE,
     advice_decided_words,
     advice_held_words,
     advice_words,
     advice_worst_words,
+    allowed_words,
+    cases_to_decide_sentence,
     comparison_words,
     decided_words,
     disclosure_words,
@@ -108,8 +113,13 @@ from threetears.evals.analysis.stats import (
     EQUIVALENCE_NEEDS_RANGE,
     EVIDENCE_STEPS,
     INTERVAL_LEVEL,
+    UNPAIRED_PROJECTION_CAP,
+    UNPAIRED_PROJECTION_RESOLUTION,
+    bet_decided_at,
+    bounded_cases_to_clear,
 )
 from threetears.evals.analysis.style import evidence_grade
+from threetears.evals.kernel.claims.readings import claim_reading_is_share
 from threetears.evals.kernel.metrics import ACCURACY_MEASURE, METRIC_DESCRIPTORS
 from threetears.evals.kernel.surface import DecisionSurface
 
@@ -284,7 +294,7 @@ def contrast_evidence(
 
 
 def contrast_advice(
-    bundle: AnalysisContextBundle, *, forms: PageForms | None = None
+    bundle: AnalysisContextBundle, *, forms: PageForms | None = None, on: str = ""
 ) -> Callable[[Sequence[Verdict]], str | None]:
     """The advice line over ``bundle``'s contrasts on the reading fixed in advance
     (:func:`~threetears.evals.analysis.report.verdict.advised_verdicts`), said above their proof: what to do, read off
@@ -298,11 +308,13 @@ def contrast_advice(
 
     Never "not enough to say": with a control in place a tie keeps it, and where every arm reads the advised reading
     alike (:func:`~threetears.evals.analysis.report.verdict.arms_tie_on`), the action is said alone (``Advice: keep
-    v1.``), with no caveat saying the tie. A contrast that no bet read, on a question (an engine campaign's), says there
-    is no advice and why (:data:`NO_ADVICE_SENTENCE`); one with neither says nothing.
+    v1.``), with no caveat saying the tie. A contrast that no bet read, on a question (an engine campaign's), is given
+    no advice and says what to read instead (:data:`DECIDE_BY_PROOF_SENTENCE`); one with neither says nothing.
 
     :param bundle: The aspect's evidence.
     :param forms: The aspect page's forms, built once for the page; None builds the bundle's own.
+    :param on: The aspect the advice is on, opening on its space (`` on billing``), for a page of several; there an
+        aspect no bet read says nothing, since the page's lead is the proof already. Empty on a page of one aspect.
     :return: The advice over the verdicts given, or None where there is none to say.
     :raises ValueError: ``forms`` were built from another bundle.
     """
@@ -334,7 +346,7 @@ def contrast_advice(
             # An engine campaign's: no bet read any of its families, so nothing keeps a running evidence.
             engine = not any(read_by_bet(family) for family in bundle.multiple_comparisons.families)
             tested_once = any(comparison.p_raw is not None for _, comparison, _ in found)
-            return NO_ADVICE_SENTENCE if engine and tested_once and bundle.question_declared else None
+            return DECIDE_BY_PROOF_SENTENCE if engine and tested_once and bundle.question_declared and not on else None
 
         def gain(entry: tuple[Verdict, FamilyComparison, ComparisonFamily]) -> float:
             delta = entry[1].delta or 0.0
@@ -347,25 +359,30 @@ def contrast_advice(
         low = None
         if comparison.interval is not None:
             low = comparison.interval[0] if comparison.higher_is_better else -comparison.interval[1]
-        # The margin the advice read, as it read it: the asked question's own, a share of the reading's 0 to 1.
+        # The margin the advice read, as it read it: the asked question's own, on the reading's range.
         declared = bundle.declared
-        margin = (
-            declared.margin / 100.0
-            if declared is not None and declared.margin is not None and bundle.question_declared
-            else None
-        )
+        points = declared.margin if declared is not None and bundle.question_declared else None
+        scale = reading_range((comparison.reading, comparison.name), bundle.measure_catalog, bundle.judged_measures)
+        margin = None if points is None or scale is None else question_margin(points, scale)
         past = margin is not None and low is not None and low < -margin
-        allowed = size(comparison, margin) if past and margin is not None else None
+        allowed = None
+        if past and points is not None and margin is not None and scale is not None:
+            rate = rulers.of(comparison.name, comparison.reading).unit == PERCENT
+            allowed = allowed_words(
+                size(comparison, margin),
+                points=None if rate else page.declared(points).text,
+                scale=None if rate else (page.declared(scale[0]).text, page.declared(scale[1]).text),
+            )
         lead = gain((verdict, comparison, family))
         # A standing decision holding the advice against where the arm stands now is the caveat that matters most.
         if switching and comparison.verdict == "improved" and lead <= 0:
             caveat = advice_decided_words(verdict.arm, verdict.control, better=True, cases=comparison.decided_at_cases)
-            return f"{advice_words('switch', verdict.arm, verdict.control)} {caveat}"
+            return f"{advice_words('switch', verdict.arm, verdict.control, on=on)} {caveat}"
         if not switching and comparison.verdict == "regressed" and lead > 0:
             caveat = advice_decided_words(verdict.arm, verdict.control, better=False, cases=comparison.decided_at_cases)
-            return f"{advice_words('keep', verdict.arm, verdict.control)} {caveat}"
+            return f"{advice_words('keep', verdict.arm, verdict.control, on=on)} {caveat}"
         if switching:
-            action = advice_words("switch", verdict.arm, verdict.control)
+            action = advice_words("switch", verdict.arm, verdict.control, on=on)
             if low is None:
                 return action
             worst = size(comparison, abs(low))
@@ -373,7 +390,7 @@ def contrast_advice(
             side = "level" if worst.split(" ")[0] in ("0", "$0") else standing_side(low, higher_is_better=True)
             caveat = advice_worst_words(side, verdict.arm, verdict.control, worst, allowed=allowed)
             return f"{action} {caveat}"
-        action = advice_words("keep", verdict.arm, verdict.control)
+        action = advice_words("keep", verdict.arm, verdict.control, on=on)
         if arms_tie_on(bundle, comparison.name):
             # Every arm reads the advised reading alike: where an arm stands beside the control is the tie, true but
             # obvious (owner, 2026-12-10), so the action is said alone.
@@ -1328,6 +1345,10 @@ def _comparison_blocks(
         )
     if shown:
         blocks += _contrasts_tables(bundle, comparisons.families, laid, arm, forms)
+        blocks += [
+            DisclosureBlock(section="contrasts", source="comparisons", text=line)
+            for line in _claim_share_plans(bundle, verdicts, forms)
+        ]
         blocks += _withheld_note(laid)
         if laid.lucky:
             blocks.append(_note(STRICTER_LEAD))
@@ -1386,6 +1407,110 @@ def _comparison_blocks(
         blocks.append(_note(bundle.run_margins_withheld))
     blocks += [_note(text) for text in bundle.launch_declarations]
     return blocks
+
+
+def claim_share_plans(
+    bundle: AnalysisContextBundle, *, forms: PageForms | None = None, arm_labels: Mapping[str, str] | None = None
+) -> list[str]:
+    """About how many cases would decide each undecided claim share reading, one sentence per arm, as its page and the
+    quick print say it: ``Planning estimate for v2 against v1: if new cases come out like these, about 19 cases in
+    all would decide Share of answers with a false claim (answer.claims, judged).``
+
+    A claim share moves only on the cases that hold a claim to count, so a handful of cases often leaves one undecided
+    where the arms look apart, and "undecided" alone reads as "no difference" (#1304). Said only where more cases could
+    decide the reading as it stands (:func:`_cases_to_decide`), and never over a run that did not finish, whose next
+    step is to finish it.
+
+    :param bundle: The aspect's evidence.
+    :param forms: The aspect page's forms; None builds the bundle's own.
+    :param arm_labels: The names a surface prints the arms by, by variant key; None names each arm by its variant.
+    :return: The sentences, empty where no undecided share has an estimate.
+    """
+    page = forms if forms is not None else PageForms.of_bundle(bundle)
+    verdicts = contrast_verdicts(bundle, bundle_decision_surface(bundle), arm_labels=arm_labels, forms=page)
+    return _claim_share_plans(bundle, verdicts, page)
+
+
+def _claim_share_plans(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], forms: PageForms) -> list[str]:
+    """:func:`claim_share_plans` over the contrasts' typed verdicts, in their row order."""
+    if bundle_stopped_short(bundle) is not None:
+        return []
+    shares = {
+        measure.name
+        for measure in bundle.judged_measures
+        if measure.instrument is not None
+        and measure.withheld is None
+        and claim_reading_is_share(measure.name, measure.instrument)
+    }
+    typed = iter(verdicts)
+    planned: dict[tuple[str, str, bool], dict[tuple[int, bool], list[str]]] = {}
+    for family in bundle.multiple_comparisons.families:
+        for comparison in family.comparisons:
+            verdict = next(typed)
+            if comparison.reading != "judged" or comparison.name not in shares or verdict.control is None:
+                continue
+            if (needed := _cases_to_decide(family, comparison)) is not None:
+                arms = (verdict.arm, verdict.control, comparison.test == "paired")
+                planned.setdefault(arms, {}).setdefault(needed, []).append(verdict.heading)
+    return [
+        cases_to_decide_sentence(
+            arm,
+            control,
+            [
+                (forms.count_alone(cases).text, beyond, listed(readings))
+                for (cases, beyond), readings in sorted(by_cases.items())
+            ],
+            paired=paired,
+        )
+        for (arm, control, paired), by_cases in planned.items()
+    ]
+
+
+def _cases_to_decide(family: ComparisonFamily, comparison: FamilyComparison) -> tuple[int, bool] | None:
+    """About how many cases would decide an undecided reading on 0 to 1 at the level its family reads it at, on cases
+    like the ones run (their own values, repeated): a size to plan by. A reading the mixture bet read is read by that
+    bet carried on over the repeats (:func:`~threetears.evals.analysis.stats.bet_decided_at`), any other by the
+    bounded interval the engine projects its floors with
+    (:func:`~threetears.evals.analysis.stats.bounded_cases_to_clear`). Always more than ran, with whether even that
+    many would not: the count then is the most the search reads, as an unpaired floor's projection does
+    (:data:`~threetears.evals.analysis.stats.UNPAIRED_PROJECTION_CAP`, or four times the cases run).
+
+    None where no number of cases would decide it as it stands: a reading already decided or not tested, arms that read
+    alike, or a secondary reading of a question decided on its primary, which decides nothing.
+    """
+    values, level, delta = comparison.case_values, family.interval_level, comparison.delta
+    if (
+        comparison.verdict != "not_separated"
+        or family.primary is not None
+        or not delta
+        or values is None
+        or level is None
+        or PageForms.small_n(comparison) is not None
+    ):
+        return None
+    control, contrast = values
+    ran = min(len(control), len(contrast))
+    most = max(UNPAIRED_PROJECTION_CAP, 4 * ran)
+    needed: int | None
+    if comparison.evidence_better is not None:
+        times = math.ceil(most / ran)
+        held = bet_decided_at(control * times, contrast * times, value_range=(0.0, 1.0), alpha=1.0 - level)
+        needed = held[0] if held is not None else most + 1
+    else:
+        low, high = (control, contrast) if delta > 0 else (contrast, control)
+        needed = bounded_cases_to_clear(
+            low,
+            high,
+            paired=comparison.test == "paired",
+            value_range=(0.0, 1.0),
+            confidence=level,
+            room=abs(delta),
+            cap=most,
+            resolution=UNPAIRED_PROJECTION_RESOLUTION,
+        )
+    if needed is None:
+        return None
+    return (most, True) if needed > most else (max(needed, ran + 1), False)
 
 
 def _nothing_compared_note(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> list[ReportBlock]:
@@ -1648,6 +1773,7 @@ def report_cell_labels(bundle: AnalysisContextBundle, *, arm_labels: Mapping[str
 
 __all__ = [
     "aspect_verdict",
+    "claim_share_plans",
     "contrast_advice",
     "contrast_evidence",
     "contrast_rows",

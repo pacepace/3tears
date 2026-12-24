@@ -399,7 +399,8 @@ class Eval:
         :param margin: How far a candidate's pass rate may fall below the control's before it is shown worse, in the
             measure's units as ``grader(margin=)``'s are (``0.05`` is 5 points): the author's own, which makes the
             question a non-inferiority one, its pass rate reading no worse than the margin, shown worse or neither.
-            Needs ``question``; ``None`` declares none, and the package never assumes one.
+            The advice reads it on the first grader's own scale: on a score from 1 to 5, ``0.05`` is 5% of that scale,
+            0.2 of a point. Needs ``question``; ``None`` declares none, and the package never assumes one.
         :param undo: How hard switching to a candidate would be to undo, declared with the question before anything
             runs. The first line advises what to do on the first grader's reading, beside what is proven (the glossary's "advice"): ``"easy"`` (the default: a prompt, a model, a config a revert undoes) switches at
             moderate evidence, ``"hard"`` (a migration, a published claim) at strong.

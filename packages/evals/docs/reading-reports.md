@@ -522,8 +522,13 @@ fixed before anything runs: where every arm reads it alike, the advice still rea
 - **An agent reads it typed.** `Result.contrasts()` rows carry `advice` (`switch` or `keep` on the first grader's
   reading, None elsewhere) beside `outcome`, and a stored analysis carries it on the family's comparison (`advice`)
   with the bar it read (`advice_bar`). `gate()` reads the proof, never the advice.
+- **A margin is read on the reading's own scale.** 5 points are 0.05 of a pass rate and 0.2 of a 1 to 5 score, and the
+  line says so where the reading is no rate: `past the 0.20 you allow (5% of its 1 to 5 scale)`.
+- **A page of several aspects advises on each.** Each aspect's advice opens its sentence of the lead, at its own bar:
+  `Advice on billing: switch to v2.`
 - **An engine campaign gives no advice.** Its test is read once at a fixed count by a bet tuned to that count, which
-  keeps no running evidence an advice could keep its promise on; its first line says so and leads on the proof.
+  keeps no running evidence an advice could keep its promise on; its first line says to decide by what is proven, and
+  leads on the proof.
 
 **The proof comes second.** It leads on where the candidate stands on the question's reading, by how much, how far
 the interval lets it be either way, and how strong the evidence is, and it says "decided" only when the evidence

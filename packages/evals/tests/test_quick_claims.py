@@ -279,6 +279,48 @@ async def test_a_comparison_ranks_its_arms_on_false_claims_and_the_page_reads_th
     assert "Readings not shown" not in page, "every claim reading is carried by both arms"
 
 
+async def test_an_undecided_claim_share_says_about_how_many_cases_would_decide_it() -> None:
+    """Eight cases, half of them wrong on one arm, leave both share readings undecided: the page and the print say about
+    how many cases would decide them, as an estimate to plan by, and a run of that many does (#1304)."""
+
+    async def compared(count: int) -> Any:
+        cases = [
+            {"town": f"Town{index}", "source": f"The Town{index} bridge opened in {1900 + index}. It is old."}
+            for index in range(count)
+        ]
+
+        async def recalls(case: dict[str, Any]) -> str:
+            return cast(str, case["source"].split(" It ")[0])
+
+        async def guesses(case: dict[str, Any]) -> str:
+            index = int(case["town"].removeprefix("Town"))
+            return f"The {case['town']} bridge opened in {1900 + index + (index + 1) % 2 * 7}."
+
+        grading = Claims(cast(CompletionClient, _FakeClaimsGrader()), case_documents="source", grounded_in="case")
+        return await Eval(cases, {"recalls": recalls, "guesses": guesses}, [grading], k=1, name="bridges").run(
+            store=MEMORY
+        )
+
+    def shares(result: Any) -> list[str]:
+        (family,) = result.report.bundle.multiple_comparisons.families
+        return [one.verdict for one in family.comparisons if one.name.endswith(("false_unit_share", "grounded_share"))]
+
+    few = await compared(8)
+    said = (
+        "Planning estimate for guesses against recalls: if new cases come out like these, about 19 cases in all would "
+        "decide Share of answers with a false claim (answer.claims, judged) and Grounded share of specific claims "
+        "(answer.claims, judged)."
+    )
+    assert shares(few) == ["not_separated", "not_separated"]
+    assert said in few.render().splitlines()
+    assert said in report_markdown(few.report)
+    assert said in campaign_report_markdown(few.page)
+
+    enough = await compared(19)
+    assert shares(enough) == ["regressed", "regressed"]
+    assert "Planning estimate" not in enough.render(), "a decided reading, and one every arm reads alike, plan nothing"
+
+
 def _says_something(case: Mapping[str, Any], out: str) -> bool:
     return bool(out)
 

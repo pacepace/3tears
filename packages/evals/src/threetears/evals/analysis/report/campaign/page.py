@@ -369,8 +369,9 @@ def _lead_blocks(
     the first reading that does separate the arms (``Reply cites policy check: Bad worse than C.``), or where none does
     on the plain conclusion that the evidence leaves them undecided, never listing what was compared; a choice,
     which reads its arms on the pass rate alone, leads on that plain conclusion (``The evidence leaves C,
-    R-ground and Bad undecided.``). The tied rows and pairs stay in the scorecard as data. On a page of one aspect the
-    advice opens the lead, read off the reading fixed in advance whatever the lead passes over
+    R-ground and Bad undecided.``). The tied rows and pairs stay in the scorecard as data. Each aspect's advice
+    opens its sentence of the lead (``Advice: switch to v2.``; on a page of several, ``Advice on billing: switch to
+    v2.``), at its own family's bar, read off the reading fixed in advance whatever the lead passes over
     (:func:`~threetears.evals.analysis.report.verdict.advised_verdicts`). A reading
     the question does not ask is marked a lead, unless the campaign asks none, which its first line says once
     (``Exploratory comparison.``). A choice leads on each aspect's pairs. One arm measured leads on its pass rate, as
@@ -420,9 +421,9 @@ def _lead_blocks(
             return figures(verdict)
 
         # What to do first, as the aspect's own page and the print say it, read off the reading fixed in advance
-        # whatever the lead below passes over as tied; a page of several aspects leaves it to each aspect's page.
-        if not several and (fixed := advised_verdicts(report.bundle, report.verdicts, order)):
-            advised = contrast_advice(report.bundle, forms=aspect_forms.get(aspect.label))(fixed)
+        # whatever the lead below passes over as tied; on a page of several aspects, each naming its own.
+        if fixed := advised_verdicts(report.bundle, report.verdicts, order):
+            advised = contrast_advice(report.bundle, forms=aspect_forms.get(aspect.label), on=on)(fixed)
             sentences += [advised] if advised else []
         if led := led_sentences(report.bundle, report.verdicts, order, asked=asked, on=on, evidence=evidence):
             undecided = undecided or any(led_undecided)
