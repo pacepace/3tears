@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### models: a VoyageAI embedding's async calls go through the proxy the environment names
+
+**Fixed:** `create_voyageai_embedding`'s `aembed_documents` and `aembed_query` ignored `HTTPS_PROXY`, `HTTP_PROXY`
+and `NO_PROXY`. voyageai's async client opens a bare aiohttp session for each request, and a bare session reads no
+proxy setting, so behind a mandatory egress proxy every async embed failed with
+`APIConnectionError: Error communicating with Voyage`, while the sync calls (through `requests`) used the proxy. Each
+async call now runs with a session whose proxy is the one the environment names for the API host, unless `NO_PROXY`
+covers it. With no proxy set the call connects directly, as before. The session does not read `~/.netrc` for the API
+host, because a netrc entry there would collide with the Authorization header voyageai sends. A session the caller
+already put in `voyageai.aiosession` is used as it is. Only an `http://` or `https://` proxy is used, since aiohttp
+speaks no other kind: a `socks5://` one is logged at WARNING and the call connects directly, and `ALL_PROXY` is not
+read. A DEBUG line names the proxy's host and port, never its credentials. The `voyageai` extra now requires
+`langchain-voyageai>=0.4.1` (0.3.0 has no `base_url` field) and declares `voyageai>=0.4.1,<1` and `aiohttp>=3.11`,
+which this code imports itself.
+
+**Consumers:** nothing to change. A deployment without a proxy connects as before.
+
 ## v0.101.0 -- 2026-12-21
 
 ### backup: no dump or restore tool is started with a password on its command line
