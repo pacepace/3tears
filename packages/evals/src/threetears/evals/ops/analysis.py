@@ -1135,6 +1135,16 @@ def _feeds(campaign: EvalCampaign, campaigns: list[EvalCampaign]) -> list[str]:
     return [other.id for other in sorted(held, key=lambda other: (other.created_at, other.id))]
 
 
+def campaigns_list_after(archived: bool | None, cursor: str | None) -> tuple[Any, str] | None:
+    """The place ``cursor`` names in :func:`campaigns_list`'s order under ``archived``; ``None`` for the first page.
+    :func:`campaigns_list`'s rule over its cursor, which ``campaigns_list``'s parameters hold too: it reads nothing.
+
+    :raises ValidationFailedError: The cursor does not decode, came from another listing, or was read with another
+        ``archived`` (:func:`~threetears.evals.kernel.list_pages.decode_list_cursor`).
+    """
+    return None if cursor is None else decode_list_cursor("campaigns_list", {"archived": archived}, cursor)
+
+
 def campaigns_list(
     host: EvalHost,
     scope_id: str,
@@ -1165,7 +1175,7 @@ def campaigns_list(
     page: CampaignsPage = host.storage.list_campaigns_page(
         scope_id,
         limit=check_page_limit(limit),
-        after=None if cursor is None else decode_list_cursor("campaigns_list", {"archived": archived}, cursor),
+        after=campaigns_list_after(archived, cursor),
         archived=archived,
     )
     explored = [run_id for campaign in page.campaigns if campaign.exploratory for run_id in campaign.run_ids]

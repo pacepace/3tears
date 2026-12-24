@@ -55,6 +55,7 @@ digest says the closure holds the same documents by key, not that none of them c
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
@@ -523,12 +524,20 @@ def _declaration(profile: HostProfile, built_by: str | None) -> ProfileDeclarati
     )
 
 
-def _checked_built_by(built_by: str | None) -> str | None:
-    """``built_by`` as provenance names a factory, ``module:callable``, or a refusal: other text names no code."""
+#: What a ``built_by`` names: ``module:callable``, a module part (to the first colon) and a callable after it, each
+#: holding more than space. A pattern, so ``campaign_export``'s parameter states it in its schema too.
+BUILT_BY_FORM: Final = re.compile(r"[^:]*[^:\s][^:]*:[\s\S]*\S[\s\S]*")
+
+
+def checked_built_by(built_by: str | None) -> str | None:
+    """``built_by`` as provenance names a factory, ``module:callable`` (:data:`BUILT_BY_FORM`), or a refusal: other
+    text names no code. :func:`campaign_export`'s rule over it, which ``campaign_export``'s parameters hold too.
+
+    :raises ValidationFailedError: ``built_by`` is not of that form.
+    """
     if built_by is None:
         return None
-    module_name, colon, attribute = built_by.partition(":")
-    if not colon or not module_name.strip() or not attribute.strip():
+    if not BUILT_BY_FORM.fullmatch(built_by):
         raise ValidationFailedError(
             f"built_by names a profile factory as module:callable, not {built_by!r}",
             remedy="name the zero-argument callable that returns the host's profile, or its host, as "
@@ -1009,7 +1018,7 @@ def campaign_export(
     :raises ConflictError: Paged, a document of the closure was removed while the page was read.
     :raises UnreadableRecordError: A run or a result records a judge identity the package's reader refuses.
     """
-    built = _checked_built_by(built_by)
+    built = checked_built_by(built_by)
     refuse_an_unreadable_cursor(paged, after_doc_type, after_document_id)
     # Paged, the closure is walked for its keys and links, and only the page's documents are then read whole, so the
     # ceiling bounds a page; whole, every document is held at once, and the ceiling bounds the closure.

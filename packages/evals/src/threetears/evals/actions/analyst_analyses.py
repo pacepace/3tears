@@ -54,6 +54,7 @@ from threetears.evals.ops.analyst_analyses import (
     measure_breakdown,
     options_dominance,
     refuse_a_sweep_range,
+    refuse_an_arm_count,
     refuse_an_aspect_off_strata,
     refuse_lines_the_arms_cannot_take,
     settle_cases,
@@ -165,8 +166,8 @@ ArmIds = Annotated[
     Field(
         min_length=1,
         max_length=2,
-        description="One arm or two, each " + ARM_FORMS + ": arms_compare reads two, the first minus the "
-        "second; settle_cases reads one against a line, or two apart.",
+        description="One arm or two, each " + ARM_FORMS + ", none named twice: arms_compare reads two, the first "
+        "minus the second; settle_cases reads one against a line, or two apart.",
     ),
 ]
 
@@ -192,6 +193,15 @@ class CompareParams(EvalBaseModel):
     assumed_cases: AssumedCases = None
     limit: SizedLimit = None
     offset: Offset = 0
+
+    @model_validator(mode="after")
+    def _two_distinct_arms(self) -> CompareParams:
+        """Refuse arm_ids naming other than two arms, or one twice, as the comparison does.
+
+        :raises RefusedInput: Naming which.
+        """
+        refuse_an_arm_count(self.arm_ids, (2,), "arms_compare")
+        return self
 
 
 class SettleParams(EvalBaseModel):
@@ -230,6 +240,7 @@ class SettleParams(EvalBaseModel):
 
         :raises RefusedInput: Naming which.
         """
+        refuse_an_arm_count(self.arm_ids, (1, 2), "settle_cases")
         refuse_lines_the_arms_cannot_take(
             self.arm_ids, self.measure_key, self.criterion_id, self.hypothetical_line, self.against
         )

@@ -1730,7 +1730,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `criterion` | `string` | The rubric dimension's name on that template. |
 | `criterion_dim` | `string` or `null` | Only the profiles of this criterion's dim; omitted lists every one. |
 | `criterion_template_id` | `string` | The subject template whose rubric dimension the case is judged on, as templates_list names it. |
-| `cursor` | `string` or `null` | The next of the page before, to read the page after it; unset reads the first page. |
+| `cursor` | `string` or `null` | The next of the page before, to read the page after it, with the filters that page was read with; unset reads the first page. |
 | `description` (on `campaign_create`) | `string` | A longer description of the campaign. |
 | `description` (on `campaign_update`) | `string` or `null` | A longer description of the campaign. |
 | `dev_set` | `string` | The set the cases a change is tuned on join. |
@@ -1842,7 +1842,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `scenario` | `string` or `null` | The scenario the judge reads as what the case asks; omitted reads the criterion template's intent, as its runs' judge does. |
 | `schedule` | `string` or `null` | A schedule whose latest window of completed runs is the baseline, by its name; or name campaign_id instead. Name exactly one of the two. |
 | `score` | `integer` | The score, on the dimension's scale: 1-5, or 1 (pass) / 0 (fail). |
-| `second_judge_config_ids` | `object` or `null` | dim -> the versioned judge config whose prompt asks the second judge for that dim; omitted for the prompts the run recorded. A dim absent from a map given is asked with the built-in prompt. |
+| `second_judge_config_ids` | `object` or `null` | dim -> the versioned judge config whose prompt asks the second judge for that dim, each dim named &lt;context>.&lt;dim> as the run's scores spell it; omitted for the prompts the run recorded. A dim absent from a map given is asked with the built-in prompt. |
 | `second_judge_model` | `string` | The model the second judge sends every judged dimension to. |
 | `second_judge_temperature` | `number` or `null` | The temperature every second-judge call is requested at; omitted for what each prompt asks. |
 | `selection` | `'borderline'` \| `'all'` | Which scored dims are re-judged: borderline (stored score inside the scale, or a recorded repeat or second judge disagreed) or all. |

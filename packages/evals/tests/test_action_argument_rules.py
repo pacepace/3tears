@@ -23,6 +23,7 @@ from pydantic import ValidationError
 from threetears.evals.actions import ActionOutcome, Caller, MountedTool, analyst_tools, eval_catalogue, standard_tools
 from threetears.evals.kernel import ValidationFailedError
 from threetears.evals.kernel.host import EvalHost
+from threetears.evals.kernel.list_pages import encode_list_cursor
 from threetears.evals.ops import CampaignChanges, OpsHost, bars_propose, campaign_update, label_queue_list
 
 _SNAPSHOT = "report-snapshot:0193a1b2c3d4e5f60718293a4b5c6d7e"
@@ -79,6 +80,13 @@ _CAMPAIGN = {"campaign_id": "0193a1b2-campaign"}
 _RUNS = {"run_ids": ["0193a1b2-run"]}
 _READ = {"read_id": "blind-0193a1b2c3d4"}
 _CASE_SET = {"case_set_name": "smoke", "case_set_version": 1}
+
+#: The filters a runs_list read with no filter named is bound by, as its cursor records them.
+_RUNS_FILTERS = {"status": None, "include_archived": False, "label": None, "spend_mode": None}
+_RUNS_CURSOR = encode_list_cursor("runs_list", _RUNS_FILTERS, "2026-12-01T00:00:00Z", "run-1")
+_CAMPAIGNS_CURSOR = encode_list_cursor("campaigns_list", {"archived": False}, "2026-12-01T00:00:00Z", "campaign-1")
+#: The least a cost estimate holds: its mode, its repeats and its cases.
+_COST_ESTIMATE = {"cassette_mode": "live", "k_runs": 1, "n_test_cases": 1}
 
 #: Each rule: the action, a call it refuses, words of the refusal, and the parameters its recovery names.
 _REFUSED: list[tuple[str, dict[str, Any], str, set[str]]] = [
@@ -220,6 +228,42 @@ _REFUSED: list[tuple[str, dict[str, Any], str, set[str]]] = [
         {"criterion_id", "hypothetical_line"},
     ),
     ("settle_cases", {"arm_ids": ["a"], "hypothetical_line": 0.5}, "measure_key is not given", {"measure_key"}),
+    # Single values the schema admits and the operation refuses, decided by the value alone.
+    ("runs_list", {"cursor": "page-2"}, "is not a page cursor this build returned", {"cursor"}),
+    ("runs_list", {"cursor": _CAMPAIGNS_CURSOR}, "is a page of 'campaigns_list'", {"cursor"}),
+    ("runs_list", {"cursor": _RUNS_CURSOR, "label": "baseline"}, "read with other filters", {"cursor"}),
+    ("campaigns_list", {"cursor": "c2.!!"}, "is not a page cursor this build returned", {"cursor"}),
+    ("campaigns_list", {"cursor": _CAMPAIGNS_CURSOR, "include_archived": True}, "read with other filters", {"cursor"}),
+    (
+        "campaign_record",
+        {"bars_overridden": ["tone/accuracy", "tone"]},
+        "which is not `<aspect>/<measure>`",
+        {"bars_overridden"},
+    ),
+    ("campaign_record", {"bars_overridden": ["/accuracy"]}, "which is not `<aspect>/<measure>`", {"bars_overridden"}),
+    (
+        "judge_second",
+        {"second_judge_config_ids": {"tone": "cfg-1"}},
+        "must be namespaced by its scoring context",
+        {"second_judge_config_ids"},
+    ),
+    (
+        "judge_drift_check",
+        {"second_judge_config_ids": {"chat.tone.x": "cfg-1"}},
+        "must be namespaced by its scoring context",
+        {"second_judge_config_ids"},
+    ),
+    ("campaign_export", {"built_by": "make_profile"}, "names a profile factory as module:callable", {"built_by"}),
+    ("campaign_export", {"built_by": " :make"}, "names a profile factory as module:callable", {"built_by"}),
+    (
+        "scope_pivot",
+        {"predicted_cost": {"cells": []}},
+        "neither a launch estimate nor a cost estimate",
+        {"predicted_cost"},
+    ),
+    ("arms_compare", {"arm_ids": ["a"]}, "arms_compare reads two distinct arms", {"arm_ids"}),
+    ("arms_compare", {"arm_ids": ["a", "arm:a"]}, "names one arm twice", {"arm_ids"}),
+    ("settle_cases", {"arm_ids": ["a", "{arm:a}"], "measure_key": "m"}, "names one arm twice", {"arm_ids"}),
 ]
 
 #: Beside each rule, a call it admits: the call passes its parameters and reaches the host.
@@ -258,6 +302,21 @@ _ADMITTED: list[tuple[str, dict[str, Any]]] = [
     ("measure_breakdown", {"slice_by": "stratum", "aspect_filter": "tone"}),
     ("settle_cases", {"arm_ids": ["a", "b"], "measure_key": "m"}),
     ("settle_cases", {"arm_ids": ["a"], "hypothetical_line": 0.5, "measure_key": "m"}),
+    ("runs_list", {"cursor": _RUNS_CURSOR}),
+    (
+        "runs_list",
+        {
+            "cursor": encode_list_cursor("runs_list", {**_RUNS_FILTERS, "label": "baseline"}, None, "r"),
+            "label": " baseline ",
+        },
+    ),
+    ("campaigns_list", {"cursor": _CAMPAIGNS_CURSOR}),
+    ("campaign_record", {"bars_overridden": ["tone/accuracy", "tone/latency/p95"]}),
+    ("judge_second", {"second_judge_config_ids": {"chat.tone": "cfg-1"}}),
+    ("judge_drift_check", {"second_judge_config_ids": {"chat.tone": "cfg-1"}}),
+    ("campaign_export", {"built_by": "hosts.toy:profile"}),
+    ("scope_pivot", {"predicted_cost": _COST_ESTIMATE, "launched_run_ids": ["r"]}),
+    ("arms_compare", {"arm_ids": ["a", "arm:b"]}),
 ]
 
 
@@ -290,6 +349,24 @@ async def test_a_combination_the_operation_takes_reaches_the_host(action: str, a
 def test_every_rule_has_a_call_it_admits() -> None:
     """Flips if a rule above stands with no call beside it showing what it lets through."""
     assert {action for action, *_ in _REFUSED} == {action for action, _ in _ADMITTED}
+
+
+@pytest.mark.parametrize(
+    ("parameter", "matches", "refused"),
+    [
+        ("bars_overridden", "tone/accuracy", "tone"),
+        ("built_by", "hosts.toy:profile", "make_profile"),
+    ],
+)
+def test_a_value_rule_the_schema_can_state_is_in_the_schema_the_model_reads(
+    parameter: str, matches: str, refused: str
+) -> None:
+    """The pattern a parameter's schema states is the one its validator holds: a value it matches is taken, one it
+    does not is refused."""
+    schema = _tool_of("campaign_record" if parameter == "bars_overridden" else "campaign_export").input_schema()
+    declared = schema["properties"][parameter]
+    pattern = (declared.get("items") or declared)["pattern"]
+    assert re.fullmatch(pattern, matches) and not re.fullmatch(pattern, refused)
 
 
 def test_the_operations_keep_their_rules_for_a_host_that_calls_them() -> None:

@@ -8,6 +8,7 @@ admits the work and returns its one job, and the job does the work and writes it
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Annotated, Any, Final, Literal, Protocol
 
 from pydantic import Field, model_validator
@@ -468,6 +469,46 @@ def judge_configs_list(
     )
 
 
+def runs_list_filters(
+    *,
+    status: str | None,
+    include_archived: bool,
+    label: str | None,
+    spend_mode: SpendMode | Literal["not_stated"] | None,
+) -> dict[str, Any]:
+    """The filters a read of :func:`runs_list` is bound by, as its cursor records them: the status resolved, the
+    label stripped.
+
+    :raises ValidationFailedError: ``status`` is not a run status, or ``spend_mode`` is not a mode nor
+        ``not_stated``.
+    """
+    try:
+        resolved = validate_status_filter(status)
+    except StatusFilterError as refused:
+        raise ValidationFailedError(refused.fault, remedy=refused.remedy) from refused
+    if spend_mode is not None and spend_mode not in (*SPEND_MODES, "not_stated"):
+        raise ValidationFailedError(
+            f"spend_mode {spend_mode!r} is no spend mode",
+            remedy=f"name one of {', '.join(SPEND_MODES)}, or 'not_stated' for runs stored before a mode was recorded",
+        )
+    return {
+        "status": resolved,
+        "include_archived": include_archived,
+        "label": None if label is None else label.strip(),
+        "spend_mode": spend_mode,
+    }
+
+
+def runs_list_after(filters: Mapping[str, Any], cursor: str | None) -> tuple[Any, str] | None:
+    """The place ``cursor`` names in :func:`runs_list`'s order under ``filters``; ``None`` for the first page.
+    :func:`runs_list`'s rule over its cursor, which ``runs_list``'s parameters hold too: it reads nothing.
+
+    :raises ValidationFailedError: The cursor does not decode, came from another listing, or was read with other
+        filters (:func:`~threetears.evals.kernel.list_pages.decode_list_cursor`).
+    """
+    return None if cursor is None else decode_list_cursor("runs_list", filters, cursor)
+
+
 def runs_list(
     host: EvalHost,
     scope_id: str,
@@ -504,25 +545,15 @@ def runs_list(
         ``cursor`` is not one ``runs_list`` returned under these filters, or ``limit`` is out of range.
     :raises UnreadableRunError: A run read, but writing it lost was refused by a model.
     """
-    label = None if label is None else label.strip()
-    try:
-        resolved = validate_status_filter(status)
-    except StatusFilterError as refused:
-        raise ValidationFailedError(refused.fault, remedy=refused.remedy) from refused
-    if spend_mode is not None and spend_mode not in (*SPEND_MODES, "not_stated"):
-        raise ValidationFailedError(
-            f"spend_mode {spend_mode!r} is no spend mode",
-            remedy=f"name one of {', '.join(SPEND_MODES)}, or 'not_stated' for runs stored before a mode was recorded",
-        )
-    filters = {"status": resolved, "include_archived": include_archived, "label": label, "spend_mode": spend_mode}
+    filters = runs_list_filters(status=status, include_archived=include_archived, label=label, spend_mode=spend_mode)
     page = list_runs_page(
         host,
         scope_id,
         limit=check_page_limit(limit),
-        after=None if cursor is None else decode_list_cursor("runs_list", filters, cursor),
-        status=resolved,
+        after=runs_list_after(filters, cursor),
+        status=filters["status"],
         include_archived=include_archived,
-        label=label,
+        label=filters["label"],
         spend_mode=spend_mode,
     )
     return RunListing(
