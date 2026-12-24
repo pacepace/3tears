@@ -5,6 +5,24 @@ embed it in a host. **Answers:** what each screen of a report says and where its
 statistical method produced each number, how arms are named, and how far a judged score can be trusted (evidence
 tiers). Terms such as campaign, arm and analysis are defined in [Concepts](concepts.md).
 
+## In a hurry
+
+Read a comparison's page from the top and stop when you can decide:
+
+| You see | It means | So |
+|---|---|---|
+| `Advice: switch to v2` | On the question you asked, the evidence for v2 is good enough to act on. It reads the question alone. | Read the guardrails next, then switch if you could switch back. |
+| `Advice: keep v1` | v2 has not shown enough. It does not say v1 is better. | Keep v1, or add cases. |
+| a guardrail `breached` or `undecided` | v2 is worse there than you allow, or might be. No gain pays for it. | Do not ship on it. `undecided` needs more cases that could fail it. |
+| `luck 2%` | Two identical versions would differ this much 2% of the time. | Under 1% is clear, 1 to 10% is likely. |
+| `no clear difference` | Luck alone could do this. It never means the two are the same. | To show "no worse", ask with a [margin](ladder.md#rung-3b-good-enough-within-a-margin). |
+| `proof pending` | The stricter test has not decided yet. | Wait for it only where switching back is hard. |
+| `By stratum` | The same readings, split by kind of case. | Look at where a gain came from before you pay for it. |
+| `To settle` | How many cases would decide it, and their price. | Compare that with what the decision is worth. |
+| `Not tested` | What this run cannot speak to. | Say it when you pass the result on. |
+
+[Rung 3a](ladder.md#rung-3a-two-prompts-compared) reads one page through. The rest of this page is each part in full.
+
 ## The report: one page, result first
 
 Every campaign is read through one **page**, and every door into it returns the same one: the quick path's

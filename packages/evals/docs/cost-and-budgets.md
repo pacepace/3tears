@@ -1,9 +1,27 @@
 # Cost and budgets
 
-**For** anyone launching runs that call paid models or tools, or writing reports. **Answers:** who sets the
-prices, what a launch or a report will cost, what stops it spending, how long it takes, and how spend is counted. If you are writing a host, read
-[Adopting the engine](adopting-a-host.md) first; the terms used here (arm, run, launcher, cell) are
-defined in [Concepts](concepts.md).
+**For** anyone whose evals call paid models. **Answers:** what an eval of your own costs and how to keep it cheap; then,
+for an app with its own host, who sets the prices, what a launch or a report will cost, what stops it, and how spend is
+counted. If you are writing a host, read [Adopting the engine](adopting-a-host.md) first; the terms used here (arm, run,
+launcher, cell) are defined in [Concepts](concepts.md).
+
+## An eval of your own
+
+- **Know the size.** An eval makes cases × versions × `k` calls, and as many again for each criterion a judge reads. Run
+  five cases first, read `total spend`, and multiply.
+- **Pay once.** Give each `Model` a `recording=` and commit it. Every later run is free, in CI too, and after an edit
+  `THREETEARS_EVALS_RECORD=missing` pays only for the calls that are new
+  ([recording](../examples/README.md#recording)).
+- **Set a cap.** `Eval(..., max_cost_usd=5)` stops the eval before its next case once it has spent that much. The cases
+  already running finish, so it can land a little over. A stopped eval gives no verdict and exits 1; raise the cap and
+  run it again, and it does only what is missing. Several versions share the cap equally.
+- **Report spend from your own client.** Calls through `Model` are counted for you. A runner on another client returns
+  `Answer(value, model=..., served_model=..., cost_usd=...)`; without it the spend is not seen, the cap cannot stop it, and the page has no
+  price.
+- **Read the price beside the gain.** A comparison's page gives each version's cost per 1,000 replies next to its pass
+  rate ([rung 3b](ladder.md#rung-3b-good-enough-within-a-margin) turns down a saving on it).
+
+The rest of this page is the engine in full.
 
 ## The rules, in plain words
 
@@ -22,10 +40,9 @@ There, the engine does not spend money it has not priced first:
 - **Writing a campaign report** is held to a budget the host sets, in dollars or, for a model with no price, in
   tokens and turns. Every turn is admitted before it is sent.
 
-With enforcement off, runs record themselves as `uncapped` (below) and nothing is refused on price. **The quick
-path (`Eval`) runs with enforcement off:** its runner is your own function, whose spend the engine sees only
-afterwards and only if it is reported (an `Answer`, or the calls it makes through a `Model`), so no cap could
-price it first or stop it. Bound a quick run's spend inside your runner or your client.
+With enforcement off, runs record themselves as `uncapped` (below) and nothing is refused on price. An `Eval` runs that
+way unless you give it `max_cost_usd=`. Even then its runner is your own function, which cannot be priced before it is
+called, so its cap is read between cases ([below](#caps)).
 
 The sections below state each rule exactly.
 

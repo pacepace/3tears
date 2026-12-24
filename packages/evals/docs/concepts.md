@@ -47,16 +47,16 @@ too, so it is checked against people's labels before its scores are leaned on, a
 ### Comparison
 
 A runner given as a mapping, `{"v1": ..., "v2": ...}`: each runner is an arm, every arm runs over the same cases, and
-the first key is the **control** the others are tested against. Each reading gets a delta, an interval, and a
-**verdict**, naming both arms: separated (`v2 better than v1`, `v2 worse than v1`), undecided (`v2 ahead of v1,
-undecided`, or on the question's own reading `v2 ahead of v1, proof pending`, with the change, its interval and how
-strong the evidence is: weak, moderate or strong; which never means "no difference"), `equivalent` (shown inside a margin you declared), or `untested`. With a question asked, only the
-question's own reading, its first grader's, is decided; every other reading is shown and decides nothing. A guardrail is
-decided apart, `held`, `breached` or `undecided`, so a gain elsewhere cannot pay for it.
+the first key is the **control** the others are tested against. The first line is **advice**: switch, or keep what you
+run. Under it each reading gets a difference, an interval and a **verdict** that names both arms: `v2 better than v1`,
+`v2 worse than v1`, `equivalent` (shown inside a margin you declared), `untested`, or undecided (`v2 ahead of v1, proof
+pending`), which never means "no difference". Only the question's own reading, its first grader's, is decided; every
+other reading is shown and decides nothing. A guardrail is decided apart, `held`, `breached` or `undecided`, so a gain
+elsewhere cannot pay for it.
 
 ### Report
 
-What a run tells you. Printed, it is quiet: the verdict, each arm's readings, the top misses, and where the runs and
+What a run tells you. Printed, it is short: the advice and the verdict, each arm's readings, the top misses, and where the runs and
 the report are kept. Written, it is one page, result first ([Reading reports](reading-reports.md)). Never quieted:
 errors, exclusions and their causes, truncation, unpriced spend, the self-judging warning, and how the judge stands
 against people.
@@ -68,9 +68,10 @@ against people.
 | k | how many times each case is played, because model answers vary | [rung 1](ladder.md#rung-1-your-own-function) |
 | miss | a result the runner got wrong, with why; read them before the means | [rung 1](ladder.md#rung-1-your-own-function) |
 | stratum | a case's kind, so each reading is split by kind | [rung 1](ladder.md#rung-1-your-own-function) |
-| labels, κ, evidence tier | a person's ratings of judged answers, the judge's agreement with them, and how far its scores can be leaned on | [rung 2](ladder.md#rung-2-a-judge-checked-against-a-person) |
-| arm, control, verdict | one version; the version the others are tested against; what the evidence supports | [rung 3a](ladder.md#rung-3a-two-prompts-compared) |
-| margin, guardrail, gate | the difference too small to matter; a reading no arm may get worse on; the CI check over the verdicts | rungs [3b](ladder.md#rung-3b-a-margin-on-a-reading-the-question-does-not-decide), [3c](ladder.md#rung-3c-a-guardrail-decided-on-its-own) and [3d](ladder.md#rung-3d-the-gate-in-ci) |
+| labels, catch rate | a person's verdicts on the answers a judge graded; how many of the bad ones the judge caught | [rung 2](ladder.md#rung-2-a-judge-checked-against-a-person) |
+| arm, control | one version; the version the others are tested against, which is what you run today | [rung 3a](ladder.md#rung-3a-two-prompts-compared) |
+| advice, luck, proof | what to do now; how often two identical versions would differ this much; the evidence a verdict takes | [rung 3a](ladder.md#rung-3a-two-prompts-compared) |
+| margin, guardrail, gate | how much worse you would accept; a reading no arm may get worse on, whatever else it gains; the CI check over both | rungs [3b](ladder.md#rung-3b-good-enough-within-a-margin), [3c](ladder.md#rung-3c-a-guardrail-decided-on-its-own) and [3d](ladder.md#rung-3d-the-gate-in-ci) |
 | factor | one lever of a grid, its arms named as `k=v` pairs | [rung 3e](ladder.md#rung-3e-two-levers-at-once) |
 | world, goal check, did-nothing control | the state an agent acts on; a check of the state it left; the proof that a check can fail | [rung 4a](ladder.md#rung-4a-an-agent-graded-on-the-world-it-leaves) |
 | store, scope, host | where runs are kept; the name they are found by; the value that serves them | [serving](serving.md#keep-your-runs-and-read-them-back) |

@@ -9,8 +9,9 @@ code wherever code can decide; a judge is for judgment ([principles](design.md#p
 
 ## At rung 2: a judge you can check
 
-[Rung 2](ladder.md#rung-2-a-judge-checked-against-a-person) (`examples/2-replies/replies.py`) is the whole quick
-path: `Judge(model, rubric, *, examples=(), labels=None, case_material=None, guard=None)`, listed among the graders.
+[Rung 2](ladder.md#rung-2-a-judge-checked-against-a-person) (`examples/2-replies/replies.py`) shows the whole quick
+path in use, and the three steps to check a judge of your own. This is each part of it in full:
+`Judge(model, rubric, *, examples=(), labels=None, case_material=None, guard=None)`, listed among the graders.
 
 - **`model`** is the judge's model: an id (`"google/gemini-2.5-flash-lite"`, through OpenRouter), a `Model` (to
   share its `recording=`), or any completion client that names its model. Use another family than the runner's. Every surface that lists judges says so when a judge's model also
