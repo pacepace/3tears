@@ -22,8 +22,12 @@ report, an earlier build can no longer list campaigns or read reports there, so 
   trial. The pass rate, contrasts, advice, floors, A/A checks and rerun sizes all count the same trials. Set on results
   already stored, it re-reads them with no rerun, and the page says the pass was chosen after the results. The report
   names the checks and gives each arm's count with every check held.
-  A trial none of those checks was read on is counted apart, by arm, and never as passed; a check read on one arm and
-  never on another is a caveat.
+  The page counts, by arm, the trials that lack a check their case has.
+- **"Better" and "worse" hold whatever went unread.** A trial that failed a check of its pass has failed. One that failed
+  none and lacks one (a check never recorded, or judging that could not tell or was stopped by the cost cap) is unknown. A
+  claim that one arm passes more often stands only if it holds with those trials all passed and all failed; otherwise the
+  page reads undecided and says how many there were. In simulation two equal arms, one with 30% of its judging lost, read
+  "likely better" up to 40% of the time before, and no more often than with none lost now.
 - **A campaign can declare its arms and margins before any run** (`coordinates` on an arm). Each run joins the arm at its
   levels, a planned comparison no longer reads as set late (#1517), and a declared arm that never ran is named.
 - **A written report opens on the decision**: what to do, how sure, what switching costs, what would change it. One table

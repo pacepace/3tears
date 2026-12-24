@@ -147,8 +147,8 @@ COMMON_DEPTH_ONE = (
 COMMON_DEPTH = "On {where}, pass^k is compared at depth {k}, the fewest runs any arm gave a shared case, over all runs."
 
 #: The cases some arm has no scored trial of, which the comparison leaves out: one, or a count.
-LEFT_OUT_ONE = "1 case that some arm has no scored trial of is left out."
-LEFT_OUT = "{count} cases that some arm has no scored trial of are left out."
+LEFT_OUT_ONE = "Left out: 1 case that some arm has no scored trial of."
+LEFT_OUT = "Left out: {count} cases that some arm has no scored trial of."
 
 #: pass^k at the planned depth is unmeasured for the arms that ran no case that deep.
 UNMEASURED = "On {where}, pass^{k} is unmeasured for {arms}, which ran no case {times}."
