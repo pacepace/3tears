@@ -28,7 +28,7 @@ from threetears.evals.analysis.report.campaign.provenance import COST_ROUTING_CA
 from threetears.evals.analysis import AnalysisContextBundle, campaign_report_html
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.report.serialize_md import report_markdown
-from threetears.evals.kernel import strict_response_format
+from threetears.evals.kernel import RECORD_ENV, strict_response_format
 from threetears.evals.quick.files import main
 from threetears.evals.quick.continuation import UNKEPT_SENTENCE
 from threetears.evals.schema import ClientRequestSettings
@@ -343,7 +343,7 @@ def test_3d_a_run_that_did_not_finish_fails_the_step_though_its_gate_read_nothin
 
     out = capsys.readouterr().out
     assert exited.value.code == 1
-    assert out.startswith("compare: v2 failed, so there is no verdict: ") and "THREETEARS_EVALS_RECORD=missing" in out
+    assert out.startswith("compare: v2 failed, so there is no verdict: ") and f"{RECORD_ENV}=missing" in out
     assert "gate undecided: none of 6 verdict(s) is one it fails on" in out
 
 
