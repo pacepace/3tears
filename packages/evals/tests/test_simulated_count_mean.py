@@ -109,14 +109,19 @@ def _sharing_a_rate(mean: float, *, at_zero: float = 0.0) -> DrawCase:
     return draw
 
 
+def _poisson_cases(mean: float) -> DrawCase:
+    return _independent(lambda rng: _poisson(rng, mean))
+
+
+def _negative_binomial_cases(mean: float, size: float) -> DrawCase:
+    return _independent(lambda rng: _negative_binomial(rng, mean, size))
+
+
 #: name -> (one case's draw, the true mean, repeats per case).
 SHAPES: dict[str, tuple[DrawCase, float, int]] = {
+    **{f"poisson-{mean}": (_poisson_cases(mean), mean, 1) for mean in (0.1, 0.3, 1.0, 3.0, 10.0)},
     **{
-        f"poisson-{mean}": (_independent(lambda rng, m=mean: _poisson(rng, m)), mean, 1)
-        for mean in (0.1, 0.3, 1.0, 3.0, 10.0)
-    },
-    **{
-        f"negative-binomial-{mean}-size-2": (_independent(lambda rng, m=mean: _negative_binomial(rng, m, 2.0)), mean, 1)
+        f"negative-binomial-{mean}-size-2": (_negative_binomial_cases(mean, 2.0), mean, 1)
         for mean in (0.3, 1.0, 3.0, 10.0)
     },
     "seven-in-ten-zero": (_independent(lambda rng: 0 if rng.random() < 0.7 else _poisson(rng, 3.0)), 0.9, 1),
@@ -126,11 +131,7 @@ SHAPES: dict[str, tuple[DrawCase, float, int]] = {
     "repeated-3-six-in-ten-zero": (_sharing_a_rate(1.25, at_zero=0.6), 0.5, 3),
     # Not held to the level: variance far above the mean. See TestHeavierSpread.
     **{
-        f"negative-binomial-{mean}-size-0.5": (
-            _independent(lambda rng, m=mean: _negative_binomial(rng, m, 0.5)),
-            mean,
-            1,
-        )
+        f"negative-binomial-{mean}-size-0.5": (_negative_binomial_cases(mean, 0.5), mean, 1)
         for mean in (1.0, 3.0, 10.0)
     },
     "turns-size-1": (_independent(lambda rng: 1 + _negative_binomial(rng, 4.0, 1.0)), 5.0, 1),
