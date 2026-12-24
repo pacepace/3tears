@@ -5,8 +5,7 @@ above them defined, and each page says so at its top. A reader runs them in ``py
 ``async def main()``, which puts every block on a running event loop. That is where a synchronous store call is
 refused (``StoreCalledOnEventLoop``), so a block that makes one bare raises for the reader exactly as it raises
 here. The ladder runs nothing of its own: each of its blocks is a verbatim excerpt of an example, which the rung's
-own test runs, so the page is held to the files it quotes. What the ladder and the examples' README show a rung
-printing is held to a replay: each rung's file is run through the door from a copy with no key, and every line of
+own test runs, so the page is held to the files it quotes. What the ladder shows a rung printing is held to a replay: each rung's file is run through the door from a copy with no key, and every line of
 each ``text`` block under its heading is found in what it printed or in the ``report.md`` it wrote, ``...`` standing
 for what the page leaves out. ``reading-reports.md``'s aspect first screen is held to the page the invoices
 guardrail (``guardrail.py``) lays out alone (``Result.report``), line for line, but for the render's date, and its
@@ -114,18 +113,17 @@ REPLAYED = {
 }
 
 
-#: The pages that show a rung's output, and the heading each puts a rung under.
-SHOWN_ON = {DOCS / "ladder.md": "\n## ", EXAMPLES / "README.md": "\n### "}
-
-
 def shown_lines(rung: str) -> list[str]:
-    """Every line of every ``text`` block under a heading for ``rung`` on :data:`SHOWN_ON`, each ``...`` line left out."""
-    lines: list[str] = []
-    for page, heading in SHOWN_ON.items():
-        sections = page.read_text(encoding="utf-8").split(heading)
-        for section in (section for section in sections if section.startswith(f"{rung}:")):
-            lines += [line for block in _TEXT.findall(section) for line in block.splitlines() if line.strip() != "..."]
-    return lines
+    """Every line of every ``text`` block under the ladder's heading for ``rung``, each ``...`` line left out."""
+    sections = (DOCS / "ladder.md").read_text(encoding="utf-8").split("\n## ")
+    return [
+        line
+        for section in sections
+        if section.startswith(f"{rung}:")
+        for block in _TEXT.findall(section)
+        for line in block.splitlines()
+        if line.strip() != "..."
+    ]
 
 
 def _shown_in(line: str, printed: list[str]) -> bool:
@@ -241,7 +239,7 @@ async def test_evaluating_agents_runs_top_to_bottom(capsys: pytest.CaptureFixtur
 
 
 async def test_measuring_soundly_runs_after_the_world_it_names(capsys: pytest.CaptureFixture[str]) -> None:
-    """The page's three blocks after the one block of another page it names (``ROOM``), printing what it shows."""
+    """The page's blocks after the one block of another page it names (``ROOM``), printing what it shows."""
     namespace: dict[str, Any] = {}
     await run_in_order(page_blocks("evaluating-agents.md")[:1], namespace, page="evaluating-agents.md")
     assert "ROOM" in namespace, "the first block of evaluating-agents.md no longer declares ROOM"
@@ -250,6 +248,7 @@ async def test_measuring_soundly_runs_after_the_world_it_names(capsys: pytest.Ca
     # What the page's comments say the blocks print: the design's shape, each frontier point, the cost decision.
     shown = [
         "one_factor_at_a_time [{'candidate': 'v2'}]",
+        """[("today's wording", 'control'), ('reworded', 'candidate')]""",
         "0.002 1.0 0.82 cleared",
         "0.0005 0.9 0.67 undecided",
         "only_cleared",

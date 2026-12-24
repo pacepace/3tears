@@ -6,7 +6,7 @@ means for the readings, and its detail in one place. On a campaign's page the de
 provenance, and no aspect's fold repeats it; on an aspect's own page it is the aspect's methods. It is never recited
 per aspect or per finding, and it never lowers a reading or a recommendation: a criterion set after its readings
 were visible is disclosed, never a demotion, since its readings read as any others. When the runs ran is never said.
-Six disclosures are report-wide:
+These disclosures are report-wide:
 
 - **criteria set late**: a criterion (an aspect, the control, a margin, a bar, a guardrail's margin or a floor) set
   after the readings it judges were visible, or whose time is not recorded;
@@ -16,11 +16,13 @@ Six disclosures are report-wide:
 - **a judge not yet calibrated** against people's labels, whose scores are then directional
   (``AnalysisContextBundle.judge_evidence_tiers``): a state with its next step, never a failure; and a claims judge
   whose verdicts no person has checked, whose claim readings are then directional (each claim reading's arms'
-  ``evidence_tier``).
+  ``evidence_tier``);
+- **a declared pass not read alike on every arm**: a check it is made of was read on a smaller share of one arm's
+  trials than of another's.
 
 Each of these has its line on the first screen (:func:`caveat_blocks`) and its detail one step down
 (:func:`provenance_blocks`, :func:`aspect_provenance_blocks`, :func:`setup_disclosure`, :func:`calibration_blocks`).
-A sixth disclosure has its detail only: **cost as routed**, that every cost figure is what the runs' provider
+One more has its detail only: **cost as routed**, that every cost figure is what the runs' provider
 routing charged, not the model's alone, is one row of Design & provenance on a campaign's page and one methods line
 on an aspect's, never a first-screen line (owner reading, 2026-11-06: to a business reader the cost is what it costs).
 What an aspect's fold on a campaign's page leaves out because the campaign states it (:func:`for_the_campaign`) is
@@ -36,6 +38,7 @@ from typing import Final, Literal
 from threetears.evals.analysis.arms import arm_names, short_digest
 from threetears.evals.analysis.contention import reader_latency_sentence
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, CriterionKind, LateCriterion
+from threetears.evals.analysis.bundle.trials import arms_short_of_a_check
 from threetears.evals.analysis.report.campaign.aa_words import (
     aa_checks_of,
     aa_opens,
@@ -48,6 +51,8 @@ from threetears.evals.analysis.report.campaign.names import AspectNames
 from threetears.evals.analysis.report.campaign.warnings import listed, where
 from threetears.evals.analysis.floors import floor_statement
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.keys.luck import comparison_change
+from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
     DisclosureSource,
@@ -81,7 +86,7 @@ __all__ = [
 _EXPLORATORY = "Exploratory comparison."
 
 #: A report-wide disclosure's kind, each with a line on the first screen.
-_Kind = Literal["late", "untimed", "latency", "settings", "judge", "aa"]
+_Kind = Literal["late", "untimed", "latency", "settings", "judge", "aa", "pass"]
 
 #: The id each report-wide caveat line carries, by its kind: the mark a fold leaves it out by.
 _CAVEAT_ANCHORS: dict[_Kind, str] = {
@@ -91,6 +96,7 @@ _CAVEAT_ANCHORS: dict[_Kind, str] = {
     "settings": "caveat-settings",
     "judge": "caveat-judge",
     "aa": "caveat-aa",
+    "pass": "caveat-pass",
 }
 
 #: What each report-wide caveat line speaks for, by its kind. A judge's is said as how its scores were measured;
@@ -102,6 +108,7 @@ _CAVEAT_SOURCES: dict[_Kind, DisclosureSource] = {
     "settings": "measurement",
     "judge": "measurement",
     "aa": "apparatus",
+    "pass": "measurement",
 }
 
 #: A disclosure whose detail is stated in full one step down: on an aspect's own page in its methods (the judge's in
@@ -138,6 +145,29 @@ _SETUP_NAMES: tuple[tuple[_SetupKind, str], ...] = (
 
 #: The tables stating the report-wide disclosures' detail, on a campaign's page and an aspect's own.
 _PROVENANCE_TABLES = frozenset({"criteria_set", "test_setup"})
+
+
+#: The mark of the line that explains luck, which a campaign's page or the written report it sits in says once.
+LUCK_ANCHOR = "how-to-read-luck"
+
+
+def luck_blocks(bundles: Sequence[AnalysisContextBundle], *, section: Literal["header", "answer"]) -> list[ReportBlock]:
+    """The one line that explains the luck figure and its bands, near the top of the page; nothing where no comparison
+    the page lays out holds one (one under the case floor states no change).
+
+    :param bundles: The evidence the page reads.
+    :param section: Where the page's lead is, which the line follows.
+    :return: The line, or nothing.
+    """
+    held = any(
+        PageForms.small_n(comparison) is None and comparison_change(bundle, comparison) is not None
+        for bundle in bundles
+        for family in bundle.multiple_comparisons.stated_families()
+        for comparison in family.comparisons
+    )
+    if not held:
+        return []
+    return [DisclosureBlock(section=section, source="comparisons", text=HOW_TO_READ_LUCK, anchor=LUCK_ANCHOR)]
 
 
 def question_blocks(campaign: EvalCampaign, *, compares: bool) -> list[ReportBlock]:
@@ -190,6 +220,13 @@ def _lines(bundles: Sequence[AnalysisContextBundle], names: AspectNames | None =
         lines.append(("judge", _JUDGE_LINE.format(where=where(directional, total))))
     if opened := [bundle for bundle in bundles if aa_opens(bundle)]:
         lines.append(("aa", _aa_line(opened, [named(bundle.aspect) for bundle in opened], total)))
+    short = [
+        named(bundle.aspect)
+        for bundle in bundles
+        if arms_short_of_a_check({board.variant_key: board for board in bundle.scoreboard})
+    ]
+    if short:
+        lines.append(("pass", _PASS_LINE.format(where=where(short, total))))
     return lines
 
 
@@ -228,6 +265,7 @@ _LATE_NOUNS: dict[CriterionKind, str] = {
     "margin": "margin",
     "bar": "bar",
     "primary_reading": "primary reading",
+    "pass_rule": "rule for what counts as a pass",
     "guardrail": "guardrail margin",
     "floor": "floor",
 }
@@ -271,6 +309,13 @@ _SETTINGS_LINE = (
 #: The line for a judge not yet calibrated against people's labels: what that makes its scores, and what changes it.
 #: Its detail, which judge and how many outputs to rate, is one step down (:func:`calibration_blocks`).
 _JUDGE_LINE = "Judged scores on {where} are directional until people's labels calibrate the judge."
+
+
+#: The line for a declared pass an arm was not read on in full: which check and which arm, the aspect's pass rule says.
+_PASS_LINE = (
+    "The pass rates on {where} leave out different shares of trials: a check a pass is made of was read less often on "
+    "some arm, and a trial missing it has no pass or fail."
+)
 
 
 def timing_caveats(bundles: Sequence[AnalysisContextBundle], names: AspectNames | None = None) -> list[str]:
@@ -406,31 +451,37 @@ def _directional_sentences(bundle: AnalysisContextBundle, arm: Callable[[str], s
 
 
 def _rubric_sentences(bundle: AnalysisContextBundle) -> list[str]:
-    """Each rubric judge not yet calibrated against people's labels, by judge and state."""
-    by_judge: dict[tuple[str, bool, int], list[str]] = {}
+    """Each rubric judge not yet calibrated against people's labels, by judge and state.
+
+    The page is built from what is stored with the runs, so where it holds no label it says that, never that nobody
+    checked the judge: a quick eval's labels file (``Judge(labels=)``) is read in its call and not stored (#1254).
+    """
+    by_judge: dict[tuple[str, str, str], list[str]] = {}
     for tier in bundle.judge_evidence_tiers:
         criterion = tier.calibration
         if tier.tier == "calibrated" or criterion.state in ("met", "not_met"):
             continue
-        key = (
-            tier.judge_model or "an unnamed judge",
-            criterion.n == 0,
-            criterion.results_needed or criterion.min_results,
-        )
-        dims = by_judge.setdefault(key, [])
+        more = f"Rate about {criterion.results_needed or criterion.min_results} of its outputs to calibrate it."
+        if criterion.n == 0:
+            state = "is uncalibrated"
+            why = "no human labels are stored with its runs"
+            more = f"Labels read from a file are not stored. {more}"
+        else:
+            state = "is not yet calibrated"
+            agreed = "" if criterion.agreed is None else f" (the judge agreed on {criterion.agreed} of {criterion.n})"
+            why = f"too few human labels so far{agreed}"
+            if criterion.one_verdict:
+                why = f"people or the judge gave every answer the same score{agreed}"
+                more = "Rate outputs that should score differently to calibrate it."
+        dims = by_judge.setdefault((f"Judge {tier.judge_model or 'an unnamed judge'} {state}", why, more), [])
         # A unit dimension's says so: the same dimension asked of whole outputs is calibrated apart.
         dim = judged_name(tier.rubric_dim) + (" (each unit)" if tier.per_unit else "")
         if dim not in dims:
             dims.append(dim)
-    said = []
-    for (judge, none_yet, more), dims in by_judge.items():
-        state = "is uncalibrated" if none_yet else "is not yet calibrated"
-        why = "no human labels yet" if none_yet else "too few human labels so far"
-        said.append(
-            f"Judge {judge} {state} on {', '.join(dims)}: {why}, so its scores are directional. "
-            f"Rate about {more} of its outputs to calibrate it."
-        )
-    return said
+    return [
+        f"{judge} on {', '.join(dims)}: {why}, so its scores are directional. {more}"
+        for (judge, why, more), dims in by_judge.items()
+    ]
 
 
 #: What a claim read's check against people names each question it asked by.
@@ -745,7 +796,9 @@ def for_the_campaign(report: Report, *, alone: bool = False) -> Report:
     :param alone: Whether the fold is laid out without the campaign's own blocks.
     :return: The page without them.
     """
-    marks = {*_CAVEAT_ANCHORS.values(), *_SETUP_ANCHORS.values()} - ({_SETUP_ANCHORS["judge"]} if alone else set())
+    marks = {LUCK_ANCHOR, *_CAVEAT_ANCHORS.values(), *_SETUP_ANCHORS.values()} - (
+        {_SETUP_ANCHORS["judge"]} if alone else set()
+    )
     kept = [
         block
         for block in report.blocks
@@ -780,6 +833,8 @@ def _criterion_words(bundle: AnalysisContextBundle, late: LateCriterion, forms: 
 def _criterion_noun(kind: CriterionKind, what: str) -> str:
     """A criterion as its row names it: ``aspect``, ``control``, ``margin``, ``bar on cost``, ``primary reading
     accuracy``, ``guardrail margin on tone``, ``floor that no pass rate drops by more than 10 points``."""
+    if kind == "pass_rule":
+        return "what counts as a pass"
     if kind in ("aspect", "control", "margin") or not what:
         return kind
     return {

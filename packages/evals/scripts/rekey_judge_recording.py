@@ -129,6 +129,12 @@ def _asked_calls(example: Path) -> list[_Asked]:
     return captured
 
 
+def _lines(text: str) -> list[str]:
+    """A recording's lines: split at a newline and nowhere else, since a result's text is written raw and may hold the
+    other characters ``str.splitlines`` splits at (U+2028, U+2029, U+0085)."""
+    return text.removesuffix("\n").split("\n")
+
+
 async def _key(
     call: _Asked,
     scratch: Path,
@@ -146,7 +152,7 @@ async def _key(
                 await recorder.generate(system=call.system, user=call.user, response_format=call.response_format)
         else:
             await recorder.generate(system=call.system, user=call.user, response_format=call.response_format)
-    (line,) = path.read_text(encoding="utf-8").splitlines()
+    (line,) = _lines(path.read_text(encoding="utf-8"))
     key: str = json.loads(line)["key"]
     return key
 
@@ -186,7 +192,7 @@ async def _rekeyed(lines: list[dict[str, Any]], asked: list[_Asked]) -> dict[str
 def _rewrite(text: str, mapping: Mapping[str, tuple[str, dict[str, Any]]]) -> tuple[str, list[dict[str, Any]]]:
     """The recording re-keyed, and its lines as read; every member but ``key``, ``recorder_version`` and the added
     ``inputs`` and ``prompt_key`` (the line's old key) written back as read."""
-    raw = text.splitlines()
+    raw = _lines(text)
     read = [json.loads(line) for line in raw]
     out: list[str] = []
     for original, line in zip(raw, read, strict=True):
@@ -206,11 +212,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     path = EXAMPLE / RECORDING
     text = path.read_text(encoding="utf-8")
-    lines = [json.loads(line) for line in text.splitlines()]
+    lines = [json.loads(line) for line in _lines(text)]
     asked = _asked_calls(EXAMPLE)
     mapping = asyncio.run(_rekeyed(lines, asked))
     rewritten, _ = _rewrite(text, mapping)
-    after = [json.loads(line) for line in rewritten.splitlines()]
+    after = [json.loads(line) for line in _lines(rewritten)]
     unchanged = all(
         {k: v for k, v in a.items() if k not in ("key", "recorder_version")}
         == {k: v for k, v in b.items() if k not in ("key", "recorder_version", "inputs", "prompt_key")}

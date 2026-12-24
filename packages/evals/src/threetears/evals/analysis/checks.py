@@ -82,6 +82,13 @@ class Check(_Shape):
     delta: float | None = Field(default=None, description="The difference between identical arms.")
     interval: tuple[float, float] | None = Field(default=None, description="The interval on that difference.")
     p_adjusted: float | None = Field(default=None, description="Its adjusted p.")
+    # Left out of the document when unset, so a check read before the field existed is stored and digests as it did.
+    luck: float | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How often luck alone would give a difference between identical arms at least this big, 0 to 1. None "
+        "where the check held no per-case values, or did not pair them.",
+    )
     reading: str | None = Field(default=None, description="The reading a check of the rig covers.")
     covers_arms: list[str] = Field(default_factory=list, description="The arms a check of the rig covers.")
 

@@ -247,9 +247,20 @@ class MeasureCollection(EvalDocumentModel):
             "that absent_scopes cannot: a subsystem with undescribed telemetry still measures "
             "nothing, while one described phase timing keeps its scope off the absent list. An "
             "entry is a measure name, optionally followed by a parenthesised reason where one "
-            "applies to every withholding result — read for a human, not parsed."
+            "applies to every withholding result — read for a human; only its name is ever taken off it "
+            "(`observed_name`)."
         ),
     )
+
+
+def observed_name(observation: str) -> str:
+    """The measure an unreported observation is of (:attr:`MeasureCollection.unreported_observations`): its key, with no
+    reason. A key holds no space before a parenthesis, so the first `` (`` opens the reason.
+
+    :param observation: The entry.
+    :return: The measure's key.
+    """
+    return observation.partition(" (")[0]
 
 
 #: What a bar's verdict on one cell came to — see :attr:`BarVerdict.decision`.
@@ -324,11 +335,42 @@ class BarVerdict(EvalDocumentModel):
             "it — left out of the value, and not a fault. Zero for every other bar."
         ),
     )
+    n_unread: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description=(
+            "The cell's trials the bar's measure applies to and that were not read on it: a check nothing recorded, a "
+            "dimension its judge could not tell on or was never asked, or a trial its candidate failed first. `value` "
+            "leaves them out; the interval, and so the verdict, holds with every one of them at either end of the "
+            "scale. 0 where all were read, and where the measure declares no range (`n_unread_left_out`)."
+        ),
+    )
+    n_unread_left_out: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description=(
+            "The same trials where the measure declares no range: nothing bounds what they would have read, so `value`, "
+            "the interval and the verdict are read without them, and a page says how many. 0 everywhere else."
+        ),
+    )
+    n_failed_left_out: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description=(
+            "Of those left out, the trials the candidate failed, where they keep the bar from being cleared: the "
+            "interval over the trials read lies on its good side, and nothing bounds what these would have read, so the "
+            "verdict is undecided. Declare a range on the measure to have them counted. 0 everywhere else."
+        ),
+    )
     ci_low: float | None = Field(
         default=None,
         description=(
             "Low bound of the interval on `value` the verdict was decided on — the cell's own interval on the "
-            "measure, as its summary states it. None below two observations."
+            "measure, as its summary states it; where `n_unread` is set, the lowest of that and the same with every "
+            "unread trial counted at each end. None below two observations."
         ),
     )
     ci_high: float | None = Field(
@@ -348,8 +390,8 @@ class BarVerdict(EvalDocumentModel):
             "True — cleared: the whole interval lies on the good side of the threshold less the margin, so the "
             "cell is shown no worse than the bar by more than the margin. False — missed: the whole interval lies "
             "on the bad side, so it is shown to fall short by more than the margin. None — no decision: the "
-            "interval straddles the line (undecided), the cell has a value but no interval (fewer than two "
-            "observations), or no observation. `decision` says which; none of the three is a pass or a failure. "
+            "interval straddles the line, or `n_failed_left_out` trials keep the bar from being cleared (undecided), the "
+            "cell has a value but no interval (fewer than two observations), or no observation. `decision` says which; none of the three is a pass or a failure. "
             "A verdict is decided on its interval, so `cleared` is set only beside both ends of it."
         ),
     )
@@ -368,7 +410,8 @@ class BarVerdict(EvalDocumentModel):
     @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
         description=(
             "The verdict as one word: `cleared`, `missed`, `undecided` (the interval straddles the threshold "
-            "less the margin — neither a pass nor a failure), `no_interval` (a value from fewer than two "
+            "less the margin, or `n_failed_left_out` trials keep it from being cleared — neither a pass nor a "
+            "failure), `no_interval` (a value from fewer than two "
             "observations, which is not read) or `no_data` (no observation). Derived from `cleared`, `value` and "
             "the interval, so it cannot disagree with them."
         )
@@ -455,4 +498,5 @@ __all__ = [
     "BarVerdict",
     "MeasureCollection",
     "MeasureSummary",
+    "observed_name",
 ]

@@ -974,7 +974,7 @@ def check_header_links(markup: str, names: Sequence[str]) -> str:
     """``markup`` with each header cell (a column's, or a row's: a turned table's figure) that names one of the goal
     checks ``names`` linked to that check's entry: a header is where a reader first meets a check's name, as a term of
     art's header links its term. A header naming a check reads its name, then its unit in brackets or the aspects it
-    reads after a comma. A hyphenated word in it is held whole by a span (``span.id``), which the name is matched
+    reads after a comma; a row of the appendix ends on the mark of which way is better. A hyphenated word in it is held whole by a span (``span.id``), which the name is matched
     through and the link keeps. Then every header link to a glossary entry an earlier header already linked is marked
     ``seen`` (:func:`_seen_header_links`), so a term's dotted underline marks its first header alone.
 
@@ -982,7 +982,9 @@ def check_header_links(markup: str, names: Sequence[str]) -> str:
     :param names: The checks' names the page defines.
     :return: The markup, each such header linked.
     """
-    named = [(name, re.compile(rf"{re.escape(escape(name))}(?:,[^<(]*)?(?: \([^<]*\))?", re.S)) for name in names]
+    named = [
+        (name, re.compile(rf"{re.escape(escape(name))}(?:,[^<(]*)?(?: \([^<]*\))?(?:\s[↑↓])?", re.S)) for name in names
+    ]
 
     def linked(found: re.Match[str]) -> str:
         said = _HELD.sub(r"\1", found[2])
@@ -1077,9 +1079,8 @@ _CHIP_TOKEN = "--ink-2"
 def _arm_chip(tag: str, color: str | None, markup: str) -> str:
     """An arm as the kit's chip: its letter tag on its identity colour, then ``markup``, its name, already escaped.
 
-    The tag's letter is the kit's on-fill colour or its surface, whichever reads better on the tag's colour in either
-    theme: on-fill on an arm's colour, the surface on the control's ink-gray, which is light in the dark theme
-    (``kit.js``'s ``kOnTag``).
+    The tag's letter is the kit's on-fill colour or its surface, whichever reads better on the tag's colour in the theme
+    where it reads worse (``kit.js``'s ``kOnTag`` chooses for the theme it draws in).
     """
     token = color or _CHIP_TOKEN
     on_tag = ink_on(f"var({token})", ("--on-fill", "--surface"))

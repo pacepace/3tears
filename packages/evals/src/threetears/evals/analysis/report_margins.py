@@ -45,13 +45,15 @@ from returning, and nothing it clears changes the call.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
 from threetears.evals.analysis.cell_mean import NoCellMean, cell_mean_interval
 from threetears.evals.analysis.report_input import (
+    SHARE_UNIT,
     Aspect,
+    Cell,
     Criterion,
     Judged,
     Measure,
@@ -59,7 +61,10 @@ from threetears.evals.analysis.report_input import (
     ReportInput,
     ScoreboardRow,
     Stat,
+    Stratum,
+    Task,
 )
+from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE, goal_check_of
 
 __all__ = [
     "CriterionFigure",
@@ -74,12 +79,18 @@ __all__ = [
     "criterion_passes",
     "criterion_places",
     "criterion_place",
+    "higher_is_better",
     "criterion_unknowns",
     "flip_margin",
+    "held_means",
+    "held_stats",
     "lead_aspect",
     "margins",
+    "measures_named",
     "on_aspect",
+    "rate_scale",
     "surviving_arms",
+    "trial_share_scale",
     "undecided_arms",
     "weakest_margin",
 ]
@@ -251,6 +262,41 @@ def lead_aspect(report_input: ReportInput) -> str | None:
     return asked[0] if asked else next((aspect.id for aspect in report_input.aspects), None)
 
 
+def higher_is_better(report_input: ReportInput, key: str, *, kind: str | None = None) -> bool | None:
+    """Which way a measure or judged dimension is better, the one answer every surface reads: the pass rate (a contrast
+    of kind ``trial``) up; a measure as it declares; a judged dimension as its reading states (false claims down), a
+    rubric's score up; else the one direction the criteria on it give; None where nothing says.
+
+    :param report_input: The report input.
+    :param key: The measure or judged dimension, by key.
+    :param kind: A contrast's kind, where the key is a contrast's; None otherwise.
+    :return: True where higher is better, False where lower is, None where the input does not say.
+    """
+    if kind == "trial":
+        return True
+    measure, judged = report_input.measures.get(key), report_input.judged.get(key)
+    if measure is not None and kind != "judged" and measure.higher_is_better is not None:
+        return measure.higher_is_better
+    if judged is not None and (measure is None or kind == "judged"):
+        if judged.higher_is_better is not None:
+            return judged.higher_is_better
+        if judged.instrument is None:
+            return True
+    directions = {criterion.direction for criterion in report_input.criteria if criterion.measure == key}
+    return directions.pop() == "higher_is_better" if len(directions) == 1 else None
+
+
+def measures_named(report_input: ReportInput, name: str) -> list[str]:
+    """The measures a declared name reads, by key: the one of that key, or the one a goal check is reported under, which a
+    bar and a floor name by the check's own text. The one join of a declared name to the input's measure table.
+
+    :param report_input: The report input.
+    :param name: The name, as the campaign declares it.
+    :return: Every measure it could be; empty where the input holds none.
+    """
+    return [key for key in report_input.measures if key == name or goal_check_of(key) == name]
+
+
 def aspect_of(report_input: ReportInput, aspect_id: str) -> Aspect:
     """One of the input's aspects, by id.
 
@@ -342,6 +388,82 @@ def _stat_at(
         if arm in per_arm:
             return per_arm[arm]
     return None
+
+
+def held_means(report_input: ReportInput, key: str) -> list[float]:
+    """Every mean the input holds for a measure or judged dimension: overall, per aspect, per task, stratum and cell.
+    A money ruler (:func:`~threetears.evals.analysis.report.keys.reads.money_set`), a rate's scale and a rubric's
+    bounds all read this set.
+
+    :param report_input: The report input.
+    :param key: The measure or judged dimension.
+    :return: The means, as stored.
+    """
+    return [float(stat.mean) for stat in held_stats(report_input, key) if stat.mean is not None]
+
+
+def held_stats(report_input: ReportInput, key: str) -> list[Stat]:
+    """Every row of figures the input holds for a measure or judged dimension: overall, per aspect, per task, stratum
+    and cell. The one walk of them (:func:`held_means` reads their means).
+
+    :param report_input: The report input.
+    :param key: The measure or judged dimension.
+    :return: The rows, as stored.
+    """
+    stats: list[Stat] = []
+    for table in (report_input.measures, report_input.judged):
+        if key in table:
+            stats.extend(table[key].per_arm.values())
+            stats.extend(stat for arms in table[key].by_aspect.values() for stat in arms.values())
+    slices: list[Task | Stratum | Cell] = [*report_input.tasks, *report_input.strata, *report_input.cells.values()]
+    for held in slices:
+        stats.extend(figures[key] for figures in held.per_arm.values() if key in figures)
+    return stats
+
+
+def rate_scale(values: Iterable[float | None]) -> Literal["share", "percent"]:
+    """A rate's scale read from its figures: shares when every one lies in 0 to 1, percents otherwise.
+
+    The input copies each rate as the pipeline gave it, and a judged pass rate carries no unit, so its scale is read
+    from the values themselves.
+
+    :param values: The rate's figures; one absent (None) says nothing.
+    :return: The scale.
+    """
+    present = [value for value in values if value is not None]
+    return "share" if all(0 <= value <= 1 for value in present) else "percent"
+
+
+#: The measures graded by class label whose figure is a share of counted trials: the ones the report input's build grades
+#: ``class_label`` (``report_input_build``'s grade rule). A figure graded so by another name may be a derived mean of
+#: shares (a balanced accuracy: the mean of each class's recall), which no binomial spread describes.
+_TRIAL_SHARE_LABELS = frozenset({MATCH_MEASURE, ACCURACY_MEASURE})
+
+
+def trial_share_scale(report_input: ReportInput, key: str) -> Literal["share", "percent"] | None:
+    """The scale a figure that is a share of counted trials is on: a measure graded pass/fail (each observation a pass
+    or a fail, the figure the share that passed), one graded by class label that the build's grade rule names a share
+    of trials (:data:`_TRIAL_SHARE_LABELS`), a pass/fail judged dimension. Its spread is a binomial's and its interval
+    Wilson's, so whoever reads either asks here.
+
+    :param report_input: The report input.
+    :param key: The measure or judged dimension.
+    :return: The scale; None for any other figure, a derived mean of shares graded by class label under another name
+        among them.
+    """
+    measure, judged = report_input.measures.get(key), report_input.judged.get(key)
+    trial_share = measure is not None and (
+        measure.grade == "pass_fail" or (measure.grade == "class_label" and key in _TRIAL_SHARE_LABELS)
+    )
+    if not trial_share and (judged is None or judged.scale != "pass_fail"):
+        return None
+    if measure is None:
+        return rate_scale(held_means(report_input, key))
+    if measure.unit == "pct":
+        return "percent"
+    # A measure that states no unit is on 0 to 1 where it is graded right or wrong.
+    unitless = not measure.unit and measure.grade in ("pass_fail", "class_label")
+    return "share" if unitless or measure.unit == SHARE_UNIT else None
 
 
 def criterion_figures(report_input: ReportInput, criterion: Criterion, arm: str) -> list[CriterionFigure]:

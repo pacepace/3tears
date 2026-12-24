@@ -9,7 +9,7 @@ given, stamped with the axis the judge would stamp: ``task.correct`` on the capa
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
@@ -47,8 +47,9 @@ BOUNDARY = "boundary.correct"
 QUALITY_QUESTION = "does the contrast do the job better?"
 QUALITY_AXES: tuple[MeritAxis, ...] = ("quality",)
 
-#: Per dimension: its name, axis and each arm's per-case scores (control, contrast).
-Scored = tuple[str, RubricAxis, tuple[Sequence[int], Sequence[int]]]
+#: Per dimension: its name, axis and each arm's per-case scores (control, contrast), None where the judge could
+#: not tell.
+Scored = tuple[str, RubricAxis, tuple[Sequence[int | None], Sequence[int | None]]]
 
 
 def two_arm_bundle(
@@ -58,6 +59,7 @@ def two_arm_bundle(
     question: str = QUALITY_QUESTION,
     merit_axes: Sequence[MeritAxis] = QUALITY_AXES,
     control: bool = True,
+    failed: Collection[int] = (),
     host_measures: tuple[Sequence[dict[str, float]], Sequence[dict[str, float]]] | None = None,
     profile: HostProfile | None = None,
 ) -> AnalysisContextBundle:
@@ -74,6 +76,8 @@ def two_arm_bundle(
     :ptype merit_axes: Sequence[MeritAxis]
     :param control: Whether the control arm is declared the control.
     :ptype control: bool
+    :param failed: The cases the contrast's model failed on, which hold no score whatever ``dimensions`` say.
+    :ptype failed: Collection[int]
     :param host_measures: Each arm's per-case host measures, control first, when the test reads a measure.
     :ptype host_measures: tuple[Sequence[dict[str, float]], Sequence[dict[str, float]]] | None
     :param profile: The host vocabulary; the toy host's when None.
@@ -85,7 +89,9 @@ def two_arm_bundle(
     runs = []
     results: dict[str, list[EvalResult]] = {}
     for side, model in enumerate((CONTROL, CONTRAST)):
-        run = make_eval_run(status="completed", candidate_model=model)
+        run = make_eval_run(
+            status="completed", candidate_model=model, rubric_scales={name: scale for name, _, _ in dimensions}
+        )
         runs.append(run)
         results[run.id] = [
             make_eval_result(
@@ -98,8 +104,16 @@ def two_arm_bundle(
                 cost_usd=None,
                 host_measures=dict(host_measures[side][case]) if host_measures is not None else {},
                 rubric_scores=[
-                    RubricScore(dim=name, scale=scale, axis=axis, score=scores[side][case], judge_temperature=0.0)
+                    RubricScore(dim=name, scale=scale, axis=axis, score=score, judge_temperature=0.0)
                     for name, axis, scores in dimensions
+                    if (score := scores[side][case]) is not None and not (side and case in failed)
+                ],
+                candidate_error="the model refused" if side and case in failed else None,
+                judge_cannot_tell={
+                    name: "It does not say." for name, _, scores in dimensions if scores[side][case] is None
+                },
+                judge_cannot_tell_boundary=[
+                    name for name, axis, scores in dimensions if axis == "boundary" and scores[side][case] is None
                 ],
             )
             for case in range(n_cases)

@@ -49,15 +49,15 @@ from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.report.charts import KIT_CHARTS, GateMatrixChart
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.figure_keys import figure_key_grammar, figure_unit, resolve
-from threetears.evals.analysis.report.keys.reads import held_means
 from threetears.evals.analysis.report.parts.charting import figure_stat, money_words
 from threetears.evals.analysis.report.parts.look import figure_text, quantity, quantity_of
-from threetears.evals.analysis.report.parts.resolve import resolve_chart
+from threetears.evals.analysis.report.parts.resolve import as_drawn, resolve_chart
 from threetears.evals.analysis.report.parts.words import ASPECT_MEASURE_TEMPLATE, GROUP_LEVEL_TEMPLATE
 from threetears.evals.analysis.report.fact_arms import fact_arms
-from threetears.evals.analysis.report_margins import aspect_board
+from threetears.evals.analysis.report_margins import aspect_board, held_means
 from threetears.evals.analysis.report_input import Cell, Contrast, ReportInput, Stratum, Task
 from threetears.evals.analysis.report.rows import SourceRow, query_rows
+from threetears.evals.analysis.report.words import label_case
 from threetears.evals.kernel.errors import RefusedInput
 from threetears.evals.kernel.chart_query import ChartQuery, ChartReference, ChartSpec, PlannedChart
 
@@ -194,7 +194,8 @@ def test_each_anchor_plans_charts_read_the_same_through_block_render_as_through_
         assert block.next_offset is None, where
         assert (block.columns, [row.cells for row in block.rows]) == _values(shown.chart), where
         assert block.notes == shown.notes, where
-        assert (block.level, block.unit) == (spec.level, spec.unit), where
+        # A block states the level it draws: none where the chart draws no interval at it.
+        assert (block.level, block.unit) == (as_drawn(shown.chart, spec)[0], spec.unit), where
         assert block.domain == (f"{spec.domain[0]:g} to {spec.domain[1]:g}" if spec.domain else ""), where
         assert (block.reference.key if block.reference else None) == (spec.reference[0].key if spec.reference else None)
 
@@ -341,6 +342,8 @@ _UNEXERCISED_FILTERS = {
     *(("compare", field) for field in ("arms", "measures", "strata")),
     ("levers", "arms"),
     ("levers", "strata"),
+    # No fixture splits a cost by source; test_cost_sources holds these.
+    *(("cost_sources", field) for field in ("arms", "aspect")),
 }
 
 #: The sources said to carry an interval whose rows no fixture gives one: no fixture's judged or config figure states
@@ -461,15 +464,16 @@ def test_a_contrasts_block_keeps_each_aspects_contrast_and_names_the_aspect_wher
     """A contrasts query naming no aspect selects every aspect's contrasts. Where two aspects hold a contrast of one
     arm on one measure key, the table and the change charts keep both, each under the measure's words naming its
     aspect, never one in place of the other; a measure whose contrasts sit on one aspect keeps its plain words. Bars
-    asked for in panels by aspect draw a panel per aspect the measure's contrasts sit on, each titled by its name; a
+    asked for in panels by aspect draw a panel per aspect the measure's contrasts sit on, each titled by its name as the
+    tables print it; a
     dot strip asked for them draws a strip per aspect, each naming it. A change chart's group head (a strip's title)
     also carries the
     level each of its rows is compared with, the control's figure on that aspect, where the aspects' levels differ:
     the measure's words naming its aspect, then the control and that level (where every row shares one level, the
     chart's zero line says it and the heads keep their words)."""
     held = _aspect_contrasts()[name]
-    names = {aspect.id: aspect.name for aspect in held.aspects}
-    assert all(c.aspect is not None and names[c.aspect] for c in held.contrasts), "the control: every aspect is named"
+    names = {aspect.id: aspect.name for aspect in held.aspects if aspect.name}
+    assert all(c.aspect in names for c in held.contrasts), "the control: every aspect is named"
     on = {
         measure: {c.aspect for c in held.contrasts if c.measure == measure}
         for measure in dict.fromkeys(c.measure for c in held.contrasts)
@@ -535,7 +539,7 @@ def test_a_contrasts_block_keeps_each_aspects_contrast_and_names_the_aspect_wher
         if len({c.aspect for c in stated}) > 1:
             titled = panelled.columns.index("Panel")
             assert Counter(row.cells[titled] for row in panelled.rows) == Counter(
-                names[c.aspect] for c in stated if c.aspect is not None
+                label_case(names[c.aspect]) for c in stated if c.aspect is not None
             ), key
         strips = block_render(held, block_kind="dot_interval", query=query, limit=200)
         assert strips.total == len(stated), key
@@ -704,8 +708,8 @@ def _matrix_costs(costs: Sequence[float], fmt: str, unit: str | None = None) -> 
 
 def test_a_matrixs_costs_print_their_numbers_at_one_precision_and_lose_no_digit() -> None:
     assert _matrix_costs([94.0, 96.4], "num") == ["94.0", "96.4"]
-    # Money is never padded: each amount reads to its own two significant figures (owner ruling, 2026-11-07).
-    assert _matrix_costs([0.000616, 1], "usd") == ["$0.000616", "$1"]
+    # Money reads by its own one rule, each amount alone (owner ruling, 2026-12-24).
+    assert _matrix_costs([0.000616, 1, 1240.4], "usd") == ["under $0.01", "$1.00", "$1,240"]
     assert _matrix_costs([0.000616, 1], "num") == ["0.000616", "1"], "past three decimals, nothing is padded"
 
 
@@ -729,26 +733,21 @@ def test_padding_never_states_a_digit_past_the_precision_a_number_was_rounded_to
     most = max(
         _significant(text) for text, value in zip(spelled, _MIXED_MAGNITUDES, strict=True) if value != int(value)
     )
-    for fmt, prefix, suffix in (("usd", "$", ""), ("num", "", " ms")):
-        padded = _matrix_costs(_MIXED_MAGNITUDES, fmt, suffix.strip() or None)
-        for value, before, after in zip(_MIXED_MAGNITUDES, spelled, padded, strict=True):
-            number = after.removeprefix(prefix).removesuffix(suffix).replace(",", "")
-            assert float(number) == pytest.approx(float(before)), (before, after)
-            assert number.startswith(before), f"padding only appends zeros: {before} -> {after}"
-            if abs(value) >= WHOLE_FROM:
-                assert "." not in number, f"a number printed whole gains no decimals: {after}"
-            else:
-                assert _significant(number) <= max(most, _significant(before)), (
-                    f"{before} padded past its figures: {after}"
-                )
-    assert _matrix_costs([1240, 1.655], "usd")[0] == "$1,240"
+    padded = _matrix_costs(_MIXED_MAGNITUDES, "num", "ms")
+    for value, before, after in zip(_MIXED_MAGNITUDES, spelled, padded, strict=True):
+        number = after.removesuffix(" ms").replace(",", "")
+        assert float(number) == pytest.approx(float(before)), (before, after)
+        assert number.startswith(before), f"padding only appends zeros: {before} -> {after}"
+        if abs(value) >= WHOLE_FROM:
+            assert "." not in number, f"a number printed whole gains no decimals: {after}"
+        else:
+            assert _significant(number) <= max(most, _significant(before)), f"{before} padded past its figures: {after}"
     assert _matrix_costs([12.35, 1.235], "num") == ["12.35", "1.235"], "12.35 holds every figure it was rounded to"
 
 
 def test_a_tables_paired_figures_read_at_one_precision() -> None:
     """The prototype's complaint: 98% beside 98.6% in one table reads as a different precision, not a rounder figure.
-    Money reads by one rule of figures instead (owner ruling, 2026-11-07): each amount under a dollar to two
-    significant figures, or three where it reconciles with its month, and every amount from a dollar up to cents."""
+    Money reads by its own one rule instead (owner ruling, 2026-12-24): cents under $100, whole dollars from it."""
     name, held, keys = next(
         (name, held, keys)
         for name, held in _inputs().items()
@@ -759,11 +758,7 @@ def test_a_tables_paired_figures_read_at_one_precision() -> None:
         cells = [row.cells[column] for row in drawn.rows if row.cells[column] not in ("", "—")]
         if cells and all(cell.lstrip("+-").startswith("$") for cell in cells):
             amounts = [cell.split(" ")[0].lstrip("+-").removeprefix("$").replace(",", "") for cell in cells]
-            assert all(len(a.partition(".")[2]) in (0, 2) for a in amounts if float(a) >= 1), (name, cells)
-            assert all(len(a.partition(".")[2]) == 2 for a in amounts if 1 <= float(a) < 10), (name, cells)
-            # Two figures, three only where a cost per 1,000 reconciles with its month beside it (owner ruling, 2026-11-07).
-            figures = {len(a.partition(".")[2].lstrip("0")) for a in amounts if 0 < float(a) < 1}
-            assert figures <= {2, 3}, (name, drawn.columns[column], cells)
+            assert all(len(a.partition(".")[2]) == (2 if float(a) < 100 else 0) for a in amounts if float(a)), cells
             continue
         decimals = {len(cell.split(" ")[0].split(".")[1]) if "." in cell.split(" ")[0] else 0 for cell in cells}
         assert len(decimals) <= 1 or max(decimals) > 3, (name, drawn.columns[column], cells)

@@ -20,9 +20,15 @@ from threetears.evals.analysis.report.model import (
     Verdict,
     VerdictReason,
 )
-from threetears.evals.analysis.report.words import BAR_DECISION_WORDS, guardrail_words, reading_heading, reason_words
+from threetears.evals.analysis.report.words import (
+    BAR_DECISION_WORDS,
+    BAR_UNCALLED_WORDS,
+    guardrail_words,
+    reading_heading,
+    reason_words,
+)
 from threetears.evals.analysis.stats import INTERVAL_LEVEL
-from threetears.evals.analysis.style import declared_check_name, humanize
+from threetears.evals.analysis.style import declared_check_name, humanize, unread_trials_said
 from threetears.evals.kernel.campaign import ReadingKind
 from threetears.evals.kernel.surface import DecisionSurface, GuardrailCheck, GuardrailReadings
 
@@ -53,7 +59,13 @@ def _straddled(check: GuardrailCheck, ruler: MeasureRuler, forms: PageForms) -> 
         line * ruler.factor, delta_unit(ruler.unit), role="declared", measure=check.name, kind=check.reading
     )
     said = f"{declared.text}, the declared margin" if check.margin_declared else "zero, as no margin is declared"
-    return f"the interval reaches both sides of {said}, so the arm is shown neither within it nor beyond it"
+    unread = unread_trials_said(check.control.n_unread + check.contrast.n_unread)
+    return "; ".join(
+        filter(
+            None,
+            (f"the interval reaches both sides of {said}, so the arm is shown neither within it nor beyond it", unread),
+        )
+    )
 
 
 def guardrail_verdicts(
@@ -81,9 +93,17 @@ def guardrail_verdicts(
             if check.decision == "held"
             else "beyond_margin"
             if check.decision == "breached"
+            else "failed_left_out"
+            if check.control.n_failed_left_out
             else "no_interval"
             if check.interval is None
             else "interval_straddles"
+        )
+        # Where failed trials are why a breach is not called, the check's own reason says how many were left out.
+        left_out = (
+            ""
+            if reason == "failed_left_out"
+            else unread_trials_said(0, check.control.n_unread_left_out + check.contrast.n_unread_left_out)
         )
         verdicts.append(
             Verdict(
@@ -119,7 +139,8 @@ def guardrail_verdicts(
                     else f" ({reason_words(check.undecided_reason)})"
                     if check.undecided_reason
                     else ""
-                ),
+                )
+                + (f" ({left_out})" if left_out else ""),
             )
         )
     return verdicts
@@ -144,11 +165,13 @@ def bar_verdicts(
         reading: ReadingKind = "judged" if bar.measure_id in surface.dimensions else "measure"
         for read in bar.verdicts:
             interval = (read.ci_low, read.ci_high) if read.ci_low is not None and read.ci_high is not None else None
+            uncalled = read.decision == "undecided" and read.n_failed_left_out > 0
+            unread = unread_trials_said(read.n_unread, read.n_unread_left_out, read.n_failed_left_out)
             verdicts.append(
                 Verdict(
                     kind="bar",
                     outcome=read.decision,
-                    reason=reasons[read.decision],
+                    reason="failed_left_out" if uncalled else reasons[read.decision],
                     reading=reading,
                     name=bar.measure_id,
                     heading=reading_heading(
@@ -165,7 +188,8 @@ def bar_verdicts(
                     threshold=bar.threshold,
                     margin=read.margin,
                     margin_source="measure" if read.margin is not None else None,
-                    words=BAR_DECISION_WORDS[read.decision],
+                    words=(BAR_UNCALLED_WORDS if uncalled else BAR_DECISION_WORDS[read.decision])
+                    + (f" ({unread})" if unread else ""),
                 )
             )
     return verdicts
@@ -188,8 +212,7 @@ def _guardrail_blocks(
     rows: list[dict[str, TableCell]] = []
     for check, verdict in zip(guardrails.checks, verdicts, strict=True):
         ruler = rulers.of(check.name, check.reading)
-        form = forms.change_money(check.name, check.reading)
-        interval = _interval_on_delta(check.interval, ruler, forms, form=form, measure=check.name, kind=check.reading)
+        interval = _interval_on_delta(check.interval, ruler, forms, measure=check.name, kind=check.reading)
         rows.append(
             {
                 "guardrail": TableCell(value=ruler.scaled(verdict.heading)),
@@ -217,7 +240,7 @@ def _guardrail_blocks(
                         else f"{check.contrast.n_cases} vs {check.control.n_cases}"
                     )
                 ),
-                "delta": forms.ruled_change_cell(ruler, check.delta, form=form, measure=check.name, kind=check.reading),
+                "delta": forms.ruled_change_cell(ruler, check.delta, measure=check.name, kind=check.reading),
                 "interval": TableCell(
                     value=None
                     if interval is None

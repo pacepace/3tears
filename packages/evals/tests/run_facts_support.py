@@ -17,6 +17,7 @@ from threetears.evals.analysis.campaign_bundle import CampaignBundle, build_camp
 from threetears.evals.analysis.campaign_readings import campaign_readings
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import CampaignArm
+from threetears.evals.kernel.metrics import MeritAxis
 from threetears.evals.schema.models import EvalResult, EvalRun, GoalStateOutcome, RoleUsage
 from packages.evals.tests.campaign_support import ASKED_AT, QUESTION, named_at
 from packages.evals.tests.factories import (
@@ -82,9 +83,11 @@ def result_of(run: EvalRun, index: int, *, usage: Sequence[RoleUsage] | None = N
 Trials = Sequence[tuple[EvalRun, Sequence[EvalResult]]]
 
 
-def aspect_bundle(trials: Trials) -> tuple[EvalCampaign, AnalysisContextBundle, list[CampaignArm]]:
+def aspect_bundle(
+    trials: Trials, *, merit_axes: Sequence[MeritAxis] = ()
+) -> tuple[EvalCampaign, AnalysisContextBundle, list[CampaignArm]]:
     """The campaign of the one aspect over the runs, its bundle over them and their results, and its arms (the first
-    the control)."""
+    the control); its question asks about ``merit_axes``, every one by default."""
     runs = [run for run, _ in trials]
     arms = [
         CampaignArm(
@@ -99,7 +102,7 @@ def aspect_bundle(trials: Trials) -> tuple[EvalCampaign, AnalysisContextBundle, 
         id="campaign-run-facts",
         label=ASPECT,
         run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(merit_axes=[]),
+        design=minimal_aspect_design(merit_axes=list(merit_axes)),
         question=QUESTION,
         asked_at=ASKED_AT,
         control=arms[0],
@@ -116,8 +119,8 @@ def aspect_bundle(trials: Trials) -> tuple[EvalCampaign, AnalysisContextBundle, 
     return campaign, bundle, arms
 
 
-def campaign_over(trials: Trials) -> CampaignBundle:
+def campaign_over(trials: Trials, *, merit_axes: Sequence[MeritAxis] = ()) -> CampaignBundle:
     """The campaign's bundle over the one aspect's runs and their results, the first run's arm its control."""
-    campaign, bundle, arms = aspect_bundle(trials)
+    campaign, bundle, arms = aspect_bundle(trials, merit_axes=merit_axes)
     readings = campaign_readings(campaign, {ASPECT: bundle}, arms=arms)
     return build_campaign_bundle(campaign, [bundle], arms=arms, readings=readings)

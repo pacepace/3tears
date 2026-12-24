@@ -62,7 +62,7 @@ from threetears.evals.analysis.report.keys.grammar import figure_key_grammar
 from threetears.evals.analysis.report.keys.prices import price_frontier
 from threetears.evals.analysis.report.keys.resolve import render
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.parts.resolve import resolve_chart
+from threetears.evals.analysis.report.parts.resolve import as_drawn, resolve_chart
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.rows import query_rows
@@ -243,37 +243,37 @@ class BlockCatalog(BaseModel):
 #: What each source's rows are, how they are labelled and whether they carry an interval, and the query fields that
 #: narrow them (:mod:`~threetears.evals.analysis.report.rows`, whose selection the page and the checks read).
 _SOURCE_ROWS: dict[str, tuple[str, str, bool, tuple[str, ...]]] = {
-    "readings": ("an arm's reading on the query's aspect: its change from the control", "the arm", True,
+    "readings": ("an arm's change from the control on the query's aspect", "the arm", True,
                  ("arms", "aspect")),
-    "contrasts": ("a contrast of an arm against the control on one measure", "arm/measure", True,
+    "contrasts": ("an arm against the control on one measure", "arm/measure", True,
                   ("arms", "measures", "aspect")),
     "measures": ("an arm's figure on a measure", "measure/arm", True, ("arms", "measures", "aspect")),
     "judged": ("an arm's figure on a judged dimension", "dimension/arm", True, ("arms", "measures", "aspect")),
-    "configs": ("an arm's figure on a measure or judged dimension, for each arm that ran a config", "key/arm", True,
+    "configs": ("a measure or judged dimension's figure, per arm in a config", "key/arm", True,
                 ("arms", "measures", "aspect")),
-    "scoreboard": ("an arm's scoreboard row: trials ran, usable, passed, lost, and cost", "the arm", False,
+    "scoreboard": ("an arm's trial counts (ran, passed, lost) and its cost", "the arm", False,
                    ("arms", "aspect")),
     "floors": ("a floor read on an arm", "floor/arm", True, ("arms", "measures", "aspect")),
-    "strata": ("a stratum, with each arm's figures in it", "its id", True, ("arms", "strata", "limit")),
-    "tasks": ("a task, with each arm's figures in it", "its id", True, ("arms", "strata")),
-    "examples": ("a failed trial the snapshot shows", "its trial, else its case", False,
+    "strata": ("a stratum, with each arm's figures", "its id", True, ("arms", "strata", "limit")),
+    "tasks": ("a task, with each arm's figures", "its id", True, ("arms", "strata")),
+    "examples": ("a failed trial", "its trial, else its case", False,
                  ("arms", "strata", "aspect", "limit")),
-    "cells": ("a target-matrix cell, with each arm's figures in it", "its id", True, ("strata",)),
-    "confusion": ("a confusion table, one per axis", "the axis's key", False, ("measures",)),
-    "human_pref": ("a slice of human preference for the arm rated against the control", "its id", True, ("arms",)),
-    "prices": ("a step along the price frontier on a gain axis (a block names one in query.measures): its price per "
-               "point a month at the declared volume, else per thousand of what the cost counts, ends off its gain's "
-               "interval",
+    "cells": ("a target-matrix cell, with each arm's figures", "its id", True, ("strata",)),
+    "confusion": ("an axis's confusion table", "the axis's key", False, ("measures",)),
+    "human_pref": ("a preference slice: an arm rated against the control", "its id", True, ("arms",)),
+    "prices": ("a step along the price frontier on the gain axis query.measures names: its price per point, a month's "
+               "at the declared volume or per thousand",
                "from→to", True, ("measures", "arms")),
-    "bar_reads": ("an arm against an absolute bar, its value and interval", "measure/arm", True,
+    "bar_reads": ("an arm's value against an absolute bar", "measure/arm", True,
                   ("arms", "measures", "aspect")),
-    "compare": ("arms_compare's row: query.arms' first less its second on its one measure, at one place (strata: "
-                "'overall', a slice)", "its place", True, ("arms", "measures", "strata")),
-    "settle": ("settle_cases' row: one arm against one line it is read by, at one place; measures keeps criteria on "
-               "them, margin and floor rows only where none is named", "arm/line/place", False,
+    "compare": ("query.arms' first less its second on one measure, at one place", "its place", True, ("arms", "measures", "strata")),
+    "settle": ("settle_cases' row: one arm against one line, at one place; measures keeps its criteria, margin and floor "
+               "rows only where none is named", "arm/line/place", False,
                ("arms", "measures", "strata")),
-    "levers": ("a levers_effects effect or interaction on the one measure, at the one place strata names; arms keeps "
-               "rows all of whose arms it keeps", "the move", True, ("arms", "measures", "strata")),
+    "levers": ("a levers_effects effect or interaction on one measure, at one place; arms keeps rows whose arms "
+               "are all named", "the move", True, ("arms", "measures", "strata")),
+    "cost_sources": ("an arm's cost by what spent it, a panel per aspect", "arm/aspect", False,
+                     ("arms", "aspect")),
 }  # fmt: skip
 
 
@@ -368,6 +368,7 @@ def block_render(
             valid_values_from="block_catalog",
         )
     columns, rows = values_table(drawn.chart)
+    level, domain = as_drawn(drawn.chart, spec)
 
     def rendered(page: list[list[str]]) -> RenderedBlock:
         after = offset + len(page)
@@ -378,9 +379,9 @@ def block_render(
             reference_line=spec.reference[0].kind if spec.reference else None,
             emphasis=spec.emphasis,
             title=written,
-            level=spec.level,
+            level=level,
             unit=spec.unit,
-            domain=" to ".join(forms.declared(end).text for end in spec.domain),
+            domain=" to ".join(forms.declared(end).text for end in domain),
             reference=cite(spec.reference[0].key, report_input, forms=forms) if spec.reference else None,
             columns=columns,
             rows=[BlockRow(cells=cells) for cells in page],

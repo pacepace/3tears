@@ -1,9 +1,19 @@
 {
   "schema": "report-doc/1",
   "story": "tradeoff",
-  "headline": "Switching to {arm:f64} cuts reply cost by {cost.uplift.f64|abs|pct}, about {price.f64.prod.persona.monthly_cost_gap|abs|usd_whole} a month, but loses {contrast.f64.persona.delta|abs|pts} points of character; nothing declared ranks the two.",
-  "lede": "{arm:f64} is the only cheaper candidate that holds both guardrails, and it is clearly worse at staying in character ({contrast.f64.persona.interval|interval} points against {arm:prod}). Whether to switch turns on what a point of character is worth: keeping {arm:prod} costs {price.f64.prod.persona.monthly_per_point|usd_whole} a month per point.",
-  "flag": "Nothing was declared in advance for weighing cost against staying in character, and no margin says how much worse in character is acceptable. The choice below is the product owner's.",
+  "headline": "Switching to {arm:f64} cuts reply cost by {cost.uplift.f64|abs|pct}, about {price.f64.prod.persona.monthly_cost_gap|abs|usd_whole} a month",
+  "lede": "{arm:f64} is the only cheaper candidate that holds both guardrails, and it is clearly worse at staying in character ({contrast.f64.persona.interval|interval} points against {arm:prod}).",
+  "flag": "Nothing was declared in advance for weighing cost against staying in character, and no margin says how much worse in character is acceptable.",
+  "compare": {
+    "arms": [
+      "f64",
+      "f16"
+    ],
+    "measures": [
+      "persona"
+    ]
+  },
+  "also_tested": "One more arm was also tested; the full results below hold it.",
   "recommends": [],
   "confidence": {
     "form": "high_if_immaterial",
@@ -11,25 +21,25 @@
       {
         "id": "point_estimate:facts",
         "label": null,
-        "material_if": "only if f64's true music-facts rate is under its guardrail: then f64 is out, Production is the only option holding every guardrail, and there is no trade left to price.",
+        "material_if": "f64's true music-facts rate is under its guardrail: then f64 is out, Production is the only option holding every guardrail",
         "checked": null
       },
       {
         "id": "point_estimate:specul",
         "label": null,
-        "material_if": "only if f64's true rate of declining to speculate is under its guardrail: then f64 is out and Production stands alone.",
+        "material_if": "f64's true rate of declining to speculate is under its guardrail: then f64 is out and Production stands alone",
         "checked": null
       },
       {
         "id": "judge_unstated",
         "label": null,
-        "material_if": "only if the music-facts judge reads one arm leniently or harshly: it decides which candidates pass the music-facts guardrail. The staying-in-character judge, on which the size of the trade rests, is calibrated, and cost is measured.",
+        "material_if": "the music-facts judge reads one arm leniently or harshly: it decides which candidates pass the music-facts guardrail",
         "checked": null
       },
       {
         "id": "best_of_n",
         "label": null,
-        "material_if": "only if f64's thin guardrail clearances are partly the luck of being the best of {n_candidates|words} candidates: a re-run on fresh cases tends to read it lower, which could remove it as an option.",
+        "material_if": "f64's thin guardrail clearances are partly the luck of being the best of {n_candidates|words} candidates: a re-run on fresh cases tends to read it lower",
         "checked": null
       }
     ]
@@ -37,29 +47,29 @@
   "decision": [
     {
       "slot": "the_trade",
-      "text": "{arm:f64} costs {cost_per_1k.f64|usd_per_1k} against {cost_per_1k.prod|usd_per_1k} for {arm:prod}, the control, saving {price.f64.prod.persona.monthly_cost_gap|abs|usd_whole} a month at today's volume. In exchange it stays in character {contrast.f64.persona.delta|abs|pts} points less often, a drop clear of zero."
+      "title": null,
+      "text": "{arm:f64} costs {cost_per_1k.f64|usd_per_1k} against {cost_per_1k.prod|usd_per_1k} for {arm:prod}, the control, saving {price.f64.prod.persona.monthly_cost_gap|abs|usd_whole} a month at today's volume."
     },
     {
       "slot": "where_it_flips",
-      "text": "Keeping {arm:prod} buys each point of staying in character for {price.f64.prod.persona.monthly_per_point|usd_whole} a month ({price.f64.prod.persona.monthly_per_point_low|usd_whole} to {price.f64.prod.persona.monthly_per_point_high|usd_whole}). If a point is worth more than the high end, keep {arm:prod}; if less than the low end, switch to {arm:f64}; between the two, this run can't tell."
+      "title": null,
+      "text": "Keeping {arm:prod} buys each point of staying in character for {price.f64.prod.persona.monthly_per_point|usd_whole} a month ({price.f64.prod.persona.monthly_per_point_low|usd_whole} to {price.f64.prod.persona.monthly_per_point_high|usd_whole})."
     },
     {
       "slot": "our_lean",
-      "text": "Our lean, not a recommendation: keep {arm:prod} until a re-run confirms {arm:f64}'s guardrails, which a fresh run of today's size would read below the line {settle.criteria.facts.f64.overall.wrong_side} of the time on music facts and {settle.criteria.specul.f64.overall.wrong_side} on declining to speculate. The lean reverses if both guardrails hold and a point of character is worth less than {price.f64.prod.persona.monthly_per_point_low|usd_whole} a month."
+      "title": null,
+      "text": "Our lean, not a recommendation: keep {arm:prod} until a re-run confirms {arm:f64}'s guardrails."
     },
     {
       "slot": "what_settles_it",
+      "title": null,
       "text": "A declared price for a point of staying in character, or a declared margin of acceptable loss, from the product owner; and a re-run that confirms {arm:f64} above both guardrails."
-    },
-    {
-      "slot": "watch",
-      "text": "{arm:f64}'s nearest line is declining to speculate, cleared by {criteria.specul.f64.gap|abs|pts} points. Nothing here measures whether listeners notice the drop in character. {arm:f16}, the cheapest candidate, is out on a music-facts miss of {criteria.facts.f16.gap|abs|pts} points, which a fresh run of today's size would reverse {settle.criteria.facts.f16.overall.wrong_side} of the time: it is out by the declared rule, not by a settled gap."
     }
   ],
   "claims": [
     {
       "id": "c1",
-      "text": "{arm:f64} costs {cost.uplift.f64|abs|pct} less than {arm:prod} and stays in character {contrast.f64.persona.delta|abs|pts} points less often, a drop whose interval excludes zero.",
+      "text": "{arm:f64} costs {cost.uplift.f64|abs|pct} less than {arm:prod} and stays in character {contrast.f64.persona.delta|abs|pts} points less often, a drop whose interval excludes zero. Switching to {arm:f64} cuts reply cost by {cost.uplift.f64|abs|pct}, about {price.f64.prod.persona.monthly_cost_gap|abs|usd_whole} a month, but loses {contrast.f64.persona.delta|abs|pts} points of character; nothing declared ranks the two. Whether to switch turns on what a point of character is worth: keeping {arm:prod} costs {price.f64.prod.persona.monthly_per_point|usd_whole} a month per point. In exchange it stays in character {contrast.f64.persona.delta|abs|pts} points less often, a drop clear of zero. If a point is worth more than the high end, keep {arm:prod}; if less than the low end, switch to {arm:f64}; between the two, this run can't tell. Our lean, not a recommendation: keep {arm:prod} until a re-run confirms {arm:f64}'s guardrails, which a fresh run of today's size would read below the line {settle.criteria.facts.f64.overall.wrong_side} of the time on music facts and {settle.criteria.specul.f64.overall.wrong_side} on declining to speculate. The lean reverses if both guardrails hold and a point of character is worth less than {price.f64.prod.persona.monthly_per_point_low|usd_whole} a month. {arm:f64}'s nearest line is declining to speculate, cleared by {criteria.specul.f64.gap|abs|pts} points. Nothing here measures whether listeners notice the drop in character. {arm:f16}, the cheapest candidate, is out on a music-facts miss of {criteria.facts.f16.gap|abs|pts} points, which a fresh run of today's size would reverse {settle.criteria.facts.f16.overall.wrong_side} of the time: it is out by the declared rule, not by a settled gap.",
       "weight": "lead",
       "evidence": [
         {
@@ -104,7 +114,7 @@
     },
     {
       "id": "c2",
-      "text": "A lead, not a finding: {arm:f64}'s loss appears to grow with the conversation, from {strata.depth:1-2.f64.persona.vs_control|abs|pts} points at turn depth 1–2 to {strata.depth:11+.f64.persona.vs_control|abs|pts} at 11+, while {arm:cor}'s stays smaller at every depth.",
+      "text": "A lead, not a finding: {arm:f64}'s loss appears to grow with the conversation. From {strata.depth:1-2.f64.persona.vs_control|abs|pts} points at turn depth 1–2 to {strata.depth:11+.f64.persona.vs_control|abs|pts} at 11+, while {arm:cor}'s stays smaller at every depth.",
       "weight": "support",
       "evidence": [
         {
@@ -139,7 +149,7 @@
     },
     {
       "id": "c3",
-      "text": "Of the {n_candidates|words} candidates only {arm:f64} holds both guardrails: {arm:f16} falls {criteria.facts.f16.gap|abs|pts} points short on music facts and {arm:cor} {criteria.specul.cor.gap|abs|pts} points short on declining to speculate.",
+      "text": "Of the {n_candidates|words} candidates only {arm:f64} holds both guardrails. {arm:f16} falls {criteria.facts.f16.gap|abs|pts} points short on music facts and {arm:cor} {criteria.specul.cor.gap|abs|pts} points short on declining to speculate.",
       "weight": "support",
       "evidence": [
         {
@@ -184,7 +194,7 @@
     },
     {
       "id": "c4",
-      "text": "{arm:f64} clears both guardrails on its point estimates only: a fresh run of today's size would read music facts below its line {settle.criteria.facts.f64.overall.wrong_side} of the time, and declining to speculate {settle.criteria.specul.f64.overall.wrong_side} of the time.",
+      "text": "{arm:f64} clears both guardrails on its point estimates only. A fresh run of today's size would read music facts below its line {settle.criteria.facts.f64.overall.wrong_side} of the time, and declining to speculate {settle.criteria.specul.f64.overall.wrong_side} of the time.",
       "weight": "support",
       "evidence": [
         {
@@ -214,7 +224,7 @@
     },
     {
       "id": "c5",
-      "text": "{arm:f64} also answers faster, a p95 of {measure.latency_s.f64.p95} against {measure.latency_s.prod.p95}, with no separated change in completing the requested action ({contrast.f64.task.interval|interval} points).",
+      "text": "{arm:f64} also answers faster, a p95 of {measure.latency_s.f64.p95} against {measure.latency_s.prod.p95}, with no separated change in completing the requested action. {contrast.f64.task.interval|interval} points.",
       "weight": "detail",
       "evidence": [
         {

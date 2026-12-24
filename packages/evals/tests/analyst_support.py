@@ -12,8 +12,10 @@ with nothing added here; a chunk whose action needs arguments read off the input
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import cache
+from statistics import NormalDist
 from typing import Any
 
 from packages.evals.tests.clock_support import frozen_clock
@@ -31,7 +33,7 @@ from threetears.evals.analysis.analyst.price import PriceTradeoff, price_tradeof
 from threetears.evals.analysis.analyst.settle import settle_cases
 from threetears.evals.analysis.analyst.snapshot import analyst_input, report_snapshot
 from threetears.evals.analysis.report.call import every_caveat
-from threetears.evals.analysis.report_input import ReportInput
+from threetears.evals.analysis.report_input import Precision, Reading, ReportInput
 from threetears.evals.kernel import EvalReportSnapshot
 from threetears.evals.kernel.errors import RefusedInput
 from threetears.evals.kernel.chart_query import ChartQuery
@@ -47,12 +49,14 @@ __all__ = [
     "budget_inputs",
     "compared_pair",
     "criterion_on_another_aspect",
+    "rate_spread_at",
     "read_actions",
     "fixture_inputs",
     "shape_bundle",
     "fixture_snapshots",
     "frontier_widened",
     "widened",
+    "with_case_spreads",
 ]
 
 #: The most characters an analyst action's text may run to at its default limits: what one tool result may take of an
@@ -71,6 +75,34 @@ _FROZEN_BY = "agent:test"
 
 def _first[T](values: Iterable[T]) -> T | None:
     return next(iter(values), None)
+
+
+def with_case_spreads(held: ReportInput, spread: float = 25.0) -> ReportInput:
+    """``held`` as an input built today states it: each reading that holds an interval and no spread of one case's
+    change (an input frozen before readings carried one) given ``spread``, in points. A reading that states its own is
+    left as it is.
+
+    :param held: The input.
+    :ptype held: ReportInput
+    :param spread: One case's spread of the change, in points.
+    :ptype spread: float
+    :return: The input, its readings each stating a case spread.
+    :rtype: ReportInput
+    """
+
+    def stated(reading: Reading) -> Reading:
+        if reading.gain_interval is None:
+            return reading
+        if reading.precision is not None and reading.precision.case_spread is not None:
+            return reading
+        precision = reading.precision if reading.precision is not None else Precision()
+        return reading.model_copy(update={"precision": precision.model_copy(update={"case_spread": spread})})
+
+    aspects = [
+        aspect.model_copy(update={"readings": [stated(reading) for reading in aspect.readings]})
+        for aspect in held.aspects
+    ]
+    return held.model_copy(update={"aspects": aspects})
 
 
 def _read_in(held: ReportInput, key: str) -> list[str]:
@@ -485,6 +517,33 @@ def action_calls(action: Action, held: ReportInput, snapshot_id: str) -> list[di
     return [{**arguments, "action": action.name, "snapshot_id": snapshot_id} for arguments in argument_sets]
 
 
+def rate_spread_at(
+    line: float, *, rate: float, per_case: float, half: float | None = None, cases: float = 1.0, level: float = 0.95
+) -> float:
+    """One case's spread as the interval on a pass rate reads it at ``line``, worked apart from the engine: a trial's
+    ``sqrt(line (1 - line))`` over the root of the trials one case is worth. Those are what give today's half-width by
+    Wilson's formula, found by bisection, where an interval is stated; else what give one case's stated spread. Every
+    figure a share.
+
+    :param line: The line the rate is read against.
+    :param rate: Today's rate.
+    :param per_case: Today's spread of one case, read where no half-width is stated.
+    :param half: The stated interval's half-width, if any.
+    :param cases: The cases behind it.
+    :param level: The level it is stated at.
+    :return: The spread, a share.
+    """
+    if half is None:
+        return math.sqrt(line * (1 - line) * per_case**2 / (rate * (1 - rate)))
+    z = NormalDist().inv_cdf(0.5 + level / 2)
+    low, high = 1e-6, 1e12
+    for _ in range(200):
+        size = math.sqrt(low * high)
+        width = z / (1 + z**2 / size) * math.sqrt(rate * (1 - rate) / size + z**2 / (4 * size**2))
+        low, high = (size, high) if width > half else (low, size)
+    return math.sqrt(line * (1 - line) * cases / low)
+
+
 def read_actions() -> list[Action]:
     """Every analyst action that reads a snapshot: the ones held to the contract on every fixture."""
     return [action for action in analyst_actions() if action.permission == "read"]
@@ -669,17 +728,27 @@ def _plain_draft(held: ReportInput) -> dict[str, Any] | None:
     if not blocks:
         return None
     first = blocks[0]
+    control = next((arm.id for arm in held.arms if arm.role == "control"), None)
+    # Page one compares what the question is decided on: the pass rate, where the input corrects its contrast. With no
+    # control and no reference arm, it names the arm the comparison is read against.
+    compared = sorted([*held.contrasts, *held.exploratory], key=lambda each: each.measure != "passed")
+    contrast = next(iter(compared), None)
+    against = {"against": contrast.control} if contrast is not None and held.base_arm is None else {}
+    left = [arm.id for arm in held.arms if contrast is not None and control and arm.id not in (control, contrast.arm)]
     return {
         "schema": "report-doc/1",
         "story": "status",
         "headline": "The evidence supports no call yet.",
         "lede": "Each block below shows what the campaign read.",
+        "compare": {"arms": [contrast.arm], "measures": [contrast.measure], **against}
+        if contrast is not None
+        else None,
+        "also_tested": "The other arms were also tested, and the tables below hold each." if left else None,
         "recommends": [],
         "confidence": {
             "form": "low",
             "caveats": [
-                {"id": caveat.id, "material_if": "It would move the call were one made."}
-                for caveat in every_caveat(held)
+                {"id": caveat.id, "material_if": "it moves the call, were one made"} for caveat in every_caveat(held)
             ],
         },
         "decision": [{"slot": "what_is_tangled", "text": "No arm stands apart on what was read."}],

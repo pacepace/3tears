@@ -243,13 +243,21 @@ RECORDING = Path("tests/recordings/judge.jsonl")
 @pytest.fixture(scope="session")
 def judge_client():
     # The settings my_judge_client() is built with: for the judge, the value its builder applies.
-    if os.environ.get("THREETEARS_EVALS_RECORD"):
+    asked = os.environ.get("THREETEARS_EVALS_RECORD")
+    if asked == "1":
         client = RecordedCompletions.record(
-            my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS, replace=True
+            my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS, replace=True, temperature=0.0
+        )
+    elif asked == "missing":
+        client = RecordedCompletions.record_missing(
+            my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS, temperature=0.0
         )
     else:
         client = RecordedCompletions.replay(
-            RECORDING, settings=JUDGE_REQUEST_SETTINGS, rerecord="THREETEARS_EVALS_RECORD=1 pytest tests/test_judge.py"
+            RECORDING,
+            settings=JUDGE_REQUEST_SETTINGS,
+            rerecord="THREETEARS_EVALS_RECORD=1 pytest tests/test_judge.py",
+            temperature=0.0,
         )
     return client
 ```
@@ -292,6 +300,23 @@ prompt that changed under its recording before a replay starts, hand
 model's calls at one temperature, under any number of settings (one model at two efforts), and each client replays
 its own with `replay(path, settings=...)`; record a second model into a file of its own, since recording it onto
 the first is refused.
+
+**Recording only what is missing.** A release of the package, or a change to your own code, can ask something your
+recording does not hold. The refusal names the call, and says when it is one the package makes itself.
+`RecordedCompletions.record_missing(my_judge_client(), RECORDING, settings=JUDGE_REQUEST_SETTINGS, temperature=0.0)`
+serves every call the recording holds, and sends to your client and appends only the ones it lacks, so no recorded
+answer changes and only the new calls are paid for. A `Model`, and a world's tool recording, do the same when the eval runs with
+`THREETEARS_EVALS_RECORD=missing`, as `THREETEARS_EVALS_RECORD=1` records them whole.
+
+**One temperature.** A recording holds one model's calls at one temperature. Tell the recorder the temperature your
+client's requests carry, as you tell it the settings: `temperature=0.0` to `record`, `record_missing` and `replay`. Say
+nothing where your client or its provider may send another than it was set to: the check reads what the answers report
+as sent. A client
+asking for another than the file's calls were sent at is then refused as each call is asked, before a held call is
+served and before anything is sent. `temperature=None` says the client names none: it replays the recording whatever
+it was sent at, and is refused a call the file lacks where the file's calls were sent at a temperature. Told nothing, a recorder holds your client to the file only by
+what its answers report, after the call is paid for; the refusal then carries the completion (`RecordingRefused.paid`)
+for your spend. A `Model` built with `recording=` tells its own recorder.
 
 Recording onto a file that exists appends to it, and only `replace=True` starts afresh. A replayed price
 (`cost_usd`, `price_source`) is what the call cost when it was recorded, not a quote at today's rates. Every
@@ -1418,6 +1443,36 @@ def test_we_bind_only_declared_names() -> None:
     assert [name for name in ours if surface_tier(name) == "provisional"] == []
 ```
 
+## Upgrading: what a stored run did not record
+
+A run launched now records every coordinate of its identity, or says as it launches which one the package cannot know,
+with the remedy (a log whose lines name no served model, an `Answer` naming a model and no `served_model`). The steps
+below make good what a stored run lacks: one stored by an earlier build, or one read under a definition or a cut you
+have since moved.
+
+**The answering model.** Two runs whose responses each named no model are two cells, since two silences are no match.
+`runs_attest` (coordinate `served_model`) records your statement of the model that answered them.
+
+**Measure definitions.** A run whose results hold a host measure and that recorded no definition is compared with
+nothing until you state its definitions or read it again. `attest_measure_definitions` (`runs_attest`, coordinate
+`measure_definition`) records your statement of the definitions such runs ran under, touching no result
+(`EvalRun.measure_attestation`). `remeasure_run` reads a stored run again from what its cells stored, through your
+`HostProfile.measure_rereader`, and the run then joins the cell of the definitions it was read under, marked
+(`EvalRun.measure_remeasures`). Nothing is guessed: a stored value your reader does not answer refuses the run, and so
+does a moved measure that declares `shapes_run` (its definition decided what the run did).
+
+**Claim cuts.** A run holding a tally stored before cuts were recorded is compared with nothing until a re-measure
+records it. `remeasure_run` holds every stored cell to the cuts you declare in `HostProfile.claim_cuts`. A cell under a
+cut you still declare, or any cell where you declare none, keeps its counts, and one stored before cells recorded their
+cut has it read off its trace. A cell under a cut you no longer declare is cut again through your
+`HostProfile.claim_recut`, which answers the cell's claim evidence under a current cut from its trace. The engine then
+counts each stored grade again with each claim's unit read off its segment under the new cut, the engine's counts and
+your derived readings together. The trace keeps the evidence its grade graded, and the result's cut records where each
+segment now sits, so every later count of the cell (a re-measure of a moved definition, a re-judge, settling a pending
+row) is under the new cut. A re-cut moves units and tags only: one that adds, drops, reorders or rewrites a segment is
+your defect, named by segment. With no `claim_recut`, such a run is refused, naming the cut it was counted under and
+your current ones, and it stays in its old cut's cell.
+
 ## Upgrading: names that move
 
 **Every name that leaves a public root is written down with what replaces it, and none is kept for compatibility.**
@@ -1501,7 +1556,26 @@ An overlay field takes markers beside its type, in `Annotated[...]`: `Ordinal()`
 in declaration order, `Interval(unit=...)` names a number's unit, `ActsOn(measure)` names the measure the knob
 is supposed to move, and `ResolvesInto(lever)` names the host lever the knob is written into. A map field's
 entries are distinct knobs, so `ActsOn` is refused there; `MemberActsOn({"max_search_calls": "search_calls"})`
-names the measure per entry instead, and every entry it does not list reads `unchecked`.
+names the measure per entry instead, and every entry it does not list reads `unchecked`. `UnsetMeans(words)` says
+what applies where a launch leaves an optional knob unset. An unset knob is not an empty one: the run keeps what its
+subject or its provider already has, so every page says it was `not changed`, and with the marker it says what stayed
+in place: `not changed (the agent's own directives)`. Declare it on each knob whose unset level has content of its own; a
+lever you register yourself takes it as `Sweepable(unset_means=...)`.
+
+```python
+from typing import Annotated
+
+from pydantic import Field
+
+from threetears.evals.kernel.host import UnsetMeans
+from threetears.evals.schema import EvalBaseModel
+
+
+class AgentOverlays(EvalBaseModel):
+    directives: Annotated[list[str] | None, UnsetMeans("the agent's own directives")] = Field(
+        None, title="directives", description="The rules the agent is given; unset leaves the agent's own."
+    )
+```
 
 `ResolvesInto` is for a knob whose effect your host also records, resolved, as a lever of its own: a
 `reasoning_effort` overlay and an `llm_parameters` lever hashing the model parameters it resolved into, say.
@@ -2033,6 +2107,11 @@ candidate's standing in code's dominance read); and nothing on the page decides 
 definition = {
     "name": "support v2", "subject_id": "support", "behavior": "support",
     "question": "Should v2 replace v1 for support?",
+    # Each arm is one level of every axis the two designs declare; here both sweep `candidate`.
+    "arms": [
+        {"label": "v1", "role": "control", "coordinates": {"candidate": "v1"}},
+        {"label": "v2", "coordinates": {"candidate": "v2"}},
+    ],
     "aspects": [
         {"label": "routing", "template_id": "routing", "margin": 5.0, "design": routing_design},
         {"label": "replies", "template_id": "replies", "margin": 2.0, "design": replies_design},
@@ -2044,10 +2123,11 @@ definition = {
 }
 ```
 
-- **The arms are variants, addressed from runs.** An arm names one or more member runs it ran (`arms[].from_run_ids`
-  at creation, over runs its aspects already hold; or `set_campaign_control` once the control's run has joined), and
-  the server reads its variant key and lever map from the first; runs of one arm carrying two keys are refused,
-  naming each. The control comes first. A candidate nobody names is read off the runs, one per other variant. A
+- **The arms are variants.** Before any run, an arm is declared by its levels (`arms[].coordinates`), and the first
+  run to join at those levels fixes its variant key and lever map; a run at no arm's levels, or of another stack, is
+  refused. Over runs already made, an arm names one or more it ran (`arms[].from_run_ids` at creation, or
+  `set_campaign_control` once the control's run has joined), and the server reads its key and lever map from the
+  first; runs of one arm carrying two keys are refused, naming each. The control comes first. A candidate nobody names is read off the runs, one per other variant. A
   control named after an aspect's first result is named on that aspect's pages as set after its readings were
   visible.
 - **Each aspect holds its own runs.** A run joins one aspect of a campaign, by its template, or by the aspect
@@ -2170,7 +2250,8 @@ quick path's `blind_read.html` uses:
 | `blind_read_sitting_answer` | a writer you attest | One person's answer to one item of a sitting, recorded on the read that holds it, under this action's own name for your `attests_person`. It returns the person's progress through the sitting, not a read's line |
 | `blind_read_review` | a writer | The declared reviewer model answers what it has not, priced against your out-of-run cap first, as a job; its answers enter the read only from inside that job |
 | `blind_read_close` | a writer | Every answer becomes a rating (a person's as theirs, naming the read and the caller who relayed it; a model's as an agent's), and later answers are refused. A close whose ratings were not all written (the store refused one, a 503 naming this remedy) is completed by closing again, which writes the ones missing |
-| `blind_read_get`, `blind_reads_list` | a reader | A read's line: who answered how far (each with their `sample`: random or not); once closed, the judge's checks (counts, below) and the preferences |
+| `blind_read_get` | a reader | A read's line: who answered how far (each with their `sample`: random or not); once closed, the judge's checks (counts, below), the preferences, and which of its ratings the store lacks (`ratings_stored`, `ratings_missing`), which closing again writes |
+| `blind_reads_list` | a reader | The scope's reads, oldest first, optionally one campaign's: a page of lines (`limit`, 100 unless named) and `next`, the `cursor` of the page after, None on the last. A line here does not count a closed read's stored ratings |
 
 **Several candidates in one sitting.** A pair read is the control against one candidate. For a campaign with several,
 `blind_read_sitting_create` draws one pair read per candidate (on one aspect, `read_aspect`, where its aspects ran
@@ -2197,7 +2278,8 @@ judge's (columns), and on a pass/fail criterion `catch` (of the answers the read
 too) and `false_fail` (of those the reader passed, how many the judge failed), each a count with its exact 95%
 interval and a sentence, `caught 0 of the 2 the reader failed (exact 95% interval 0 to 84%)`. `said` states plainly
 where one side gave every answer one verdict, and where the reader failed (or passed) nothing, so that rate does not
-exist. No kappa, bar or tier is served: where one side gives a single verdict, kappa is 0 or undefined at any agreement. A result judged on
+exist. The intervals count each answer as independent; where one case gave several answers (a pair's two outputs,
+several readers) they are narrower than 95% says, and `said` states it. No kappa, bar or tier is served: where one side gives a single verdict, kappa is 0 or undefined at any agreement. A result judged on
 other wording of a criterion than the read shows (a template edited since) is left out of the draw and counted in
 `excluded`; a read with none left is refused, naming the edit.
 
@@ -2364,7 +2446,7 @@ value, so you set only the ones you want:
 
 | Token | What it sets | Page default, light / dark |
 |---|---|---|
-| `--host-font-body` | body text and headings | `"IBM Plex Sans"` (headings `"IBM Plex Sans Condensed"`), then `system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif` |
+| `--host-font-body` | body text and headings | `"IBM Plex Sans"`, then `system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif` |
 | `--host-font-mono` | ids, expressions, payloads | `"IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace` |
 | `--host-color-text` | text | `#11151b` / `#eef1f5` |
 | `--host-color-muted` | quiet text: captions, tick labels | `#5f6774` / `#8a93a1` |
@@ -2513,7 +2595,7 @@ anything you author. `create_template`, `seed_eval_definitions` and an `update_t
 refuse a dimension that declares neither, naming every one at once; a `"configured"` one needs its config active
 (the seed counts a config the same corpus seeds), and a `"builtin"` one must have none. Every launch checks the same
 before any spend, so a template stored before the declaration existed is refused until `update_template` declares
-its dimensions, and a configured dimension whose config was archived since is refused rather than scored by the
+its dimensions (in place, whatever runs it has), and a configured dimension whose config was archived since is refused rather than scored by the
 engine's prompt. A quick-path `Judge` declares its own dimensions, so an `Eval` that grades with one states
 nothing.
 
@@ -2633,19 +2715,24 @@ given the corpus's name, unless the stored template already gives that name to a
 seed reads on the stored template is never overwritten, only those two fields are written, and `updated_at` stays
 where it was, so no run reads the template as edited. Each template filled is reported under
 `SeedOutcome.presentation_named` with the entries written; a write your store refuses is reported under
-`SeedOutcome.presentation_fill_failed` with its reason, logged at WARNING, and tried again on the next boot. A second
+`SeedOutcome.presentation_fill_failed` with its reason, logged at WARNING, and tried again on the next boot. A name
+that cannot be given (the stored template holds no such goal check, or already gives the name to another check or
+stratum) is reported with why under `SeedOutcome.presentation_skipped`, and logged at WARNING, on every boot until the
+corpus or the stored template changes. A second
 boot writes nothing. The template write is not conditional, so a name an operator gives through `update_template`
 between the seed's read and its write can be lost, the same race two `update_template` calls have. A host pass at
 boot that fills these names through `update_template` can be dropped; `update_template` stays the seam for an
 operator's own names, which the seed then leaves alone, and for archiving a template outright: the courier host's
 operator steps ([`tests/fixtures/courierhost/`](../tests/fixtures/courierhost/__init__.py), section 8) rename a
-stratum that already has a name and retire a scenario through it. Archiving a template this way, like renaming
+stratum that already has a name and retire a scenario through it. It is not the way to change what a template
+measures (its intent, rubric, goal checks, world seed, kind spec and the like): once a run has used the template it
+refuses that edit, so change your corpus and reset the template, or create a new one. Archiving a template this way, like renaming
 a stratum, leaves its `updated_at` where it was, so every run launched before it can still be re-judged, its run summary
 keeps the template's intent and its judges' criteria still read.
 `reset_definitions` runs the same pass after its writes, on
 every corpus template reading `current` after the reset (named in the call or not), so a release step's reset leaves
-no template waiting for the next boot for its names; it reports them under `DefinitionReset.presentation_named` and
-`DefinitionReset.presentation_fill_failed`, the same shapes as the seed's, and `DefinitionReset.render()` prints a
+no template waiting for the next boot for its names; it reports them under `DefinitionReset.presentation_named`,
+`DefinitionReset.presentation_fill_failed` and `DefinitionReset.presentation_skipped`, the same shapes as the seed's, and `DefinitionReset.render()` prints a
 line for each. A name holds at most `DECLARED_NAME_CHARS` characters. A
 check a run summary's or a report's line prints as `GOAL_CHECK` is one worth a declared name: declare it on the
 template (`goal_check_names`) and read it back on that line.

@@ -382,18 +382,22 @@ def test_a_code_only_report_states_the_contrasts_code_tested_against_the_control
     # The campaign's page folds this page, and names each arm by the campaign's label for it.
     # Field accuracy, a score on 0 to 1, is read by the bounded test: every document 0.13 higher over twelve cannot show
     # its mean moved there (p ≈ 0.53), where the t test read the float residue of one shift as a spread (p ≈ 0).
-    assert by_reading["Field accuracy"] == "cannot tell apart"
-    assert by_reading["Turn time"] == "1024tok worse than control (lower is better)"
+    assert str(by_reading["Field accuracy"]).startswith("clearly better")
+    strict = {row["reading"]: row["strict"] for row in statistics.values()}
+    assert (strict["Field accuracy"], strict["Turn time"]) == ("No call", "Worse")
+    assert by_reading["Turn time"] == "clearly worse"
     assert any(
         isinstance(block, DisclosureBlock) and block.source == "comparisons" and "Holm" in block.text
         for block in report.blocks
     )
     (scoreboard,) = [b for b in report.blocks if isinstance(b, TableBlock) and b.name == "scoreboard"]
     assert sum(str(row["arm"]).startswith("▸ ") for row in scoreboard.values()) == 1
-    # Each reading tested on enough cases carries the interval on its change in its own row, read against zero;
+    # Each reading tested on enough cases carries its change's likely range in its own row, read against zero;
     # no chart of the differences stands apart from the table.
     changes = {str(row["reading"].value): row["change"] for row in comparisons.rows}
-    assert {reading for reading, cell in changes.items() if cell.low is not None} >= {"Field accuracy", "Turn time"}
+    drawn = {reading for reading, cell in changes.items() if cell.low is not None}
+    # Field accuracy moved by one amount on every document, so it has no likely range, and draws no line among them.
+    assert "Turn time" in drawn and "Field accuracy" not in drawn
     assert all(cell.zero_line for cell in changes.values() if cell.low is not None)
     assert not [block for block in report.blocks if isinstance(block, ChartBlock) and block.section == "contrasts"]
 
@@ -411,15 +415,16 @@ def test_a_contrast_states_its_figures_on_the_measure_s_one_ruler() -> None:
     # over its six members, the question's pass rate among them (owner, 2026-11-06); each interval's own 1 − α/6 is the
     # family's disclosure's and the glossary's (owner ruling, level in headings).
     # A change reads signed, and it and its interval's ends at two significant figures of the set, as a count does.
-    assert (shown["change"].text, shown["interval"].text) == ("+0.50 s", "+0.45 to +0.55 s")
+    assert (shown["change"].text, turn_time["interval"].text) == ("+0.50 s", "+0.45 to +0.55 s")
     assert (
-        next(column.header for column in comparisons.columns if column.key == "interval")
-        == "95% interval (adjusted for 6 comparisons)"
+        next(column.header for column in statistics.columns if column.key == "interval")
+        == "Stricter 95% interval (adjusted for 6 comparisons)"
     )
     # A program's row has no header, so its interval says its level: 1 − 0.05/6 as text, which reads to two significant
     # figures of the chance it misses (owner ruling, 2026-11-14: a text level rounds as a value does by its interval).
     (row,) = [row for row in contrast_rows(report.bundle) if row["reading"] == "Turn time"]
     assert row["change"] == "+0.50 s (+0.45 to +0.55 s at 99.17%)"
-    # A share on 0–1 is stated as a percent, its cell restated onto that ruler, at the tenth its interval sets.
+    # A share on 0–1 is stated as a percent, its cell restated onto that ruler, in the whole percents its interval sets:
+    # that of a mean on a declared range (stats.reading_mean_interval).
     (accuracy,) = [row for row in statistics.rows if row["reading"].value == "Field accuracy"]
-    assert (accuracy["arm_mean"].text, accuracy["arm_mean"].unit) == ("91.0%", "%")
+    assert (accuracy["arm_mean"].text, accuracy["arm_mean"].unit) == ("91%", "%")

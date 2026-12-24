@@ -14,6 +14,7 @@ alone (``91% (81 to 96)``), and an interval standing alone carries it once, afte
 from __future__ import annotations
 
 import copy
+import itertools
 import html
 import re
 
@@ -21,7 +22,7 @@ from packages.evals.tests.campaign_bundle_support import arms_of, campaign_bundl
 from packages.evals.tests.campaign_page_support import kind_page_of
 from packages.evals.tests.fixtures.toyhost.campaign import toyhost_campaign
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
-from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
+from packages.evals.tests.report_doc_support import converted_doc, snapshot_of, strict_only
 from threetears.evals import Eval
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
@@ -135,10 +136,13 @@ def test_two_arms_compared_on_a_corrected_contrast_head_their_interval_with_its_
     )
     evidence["caption"] = "Two arms' cost, compared."
     held = ReportInput.model_validate(snapshot_of(_KAIRO).report_input)
-    lines = doc_page_markdown(build(ReportDoc.model_validate(doc), held, strict=True)).splitlines()
-    at = lines.index("Two arms' cost, compared.")
-    head = next(line for line in reversed(lines[:at]) if line.startswith("| Row |"))
-    assert head == "| Row | Value | 95% interval (adjusted for 16 comparisons) |"
+    lines = doc_page_markdown(build(ReportDoc.model_validate(doc), strict_only(held), strict=True)).splitlines()
+    at = next(index for index, line in enumerate(lines) if "Two arms' cost, compared." in line)
+    head = next(line for line in lines[at:] if line.startswith("| Row |"))
+    assert head == (
+        "| Row | Value, $ per 1,000 replies | 95% interval (adjusted for 16 comparisons) | Luck alone would do this "
+        "| So |"
+    )
     assert not any("99.69% interval" in line for line in lines)
 
 
@@ -151,10 +155,11 @@ async def test_rule_3_on_a_page_table_an_interval_alone_ends_on_its_unit_and_bes
 
 
 def test_rule_3_in_a_prose_key_an_interval_alone_ends_on_its_unit() -> None:
-    """A prose key: an interval cited alone writes its unit once, after its high end (``27 to 28%``)."""
+    """A prose key: an interval cited alone writes its unit once, after its high end (``26 to 33%``, each
+    candidate's cost read against the control's over the cases both ran, as its row reads it)."""
     held = ReportInput.model_validate(snapshot_of(_KAIRO).report_input)
     figure = resolve("cost.uplift_range", held)
-    assert format_figure(figure, ("pct",), forms=PageForms.of(held)) == "27 to 28%"
+    assert format_figure(figure, ("pct",), forms=PageForms.of(held)) == "26 to 33%"
 
 
 def test_rule_3_in_a_chart_s_tooltip_the_interval_beside_its_figure_carries_no_unit() -> None:
@@ -206,21 +211,21 @@ def test_rule_3_and_signs_in_a_static_evidence_title() -> None:
 
 
 def test_a_mean_s_spread_reads_at_the_mean_s_precision() -> None:
-    """A mean ± its standard error: money's spread to the decimals the mean beside it reads to, ``$3.33 ± $0.09``,
-    never ``$0.088``; a spread too small for them takes the figures that keep it off zero."""
+    """A mean ± its standard error: money's spread to the cent, as the mean beside it, ``$3.33 ± $0.09``; one too
+    small for a cent says so rather than read as none."""
     ruler = reply_cost_ruler([0.00333, 0.00543])
     forms = PageForms.off_page()
     assert forms.ruled_level(ruler, 0.00333).text == "$3.33"
     assert forms.ruled_spread(ruler, 0.000088, mean=0.00333).text == "$0.09"
-    assert forms.ruled_spread(ruler, 0.0000012, mean=0.00333).text == "$0.0012"
+    assert forms.ruled_spread(ruler, 0.0000012, mean=0.00333).text == "under $0.01"
 
 
 def test_a_cost_per_reply_reads_on_the_ruler_the_campaign_s_tables_state_it_on() -> None:
     """One money measure, one ruler on the page: a cost of two cents a reply reads per 1,000 replies on an aspect's
-    page (``$20``), as the scorecard and the written page state it, never ``$0.020`` beside them."""
+    page (``$20.00``), as the scorecard and the written page state it, never ``$0.020`` beside them."""
     ruler = reply_cost_ruler([0.02, 0.03])
     assert ruler.scaled("Production cost") == "Production cost, per 1,000 replies"
-    assert PageForms.off_page().ruled_level(ruler, 0.02).text == "$20"
+    assert PageForms.off_page().ruled_level(ruler, 0.02).text == "$20.00"
 
 
 def _kairo_chart(block: str, query: dict[str, object]) -> list[str]:
@@ -232,20 +237,20 @@ def _kairo_chart(block: str, query: dict[str, object]) -> list[str]:
     evidence["caption"] = "The chart drawn here."
     held = ReportInput.model_validate(snapshot_of(_KAIRO).report_input)
     lines = doc_page_markdown(build(ReportDoc.model_validate(doc), held, strict=True)).splitlines()
-    at = lines.index("The chart drawn here.")
-    head = max(index for index in range(at) if lines[index].startswith("| ") and lines[index + 1].startswith("|---"))
-    return [line for line in lines[head + 2 : at] if line.startswith("| ")]
+    at = next(index for index, line in enumerate(lines) if "The chart drawn here." in line)
+    head = next(index for index in range(at, len(lines)) if lines[index].startswith("|---"))
+    return list(itertools.takewhile(lambda line: line.startswith("| "), lines[head + 1 :]))
 
 
 def test_a_change_chart_over_contrasts_names_its_unit_in_its_values_table() -> None:
     """Diverging bars over the contrasts, a change in points under a ``+num`` format: the values table writes ``pts``
-    on each change and once after its interval, never ``-7.6 | -12.9 to -1.8``."""
+    on each change and once after its interval, never ``-7.6 | -10.4 to -4.8``."""
     rows = _kairo_chart(
         "diverging_bars",
         {"source": "contrasts", "aspect": "character adherence (v2)", "measures": ["passed"], "arms": [], "strata": []},
     )
     assert rows and all(" pts | " in row for row in rows), rows
-    assert any("| -7.6 pts | -12.9 to -1.8 pts |" in row for row in rows), rows
+    assert any("| -7.6 pts | -10.4 to -4.8 pts |" in row for row in rows), rows
 
 
 def test_a_change_chart_over_strata_names_its_unit_in_its_values_table() -> None:

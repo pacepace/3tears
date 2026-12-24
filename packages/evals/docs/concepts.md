@@ -47,19 +47,51 @@ too, so it is checked against people's labels before its scores are leaned on, a
 ### Comparison
 
 A runner given as a mapping, `{"v1": ..., "v2": ...}`: each runner is an arm, every arm runs over the same cases, and
-the first key is the **control** the others are tested against. Each reading gets a delta, an interval, and a
-**verdict**, naming both arms: separated (`v2 better than v1`, `v2 worse than v1`), undecided (`v2 ahead of v1,
-undecided`, or on the question's own reading `v2 ahead of v1, proof pending`, with the change, its interval and how
-strong the evidence is: weak, moderate or strong; which never means "no difference"), `equivalent` (shown inside a margin you declared), or `untested`. With a question asked, only the
-question's own reading, its first grader's, is decided; every other reading is shown and decides nothing. A guardrail is
-decided apart, `held`, `breached` or `undecided`, so a gain elsewhere cannot pay for it.
+the first key is the **control** the others are tested against. The first line is **advice**: switch, or keep what you
+run. Under it each reading gets a difference, an interval and a **verdict** that names both arms: `v2 better than v1`,
+`v2 worse than v1`, `equivalent` (shown inside a margin you declared), `untested`, or undecided (`v2 ahead of v1, proof
+pending`), which never means "no difference". Only the question's own reading, its first grader's, is decided; every
+other reading is shown and decides nothing. A guardrail is decided apart, `held`, `breached` or `undecided`, so a gain
+elsewhere cannot pay for it.
 
 ### Report
 
-What a run tells you. Printed, it is quiet: the verdict, each arm's readings, the top misses, and where the runs and
+What a run tells you. Printed, it is short: the advice and the verdict, each arm's readings, the top misses, and where the runs and
 the report are kept. Written, it is one page, result first ([Reading reports](reading-reports.md)). Never quieted:
 errors, exclusions and their causes, truncation, unpriced spend, the self-judging warning, and how the judge stands
 against people.
+
+## `Eval` and its result, on one screen
+
+`Eval(cases, runner, grader, ...)`:
+
+| Argument | What it is |
+|---|---|
+| `cases` | A list of dicts, or a `.jsonl`, `.json`, `.csv` or `.toml` file. |
+| `runner` | Your function; a `World`'s agent; or a mapping of versions, the first one the control. |
+| `grader` | One or a list: a field name, a function `(case, answer)`, a `Judge`, a goal check. The first decides the question. |
+| `k` | How many times each case is played: 3 unless you say. |
+| `name` | Names the page, and where the runs are kept. |
+| `question` | What a comparison answers, written before it runs. |
+| `margin` | How much worse a version may be and still pass, on the question ([rung 3b](ladder.md#rung-3b-good-enough-within-a-margin)). |
+| `undo` | `"hard"` where a switch is hard to take back: the advice then asks for strong evidence. |
+| `max_cost_usd` | Stops it before the next case once it has spent this much ([cost](cost-and-budgets.md#an-eval-of-your-own)). |
+| `cell_timeout_s` | The longest one case may take: 600 seconds unless you say. |
+| `measure_latency` | Plays one case at a time, so that speed can be compared. |
+
+`python -m threetears.evals FILE` runs it. In code, `result = await my_eval.run()`, and then:
+
+| Call | What it gives |
+|---|---|
+| `print(result)` | What the command line prints. |
+| `result.misses("v2")` | Every trial v2 got wrong, each with its `input`, `answer` and why. |
+| `result.results("v2")` | Every trial, right or wrong, with its `scores`. |
+| `result.contrasts()`, `result.guardrails()` | The rows of those tables, as dicts. |
+| `result.against("v2")` | The same runs read against another control, with nothing run again (`await` it). |
+| `result.write("report")` | The page, in a directory. |
+| `result.exit_code()` | What a build should exit with ([rung 3d](ladder.md#rung-3d-the-gate-in-ci)). |
+
+With one version, leave the name out: `result.misses()`.
 
 ## Every other word is a rung
 
@@ -68,9 +100,10 @@ against people.
 | k | how many times each case is played, because model answers vary | [rung 1](ladder.md#rung-1-your-own-function) |
 | miss | a result the runner got wrong, with why; read them before the means | [rung 1](ladder.md#rung-1-your-own-function) |
 | stratum | a case's kind, so each reading is split by kind | [rung 1](ladder.md#rung-1-your-own-function) |
-| labels, κ, evidence tier | a person's ratings of judged answers, the judge's agreement with them, and how far its scores can be leaned on | [rung 2](ladder.md#rung-2-a-judge-checked-against-a-person) |
-| arm, control, verdict | one version; the version the others are tested against; what the evidence supports | [rung 3a](ladder.md#rung-3a-two-prompts-compared) |
-| margin, guardrail, gate | the difference too small to matter; a reading no arm may get worse on; the CI check over the verdicts | rungs [3b](ladder.md#rung-3b-a-margin-on-a-reading-the-question-does-not-decide), [3c](ladder.md#rung-3c-a-guardrail-decided-on-its-own) and [3d](ladder.md#rung-3d-the-gate-in-ci) |
+| labels, catch rate | a person's verdicts on the answers a judge graded; how many of the bad ones the judge caught | [rung 2](ladder.md#rung-2-a-judge-checked-against-a-person) |
+| arm, control | one version; the version the others are tested against, which is what you run today | [rung 3a](ladder.md#rung-3a-two-prompts-compared) |
+| advice, luck, proof | what to do now; how often two identical versions would differ this much; the evidence a verdict takes | [rung 3a](ladder.md#rung-3a-two-prompts-compared) |
+| margin, guardrail, gate | how much worse you would accept; a reading no arm may get worse on, whatever else it gains; the CI check over both | rungs [3b](ladder.md#rung-3b-good-enough-within-a-margin), [3c](ladder.md#rung-3c-a-guardrail-decided-on-its-own) and [3d](ladder.md#rung-3d-the-gate-in-ci) |
 | factor | one lever of a grid, its arms named as `k=v` pairs | [rung 3e](ladder.md#rung-3e-two-levers-at-once) |
 | world, goal check, did-nothing control | the state an agent acts on; a check of the state it left; the proof that a check can fail | [rung 4a](ladder.md#rung-4a-an-agent-graded-on-the-world-it-leaves) |
 | store, scope, host | where runs are kept; the name they are found by; the value that serves them | [serving](serving.md#keep-your-runs-and-read-them-back) |
@@ -255,15 +288,15 @@ named with `(test setup <digest>)` in a report. These cells, and every contrast 
 variant x rig, and on the candidate model that answered: an arm whose runs under one rig were answered by more than
 one model, or by a model some responses did not name, holds a cell per answering model, each a class of its own
 that names the rig it shares (`Cell.rig_class_id`) and is compared with the control under that rig. Two runs whose
-responses each named no model are two such cells: two silences are no match, and `runs_attest` (coordinate `served_model`) records
-your statement of the model that answered them. An arm answered by one model throughout, or by one silent run
-alone, is one cell under the rig's own class. What each host measure counts is part of the rig: runs that recorded
-two definitions of a measure are under two classes, so they share no cell and no contrast, and a run whose results
-hold a host measure and that recorded no definition is a class of its own, compared with nothing until you state
-its definitions (`runs_attest`, coordinate `measure_definition`) or re-measure it. The cut a cell's claims are
-counted under is part of the same definition (`EvalResult.claim_cut`): it decides how many units a cell has and which
-unit each claim counts toward, so runs counted under two cuts share no cell and no contrast, and a run holding a tally
-stored before cuts were recorded is compared with nothing until a re-measure records it.
+responses each named no model are two such cells: two silences are no match. An arm answered by one model
+throughout, or by one silent run alone, is one cell under the rig's own class. What each host measure counts is part
+of the rig: runs that recorded two definitions of a measure are under two classes, so they share no cell and no
+contrast, and a run whose results hold a host measure and that recorded no definition is a class of its own, compared
+with nothing. The cut a cell's claims are counted under is part of the same definition (`EvalResult.claim_cut`): it
+decides how many units a cell has and which unit each claim counts toward, so runs counted under two cuts share no
+cell and no contrast, and a run holding a tally stored before cuts were recorded is compared with nothing. A run
+launched now records each of these; what a stored run lacks is made good as an
+[upgrade of stored data](adopting-a-host.md#upgrading-what-a-stored-run-did-not-record).
 pass^k splits further: on the measurement context and
 the template revision (see [Measurement context](#measurement-context)).
 
@@ -292,31 +325,16 @@ how a value is read, and moves nothing. A run records every measure's digest at 
 (`EvalRun.measure_definitions`). Runs that recorded two definitions of one measure are two conditions. A run that
 recorded none (stored before runs recorded them, or assembled without a launch) pools with nothing where its
 results hold a host measure, and as it always did where they hold none. A campaign reads it the same way: a
-measure's definition is part of the test setup, so runs under two definitions share no cell and no contrast, and
-an unrecorded run is compared with nothing until you state its definitions. `attest_measure_definitions` records your
-statement of the definitions such runs ran under, touching no result (`EvalRun.measure_attestation`).
-`remeasure_run` reads a stored run again from what its cells stored, through your `HostProfile.measure_rereader`,
-and the run then joins the cell of the definitions it was read under, marked (`EvalRun.measure_remeasures`).
-Nothing is guessed: a stored value your reader does not answer refuses the run, and so does a moved measure that
-declares `shapes_run` (its definition decided what the run did).
+measure's definition is part of the test setup, so runs under two definitions share no cell and no contrast, and an
+unrecorded run is compared with nothing.
 
 A claim criterion's readings are defined by the cut too: how your kind cut each output into segments and units, as
 its claim evidence names it (`ClaimEvidence.segmentation`). A cell has one claim evidence, so its result records the
 one cut its claims are counted under (`EvalResult.claim_cut`), graded or lost, and a run's definitions are its
 recorded map together with the cuts its cells hold. So
 changing your cut needs no `definition_revision` raised by hand: runs under the new cut stand apart from runs under the
-old one on their own, and runs under a cut that did not move (a second kind's) keep pooling.
-
-Name the cuts your kinds cut under today in `HostProfile.claim_cuts` (the quick path's `Claims` declares its own).
-`remeasure_run` then holds every stored cell to them. A cell under a cut you still declare, or any cell where you
-declare none, keeps its counts, and one stored before cells recorded their cut has it read off its trace. A cell under
-a cut you no longer declare is cut again through your `HostProfile.claim_recut`, which answers the cell's claim
-evidence under a current cut from its trace. The engine then counts each stored grade again with each claim's unit read
-off its segment under the new cut, the engine's counts and your derived readings together. The trace keeps the
-evidence its grade graded, and the result's cut records where each segment now sits, so every later count of the cell
-(a re-measure of a moved definition, a re-judge, settling a pending row) is under the new cut. A re-cut moves units and tags only: one that adds, drops, reorders or rewrites a segment is
-your defect, named by segment. With no `claim_recut`, such a run is refused, naming the cut it was counted under and
-your current ones, and it stays in its old cut's cell.
+old one on their own, and runs under a cut that did not move (a second kind's) keep pooling. Name the cuts your kinds
+cut under today in `HostProfile.claim_cuts` (the quick path's `Claims` declares its own).
 
 A contestant's pass^k pools per case over the runs of one pass^k cell (`PassHatKCell`): one context (read at
 today's identity version), one template revision (the template's id and the digest of what it measured that
@@ -569,9 +587,10 @@ arm from any reading.
 #### Control
 The arm every other arm in a campaign is tested against: usually what runs today. It is a variant, not a run,
 so any run of that configuration counts toward it. An `Eval` comparison sets it from its runner mapping's first
-key; elsewhere it is the campaign's first arm, with role `control` (`CampaignArm`), addressed from a run: an arm's
-`from_run_ids` at creation, or `set_campaign_control` (`control_from_run_id` on the `campaign_update` action)
-afterwards. The server records the run's variant key beside its lever map and identity version, as a run records
+key; elsewhere it is the campaign's first arm, with role `control` (`CampaignArm`). Declare it before any run by its
+`coordinates`, a level of each axis the campaign declares (`PlannedArm`): the first run at those levels fixes its
+stack. Or address it from a run: an arm's `from_run_ids` at creation, or `set_campaign_control`
+(`control_from_run_id` on the `campaign_update` action) afterwards. The server records the run's variant key beside its lever map and identity version, as a run records
 its own; nobody types those. A control named after an aspect's first result is named on that aspect's pages as a
 criterion set after its readings were visible.
 Every read resolves it through `resolve_control_arm` to the
@@ -602,16 +621,17 @@ What to do on a comparison, said above its verdict on the first grader's reading
 evidence that it is better reaches moderate (strong where the switch was declared hard to undo, `Eval(undo="hard")`),
 while it is still ahead, and whenever the verdict has decided it better; `keep` the control otherwise. However often
 anyone looks, if the candidate is not really better (on a question with a margin: if it is worse by more than the
-margin), the advice says switch at most one time in three, or one time in ten for a switch declared hard to undo. A
+margin, read as that share of the reading's scale: 5 points are 0.2 of a 1 to 5 score), the advice says switch at most one time in three, or one time in ten for a switch declared hard to undo. A
 program reads
-it as `Result.contrasts()`'s `advice`; the gate reads the verdict, never the advice. See
+it as `Result.contrasts()`'s `advice`; the gate reads the verdict, and fails too on advice to
+keep the control that rests on strong evidence the candidate is worse. See
 [reading a comparison](reading-reports.md#a-small-comparison-on-the-quick-path).
 
 #### Verdict
 What a comparison's evidence supports, per arm and reading: **separated** (printed `v2 better than v1` or `v2 worse
 than v1`, each arm by its label), **undecided** (typed `not_separated`: on a comparison an `Eval` runs, `v2 ahead
-of v1, undecided` with its change, interval and graded evidence; elsewhere **cannot tell apart**: the cases could
-not tell the arms apart, which never means "no difference"), **equivalent** (shown inside a margin the measure declares, and the only verdict that says "good
+of v1, undecided` with its change, interval and graded evidence; elsewhere by its luck, `v2 likely worse than v1`, or
+with no luck figure as undecided, which never means "no difference"), **equivalent** (shown inside a margin the measure declares, and the only verdict that says "good
 enough"), or **untested** (no test could decide). A report names, under Not tested, each measure that declares no
 margin and so can never read equivalent. A guardrail is decided apart, as `held`, `breached` or `undecided`, and a bar as `cleared`, `missed` or
 `undecided`. Each is also a typed value a program reads (`Result.verdicts()`), which the printed words are
@@ -621,8 +641,8 @@ rendered from. See [reading a comparison](reading-reports.md#reading-a-compariso
 A trial the pass rule failed: the runner failed outright (it raised, say), or a goal check failed, the label was
 wrong, a check the host declares fell on its wrong side (on the quick path, a function grader annotated `-> bool` or
 not annotated and given no range, guarded or not), or a judged capability dimension scored under the bar. A grader that is no check is never a miss, whatever it returns, and an
-excluded result never is. `summary.misses()` lists them, each with its reason; [rung 1](ladder.md#rung-1-your-own-function) says how
-to read them.
+excluded result never is. `result.misses()` lists them, each with its reason (`result.misses("v2")` for one arm of a
+comparison); [rung 1](ladder.md#rung-1-your-own-function) says how to read them.
 
 #### Analysis bundle
 Everything code computed about one aspect of a campaign, assembled once and fingerprinted

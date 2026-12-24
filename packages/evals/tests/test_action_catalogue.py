@@ -38,7 +38,7 @@ from threetears.evals.actions import (
 )
 from threetears.evals.actions.catalogue import catalogue_primer
 from packages.evals.tests.catalogue_support import engine_actions_in_catalogue
-from threetears.evals.actions.params import NullIsOmitted
+from threetears.evals.actions.params import NullIsAValue, NullIsOmitted
 from threetears.evals.actions.render import render_cited
 from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.ops import JobHandle, JobsStarted, OpsHost, RunLine
@@ -241,6 +241,36 @@ def test_the_input_schema_is_the_action_enum_and_the_flat_parameters(tools: dict
     declared = {name for action in tools["evals"].actions for name in action.params.model_fields}
     assert flat == declared
     assert all(schema["properties"][name]["description"] for name in flat)
+
+
+class _NoteRequired(EvalBaseModel):
+    note: str = Field(min_length=1, description="A note.")
+
+
+class _NoteCleared(EvalBaseModel):
+    note: Annotated[str | None, Field(min_length=1, description="A note."), NullIsAValue()] = None
+
+
+def test_a_parameter_whose_null_means_something_is_published_as_admitting_it(tools: dict[str, Any]) -> None:
+    """``campaign_update`` tells a null ``control_from_run_id`` from an omitted one, so the model is shown null is
+    accepted there; an optional parameter whose null says nothing more than leaving it out is not."""
+    properties = tools["evals"].input_schema()["properties"]
+    control = properties["control_from_run_id"]
+    assert control["anyOf"] == [{"minLength": 1, "type": "string"}, {"type": "null"}]
+    assert control["description"] and "default" not in control and "title" not in control
+    for unmarked in ("name", "description", "question", "aspect"):
+        assert "anyOf" not in properties[unmarked], unmarked
+
+
+def test_a_parameter_one_action_requires_and_another_clears_with_null_is_one_parameter() -> None:
+    catalogue = ActionCatalogue(
+        [
+            _action(params=_NoteRequired, example={"note": "x"}),
+            _action(name="note_clear", params=_NoteCleared, example={"note": None}),
+        ]
+    )
+    tool = catalogue.mount(ToolSpec(name="notes", description="d", permissions=frozenset({"read"})))
+    assert tool.input_schema()["properties"]["note"]["anyOf"] == [{"minLength": 1, "type": "string"}, {"type": "null"}]
 
 
 # =============================================================================

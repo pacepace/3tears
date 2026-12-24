@@ -46,7 +46,7 @@ CONTROL, CANDIDATE = "P · deepseek-v4.1-flash", "A · qwen3.8-flash"
 
 #: The page's first chart: one change against a margin, its label wider than the room beside the margin's line.
 MARGIN: dict[str, Any] = {
-    "rows": [{"label": CANDIDATE, "value": 10, "lo": -29, "hi": 58, "note": "cannot tell apart"}],
+    "rows": [{"label": CANDIDATE, "value": 10, "lo": -29, "hi": 58, "note": "undecided"}],
     "domain": [-30, 60],
     "fmt": "+pts",
     "level": "95%",
@@ -63,7 +63,7 @@ GROUPED: dict[str, Any] = {
             "value": value,
             "lo": lo,
             "hi": hi,
-            "note": f"{value:+d} pts cannot tell apart" if value else "0 pts cannot tell apart",
+            "note": f"{value:+d} pts undecided" if value else "0 pts undecided",
             "group": group,
         }
         for value, lo, hi, group in (

@@ -16,7 +16,7 @@ pooled: rows of more than one tier are read tier by tier.
 
 The error rate this reading holds under the on-ramp's null (apps as cases, three trials, an arm-by-app spread) is the
 package's certified claim (``small-n.once.onramp`` and ``small-n.continued.onramp.*`` in
-``packages/evals/tests/fixtures/stats_certificate.json``); ``tests/test_onramp_reading.py`` guards that this replay
+``packages/evals/tests/stats_certificate.py``); ``tests/test_onramp_reading.py`` guards that this replay
 hands the package apps as cases, not trials. :func:`simulated_rows` draws stored-shaped rows under that model, for
 the guard and for ``--power``, which says how often a plan of a given size separates an effect.
 """
@@ -256,9 +256,8 @@ def _first_screen(result: Result, *, advised: bool) -> str:
     on, then the proof under it. A secondary check is a lead only, never advice on what to run, so it reads the proof
     alone."""
     printed = result.render().splitlines()
-    # The print opens on the advice only where its verdict line leads on a reading (never under the case floor, where
-    # the rows may still carry one), so the printed line itself says whether it did.
-    if not printed[0].startswith(f"{result.name}: Advice: "):
+    # The print opens on the advice exactly where the rows carry one.
+    if not any(row["advice"] for row in result.contrasts()):
         return printed[0]
     proof = printed[1].removeprefix(f"{result.name}: ")
     return f"{printed[0]} {proof}" if advised else printed[1]

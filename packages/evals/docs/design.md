@@ -97,7 +97,7 @@ Five cases run three times are five pieces of evidence, not fifteen: repeats of 
 comparisons run on per-case means, every interval is computed over cases, and a reading of one case repeated
 has no interval.
 
-**A verdict comes from a corrected test, and "the evidence cannot tell them apart" never means "no difference".**
+**A verdict comes from a corrected test, and "undecided" never means "no difference".**
 Each contrast against the control is `improved`, `regressed`, `equivalent`, `not_separated` or
 `untested`, read off a Holm-adjusted p within one family: the aspect's, where it is asked a question (whenever that was asked: a question set after
 the runs is disclosed, not demoted), or else one exploratory family over every reading on a merit axis (the rig's own readings, such as the judge's time and spend, are on none).
@@ -113,9 +113,12 @@ so a declared rule may stop it early
 Code assigns every judged reading an [evidence tier](reading-reports.md#how-far-a-judged-score-can-be-leaned-on-evidence-tiers)
 from its judge's measured agreement with people and with itself. A comparison between arms can stand on a
 lower tier on one assumption: that the judge's bias is the same for every arm, so it cancels in the difference. The
-engine cannot test that today (no control scores one arm against itself), and it fails where the arms differ in
-something a judge is known to favour apart from the work: model family (a judge scoring its own family's output),
-verbosity or style. A contrast across such arms carries a judge bias of unknown size. An absolute claim needs
+engine does not test that. Its [A/A check](concepts.md#aa-check) reads an arm set up twice against itself (on a host;
+the quick path declares none yet, [#1523](https://github.com/pacepace/3tears/issues/1523)), which shows what the setup
+alone moves and, both sides being one arm, nothing about a bias that follows what arms differ in. The assumption fails
+where the arms differ in something a judge is known to favour apart from the work: model family (a judge scoring its
+own family's output), verbosity or style. A contrast across such arms carries a judge bias of unknown size. An
+absolute claim needs
 agreement with people, since self-consistency measures precision, not accuracy. The one floor: an improvement whose judge has no calibration
 evidence at all (`undetermined` or `insufficient`) is shown and set aside, so it makes no option better; a judge
 measured and found short (`separation`, `incidental`) still counts.
@@ -182,16 +185,13 @@ The owner settled how a report page draws (owner rulings, 2026-11-08). How it pr
 - **A change sits beside its own baseline.** A change prints with the control's level it is measured from, so a
   reader never meets a bare delta. On the code page that level is the change's own baseline, the mean over the cases
   the change is computed on, so the arithmetic closes. A written page's change charts print the control's level as
-  its arm table states it until the report input carries the paired baseline (#1125).
+  its arm table states it until the report input carries the paired baseline (#1126).
 - **Changes per place draw as dots.** A change per stratum, task, lever or configuration is a dot with its interval;
   a bar is kept for a magnitude drawn from zero.
 
-Left for later, each with its issue: refusing a change chart of one row
-([#1124](https://github.com/pacepace/3tears/issues/1124)); the paired baseline on written pages' change charts
-([#1125](https://github.com/pacepace/3tears/issues/1125)); configuration lines only for a factor declared ordered
-([#1126](https://github.com/pacepace/3tears/issues/1126)); one interval level per screen on a written first screen
-([#1128](https://github.com/pacepace/3tears/issues/1128)); and "no variation" in a written page's Full results
-([#1129](https://github.com/pacepace/3tears/issues/1129)).
+Left for later, with its issue ([#1126](https://github.com/pacepace/3tears/issues/1126)): the paired baseline on
+written pages' change charts, configuration lines only for a factor declared ordered, and "no variation" in a written
+page's Full results.
 
 ### The number policy
 
@@ -217,14 +217,14 @@ figure against any other.
      end excludes zero never reads as touching it (`-15 to -0.03 pts`). A judge's preference share keeps off even,
      50%, the same way (`49.7%`, never `50%`), since an end at 50% would hide whether its interval crosses even.
    - A measure with no interval anywhere reads at two significant figures of its least non-zero figure.
-   - Money keeps its own form, one count of significant figures
-     ([cost and budgets](cost-and-budgets.md#how-a-results-cost-is-counted)), chosen once per measure.
+   - Money keeps its own rule: cents under $100, whole dollars from it, by each amount's own size
+     ([cost and budgets](cost-and-budgets.md#how-a-results-cost-is-counted)).
 3. **An interval reads `low to high`.** Its ends read at its figure's precision; a change's ends carry their signs, a
    level's do not. The unit is written once (`-13 to -2 pts`), and not at all under a header that names it. An
    interval whose ends would print alike takes one more decimal, in that interval alone. The kit and the static page
    join an interval the same way.
-   - Money is the one exception: `$` is a prefix, so each end carries it (`$20 ($16 to $25)`). `$16 to 25` would read
-     as a bare 25, and style guides write `$16–$25`.
+   - Money is the one exception: `$` is a prefix, so each end carries it (`$20.00 ($16.00 to $25.00)`).
+     `$16.00 to 25.00` would read as a bare 25.00, and style guides write `$16–$25`.
 4. **A heading states the joint guarantee.** A chart's head reads `95% intervals (adjusted for 16 comparisons)`, a
    column's header `95% interval (adjusted for 16 comparisons)`, and either plain `95%` where nothing is adjusted.
    The package's own words print the per-interval level a correction implies (99.69%) only in Method and the
@@ -652,7 +652,7 @@ accepted but absent ([open problems](open-problems.md)).
 | [Anthropic, "A statistical approach to model evaluations"](https://www.anthropic.com/research/statistical-approach-to-model-evals) (2024-11) | The Miller paper's five recommendations for practitioners: a standard error with every score, clustered standard errors, resampling within questions, paired differences, power analysis. | Adapted | As in the Miller row, with t rather than the normal at small n. |
 | [Bowyer, Aitchison & Ivanova](https://arxiv.org/abs/2503.01747) (ICML 2025); [Brown, Cai & DasGupta](https://doi.org/10.1214/ss/1009213286) (2001) | Central-limit intervals undercover below a few hundred datapoints; use exact or Bayesian methods, and Wilson or Jeffreys intervals for proportions. | Adapted | Every 0/1 measure takes a Wilson interval, so 3 of 3 keeps a width. Means use t, clipped to the measure's scale. A gap with zero spread is read by the bounded test on the measure's declared range on every surface, and with no range is `not_separated`: the exact sign-flip test it once read tests symmetry, not the mean. |
 | [Holm](https://www.jstor.org/stable/4615733) (1979); [Benjamini & Hochberg](https://doi.org/10.1111/j.2517-6161.1995.tb02031.x) (1995) | Control error across a family of tests: the family-wise rate (Holm) or the false discovery rate (BH). | Adapted | Holm runs within each aspect's family where the campaign asks that aspect a question, whenever it was asked, or within one exploratory family otherwise, and a separation needs the adjusted p below α and its interval clear of zero. Across a campaign's aspects, Holm runs again per candidate, gains and drops apart, and over every pair × aspect for a choice; there is no correction across candidates. Only measures on a merit axis join a family (judge latency and judge-inclusive cost stay out), and each contrast's interval is Bonferroni-widened to 1 − α/m. There is no FDR across campaigns. The one sequential reading is the report writer's pairwise preference, its bet fixed for N cases before the first so every prefix keeps α; the fixed-n readings beside it are read once, on every case the arms ran. The run-history lens tests each adjacent pair of runs uncorrected. |
-| [Lakens, equivalence testing (TOST)](https://doi.org/10.1177/1948550617697177) (2017) | Claim "no difference" only when the interval sits inside a declared equivalence margin. | Adapted | A comparison that misses significance reads `not_separated`, which claims no null. A campaign comparison reads `equivalent` only when a paired TOST against the measure's declared margin (`materiality_threshold`) passes after Holm correction; judged dimensions and unpaired tests run no equivalence test. The run-history read applies the same rule per step. The same threshold is the margin a bar's verdict allows. The history read covers engine-core measures, which declare no threshold and on which a host cannot declare one, so no history step reads `equivalent` yet. |
+| [Lakens, equivalence testing (TOST)](https://doi.org/10.1177/1948550617697177) (2017) | Claim "no difference" only when the interval sits inside a declared equivalence margin. | Adapted | A comparison that misses significance reads `not_separated`, which claims no null. A campaign comparison reads `equivalent` only when a paired TOST against the measure's declared margin (`materiality_threshold`) passes after Holm correction; judged dimensions and unpaired tests run no equivalence test. The run-history read applies the same rule per step. The same threshold is the margin a bar's verdict allows. A history step reads `equivalent` only on a host measure that declares both a margin and a range; the engine's own measures it series declare no margin, so their steps never do. |
 | [Waudby-Smith & Ramdas, estimating means of bounded random variables by betting](https://doi.org/10.1093/jrsssb/qkad009) (JRSS-B 2024) | A test of a mean that holds its error rate for any distribution on a known range, at any sample size. | Adopted | Each one-sided test of the TOST on a measure with a declared range (the predictable plug-in bet, its stake capped at 0.9 of the most it could stake without ruin). A t-test on coarse scores claimed `equivalent` at up to fifteen times its rate where a regression broke a few cases outright. |
 | [Gelman & Stern](https://doi.org/10.1198/000313006X152649) (2006) | Test a difference directly. "A moved and B did not" is not evidence that A and B differ. | Adopted | Each contrast is tested against the control itself, and a scope divergence tests the whole's movement minus the part's; neither is inferred from two separate verdicts. |
 | [τ-bench, Yao et al.](https://arxiv.org/abs/2406.12045) (2024); [Chen et al.](https://arxiv.org/abs/2107.03374) (2021) | pass^k is the chance that all k trials succeed, estimated without bias as E[C(c,k)/C(n,k)] from n ≥ k trials. pass@k is "at least one of k". | Adopted | Per case C(c,k)/C(n,k), averaged over the cases with n ≥ k (`compute_pass_hat_k`), reported as the pass^1..pass^K curve with each point's case count. The frontier pools a case's trials across runs of one variant under one measurement context, so a repeat run adds trials rather than a second copy of each case. The field is `pass_hat_k`, never a pass@k name. |
@@ -708,7 +708,7 @@ Most of what follows is established practice; what the engine adds is narrower
 | [Java Technology Compatibility Kit](https://jcp.org/en/resources/guide-tck) | The specification owner ships tests that every implementation runs. | Adopted | The conformance kits a host runs against its own code: the [store kit](adopting-a-host.md#the-store-and-the-conformance-kit-that-proves-it) and the world kit, `check_world_conformance` ([world model](evaluating-agents.md#the-rules-the-contract-enforces)). |
 | [PDDL](https://planning.wiki/ref/pddl) | The domain declares predicates, problems use them, and the planner's language never changes. | Adopted | The goal language has a closed grammar over an open host vocabulary. |
 | [OpenTelemetry GenAI conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-events.md), including `gen_ai.evaluation.result` | Trace model calls as spans, and emit eval scores as events parented to the evaluated span. | Not adopted | Spans are a latency source, never a scoring substrate: prompt content is opt-in and off by default, sampling and attribute limits drop data silently, and the conventions are at Development status. The engine scores stored outputs, the call ledger and the world's end state, and reads spans and latency only through a host's `TraceSink`. |
-| Online evaluation, e.g. [Langfuse](https://langfuse.com/docs/evaluation/overview) | Score live production traces continuously, beside offline experiments. | Not built | Scope: the engine evaluates commissioned runs offline and does not monitor production. |
+| Online evaluation, e.g. [Langfuse](https://langfuse.com/docs/evaluation/overview) | Score live production traces continuously, beside offline experiments. | Not built | Scope: the engine evaluates the runs it launches and the sessions a host records afterwards (witnessed runs), and does not monitor production. |
 
 ### Reporting and communicating uncertainty
 

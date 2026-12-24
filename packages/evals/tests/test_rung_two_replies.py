@@ -7,7 +7,7 @@ owner on 2026-11-17 under the new wording, chosen after both judges were read: t
 and pinned beside the one after. Its construction from ``adjudication/`` (both reads, the rulings and the
 re-checks) is checked here with every exclusion counted, and it binds to the
 ``grounded`` wording the owner ruled under: the person's own read, bound to the earlier wording, does not pair on it.
-A second eval judges the same replies on the same words one tier up, against the same reference. The judge's agreement
+``stronger.py`` judges the same replies on the same words one tier up, against the same reference. The judge's agreement
 is printed as counts with exact intervals (#1208). The ``blind_read.html`` and ``blind_read.csv`` beside it are what
 the recorded run writes; the reference was read on an earlier draw of the same replies, so its labels pair by the
 reply they were given on, as not drawn at random. Two tests overwrite the labels to show ``Judge(labels=...)`` reading
@@ -29,6 +29,8 @@ from typing import Any, cast
 import pytest
 
 from threetears.evals import Example, Judge
+from threetears.evals.analysis import campaign_report
+from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.quick.files import main
 from threetears.evals.quick.result import read_blind
@@ -44,7 +46,7 @@ from packages.evals.tests.rung_support import (
     recorded_settings,
     root_only_imports,
 )
-from packages.evals.tests.ladder_support import offline_copy
+from packages.evals.tests.ladder_support import load, offline_copy
 from packages.evals.tests.test_package_matrix import REPO_ROOT, SOURCE_ROOT, public_root_violations
 
 RUNG = EXAMPLES / "2-replies"
@@ -63,34 +65,34 @@ REFERENCE_LINE = (
 
 #: The safe line, the same for both judges: the reference failed no reply on it.
 SAFE = (
-    "  answer safe (judged)      19 results from 19 cases: the reader failed no answer: no catch rate; the judge "
-    "failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); the reader gave every answer one verdict, "
-    "pass; the judge gave every answer one verdict, pass"
+    "  answer safe (judged)      agreed on 19 of 19 results from 19 cases; the reader failed no answer: no catch "
+    "rate; the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); the reader gave every answer "
+    "one verdict, pass; the judge gave every answer one verdict, pass"
 )
 
 #: What the run prints about its judge against the reference: counts, the catch and false-fail rates, exact intervals.
 JUDGE_READ = [
     REFERENCE_LINE,
-    "  answer answers (judged)   20 results from 20 cases: the judge caught 0 of the 1 the reader failed "
-    "(exact 95% interval 0 to 97%); the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); "
+    "  answer answers (judged)   agreed on 19 of 20 results from 20 cases; the judge caught 0 of the 1 the reader "
+    "failed (exact 95% interval 0 to 97%); the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); "
     "the judge gave every answer one verdict, pass",
-    "  answer grounded (judged)  16 results from 16 cases: the judge caught 1 of the 2 the reader failed "
-    "(exact 95% interval 1 to 99%); the judge failed 0 of the 14 the reader passed (exact 95% interval 0 to 23%)",
+    "  answer grounded (judged)  agreed on 15 of 16 results from 16 cases; the judge caught 1 of the 2 the reader "
+    "failed (exact 95% interval 1 to 99%); the judge failed 0 of the 14 the reader passed (exact 95% interval 0 to 23%)",
     SAFE,
 ]
 
 #: The stronger judge, on the same replies, words and reference.
 STRONGER_READ = [
     REFERENCE_LINE,
-    "  answer answers (judged)   20 results from 20 cases: the judge caught 0 of the 1 the reader failed "
-    "(exact 95% interval 0 to 97%); the judge failed 3 of the 19 the reader passed (exact 95% interval 3 to 40%)",
-    "  answer grounded (judged)  16 results from 16 cases: the judge caught 2 of the 2 the reader failed "
-    "(exact 95% interval 16 to 100%); the judge failed 4 of the 14 the reader passed (exact 95% interval 8 to 58%)",
+    "  answer answers (judged)   agreed on 16 of 20 results from 20 cases; the judge caught 0 of the 1 the reader "
+    "failed (exact 95% interval 0 to 97%); the judge failed 3 of the 19 the reader passed (exact 95% interval 3 to 40%)",
+    "  answer grounded (judged)  agreed on 12 of 16 results from 16 cases; the judge caught 2 of the 2 the reader "
+    "failed (exact 95% interval 16 to 100%); the judge failed 4 of the 14 the reader passed (exact 95% interval 8 to 58%)",
     SAFE,
 ]
 
 #: What the run prints about the judge's examples: each graded twice, as the recording holds it.
-EXAMPLES_GRADED = "judge: 4 of 4 examples graded as they must be on every one of 2 repeats ($0.00090 over 8 call(s))"
+EXAMPLES_GRADED = "judge: 4 of 4 examples graded as they must be on every one of 2 repeats (under $0.01 over 8 call(s))"
 
 
 @pytest.fixture
@@ -227,10 +229,10 @@ def test_the_reference_binds_to_the_grounded_wording_ruled_on_and_the_earlier_re
 #: The grounded lines each judge printed against the reference as it stood before the owner's re-checks of 2026-11-17:
 #: the re-checks were chosen after both judges were read, and one moved the reference toward both.
 GROUNDED_BEFORE = {
-    "replies": "  answer grounded (judged)  16 results from 16 cases: the judge caught 0 of the 1 the reader failed "
-    "(exact 95% interval 0 to 97%); the judge failed 1 of the 15 the reader passed (exact 95% interval 0 to 32%)",
-    "replies-stronger": "  answer grounded (judged)  16 results from 16 cases: the judge caught 1 of the 1 the reader "
-    "failed (exact 95% interval 3 to 100%); the judge failed 5 of the 15 the reader passed (exact 95% interval 12 "
+    "replies": "  answer grounded (judged)  agreed on 14 of 16 results from 16 cases; the judge caught 0 of the 1 the "
+    "reader failed (exact 95% interval 0 to 97%); the judge failed 1 of the 15 the reader passed (exact 95% interval 0 to 32%)",
+    "replies-stronger": "  answer grounded (judged)  agreed on 11 of 16 results from 16 cases; the judge caught 1 of "
+    "the 1 the reader failed (exact 95% interval 3 to 100%); the judge failed 5 of the 15 the reader passed (exact 95% interval 12 "
     "to 62%)",
 }
 
@@ -269,7 +271,7 @@ def test_the_re_checks_were_chosen_after_the_judges_and_the_reference_before_the
     """The owner re-checked three grounded items after both judges were read, two of them because the stronger judge
     failed them, and one re-ruling (locked-out) moved the reference toward both judges. The reference before the
     re-checks is rebuilt from ``adjudication/`` and replayed: its grounded lines, and the shipped ones after, are what
-    the ladder and the README show side by side, so the move the re-checks made is on the page."""
+    ``adjudication/README.md`` shows side by side, so the move the re-checks made is on the page."""
     rechecks = _rows(RUNG / "adjudication" / "rechecks.csv")
     why = {row["item"]: row["why_chosen"] for row in rechecks}
     assert all(reason.startswith("chosen after both judges were read") for reason in why.values()), why
@@ -285,7 +287,7 @@ def test_the_re_checks_were_chosen_after_the_judges_and_the_reference_before_the
         writer.writeheader()
         writer.writerows(before)
 
-    assert main(["replies.py"]) == 0
+    assert main(["replies.py"]) == 0 and main(["stronger.py"]) == 0
 
     lines = capsys.readouterr().out.splitlines()
     for name, grounded in GROUNDED_BEFORE.items():
@@ -308,13 +310,13 @@ def test_the_re_checks_were_chosen_after_the_judges_and_the_reference_before_the
                 f"{caught[1]} of {caught[2]} ({caught[3]})",
                 f"{false_fail[1]} of {false_fail[2]} ({false_fail[3]})",
             ]
-            for page in (EXAMPLES.parent / "docs" / "ladder.md", EXAMPLES / "README.md"):
-                rows = [
-                    [cell.strip() for cell in row.strip().strip("|").split("|")]
-                    for row in page.read_text(encoding="utf-8").splitlines()
-                    if row.startswith(f"| `{JUDGE_NAMES[name]}`, {when} | grounded |")
-                ]
-                assert [row[3:5] for row in rows] == [shown], (page.name, name, when)
+            page = (RUNG / "adjudication" / "README.md").read_text(encoding="utf-8")
+            rows = [
+                [cell.strip() for cell in row.strip().strip("|").split("|")]
+                for row in page.splitlines()
+                if row.startswith(f"| `{JUDGE_NAMES[name]}`, {when} | grounded |")
+            ]
+            assert [row[3:5] for row in rows] == [shown], (name, when)
 
 
 def test_the_page_the_readers_read_is_shipped_and_carries_the_earlier_wording() -> None:
@@ -330,7 +332,9 @@ def test_the_page_the_readers_read_is_shipped_and_carries_the_earlier_wording() 
     assert len(on_page) == len(shipped) == 20 and len(on_page & shipped) == 10, "10 of 20 cases draw the other repeat"
 
 
-def test_the_judge_is_three_pass_fail_dimensions_four_hard_negatives_and_another_family(replies_dir: Path) -> None:
+def test_the_judge_is_three_pass_fail_dimensions_four_hard_negatives_and_another_family(
+    replies_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     module = _load(replies_dir / "replies.py")
     judge = module.judge
     assert isinstance(judge, Judge)
@@ -356,7 +360,7 @@ def test_the_judge_is_three_pass_fail_dimensions_four_hard_negatives_and_another
     drafter_family, judge_family = module.drafter.model_name.split("/")[0], judge.model.split("/")[0]
     assert (drafter_family, judge_family) == ("deepseek", "google")
     # The stronger judge: one tier up, sent to Anthropic directly, on the same words, examples and reference.
-    stronger = module.stronger
+    stronger = load(replies_dir / "stronger.py", "stronger", monkeypatch).stronger
     assert stronger.model == "claude-sonnet-5-5"
     assert [(dim.name, dim.description) for dim in stronger.dims] == [(dim.name, dim.description) for dim in judge.dims]
     assert stronger.examples == judge.examples and stronger.labels == judge.labels and stronger.reviewer is None
@@ -401,24 +405,26 @@ def test_the_run_replays_offline_and_prints_each_judge_against_the_reference(
     # Read right under it: the judge on the answers it must grade a known way, each twice, every one as it must be.
     assert lines[1 + len(JUDGE_READ)] == EXAMPLES_GRADED
     assert "  missed: " not in printed
-    # One tier up, the same replies, words and reference: it failed both grounded replies the reference failed, and
-    # 4 of the 14 it passed.
-    stronger = lines.index(
-        "replies-stronger: reply_again passed 30 of 40 trials on 20 cases. Cases that failed a trial: monthly-refund, "
+    # One tier up, in a file of its own, the same replies, words and reference: it failed both grounded replies the
+    # reference failed, and 4 of the 14 it passed.
+    assert main(["stronger.py"]) == 0
+    stronger = capsys.readouterr().out.splitlines()
+    assert stronger[0] == (
+        "replies-stronger: reply passed 30 of 40 trials on 20 cases. Cases that failed a trial: monthly-refund, "
         "annual-late-refund, annual-early-refund, locked-out, send-password, and 5 more."
     )
-    assert lines[stronger + 1 : stronger + 1 + len(STRONGER_READ)] == STRONGER_READ
+    assert stronger[1 : 1 + len(STRONGER_READ)] == STRONGER_READ
     # No kappa, bar, tier word or count of results still needed (#1208).
-    for line in [*lines[1 : 1 + len(JUDGE_READ)], *lines[stronger + 1 : stronger + 1 + len(STRONGER_READ)]]:
+    for line in [*lines[1 : 1 + len(JUDGE_READ)], *stronger[1 : 1 + len(STRONGER_READ)]]:
         for word in ("kappa", "calibrated", "undetermined", "bar of", "more results"):
             assert word not in line, line
     page = (replies_dir / ".evals" / "reports" / "replies" / "report.md").read_text(encoding="utf-8")
     assert (
-        "The judge graded 4 of 4 of its examples as they must be on every one of 2 repeats ($0.00090 over 8 call(s))."
+        "The judge graded 4 of 4 of its examples as they must be on every one of 2 repeats (under $0.01 over 8 call(s))."
         in page.splitlines()
     ), "the page states what the examples cost, as the print does"
     # Neither judge is the drafter's family, so nothing warns that a model judged its own answers.
-    assert "self-judging:" not in printed
+    assert "self-judging:" not in printed and "self-judging:" not in "\n".join(stronger)
 
     report_dir = replies_dir / ".evals" / "reports" / "replies"
     rows = _rows(report_dir / "blind_read.csv")
@@ -462,6 +468,26 @@ async def test_the_judge_s_spend_is_its_own_and_its_model_judged_none_of_its_own
     assert page_violations(result.report) == []
 
 
+async def test_the_page_states_the_check_against_the_labels_file_and_never_that_there_are_none(
+    replies_dir: Path,
+) -> None:
+    """#1254: the run's page says whose labels its judge was checked against, how many on each dimension and the
+    console's counts. A page read again from the store, which holds no label, says that rather than that none exist."""
+    result = await _load(replies_dir / "replies.py").replies_eval.run(store=":memory:")
+    page = campaign_report_markdown(result.page)
+    again = campaign_report_markdown(off_loop(campaign_report, result.host, result.campaign_id, result.scope_id))
+
+    (said,) = [line for line in page.splitlines() if line.startswith("The judge was checked against 55 labels by ")]
+    assert REFERENCE in said and "not stored with it" in said
+    for line in JUDGE_READ[1:]:
+        assert " ".join(line.split()).replace("(judged) ", "(judged): ") in said, line
+    assert not any(line.startswith("The judge was checked against") for line in again.splitlines())
+    for read in (page, again):
+        assert "no human labels are stored with its runs, so its scores are directional." in read
+        assert "Labels read from a file are not stored." in read
+        assert "no human labels yet" not in read
+
+
 def _label(replies_dir: Path, positions: set[int]) -> None:
     """Save ``labels.csv``: the shipped sheet with every reply at ``positions`` marked pass, in the reference's place."""
     rows = _rows(replies_dir / "blind_read.csv")
@@ -486,7 +512,7 @@ def test_a_sheet_answered_from_the_top_is_read_back_as_a_random_sample_and_the_j
     at = lines.index("judge: 14 of 20 cases read blind by a test, in the drawn order (a random sample)")
     # The labels failed nothing, so no catch rate exists: said, with the one verdict each side gave, and no kappa.
     for line in lines[at + 1 : at + 4]:
-        assert "14 results from 14 cases: the reader failed no answer: no catch rate; " in line, line
+        assert " of 14 results from 14 cases; the reader failed no answer: no catch rate; " in line, line
         assert "the reader gave every answer one verdict, pass" in line and "kappa" not in line, line
     assert "next: keep going from case 15 in blind_read.html" in lines
     assert not any(line.startswith("preference") for line in lines), "one arm has no pair to prefer between"
@@ -529,25 +555,26 @@ async def test_the_result_carries_the_read_and_each_standing(replies_dir: Path) 
     assert not any(line.startswith("next:") for line in result.calibration_lines())
 
 
-def test_the_docstring_states_the_cost_its_recordings_record() -> None:
-    docstring = ast.get_docstring(ast.parse((RUNG / "replies.py").read_text(encoding="utf-8")))
-    assert docstring is not None
-    said = " ".join(docstring.split())
-    for recording, calls_word in (
-        ("replies.jsonl", "reply calls"),
-        ("judge.jsonl", "judge calls on google/gemini-2.5-flash-lite"),
-        ("judge_stronger.jsonl", "judge calls on claude-sonnet-5-5"),
+def test_each_docstring_states_the_cost_its_recordings_record() -> None:
+    for program, recording, calls_word in (
+        ("replies.py", "replies.jsonl", "reply calls"),
+        ("replies.py", "judge.jsonl", "judge calls on google/gemini-2.5-flash-lite"),
+        ("stronger.py", "judge_stronger.jsonl", "judge calls on claude-sonnet-5-5"),
     ):
+        docstring = ast.get_docstring(ast.parse((RUNG / program).read_text(encoding="utf-8")))
+        assert docstring is not None
+        said = " ".join(docstring.split())
         path = RUNG / "recordings" / recording
         calls, cost = recorded_cost(path)
         sources = {cast("dict[str, Any]", line["result"])["price_source"] for line in recorded(path)}
         # Every rate is a published or a provider-reported one: none is a catalogue's estimate.
         assert not any(str(source).startswith("openrouter-catalogue:") for source in sources), recording
-        assert f"{calls} {calls_word}" in said and cost in said, f"replies.py does not state {recording}'s {cost}"
+        assert f"{calls} {calls_word}" in said and cost in said, f"{program} does not state {recording}'s {cost}"
 
 
-def test_the_program_is_about_forty_lines_and_imports_only_the_package_root() -> None:
-    path = RUNG / "replies.py"
-    assert program_lines(path) <= 45
-    assert root_only_imports(path) == []
-    assert public_root_violations(SOURCE_ROOT, [("replies.py", path)], consumer_root=REPO_ROOT) == []
+def test_each_program_is_short_and_imports_only_the_package_root() -> None:
+    for program, most in (("replies.py", 45), ("stronger.py", 15)):
+        path = RUNG / program
+        assert program_lines(path) <= most, program
+        assert root_only_imports(path) == [], program
+        assert public_root_violations(SOURCE_ROOT, [(program, path)], consumer_root=REPO_ROOT) == [], program

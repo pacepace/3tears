@@ -154,7 +154,7 @@ def _calibration(report: Report) -> list[DisclosureBlock]:
 def test_an_unlabelled_judge_is_a_state_with_its_next_step_never_a_failure(g2: Report) -> None:
     (said,) = _calibration(g2)
     assert said.text.startswith(f"Judge {JUDGE} is uncalibrated on ")
-    assert "no human labels yet" in said.text and "directional" in said.text
+    assert "no human labels are stored with its runs" in said.text and "directional" in said.text
     assert re.search(r"Rate about \d+ of its outputs to calibrate it\.$", said.text), "it names the next step"
     assert not [word for word in FAILURE_WORDS if word in said.text.lower()]
 

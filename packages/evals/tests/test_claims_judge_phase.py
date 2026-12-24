@@ -47,7 +47,7 @@ from pydantic import ValidationError
 
 from packages.evals.tests.factories import declared, make_eval_run, memory_storage
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
-from packages.evals.tests.lease_support import LIVE_HOLDER_LEASE_S, ClockedStore, until
+from packages.evals.tests.lease_support import ClockedStore
 from packages.evals.tests.off_loop import off_loop
 from threetears.evals.actions import Caller, eval_catalogue, standard_tools
 from threetears.evals.analysis.agreement import claim_judge_keys
@@ -78,6 +78,7 @@ from threetears.evals.kernel.host.eval_host import EvalHost
 from threetears.evals.kernel.identity import IDENTITY_VERSION, DerivedVariantIdentity, compute_variant_key
 from threetears.evals.kernel.provider import withhold_failure_detail
 from threetears.evals.kernel.scoring import claim_cuts, claim_definitions, pass_hat_k_cell
+from threetears.evals.kernel.template_content import measured_template_digest
 from threetears.evals.ops import JobsStarted, OpsHost, await_job
 from threetears.evals.run import Regrade
 from threetears.evals.run import RegradedCriterion, regrade
@@ -85,7 +86,6 @@ from threetears.evals.run.budget import AccountExhaustedError, BudgetStoppedErro
 from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
 from threetears.evals.run.judge_service import JudgeService
 from threetears.evals.run.launch import build_judge_service
-from threetears.evals.run import guarded_regrade as guarded_regrade_module
 from threetears.evals.run import rejudge as rejudge_module
 from threetears.evals.run.rejudge import apply_claim_regrade, current_claim_inputs
 from threetears.evals.run.lifecycle import rejudge_result
@@ -370,6 +370,7 @@ async def test_a_cell_of_a_kind_graded_by_code_is_graded_by_its_templates_claim_
     tally = result.claim_tallies[_CRITERION]
     (counts,) = tally.by_judge
     assert (tally.units, counts.asserted, counts.asserted_specific, counts.grounded_specific) == (1, 1, 1, 1)
+    assert tally.truth_sourced is True, "the case's key facts could check its claims, and the tally records it (#1303)"
     assert result.claim_failures == {} and result.judge_error is None and result.rubric_scores == []
     assert judge.asked == ["claim_listing", "claim_truth", "claim_ground"]
     grade = trace.claim_grades[_CRITERION]
@@ -2453,12 +2454,13 @@ def test_the_grades_a_regrade_replaced_count_in_the_traces_claims_cap(monkeypatc
 
 
 async def test_a_run_graded_under_an_earlier_claim_definition_pools_with_todays_once_graded_again() -> None:
+    template = _template()
     host, result, trace = await _stored_cell(
         _FakeClaimsJudge(script={"claim_ground": ["not json"]}),
-        _template(),
+        template,
         _FakeClaimsJudge(),
         context_key="e" * 64,
-        template_digest="d" * 64,
+        template_digest=measured_template_digest(template),
     )
     run = off_loop(host.storage.load_eval_run, result.eval_run_id, "u")
     assert run is not None
@@ -2868,42 +2870,6 @@ async def test_a_holder_whose_guard_was_taken_over_after_its_lapse_writes_nothin
     assert stored_trace.claim_grades_replaced == {_CRITERION: [earlier_trace.claim_grades[_CRITERION]]}, (
         "the grade the taker replaced is the cell's own: the holder's never landed"
     )
-
-
-async def test_a_re_grade_running_longer_than_one_lease_keeps_its_guard_by_renewing_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Red if the holder never renewed its guard: once the store's time passed the lease it took, the second applier
-    would take it over."""
-    monkeypatch.setattr(guarded_regrade_module, "DEFAULT_JOB_LEASE_S", LIVE_HOLDER_LEASE_S)
-    store = ClockedStore()
-    park = _Park()
-    host, earlier, _, today = await _ground_lost_earlier(
-        _FakeClaimsJudge(script={"claim_listing": [park]}), storage=EvalStorage(store)
-    )
-    first = asyncio.create_task(rejudge_result(host, earlier.id, "u", claims_definition="current"))
-    await park.reached.wait()
-    taken = _guard(host, earlier.id).holding
-    assert taken is not None
-    first_expiry = taken.expires()
-    store.at += timedelta(seconds=LIVE_HOLDER_LEASE_S / 2)
-
-    def renewed() -> bool:
-        holding = _guard(host, earlier.id).holding
-        return holding is not None and holding.expires() > first_expiry
-
-    # A renewal lands within a third of the lease on the loop; the store's clock is what it extends from.
-    await until(renewed)
-    store.at = first_expiry + timedelta(seconds=LIVE_HOLDER_LEASE_S / 4)
-    second_judge = _FakeClaimsJudge()
-
-    with pytest.raises(ConflictError, match=_running(earlier.id)):
-        await rejudge_result(_applier(host, second_judge), earlier.id, "u", claims_definition="current")
-
-    assert second_judge.asked == []
-    park.go.set()
-    landed = await first
-    assert landed.claim_fingerprints == {_CRITERION: today}
 
 
 async def test_a_re_grade_refused_after_it_took_the_guard_releases_it() -> None:

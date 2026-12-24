@@ -584,6 +584,9 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.kernel.host.ClaimRecutter",
         # The host's web search, which claims grading's web check sends its queries to.
         "threetears.evals.schema.WebSearch",
+        # The unit those searches are billed in: a host counting them selects a run's spend rows, and keys its declared
+        # rate, by this name and never by a copy of the word (#1617).
+        "threetears.evals.schema.QUERY_UNIT",
         # What EvalHost.web_search holds: the factory claim_recheck calls once per job for a fresh WebSearch, so a
         # host's port can read its hot-reloaded rate and settings per job. A host names it to type that field (#1553).
         "threetears.evals.kernel.host.WebSearchFactory",
@@ -631,6 +634,10 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         # checks (TemplateChecks) beside the engine's gates without a stored scope or a full valid create.
         "threetears.evals.run.admit_template",
         "threetears.evals.kernel.host.default_cell_timeout",
+        # What a host's overlay model is declared with: the base its fields' model inherits, and the words a page prints
+        # for a field left unset, so a report says what an arm ran in place of the override it did not make.
+        "threetears.evals.kernel.host.UnsetMeans",
+        "threetears.evals.schema.EvalBaseModel",
         "threetears.evals.kernel.EvalStorage",
         "threetears.evals.kernel.withhold_failure_detail",
         # What a host builds a judge case on a unit dimension from: its own join of the case and unit material would drift
@@ -1094,6 +1101,8 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.analysis.assemble_context_bundle",
         "threetears.evals.analysis.campaign_report",
         "threetears.evals.analysis.create_campaign",
+        # A campaign declared before its runs takes each as it is launched.
+        "threetears.evals.analysis.add_runs_to_campaign",
         # The campaign's page and the code-only readings it opens with, which a host serves and reads back.
         "threetears.evals.analysis.CampaignReport",
         "threetears.evals.analysis.CampaignReadings",
@@ -1259,7 +1268,6 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.schema.DOC_TYPE_FACTS",
         "threetears.evals.schema.DURABLE_DOC_TYPES",
         "threetears.evals.schema.EVAL_DOC_TYPES",
-        "threetears.evals.schema.EvalBaseModel",
         "threetears.evals.schema.ExternalSpend",
         "threetears.evals.schema.JudgeConfig",
         "threetears.evals.schema.OutOfRunSpend",

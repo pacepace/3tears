@@ -368,8 +368,8 @@ async def test_a_claims_eval_with_a_judged_dimension_keeps_its_pass_rate() -> No
     # left unsaid reads as calibrated.
     printed = result.render()
     assert (
-        f"Judge {MODEL} is uncalibrated on answer clear: no human labels yet, so its scores are directional. Rate about "
-        "20 of its outputs to calibrate it."
+        f"Judge {MODEL} is uncalibrated on answer clear: no human labels are stored with its runs, so its scores are "
+        "directional. Labels read from a file are not stored. Rate about 20 of its outputs to calibrate it."
     ) in printed
     assert UNCALIBRATED in printed
 
@@ -882,7 +882,10 @@ def test_a_floor_on_an_aspect_with_no_rate_still_has_a_row_to_settle() -> None:
     (row,) = _lines(page, r"^\| v2 \| .* \| tone \| the 5-point floor holds \|")
     # Worded as what the floor reads there: the share answered, never a pass rate.
     assert "the share answered cannot separate the arms (both 20 of 20)" in row, row
-    assert "A floor reads every rate its clause names, so its count can need more than the share answered's." in page
+    assert (
+        "A floor reads every rate its clause names, so its count can need more than the share answered's: it is the "
+        "count for the rate that needs most." in page
+    )
     assert _lines(page, r"^\| no share answered drops by more than 5 points \| Share answered \|")
     left = page.replace("tone has no pass rate", "")
     assert "pass rate" not in left.lower().replace("such as a pass rate dropping too far", ""), "no other pass rate"

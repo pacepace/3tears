@@ -100,7 +100,8 @@ V0701_BLOCKS = [
     ("not_tested", "disclosure", 3),
     ("not_tested", "table", 1),
     ("methods", "table", 1),
-    ("methods", "disclosure", 6),
+    # How to read the luck figure closes it, once.
+    ("methods", "disclosure", 7),
 ]
 
 QUESTION = "Does the candidate answer support requests as well as production?"
@@ -934,19 +935,17 @@ async def test_a_choice_s_call_on_an_arm_shown_behind_is_recorded_and_the_page_w
 async def test_a_campaign_changed_while_its_readings_were_read_refuses_the_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The second read — the one under the write lock — finds the floors changed since the first: the call was read
-    against another campaign, so it is refused and nothing is written."""
+    """The read the write is made from finds the floors changed since the readings were read: the call was read against
+    another campaign, so it is refused and nothing is written."""
     held, two = await _build_two()
     storage = held.host.storage
-    read = storage.load_campaign
-    reads: list[str] = []
+    read = storage.load_campaign_with_etag
 
-    def changing(campaign_id: str, scope_id: str) -> EvalCampaign | None:
-        reads.append(campaign_id)
-        found = read(campaign_id, scope_id)
-        return found if found is None or len(reads) == 1 else found.model_copy(update={"floors": []})
+    def changed(campaign_id: str, scope_id: str) -> tuple[EvalCampaign | None, str | None]:
+        found, etag = read(campaign_id, scope_id)
+        return found if found is None else found.model_copy(update={"floors": []}), etag
 
-    monkeypatch.setattr(storage, "load_campaign", changing)
+    monkeypatch.setattr(storage, "load_campaign_with_etag", changed)
     with pytest.raises(ConflictError, match="changed while its readings were read"):
         _record(held, two, arm="production")
     monkeypatch.undo()

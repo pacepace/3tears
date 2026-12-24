@@ -18,13 +18,15 @@ from pydantic import Field, ValidationError
 from threetears.evals.actions import render
 from threetears.evals.actions.blind_reads import Rater
 from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage, HappyPathNotApplicable
-from threetears.evals.actions.params import CampaignId, ReadAspect
+from threetears.evals.actions.params import CampaignId, Limit, PageCursor, ReadAspect
+from threetears.evals.kernel.list_pages import LIST_PAGE_SIZE
 from threetears.evals.kernel.claims.cuts import cut_of
 from threetears.evals.kernel.claims.grading import claim_evidence_digest, criterion_fingerprint, criterion_steps
 from threetears.evals.kernel.claims.grading import grade_tally
 from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.kernel.host.eval_host import EvalHost
 from threetears.evals.kernel.offload import run_blocking
+from threetears.evals.kernel.template_content import run_template_digest
 from threetears.evals.ops.claim_reads import (
     CLAIM_READ_ANSWER_ACTION,
     ClaimReadLine,
@@ -178,6 +180,8 @@ class ClaimReadsListParams(EvalBaseModel):
     """``claim_reads_list``."""
 
     campaign_id: Annotated[str | None, get_args(CampaignId)[1]] = None
+    cursor: PageCursor = None
+    limit: Limit = LIST_PAGE_SIZE
 
 
 async def _create(host: OpsHost, caller: Caller, params: ClaimReadCreateParams) -> ClaimReadLine:
@@ -289,7 +293,7 @@ async def _list(host: OpsHost, caller: Caller, params: ClaimReadsListParams) -> 
     eval_host = host.eval_host
     return await run_blocking(
         eval_host.blocking_executor,
-        partial(claim_reads_list, campaign_id=params.campaign_id),
+        partial(claim_reads_list, campaign_id=params.campaign_id, cursor=params.cursor, limit=params.limit),
         eval_host,
         caller.scope_id,
     )
@@ -382,7 +386,13 @@ def _graded_copy(eval_host: EvalHost, run_id: str, scope_id: str, fingerprint: s
         update={"id": str(uuid.uuid7()), "claim_criteria": [*template.claim_criteria, _CONFORMANCE_CRITERION]}
     )
     storage.save_template(copied)
-    copy = run.model_copy(update={"id": str(uuid.uuid7()), "template_id": copied.id})
+    copy = run.model_copy(
+        update={
+            "id": str(uuid.uuid7()),
+            "template_id": copied.id,
+            "template_digest": run_template_digest(copied, run),
+        }
+    )
     storage.save_eval_run(copy)
     text = _CONFORMANCE_SENTENCE
     evidence = ClaimEvidence(segmentation="conformance", segments=(Segment(text=text, unit=0),), documents=())
@@ -584,6 +594,10 @@ def claim_read_actions(workflow: str) -> tuple[Action, ...]:
             handler=_list,
             render=render.render_model,
             example={"campaign_id": "0193a1b2-campaign"},
+            detail=(
+                "Paged: each call reads limit reads (100 unless named) and returns next, the cursor for the page "
+                "after; call again with cursor=next, and the same filter, until next is None to read every read."
+            ),
         ),
     )
 

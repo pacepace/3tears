@@ -150,6 +150,46 @@ def test_a_weighted_mean_or_a_figure_its_cells_do_not_average_to_derives_none(me
     assert cite_if(_key("brisk-s.few", "interval", measure), held) is None
 
 
+def _stating_standard_errors(cases: int | None) -> ReportInput:
+    """r3 with every cell's accuracy stated as a standard error (its half-width over the normal quantile) and no
+    half-width, over ``cases`` cases each, or over no stated count."""
+
+    def restate(data: dict[str, Any]) -> None:
+        for cell in data["cells"].values():
+            for figures in cell["per_arm"].values():
+                stat = figures["accuracy"]
+                stat["sem"] = stat.pop("half_width") / Z95
+                stat.pop("n", None)
+                stat.pop("n_cases", None)
+                if cases is not None:
+                    stat["n_cases"] = cases
+
+    return _changed(restate)
+
+
+@pytest.mark.parametrize("arm", list(HALF_WIDTHS))
+def test_a_cell_stating_only_a_standard_error_brings_its_own_t_half_width(arm: str) -> None:
+    """#1183: over three cases a cell the 95% multiplier is 4.3027, not 1.96, and the overall's half-width is the
+    cells' own half-widths combined: the hand value times 4.3027 / 1.96. Nothing about it is approximate."""
+    held = _stating_standard_errors(3)
+    assert cite(_key(arm, "half_width"), held).value == pytest.approx(HAND_HALF_WIDTH[arm] * 4.302653 / Z95, abs=1e-5)
+    assert "approximate" not in str(cite(_key(arm, "basis"), held).value)
+
+
+@pytest.mark.parametrize("arm", list(HALF_WIDTHS))
+def test_a_standard_error_with_no_count_is_read_by_the_normal_multiple_and_says_it_is_approximate(arm: str) -> None:
+    held = _stating_standard_errors(None)
+    assert cite(_key(arm, "half_width"), held).value == pytest.approx(HAND_HALF_WIDTH[arm], abs=1e-5)
+    assert str(cite(_key(arm, "basis"), held).value).endswith(
+        "; it is approximate, and may be too narrow: a cell states a standard error and no count of cases, so the "
+        "normal multiple stands in for that cell's own"
+    )
+
+
+def test_stated_half_widths_are_combined_as_stated_and_nothing_is_approximate() -> None:
+    assert "approximate" not in str(cite(_key("brisk-s.few", "basis"), _r3()).value)
+
+
 def _without_spread(cell: str, arms: tuple[str, ...] | None = None) -> ReportInput:
     def strip(data: dict[str, Any]) -> None:
         for arm, figures in data["cells"][cell]["per_arm"].items():

@@ -4,8 +4,10 @@
 analyst's submissions in the writing loop, the store gate, and the analyst's ``report_check`` (``ops/analyst.py``),
 which reads it through :func:`doc_verdicts_and_page` for the page it built too. It builds the page strict
 (:func:`~threetears.evals.analysis.report.doc_page.build.build`) and runs the invariants
-(:func:`~threetears.evals.analysis.report.doc_page.checks.check_report_doc`, validity first) over the document and the
-page's text above its appendix. A page that cannot be built strict is a verdict too, naming the field it refused,
+(:func:`~threetears.evals.analysis.report.doc_page.checks.check_report_doc`, validity first) over the document.
+An id code itself printed on the page above its appendix is no verdict on the document: its writer could mend it by no
+revision, and a paid report was once refused for one (#1632). :func:`page_faults` names each, for the write to record
+for its operator. A page that cannot be built strict is a verdict too, naming the field it refused,
 never a crash.
 
 **The gate.** :func:`store_report_doc` re-runs that checker before it stores, on the page as it will be read (the
@@ -52,7 +54,7 @@ from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.doc_page.text import above_appendix_text
 from threetears.evals.analysis.report.campaign.answer_blocks import NO_LONGER_READS
-from threetears.evals.analysis.report.doc_page.checks import DocVerdict, InvariantNumber, check_report_doc
+from threetears.evals.analysis.report.doc_page.checks import PAGE_PATH, DocVerdict, InvariantNumber, check_report_doc
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.errors import NotFoundError, RefusedInput
 from threetears.evals.kernel.report_doc import (
@@ -71,6 +73,7 @@ __all__ = [
     "doc_verdicts_and_page",
     "generation_record",
     "made_line",
+    "page_faults",
     "read_report_doc",
     "store_report_doc",
     "stored_headline",
@@ -127,11 +130,13 @@ def doc_verdicts_and_page(
     :param findings: The editor's findings the page prints in Method; none for a draft.
     :param made: The page's made line; empty for a draft.
     :return: The verdicts, as :func:`doc_verdicts` returns them, and the strict page, or ``None`` where it does not
-        build (its refusal is then the last verdict).
+        build (its refusal is then the last verdict). An id code printed on the page is none of them
+        (:func:`page_faults`); one the document's prose typed is, at its field.
     """
     # The check runs first: only it refuses a chart the page cannot draw (a scoreboard figure that does not exist), and
     # the build would raise on one instead of answering. A document with a block verdict has no page to build, which is
     # one more verdict, at the first block that stops it, as a build's own refusal is.
+    # The page's own words are checked apart (:func:`page_faults`): an id only code printed there is not the document's.
     checked = check_report_doc(doc, report_input)
     blocked = [verdict for verdict in checked if verdict.invariant == _BLOCK_INVARIANT]
     if blocked:
@@ -140,7 +145,21 @@ def doc_verdicts_and_page(
         page = build(doc, report_input, strict=True, findings=findings, made=made)
     except UnresolvableReference as refused:
         return [*checked, _refusal(str(refused))], None
-    return check_report_doc(doc, report_input, above_appendix_text=above_appendix_text(page)), page
+    return checked, page
+
+
+def page_faults(doc: ReportDoc, report_input: ReportInput, page: DocPage) -> list[DocVerdict]:
+    """Each internal id the page prints above its appendix, naming the part that printed it: on a document with no
+    verdict of its own, one code printed, so a defect of this package and nothing its writer can mend.
+
+    :param doc: The document.
+    :param report_input: The report input of the snapshot it was written from.
+    :param page: Its page.
+    :return: The verdicts, all at :data:`~threetears.evals.analysis.report.doc_page.checks.PAGE_PATH`; empty for a page
+        that shows a reader names alone.
+    """
+    found = check_report_doc(doc, report_input, above_appendix_text=above_appendix_text(page))
+    return [verdict for verdict in found if verdict.path == PAGE_PATH]
 
 
 def _refusal(said: str) -> DocVerdict:
@@ -204,7 +223,8 @@ def made_line(record: EvalReportDoc) -> str:
 
     The cost is the dollars spent, or ``unpriced`` when no turn was priced (a model nothing prices, written under a
     token and turn budget), or not known when some turns were unpriced; never ``$0``. A report whose dollar budget
-    admitted turns on prices the host's pricer does not guarantee says its budget was checked against estimates.
+    admitted turns on prices the host's pricer does not guarantee says its budget was checked against estimates. One
+    written on after a tool of its writer broke names the tool, for the operator.
 
     :param record: The stored document, its ``generation`` as :func:`generation_record` wrote it.
     :return: The line.
@@ -237,9 +257,11 @@ def made_line(record: EvalReportDoc) -> str:
     if isinstance(estimated, int) and not isinstance(estimated, bool) and estimated:
         spent += f" (its budget checked against estimated rates on {estimated} of {sent} turns)"
     served_as = f", served as {', '.join(served)}" if served else ""
+    broken = list(dict.fromkeys(str(failure["action"]) for failure in generation["tally"].get("tool_failures", ())))
+    without = f" The writer went on after a tool broke on a call: {', '.join(broken)}." if broken else ""
     return (
         f"Written by {', '.join(models)}{served_as}, {spent}, with analyst skill {skill[:_DIGEST_SHOWN]}, on "
-        f"{record.created_at[:10]}."
+        f"{record.created_at[:10]}.{without}"
     )
 
 

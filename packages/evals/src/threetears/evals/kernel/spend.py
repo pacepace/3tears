@@ -8,12 +8,15 @@ where the resulting figure came from. A tool never prices, so nothing here is sh
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
 from threetears.evals.schema.external_spend import ExternalSpend
 
-__all__ = ["ExternalRateTable", "reported_price_source"]
+__all__ = ["ExternalRateTable", "priced_at_set_rate", "reported_price_source"]
+
+#: What a price source names a figure by where an operator-declared rate priced it.
+_CONFIGURED_RATE = "configured_rate"
 
 
 def reported_price_source(provider: str, *, from_rate_table: bool) -> str:
@@ -29,7 +32,17 @@ def reported_price_source(provider: str, *, from_rate_table: bool) -> str:
         from the provider's own report.
     :return: A provenance string, e.g. ``"search_api:configured_rate"`` or ``"search_api:reported"``.
     """
-    return f"{provider}:configured_rate" if from_rate_table else f"{provider}:reported"
+    return f"{provider}:{_CONFIGURED_RATE}" if from_rate_table else f"{provider}:reported"
+
+
+def priced_at_set_rate(sources: Collection[str], providers: Collection[str]) -> tuple[str, ...]:
+    """The providers among ``providers`` whose spend an operator-declared rate priced, as price sources name them.
+
+    :param sources: Price sources, as :func:`reported_price_source` names them.
+    :param providers: The providers asked about.
+    :return: Each one some of whose spend was priced at a declared rate, in the order given.
+    """
+    return tuple(name for name in providers if f"{name}:{_CONFIGURED_RATE}" in sources)
 
 
 @dataclass(frozen=True)

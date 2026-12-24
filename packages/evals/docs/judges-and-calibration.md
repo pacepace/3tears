@@ -9,8 +9,9 @@ code wherever code can decide; a judge is for judgment ([principles](design.md#p
 
 ## At rung 2: a judge you can check
 
-[Rung 2](ladder.md#rung-2-a-judge-checked-against-a-person) (`examples/2-replies/replies.py`) is the whole quick
-path: `Judge(model, rubric, *, examples=(), labels=None, case_material=None, guard=None)`, listed among the graders.
+[Rung 2](ladder.md#rung-2-a-judge-checked-against-a-person) (`examples/2-replies/replies.py`) shows the whole quick
+path in use, and the three steps to check a judge of your own. This is each part of it in full:
+`Judge(model, rubric, *, examples=(), labels=None, case_material=None, guard=None)`, listed among the graders.
 
 - **`model`** is the judge's model: an id (`"google/gemini-2.5-flash-lite"`, through OpenRouter), a `Model` (to
   share its `recording=`), or any completion client that names its model. Use another family than the runner's. Every surface that lists judges says so when a judge's model also
@@ -188,7 +189,7 @@ examples above state nothing more. On a host, where a template's rubric is regis
 not, naming every such dimension at once. Registration and every launch also refuse `"configured"` with no active
 config, and `"builtin"` beside an active (or launch-selected) one, so no dimension is ever scored by the built-in
 prompt in its config's place, or the reverse. A template stored before the declaration existed reads, and its
-launch is refused until `update_template` declares its dimensions. The declaration is not part of the criterion
+launch is refused until `update_template` declares its dimensions, in place, whatever runs it has. The declaration is not part of the criterion
 (`fingerprint_criterion`), so labels keep pairing across it. The two reserved axes (transcript and outcome) are
 declared by the kind, not by a rubric, and keep taking a config when one is active.
 
@@ -462,7 +463,7 @@ case.
   scenario intent, variation and goal outcomes are context the engine adds around the evidence, so they are not
   part of it.
 - **The criterion** is the dimension's definition, not its id: its name, description, scale and scoring guide
-  (`fingerprint_criterion`). Templates are edited in place, so an id outlives its wording. A label keyed by the id
+  (`fingerprint_criterion`). A template no run has used can be edited in place, and a reset rewords one under the same name, so an id outlives its wording. A label keyed by the id
   would follow an output to a dimension that now asks something else. When you reword a dimension or move it to
   another scale, you get a new criterion, and no earlier label claims it. The rubric axis is not part of the
   criterion. A reserved transcript or outcome axis is its id and its 1-5 scale.
@@ -560,10 +561,13 @@ With one person rating 24 results, some of them differently from the judge, it r
 
 ```text
 answer.grounded (judge-model, built-in prompt builtin:c2362452be2f, temperature 0, request settings unconfirmed):
-undetermined — agreement with people 0.4085 (bounds 0.05449 to 0.7088) over 24 pairs from 24 results, undecided —
-the bounds straddle (bar 0.6 over at least 20 results) — about 35 more results would decide it if agreement holds;
-with its own repeats not measured (bar 0.8 over at least 120 results) — needs 120 results.
+undetermined — agreement with people on 17 of 24 scores over 24 results, not yet clearly enough beyond chance; about
+35 more results would decide it if agreement holds; with its own repeats not measured (needs 120 results).
 ```
+
+The sentence prints counts and no kappa. Kappa still decides the tier (it is what "beyond chance" means) and stands on
+`judge_agreement`; but where one side gave every answer the same score it can only be 0 or undefined, however often the
+two agreed, so there the sentence says that instead, and asks for answers that should score differently.
 
 **Pin a concrete model id for a judge, never an alias.** The served model, as the provider names it in its response,
 is part of the judge's calibration key (`JudgeKey`), so a provider alias that quietly re-points to a new model under
@@ -1172,7 +1176,7 @@ only, since a family that wide cannot separate on a small held-out set.
 |---|---|
 | promote | The primary reads improved on 5 cases or more, no gated reading reads regressed, and every guardrail is held. |
 | keep | The primary reads regressed, a gated reading reads regressed (on too few cases too), or a guardrail is breached. |
-| undecided | Anything else: the evidence cannot tell the primary's arms apart, it improved on too few cases, it is untested, void or not read; or a guardrail not shown held. |
+| undecided | Anything else: the evidence leaves the primary's arms undecided, it improved on too few cases, it is untested, void or not read; or a guardrail not shown held. |
 
 A pass its rule stopped is read as any other: its primary at the stop, the gated readings and guardrails on every
 case run.
@@ -1281,6 +1285,11 @@ excluded cell loses the extractor's spend, or the candidate's. The extractor's i
 model it was declared with, the apparatus, while the model that served each call is recorded per cell on its `judge`
 usage rows. Measures over an extracted set are in the `extracted_set` family, which is judge-graded and never ranked on;
 the host declares it on its measure registry.
+
+**A declined name can be marked.** A reply may name an entity only to rule it out. `EntityExtractor(...,
+mark_declined=True)` has the model say which names the text declines; the grade lists them in `declined_names` and
+counts them nowhere. It is off by default. On, the extractor's identity differs, so these sets never pool with sets
+listed without it.
 
 **Matching is the host's to replace.** The default matches a name or alias after folding case and Unicode
 compatibility forms (`É` is `é`, `ﬁ` is `fi`). It keeps accents (`é` is not `e`) and reads no word list, since both
@@ -1392,7 +1401,12 @@ claim read checks that judgement against people, the page says it reads as a scr
 Beside them, and ranking nothing, each answer's asserted claims are counted true (`_true`), false (`_false`) and
 undetermined (`_undetermined`: no shared evidence settled them), which add up to its asserted claims, and the false
 share of the decided ones (`_false_decided_share`, false over true and false). An undetermined claim is in neither part
-of that share, so an arm that says more than the evidence can check reads neither better nor worse on it.
+of that share, so an arm that says more than the evidence can check reads neither better nor worse on it. Five counts
+say why the undetermined ones are, and add up to them: case evidence in conflict (`_undetermined_conflict`), checked on
+the web and unsettled (`_undetermined_unsettled`), nominated and not checked (`_undetermined_skipped`, which more web
+budget reaches), left by a failed web step (`_undetermined_lost`), and never sent to the web
+(`_undetermined_unsearched`, which a web budget opted in to uncited claims, `WebBudget.nominate = "uncited"`,
+reaches).
 
 - **Truth** is decided by the case's own evidence, the same for every arm: `case_documents` names the field holding it
   (a text, a list of texts, or mappings with `text`, `title` and `url`), or is a callable rendering a case's documents.
@@ -1403,11 +1417,14 @@ of that share, so an arm that says more than the evidence can check reads neithe
   unit of its own, in order) or a `Segment` for a piece outside every unit, a unit spanning several pieces, or your own
   tags. `unit="entry"` names the unit on the page.
 - **The web**: with `search=`, a `WebSearch` port (a `RecordedWebSearch` replays one offline), a claim no case evidence
-  covers that the grader doubts is checked on the web, within `web=`, a `WebBudget`.
+  covers that the grader doubts is checked on the web, within `web=`, a `WebBudget`. With
+  `WebBudget(nominate="uncited")`, every claim no case evidence covers goes to the web check, within the same budget,
+  the doubted ones first; one naming a key entity is first asked again against that entity's key facts, and a key fact
+  it then cites decides it before any page can.
 
 A `Claims` with nothing to check a claim against (no `case_documents`, no `search`, no `grounded_in`) is refused,
-since its every reading would read 0. With `grounded_in="run"` alone, nothing decides truth, and the result says its
-false claims were not checked. The run's judge model is the grader's, so an eval graded by a `Judge` and `Claims`
+since its every reading would read 0. With `grounded_in="run"` alone, nothing decides truth, so the result shows no
+figure for its false claims and says they were not checked. The run's judge model is the grader's, so an eval graded by a `Judge` and `Claims`
 gives both one model, and calls the `Judge`'s client for both.
 
 ## What to read next
@@ -1417,6 +1434,6 @@ gives both one model, and calls the `Judge`'s client for both.
 - [Reading the guardrails](reading-reports.md#reading-the-guardrails): held, breached and undecided in a report.
 - [Principles](design.md#principles): code checks facts, a judge assesses judgment, people check the judge.
 - [Evaluating a tool-using agent](evaluating-agents.md): grading what an agent *did*, with no judge.
-- `examples/2-replies/replies.py`: a judged run on a judge of another family, checked against an adjudicated reference
-  (`labels.csv`: a person's blind read, adjudicated by that person where a model's blind read disagreed), with a
-  stronger judge checked against the same reference beside it.
+- `examples/2-replies/replies.py`: a judged run on a judge of another family, checked against a person's reference
+  (`labels.csv`), and `stronger.py`, a stronger judge checked against the same one.
+  [How the reference was made](../examples/2-replies/adjudication/README.md) says what it cannot show.

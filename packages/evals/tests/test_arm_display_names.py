@@ -170,17 +170,23 @@ def _draft(report_input: ReportInput, words: str = "") -> ReportDoc:
     """A document recommending the first candidate, naming it by ``{arm:<id>}`` in its recommendation and its claim,
     the claim drawing every measure by arm; ``words`` appended to the recommendation."""
     first = _candidate(1)
+    # Page one compares what the question is decided on: the pass rate, where the input corrects its contrast.
+    held = [each for each in (*report_input.contrasts, *report_input.exploratory) if each.arm == first]
+    contrast = next(iter(sorted(held, key=lambda each: each.measure != "passed")), None)
+    compared = {"arms": [first], "measures": [contrast.measure]} if contrast is not None else None
     return ReportDoc.model_validate(
         {
             "schema": "report-doc/1",
             "story": "status",
             "headline": "The evidence supports no call yet.",
             "lede": "Each block below shows what the campaign read.",
+            "compare": compared,
+            "also_tested": "The other arms were also tested, and the tables below hold each." if compared else None,
             "recommends": [first],
             "confidence": {
                 "form": "low",
                 "caveats": [
-                    {"id": caveat.id, "material_if": "It would move the call were one made."}
+                    {"id": caveat.id, "material_if": "it moves the call, were one made"}
                     for caveat in every_caveat(report_input)
                 ],
             },
@@ -228,7 +234,7 @@ def _labels(node: Any) -> Iterator[str]:
 
 
 def _doc_page_surfaces(page: DocPage) -> dict[str, list[str]]:
-    """Where the document's page prints an arm: its prose, the options table, the arms key and the chart's labels."""
+    """Where the document's page prints an arm: its prose, the arms key and the chart's labels."""
     (claim,) = page.claims
     (evidence,) = claim.evidence
     assert evidence.chart is not None and isinstance(evidence.chart.chart, ChartBlock)
@@ -236,7 +242,6 @@ def _doc_page_surfaces(page: DocPage) -> dict[str, list[str]]:
     assert drawn is not None
     return {
         "prose": [above_appendix_text(page)],
-        "options": _cells(page.options, "option"),
         "arms key": _cells(page.arms_key.table, "arm"),
         "chart": list(_labels(drawn[1])),
     }
@@ -395,7 +400,7 @@ def test_a_name_capitalised_in_prose_rendering_instead_fails_the_surfaces_check(
     page = build(_draft(unmade), unmade, strict=True)
     surfaces = _doc_page_surfaces(page)
     assert _PRINTED[1] in surfaces["prose"][0], "the control: the mutation capitalises the prose"
-    assert _COMPUTED[1] in " | ".join(surfaces["options"]), "the control: the tables print the name as made"
+    assert _COMPUTED[1] in " | ".join(surfaces["arms key"]), "the control: the tables print the name as made"
     with pytest.raises(AssertionError):
         _assert_printed_everywhere(page)
 
@@ -437,13 +442,20 @@ def test_the_code_only_page_prints_a_computed_name_by_the_same_rule() -> None:
 # --- the arms key's Configuration column ---------------------------------------------------------------------------
 
 
-def test_the_configuration_column_names_each_setting_by_its_reader_name_and_keeps_values_as_written() -> None:
-    """A setting reads by the package's reader name (``chunk tokens``, never ``chunk_tokens``), the model and every
-    value as written."""
-    settings = dict(zip(_cells(_page().arms_key.table, "arm"), _cells(_page().arms_key.table, "settings"), strict=True))
-    assert settings["control"] == "extractor-v2 · chunk tokens 256tok · retriever top k 3"
-    assert settings[_PRINTED[2]] == "extractor-v2 · chunk tokens 1024tok · retriever top k 5"
-    assert not any("_" in cell for cell in settings.values())
+def _settings(table: TableBlock) -> dict[str, dict[str, str]]:
+    """Each arm's settings on the arms key, by the arm's name, then each setting's head."""
+    columns = [column for column in table.columns if column.key.startswith("setting:")]
+    return {row["arm"].figure: {column.header: row[column.key].text for column in columns} for row in table.rows}
+
+
+def test_the_arms_key_heads_each_setting_by_its_reader_name_and_keeps_values_as_written() -> None:
+    """Each setting is a column headed by the package's reader name (``Chunk tokens``, never ``chunk_tokens``), the
+    model and every value as written."""
+    table = _page().arms_key.table
+    settings = _settings(table)
+    assert settings["control"] == {"Model": "extractor-v2", "Chunk tokens": "256tok", "Retriever top k": "3"}
+    assert settings[_PRINTED[2]] == {"Model": "extractor-v2", "Chunk tokens": "1024tok", "Retriever top k": "5"}
+    assert not any("_" in column.header for column in table.columns)
 
 
 def test_a_setting_the_input_names_reads_by_that_name() -> None:
@@ -453,8 +465,11 @@ def test_a_setting_the_input_names_reads_by_that_name() -> None:
         update={"factors": [Factor(id="chunk_tokens", name="Chunk size", levels=[Level(id="256tok")])]}
     )
     page = build(_draft(named), named, strict=True)
-    (control,) = [row for row in page.arms_key.table.rows if row["arm"].value == "control"]
-    assert control["settings"].value == "extractor-v2 · Chunk size 256tok · retriever top k 3"
+    assert _settings(page.arms_key.table)["control"] == {
+        "Model": "extractor-v2",
+        "Chunk size": "256tok",
+        "Retriever top k": "3",
+    }
 
 
 def test_on_r2_both_columns_read_the_declared_names() -> None:
@@ -464,15 +479,14 @@ def test_on_r2_both_columns_read_the_declared_names() -> None:
     held = fixture_inputs()["r2"]
     factors = {factor.id: factor.name for factor in held.factors}
     assert (factors["reasoning"], factors["retry"]) == ("Reasoning budget", "Retry on failure"), "the control"
-    rows = {
-        row["arm"].value: row["settings"].value
-        for row in arms_key(held, block_look(held, fact_arms(held)), forms=PageForms.of(held)).table.rows
-    }
+    rows = _settings(arms_key(held, block_look(held, fact_arms(held)), forms=PageForms.of(held)).table)
     for arm in held.arms:
         settings = arm.settings
-        assert rows[printed_arm_name(arm)] == (
-            f"{settings['model']} · Reasoning budget {settings['reasoning']} · Retry on failure {settings['retry']}"
-        )
+        assert rows[printed_arm_name(arm)] == {
+            "Model": str(settings["model"]),
+            "Reasoning budget": str(settings["reasoning"]),
+            "Retry on failure": str(settings["retry"]),
+        }
 
 
 def test_a_computed_name_and_a_setting_read_one_lever_reader_name() -> None:

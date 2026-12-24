@@ -1,9 +1,9 @@
 """Rung 3, ``examples/3-invoices/``: two prompts compared on 30 invoices, one concept a file, replayed offline.
 
-- 3a ``compare.py``: two arms, a control and a verdict;
-- 3b ``margin.py``: a margin on total, which 30 invoices cannot yet show equivalent;
-- 3c ``guardrail.py``: a guardrail decided apart from the contrasts, undecided, so the door exits 4;
-- 3d ``ci.py``: the gate in CI, which writes the report and exits by the gate;
+- 3a ``compare.py``: two arms and a question on what the app must get right, the whole invoice, which v2 leads on;
+- 3b ``margin.py``: is low effort no worse than high, within a margin 30 invoices cannot settle;
+- 3c ``guardrail.py``: a guardrail decided apart from the question, undecided, so the door exits 4 on a winning arm;
+- 3d ``ci.py``: the gate in CI, which writes the report and exits by the result, a run that did not finish included;
 - 3e ``grid.py``: two levers at once, four arms named as ``k=v`` factors, read again against another control.
 
 Each runs here as a reader runs it, from a copy of the directory with no key set, so its models can only replay
@@ -22,12 +22,13 @@ from types import ModuleType
 
 import pytest
 
+from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK
 from threetears.evals import Eval, Result
 from threetears.evals.analysis.report.campaign.provenance import COST_ROUTING_CAVEAT
 from threetears.evals.analysis import AnalysisContextBundle, campaign_report_html
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.report.serialize_md import report_markdown
-from threetears.evals.kernel import strict_response_format
+from threetears.evals.kernel import RECORD_ENV, strict_response_format
 from threetears.evals.quick.files import main
 from threetears.evals.quick.continuation import UNKEPT_SENTENCE
 from threetears.evals.schema import ClientRequestSettings
@@ -60,19 +61,20 @@ RECORDING = RUNG / "recordings" / "invoices.jsonl"
 #: The grid's high-effort cells, recorded apart from the low-effort ones every other file replays.
 RECORDING_HIGH = RUNG / "recordings" / "invoices-high.jsonl"
 #: The question the rung declares, word for word.
-QUESTION = "Does v2 read the currency an invoice charges in right more often than v1?"
+QUESTION = "Does v2 read a whole invoice right more often than v1?"
 CASES = [json.loads(line) for line in (RUNG / "invoices.jsonl").read_text(encoding="utf-8").splitlines()]
 
 
 #: What to do, said above the result on the print, the aspect's page and the campaign's.
-_ADVICE = "Advice: keep v1. v2 is behind it."
+_ADVICE = "Advice: switch to v2. At worst it is 1 point behind v1."
 
 #: The result's sentences on every surface: the decision, then the figures it rests on, as the contrasts table
 #: prints them.
 _LEAD = (
-    "Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be "
-    "as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy "
-    "was right on 90 for v1 and 89 for v2."
+    "Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points ahead of v1. The "
+    "interval allows v2 to be as much as 1 point worse or 38 better. The evidence that v2 is better is strong (14); "
+    "proving it needs evidence of 22. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was "
+    "met on 88 of 89 for v2."
 )
 
 
@@ -100,7 +102,7 @@ def _asked(module: ModuleType, k: int) -> list[RecordedPrompt]:
     ]
 
 
-@pytest.mark.parametrize("file", ["compare.py", "margin.py", "guardrail.py"])
+@pytest.mark.parametrize("file", ["compare.py", "guardrail.py"])
 def test_the_recording_covers_every_prompt_both_arms_send(
     file: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -112,12 +114,15 @@ def test_the_recording_covers_every_prompt_both_arms_send(
     )
 
 
-def test_the_grid_s_two_recordings_cover_its_cells_at_each_effort(
+def test_the_two_recordings_cover_the_grid_s_cells_at_each_effort(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The low-effort cells send what every other file sends; the high-effort cells the same prompts at high effort."""
+    """The low-effort cells send what compare.py sends; the high-effort cells the same prompts at high effort.
+    margin.py's two arms are two of these cells, v2 at each effort."""
     offline_copy("3-invoices", tmp_path, monkeypatch)
     module = load(Path("grid.py"), "grid", monkeypatch)
+    margin = load(Path("margin.py"), "margin", monkeypatch)
+    assert margin.within_margin.k == module.grid.k
     for recording, effort in ((RECORDING, "low"), (RECORDING_HIGH, "high")):
         settings = ClientRequestSettings(max_tokens=8192, reasoning_effort=effort)
         RecordedCompletions.check_covers(recording, _asked(module, module.grid.k), settings=settings)
@@ -142,7 +147,7 @@ async def test_3a_offline_it_replays_two_arms_against_the_control_and_leads_on_t
 
     assert len(served.calls) == 180
     assert result.control == "v1" and list(result.arms) == ["v1", "v2"]
-    assert result.grader_readings == ("accuracy", "number", "due", "total")
+    assert result.grader_readings == ("whole_invoice", "accuracy", "number", "due", "total")
     # Every other arm is read against the control on every reading; with no margin, none can read equivalent.
     assert {row["outcome"] for grader in result.grader_readings for row in result.contrasts(grader)} == {
         "not_separated"
@@ -150,25 +155,51 @@ async def test_3a_offline_it_replays_two_arms_against_the_control_and_leads_on_t
     assert result.guardrails() == [] and not result.gate().failed and result.exit_code() == 0
 
 
-async def test_3b_a_margin_lets_total_read_equivalent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """compare.py's runs with a 20-point margin on total. The question is decided on its own reading, currency's
-    accuracy, alone; total is a secondary reading, shown with its interval against the margin (13 points either
-    side, at the 90% the question's family reads at) and decided on nothing, so it reads no verdict of equivalence
-    however tight its interval."""
+async def test_3a_the_gain_is_all_on_the_noisy_scans(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """What the ladder tells its reader to look at next: v1 misses only noisy scans, and v2 reads those."""
+    offline_copy("3-invoices", tmp_path, monkeypatch)
+    module = load(Path("compare.py"), "compare", monkeypatch)
+    result = await module.compare.run(store=":memory:")
+    by_kind = {
+        arm: {kind: said.split(" ")[0] for kind, said in row["strata"].items()}
+        for arm in result.arms
+        for row in result.strata(arm, reading="Whole invoice score")
+    }
+    assert by_kind == {
+        "v1": {"clean": "100%", "multi-currency": "100%", "noisy-OCR": "43%"},
+        "v2": {"clean": "100%", "multi-currency": "100%", "noisy-OCR": "97%"},
+    }
+
+
+async def test_3b_thirty_invoices_cannot_show_low_effort_within_five_points_and_the_page_says_how_many_would(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A question of "no worse" is asked with its margin: the advice keeps the control, naming how far behind low effort
+    could be, and the page's To settle table counts and prices the cases that would show it."""
     offline_copy("3-invoices", tmp_path, monkeypatch)
     module = load(Path("margin.py"), "margin", monkeypatch)
 
     result = await module.within_margin.run(store=":memory:")
-    (total,) = result.contrasts("total")
-    assert (total["outcome"], total["interval"]) == ("not_separated", "-13 to +13 pts at 90%")
-    assert {row["outcome"] for grader in ("accuracy", "number", "due") for row in result.contrasts(grader)} == {
-        "not_separated"
-    }
+    assert result.control == "high" and result.margin == 0.05
+    printed = str(result).splitlines()
+    assert printed[0] == (
+        "margin: Advice: keep high. low could be up to 15 points behind high, past the 5 points you allow."
+    )
+    (whole,) = result.contrasts("whole_invoice")
+    assert (whole["outcome"], whole["interval"]) == ("not_separated", "-15 to +12 pts at 90%")
+    page = campaign_report_markdown(result.page).splitlines()
     assert (
-        "| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | -13 to +13 pts | v2 level with v1, undecided (a "
-        "secondary reading, which the question leaves open); immaterial: the observed delta is inside the margin of "
-        "±20 pts on Total score, which does not show the true difference is that small | 30 paired |"
-    ) in campaign_report_markdown(result.page).splitlines()
+        "| low | 125 cases, $0.07 | 206 cases, $0.12 | margin | no worse than the 5-point margin | Pass rate | its "
+        "interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 16) |"
+    ) in page
+    # What the saving is worth beside that margin: both arms' cost, on the scoreboard's scale.
+    assert any(
+        line.startswith(
+            "| Production cost, per 1,000 replies | $0.13 ($0.10 to $0.16) | $0.07 ($0.04 to $0.10) | -$0.06 |"
+        )
+        for line in page
+    )
+    assert not result.gate().failed and result.exit_code() == 0
 
 
 async def test_3c_offline_it_replays_both_prompts_and_decides_the_guardrail_apart(
@@ -189,12 +220,13 @@ async def test_3c_offline_it_replays_both_prompts_and_decides_the_guardrail_apar
     # Never "no difference", never "not separated": the campaign's lead sentence, then what the guardrail means.
     assert lines[5] == f"**{_ADVICE} {_LEAD} v2 may do worse than v1 on the No invented total score guardrail.**"
     # The one failure cause beside checks and the judge heads its own column; no legend line is needed under it. Both
-    # prompts cost well under a cent per invoice, so the cost column reads per 1,000 replies. The page prints a cost,
+    # prompts cost under ten cents per 1,000, so the cost column reads per 1,000,000 replies. The page prints a cost,
     # and its provider routing is said in the methods, not between the result and the scoreboard (owner reading,
     # 2026-11-06): the scoreboard follows the result.
-    assert lines[7] == "**Scoreboard**" and COST_ROUTING_CAVEAT in report_markdown(result.report)
-    assert lines[9] == (
-        "| Arm | Ran | Usable | Passed | Failed by check | Failed by judge | Model failed | Cost per 1,000 replies |"
+    assert lines[7] == HOW_TO_READ_LUCK
+    assert lines[9] == "**Scoreboard**" and COST_ROUTING_CAVEAT in report_markdown(result.report)
+    assert lines[11] == (
+        "| Arm | Ran | Usable | Passed | Failed by check | Failed by judge | Model failed | Cost per 1,000,000 replies |"
     )
     assert page_violations(result.report) == []
 
@@ -202,7 +234,7 @@ async def test_3c_offline_it_replays_both_prompts_and_decides_the_guardrail_apar
     assert isinstance(result, Result) and result.control == "v1" and list(result.arms) == ["v1", "v2"]
     # The question round-trips to the result and to its campaign, the graders' order with it.
     assert result.question == module.invoices.question == QUESTION
-    assert result.grader_readings == ("accuracy", "number", "due", "total", "no_invented_total")
+    assert result.grader_readings == ("whole_invoice", "accuracy", "number", "due", "total", "no_invented_total")
     for summary in result.arms.values():
         assert summary.status == "completed" and (summary.n_results, summary.n_excluded) == (90, 0)
     assert result.fields == ("currency", "number", "due", "total")
@@ -213,10 +245,11 @@ async def test_3c_offline_it_replays_both_prompts_and_decides_the_guardrail_apar
     # The guardrail's Decision cell is on its row's ruler, points for a rate, beside the interval and margin columns
     # that state it so; the interval is its own column's, the level in that column's header.
     (guarded,) = result.guardrails()
-    assert (guarded["interval"], guarded["margin"]) == ("-13 to +13 pts", "2 pts")
+    assert (guarded["interval"], guarded["margin"]) == ("-15 to +13 pts", "2 pts")
     assert guarded["decision"] == (
         "undecided: v2 may be worse than v1 by more than the margin (the interval reaches both sides of -2 pts, the "
-        "declared margin, so the arm is shown neither within it nor beyond it)"
+        "declared margin, so the arm is shown neither within it nor beyond it; 1 trial was not read on it, counted at "
+        "both ends)"
     )
     # In a comparison each arm's guardrail line says what the comparison decided, never that it takes one.
     printed = str(result)
@@ -242,8 +275,8 @@ async def test_3c_its_page_leads_on_its_question_s_measure_with_the_guardrail_v2
     result = await module.invoices.run(store=":memory:")
     lines = campaign_report_markdown(result.page).splitlines()
     first_screen = lines[: lines.index(next(line for line in lines if line.startswith("## ")))]
-    # The page quotes the declared question and leads on its measure, the first grader (the classifier's accuracy), as
-    # the printed line does, decided rather than a lead; the guardrail warns as loudly as a broken floor, beside the
+    # The page quotes the declared question and leads on its measure, the first grader (the whole invoice), as the
+    # printed line does, decided rather than a lead; the guardrail warns as loudly as a broken floor, beside the
     # lead and never in its place, and picks no arm.
     assert lines[0] == "# invoices"
     assert lines[1] == f'"{QUESTION}"'
@@ -268,7 +301,8 @@ async def test_3c_its_page_leads_on_its_question_s_measure_with_the_guardrail_v2
     assert not [line for line in lines if line.startswith("On classify, the evidence cannot tell a drop")]
     assert module.invoices.margin is None and result.margin is None
     assert (
-        "| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | -1 to +26 | — | cannot tell apart |"
+        "| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | 2% of the time | likely better | +6 to +27 "
+        "| -1 to +26 | — | No call |"
     ) in lines
     assert "no worse than the margin" not in "\n".join(lines)
 
@@ -282,6 +316,7 @@ def test_3d_run_as_a_script_in_ci_it_writes_the_report_and_exits_4_by_the_gate(
 
     out = capsys.readouterr().out
     assert out.startswith("invoices: ") and "v1 (control): 90 result(s)" in out
+    assert "gate FAILED: 1 of 8 verdict(s)" in out and "  failed: guardrail No invented total score, v2 vs v1:" in out
     html = (copy / "report" / "report.html").read_text(encoding="utf-8")
     assert what_runs(html) == [], "the page runs the kit's script and nothing else"
     (written,) = (copy / "report").glob("bundle-*.json")
@@ -289,6 +324,27 @@ def test_3d_run_as_a_script_in_ci_it_writes_the_report_and_exits_4_by_the_gate(
     assert bundle.fingerprint() in html
     assert (copy / "report" / "report.md").is_file()
     assert exited.value.code == 4, "guardrail.py's guardrail is undecided, so the gate fails the step"
+
+
+def test_3d_a_run_that_did_not_finish_fails_the_step_though_its_gate_read_nothing_to_fail_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A prompt edited and not recorded: the run stops at the first call the recording lacks. The step exits by the
+    result, so it fails; ``gate().failed`` alone would pass it, its verdicts untested."""
+    copy = offline_copy("3-invoices", tmp_path, monkeypatch)
+    shared = (copy / "invoice.py").read_text(encoding="utf-8")
+    (copy / "invoice.py").write_text(shared.replace("never add up", "never sum"), encoding="utf-8")
+    step = (copy / "ci.py").read_text(encoding="utf-8")
+    (copy / "ci.py").write_text(
+        step.replace("from guardrail import invoices", "from compare import compare as invoices")
+    )
+    with pytest.raises(SystemExit) as exited:
+        runpy.run_path(str(copy / "ci.py"), run_name="__main__")
+
+    out = capsys.readouterr().out
+    assert exited.value.code == 1
+    assert out.startswith("compare: v2 failed, so there is no verdict: ") and f"{RECORD_ENV}=missing" in out
+    assert "gate undecided: none of 6 verdict(s) is one it fails on" in out
 
 
 def test_3c_run_from_the_command_line_it_says_why_it_exits_4_in_one_line(
@@ -302,7 +358,7 @@ def test_3c_run_from_the_command_line_it_says_why_it_exits_4_in_one_line(
     assert out[-1] == (
         f"exit 4: {_LEAD} The gate failed on guardrail No invented total score, v2 vs v1: undecided: v2 may be worse "
         "than v1 by more than the margin (the interval reaches both sides of -2 pts, the declared margin, so the arm is "
-        "shown neither within it nor beyond it)."
+        "shown neither within it nor beyond it; 1 trial was not read on it, counted at both ends)."
     )
 
 
@@ -326,27 +382,33 @@ async def test_3e_the_grid_crosses_two_factors_and_reads_one_lever_against_anoth
     assert len(high.calls) == recorded_spend(RECORDING_HIGH)[0] == 180
     for summary in result.arms.values():
         assert summary.status == "completed" and (summary.n_results, summary.n_excluded) == (90, 0)
-    # High effort costs more per reply on either prompt, and a cost regression fails the gate like any other.
-    regressed = [verdict for verdict in result.gate().gated if verdict.outcome == "regressed"]
-    assert [verdict.heading for verdict in regressed] == ["Production cost", "Production cost"]
-    assert result.exit_code() == 4
-    # The same runs read against another control, no run repeated: the prompt's effect at high effort.
-    again = await result.against(_CELLS[2])
-    assert again.control == _CELLS[2] and again.run_ids == result.run_ids
+    # Against what runs today the advice is the dearest cell; asked what high effort adds once v2 is in, it is to keep
+    # v2 at low effort. The question's own reading is the only one decided, so a dearer cell fails no gate.
+    assert str(result).splitlines()[0] == (
+        "grid: Advice: switch to Prompt v2, effort high. At worst it is 4 points behind Prompt v1, effort low."
+    )
+    assert not result.gate().failed and result.exit_code() == 0
+    # The same runs read against another control, no run repeated: what high effort adds once v2 is in.
+    again = await result.against(_CELLS[1])
+    assert again.control == _CELLS[1] and again.run_ids == result.run_ids
+    assert str(again).splitlines()[0] == (
+        "grid, against Prompt v2, effort low: Advice: keep Prompt v2, effort low. Prompt v2, effort high is ahead, but "
+        "a switch needs evidence of 9 and this is weak (1.2)."
+    )
     # Read again, it asks what the grid asked, on the same readings in the same order.
     assert again.question == result.question and again.grader_readings == result.grader_readings
-    assert {row["arm"] for row in again.contrasts("accuracy")} == set(_CELLS) - {_CELLS[2]}
+    assert {row["arm"] for row in again.contrasts("whole_invoice")} == set(_CELLS) - {_CELLS[1]}
 
 
-def test_3e_run_as_a_script_it_prints_the_grid_then_reads_it_against_the_high_effort_control(
+def test_3e_run_as_a_script_it_prints_the_grid_then_reads_it_against_v2_at_low_effort(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     copy = offline_copy("3-invoices", tmp_path, monkeypatch)
     runpy.run_path(str(copy / "grid.py"), run_name="__main__")
     out = capsys.readouterr().out.splitlines()
     assert out[0].startswith("grid: ") and "Prompt v1, effort low (control): 90 result(s): 90 scored" in out
-    assert [line for line in out if line.startswith("grid, against Prompt v1, effort high: ")]
-    assert "Prompt v1, effort high (control): 90 result(s): 90 scored" in out
+    assert [line for line in out if line.startswith("grid, against Prompt v2, effort low: ")]
+    assert "Prompt v2, effort low (control): 90 result(s): 89 scored, 1 failed by the candidate" in out
 
 
 def test_3e_replayed_twice_the_grid_prints_the_same_lines(
@@ -425,33 +487,34 @@ async def test_3e_a_factor_arm_reads_by_its_declared_factors_on_the_lead_the_sco
     assert all(
         any(f"({_SHOWN[cell]}, repeat " in line for cell in _CELLS) for line in printed if line.startswith("  case ")
     )
-    # A program's rows, and the exit line, say the same names.
-    rows = result.contrasts("accuracy")
+    # A program's rows, and what a gate says it failed on, say the same names.
+    rows = result.contrasts("whole_invoice")
     assert {(row["arm"], row["contrast"], row["control"]) for row in rows} == {
         (cell, _SHOWN[cell], control) for cell in _CELLS[1:]
     }
-    why = result.why_failed()
-    assert why is not None and f"{_SHOWN[_CELLS[2]]} worse than {control}" in why
+    why = result.gate(fail_on=["not-separated"]).why()
+    assert f"{_SHOWN[_CELLS[2]]} ahead of {control}" in why
     # The campaign's page, as Markdown and as the browser reads it, names each arm so too.
     page = [campaign_report_markdown(result.page), unlinked(campaign_report_html(result.page))]
     assert all(_SHOWN[cell] in text for cell in _CELLS for text in page)
     for surface in (lead, "\n".join(printed), why, *page):
         assert _ENGINE_NAMES.search(surface) is None, _ENGINE_NAMES.search(surface)
     # Read against another control, its name and its page's title name that control the same way.
-    again = await result.against(_CELLS[2])
-    assert again.name == f"grid, against {_SHOWN[_CELLS[2]]}"
-    assert again.render().splitlines()[2:4] == [UNKEPT_SENTENCE, f"{control}: 90 result(s): 90 scored"]
+    again = await result.against(_CELLS[1])
+    assert again.name == f"grid, against {_SHOWN[_CELLS[1]]}"
+    assert again.render().splitlines()[3:5] == [UNKEPT_SENTENCE, f"{control}: 90 result(s): 90 scored"]
 
 
-@pytest.mark.parametrize("example", [COMPARE, MARGIN, GUARDRAIL], ids=lambda path: path.name)
+@pytest.mark.parametrize("example", [COMPARE, GUARDRAIL], ids=lambda path: path.name)
 def test_the_docstring_states_what_the_recording_cost(example: Path) -> None:
     calls, dollars = recorded_spend(RECORDING)
     assert stated_spend(example) == (calls, round(dollars, 4))
 
 
-def test_the_grid_s_docstring_states_what_its_high_effort_recording_cost() -> None:
+@pytest.mark.parametrize("example", [MARGIN, GRID], ids=lambda path: path.name)
+def test_the_docstring_states_what_the_high_effort_recording_cost(example: Path) -> None:
     calls, dollars = recorded_spend(RECORDING_HIGH)
-    assert stated_spend(GRID) == (calls, round(dollars, 4))
+    assert stated_spend(example) == (calls, round(dollars, 4))
 
 
 @pytest.mark.parametrize("recording", [RECORDING, RECORDING_HIGH], ids=lambda path: path.name)
@@ -460,7 +523,7 @@ def test_the_recording_holds_no_key_material(recording: Path) -> None:
 
 
 #: Each file's ceiling in non-blank lines, its docstring included: one concept a file keeps each one short.
-_LINE_CAPS = {"invoice.py": 15, "compare.py": 20, "margin.py": 20, "guardrail.py": 22, "ci.py": 10, "grid.py": 28}
+_LINE_CAPS = {"invoice.py": 18, "compare.py": 20, "margin.py": 20, "guardrail.py": 22, "ci.py": 12, "grid.py": 28}
 
 
 @pytest.mark.parametrize("example", FILES, ids=lambda path: path.name)

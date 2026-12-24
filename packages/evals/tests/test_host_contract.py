@@ -692,6 +692,7 @@ _SELF_KEYED_PAYLOAD_READERS: dict[str, tuple[tuple[str, str], ...]] = {
     # module's schema, not a host's. Separately, a comparison's plainly named arm states its name on
     # its RUN's payload under the module's arm key, which the module's own arm-lever reader reads back:
     # the run payload is not the case payload, so the arm is not nested under the case key.
+    "quick/ran.py": (("RAN_KEY", "ran_payload"),),
     "quick/one_call.py": (("_CASE_KEY", "_case_payload"), ("_ARM_PAYLOAD_KEY", "_arm_payload")),
     # A world run's kind seeds each cell from the starting state the eval stored beside the case, under
     # the world module's own key, which that module writes and reads.
@@ -1293,6 +1294,26 @@ def test_a_host_measure_named_like_a_core_measure_is_refused(name: str) -> None:
         MeasureRegistry([*TOYHOST_MEASURES, _host_measure(name)], families=(TOYHOST_EXTRACTION_FAMILY,))
     renamed = MeasureRegistry([_host_measure(f"host_{name}")])
     assert renamed.names == (f"host_{name}",), "the refusal is of the name, not of the measure"
+
+
+def test_a_host_measure_declared_with_no_family_is_refused_naming_it() -> None:
+    """A report would describe it as a phase timing: milliseconds, lower is better, whatever the host declared."""
+    unplaced = _host_measure("host_throughput").model_copy(update={"family": None})
+
+    with pytest.raises(MeasureRegistrationError, match="host_throughput declares no family") as refused:
+        MeasureRegistry([unplaced])
+
+    assert "mechanical" in str(refused.value), "the refusal says which family to declare"
+
+
+def test_a_host_measure_declared_with_neither_family_nor_type_is_refused_too() -> None:
+    """Its own words are a declaration; only the engine's answer for a name nobody describes is none."""
+    unplaced = _host_measure("host_throughput").model_copy(
+        update={"family": None, "data_type": None, "higher_is_better": None, "value_range": None}
+    )
+
+    with pytest.raises(MeasureRegistrationError, match="host_throughput declares no family"):
+        MeasureRegistry([unplaced])
 
 
 # --- observed_model_levers names levers this host declares ------------------------------------------

@@ -264,7 +264,7 @@ def analyst_facts_actions() -> tuple[Action, ...]:
         ),
         Action(
             name="contrasts_list",
-            summary="List the corrected contrasts of each arm against the control, and the families correcting them.",
+            summary="List each arm's contrasts against the control, corrected and exploratory, and the correcting families.",
             workflow=FACTS_WORKFLOW,
             permission="read",
             params=ContrastsListParams,
@@ -274,9 +274,11 @@ def analyst_facts_actions() -> tuple[Action, ...]:
             paged=True,
             example=snapshot,
             detail=(
-                "Each contrast carries its delta, interval, verdict, adjusted p, level and materiality, and its "
+                "Each contrast carries its delta, interval, luck, verdict, adjusted p, level and materiality, and its "
                 "confounds by caveat id (caveats_list says what each touches). A contrast whose arm and measure the "
-                "snapshot holds on more than one aspect is keyed by its aspect. Without a limit a page holds as many "
+                "snapshot holds on more than one aspect is keyed by its aspect. Luck is how often two identical arms "
+                "would differ this much, and the verdict says the direction as strongly as it supports; the interval, "
+                "a stricter test's, may reach zero beside a low luck, and says how big the difference could be. Without a limit a page holds as many "
                 f"contrasts as fit one result, up to {CONTRASTS_LIMIT}."
             ),
         ),
@@ -344,7 +346,8 @@ def analyst_facts_actions() -> tuple[Action, ...]:
                 "first (source stated); then the ones what it holds implies (source implied), each with matters_if: "
                 "a judge it does not describe (judge_unstated), judges stated uncalibrated on some dimensions "
                 "(judge_partly_uncalibrated), no control (no_control), no gate, floor or margin declared "
-                "(nothing_declared), a gate a surviving option clears with no interval on its figure, stated or derived "
+                "(nothing_declared), a check a pass is made of read on a smaller share of one arm's trials "
+                "than of another's (pass_check_unread:<aspect>), a gate a surviving option clears with no interval on its figure, stated or derived "
                 "from its cells (point_estimate:<criterion>), a gate a surviving option clears on a figure whose interval reaches "
                 "past the line (borderline:<criterion>), a pick among three candidates or more (best_of_n). Cite each "
                 "by its id. "

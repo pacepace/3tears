@@ -23,7 +23,6 @@ from threetears.evals.analysis.report.aspect.common import (
 from threetears.evals.analysis.report.aspect.contrasts import _comparison_blocks
 from threetears.evals.analysis.report.aspect.guardrails import _guardrail_blocks
 from threetears.evals.analysis.report.aspect.readings import _label_blocks, _readings_blocks, _strata_blocks
-from threetears.evals.analysis.report.cost_unit import money_ruler
 from threetears.evals.analysis.floors import (
     FloorVerdict,
     SampleProjection,
@@ -52,12 +51,12 @@ from threetears.evals.kernel.surface import DecisionSurface
 
 
 def _dollars(amount: float | None, ruler: MeasureRuler, forms: PageForms) -> str | None:
-    """A cost as the scoreboard prints it, on its ruler and in its one form (the one owner of money's scale, #993):
+    """A cost as the scoreboard prints it, on its ruler (the one owner of money's scale, #993):
     ``$3.09`` per 1,000 replies beside every other arm's; None where none was measured."""
     if amount is None:
         return None
-    if ruler.money is None or not is_money(ruler.unit):
-        raise ValueError("a cost is spelled on a money ruler, and this one holds no form")
+    if not is_money(ruler.unit):
+        raise ValueError(f"a cost is spelled on a money ruler, and this one is in {ruler.unit!r}")
     return forms.ruled_level(ruler, amount, measure=FLOOR_COST_MEASURE, kind="measure").text
 
 
@@ -76,9 +75,9 @@ def _decision_blocks(
     Where a floor is unclear, a ``To show the floors hold``
     table follows: for each unclear floor, what showing it holds needs if the arms do not differ and if they differ as
     observed, each count with its cost
-    (:func:`~threetears.evals.analysis.floors.floor_projection`), then one line saying how each count was
-    found and that it is about, what repeats do, and, where holding needs more cases than the run used on every side,
-    that it does. A floor broken or held projects nothing.
+    (:func:`~threetears.evals.analysis.floors.floor_projection`), then one line saying how often a run of a count
+    shows it and that it is about, what repeats do, and, where holding needs more cases than the run used on every
+    side, that it does. A floor broken or held projects nothing.
     """
     control = _control_key(bundle)
     read = _floor_verdicts(bundle, arm)
@@ -97,8 +96,8 @@ def _decision_blocks(
     projected: list[tuple[FloorVerdict, str, SampleProjection]] = []
     joined: list[SampleProjection] = []
     pointed = False
-    per_case = case_cost_usd(bundle)
     for key, verdicts in read.items():
+        per_case = case_cost_usd(bundle, (control, key))
         if (together := floors_projection(verdicts, per_case_usd=per_case)) is not None:
             # Only an unclear floor projects: holding is what more cases can show.
             joined.append(together)
@@ -209,28 +208,14 @@ def _projection_blocks(
         TableColumn(key="none", header="If no difference"),
         TableColumn(key="observed", header="If as observed"),
     ]
-    # Every projected cost the table states is one set of totals, in one form (#993).
-    costs = money_ruler(
-        (
-            forms.projected_cost(cost)
-            for verdict, _, projection in projected
-            for need in (
-                (projection.if_observed,)
-                if isinstance(verdict.floor.clause, CostLower)
-                else (projection.if_none, projection.if_observed)
-            )
-            if (cost := projection.cost(need)) is not None
-        ),
-        per=0,
-    ).form
     rows: list[dict[str, CellValue]] = [
         {
             "floor": forms.said(verdict.statement),
             "arm": name,
             "none": None
             if isinstance(verdict.floor.clause, CostLower)
-            else projected_cell(projection, projection.if_none, costs, forms=forms),
-            "observed": projected_cell(projection, projection.if_observed, costs, forms=forms),
+            else projected_cell(projection, projection.if_none, forms=forms),
+            "observed": projected_cell(projection, projection.if_observed, forms=forms),
         }
         for verdict, name, projection in projected
     ]

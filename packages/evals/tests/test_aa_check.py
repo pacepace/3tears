@@ -26,14 +26,23 @@ from typing import Any
 
 import pytest
 
-from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
+from threetears.evals.analysis import (
+    AnalysisContextBundle,
+    assemble_context_bundle,
+    inspect_analysis_bundle,
+    inspect_campaign_bundle,
+)
 from threetears.evals.analysis.bundle.assemble import assemble_aspects
+from threetears.evals.analysis.service import assemble_campaign_bundle
 from threetears.evals.analysis.caveats import REMEDY_OF_REASON
 from threetears.evals.analysis.answer import shown_better
 from threetears.evals.analysis.checks import Check
+from threetears.evals.analysis.errors import UnstatedFigure
+from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.analysis.report_input_build import report_input
-from threetears.evals.kernel import CampaignArm
+from threetears.evals.analysis.luck import luck_p
+from threetears.evals.kernel import CampaignArm, RefusedInput
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.host import HostProfile, MeasureRegistry
 from threetears.evals.kernel.identity import IDENTITY_VERSION
@@ -47,8 +56,10 @@ from packages.evals.tests.factories import (
 )
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
+from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
 from packages.evals.tests.simulation_support import family_verdicts
+from packages.evals.tests.writer_host_support import doc_analysis_over
 
 CONTROL, CANDIDATE = "control-model", "candidate-model"
 
@@ -237,6 +248,16 @@ class TestTheControlRunTwiceIsAnAACheckBesideTheQuestion:
                 assert check.interval == pytest.approx(rule.interval, rel=1e-9, abs=1e-12), name
         assert _on(bundle, "field_accuracy")[0].result == "not_met", "the seeded drift reaches its branch"
 
+    def test_each_check_says_how_often_luck_alone_would_set_its_two_copies_that_far_apart(self) -> None:
+        bundle, written = seeded_aa_campaign(cases=12, seed="luck")
+        for name in READINGS:
+            first, again = written[("first", name)], written[("again", name)]
+            cases = sorted(first)
+            expected = luck_p([first[case] for case in cases], [again[case] for case in cases], paired=True)
+            (check,) = _on(bundle, name)
+            assert check.luck == pytest.approx(expected), name
+            assert check.luck is not None and 0.0 < check.luck <= 1.0
+
 
 class TestEachResult:
     def test_two_set_ups_that_separated_are_not_met_for_identical_arms_separated(self) -> None:
@@ -378,6 +399,28 @@ class TestOneFamilyOverEveryAspect:
             assert single.checks == [], "the family is the campaign's: an aspect read alone cannot hold it"
             assert joined.checks
 
+    def test_inspecting_one_aspect_shows_its_checks_as_the_campaign_bundle_has_them(self) -> None:
+        """An operator inspecting an aspect whose improvement the report set aside sees the check that set it aside
+        (#1524), for the campaign as it stands and for a stored analysis' input alike."""
+        campaign, corpus, _ = self._two_aspects((0.0, 0.25))
+        host = toyhost_host(profile=_profile())
+        for run in corpus.load_eval_runs(campaign.run_ids, campaign.scope_id):
+            host.storage.save_eval_run(run)
+            for result in corpus.query_eval_results_by_run(run.id, campaign.scope_id):
+                host.storage.save_eval_result(result)
+        host.storage.save_campaign(campaign)
+        analysis, _insights = doc_analysis_over(assemble_campaign_bundle(host, campaign.id, campaign.scope_id))
+        host.storage.save_analysis(analysis)
+
+        for joined in assemble_campaign_bundle(host, campaign.id, campaign.scope_id).aspects:
+            now = inspect_campaign_bundle(host, campaign.id, campaign.scope_id, aspect=joined.aspect)
+            stored = inspect_analysis_bundle(host, analysis.id, campaign.scope_id, aspect=joined.aspect)
+            assert joined.checks
+            assert now.bundle.checks == stored.bundle.checks == joined.checks
+            assert stored.reproduces_generation is True, "the checks move no fingerprint"
+        with pytest.raises(RefusedInput, match="has 2 aspects"):
+            inspect_campaign_bundle(host, campaign.id, campaign.scope_id)
+
 
 class TestASeparatedCheckSetsTheCoveredImprovementsAside:
     """What a check of the rig does to the contrasts it covers, in the report input every reader reads."""
@@ -416,6 +459,18 @@ class TestASeparatedCheckSetsTheCoveredImprovementsAside:
         assert contrast.state is None
         assert not [caveat for caveat in read.caveat_list or () if caveat.reason == "identical_arms_separated"]
         assert shown_better(read, contrast.arm)
+
+    def test_a_contrast_s_keys_read_the_check_beside_it_and_none_where_no_arm_ran_twice(self) -> None:
+        read = self._read(cases=40, seed="quiet")
+        contrast = self._accuracy(read)
+        assert contrast.aa is not None and contrast.aa.luck is not None
+        stem = f"contrast.{contrast.arm}.field_accuracy"
+        assert resolve(f"{stem}.aa_delta", read).value == contrast.aa.delta
+        assert resolve(f"{stem}.aa_luck", read).value == contrast.aa.luck
+
+        once = self._read(control_again=False)
+        with pytest.raises(UnstatedFigure, match="set up twice"):
+            resolve(f"contrast.{self._accuracy(once).arm}.field_accuracy.aa_delta", once)
 
     def test_a_contrast_the_check_does_not_cover_is_never_set_aside_by_it(self) -> None:
         read = self._read(drift=0.25, groups=("launch-1", "launch-1", "launch-2"))

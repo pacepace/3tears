@@ -5,9 +5,11 @@ A row per selected row, in the input's order (the arms in the chart's order), co
 ==============  ===================================================================================================
 source          columns
 ==============  ===================================================================================================
-readings        the arm, its change in points with its interval, the pipeline's reading
+readings        the arm, its change in points with its interval, how often luck alone would do this, and what the
+                change comes to by it (the pipeline's reading where the input holds no luck)
 contrasts       the arm, the measure (naming the aspect where two aspects' contrasts share it), the change (a
-                rate's in points) with its interval, the verdict
+                rate's in points) with its interval, how often luck alone would do this, and what it comes to by it
+                (the strict test's verdict where the input holds no luck)
 measures,       wide: a row per arm, a column per measure holding its figure (its mean, else the statistic a
 judged,         criterion on it reads) with its interval; money stated per 1,000 of what it counts (per 1,000
                 replies for money per reply)
@@ -33,6 +35,11 @@ levers          the setting (or the two an interaction crosses), the move, the e
                 level, and an interaction's verdict
 ==============  ===================================================================================================
 
+**A change is read by its luck.** Wherever the input holds how often luck alone would give the change a row prints
+(:mod:`~threetears.evals.analysis.report.keys.luck`), whatever source drew it, a compare row's and a setting's effect
+included, the row says that figure and what the change comes to by it, so its verdict never disagrees with its luck. A
+contrast or a reading with none says it was not measured and keeps the strict test's answer.
+
 **Wide, so paired figures sit side by side.** An arm's pass rate, cost and latency are one row, each in its
 measure's column headed by its reader name, rather than three rows a reader pairs by eye.
 
@@ -48,10 +55,8 @@ holds, and so does a measure's column the query names: a dash there says the inp
 An arm is the kit's chip (its tag and name); every number is spelled by the package's number rule, an absent one a dash;
 a row an analysis computed (compare, settle, levers) prints each figure as its key reads it, so the table and prose
 citing the key read alike.
-Money reads in one form per column (#993), chosen from every amount the column holds, its intervals' ends included
-(:meth:`~threetears.evals.analysis.report.forms.PageForms.money_columns`, :func:`~threetears.evals.kernel.numbers.money_form`):
-each amount to two significant figures, cents at least, one more only where two would print an interval's ends alike,
-and per 1,000 where one is under a cent; a change column's set is its changes'. A query's arms keep the rows of those
+Money reads by its one rule (:func:`~threetears.evals.kernel.numbers.spell_dollars`), per 1,000 more of what it counts
+where cents say too little of the column. A query's arms keep the rows of those
 arms, on sources whose rows are of no one arm too.
 """
 
@@ -63,7 +68,8 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from threetears.evals.analysis.quantities import MONEY, is_money
 from threetears.evals.analysis.report.blocks import CellValue, TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import OPEN_ABOVE
-from threetears.evals.analysis.report.cost_unit import MoneyRuler
+from threetears.evals.analysis.report.cost_unit import MoneyRuler, per_count
+from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_UNKNOWN, LUCK_WITHHELD, UNDECIDED, UNDECIDED_NO_LUCK, likely_range_level
 from threetears.evals.analysis.report.number_forms.printed import ColumnMoney
 from threetears.evals.analysis.report.parts.charting import (
     ChartContext,
@@ -80,11 +86,25 @@ from threetears.evals.analysis.report.parts.charting import (
     stat_interval,
     stat_value,
 )
-from threetears.evals.analysis.report.keys.reads import cost_basis, held_means
+from threetears.evals.analysis.report.keys.luck import (
+    ChangeLuck,
+    change_luck,
+    contrast_luck,
+    contrast_said,
+    printed_change,
+    reading_luck,
+    reading_said,
+)
+from threetears.evals.analysis.report.keys.reads import cost_basis, money_set
 from threetears.evals.analysis.report.keys.resolve import figure_unit
 from threetears.evals.analysis.report.parts.look import Quantity, in_change_form, quantity, quantity_of
+from threetears.evals.analysis.report.parts.cost_sources import cost_parts, cost_source_notes
 from threetears.evals.analysis.report.parts.model import WRITER_SECTION
-from threetears.evals.analysis.report.parts.resolve_changes import compare_basis, lever_label, narrow_notes
+from threetears.evals.analysis.report.parts.resolve_changes import (
+    compare_basis,
+    lever_label,
+    narrow_notes,
+)
 from threetears.evals.analysis.report.parts.resolve_magnitudes import price_notes, settle_label, settle_notes
 from threetears.evals.analysis.analyst.cited import CitedFigure
 from threetears.evals.analysis.analyst.compare import ComparisonRow
@@ -109,7 +129,7 @@ from threetears.evals.analysis.report_input import (
     Unanswered,
 )
 from threetears.evals.analysis.report.parts.tables import unanswered_calls_said
-from threetears.evals.analysis.report.rows import PriceStep, lever_arms, query_aspect
+from threetears.evals.analysis.report.rows import OVERALL, PriceStep, lever_arms, lever_place, query_aspect
 from threetears.evals.analysis.report.parts.words import (
     PRICE_STEP_TEMPLATE,
     CELL_TEMPLATE,
@@ -119,13 +139,14 @@ from threetears.evals.analysis.report.parts.words import (
     OVERALL_WORD,
     TABLE_HEADERS,
     TABLE_ORDER,
+    luck_status,
 )
 from threetears.evals.analysis.style import humanize, lever_reader_name
 
 __all__ = ["RESOLVERS"]
 
 
-#: One table row's cells, by column key, as its reader built them: each money amount left to its column's one form.
+#: One table row's cells, by column key, as its reader built them: each money amount left to its table's writer.
 _Row = dict[str, TableCell | ColumnMoney]
 
 #: One table row's cells, laid out: every money amount in its column's form.
@@ -154,7 +175,7 @@ def _arm(context: ChartContext, arm: str) -> TableCell:
 def _number(
     context: ChartContext, value: float | None, unit: str, interval: tuple[float, float] | None = None
 ) -> TableCell | ColumnMoney:
-    """A figure no measure's form decides here, in its unit: money an amount its column's one form spells
+    """A figure no measure's form decides here, in its unit: money an amount its table writes
     (:meth:`~threetears.evals.analysis.report.forms.PageForms.money_columns`), any other at its unit's own precision."""
     if value is None:
         return TableCell(value=None)
@@ -197,6 +218,21 @@ def _words(value: str | None) -> TableCell:
     return TableCell(value=value or None)
 
 
+def _luck_cells(luck: ChangeLuck | None, otherwise: str | None = None, *, withheld: bool = False) -> _LaidRow:
+    """A change's two luck cells: how often luck alone would do it, and what it comes to, in a pill coloured by its band
+    and direction. Where the input holds no luck the first says it was not measured (and why, where it
+    was ``withheld`` for the two arms' unequal repeats), and the second says ``otherwise``,
+    the strict test's own answer (an undecided one as :data:`~threetears.evals.analysis.report.luck_words.UNDECIDED`,
+    the cell before it saying what is missing); a row that says neither (``otherwise`` None) leaves both empty."""
+    if luck is not None:
+        status = luck_status(luck.luck, luck.better)
+        return {"luck": _words(luck.figure), "so": TableCell(value=luck.said, status=status)}
+    if otherwise is None:
+        return {"luck": TableCell(value=None), "so": TableCell(value=None)}
+    said = UNDECIDED if otherwise == UNDECIDED_NO_LUCK else humanize("dimension", otherwise)
+    return {"luck": _words(LUCK_WITHHELD if withheld else LUCK_UNKNOWN), "so": _words(said)}
+
+
 def _kept_arms(context: ChartContext, held: Iterator[str]) -> list[str]:
     allowed = set(context.query.arms) or set(context.look.arms)
     return context.arm_order(arm for arm in held if arm in allowed)
@@ -228,17 +264,24 @@ def _figure_cell(
 
 
 def _column_quantity(context: ChartContext, key: str, stats: Iterable[Stat | None]) -> Quantity:
-    """How one measure's column is drawn: from every figure its cells read, so its money reads in one form."""
+    """How one measure's column is drawn: from every figure its cells read, with everything else the page prints of the
+    measure, so its money reads on one scale here and there."""
     reads = [stat_value(context.report_input, key, stat) for stat in stats if stat is not None]
-    return quantity_of(figure_unit(context.report_input, key), [read[0] for read in reads if read is not None])
+    held = money_set(context.report_input, key)
+    figures = [*(read[0] for read in reads if read is not None), *held.amounts]
+    return quantity_of(figure_unit(context.report_input, key), figures, beside=held.beside)
 
 
 def _readings(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
     by_arm = {row.arm: row.item for row in context.rows() if isinstance(row.item, Reading)}
-    forms = context.forms
+    aspect = query_aspect(context.query.aspect, context.report_input)
+    if aspect is None:
+        return
+    forms, ranged = context.forms, _ranged(context)
     for arm in context.arm_order(by_arm):
         reading = by_arm[arm]
-        interval = reading.within_interval
+        luck = reading_luck(context.report_input, aspect.id, reading)
+        interval = (luck.range if luck is not None else None) if ranged else reading.within_interval
         # A reading is the pass rate's change, in points already, which the page's forms print at the pass rate's
         # one precision, as every other surface of the page does.
         drawn = forms.chart_quantity("points", change=True, measure=TRIAL_PASS_NAME, kind="trial")
@@ -249,35 +292,42 @@ def _readings(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
                 float(interval[0]), float(interval[1]), drawn, measure=TRIAL_PASS_NAME, kind="trial"
             )
             row[f"change{_INTERVAL_COLUMN}"] = TableCell(value=ends.text)
-        yield row | {"reading": _words(humanize("dimension", reading.reading))}
+        row.update(_luck_cells(luck, reading_said(context.report_input, aspect.id, reading)))
+        yield row
 
 
 def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
     report_input = context.report_input
     contrasts = [row.item for row in context.rows() if isinstance(row.item, Contrast)]
+    ranged = _ranged(context)
     for group in contrast_groups(context, contrasts):
         key = group.key
         units = {arm: figure_unit(report_input, key, kind=contrast.kind) for arm, contrast in group.by_arm.items()}
         # Each unit's changes on the ruler of the amounts they compare (the measure's means, by the one owner of
         # money's scale), in the changes' own form capped by their widest interval (#993).
         drawn_as = {
-            unit: _changes_drawn(report_input, key, unit, [c for arm, c in group.by_arm.items() if units[arm] == unit])
+            unit: _changes_drawn(report_input, key, unit)
             for unit in set(units.values())
         }
         for arm in context.arm_order(group.by_arm):
             contrast = group.by_arm[arm]
+            luck = contrast_luck(report_input, contrast)
+            came_to = _luck_cells(
+                luck, contrast_said(report_input, contrast), withheld=contrast.luck_withheld is not None
+            )
             drawn = drawn_as[units[arm]]
-            interval = contrast.interval
+            change_said = printed_change(report_input, contrast)
+            interval = (luck.range if luck is not None else None) if ranged else contrast.interval
             decided = (
                 _decided(
                     context,
                     key,
                     contrast.kind,
-                    float(contrast.delta),
+                    change_said,
                     (float(interval[0]), float(interval[1])) if interval is not None else None,
                     change=True,
                 )
-                if drawn.unit != MONEY and contrast.delta is not None
+                if drawn.unit != MONEY and change_said is not None
                 else None
             )
             if decided is not None:
@@ -287,7 +337,7 @@ def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
                     "measure": _words(contrast_words(report_input, contrast, group.aspect if group.split else None)),
                     "change": change,
                     **({f"change{_INTERVAL_COLUMN}": ends} if ends is not None else {}),
-                    "verdict": _words(humanize("dimension", contrast.verdict)),
+                    **came_to,
                 }
                 continue
             yield {
@@ -299,32 +349,22 @@ def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
                 ),
                 "change": _number(
                     context,
-                    float(contrast.delta) * drawn.factor if contrast.delta is not None else None,
+                    change_said * drawn.factor if change_said is not None else None,
                     drawn.unit,
                     (float(interval[0]) * drawn.factor, float(interval[1]) * drawn.factor)
-                    if interval is not None and contrast.delta is not None
+                    if interval is not None and change_said is not None
                     else None,
                 ),
-                "verdict": _words(humanize("dimension", contrast.verdict)),
+                **came_to,
             }
 
 
-def _changes_drawn(report_input: ReportInput, key: str, unit: str, contrasts: Sequence[Contrast]) -> Quantity:
-    """How a measure's contrasts are drawn: on the ruler of the amounts they compare (every mean the input holds of
-    the measure, by the one owner of money's scale), in the changes' own form, capped by their widest interval; any
-    other unit's change quantity as it is."""
-    amounts = quantity_of(unit, held_means(report_input, key))
-    if amounts.unit != MONEY:
-        return quantity(unit, change=True)
-    return in_change_form(
-        amounts,
-        [float(c.delta) * amounts.factor for c in contrasts if c.delta is not None],
-        [
-            abs(float(c.interval[1]) - float(c.interval[0])) * amounts.factor
-            for c in contrasts
-            if c.interval is not None
-        ],
-    )
+def _changes_drawn(report_input: ReportInput, key: str, unit: str) -> Quantity:
+    """How a measure's contrasts are drawn: on the ruler of the costs they are between (everything the page prints
+    of the measure, by the one owner of money's scale); any other unit's change quantity as it is."""
+    held = money_set(report_input, key)
+    amounts = quantity_of(unit, held.amounts, beside=held.beside)
+    return in_change_form(amounts) if amounts.unit == MONEY else quantity(unit, change=True)
 
 
 def _wide(
@@ -517,8 +557,11 @@ def _bar_reads(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
                 float(number)
                 for read in reads
                 if read.measure == measure
-                for number in (read.value, read.bar, *(read.interval or ()))
+                for number in (read.value, read.bar)
                 if number is not None
+            ],
+            beside=[
+                float(end) for read in reads if read.measure == measure and read.interval is not None for end in read.interval
             ],
         )
         for measure in dict.fromkeys(read.measure for read in reads)
@@ -548,19 +591,48 @@ def _read(figure: CitedFigure | None) -> TableCell:
     return TableCell(value=figure.reads if figure is not None else None)
 
 
+def _likely(context: ChartContext, luck: ChangeLuck | None, key: str) -> _LaidRow | None:
+    """An analysed row's interval and level cells where the input holds its gap's likely range, which agrees with the
+    luck beside it; None where it holds none and the row prints the analysis's own."""
+    if luck is None or luck.range is None:
+        return None
+    ends = context.forms.interval(key, *luck.range, kind=figure_kind(context, key), change=True)
+    return {"interval": _words(ends.text), "level": _words(f"{LIKELY_RANGE}, {likely_range_level()}")}
+
+
 def _compare(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
     for row in context.rows():
         item = row.item
         assert isinstance(item, ComparisonRow)
+        luck = _compared_luck(context, item, row.key)
+        likely = _likely(context, luck, row.key)
         yield {
             "place": _words(str(item.name.value) if item.name is not None else OVERALL_WORD),
             "first": _read(item.first),
             "second": _read(item.second),
             "difference": _read(item.difference),
-            "interval": _read(item.interval),
-            "level": _read(item.level),
-            "basis": _words(compare_basis(context, item, row.key) or None),
+            **(likely or {"interval": _read(item.interval), "level": _read(item.level)}),
+            **_luck_cells(luck),
+            "basis": _words(None if likely else compare_basis(context, item, row.key) or None),
         }
+
+
+def _compared_luck(context: ChartContext, row: ComparisonRow, key: str) -> ChangeLuck | None:
+    """The luck of a compare row's difference: held only overall, where the row's two arms are a contrast's."""
+    if row.where != OVERALL or not isinstance(row.difference.value, float):
+        return None
+    first, second = context.query.arms
+    return change_luck(context.report_input, first, second, key, row.difference.value)
+
+
+def _effect_luck(context: ChartContext, row: EffectRow, key: str) -> ChangeLuck | None:
+    """The luck of a setting's effect: held only overall, where one of the two arms it is moved between is the
+    control."""
+    effect = row.figures[0].value
+    if lever_place(context.query, context.report_input) is not None or not isinstance(effect, float):
+        return None
+    start, end = lever_arms(row, context.report_input)
+    return change_luck(context.report_input, end, start, key, effect)
 
 
 def _settle(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
@@ -593,17 +665,23 @@ def _sizes(row: SettleRow) -> _Row:
     two_sided = row.cases_needed_two_sided_80
     return {
         "needed": size(two_sided if two_sided is not None else row.cases_needed_80),
-        # A row against a line has both sizes (one on its line, neither); a row between arms has its two-sided one.
+        # A row against a criterion's line has both sizes (one on its line, neither); a row between arms has its
+        # two-sided one, and so has a reading against a margin or a floor, which no page reads one-sided.
         "needed_one_sided": size(row.cases_needed_80)
-        if two_sided is not None or row.settles == "on_the_line"
+        if (two_sided is not None or row.settles == "on_the_line") and not row.against.startswith(_READ_TWO_SIDED)
         else TableCell(value=None),
     }
+
+
+#: How a settle row against a margin or a floor names its line: a reading's claim, read two-sided alone.
+_READ_TWO_SIDED = ("margin:", "floor:")
 
 
 def _levers(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
     for row in context.rows():
         item = row.item
         assert isinstance(item, EffectRow | InteractionRow)
+        luck = _effect_luck(context, item, row.key) if isinstance(item, EffectRow) else None
         by_field = {figure.key.rpartition(".")[2]: figure for figure in item.figures}
         if isinstance(item, EffectRow):
             start, end = lever_arms(item, context.report_input)
@@ -612,15 +690,18 @@ def _levers(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
         else:
             # The second move's effect less the first's, each move named as the chart names it, so two interactions
             # between the same two contexts read apart by their moves.
-            moved, _short, _group = lever_label(context, item)
+            moved, _group = lever_label(context, item)
             names = context.report_input.lever_names
             what = f"{lever_reader_name(item.setting, names)} × {lever_reader_name(item.across, names)}"
         yield {
             "setting": _words(what),
             "move": _words(moved),
             "difference": _read(item.figures[0]),
-            "interval": _read(by_field.get("interval")),
-            "level": _read(by_field.get("level")),
+            **(
+                _likely(context, luck, row.key)
+                or {"interval": _read(by_field.get("interval")), "level": _read(by_field.get("level"))}
+            ),
+            **_luck_cells(luck),
             "verdict": _words(item.verdict if isinstance(item, InteractionRow) else None),
         }
 
@@ -628,23 +709,23 @@ def _levers(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
 def _prices_ruler(context: ChartContext) -> tuple[MoneyRuler | None, int]:
     """How a prices table's prices are drawn, by the page's forms over every price and open end it holds (the one owner
     of money's scale): a month's price (a total) never scaled, a price per point per 1,000 moved per 1,000,000 where
-    one is under a cent. The ruler, None for a table that holds no price, and the count a price's own unit is per (0
+    cents say too little of one. The ruler, None for a table that holds no price, and the count a price's own unit is per (0
     for a month's, 1,000 for a price per point), which its head's words replace."""
     steps = [(row.item, row.interval) for row in context.rows() if isinstance(row.item, PriceStep)]
     own = 0 if any(step.monthly for step, _ in steps) else _PRICE_PER
     amounts = [
         value
         for step, interval in steps
-        for value in (step.value, *(interval or ()), *((step.open_from,) if step.open_from is not None else ()))
+        for value in (step.value, *((step.open_from,) if step.open_from is not None else ()))
     ]
     if not amounts:
         return None, own
-    return context.forms.money_ruler_of([value for value in amounts if math.isfinite(value)], per=own, start=own), own
+    ends = [end for _, interval in steps for end in interval or ()]
+    return context.forms.money_ruler_of(amounts, per=own, start=own, beside=ends), own
 
 
 def _prices(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
     steps = [(row.item, row.interval) for row in context.rows() if isinstance(row.item, PriceStep)]
-    # One form for the column, its open ends included (#993): each price to two significant figures, cents at least.
     ruler, _own = _prices_ruler(context)
     if ruler is None:
         return
@@ -659,20 +740,41 @@ def _prices(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
         ends = (dollars(interval[0]), dollars(interval[1])) if interval is not None else None
         row: _Row = {
             "step": _words(PRICE_STEP_TEMPLATE.format(first=name(step.first), second=name(step.second))),
-            "per_point": context.forms.money_cell(ruler.form, dollars(step.value), ends),
+            "per_point": context.forms.money_cell(dollars(step.value), ends),
         }
         if step.open_from is not None and context.level:
             # An interval open above has one end, which no cell's two ends hold: its interval cell is laid out here.
-            low = context.forms.money_in(ruler.form, dollars(step.open_from)).text
+            low = context.forms.money_in(dollars(step.open_from)).text
             row[f"per_point{_INTERVAL_COLUMN}"] = _words(OPEN_ABOVE.format(low=low))
         yield row
+
+
+def _cost_sources(context: ChartContext, laid: _Laid) -> Iterator[_Row]:
+    """cost_sources: a row per source and arm, each figure as the bars print it; no aspect's column where one is read."""
+    parts = cost_parts(context)
+    per = per_count(cost_basis(context.report_input).noun, 1000)
+    laid += [("cost", f"{TABLE_HEADERS['cost']} {per}")]
+    if any(part.change for part in parts):
+        laid += [("cost_change", TABLE_HEADERS["change"]), ("gap_share", TABLE_HEADERS["gap_share"])]
+        laid += [("cost_luck", TABLE_HEADERS["luck"])]
+    several = len({part.aspect for part in parts}) > 1
+    for part in parts:
+        yield {
+            "cost_source": _words(part.source),
+            "aspect": _words(part.aspect if several else None),
+            "arm": _arm(context, part.arm),
+            "cost": _words(part.said),
+            "cost_change": _words(part.change),
+            "gap_share": _words(part.share),
+            "cost_luck": _words(part.luck),
+        }
 
 
 #: Each source's rows, and its columns in order: its fixed ones, with the measure columns its reader lays out (a wide
 #: table's) where :data:`_MEASURE_COLUMN` stands.
 _SOURCES: dict[str, tuple[Callable[[ChartContext, _Laid], Iterator[_Row]], tuple[str, ...]]] = {
-    "readings": (_readings, ("arm", "change", "reading")),
-    "contrasts": (_contrasts, ("arm", "measure", "change", "verdict")),
+    "readings": (_readings, ("arm", "change", "luck", "so")),
+    "contrasts": (_contrasts, ("arm", "measure", "change", "luck", "so")),
     "measures": (_figures, ("arm", _MEASURE_COLUMN)),
     "judged": (_figures, ("arm", _MEASURE_COLUMN)),
     "configs": (_figures, ("arm", _MEASURE_COLUMN)),
@@ -686,9 +788,10 @@ _SOURCES: dict[str, tuple[Callable[[ChartContext, _Laid], Iterator[_Row]], tuple
     "human_pref": (_human_pref, ("slice", "prefers_control")),
     "prices": (_prices, ("step", "per_point")),
     "bar_reads": (_bar_reads, ("aspect", "measure", "arm", "value", "bar", "status")),
-    "compare": (_compare, ("place", "first", "second", "difference", "interval", "level", "basis")),
+    "compare": (_compare, ("place", "first", "second", "difference", "interval", "level", "luck", "so", "basis")),
     "settle": (_settle, ("arm", "against", "needed", "needed_one_sided")),
-    "levers": (_levers, ("setting", "move", "difference", "interval", "level", "verdict")),
+    "levers": (_levers, ("setting", "move", "difference", "interval", "level", "luck", "so", "verdict")),
+    "cost_sources": (_cost_sources, ("cost_source", "aspect", "arm", _MEASURE_COLUMN)),
 }
 
 
@@ -701,7 +804,7 @@ def _interval_text(context: ChartContext, cell: TableCell) -> TableCell:
 
 
 def _with_intervals(
-    context: ChartContext, columns: list[TableColumn], rows: list[_LaidRow], level: str
+    context: ChartContext, columns: list[TableColumn], rows: list[_LaidRow], header: str
 ) -> tuple[list[TableColumn], list[_LaidRow]]:
     """The columns, each one whose figures carry an interval followed by its interval column, and the rows with it: a
     row's own interval cell where its reader laid one out (an interval open above, which no cell's two ends hold),
@@ -713,7 +816,7 @@ def _with_intervals(
         own = f"{column.key}{_INTERVAL_COLUMN}"
         if any(row[column.key].low is not None or own in row for row in rows if column.key in row):
             key = f"{column.key}{_INTERVAL_COLUMN}"
-            laid.append(TableColumn(key=key, header=label_case(INTERVAL_HEADER.format(level=level).strip())))
+            laid.append(TableColumn(key=key, header=header))
             spelled.append(column.key)
     filled = [
         {
@@ -746,6 +849,20 @@ def _filled(
     return kept, [{column.key: row[column.key] for column in kept if column.key in row} for row in rows]
 
 
+def _ranged(context: ChartContext) -> bool:
+    """Whether a table of the pipeline's own changes prints likely ranges, as a chart of them draws them: wherever the
+    input holds one for a change it lists. A change with none then has a dash, never the stricter interval under the
+    same head."""
+    read = query_aspect(context.query.aspect, context.report_input)
+    lucks: list[ChangeLuck | None] = []
+    for row in context.rows():
+        if isinstance(row.item, Contrast):
+            lucks.append(contrast_luck(context.report_input, row.item))
+        elif isinstance(row.item, Reading) and read is not None:
+            lucks.append(reading_luck(context.report_input, read.id, row.item))
+    return any(luck is not None and luck.range is not None for luck in lucks)
+
+
 def _table(context: ChartContext) -> Drawn:
     reader, keys = _SOURCES[context.query.source]
     measured: _Laid = []
@@ -766,14 +883,16 @@ def _table(context: ChartContext) -> Drawn:
             columns.append(TableColumn(key=key, header=header))
     # Each money column's head names the count it is drawn per, so no amount carries the mark beside it.
     report_input = context.report_input
-    # The page's cost per 1,000, where a monthly volume is declared, reads as the month printed from it does.
-    source = cost_basis(report_input).source
-    beside = {source, f"measure:{source}"} if report_input.meta.volume_per_month is not None else set()
-    money = context.forms.money_columns(rows, reconciles=beside)
+    money = context.forms.money_columns(rows)
     # Every rate prints its measure's decided text, so no column respells it: a table of what an analysis computes
     # prints each figure as its key reads it (this module's docstring), and every other is recorded as it prints.
     laid = money if context.query.source in _AS_KEYED else context.forms.as_printed(money, bare=bare_columns(columns))
-    columns, filled = _with_intervals(context, columns, laid, context.spec.level)
+    headed = (
+        f"{LIKELY_RANGE}, {likely_range_level()}"
+        if context.query.source in ("contrasts", "readings") and _ranged(context)
+        else INTERVAL_HEADER.format(level=context.spec.level).strip()
+    )
+    columns, filled = _with_intervals(context, columns, laid, label_case(headed))
     columns, filled = _filled(columns, filled, keep={on for on, _header in measured})
     notes = (
         price_notes(context)
@@ -782,6 +901,8 @@ def _table(context: ChartContext) -> Drawn:
         if context.query.source == "settle"
         else narrow_notes(context)
         if context.query.source == "compare"
+        else cost_source_notes(context)
+        if context.query.source == "cost_sources"
         else computed_notes(context)
     )
     table = TableBlock(

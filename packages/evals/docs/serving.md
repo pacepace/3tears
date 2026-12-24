@@ -16,10 +16,11 @@ your app, never its end users. The terms are those of [Concepts](concepts.md).
   `asyncio.run` is needed in it ([the ladder](ladder.md)).
 
 Each eval runs into its default store (`.evals/evals.sqlite` under the directory you run from, in a scope named after
-the eval), prints its result quietly (`--verbose` prints it whole), and writes its report to `.evals/reports/<name>/`.
+the eval), prints its result quietly (`FILE --verbose` prints it whole), and writes its report to `.evals/reports/<name>/`.
 The exit code is the worst of the evals' (the [table below](#exit-codes)): `4` when a comparison's gate failed or one
 arm missed a bar registered for it, so a CI step that runs an eval file fails on a regression, a breach, a guardrail
-not shown held, or a missed bar. Any other first
+not shown held, or a missed bar, or because the code changed since the cases it reads ran ([`gate`](#gate)). Any other
+first
 argument is a host command ([below](#the-host-commands)).
 
 ## Keep your runs, and read them back
@@ -88,6 +89,50 @@ Run it twice. The second run reads the first run's results from the file, becaus
 - **Keep the file across releases.** Runs, results and cases are the evidence core: a later release reads them as
   stored. A comparison's campaign and analysis are not kept that way: when their format changes, a release refuses
   them, and you make them again over the kept runs ([what is kept](adopting-a-host.md#stored-data-what-is-kept)).
+
+## Run a comparison again
+
+Run a comparison again under its name, into the same store, and it continues: the cases it holds are read as they ran, and
+only what is missing runs. So when a reading is undecided, add cases to the end of the file and run it again, as often as
+you like, with nothing declared first. Each comparison of the arms on a pass rate, or on a score within its declared
+range, keeps its error rate however often you look: the order the cases are read in is fixed before any answer, and the
+bet that reads them needs no count declared ahead. The price is somewhat wider intervals than a test planned for one
+look. Guardrails, floors, each arm's own rate, cost and latency are read at the cases run so far, and looking at those
+again is not covered.
+
+**After an edit, give the arm or the eval a new name** (`v2` becomes `v3`), and every case runs again. Two kinds of change
+need no renaming, because the package compares what they declare: every case runs again by itself, and the print says why
+(`A new comparison: v2's prompt changed ...`):
+
+- an arm built with `Model.prompt`: its prompt, system message, answer schema, model or settings;
+- the design: an arm's name or levers, the control, the question, its margin or `undo`, the repeats, a grader's name or
+  what it declares, a judge's model, settings, criteria or `case_material`, a `Log`'s outputs, or a case already run that
+  was edited, moved or removed. `cell_timeout_s=` is no part of it.
+
+The control runs again too: you edited v2 after seeing v1's answers, and against those same answers a lucky edit looks
+better than it is.
+
+**An edit to a plain function starts nothing**, a runner's or a grader's, because its code is not all it depends on. The
+first line says what the package can tell:
+
+| It says | When | The gate |
+|---|---|---|
+| `v2's code (PROMPT) changed after these 24 cases ran` | You edited the function, or a constant, helper or class of its own file that it uses; or a tool was added or removed. | Fails, exit 4: the figures are about the code as it was, or about both together once cases are added. |
+| `Not known whether v2 changed: prompts.py was edited after these 24 cases ran` | You edited another file of yours that it may depend on, or what its file, or the file its eval is written in, sets up as it starts (`lib.configure(...)`, `os.environ[...] = ...`). For an arm built by a call (a factory, `functools.partial`, an object), any edit to its own file, the eval's or those they import, so an edited argument, and a case added beside it. | The verdicts decide, as they would have. |
+| nothing | A comment, or an edit that cannot reach the function: a case added beside a plain function, or another arm. | The verdicts decide. |
+
+**It cannot see** an edit to a file your code opens (a prompt read from `prompt.txt`), to an environment setting, to an
+installed package, to a module imported by a name worked out as the program runs or only for what importing it does, to a
+text under a credential's name (`api_key="..."`, and so a prompt filed under `"reset_password"`), or to a file the program
+had already imported. That is why the name is the habit and the notice is the backstop.
+
+- **A run that stopped** (its cost cap, a call its recording lacks, Ctrl+C) keeps every answer it recorded. Run it again
+  and it finishes what is missing. The first Ctrl+C lets the cases in flight finish; a second stops at once, and the ones
+  it cut run again. If the comparison could not be filed, stderr says so (`the comparison was not filed`), and the next
+  run may run cases you have already seen.
+- **`store=":memory:"`** keeps nothing, so each run there is a new comparison, and the print says so.
+- **A comparison an earlier version stored** recorded none of this, or read code by other rules. A `Model.prompt` arm, a
+  log or a judge that recorded nothing starts a new comparison once; a function's continues, and is not known.
 
 ## Serving the runs to the team
 
@@ -207,16 +252,42 @@ outcome `--fail-on` names occurred:
 | Outcome | Fails on |
 |---|---|
 | `regressed` | a contrast shown worse than the control |
+| `strong-evidence-worse` | a contrast not decided, on the reading the advice is read on, where the advice is to keep the control and the evidence that the arm is worse is strong (10 or more) |
 | `not-separated`, `untested` | a contrast the evidence could not decide |
 | `breached` | a guardrail shown worse than the control by more than its margin |
 | `undecided-guardrail` | a guardrail neither shown held nor breached |
 | `missed`, `undecided-bar` | a bar a cell is shown to miss, or not shown to clear or miss |
 
-The default is `--fail-on regressed,breached,undecided-guardrail`: a regression and a breach must not ship, and a
-guardrail not shown held is not known to be safe. A verdict left undecided that `--fail-on` does not name exits
-`0`, and the gate prints it as undecided, never as passed. To require every arm be shown improved or equivalent,
+The default is `--fail-on regressed,strong-evidence-worse,breached,undecided-guardrail`: a regression and a breach must
+not ship, strong evidence of a regression goes with advice to keep the control, and a guardrail not shown held is not
+known to be safe. Advice to keep the control on weaker evidence never fails a build.
+
+**How often strong evidence fails a build whose versions are identical** (a pass/fail check, 8 to 100 cases, each run
+once):
+
+| Read | 1 candidate | 2 candidates | 3 candidates |
+|---|---|---|---|
+| once | up to 1.3% | up to 2.5% | up to 3.5% |
+| again after every 4 cases | up to 5.5% | up to 9.6% | up to 13% |
+| again after every case | up to 6.7% | up to 12% | up to 16% |
+
+It can never do so more than one time in ten for each candidate, however often it is read. To fail on the proof alone,
+leave `strong-evidence-worse` out of `--fail-on`.
+
+A verdict left undecided that `--fail-on` does not name exits `0`, and the gate prints it as undecided, never as
+passed. To require every arm be shown improved or equivalent,
 add `not-separated,untested`. `--reading` gates only the readings it names. A campaign with no verdict at all
-(no control, no bar, no guardrail) is refused. In code, `Result.gate()` and `gate_verdicts()` do the same.
+(no control, no bar, no guardrail) is refused. In code, `Result.gate()` and `gate_verdicts()` do the same. They read
+verdicts, and a run that did not finish has none to fail, so a build of your own exits by `Result.exit_code()`, which
+fails that too ([rung 3d](ladder.md#rung-3d-the-gate-in-ci)).
+
+**Results about code known to have changed never pass**, whatever the verdicts are and whatever `--fail-on` names: the
+gate exits `4` and leads with what changed. Every door agrees: `Result.gate()`, `Result.exit_code()`, an eval file's exit,
+and `gate` over the campaign that run filed. Where it is only not known, the verdicts decide and the gate prints `Not
+known whether v2 changed:` and the file. In code, `Result.code_since` says which it is (`state` is `changed` or
+`not_known`), and `gate_verdicts()` takes a stored campaign's as `code_since=campaign.code_since`.
+[Run a comparison again](#run-a-comparison-again) says which edit is which. In CI, a store that starts empty on each build
+always tests the code as it is.
 
 ## Exit codes
 
@@ -226,7 +297,7 @@ add `not-separated,untested`. `--reading` gates only the readings it names. A ca
 | `1` | `EXIT_RUN_DID_NOT_COMPLETE` | a launched run did not complete; from an eval file, also an eval with an arm that had no answer graded (its runner raised on every case, or every trial was lost), whether or not another arm answered |
 | `2` | `EXIT_REFUSED` | refused: a host that cannot be loaded, a template that is not there, a launch the engine refuses, a malformed command line |
 | `3` | `EXIT_FAILED` | failed on an error nothing anticipated — a host factory, launcher or host command raising — with its traceback on stderr |
-| `4` | `EXIT_GATE_FAILED` | `gate` read an outcome `--fail-on` names; from an eval file, a comparison's gate failed or one arm missed a bar registered for it |
+| `4` | `EXIT_GATE_FAILED` | `gate` read an outcome `--fail-on` names; from an eval file, a comparison's gate failed or one arm missed a bar registered for it; from either, the code tested is known to have changed since its cases ran |
 
 The names are in `threetears.evals.quick`.
 
@@ -286,7 +357,30 @@ bounded by its own deadline (the run's `cell_timeout_s`, 600 s by default), so t
 one renewal interval plus the longest deadline of a cell in flight: size a cancel's poll, or the wait a UI shows, by
 that, not by the renewal interval alone. A second `job_cancel`, from this process or any other, cuts the cells still
 running at once (each is recorded `cancelled` and a take-up runs it again); so does a second Ctrl+C on a run awaited in
-the foreground. Two cancels of a launch or a sweep landing before its job has heard the first are one cancel.
+the foreground.
+
+Only a job that runs cells drains. Every other job stops on its first cancel, wherever it is waiting, and ends
+`cancelled` with what it had already recorded; a second cancel changes nothing:
+
+| Job | First `job_cancel` | Second |
+|---|---|---|
+| `run:`, `launch:`, `sweep:` | drains: the cells running finish and record. One with no cell running yet (a run waiting for its slot, a launch still preparing its arms) stops at once | cuts the cells still running |
+| `analysis:` | stops; the attempt keeps what its turns cost | nothing more |
+| `second-judge:`, `judge-temperature:` | stops; every result or answer already recorded is kept | nothing more |
+| `action:`: a judge or claim repeat, a claims re-grade or re-check, a blind-read review, and every host action (a drafted rubric, drafted classifier cases) | stops | nothing more |
+
+**A second cancel is a further one only once the first has been heard.** Two count as one, and the job drains, when:
+
+- both are written from other processes before the process running the job reads either, at its next lease renewal or
+  its own next write of the record;
+- both are of a launch or a sweep, in the process running it, before its job has had a turn to hear the first;
+- both carry the same store time, since a request is known by when it was made: two within one tick of a coarse
+  `StoreClock` ([Adopting the engine](adopting-a-host.md)).
+
+**To show that a cancel landed, read `cancel_requested_at` on `job_poll`** (and on what `job_cancel` returns). It is when
+the latest cancel was recorded, and it is left out when none has been asked. With `state` still `running`, the job is
+stopping. The process running it has heard the request one renewal interval later at the latest, unless a renewal
+failed, so a control that offers to cut should wait that long after it before it sends a second cancel.
 
 A job id names the durable record its work writes, so
 every process sharing the store answers it alike, and it is still answerable after a restart. Whether a job is
@@ -310,7 +404,7 @@ whose remedy names `runs_unreadable`: an answer over the runs that happened to r
 another job whose record this build cannot read (a sweep's, a launch's, an analysis attempt's) refuses with
 `UnreadableRecordError` (status 500), naming the record and why. A launch or a sweep
 written lost settles the runs it names with it. A cancel is written on the record
-too, so `job_cancel` works from any process: the job hears it within one renewal interval and drains, then ends as
+too, so `job_cancel` works from any process: the job hears it within one renewal interval, and drains or stops as
 [a cancel drains, then cuts](#a-cancel-drains-then-cuts) says. A graceful
 shutdown writes every job its process holds `lost` at once. A job is answered only in the caller's scope:
 another scope's job reads not found, on poll and on cancel.
@@ -470,19 +564,25 @@ ones it accepts. `read_only_tools(prefix)` mounts a tool an agent can only read 
 least one of its `aspects`, or `exploratory: true` — exactly one; neither is refused naming both, and both are
 refused as a contradiction. `exploratory` is checked, never stored: a campaign is exploratory exactly while none of
 its aspects declares a design. A declared campaign also takes its one `question`, its `campaign_arms` (`{label,
-role, from_run_ids}`, the control first), each aspect's `margin`, and its `floors` (`{aspect, clause}`); an
+role}` with `coordinates` or `from_run_ids`, the control first), each aspect's `margin`, and its `floors` (`{aspect, clause}`); an
 exploratory one takes none of them.
 
 **Everything a campaign needs is an action:**
 
-1. `campaign_create` with the question and each aspect's template, margin and design, before any run (arms are
-   named from runs, so none yet: each variant the runs bring is read as a candidate); `campaign_update` may still
-   amend the `question`, `aspects` and `floors` while no aspect holds a run;
-2. `run_launch` the arms, then `campaign_runs_add` each run to its aspect (by its template, or the `aspect` you
-   name; `campaign_runs_remove` takes one out, and its results stay);
-3. `campaign_update` with `control_from_run_id`, naming the member run whose variant is the control. Once a run has
-   joined, the control is named once and never re-pointed, and a control named after an aspect's first result is
-   named on that aspect's pages as set after its readings were visible.
+1. `campaign_create`, before any run, with the question, each aspect's template, margin and design, and the
+   `campaign_arms`, each by its `coordinates` (one level of every declared axis: `{"label": "today", "role":
+   "control", "coordinates": {"model": "model-a"}}`); `campaign_update` may still amend the question, aspects, arms
+   and floors while no aspect holds a run;
+2. `run_launch` the arms;
+3. `campaign_runs_add` each run to its aspect (by its template, or the `aspect` you name; `campaign_runs_remove`
+   takes one out, and its results stay). Each run joins the arm at its levels, and the arm's first run fixes its
+   stack. Upgrade every process that adds runs before declaring arms ahead: an older one adds a run to its aspect and
+   to no arm, the page says so, and adding the run again puts it on its arm
+   ([the flow, worked through](measuring-soundly.md#declare-the-campaign-its-question-arms-and-aspects)).
+
+A campaign that declared no control can still name one from a member run (`campaign_update` with
+`control_from_run_id`), once; named after an aspect's first result, it is reported as set after its readings were
+visible.
 
 To ask again after the runs, `campaign_create` with `aspects_from` adopts the aspects it keeps, each with its times,
 so it reads as the campaign declared before the runs did; what it adds (`margins` for an adopted aspect, a floor, an

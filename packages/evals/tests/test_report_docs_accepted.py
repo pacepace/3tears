@@ -100,6 +100,11 @@ _REPINNED: dict[str, str] = {
     # 2026-11-06: `meta.kind_means` names the report where it named the retired memo. Its meaning,
     # every figure, arm, aspect and id are unchanged, and the run's recording replays to the same document on it.
     "report-snapshot:7f4771294a60ba16d58f771e91533101": "report-snapshot:983c28aa6bfbed1f3e99c2753cae103d",
+    # 2026-12-22: each contrast carries how often luck alone gives its gap, the range that leaves likely and
+    # the control's mean it was read on, every other comparison on an aspect is listed
+    # beside them, and late criteria name their aspects. Each is read off evidence the input held, no figure it stated
+    # moved, and the run's recording replays to the same document on it.
+    "report-snapshot:1fccb234cdb30e5f536fb902dd0b5954": "report-snapshot:2a659f03a26c5d1abc1627093714ad97",
 }
 
 

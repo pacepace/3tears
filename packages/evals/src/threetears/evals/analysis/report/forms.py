@@ -57,13 +57,14 @@ writer runs replay, so neither carries presentation. Page assembly is the first 
 both page kinds already pass one object through every part, so a page's forms ride beside it.
 
 The parts :class:`PageForms` decides with live in :mod:`threetears.evals.analysis.report.number_forms`, one module
-per part; this module holds the class, the contrasts an aspect page's sets read, and names what hosts import.
+per part. The forms that belong to no measure (a count, a p-value, a share, a multiple) are its base,
+:class:`~threetears.evals.analysis.report.number_forms.fixed.FixedForms`, which the modules these forms are built from
+can read. This module holds the class, the contrasts an aspect page's sets read, and names what hosts import.
 """
 
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
@@ -78,10 +79,10 @@ from threetears.evals.analysis.report.blocks import LANDS_AT, CellValue, TableCe
 from threetears.evals.analysis.report.campaign.measure_kinds import money_rulers, rate_measures, shown_measures
 from threetears.evals.analysis.report.charts import KitChart
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
-from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, Rulers, report_rulers
-from threetears.evals.analysis.report.keys.figure import Figure
-from threetears.evals.analysis.report.keys.prices import MULTIPLE_UNIT
-from threetears.evals.analysis.report.keys.reads import criterion_ruler, held_means
+from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, Rulers, bundle_rulers
+from threetears.evals.analysis.report.keys.figure import _COUNT_WORDS, Figure
+from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT
+from threetears.evals.analysis.report.keys.reads import criterion_ruler, money_set
 from threetears.evals.analysis.report.keys.resolve import (
     figure_unit,
     format_figure,
@@ -103,6 +104,7 @@ from threetears.evals.analysis.report.number_forms.code_page import (
     _said_held,
     _scorecard_form,
 )
+from threetears.evals.analysis.report.number_forms.fixed import FixedForms, Printed, _Issued
 from threetears.evals.analysis.report.number_forms.intervals import (
     _PLAIN_END,
     _count_text,
@@ -118,12 +120,10 @@ from threetears.evals.analysis.report.number_forms.policy import (
     _ZERO_BOUND,
     policy_bounded_places,
     policy_declared,
-    policy_effect,
     policy_figure,
     policy_interval,
     policy_level,
     policy_lone_interval,
-    policy_p,
     policy_places,
     policy_rate,
 )
@@ -131,8 +131,6 @@ from threetears.evals.analysis.report.number_forms.printed import (
     ColumnMoney,
     MeasureForm,
     PreferenceShares,
-    Printed,
-    _Issued,
     _PrintedInterval,
 )
 from threetears.evals.analysis.report.number_forms.sets import (
@@ -180,21 +178,20 @@ from threetears.evals.kernel.metrics import METRIC_DESCRIPTORS
 from threetears.evals.kernel.numbers import (
     POINT_PLACES,
     SCORE_PLACES,
+    UNPRICED,
     WHOLE_FROM,
-    MoneyForm,
     ends_places,
     format_number,
     format_signed,
     group_thousands,
-    money_form,
     round_half_even,
     set_places,
     spell_at,
     spell_count,
     spell_dollars,
     spell_ledger_dollars,
+    spell_limit_dollars,
     spell_multiple,
-    spell_share,
     spell_stored_counts,
 )
 from threetears.evals.kernel.surface import DecisionSurface
@@ -215,7 +212,7 @@ if TYPE_CHECKING:
     from threetears.evals.analysis.report.model import Report
 
 
-class PageForms:
+class PageForms(FixedForms):
     """Every form one page prints, decided once before the page is assembled, and the ledger of every text handed out.
 
     :param page: Which page the forms are for.
@@ -230,14 +227,13 @@ class PageForms:
         measures: Mapping[tuple[str, _MeasureKind], MeasureForm],
         report_input: ReportInput | None = None,
     ) -> None:
+        super().__init__()
         self.page = page
         self._measures = dict(measures)
-        self._issued: list[_Issued] = []
         self._input = report_input
         # An aspect page's contrasts' and guardrails' decisions, one per reading (:meth:`of_bundle`).
         self._bundle: AnalysisContextBundle | None = None
         self._contrast_places: dict[tuple[str, str], ContrastPlaces] = {}
-        self._change_money: dict[tuple[str, str], MoneyForm] = {}
         # Each table cell a builder made as a figure of a measure (:meth:`of_measure`), by the cell's id, with that
         # measure and its reading, so a column rule that spells the cell records it under them. The cell is held beside
         # its id, so the id names that cell for as long as these forms are read.
@@ -309,7 +305,7 @@ class PageForms:
                 for family in bundle.multiple_comparisons.stated_families()
                 for comparison in family.comparisons
             ]
-            held = _contrast_places(bundle, surface, report_rulers(surface, bundle.measure_catalog), compared, campaign)
+            held = _contrast_places(bundle, surface, bundle_rulers(bundle), compared, campaign)
             forms._contrast_places = {**held, **forms._contrast_places}
         return forms
 
@@ -345,23 +341,15 @@ class PageForms:
     def _of_bundle(cls, bundle: AnalysisContextBundle, campaign: Mapping[MeasureSet, Sequence[float]]) -> PageForms:
         """An aspect's own page's forms: each reading's places, one set per reading over every surface the page states
         it on (its contrasts, the verdict line's sentences, a program's rows, its guardrails), read from the campaign's
-        set of it; and each money measure's one form for its changes."""
+        set of it."""
         forms = cls("aspect", {})
         forms._bundle = bundle
         surface = bundle_decision_surface(bundle)
-        rulers = report_rulers(surface, bundle.measure_catalog)
+        rulers = bundle_rulers(bundle)
         compared = [
             comparison for family in bundle.multiple_comparisons.stated_families() for comparison in family.comparisons
         ]
         forms._contrast_places = _contrast_places(bundle, surface, rulers, compared, campaign)
-        guardrails = bundle.guardrails.checks if bundle.guardrails is not None else []
-        forms._change_money = _change_money(
-            rulers,
-            [
-                *((c.name, c.reading, c.delta, c.interval) for c in compared),
-                *((check.name, check.reading, check.delta, check.interval) for check in guardrails),
-            ],
-        )
         return forms
 
     @property
@@ -382,16 +370,6 @@ class PageForms:
         :return: The places; None where the page states no contrast of the reading.
         """
         return self._contrast_places.get((name, reading))
-
-    def change_money(self, name: str, reading: str) -> MoneyForm | None:
-        """The one form a money measure's changes read in on an aspect's page, a change and its interval's ends alike
-        (#993), on every surface that states them; None for a measure of another unit.
-
-        :param name: The measure's name.
-        :param reading: Which reading of it.
-        :return: The form, or None.
-        """
-        return self._change_money.get((name, reading))
 
     def recorded(
         self, rows: Sequence[Mapping[str, TableCell]], *, bare: Mapping[str, str] | None = None
@@ -423,8 +401,7 @@ class PageForms:
     #
     # An aspect's page states each figure on its reading's ruler for the report
     # (:class:`~threetears.evals.analysis.report.figures.MeasureRuler`), at the places its reading's set reads at across
-    # the campaign (:meth:`contrast_places`) and in the money form its changes read in (:meth:`change_money`), whichever
-    # surface states it. Each method takes the ruler, reads the set's places off these forms where its caller hands
+    # the campaign (:meth:`contrast_places`), whichever surface states it; money reads by its one rule. Each method takes the ruler, reads the set's places off these forms where its caller hands
     # none, and records what it prints under the reading it is a figure of (its measure or dimension, and ``measure``,
     # ``judged`` or ``trial``).
 
@@ -480,8 +457,7 @@ class PageForms:
         kind: _MeasureKind = None,
     ) -> Printed:
         """A mean's standard error on its ruler, stated beside the mean as ``± spread``, at the mean's precision (rule
-        1: one measure, one precision): money to the decimals the mean beside it reads to (``$3.33 ± $0.09``, never
-        ``$0.088``), any other unit as a bare number at its reading's places where the page holds them, else at the
+        1: one measure, one precision): money as every amount reads (``$3.33 ± $0.09``), any other unit as a bare number at its reading's places where the page holds them, else at the
         decimals the mean beside it reads to; never rounded to a zero it is not, where it takes the figures that keep
         it off zero.
 
@@ -494,12 +470,8 @@ class PageForms:
         :return: The spread.
         """
         scaled = sem * ruler.factor
-        if is_money(ruler.unit) and ruler.money is not None:
-            decimals = ruler.money.places_of([mean * ruler.factor]) if mean is not None else None
-            if decimals is not None and (scaled == 0 or float(round_half_even(scaled, decimals)) != 0):
-                text = MoneyForm(decimals=decimals).spell(scaled)
-            else:
-                text = money_form([scaled], rate=ruler.money.rate).spell(scaled)
+        if is_money(ruler.unit):
+            text = spell_dollars(scaled)
             return self._issue(*_keyed(measure, kind), "half_width", sem, text, _digits_of(text, MONEY), MONEY)
         # At its reading's places, as the mean beside it reads, kept off zero: a spread is never none.
         places = self._set_places(None, measure, kind)
@@ -525,7 +497,7 @@ class PageForms:
         """A level's interval in its one form, ``low to high``, on its ruler (an arm's figure's, a bar's value's): at
         its reading's set's places for levels, never past what a level can take (a count's never below zero, a score's
         within its scale), each end kept off zero and a rate's off its floor and ceiling (``88.1 to 99.7%``), the unit
-        once after the high end (``0.45 to 0.55 s``); money's ends in the ruler's one form, each with its ``$``; with no
+        once after the high end (``0.45 to 0.55 s``); money's ends each with its ``$``; with no
         set's places, each end at the unit's precision.
 
         :param ruler: The reading's ruler.
@@ -538,8 +510,8 @@ class PageForms:
         """
         drawn = [low * ruler.factor, high * ruler.factor]
         places = self._set_places(places, measure, kind)
-        if is_money(ruler.unit) and ruler.money is not None:
-            texts = _money_ends(ruler.money.spell_ends(drawn[0], drawn[1]), drawn[0], drawn[1], change=False)
+        if is_money(ruler.unit):
+            texts = _money_ends(drawn[0], drawn[1], change=False)
         elif places is not None and places.level is not None:
             if places.floor is not None:
                 drawn = [max(end, places.floor) for end in drawn]
@@ -557,21 +529,18 @@ class PageForms:
         low: float,
         high: float,
         *,
-        form: MoneyForm | None = None,
         places: ContrastPlaces | None = None,
         measure: str = "",
         kind: _MeasureKind = None,
     ) -> _PrintedInterval:
         """An interval on a change in its one form, ``low to high``, its ends signed, on its ruler in the unit a change
-        is stated in: money's ends in the form its changes read in (``form``, :meth:`change_money`), each with its
-        ``$``; any other unit's at its reading's set's places (``-6.9 to +11.0 pts``), each end kept off zero on its
+        is stated in: money's ends each with its ``$``; any other unit's at its reading's set's places (``-6.9 to +11.0 pts``), each end kept off zero on its
         own (``-15 to -0.03 pts``), never past what a change can be (a score's from -4 to 4 on a 1–5 scale); a rate's in
         points at a point's one decimal where no set holds places; else each end by the unit's precision.
 
         :param ruler: The reading's ruler.
         :param low: The low end, as stored.
         :param high: The high end, as stored.
-        :param form: The form the reading's changes read in on the surface; None for none.
         :param places: The surface's set's places; None where it holds none.
         :param measure: The measure or dimension it is a change of; empty for none.
         :param kind: Its reading.
@@ -579,9 +548,9 @@ class PageForms:
         """
         held = self._set_places(places, measure, kind)
         if held is not None and held.change is not None:
-            texts = _change_ends(ruler, low, high, form=form, places=held.change, span=held.span())
+            texts = _change_ends(ruler, low, high, places=held.change, span=held.span())
         else:
-            texts = _change_ends(ruler, low, high, form=form, places=None, span=None)
+            texts = _change_ends(ruler, low, high, places=None, span=None)
         return self._ruled_interval(measure, kind, low, high, texts, delta_unit(ruler.unit))
 
     def ruled_level_cell(
@@ -594,9 +563,7 @@ class PageForms:
         kind: _MeasureKind = None,
     ) -> TableCell:
         """A level as a table cell: restated onto its ruler and carrying its unit; any unit but a percent and money at
-        the set's places for levels where ``places`` gives them, as the contrasts table prints the same mean; money in
-        the form its ruler chose over every figure of the measure, at the places the value needs in it, so two arms'
-        means in one row read alike (#993).
+        the set's places for levels where ``places`` gives them, as the contrasts table prints the same mean.
 
         A cell a table's column rule spells (a rate's, money) is recorded there, as it prints
         (:meth:`money_columns`); any other is recorded here.
@@ -612,9 +579,8 @@ class PageForms:
             return TableCell(value=None)
         drawn = value * ruler.factor
         places = self._set_places(places, measure, kind)
-        if ruler.money is not None and is_money(ruler.unit):
-            money = ruler.money
-            text = MoneyForm(decimals=money.places_of([drawn])).spell(drawn)
+        if is_money(ruler.unit):
+            text = spell_dollars(drawn)
             return self._ruled_cell(measure, kind, "level", value, drawn, ruler.unit, text)
         if places is not None and places.level is not None:
             text = _ruled_level_text(ruler, drawn, places)
@@ -630,7 +596,6 @@ class PageForms:
         *,
         interval: tuple[float, float] | None = None,
         margin: float | None = None,
-        form: MoneyForm | None = None,
         places: int | None = None,
         measure: str = "",
         kind: _MeasureKind = None,
@@ -639,9 +604,7 @@ class PageForms:
         fact), at the set's places for changes where ``places`` gives them (``-6.0 pts`` beside ``+3.6 pts``, never
         ``-6 pts``), a rate's at a point's one decimal otherwise. Handed the interval on it, the cell carries it, with
         the declared margin, on the same ruler, read against zero: what a page draws beside the figure as the row's
-        glyph, its ends as the row's interval column prints them (:meth:`ruled_change_interval`). Handed the form the
-        reading's changes read in (:meth:`change_money`), money's change is written in it, at the places its value and
-        its interval's ends need.
+        glyph, its ends as the row's interval column prints them (:meth:`ruled_change_interval`).
 
         A cell a table's column rule spells (a rate's, money) is recorded there, as it prints; any other is recorded
         here.
@@ -650,7 +613,6 @@ class PageForms:
         :param delta: The change, as stored; None for none.
         :param interval: The interval on the change, as stored; None to carry none.
         :param margin: The declared margin, as stored; None for none.
-        :param form: The form the reading's changes read in on the surface; None for none.
         :param places: The surface's set's places for changes; None where it holds none.
         :param measure: The measure or dimension it is a change of; empty for none.
         :param kind: Its reading.
@@ -667,17 +629,13 @@ class PageForms:
         # The interval's ends read at the set's places, each kept off zero on its own; only the figure takes more to
         # stay off zero itself.
         set_places = places
-        if places is not None and form is None:
+        if places is not None and not is_money(ruler.unit):
             places = policy_bounded_places(
                 delta * ruler.factor, places, bounds=_ZERO_BOUND if ruler.unit == PERCENT else ()
             )
         drawn = delta * ruler.factor
-        ends = None if interval is None else (interval[0] * ruler.factor, interval[1] * ruler.factor)
-        money: MoneyForm | None = None
-        if form is not None:
-            decided = form.places_of([float(drawn), *(ends or (None, None))], ends=ends or (None, None))
-            money = MoneyForm(decimals=decided)
-            text = _signed_text(money.spell(drawn), drawn)
+        if is_money(ruler.unit):
+            text = spell_dollars(drawn, signed=True)
         elif places is None:
             text = _signed_text(with_unit(drawn, unit), drawn)
         else:
@@ -692,7 +650,6 @@ class PageForms:
             ruler,
             interval[0],
             interval[1],
-            form=form,
             places=set_places,
             span=100.0 if span is None and ruler.unit == PERCENT else span,
         )
@@ -721,16 +678,15 @@ class PageForms:
         ruler: MeasureRuler,
         interval: tuple[float, float],
         *,
-        form: MoneyForm | None = None,
         places: ContrastPlaces | None = None,
         higher_is_better: bool = True,
         measure: str = "",
         kind: _MeasureKind = None,
+        named: str = "The interval",
     ) -> str:
         """What an interval on an arm's change from the control allows, as the verdict line's figures say it
         (:func:`~threetears.evals.analysis.report.verdict.interval_words`): each end's size unsigned, as the contrasts
-        table prints the change. Points bare, the sentence naming them once; money in the form its changes read in;
-        any other unit beside the number. Where the set holds places for changes, the ends read as the interval's cell
+        table prints the change. Points bare, the sentence naming them once; any other unit beside the number. Where the set holds places for changes, the ends read as the interval's cell
         prints them: within what a change can be, at one precision, finer only where that would print the two ends
         alike or a non-zero end as zero (:func:`~threetears.evals.kernel.numbers.ends_places`), so ``6.0 points``
         never reads ``6 points`` beside ``-6.0 pts``.
@@ -738,11 +694,11 @@ class PageForms:
         :param arm: The arm, as the page names it.
         :param ruler: The reading's ruler.
         :param interval: The interval on the change, as stored.
-        :param form: The form the reading's changes read in on the surface; None for none.
         :param places: The surface's set's places; None where it holds none.
         :param higher_is_better: The reading's direction.
         :param measure: The measure or dimension it is a change of; empty for none.
         :param kind: Its reading.
+        :param named: What the sentence calls the interval.
         :return: The sentence, with its closing stop.
         """
         low, high = (end * ruler.factor for end in interval)
@@ -751,7 +707,7 @@ class PageForms:
             low, high = max(low, -span), min(high, span)
 
         def size(value: float) -> str:
-            return self._ruled_size(ruler, value, form=form, places=places, measure=measure, kind=kind)
+            return self._ruled_size(ruler, value, places=places, measure=measure, kind=kind)
 
         return interval_words(
             arm,
@@ -760,6 +716,7 @@ class PageForms:
             amount=size,
             unit=" points" if ruler.unit == PERCENT else "",
             higher_is_better=higher_is_better,
+            named=named,
         )
 
     def ruled_change_size(
@@ -767,7 +724,6 @@ class PageForms:
         ruler: MeasureRuler,
         change: float,
         *,
-        form: MoneyForm | None = None,
         places: ContrastPlaces | None = None,
         measure: str = "",
         kind: _MeasureKind = None,
@@ -777,7 +733,6 @@ class PageForms:
 
         :param ruler: The reading's ruler.
         :param change: The change, as stored.
-        :param form: The form the reading's changes read in on the surface; None for none.
         :param places: The surface's set's places; None where it holds none.
         :param measure: The measure or dimension it is a change of; empty for none.
         :param kind: Its reading.
@@ -786,7 +741,6 @@ class PageForms:
         return self._ruled_size(
             ruler,
             change * ruler.factor,
-            form=form,
             places=self._set_places(places, measure, kind),
             measure=measure,
             kind=kind,
@@ -824,15 +778,14 @@ class PageForms:
         ruler: MeasureRuler,
         value: float,
         *,
-        form: MoneyForm | None,
         places: ContrastPlaces | None,
         measure: str,
         kind: _MeasureKind,
     ) -> str:
-        """A change's size as a sentence states it, unsigned, from its value already on the ruler: money in its form,
+        """A change's size as a sentence states it, unsigned, from its value already on the ruler: money with its ``$``,
         points bare, any other unit beside the number, at the set's places for changes where ``places`` gives them."""
-        if form is not None and is_money(ruler.unit):
-            text = form.spell(abs(value))
+        if is_money(ruler.unit):
+            text = spell_dollars(abs(value))
             self._issued.append(_Issued(*_keyed(measure, kind), "change", value, text))
             return text
         unit = delta_unit(ruler.unit)
@@ -1077,8 +1030,7 @@ class PageForms:
         self, key: str, value: float | None, low: float, high: float, *, kind: _MeasureKind = "measure"
     ) -> tuple[Printed, _PrintedInterval]:
         """A level and its interval as one code page cell states them, the interval drawn beside the level: money's
-        level and both ends in one form, its decimals chosen over all three (one figure finer where the ends would
-        read alike); any other measure's level and interval each in its measure's form, as :meth:`level` and
+        level and both ends on its ruler, each end with its ``$``; any other measure's level and interval each in its measure's form, as :meth:`level` and
         :meth:`interval` state them.
 
         :param key: The measure's key.
@@ -1095,11 +1047,9 @@ class PageForms:
         if form.ruler is None or value is None or not math.isfinite(value):
             return self.level(key, value, kind=kind), self.interval(key, low, high, kind=kind)
         drawn, drawn_low, drawn_high = form.ruler.drawn(value), form.ruler.drawn(low), form.ruler.drawn(high)
-        places = form.ruler.form.places_of([drawn, drawn_low, drawn_high], ends=(drawn_low, drawn_high))
-        money = MoneyForm(decimals=places)
-        text = money.spell(drawn)
+        text = spell_dollars(drawn)
         level = self._issue(form.key, form.kind, "level", value, text, _digits_of(text, MONEY), MONEY, held=drawn)
-        low_text, high_text = money.spell(drawn_low), money.spell(drawn_high)
+        low_text, high_text = spell_dollars(drawn_low), spell_dollars(drawn_high)
         joined = interval_beside(low_text, high_text)
         self._issued.append(_Issued(form.key, form.kind, "interval", (low, high), joined))
         low_digits, high_digits = _digits_of(low_text, MONEY), _digits_of(high_text, MONEY)
@@ -1199,45 +1149,7 @@ class PageForms:
         """
         return _code_held(self.measure(key, kind=kind), value)
 
-    def told_apart(self, level: float) -> float:
-        """An interval's level, held as a share, to the precision :meth:`confidence_share` prints it at, for a decision
-        that compares levels (whether two read alike, or one reads as the nominal level) and prints nothing, so nothing
-        is issued. It belongs to no measure, as :meth:`confidence_share`'s level does not.
-
-        :param level: The level, as a share.
-        :return: The level as its text states it (:func:`policy_level`), as a share.
-        """
-        return float(policy_level(100 * level).removesuffix(PERCENT)) / 100
-
     # --- figures that are no measurement -----------------------------------------------------------------------------
-
-    def count(self, count: int) -> Printed:
-        """A count: whole, its thousands grouped (``2,969``).
-
-        :param count: The count.
-        :return: The count.
-        """
-        text = spell_count(count)
-        return self._issue("", "", "count", float(count), text, text, "")
-
-    def p(self, value: float | None) -> Printed:
-        """A p-value as APA writes it (:func:`policy_p`): ``< 0.001`` under a thousandth, three decimals below 0.1, two
-        from it up (``0.50``, ``1.00``). It is no measurement, so no measure's decimals reach it.
-
-        :param value: The p-value; None for none.
-        :return: The p-value.
-        """
-        text = policy_p(value)
-        return self._issue("", "", "p", value, text, text, "")
-
-    def effect(self, value: float | None) -> Printed:
-        """An effect size or a correlation at two decimals, its sign kept (:func:`policy_effect`): ``0.08``, ``0.12``.
-
-        :param value: The effect; None for none.
-        :return: The effect.
-        """
-        text = policy_effect(value)
-        return self._issue("", "", "effect", value, text, text, "")
 
     def confidence(self, level: str, family: ContrastFamily | None = None, looks: Looks | None = None) -> Printed:
         """An interval's level, as every heading prints it (:func:`interval_level`): the joint guarantee where its
@@ -1251,33 +1163,6 @@ class PageForms:
         """
         text = interval_level(level, family, looks)
         return self._issue("", "", "confidence", None, text, text, "")
-
-    def drawn_confidence(self, level: float) -> Printed:
-        """An interval's level as a written page's chart states it in its head (``95%``, ``99.7% computed``): a share
-        (``0.95``) or a percent (``95``) alike, in percent by the lone figure rule. It belongs to no measure, as
-        :meth:`confidence`'s does not.
-
-        :param level: The level, as a share (at most 1) or in percent.
-        :return: The level.
-        """
-        text = policy_level(level * 100 if level <= 1 else level)
-        return self._issue("", "", "confidence", level, text, text.removesuffix(PERCENT), PERCENT)
-
-    def confidence_share(self, level: float) -> Printed:
-        """An interval's level held as a share (``0.95``, ``0.99688``), as a code page states it: in percent, its distance
-        from 100% to two significant figures (:func:`policy_level`: ``99.69%``). Its ``held`` is the level to that
-        precision, as a share,
-        which is how the page tells whether two levels read alike or one is the nominal level. It belongs to no
-        measure: a level is how a family's intervals were read, the same for every measure the family holds, as
-        :meth:`confidence`'s is.
-
-        :param level: The level, as a share.
-        :return: The level.
-        """
-        text = policy_level(100 * level)
-        return self._issue(
-            "", "", "confidence", level, text, text.removesuffix(PERCENT), PERCENT, held=self.told_apart(level)
-        )
 
     def declared(self, value: float | None, unit: str = "", *, signed: bool = False) -> Printed:
         """A value the input declares (a margin, a floor, a setting) exactly as declared, in its unit
@@ -1295,18 +1180,6 @@ class PageForms:
             digits = plus_signed(digits, value)
         text = unit_spaced(digits, unit) if value is not None and math.isfinite(value) else digits
         return self._issue("", "", "declared", value, text, digits, unit if text != digits else "")
-
-    def share(self, value: float | None) -> Printed:
-        """A share of a whole (0 to 1) in whole percent (``37%``): a different sentence from a measured rate, "37% of
-        it", at its own fixed precision.
-
-        :param value: The share; None for none.
-        :return: The share.
-        """
-        if value is None or not math.isfinite(value):
-            return self._issue("", "", "share", value, _ABSENT_TEXT, _ABSENT_TEXT, "")
-        text = spell_share(value)
-        return self._issue("", "", "share", value, text, text.removesuffix(PERCENT), PERCENT, held=round(100 * value))
 
     def pass_k(self, key: str, value: float | None, *, kind: _MeasureKind = "measure") -> Printed:
         """A pass^k of a measure (the chance a case passes every one of k runs, 0 to 1), in percent: on a code page that
@@ -1351,23 +1224,24 @@ class PageForms:
         text = unit_spaced(format_signed(round(100 * value, POINT_PLACES)), POINTS)
         return self._issue(key, measure, "change", value, text, _digits_of(text, POINTS), POINTS)
 
-    def multiple(self, ratio: float) -> Printed:
-        """A ratio read as a multiple (:func:`~threetears.evals.kernel.numbers.spell_multiple`); the unit word is the
-        caller's.
-
-        :param ratio: The multiple.
-        :return: The multiple.
-        """
-        text = spell_multiple(ratio)
-        return self._issue("", "", "multiple", ratio, text, text, "")
-
     def money_total(self, amount: float) -> Printed:
-        """An amount of money alone, a total (:func:`~threetears.evals.kernel.numbers.spell_dollars`).
+        """An amount of money alone, a total: what a run, an arm or a judge spent
+        (:func:`~threetears.evals.kernel.numbers.spell_dollars`).
 
         :param amount: Dollars, as stored.
         :return: The amount.
         """
         text = spell_dollars(amount)
+        return self._issue("", "", "money_total", amount, text, _digits_of(text, MONEY), MONEY)
+
+    def money_limit(self, amount: float) -> Printed:
+        """An amount set or quoted, not read, and the spend a line holds it against: a cap, a budget, the most a turn
+        or a pass can cost (:func:`~threetears.evals.kernel.numbers.spell_limit_dollars`).
+
+        :param amount: Dollars, as set.
+        :return: The amount.
+        """
+        text = spell_limit_dollars(amount)
         return self._issue("", "", "money_total", amount, text, _digits_of(text, MONEY), MONEY)
 
     # --- sentences read before any page's forms exist: floors', campaign rows', frontier cells' --------------------
@@ -1440,28 +1314,21 @@ class PageForms:
         value: float | None,
         *,
         signed: bool = False,
-        money: bool = False,
         measure: str = "",
         kind: _MeasureKind = None,
     ) -> Printed:
         """A figure an off-page surface states by itself, as it prints one today: by the lone figure rule, a change
-        signed, money with its ``$`` on the number inside its sign or bound (``-$1.23``, ``< $0.000001``). Of a
-        measure: a pivot's cell, a series' point, a run's dimension mean, a label's precision. Of none: a priced
-        band's end, a level of confidence, a result's field, a count of calls.
+        signed. Of a measure: a pivot's cell, a series' point, a run's dimension mean, a label's precision. Of none: a
+        level of confidence, a result's field, a count of calls.
 
         :param value: The figure; None for none.
         :param signed: Whether it is a change, read signed.
-        :param money: Whether it is dollars, read with its ``$``.
         :param measure: The measure's key where the figure is one of its figures; empty for a figure of no measure.
         :param kind: The measure's kind (None reads as ``measure``); unread without a measure.
         :return: The figure.
-        :raises ValueError: Both ``signed`` and ``money``: the lone figure rule spells no signed money.
         """
-        if signed and money:
-            raise ValueError("the lone figure rule spells no signed money")
-        text = format_signed(value) if signed else format_number(value, prefix="$" if money else "")
-        unit = MONEY if money else ""
-        return self._issue(*_keyed(measure, kind), "lone", value, text, _digits_of(text, unit), unit)
+        text = format_signed(value) if signed else format_number(value)
+        return self._issue(*_keyed(measure, kind), "lone", value, text, text, "")
 
     def reading(self, value: float, *, measure: str = "", kind: _MeasureKind = None) -> Printed:
         """A reading an off-page table or line states at a fixed two decimals whatever its measure, as each prints one
@@ -1502,6 +1369,17 @@ class PageForms:
         """
         digits = f"{seconds:.0f}"
         return self._issue(*_keyed(measure, kind), "lone", seconds, digits + "s", digits, "s")
+
+    def whole_points(self, points: float) -> Printed:
+        """The size of a gap a sentence states in whole points, rounded half to even, its unit the sentence's own
+        (``about 12 points``): how big a gap a number of cases could show or miss, an approximation where a tenth would
+        claim more than it holds. It is a design's reach and no measured change, so it belongs to no measure.
+
+        :param points: The gap's size, in points.
+        :return: The size.
+        """
+        digits = round_half_even(points, 0)
+        return self._issue("", "", "lone", points, digits, digits, "")
 
     def score_readings(
         self, reads: Mapping[str, tuple[float, int]], *, measure: str, kind: _MeasureKind
@@ -1578,21 +1456,21 @@ class PageForms:
     def money_set(
         self, amounts: Iterable[float | None], *, measure: str = "", kind: _MeasureKind = None
     ) -> tuple[Printed, ...]:
-        """Amounts of money read as one set, in one money form
-        (:func:`~threetears.evals.kernel.numbers.money_form`). Of none today: a pairwise pass's spend beside the part it
-        ran under.
+        """Amounts of money set beside a limit, each as a limit reads (:meth:`money_limit`). Of none today: a pairwise
+        pass's spend beside the part it ran under.
 
         :param amounts: The amounts, in dollars as stored; None for an absent one.
         :param measure: The measure's key where the figure is one of its figures; empty for a figure of no measure.
         :param kind: The measure's kind (None reads as ``measure``); unread without a measure.
         :return: Each amount, in the order given.
         """
-        held = list(amounts)
-        form = money_form(held)
-        return tuple(self._money(amount, form.spell(amount), measure, kind) for amount in held)
+        return tuple(
+            self._money(amount, UNPRICED if amount is None else spell_limit_dollars(amount), measure, kind)
+            for amount in amounts
+        )
 
     def money_on(self, ruler: MoneyRuler, amount: float, *, measure: str = "", kind: _MeasureKind = None) -> Printed:
-        """An amount of money on a ruler a surface laid over its set, in the ruler's one form. Of a measure: an arm's
+        """An amount of money on the ruler a surface laid over its set. Of a measure: an arm's
         cost in the options table (the measure the page reads its cost from), a gate's figure and threshold on a money
         criterion (the measure the criterion reads). Of none: an arm's total spend, a role's.
 
@@ -1694,7 +1572,7 @@ class PageForms:
             figure = unit_spaced(digits, unit)
         said = f"{figure}, interval {interval}"
         if margin is not None:
-            said += f", margin ±{with_unit(margin, unit)}"
+            said += f", margin ±{_declared_margin(margin, unit)}"
         return self._issue("", "", "lone", value, said, said, "")
 
     # --- a table's glyph: its cells' decided texts ----------------------------------------------------------------
@@ -1728,7 +1606,7 @@ class PageForms:
         said = f"{signed}, interval {interval_beside(cell.low_text, cell.high_text)}"
         if cell.margin is not None:
             # A margin is declared, not measured: it reads as declared (``±15 pts``), never at the cells' decimals.
-            said += f", margin ±{with_unit(cell.margin, unit)}"
+            said += f", margin ±{_declared_margin(cell.margin, unit)}"
         return self._issue("", "", "lone", value, said, said, "")
 
     def lone_rate(self, level: float, interval: tuple[float, float] | None) -> tuple[Printed, Printed | None]:
@@ -1776,24 +1654,7 @@ class PageForms:
             if cell.margin is not None:
                 said.setdefault(-cell.margin, format_signed(-cell.margin))
                 said.setdefault(cell.margin, plus_signed(format_number(cell.margin), cell.margin))
-        # Zero on a money scale of differences is a change, so it reads at the money cells' own places (``$0.000``
-        # beside ``+$0.025``) as every other end there does; a scale of levels starts at zero whole (``$0``).
-        money_places = max(
-            (
-                len(text.rsplit(".", 1)[1])
-                for cell in cells
-                for text in (cell.low_text, cell.high_text)
-                if text and "." in text
-            ),
-            default=0,
-        )
-        differences = any(cell.zero_line or cell.margin is not None for cell in cells)
-        said.setdefault(
-            0.0,
-            (f"${spell_at(0.0, money_places)}" if money_places and differences else with_unit(0.0, MONEY))
-            if is_money(unit)
-            else format_number(0.0),
-        )
+        said.setdefault(0.0, with_unit(0.0, MONEY) if is_money(unit) else format_number(0.0))
 
         def end(number: float) -> str:
             if number in said:
@@ -1820,11 +1681,20 @@ class PageForms:
     # of no measure names neither. The flip re-decides them by measure here.
 
     @overload
-    def chart_quantity(self, unit: str, values: Sequence[float] = (), *, change: bool = False) -> Quantity: ...
+    def chart_quantity(
+        self, unit: str, values: Sequence[float] = (), *, change: bool = False, beside: Sequence[float] = ()
+    ) -> Quantity: ...
 
     @overload
     def chart_quantity(
-        self, unit: str, values: Sequence[float] = (), *, change: bool = False, measure: str, kind: _MeasureKind
+        self,
+        unit: str,
+        values: Sequence[float] = (),
+        *,
+        change: bool = False,
+        measure: str,
+        kind: _MeasureKind,
+        beside: Sequence[float] = (),
     ) -> Quantity: ...
 
     def chart_quantity(
@@ -1835,22 +1705,37 @@ class PageForms:
         change: bool = False,
         measure: str = "",
         kind: _MeasureKind = None,
+        beside: Sequence[float] = (),
     ) -> Quantity:
         """How a chart draws a quantity in ``unit`` (:func:`~threetears.evals.analysis.report.parts.look.quantity`):
         its factor, the kit's format, its unit, and money's one form from the values it draws.
 
         :param unit: The figures' unit, as the page reads it.
-        :param values: The drawn values, after the unit's own factor; money's form is chosen from them today.
+        :param values: The drawn values, after the unit's own factor, from which money's count is chosen: the page's own
+            for its measure at least.
         :param change: Whether the values are changes, read signed.
         :param measure: The measure the quantity draws figures of, by key; omitted for a figure of no measure (a
             preference, how often a rerun settles a line, a price per point, an empty chart's axis, a fallback
             format), whose ledger key is ``("", "")``.
         :param kind: The measure's kind (None reads as ``measure``), required with a measure.
+        :param beside: The changes and range ends drawn beside money's values, after the unit's own factor.
         :return: The quantity, its format naming its measure's decimals (``pct:0``), so a value the kit writes with no
             text beside it reads as the page prints it.
         """
-        drawn = quantity(unit, values, change=change)
+        drawn = quantity(unit, values, change=change, beside=beside)
+        if drawn.unit == MONEY and values:
+            return self._on_the_page(drawn, measure, kind)
         return quantity(unit, values, change=change, places=self._named_places(drawn, values, measure, kind))
+
+    def _on_the_page(self, drawn: Quantity, measure: str, kind: _MeasureKind) -> Quantity:
+        """A chart's money per the count the page's tables state its measure per, where that is more than its own
+        amounts ask for (a table prints changes and other aspects' costs a chart may leave out); as it is for money of
+        no measure the page holds."""
+        held = self._measures.get((measure, _measure_kind(kind)))
+        levels = held.levels if held is not None else None
+        if levels is None or levels.unit != MONEY or not drawn.own or levels.counted <= drawn.counted:
+            return drawn
+        return replace(drawn, factor=levels.counted / drawn.own, counted=levels.counted)
 
     @overload
     def chart_quantity_of(self, unit: str, figures: Iterable[float], *, change: bool = False) -> Quantity: ...
@@ -1882,56 +1767,35 @@ class PageForms:
         """
         figures = tuple(figures)
         drawn = quantity_of(unit, figures, change=change)
+        if drawn.unit == MONEY and figures:
+            return self._on_the_page(drawn, measure, kind)
         named = self._named_places(drawn, [figure * drawn.factor for figure in figures], measure, kind)
         return quantity_of(unit, figures, change=change, places=named)
 
     def chart_amounts(self, report_input: ReportInput, keys: Sequence[str]) -> Quantity:
-        """The one ruler a change chart's money is drawn on: money's scale over every mean the input holds of every
-        money measure the chart draws (``keys``, the measures themselves, each a measure's own), read in the first
-        one's unit.
+        """The one ruler a change chart's money is drawn on: money's scale over everything the page prints of
+        every money measure the chart draws (``keys``, the measures themselves, each a measure's own;
+        :func:`~threetears.evals.analysis.report.keys.reads.money_set`), read in the first one's unit.
 
         :param report_input: The report input the chart reads.
         :param keys: The money measures the chart draws, at least one.
         :return: The quantity their amounts are drawn as.
         """
-        means = [mean for key in keys for mean in held_means(report_input, key)]
-        return quantity_of(figure_unit(report_input, keys[0]), means)
+        held = [money_set(report_input, key) for key in keys]
+        return quantity_of(
+            figure_unit(report_input, keys[0]),
+            [amount for one in held for amount in one.amounts],
+            beside=[near for one in held for near in one.beside],
+        )
 
-    @overload
-    def chart_changes(self, amounts: Quantity, changes: Iterable[float], widths: Iterable[float] = ()) -> Quantity: ...
-
-    @overload
-    def chart_changes(
-        self,
-        amounts: Quantity,
-        changes: Iterable[float],
-        widths: Iterable[float] = (),
-        *,
-        measure: str,
-        kind: _MeasureKind,
-    ) -> Quantity: ...
-
-    def chart_changes(
-        self,
-        amounts: Quantity,
-        changes: Iterable[float],
-        widths: Iterable[float] = (),
-        *,
-        measure: str = "",
-        kind: _MeasureKind = None,
-    ) -> Quantity:
-        """How a chart draws changes between money amounts: on the amounts' ruler, in the changes' own form
-        (:func:`~threetears.evals.analysis.report.parts.look.in_change_form`).
+    def chart_changes(self, amounts: Quantity) -> Quantity:
+        """How a chart draws changes between money amounts: on the amounts' own ruler, signed, so a change chart scales
+        as its source set does and never because an interval's end sits near zero.
 
         :param amounts: The quantity the compared amounts are drawn as.
-        :param changes: Every change drawn, at the amounts' factor.
-        :param widths: Their intervals' widths, at the amounts' factor.
-        :param measure: The measure the changes are of, by key; omitted for a figure of no measure, whose ledger key is
-            ``("", "")``.
-        :param kind: The measure's kind (None reads as ``measure``), required with a measure.
         :return: The changes' quantity.
         """
-        return in_change_form(amounts, changes, widths)
+        return in_change_form(amounts)
 
     @overload
     def chart_note(self, value: float, drawn: Quantity) -> Printed: ...
@@ -1963,9 +1827,7 @@ class PageForms:
     def chart_level(self, value: float, drawn: Quantity, *, measure: str, kind: _MeasureKind) -> Printed: ...
 
     def chart_level(self, value: float, drawn: Quantity, *, measure: str = "", kind: _MeasureKind = None) -> Printed:
-        """A level (not a change) on a change chart, unsigned in its quantity's unit: money in its ruler's form at no
-        fewer decimals than the chart's ticks, so a tooltip's two levels differ by its bar; any other unit by its
-        quantity's rule.
+        """A level (not a change) on a change chart, unsigned in its quantity's unit, by its quantity's rule.
 
         :param value: The level, as drawn.
         :param drawn: The quantity the chart's levels are drawn as.
@@ -1974,13 +1836,9 @@ class PageForms:
         :param kind: The measure's kind (None reads as ``measure``), required with a measure.
         :return: The level.
         """
-        form = drawn.money
         places = self._chart_places(drawn, measure, kind)
         if places is not None:
             text = _placed_text(value, drawn, places, change=False)
-        elif drawn.unit == MONEY and form is not None and form.figures is not None and value != 0:
-            places = max(form.places(value), form.decimals)
-            text = MoneyForm(decimals=places).spell(value)
         else:
             text = figure_text(value, replace(drawn, change=False))
         return self._chart_issue(measure, kind, "level", value, text, drawn.unit)
@@ -2033,7 +1891,7 @@ class PageForms:
 
     def _chart_places(self, drawn: Quantity, measure: str, kind: _MeasureKind) -> int | None:
         """The decimals a chart's figure of a measure reads at: its measure's (:attr:`MeasureForm.places`), as every
-        other surface of the page prints it; None for money, which keeps its ruler's form, and for a figure of no
+        other surface of the page prints it; None for money, which reads by its one rule, and for a figure of no
         measure the page holds (an off-page chart's, a price per point), which its quantity's rule spells."""
         if not measure or drawn.unit == MONEY:
             return None
@@ -2044,7 +1902,7 @@ class PageForms:
         """The decimals a chart's format names: its measure's (:meth:`_chart_places`); for a figure of no measure the
         page holds (a preference, an empty chart's axis), the unit's own where its format names them (a score's two),
         else its drawn values' as a set with no interval reads them, two significant figures of the least
-        (:func:`set_places`), none for no value; None for money, whose digits are its one form's."""
+        (:func:`set_places`), none for no value; None for money, whose digits are its one rule's."""
         if drawn.unit == MONEY:
             return None
         places = self._chart_places(drawn, measure, kind)
@@ -2062,6 +1920,14 @@ class PageForms:
         """
         text = _count_text(count)
         return self._issue("", "", "count", count, text, text, "")
+
+    def count_in_words(self, count: int) -> str:
+        """A small count as a sentence says it, as the ``words`` filter spells one (``four``); past twenty its digits.
+
+        :param count: The count.
+        :return: The word, or the digits.
+        """
+        return _COUNT_WORDS[count] if 0 <= count < len(_COUNT_WORDS) else self.count(count).text
 
     def count_alone(self, value: float | None) -> Printed:
         """A count as a chart's words print one today where they spell it by the lone figure rule, ungrouped
@@ -2127,19 +1993,14 @@ class PageForms:
             high_text=high_text,
         )
 
-    def money_cell(self, form: MoneyForm, value: float, ends: tuple[float, float] | None = None) -> TableCell:
-        """An amount as a table's cell holds it, in a form its builder chose over its column (a price per point, in
-        the form every price of its column and their open ends read in), at the places its value and its interval's
-        ends need in it, each end with its ``$``.
+    def money_cell(self, value: float, ends: tuple[float, float] | None = None) -> TableCell:
+        """An amount as a table's cell holds it (a price per point), its interval's ends each with its ``$``.
 
-        :param form: The column's money form.
         :param value: The amount, in dollars on the column's ruler.
         :param ends: Its interval's ends, on the same ruler; None for none.
         :return: The cell.
         """
-        places = form.places_of([value, *(ends or ())], ends=ends)
-        money = MoneyForm(decimals=places)
-        text = money.spell(value)
+        text = spell_dollars(value)
         self._issued.append(_Issued("", "", "money", value, text))
         if ends is None:
             return TableCell(value=value, unit=MONEY, value_text=text)
@@ -2149,31 +2010,33 @@ class PageForms:
             value_text=text,
             low=ends[0],
             high=ends[1],
-            low_text=money.spell(ends[0]),
-            high_text=money.spell(ends[1]),
+            low_text=spell_dollars(ends[0]),
+            high_text=spell_dollars(ends[1]),
         )
 
-    def money_in(self, form: MoneyForm, amount: float) -> Printed:
-        """An amount in a form its surface chose over its set (an interval's one end, open above), at its own figures.
+    def money_in(self, amount: float) -> Printed:
+        """An amount on its set's ruler (an interval's one end, open above).
 
-        :param form: The set's money form.
         :param amount: The amount, in dollars on the set's ruler.
         :return: The amount.
         """
-        return self._money(amount, form.spell(amount), "", None)
+        return self._money(amount, spell_dollars(amount), "", None)
 
-    def money_ruler_of(self, amounts: Iterable[float | None], *, per: int, start: int = 0) -> MoneyRuler:
+    def money_ruler_of(
+        self, amounts: Iterable[float | None], *, per: int, start: int = 0, beside: Iterable[float | None] = ()
+    ) -> MoneyRuler:
         """The ruler a table's column of money is stated on (a price per point, every price and open end of the column
         together), by the one owner of money's scale (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`):
-        its one form, the scale its amounts are drawn at, and the count its head names. Its amounts print through
-        :meth:`money_cell` and :meth:`money_in` in the ruler's form.
+        the scale its amounts are drawn at, and the count its head names. Its amounts print through :meth:`money_cell`
+        and :meth:`money_in`.
 
         :param amounts: Every amount the column holds, as stored; None for an absent one.
         :param per: How many of what it counts one stored amount is per: 1,000 for a price per 1,000; 0 for a total.
         :param start: The least count to state it per.
+        :param beside: The changes and range ends the column prints beside them, as stored.
         :return: The ruler.
         """
-        return money_ruler(amounts, per=per, start=start)
+        return money_ruler(amounts, per=per, start=start, beside=beside)
 
     @staticmethod
     def unit_on(digits: str, unit: str) -> str:
@@ -2227,32 +2090,6 @@ class PageForms:
         text = policy_level(value) if role == "confidence" and unit == PERCENT else with_unit(value, unit)
         written = MONEY if is_money(unit) else unit
         return self._issue(*_keyed(measure, kind), role, value, text, _digits_of(text, written), written)
-
-    @staticmethod
-    def projected_cost(value: float) -> float:
-        """A projected cost to two significant figures, since the cases it prices are about (``2.7``, ``120``), nought
-        for none: the one rounding every projected cost a page states is read at, which a table's set of projected
-        costs chooses its money form over. A decision that prints nothing, so nothing is issued.
-
-        :param value: The cost, in US dollars.
-        :return: The cost to two figures.
-        """
-        if value <= 0:
-            return 0.0
-        return round(value, 1 - math.floor(math.log10(value)))
-
-    def projected_money(self, value: float, form: MoneyForm | None = None) -> Printed:
-        """A projected cost as a page prints one, to two figures (:meth:`projected_cost`): by the lone figure rule with
-        its ``$`` (``$2.7``, ``$120``), or, handed the form every projected cost the table states reads in (#993), in
-        it (``$2.70`` beside ``$27.00``). A projected cost is of no measure: it prices cases not yet run.
-
-        :param value: The cost, in US dollars.
-        :param form: The table's form for its projected costs; None for none.
-        :return: The cost.
-        """
-        held = self.projected_cost(value)
-        text = format_number(held, prefix="$") if form is None else form.spell(held)
-        return self._issue("", "", "money", value, text, _digits_of(text, MONEY), MONEY)
 
     def chart_texts(
         self, data: KitChart, *, read_at: str = "", measure: str = "", kind: _MeasureKind = None
@@ -2476,49 +2313,26 @@ class PageForms:
         return self._key_issue(figure, hundred, text)
 
     def key_money(
-        self,
-        figure: Figure,
-        value: float,
-        *,
-        per: int,
-        start: int = 0,
-        finer: bool = False,
-        signed: bool = False,
+        self, figure: Figure, value: float, *, per: int, start: int = 0, signed: bool = False
     ) -> tuple[str, str]:
-        """A money figure in its family's one form (#993), and the words of the count it is stated per: over the
-        family's whole set (:attr:`~threetears.evals.analysis.report.figure_keys.Figure.amounts`), never the figure
-        alone, its count moved per 1,000 more where the set is under a cent; a change in the changes' form on the
-        amounts' ruler, capped by its interval's width. A figure made without its set is a set of its own numbers.
+        """A money figure on its family's ruler (#993), and the words of the count it is stated per: over the family's
+        whole set (:attr:`~threetears.evals.analysis.report.figure_keys.Figure.amounts`), never the figure alone, its
+        count moved per 1,000 more where cents say too little of the set; a change on the ruler of the costs it is
+        between. A
+        figure made without its set is a set of its own numbers.
 
         :param figure: What the key resolved to.
         :param value: The amount, as stored.
         :param per: How many of what it counts one stored amount is per; 0 for a bare amount, which states no count
             and reads in plain dollars.
         :param start: The least count to state it per.
-        :param finer: Whether the amount is an end of an interval whose two ends would read alike, which takes one
-            significant figure more, for that interval alone.
         :param signed: Whether it reads signed, as a change does.
         :return: The amount, and the words of its count (empty for a bare amount).
         """
-        ruler = _key_ruler(figure, per=per, start=start, finer=finer)
+        ruler = _key_ruler(figure, per=per, start=start)
         text = ruler.spell(value, signed=signed)
         words = ruler.words(figure.per) if per else ""
         return self._key_issue(figure, value, text), words
-
-    def key_refused_whole(
-        self, figure: Figure, value: float, floor: float, *, finer: bool = False, signed: bool = False
-    ) -> tuple[str, str]:
-        """What a ``usd_whole`` key's refusal names: the amount, a bare one in its family's form (:meth:`key_money`),
-        and the least amount the filter reads, as declared. A refusal prints no figure, so nothing is recorded.
-
-        :param figure: What the key resolved to.
-        :param value: The amount, as stored.
-        :param floor: The least amount whole dollars read.
-        :param finer: Whether the amount is an end of an interval whose two ends would read alike.
-        :param signed: Whether it reads signed, as a change does.
-        :return: The amount and the floor.
-        """
-        return _key_ruler(figure, per=0, finer=finer).spell(value, signed=signed), format_number(floor)
 
     def key_whole_count(self, value: float) -> int | None:
         """A figure as a whole count of none or more, for the ``words`` filter to name; None where it is no whole
@@ -2532,7 +2346,7 @@ class PageForms:
 
     def key_whole(self, figure: Figure, value: float) -> str:
         """A figure to the nearest whole number, its thousands grouped (``4,000,000``), unsigned where the key adds its
-        sign: the ``int``, ``usd_whole`` and ``words`` filters' digits.
+        sign: the ``int`` and ``words`` filters' digits.
 
         :param figure: What the key resolved to.
         :param value: The number.
@@ -2554,33 +2368,27 @@ class PageForms:
         self,
         figure: Figure,
         values: tuple[float, float],
-        spelled: Callable[[float, bool], tuple[str, str]],
+        spelled: Callable[[float], tuple[str, str]],
         *,
         spelling: str,
         absolute: bool,
         joined: bool,
     ) -> str:
         """An interval as a key prints it: each end spelled by the filter the key chose (``spelled``, the grammar's,
-        which refuses a filter that does not suit), one significant figure more for an interval whose two differing ends
-        would read alike (owner ruling), both ends at one precision where the spelling sets one (plain, points), and
+        which refuses a filter that does not suit), both ends at one precision where the spelling sets one (plain, points), and
         the two joined: one figure where they read alike, ``low to high`` where a count is said once after them (money
         per what it counts, the count after), each end's own unit where the two differ, else the one interval form,
         its unit once after the high end, signed or not (``-13 to -2 pts``, ``27 to 28%``; number rule 3).
 
         :param figure: What the key resolved to.
         :param values: The two ends, as the key reads them (sorted by size where ``absolute``).
-        :param spelled: One end's number and the suffix unit it carries, by the key's spelling; ``True`` for one
-            significant figure more.
+        :param spelled: One end's number and the suffix unit it carries, by the key's spelling.
         :param spelling: The spelling the key's filters chose (``plain``, ``pts``, ``pct``, ``usd`` ...).
         :param absolute: Whether the key reads the ends' sizes (``abs``), unsigned.
         :param joined: Whether the key asks for its ends joined by ``to`` (the ``interval`` filter).
         :return: The interval's text.
         """
-        low, high = values
-        ends = [spelled(end, False) for end in values]
-        if ends[0] == ends[1] and low != high:
-            # Two ends that differ never read alike: one significant figure more, for this interval alone.
-            ends = [spelled(end, True) for end in values]
+        ends = [spelled(end) for end in values]
         if spelling == "plain":
             respelled = self.key_plain_ends(figure, values, (ends[0][0], ends[1][0]), absolute=absolute)
             if respelled is not None:
@@ -2652,83 +2460,46 @@ class PageForms:
 
     # --- a table's column rules: today's, each deciding over the cells its table already built --------------------
     #
-    # A table states each set of its money in one form, decided over the column (or the row) after its cells are
-    # built: a cell keeps its value and glyph, and takes the form its set reads in. It records the text every cell it
+    # A table writes the money its builder left to it after its cells are built. It records the text every cell it
     # reads prints, under the measure its builder named (:meth:`of_measure`), and a number carries that text as its
     # decided text (``value_text``), so the ledger holds what a money column prints, not only what its cells were built
     # from. A rate's cell prints its measure's text, decided where it is built.
 
-    def money_columns(
-        self,
-        rows: Sequence[Mapping[str, TableCell | ColumnMoney]],
-        *,
-        by_row: Sequence[str | None] | None = None,
-        reconciles: Collection[str] = (),
-    ) -> list[dict[str, TableCell]]:
-        """A table's rows with each set of its money in one form (#993). A set is every amount of one figure type the
-        table shows, across its rows and columns: by default a column's (a table of arms by measure); where ``by_row``
-        names a row's figure type (a table of slices by arm, each row one measure across the arms), every money amount
-        of the rows naming the same one. Every amount a set holds (:class:`ColumnMoney`, which its builder leaves to
-        its set), and the ends of its intervals, choose the set's :func:`~threetears.evals.kernel.numbers.money_form`
-        from the values themselves, never from one amount, and each is written in it: plain dollars to two significant
-        figures, every set a rate (money per the count the table's head names), in whole dollars from $10. Each cell
-        writes its value and its interval's ends at one precision, the finest of them needs, and one significant
-        figure more where its own interval's ends would otherwise read alike
-        (:meth:`~threetears.evals.kernel.numbers.MoneyForm.places_of`), so $0.008 reads ``$0.0080`` beside ``$0.11``,
-        never ``$0.1100``. A table states the count its money is drawn per in its head or its row, never as a mark on
-        the amount. The values are as stored, so the decimals state no digit a value does not hold; a cell its builder
-        decided (words, another unit, or money in a form chosen from a wider set) is left as it is.
+    def money_columns(self, rows: Sequence[Mapping[str, TableCell | ColumnMoney]]) -> list[dict[str, TableCell]]:
+        """A table's rows with each amount of money its builder left to the table (:class:`ColumnMoney`) written, its
+        value and its interval's ends alike (:func:`~threetears.evals.kernel.numbers.spell_dollars`). A table states the
+        count its money is drawn per in its head or its row, never as a mark on the amount. A cell its builder decided
+        (words, another unit, money already written) is left as it is.
 
-        Every money number it reads is recorded as it prints (``column``), a form its builder chose too, under the
-        measure its builder named (:meth:`of_measure`), and carries the text recorded (``value_text``).
+        Every money number it reads is recorded as it prints (``column``), under the measure its builder named
+        (:meth:`of_measure`), and carries the text recorded (``value_text``).
 
-        :param rows: The table's rows, by column key: each cell as its builder made it, or an amount left to its set.
-        :param by_row: Each row's figure type, where the table lays one per row (``None`` for a row whose money is set
-            by its column); unset for a table whose every set is a column.
-        :param reconciles: The sets a total computed from each amount is printed beside (a cost per 1,000 at a declared
-            monthly volume), whose amounts take a third figure where two would leave them off that total
-            (:class:`~threetears.evals.kernel.numbers.MoneyForm`).
-        :return: The rows, each money cell carrying its set's form.
+        :param rows: The table's rows, by column key: each cell as its builder made it, or an amount left to the table.
+        :return: The rows, each money cell written.
         """
-
-        def set_of(at: int, key: str) -> tuple[str, str]:
-            kind = by_row[at] if by_row is not None else None
-            return ("row", kind) if kind is not None else ("column", key)
-
-        held: dict[tuple[str, str], list[float]] = {}
-        for at, row in enumerate(rows):
-            for key, cell in row.items():
-                if isinstance(cell, ColumnMoney):
-                    held.setdefault(set_of(at, key), []).extend(cell.amounts)
-        forms = {
-            name: money_form(amounts, rate=True, reconciles=name[1] in reconciles) for name, amounts in held.items()
-        }
         return [
             {
-                key: self._column_cell(cell, forms[set_of(at, key)])
+                key: self._column_cell(cell)
                 if isinstance(cell, ColumnMoney)
                 else self._issue_cell(cell, cell)
                 if cell.is_number and is_money(cell.unit)
                 else cell
                 for key, cell in row.items()
             }
-            for at, row in enumerate(rows)
+            for row in rows
         ]
 
-    def _column_cell(self, amount: ColumnMoney, form: MoneyForm) -> TableCell:
-        """An amount written in its set's form, at the places its value and its interval's ends need in it, recorded as
-        it prints under the measure its builder named."""
-        ends = (amount.low, amount.high)
-        money = MoneyForm(decimals=form.places_of(list(amount.amounts), ends=ends))
-        text = money.spell(amount.value)
+    def _column_cell(self, amount: ColumnMoney) -> TableCell:
+        """An amount and its interval's ends written, recorded as it prints under the measure its builder named."""
+        text = spell_dollars(amount.value)
         self._issued.append(_Issued(*_keyed(amount.measure, amount.kind), "column", amount.value, text))
         interval: dict[str, Any] = {}
         if amount.low is not None and amount.high is not None:
             interval = {
                 "low": amount.low,
                 "high": amount.high,
-                "low_text": money.spell(amount.low),
-                "high_text": money.spell(amount.high),
+                "low_text": spell_dollars(amount.low),
+                "high_text": spell_dollars(amount.high),
             }
         cell = TableCell(value=amount.value, unit=MONEY, value_text=text, flag=amount.flag, **interval)
         return self.of_measure(cell, measure=amount.measure, kind=amount.kind) if amount.measure else cell
@@ -2809,27 +2580,12 @@ class PageForms:
             if (entry.measure, entry.kind) == (key, _measure_kind(kind)) and (role is None or entry.role == role)
         )
 
-    def _issue(
-        self,
-        key: str,
-        kind: _MeasureKind,
-        role: Role,
-        value: float | None,
-        text: str,
-        digits: str,
-        unit: str,
-        *,
-        held: float | None = None,
-    ) -> Printed:
-        self._issued.append(_Issued(key, kind, role, value, text))
-        return Printed(value=value, text=text, digits=digits, unit=unit, held=held)
-
     def _code_issue(self, form: MeasureForm, role: Role, value: float, scaled: float) -> Printed:
         """A code page's level, from its value scaled into the unit it is printed in: the number its cell holds, the
         decimals the cell writes it at, and its text, at its measure's places wherever the page states it, the folded
         table of every measure too (#1127 item 8)."""
         if form.ruler is not None:
-            text = MoneyForm(decimals=form.ruler.form.places_of([scaled])).spell(scaled)
+            text = spell_dollars(scaled)
             return self._issue(form.key, form.kind, role, value, text, _digits_of(text, MONEY), MONEY, held=scaled)
         held = _code_held(form, scaled)
         unit = form.unit
@@ -2934,29 +2690,9 @@ def _contrast_places(
     }
 
 
-def _change_money(
-    rulers: Rulers, changes: Iterable[tuple[str, str, float | None, tuple[float, float] | None]]
-) -> dict[tuple[str, str], MoneyForm]:
-    """The one form each money measure's changes read in, a change and its interval's ends alike (#993): from every
-    change an aspect's page states of the measure and the widths of their intervals, on the measure's ruler
-    (:meth:`~threetears.evals.kernel.numbers.MoneyForm.for_changes`), by name and reading. A measure of another unit
-    has none."""
-    held: dict[tuple[str, str], tuple[list[float], list[float]]] = {}
-    for name, reading, delta, interval in changes:
-        ruler = rulers.of(name, reading)
-        if ruler.money is None or not is_money(ruler.unit):
-            continue
-        deltas, widths = held.setdefault((name, reading), ([], []))
-        if delta is not None:
-            deltas.append(delta * ruler.factor)
-        if interval is not None:
-            widths.append(abs(interval[1] - interval[0]) * ruler.factor)
-    forms: dict[tuple[str, str], MoneyForm] = {}
-    for (name, reading), (deltas, widths) in held.items():
-        money = rulers.of(name, reading).money
-        assert money is not None
-        forms[name, reading] = money.for_changes(deltas, widths)
-    return forms
+def _declared_margin(margin: float, unit: str) -> str:
+    """A declared margin with its unit, as declared (``15 pts``, ``$0.50``): it is set, not measured."""
+    return spell_limit_dollars(margin) if is_money(unit) else with_unit(margin, unit)
 
 
 def _on_the_figure(unit: str) -> str:
@@ -2968,16 +2704,16 @@ def _on_the_figure(unit: str) -> str:
 
 
 def _ruled_level_text(ruler: MeasureRuler, scaled: float, places: ContrastPlaces | None) -> str:
-    """A level's text on an aspect page, from its value on its ruler: money in its ruler's form; at its reading's places
+    """A level's text on an aspect page, from its value on its ruler: money with its ``$``; at its reading's places
     where its set holds them, a rate with its ``%`` and kept off its floor and ceiling (``99.7%``, never ``100%``), any
     other bare, its unit in the row's heading (an exact zero ``0``); else by the unit's precision."""
-    if is_money(ruler.unit) and ruler.money is not None:
-        return ruler.money.spell(scaled)
+    if is_money(ruler.unit):
+        return spell_dollars(scaled)
     if places is not None and places.level is not None:
         if ruler.unit == PERCENT:
             return policy_rate(scaled, places.level)
         return policy_figure(scaled, places.level, bounds=())
-    if ruler.unit == PERCENT or is_money(ruler.unit):
+    if ruler.unit == PERCENT:
         return with_unit(scaled, ruler.unit)
     return number_in(scaled, ruler.unit)
 
@@ -2987,18 +2723,17 @@ def _change_ends(
     low: float,
     high: float,
     *,
-    form: MoneyForm | None,
     places: int | None,
     span: float | None,
 ) -> tuple[str, str, str]:
     """An interval on a change on its ruler (:meth:`PageForms.ruled_change_interval`): its two ends' texts and its
-    whole text, money's in the form its changes read in, any other unit's at ``places``, each end kept off zero on its
+    whole text, money's each with its ``$``, any other unit's at ``places``, each end kept off zero on its
     own and never past ``span`` either side of zero, a rate's in points at a point's one decimal where no places are
     given, else each end by its unit's precision."""
     drawn_low, drawn_high = low * ruler.factor, high * ruler.factor
     unit = delta_unit(ruler.unit)
-    if form is not None and is_money(ruler.unit):
-        return _money_ends(form.spell_ends(drawn_low, drawn_high), drawn_low, drawn_high, change=True)
+    if is_money(ruler.unit):
+        return _money_ends(drawn_low, drawn_high, change=True)
     if places is not None:
         if span is not None:
             drawn_low, drawn_high = max(drawn_low, -span), min(drawn_high, span)
@@ -3014,19 +2749,11 @@ def _ends_at(
     """An interval's two ends in its one form at its reading's places (:func:`policy_interval`): ``-6.9 to +11.0 pts``,
     ``62.3 to 65.1%``. Each end's text carries the unit where it sits on the number, a percent's; the unit is written
     once, after the high end."""
-    low_text, high_text, _ = policy_interval(low, high, places, change=change, bounds=bounds)
     if is_money(unit):
-        # Money's ``$`` is a prefix, on every end (``-$0.01 to +$0.02``).
-        return _money_ends((_dollars_on(low_text), _dollars_on(high_text)), low, high, change=False)
+        return _money_ends(low, high, change=change)
+    low_text, high_text, _ = policy_interval(low, high, places, change=change, bounds=bounds)
     on = _on_the_figure(unit)
     return unit_spaced(low_text, on), unit_spaced(high_text, on), interval_alone(low_text, high_text, unit)
-
-
-def _dollars_on(digits: str) -> str:
-    """Decided digits with money's ``$`` on the number, inside its sign or bound (``-$0.01``, ``< $0.000001``)."""
-    found = re.match(r"([+\-−]?(?:[<>] )?)(.*)", digits)
-    assert found is not None  # The pattern matches any text.
-    return f"{found[1]}${found[2]}"
 
 
 def _ends_in(low: float, high: float, unit: str, *, change: bool) -> tuple[str, str, str]:
@@ -3034,8 +2761,7 @@ def _ends_in(low: float, high: float, unit: str, *, change: bool) -> tuple[str, 
     change's ends signed; money's each with its ``$`` (``-$0.01 to +$0.02``), the one unit a prefix writes on every
     end."""
     if is_money(unit):
-        texts = (with_unit(low, unit), with_unit(high, unit))
-        return _money_ends(texts, low, high, change=change)
+        return _money_ends(low, high, change=change)
     ends = [number_in(end, "") for end in (low, high)]
     if change:
         ends = [plus_signed(end, value) for end, value in zip(ends, (low, high), strict=True)]
@@ -3043,12 +2769,10 @@ def _ends_in(low: float, high: float, unit: str, *, change: bool) -> tuple[str, 
     return unit_spaced(ends[0], on), unit_spaced(ends[1], on), interval_alone(ends[0], ends[1], unit)
 
 
-def _money_ends(texts: tuple[str, str], low: float, high: float, *, change: bool) -> tuple[str, str, str]:
-    """Two money ends, each in its form with its ``$``, and the interval in its one form: ``$0.033 to $0.035``, a
-    change's ends signed (``-$0.0030 to +$0.0019``)."""
-    low_text, high_text = texts
-    if change:
-        low_text, high_text = plus_signed(low_text, low), plus_signed(high_text, high)
+def _money_ends(low: float, high: float, *, change: bool) -> tuple[str, str, str]:
+    """Two money ends, each with its ``$``, and the interval in its one form: ``$0.33 to $0.35``, a change's ends signed
+    (``-$0.30 to +$0.19``)."""
+    low_text, high_text = spell_dollars(low, signed=change), spell_dollars(high, signed=change)
     return low_text, high_text, interval_beside(low_text, high_text)
 
 

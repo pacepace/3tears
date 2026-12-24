@@ -30,7 +30,8 @@ report to ``.evals/reports/<name>/``. A run that failed (a replay miss fails one
 what failed, and no verdict. The exit code is the worst of the evals': 0 every run completed and no gate failed (one
 arm with no bar registered for it is not gated, so it exits 0 with failed cases or cases not graded, which its first
 line counts), 1 a run did not complete or an arm had no answer graded (its first line says why: the runner raised on
-every case, or every trial was lost), 2 refused (the file, or what it declares), 3 an error nothing anticipated (its
+every case, or every trial was lost), 2 refused (the file, or what it declares, or a recording that cannot serve a
+call made outside any run, such as the grading of a judge's examples), 3 an error nothing anticipated (its
 traceback printed), 4 a comparison's gate failed or one arm missed a bar registered for it, with a line after its
 report's saying why (:meth:`RunResult.why_failed`), in the report's words. ``--help`` says the same. A command
 (:data:`~threetears.evals.quick.cli.ENGINE_COMMANDS`) is the host command line
@@ -52,6 +53,7 @@ from pathlib import Path
 from typing import Protocol, TypeGuard, runtime_checkable
 
 from threetears.evals.kernel.eval_file import loading_eval_file
+from threetears.evals.kernel.host import ReplayMiss
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.quick.cli import (
     DEFAULT_PROG,
@@ -177,6 +179,8 @@ def load_evals(path: Path) -> list[Runnable]:
         raise ValueError(f"{path} cannot be imported as a module")
     module = importlib.util.module_from_spec(spec)
     _importable_beside(path)
+    # Held as an imported module is, so what its evals run can be read from its source (threetears.evals.quick.ran).
+    sys.modules[spec.name] = module
     with loading_eval_file(path):  # the paths it names are read beside it, as a TOML file's are
         spec.loader.exec_module(module)
     found = [value for value in vars(module).values() if runnable(value)]
@@ -215,14 +219,16 @@ def _run_file(path: Path, *, verbose: bool, after: AfterRun | None) -> int:
     """:func:`run_file`, an unanticipated error raised."""
     try:
         evals = load_evals(path)
-    except ValueError as refused:
+    except (ValueError, ReplayMiss) as refused:
         sys.stderr.write(f"{DEFAULT_PROG} {path}: {refused}\n")
         return EXIT_REFUSED
     code = EXIT_OK
     for ev in evals:
         try:
             result = asyncio.run(ev.run())
-        except ValueError as refused:
+        except (ValueError, ReplayMiss) as refused:
+            # A miss inside a run fails that run, which its result says. One met outside every run is raised here:
+            # the recording cannot serve what the eval asks, and the message says how to record it.
             sys.stderr.write(f"{DEFAULT_PROG} {path}: {ev.name}: {refused}\n")
             code = max(code, EXIT_REFUSED)
             continue

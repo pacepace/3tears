@@ -9,8 +9,9 @@ from dataclasses import dataclass
 from threetears.evals.analysis.report.keys.figure import Figure
 from threetears.evals.analysis.report.keys.reads import _cell_spelling, _scale_of
 from threetears.evals.analysis.report.keys.separation import _Difference, _OVERALL, _mean_difference, _read_difference
-from threetears.evals.analysis.report.keys.vocabulary import _Ids, _Word, _control, _level, _refuse, _unstated
-from threetears.evals.analysis.report_input import ReportInput, SettingValue, Stat
+from threetears.evals.analysis.report.keys.vocabulary import _Ids, _Word, _control, _refuse, _unstated
+from threetears.evals.analysis.report.level_words import level_of
+from threetears.evals.analysis.report_input import Arm, ReportInput, SettingValue, Stat
 from threetears.evals.analysis.separation import NoSpread
 
 
@@ -26,15 +27,22 @@ _INTERACTION_FIELDS = ("difference", "interval", "low", "high", "level")
 
 def arm_settings(report_input: ReportInput) -> dict[str, dict[str, SettingValue]]:
     """Every arm's settings, each setting any arm states: a setting an arm leaves out has the control's value, as the
-    input's own rule says; with no control it is unstated (None), which agrees only with another unstated one.
+    input's own rule says; with no control it is unstated (None), which agrees only with another unstated one. Each is
+    whole where the input holds it whole, so two texts alike at their start are two settings
+    (:func:`~threetears.evals.analysis.report.level_words.level_of`). These are for telling settings apart, never for
+    printing one, which :func:`~threetears.evals.analysis.report.setting_words.setting_said` does.
 
     :param report_input: The report input.
     :return: Each arm's settings, by arm id then setting, in the input's orders.
     """
     control = _control(report_input)
-    base: Mapping[str, SettingValue] = control.settings if control is not None else {}
     names = list(dict.fromkeys(name for arm in report_input.arms for name in arm.settings))
-    return {arm.id: {name: arm.settings.get(name, base.get(name)) for name in names} for arm in report_input.arms}
+
+    def held(arm: Arm, name: str) -> SettingValue:
+        states = arm if name in arm.settings else control
+        return level_of(states, name) if states is not None and name in states.settings else None
+
+    return {arm.id: {name: held(arm, name) for name in names} for arm in report_input.arms}
 
 
 def lever_of(settings: Mapping[str, Mapping[str, SettingValue]], first: str, second: str) -> str | None:
@@ -157,9 +165,7 @@ def _lever_figure(report_input: ReportInput, key: str, effect: _Effect, field: s
     if field == "basis":
         return Figure(path=path, kind="text", value=read.basis)
     if field == "level":
-        if read.level is None:
-            raise _unstated(path, "names the level of the contrast's interval, which the input does not state")
-        return _level(path, read.level, "the interval's level")
+        return read.stated(report_input, path)
     if field == "interval":
         return Figure(path=path, kind="interval", value=(read.low, read.high), scale=scale, unit=unit, change=True)
     end = read.low if field == "low" else read.high
@@ -218,7 +224,7 @@ def _interaction(report_input: ReportInput, values: tuple[str, ...], path: str) 
         (first_read.difference, first_read.low, first_read.high),
         (second_read.difference, second_read.low, second_read.high),
     )
-    read = _Difference(change, low, high, first_read.level, "")
+    read = _Difference(change, low, high, first_read.level, "", first_read.contrast or second_read.contrast)
     return _lever_figure(report_input, key, _Effect(change, read, ""), field, path)
 
 

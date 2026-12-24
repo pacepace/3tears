@@ -152,7 +152,7 @@ class TestTheKairoPlanResolves:
         lede = _rendered(_plan()["lede"])
         # A tenth: the pass rate's compared intervals set its digits (owner ruling, set digits), two significant figures
         # of the narrowest one's 7-point width under the precision rule (owner ruling, 2026-11-14); it read "3 to 11".
-        assert lede.startswith("qwen3.8-flash (A) has a lower pass rate, by 3.4 to 10.8 points")
+        assert lede.startswith("qwen3.8-flash has a lower pass rate, by 3.4 to 10.8 points")
         assert "neither candidate beats September on anything this campaign measured" in lede
         assert lede.endswith("would change the answer.")
         assert lede.count(". ") == 1
@@ -166,7 +166,7 @@ class TestTheKairoPlanResolves:
         # Then to 12.8 and 2.2: the precision rule (owner ruling, 2026-11-14) reads the pass rate to a tenth, and
         # 12.85 rounds half-even to 12.8.
         assert watch.startswith(
-            "The weakest margin: qwen3.8-flash (A)'s worst drop, 12.8 points, sits 2.2 points inside the margin on "
+            "The weakest margin: qwen3.8-flash's worst drop, 12.8 points, sits 2.2 points inside the margin on "
             "character adherence (v2)"
         )
 
@@ -182,8 +182,8 @@ class TestTheKairoPlanResolves:
     def test_why_not_prints_each_candidates_uplift_and_contrast(self) -> None:
         text = _rendered(_slot("why_not"))
         # A tenth for both rates' changes, under the precision rule (owner ruling, 2026-11-14).
-        assert "28% more per reply, in-character -6.0 points, pass rate -7.6." in text
-        assert "27% more per reply, in-character -4.7 points." in text
+        assert "28% more per reply, in-character -6.1 points, pass rate -7.6." in text
+        assert "27% more per reply, in-character -4.9 points." in text
 
     def test_watch_prints_the_reasoning_shares_in_whole_percents(self) -> None:
         assert "spent 55% of its output reasoning against September's 76%" in _rendered(_slot("watch"))
@@ -241,7 +241,7 @@ class TestAPathIsMatchedNotSplit:
 
     def test_a_dimension_key_with_dots_resolves(self) -> None:
         assert _figure("judged.persona.holds_character.1017", "pct") == "86.6%"
-        assert _figure("contrast.1017.persona.holds_character.delta", "pts") == "-4.7"
+        assert _figure("contrast.1017.persona.holds_character.delta", "pts") == "-4.9"
 
     def test_an_aspect_id_with_spaces_and_parentheses_resolves(self) -> None:
         assert _figure("aspects.character adherence (v2).margin") == "15"
@@ -348,13 +348,13 @@ class TestFilters:
     def test_usd_per_1k_states_its_ruler(self) -> None:
         assert _figure("scoreboard.September.reply_cost_usd", "usd_per_1k") == "$1.89 per 1,000 replies"
         assert _figure("cost_per_1k.September", "usd_per_1k") == "$1.89 per 1,000 replies"
-        # A change reads to the two figures its interval's width supports (#993): +$0.49 on an interval $0.64 wide.
-        assert _figure("contrast.1017.production_replicating_cost.delta", "usd_per_1k") == "+$0.49 per 1,000 replies"
+        # An input frozen before a comparison held the control's level: the change is the two printed costs' difference.
+        assert _figure("contrast.1017.production_replicating_cost.delta", "usd_per_1k") == "+$0.51 per 1,000 replies"
 
     def test_a_price_per_million_states_its_ruler_in_what_its_label_counts(self) -> None:
         counted = _counted("r3", "cost_per_1m")
-        # One form for the family (#993): two significant figures, a rate in whole dollars from $10 (owner ruling).
-        assert _figure("measure.cost_per_1m.brisk-s.few.mean", name="r3") == f"$40 per 1,000,000 {counted}"
+        # Cents under $100, whole dollars from it (owner ruling, 2026-12-24).
+        assert _figure("measure.cost_per_1m.brisk-s.few.mean", name="r3") == f"$40.00 per 1,000,000 {counted}"
         assert _figure("measure.cost_per_1m.atlas-m.rubric.mean", name="r3") == f"$610 per 1,000,000 {counted}"
 
     def test_a_price_per_million_keeps_reading_whole_and_reads_per_thousand(self) -> None:
@@ -372,15 +372,10 @@ class TestFilters:
         assert isinstance(month.value, float) and month.value >= 1000, "the control: a monthly amount in thousands"
         assert format_figure(month, ("usd_whole",), forms=PageForms.of(held)) == f"${round(month.value):,}"
 
-    def test_usd_whole_refuses_an_amount_it_would_round_away_and_a_figure_that_is_no_money(self) -> None:
+    def test_usd_whole_reads_a_small_amount_to_the_cent_and_refuses_a_figure_that_is_no_money(self) -> None:
         held = _input("r4")
-        with pytest.raises(UnresolvableReference) as refused:
-            format_figure(resolve("cost_per_1k.prod", held), ("usd_whole",), forms=PageForms.of(held))
-        # The whole refusal: the amount in its family's form, and the floor as declared.
-        assert str(refused.value) == (
-            "figure key {cost_per_1k.prod} is $2.10, under $10, which whole dollars would round away: write it with "
-            "`usd`"
-        )
+        forms = PageForms.of(held)
+        assert format_figure(resolve("cost_per_1k.prod", held), ("usd_whole",), forms=forms).startswith("$2.10")
         with pytest.raises(UnresolvableReference, match="cannot read as dollars"):
             format_figure(resolve("meta.volume_per_month", held), ("usd_whole",), forms=PageForms.of(held))
 
@@ -542,10 +537,10 @@ class TestDerivedValues:
 
 
 class TestRender:
-    def test_an_arm_is_named_by_its_short_name_and_tag(self) -> None:
+    def test_an_arm_is_named_by_its_short_name_alone(self) -> None:
         report_input = _input("r4")
         text = render("{arm:prod} against {arm:f64}", {"f64": "flash · 64k out"}, forms=PageForms.of(report_input))
-        assert text == "Production (P) against flash · 64k out (A)"
+        assert text == "Production against flash · 64k out"
 
     def test_double_braces_are_the_memos_grammar_and_refused(self) -> None:
         with pytest.raises(UnresolvableReference, match="double brace"):
@@ -674,4 +669,4 @@ class TestTheGrammar:
         assert '"$1.89 per 1,000 replies"' in grammar
 
     def test_its_worked_example_is_rendered(self) -> None:
-        assert '"fast.v2 (A) is down 4.3 points (-7.1 to -1.4)."' in figure_key_grammar(forms_of=PageForms.of)
+        assert '"fast.v2 is down 4.3 points (-7.1 to -1.4)."' in figure_key_grammar(forms_of=PageForms.of)

@@ -1,5 +1,5 @@
 """Comparisons whose candidate is not better, read by the advice (:func:`~threetears.evals.analysis.stats.advice_path`)
-after every case: what the statistics certificate counts its advice claims on (``stats_certificate.py``).
+after every case: what the statistics certification counts its advice claims on (``stats_certificate.py``).
 
 The advice keeps one promise: if the candidate is not really better, it says switch at most one time in three (the
 ``easy`` bar of :data:`~threetears.evals.analysis.stats.ADVICE_BARS`), or one time in ten (``hard``), however often
@@ -26,6 +26,7 @@ from collections.abc import Callable, Sequence
 from fractions import Fraction
 from typing import Literal
 
+from threetears.evals.analysis.bundle.comparisons import question_margin
 from threetears.evals.analysis.stats import (
     ADVICE_BARS,
     DECLARED_DIRECTION_SHARE,
@@ -96,14 +97,22 @@ def count(family: Family, indices: Sequence[int]) -> dict[str, int]:
     return totals
 
 
-#: The margin a question declares in the margin claims: five points of a pass rate.
+#: The margin a question declares in the margin claims: five points, 5% of the range its reading is scored on.
 MARGIN = 0.05
 
 #: The families a candidate exactly the margin worse is drawn from: each holds the mean difference at exactly
-#: ``-MARGIN`` (the on-ramp's clipped shares would not).
-MarginFamily = Literal["passfail", "swing", "skewed"]
+#: ``-MARGIN`` of its range (the on-ramp's clipped shares would not).
+MarginFamily = Literal["passfail", "swing", "skewed", "rubric"]
 
-MARGIN_FAMILIES: tuple[MarginFamily, ...] = ("passfail", "swing", "skewed")
+MARGIN_FAMILIES: tuple[MarginFamily, ...] = ("passfail", "swing", "skewed", "rubric")
+
+#: The range each margin family is scored on: a share of 0 to 1, or a grade of 1 to 5.
+_MARGIN_RANGES: dict[MarginFamily, tuple[float, float]] = {
+    "passfail": (0.0, 1.0),
+    "swing": (0.0, 1.0),
+    "skewed": (0.0, 1.0),
+    "rubric": (1.0, 5.0),
+}
 
 #: How many arms the several-arms claims read against one control, and the families they are drawn from.
 ARMS = 3
@@ -114,26 +123,36 @@ ARMS_FAMILIES: tuple[ArmsFamily, ...] = ("passfail", "onramp")
 
 
 def _worse_by_margin(family: MarginFamily, draw: random.Random) -> tuple[Fraction, Fraction]:
-    """One case's (control, candidate) values from ``family``, the candidate worse by exactly :data:`MARGIN`."""
+    """One case's (control, candidate) values from ``family``, the candidate worse by exactly :data:`MARGIN` of the
+    family's range: 0.05 of a share, 0.2 of a grade of 1 to 5."""
     if family == "passfail":
         share = draw.uniform(0.25, 0.7)
         return Fraction(int(draw.random() < share)), Fraction(int(draw.random() < share - MARGIN))
     if family == "swing":
         # A full win half of (1 - margin) of the time: a mean difference of -margin.
         return (Fraction(0), Fraction(1)) if draw.random() < (1 - MARGIN) / 2 else (Fraction(1), Fraction(0))
+    if family == "rubric":
+        # Four steps up from 1, each taken at one share: a mean grade of 1 + 4 x share, so 4 x MARGIN lower.
+        share = draw.uniform(0.3, 0.7)
+        control, candidate = (1 + sum(draw.random() < taken for _ in range(4)) for taken in (share, share - MARGIN))
+        return Fraction(control), Fraction(candidate)
     # Skewed: +1/3 on a share q of cases and -1 on the rest, q / 3 - (1 - q) = -margin.
     return (Fraction(0), Fraction(1, 3)) if draw.random() < (3 - 3 * MARGIN) / 4 else (Fraction(1), Fraction(0))
 
 
 def margin_advised(family: MarginFamily, index: int) -> dict[str, bool]:
     """Whether a question with a margin of :data:`MARGIN` advised switch, at any count from two to :data:`HORIZON`, on
-    a candidate exactly the margin worse (``ever<bar>``), seeded ``advice-margin-<family>-<index>``."""
+    a candidate exactly the margin worse (``ever<bar>``), the margin put on the family's range as a comparison's own
+    is (:func:`~threetears.evals.analysis.bundle.comparisons.question_margin`), seeded
+    ``advice-margin-<family>-<index>``."""
+    value_range = _MARGIN_RANGES[family]
+    margin = question_margin(100 * MARGIN, value_range)
     draw = random.Random(f"advice-margin-{family}-{index}")
     pairs = [_worse_by_margin(family, draw) for _ in range(HORIZON)]
     control, candidate = [a for a, _ in pairs], [b for _, b in pairs]
     said: dict[str, bool] = {}
     for bar in ADVICE_BARS.values():
-        path = advice_path(control, candidate, value_range=(0.0, 1.0), bar=bar, margin=MARGIN)
+        path = advice_path(control, candidate, value_range=value_range, bar=bar, margin=margin)
         assert path is not None
         said[f"ever{bar:g}"] = any(path)
     return said

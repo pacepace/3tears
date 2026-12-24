@@ -8,11 +8,13 @@ function lin(d0,d1,r0,r1){const f=x=>r0+(x-d0)/(d1-d0)*(r1-r0);f.inv=y=>d0+(y-r0
 function logs(d0,d1,r0,r1){const a=Math.log10(d0),b=Math.log10(d1);const f=x=>r0+(Math.log10(x)-a)/(b-a)*(r1-r0);f.d=[d0,d1];return f;}
 function ticks(a,b,n=5){if(n>1){let k=n,t=ticksRaw(a,b,k);while(t.length>n+1&&k>1){k--;t=ticksRaw(a,b,k);}return t;}return ticksRaw(a,b,n);}
 function ticksRaw(a,b,n=5){const step=Math.pow(10,Math.floor(Math.log10((b-a)/n)));const err=(b-a)/n/step;const m=err>=7.5?10:err>=3.5?5:err>=1.5?2:1;const s=m*step;const out=[];for(let v=Math.ceil(a/s)*s;v<=b+1e-9;v+=s)out.push(+v.toFixed(10));return out;}
+// ticks, each label once: one whose label repeats the label before it names no second position, so it is dropped
+function kOnce(vals,f){return vals.filter((v,i)=>!i||f(v)!==f(vals[i-1]));}
 // nice ticks whose labels are all distinct: a format that rounds (an integer count) would otherwise print
 // "1" at 0.5 and at 1, so the step widens until each label names one position
-function kFmtTicks(a,b,n,f){for(let k=n;k>1;k--){const t=ticks(a,b,k),L=t.map(f);if(new Set(L).size===L.length)return t;}return ticks(a,b,2);}
+function kFmtTicks(a,b,n,f){for(let k=n;k>1;k--){const t=ticks(a,b,k),L=t.map(f);if(new Set(L).size===L.length)return t;}return kOnce(ticks(a,b,2),f);}
 // explicit tick values, thinned left to right so no two labels touch at the drawn width
-function kThinTicks(vals,x,f){const out=[];let last=-1e9;for(const v of vals){const half=f(v).length*3.2;if(x(v)-half<last+6)continue;out.push(v);last=x(v)+half;}return out;}
+function kThinTicks(vals,x,f){const out=[];let last=-1e9;for(const v of kOnce(vals,f)){const half=f(v).length*3.2;if(x(v)-half<last+6)continue;out.push(v);last=x(v)+half;}return out;}
 // computed ticks, at most n, fewer until no two neighbours' labels touch at the drawn scale x (kThinTicks's measure):
 // a nice step can land closer than the count asked for implies
 function kFitTicks(a,b,n,f,x){for(let k=Math.max(2,n);k>1;k--){const t=kFmtTicks(a,b,k,f);if(t.every((v,i)=>!i||x(v)-x(t[i-1])>=(f(v).length+f(t[i-1]).length)*3.2+6))return t;}
@@ -20,27 +22,28 @@ function kFitTicks(a,b,n,f,x){for(let k=Math.max(2,n);k>1;k--){const t=kFmtTicks
 const kClamp=(v,a,b)=>Math.max(Math.min(a,b),Math.min(Math.max(a,b),v));
 const fmt={
   pct:(v,d=1)=>v.toFixed(d)+"%",
-  // money by its size: whole dollars from $10, cents from ten cents, three significant figures below; grouped, the
-  // sign before the dollar sign (the package's look.figure_text and summary.dollars_text write it by the same rule)
-  usd:v=>{const a=Math.abs(v),t=a>=10?Math.round(a).toLocaleString("en-US"):a===0?"0":a>=.1?a.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}):a.toFixed(2-Math.floor(Math.log10(a)));return (v<0&&a!==0?"-":"")+"$"+t;},
+  // money by its one rule (numbers.spell_dollars): cents under $100, whole dollars from it, by what an amount reads as
+  // once rounded; one cents would write as nothing reads "under $0.01"; grouped, the sign before the dollar sign
+  usd:v=>{const a=+Math.abs(v).toFixed(9),n=v<0?"-":"",d=a<99.995?2:0;if(+v===0)return "$0";if(a<.005)return n+"under $0.01";
+    return n+"$"+a.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d});},
   s:v=>v.toFixed(v<10?1:0)+"s", ms:v=>Math.round(v)+" ms", x:v=>v.toFixed(1)+"×"
 };
 // named formats for chart data: "name" or "name:digits", with a leading "+" to sign positive values.
-// Without digits a value prints as many decimals as it needs, up to two (usd and ms keep their own rounding).
+// Without digits a value prints as many decimals as it needs, up to two (usd and ms keep their own rounding, usd whatever its digits).
 const kShort=(v,d)=>d==null?String(+(+v).toFixed(2)):(+v).toFixed(d);
 const K_FMTS={
   num:kShort, int:v=>Math.round(v).toLocaleString("en-US"), pct:(v,d)=>kShort(v,d)+"%", pts:(v,d)=>kShort(v,d)+" pts",
-  usd:(v,d)=>d==null?fmt.usd(v):(v<0?"-":"")+"$"+Math.abs(v).toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d}),
-  usdk:v=>Math.abs(v)>=1000?"$"+(v/1000).toFixed(1)+"k":"$"+Math.round(v).toLocaleString("en-US"),
+  usd:fmt.usd,
+  usdk:v=>Math.abs(v)>=1000?"$"+(v/1000).toFixed(1)+"k":fmt.usd(v),
   ms:(v,d)=>(d==null?String(Math.round(v)):v.toFixed(d))+" ms", s:(v,d)=>kShort(v,d)+" s",
   dur:v=>v>=1000?kShort(v/1000)+"s":kShort(v)+"ms", x:(v,d)=>v.toFixed(d==null?1:d)+"×", k:(v,d)=>(v/1000).toFixed(d==null?1:d)+"k"
 };
 // an axis's tick labels in a value format's name without its digits ("pct:3" ticks as "pct"), which places them
 const kTickFmt=spec=>namedFmt(typeof spec==="string"?spec.replace(/:\d$/,""):spec);
-// then the labels of the ticks placed, every one at the decimals the axis's step needs ($0.00, $0.05, $0.10; 0.0%,
+// then the labels of the ticks placed, every one at the decimals the axis's step needs (0.0%,
 // 0.5%, 1.0%; 0%, 50%, 100%), so one axis reads at one precision, never at the decimals a value is stated to; a format
-// whose digits mean something else (int, a count in thousands) keeps its own
-const K_STEP_FMTS=new Set(["num","pct","pts","usd","ms","s","x"]);
+// whose digits mean something else (int, a count in thousands), or that has a rule of its own (usd), keeps its own
+const K_STEP_FMTS=new Set(["num","pct","pts","ms","s","x"]);
 function kTickLabels(spec,ticks){const m=typeof spec==="string"&&/^(\+?)([a-z]+)(?::\d)?$/.exec(spec);if(!m||!K_STEP_FMTS.has(m[2]))return kTickFmt(spec);
   const st=ticks.length<2?1:Math.min(...ticks.slice(1).map((v,i)=>v-ticks[i]));let d=0;while(d<6&&Math.abs(Math.round(st*10**d)-st*10**d)>1e-6*10**d)d++;
   return namedFmt(`${m[1]}${m[2]}:${d}`);}
@@ -150,7 +153,8 @@ function kHLine(s,x1,x2,y,clear,attrs){const cuts=clear.filter(b=>b[1]-K_CLEAR/2
 const kTextBox=(x,y,t,anchor,strong)=>{const w=textW(t,12,strong?600:400),a=anchor==="end"?x-w:anchor==="middle"?x-w/2:x;return [a,y-10,a+w,y+3];};
 // where a chart's head (its level) ends: over the plot's right end, else, where it is wider than everything left of
 // that, as far right as it must go to start inside the chart, never past its edge
-const kLevelX=(w,r,head)=>head?Math.min(w,Math.max(w-r,textW(head,12))):w-r;
+// (left of the zero line z where it would lie across it and there is room, so the line is whole)
+const kLevelX=(w,r,head,z)=>{if(!head)return w-r;const tw=textW(head,12),e=Math.min(w,Math.max(w-r,tw));return z!=null&&e-tw-6<z&&z<e+6&&z-8>=tw?z-8:e;};
 // the labels in a chart's head row a vertical line keeps clear of: the interval level, ending at lx, and the
 // reference's label, on the row above the plot (mt)
 function kHeadClear(lx,mt,head,rl){const c=[];if(head)c.push(kTextBox(lx,mt-8,head,"end"));
@@ -207,13 +211,17 @@ function kFitLabel(label,sl,maxC){return kWrap2(label,maxC)||(sl&&kWrap2(sl,maxC
 function kRowLines(rows,maxC){const whole=rows.every(r=>kWrap2(r.label,maxC));return r=>whole?kWrap2(r.label,maxC):kFitLabel(r.sl||r.label,null,maxC);}
 // the row pitch: base (the chart's own where it sets one) where every label takes one line, else room for the most
 // lines a label takes, 13 px each, so a wrapped label never runs into the next row
-const kRowH=(rows,lines,base)=>{const n=Math.max(...rows.map(r=>lines(r).length));return n>1?Math.max(base,13*n+8):base;};
+// (and, given the room its notes wrap to, 38 px where a note takes two lines, so two rows' notes stay apart)
+const K_NOTE2=38,kRowH=(rows,lines,base,room)=>{const n=Math.max(...rows.map(r=>lines(r).length)),h=n>1?Math.max(base,13*n+8):base;
+  return room!=null&&rows.some(r=>r.note!=null&&kWrapNote(r.note,room).length>1)?Math.max(h,K_NOTE2):h;};
 // a row's label lines, right-aligned at x and centred on cy, 13 px apart
 function kLabelText(g,lines,x,cy,strong){const t=S("text",{x,y:cy+4-6.5*(lines.length-1),"text-anchor":"end",class:strong?"lbl-strong":"lbl"},g);
   lines.forEach((l,j)=>S("tspan",{x,dy:j?13:0,text:l},t));return t;}
 // a dot strip's label column: the longest label on one line up to 42% of the width, else on two up to half of it
 const kDotLabelW=(rows,w)=>{const n=Math.max(...rows.map(r=>r.label.length)),one=n*6.6+18;return one<=w*.42?one:Math.max(w*.42,Math.min((Math.ceil(n/2)+4)*6.6+18,w*.5));};
 // the right margin that holds every row's note at the right edge, each wrapped at its spaces to 30% of the width
+// each row with the note it prints at width w: its short one below 480 px, where a whole one would leave the plot no width
+const kNoted=(rows,w)=>w<480?rows.map(r=>r.short_note!=null?{...r,note:r.short_note}:r):rows;
 const kNoteMargin=(rows,w)=>Math.max(...rows.map(r=>Math.max(...kWrapNote(r.note||"",w*.3-10).map(l=>l.length*6.4))))+16;
 // a dot row: its interval, its mark (hollow where asked), and its note at the right edge (nx), wrapped to room. The
 // interval is drawn in its arm's colour at full strength, thinner than the mark, so it reads at the 3:1 a graphical
@@ -227,15 +235,16 @@ function kDotRow(g,x,d0,d1,r,cy,c,shape,hollow,nx,room,strong){
 // with three ticks at least in the range whose labels do not touch at the drawn scale x; 1, 2, 3, 5 and 7 where no set
 // gives three. A log axis is never left with a stretch it does not label, and never takes a linear step's ticks.
 function kLogTicks(a,b,f,x){const at=st=>{const t=[];for(let k=Math.floor(Math.log10(a));k<=Math.ceil(Math.log10(b));k++)for(const s of st){const v=+(s*10**k).toPrecision(12);if(v>=a*(1-1e-9)&&v<=b*(1+1e-9))t.push(v);}return t;};
-  const fits=t=>t.every((v,i)=>!i||x(v)-x(t[i-1])>=(f(v).length+f(t[i-1]).length)*3.2+6);
+  const fits=t=>kOnce(t,f).length===t.length&&t.every((v,i)=>!i||x(v)-x(t[i-1])>=(f(v).length+f(t[i-1]).length)*3.2+6);
   const sets=[[1],[1,3],[1,2,5]].map(at).filter(t=>t.length>=3);
   return sets.find(fits)||kThinTicks(sets.length?sets[0]:at([1,2,3,5,7]),x,f);}
 // an interval level as a chart's head prints it: "95% intervals"; a level glossed in parentheses keeps its gloss last,
 // "99.7% intervals (95% across 16 comparisons)"
 const kLevelHead=l=>{const m=/^(\S+) (\(.+\))$/.exec(l);return m?`${m[1]} intervals ${m[2]}`:`${l} intervals`;};
-// what a chart's head prints of its level: what its page decided (level_head: empty for nothing, a later chart at the
-// page's main level; or the head marking another level), else its level's own head (#1128)
-const kHead=d=>d.level_head!=null?d.level_head:d.level?kLevelHead(d.level):"";
+// what a chart's head prints: what its values are in (unit_head), then its level: what its page decided (level_head: empty for nothing, a later chart at the
+// page's main level; or the head marking another level), else its level's own head (#1128), after what the chart calls
+// its intervals where it names them (range_name: "likely range, 90%")
+const kHead=d=>[d.unit_head,d.level_head!=null?d.level_head:d.level?(d.range_name?`${d.range_name}, ${d.level}`:kLevelHead(d.level)):""].filter(Boolean).join(" · ");
 // marks: one shape per arm where color alone would carry identity; hollow marks a failure or an absent setting
 function mark(g,shape,x,y,r,color,hollow){const st=hollow?`fill:var(--surface);stroke:var(${color});stroke-width:2`:`fill:var(${color});stroke:var(--surface);stroke-width:2`;
   if(shape==="square")return S("rect",{x:x-r*.88,y:y-r*.88,width:r*1.76,height:r*1.76,rx:1.5,style:st},g);
@@ -301,9 +310,9 @@ function kOkMix(a,b,share){const A=kOk(a),B=kOk(b),[L,x,y]=A.map((v,i)=>v*share+
 const kLum=c=>{const [r,g,b]=c.map(kLin);return .2126*r+.7152*g+.0722*b;};
 const kContrast=(a,b)=>{const x=kLum(a),y=kLum(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);};
 const kInk=(fill,inks)=>inks.reduce((best,t)=>kContrast(kRGB(t),fill)>kContrast(kRGB(best),fill)?t:best);
-// a tag's letter on its arm's color: on-fill or the surface, whichever reads better there (the surface on the
-// control's ink-gray, which is light in the dark theme)
-const kOnTag=c=>kInk(kRGB(c),["--on-fill","--surface"]);
+// a tag's letter on its arm's color: the surface or on-fill, whichever reads better there; the surface where they tie,
+// as they do in light, since it follows the theme should that change on an open page
+const kOnTag=c=>kInk(kRGB(c),["--surface","--on-fill"]);
 function armChip(a,color){return `<span class="armchip"><span class="tag" style="background:var(${color});color:var(${kOnTag(color)})">${a.tag}</span>${a.short}</span>`;}
 function kArmChip(tag,label,color){const s=H("span",{class:"armchip"});const t=H("span",{class:"tag"}),c=kTok(color,"--ink-2");t.style.background=`var(${c})`;t.style.color=`var(${kOnTag(c)})`;t.textContent=tag;s.append(t,document.createTextNode(label));return s;}
 
@@ -327,7 +336,7 @@ function barsH(el,w,rows,opt){const narrow=w<480,tagW=rows.some(r=>r.tag!=null)?
   const rl=opt.ref&&opt.ref.label?kRefLabel(x(opt.ref.value),opt.ref.label,0,opt.head?w-textW(opt.head,12)-8:w,w):null;if(rl)m.t+=(rl.lines.length-1)*13+(rl.raised||0)*K_RAISED;
   // one label form for the chart, every label whole on one line or two, else every row its short label, never a tag
   // alone; rows apart by the lines a label takes, so it clears a group's heading
-  const lines=kRowLines(rows,Math.floor((m.l-14-tagW)/6.6)),rowH=kRowH(rows,lines,opt.rowH||28);
+  const lines=kRowLines(rows,Math.floor((m.l-14-tagW)/6.6)),rowH=kRowH(rows,lines,opt.rowH||28,dots?m.r-10:w*.3-10);
   const grouped=rows.some(r=>r.group!=null);let gaps=0;rows.forEach((r,i)=>{if(i&&r.group!==rows[i-1].group)gaps++;});
   const heads=kGroupHeads(rows,w,true),h=m.t+m.b+rowH*rows.length+gaps*14+(grouped?14:0)+kHeadsH(heads);const s=svgIn(el,w,h);
   // every label a vertical line would cross: the chart's head, the reference's label and each group's heading
@@ -414,11 +423,11 @@ function forest(el,w,rows,opt){const narrow=w<480,need=Math.max(...rows.map(r=>r
   let gaps=0;rows.forEach((r,i)=>{if(i&&r.group!==rows[i-1].group)gaps++;});const [d0,d1]=opt.domain;const x=lin(d0,d1,m.l,w-m.r);
   const zl=opt.zeroLabel&&d0<=0&&0<=d1?kZeroPlace(x(0),opt.zeroLabel,w):null;if(opt.zeroLabel&&!zl)m.t-=14;if(zl)m.t+=(zl.lines.length-1)*13;
   const bw=kBetterWords(opt.better),bh=kBetterH(bw,m.l,w-m.r);m.b+=bh;
-  const hx=kLevelX(w,m.r,opt.head);
+  const hx=kLevelX(w,m.r,opt.head,zl?x(0):null);
   const rl=opt.ref&&opt.ref.label?kRefLabel(x(Math.max(d0,opt.ref.value)),opt.ref.label,0,opt.head?hx-textW(opt.head,12)-8:w,w):null;if(rl)m.t+=(rl.lines.length-1)*13+(rl.raised||0)*K_RAISED;
   // one label form for the chart: every label whole on one line or two, else every row its short label, never cut
   // while a whole form fits
-  const lines=kRowLines(rows,Math.floor((m.l-14)/6.6)),rowH=kRowH(rows,lines,opt.rowH||30);
+  const lines=kRowLines(rows,Math.floor((m.l-14)/6.6)),rowH=kRowH(rows,lines,opt.rowH||30,noted?m.r-10:null);
   const heads=kGroupHeads(rows,w,false),h=m.t+m.b+rowH*rows.length+gaps*14+(rows.some(r=>r.group)?14:0)+kHeadsH(heads);const s=svgIn(el,w,h);
   // every label a vertical line would cross: the chart's head, the margin's label and each group's heading
   const clear=[...kHeadClear(hx,m.t,opt.head,rl),...kGroupClear(heads,rows.length,m.t,rowH)];
@@ -432,11 +441,11 @@ function forest(el,w,rows,opt){const narrow=w<480,need=Math.max(...rows.map(r=>r
   rows.forEach((r,i)=>{if(i in heads){if(i)y0+=14;y0+=(heads[i].length-1)*13;kGroupHead(s,heads[i],y0);}
     const cy=y0+rowH/2;y0+=rowH;const g=S("g",{},s);const cl=v=>x(Math.max(d0,Math.min(d1,v)));
     kLabelText(g,lines(r),m.l-10,cy,r.strong);
-    S("line",{x1:cl(r.lo),x2:cl(r.hi),y1:cy,y2:cy,style:`stroke:var(${r.color||"--s1"});stroke-width:3;stroke-linecap:round`},g);
+    if(r.lo!=null&&r.hi!=null)S("line",{x1:cl(r.lo),x2:cl(r.hi),y1:cy,y2:cy,style:`stroke:var(${r.color||"--s1"});stroke-width:3;stroke-linecap:round`},g);
     S("rect",{x:cl(r.value)-5,y:cy-5,width:10,height:10,rx:2,style:`fill:var(${r.color||"--s1"});stroke:var(--surface);stroke-width:2`},g);
     const nl=noted?kWrap(r.note,m.r-10):[kAs(r.value_text,opt.fmt,r.value)];const nt=S("text",{x:w-m.r+8,y:cy+4-6*(nl.length-1),class:r.strong?"lbl-strong":"tick"},g);
     nl.forEach((l,i)=>S("tspan",{x:w-m.r+8,dy:i?12:0,text:l},nt));
-    hit(g,0,cy-rowH/2,w,rowH,tipHTML(r.tip||[r.label,`${kAs(r.value_text,opt.fmt,r.value)} (${kAs(r.lo_text,opt.fmt,r.lo)} to ${kAs(r.hi_text,opt.fmt,r.hi)})`]));});
+    hit(g,0,cy-rowH/2,w,rowH,tipHTML(r.tip||[r.label,kAs(r.value_text,opt.fmt,r.value)+(r.lo!=null&&r.hi!=null?` (${kAs(r.lo_text,opt.fmt,r.lo)} to ${kAs(r.hi_text,opt.fmt,r.hi)})`:"")]));});
   return s;}
 
 // ---------- declarative renderers: each takes the chart's JSON (kit/API.md "Chart data") ----------
@@ -449,13 +458,13 @@ const kIsEm=(d,id)=>d.emphasis!=null&&id!=null&&id===d.emphasis;
 
 function kBars(el,w,d){kNeed(d,["domain","fmt"]);const rows=kList(d,"rows");kNeedLevel(d,rows);const f=namedFmt(d.fmt);
   const ref=d.reference;const pref=ref&&ref.kind==="no_preference";
-  barsH(el,w,rows.map(r=>({...r,sl:r.short_label,color:kTok(r.color,"--s1"),strong:r.strong||kIsEm(d,r.id),
+  barsH(el,w,kNoted(rows,w).map(r=>({...r,sl:r.short_label,color:kTok(r.color,"--s1"),strong:r.strong||kIsEm(d,r.id),
       segments:r.segments&&r.segments.map(sg=>({value:sg.value,color:kTok(sg.color,null),pattern:sg.pattern}))})),
     {domain:d.domain,fmt:f,tickFmt:d.tick_fmt?namedFmt(d.tick_fmt):null,ticks:d.ticks,ref:ref&&!pref?ref:null,origin:pref?ref.value:0,originLabel:pref?ref.label:null,zeroLabel:pref?null:d.zero_label||null,
      better:d.better,dots:!!d.dots,head:kHead(d),labelW:kLabelW(d,w),rowH:d.row_height,log:d.log});}
 
 function kForest(el,w,d){kNeed(d,["domain","fmt","level"]);const rows=kList(d,"rows");
-  forest(el,w,rows.map(r=>({...r,sl:r.short_label,color:kTok(r.color,"--s1"),strong:r.strong||kIsEm(d,r.id)})),
+  forest(el,w,kNoted(rows,w).map(r=>({...r,sl:r.short_label,color:kTok(r.color,"--s1"),strong:r.strong||kIsEm(d,r.id)})),
     {domain:d.domain,fmt:namedFmt(d.fmt),ref:d.reference||null,head:kHead(d),zeroLabel:d.zero_label||null,better:d.better,labelW:kLabelW(d,w),rowH:d.row_height});}
 
 function kLines(el,w,d){kNeed(d,["domain","fmt"]);const series=kList(d,"series");const cats=kList(d,"categories");
@@ -467,7 +476,7 @@ function kScatter(el,w,d,gate){kNeed(d,["x_domain","y_domain","x_fmt","y_fmt"]);
   if(!d.level&&pts.some(p=>p.x_lo!=null||p.x_hi!=null||p.y_lo!=null||p.y_hi!=null))throw new Error(`points carry intervals, so "level" is required`);
   if(gate&&(!d.reference||!d.x_reference))throw new Error(`gate_scatter needs "reference" (y) and "x_reference" (x)`);
   const xf=namedFmt(d.x_fmt),yf=namedFmt(d.y_fmt),narrow=w<560,head=kHead(d);const [x0,x1]=d.x_domain,[y0,y1]=d.y_domain;
-  const yt=d.y_ticks||kFmtTicks(y0,y1,5,yf);const h=d.height||Math.round(Math.min(380,Math.max(300,w*.45)));
+  const yt=d.y_ticks?kOnce(d.y_ticks,yf):kFmtTicks(y0,y1,5,yf);const h=d.height||Math.round(Math.min(380,Math.max(300,w*.45)));
   // a y title takes a line of its own above the plot, top left, so no mark is ever drawn over it
   const m={l:Math.max(30,Math.max(...yt.map(v=>yf(v).length))*6.6+16),r:18,t:(head?22:16)+(d.y_title?16:0),b:40};const s=svgIn(el,w,h);
   const x=d.x_log?logs(x0,x1,m.l,w-m.r):lin(x0,x1,m.l,w-m.r),y=lin(y0,y1,h-m.b,m.t);const obs=[],refs=[];
@@ -533,10 +542,11 @@ function kScatter(el,w,d,gate){kNeed(d,["x_domain","y_domain","x_fmt","y_fmt"]);
 // chart (zero_label) draws its zero line and names it at the top; a row with no interval is an open mark. Labels wrap
 // to two lines before they take their short label; notes print at the right edge, the margin widened to the widest.
 // Its column, margin, label form and rows are the dots barsH draws (kDotLabelW, kNoteMargin, kRowLines, kDotRow).
-function kDotInterval(el,w,d){kNeed(d,["domain","fmt"]);const rows=kList(d,"rows").map(r=>({...r,sl:r.short_label}));kNeedLevel(d,rows);const f=namedFmt(d.fmt),tf=kTickFmt(d.fmt);const [d0,d1]=d.domain;
-  const m={l:kLabelW(d,w)||kDotLabelW(rows,w),r:14,t:22,b:22},lines=kRowLines(rows,Math.floor((m.l-12)/6.6)),rowH=kRowH(rows,lines,d.row_height||28);
-  if(rows.some(r=>r.note!=null))m.r=kNoteMargin(rows,w);
-  const x=lin(d0,d1,m.l,w-m.r);const head=kHead(d);const hx=kLevelX(w,m.r,head);const rl=d.reference&&d.reference.label?kRefLabel(x(d.reference.value),d.reference.label,0,head?hx-textW(head,12)-8:w,w):null;if(rl)m.t+=(rl.lines.length-1)*13+(rl.raised||0)*K_RAISED;
+function kDotInterval(el,w,d){kNeed(d,["domain","fmt"]);const rows=kNoted(kList(d,"rows"),w).map(r=>({...r,sl:r.short_label}));kNeedLevel(d,rows);const f=namedFmt(d.fmt),tf=kTickFmt(d.fmt);const [d0,d1]=d.domain;
+  const m={l:kLabelW(d,w)||kDotLabelW(rows,w),r:14,t:22,b:22},lines=kRowLines(rows,Math.floor((m.l-12)/6.6)),noted=rows.some(r=>r.note!=null);
+  if(noted)m.r=kNoteMargin(rows,w);
+  const rowH=kRowH(rows,lines,d.row_height||28,noted?m.r-10:null);
+  const x=lin(d0,d1,m.l,w-m.r);const head=kHead(d);const hx=kLevelX(w,m.r,head,d.zero_label&&d0<=0&&0<=d1?x(0):null);const rl=d.reference&&d.reference.label?kRefLabel(x(d.reference.value),d.reference.label,0,head?hx-textW(head,12)-8:w,w):null;if(rl)m.t+=(rl.lines.length-1)*13+(rl.raised||0)*K_RAISED;
   const zl=d.zero_label&&d0<=0&&0<=d1?kZeroPlace(x(0),d.zero_label,w):null;if(zl)m.t+=14+(zl.lines.length-1)*13;
   const bw=kBetterWords(d.better),bh=kBetterH(bw,m.l,w-m.r);m.b+=bh;
   const h=m.t+m.b+rowH*rows.length;const s=svgIn(el,w,h);
@@ -674,7 +684,7 @@ function kMount(host){const st=host._kit;kUnmount(st);host.innerHTML="";const ki
     if(d.panels==null){const box=H("div");host.appendChild(box);one(box,d);return;}
     // small multiples: each panel is the chart's own fields overlaid with the panel's
     kList(d,"panels");const {panels,legend,panel_min_rem,...shared}=d;const grid=H("div",{class:"mult"});
-    if(panel_min_rem!=null)grid.style.gridTemplateColumns=`repeat(auto-fill,minmax(min(100%,${kNum(panel_min_rem,0,"panel_min_rem")}rem),1fr))`;host.appendChild(grid);
+    if(panel_min_rem!=null)grid.style.gridTemplateColumns=`repeat(auto-fit,minmax(min(100%,${kNum(panel_min_rem,0,"panel_min_rem")}rem),1fr))`;host.appendChild(grid);
     for(const p of panels){const fig=H("div",{class:"fig"});grid.appendChild(fig);const h4=H("h4");if(p.tag)h4.appendChild(kArmChip(p.tag,p.title||"",p.color));else h4.textContent=p.title||"";fig.appendChild(h4);
       if(p.subtitle)fig.appendChild(kTxt("div","sub",p.subtitle));
       if(Object.keys(p).some(k=>!K_PANEL_TEXT.includes(k))){const box=H("div",{class:"chart"});fig.appendChild(box);one(box,{...shared,...p});}}}

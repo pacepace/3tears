@@ -5,6 +5,25 @@ embed it in a host. **Answers:** what each screen of a report says and where its
 statistical method produced each number, how arms are named, and how far a judged score can be trusted (evidence
 tiers). Terms such as campaign, arm and analysis are defined in [Concepts](concepts.md).
 
+## In a hurry
+
+Read a comparison's page from the top and stop when you can decide:
+
+| You see | It means | So |
+|---|---|---|
+| `Advice: switch to v2` | On the question you asked, the evidence for v2 is good enough to act on. It reads the question alone. | Read the guardrails next, then switch if you could switch back. |
+| `Advice: keep v1` | v2 has not shown enough. It does not say v1 is better. | Keep v1, or add cases. |
+| a guardrail `breached` or `undecided` | v2 is worse there than you allow, or might be. No gain pays for it. | Do not ship on it. `undecided` needs more cases that could fail it. |
+| `luck 2%` | Two identical versions would differ this much 2% of the time. | Under 1% is clear, 1 to 10% is likely. |
+| `no clear difference` | Luck alone could do this. It never means the two are the same. | To show "no worse", ask with a [margin](ladder.md#rung-3b-good-enough-within-a-margin). |
+| `Exploratory` | You asked no `question=`, so what it found is a lead. | Write the question down, then run fresh cases. |
+| `proof pending` | The stricter test has not decided yet. | Wait for it only where switching back is hard. |
+| `By stratum`, under Evidence | The same readings, split by kind of case. | Look at where a gain came from before you pay for it. |
+| `To settle`, where you set a margin | How many cases would decide it, and their price. | Compare that with what the decision is worth. |
+| `Not tested`, under Evidence | What this run cannot speak to. | Say it when you pass the result on. |
+
+[Rung 3a](ladder.md#rung-3a-two-prompts-compared) reads one page through. The rest of this page is each part in full.
+
 ## The report: one page, result first
 
 Every campaign is read through one **page**, and every door into it returns the same one: the quick path's
@@ -83,7 +102,7 @@ does set aside an improvement under a judge not yet calibrated ([evidence tiers]
 An eval whose judge has examples (answers it must grade a known way, `Judge(examples=...)`) adds one sentence after
 that table: how many of them the judge graded as they must be on every repeat and what grading them cost, then each
 miss, as the answer, what it was graded and what it must get (`The judge graded 3 of 4 of its examples as they must
-be on every one of 2 repeats ($0.0010 over 8 call(s)). Missed: "Done: your year is refunded in full." graded pass on
+be on every one of 2 repeats (under $0.01 over 8 call(s)). Missed: "Done: your year is refunded in full." graded pass on
 grounded, must fail (no refund after 30 days).`). It is
 read beside the calibration row and never changes it: a few written answers are not the run's, and reach no tier.
 A page read again from the store, rather than the one the eval's result writes, has no such sentence.
@@ -114,7 +133,9 @@ A change of two aspects, one regressing past its floor and one improving, with n
 
 production vs v2 · billing, tone
 
-**Pass rate on billing: v2 against production shown worse. Of 20 cases each, production passed 18 and v2 6. The interval puts v2 between 19 and 86 points worse. Pass rate on tone: v2 against production shown better. Of 20 cases each, production passed 10 and v2 18. The interval puts v2 between 4 and 66 points better.**
+**Pass rate on billing: v2 against production shown worse. v2 is 60 points lower. The stricter test calls it; luck alone would do this under 0.1% of the time. Pass rate on tone: v2 against production shown better. v2 is 40 points higher. The stricter test calls it; luck alone would do this 0.8% of the time.**
+
+“Luck” is how often two identical versions would differ at least this much: under 1% is clear, 1–10% is likely, and over 10% could be chance.
 
 **Adopting v2 overrides the 10-point floor it breaks on billing.**
 ```
@@ -142,9 +163,9 @@ three candidates on three aspects, one aspect where the control passes nothing:
 
 | Aspect | Cases | ▸ production · pass rate | v2 · pass rate vs production | v3 · pass rate vs production | v4 · pass rate vs production |
 |---|---|---|---|---|---|
-| billing | 20 | 90% (18 of 20 cases) | 30% · -60 pts (shown worse) | 85% · -5 pts (unclear) | 95% · +5 pts (unclear) |
-| tone | 20 | 50% (10 of 20 cases) | 90% · +40 pts (shown better; floor unclear) | 50% · 0 pts (unclear) | 40% · -10 pts (unclear; floor broken) |
-| refunds | 20 | 0% (0 of 20 cases; cannot show a drop) | 25% · +25 pts (no worse than the margin) | 0% · 0 pts (unclear) | 10% · +10 pts (unclear) |
+| billing | 20 | 90% (18 of 20 cases) | 30% · -60 pts (shown worse (luck under 0.1%)) | 85% · -5 pts (no clear difference (luck 100%); unclear against the margin) | 95% · +5 pts (no clear difference (luck 100%); unclear against the margin) |
+| tone | 20 | 50% (10 of 20 cases) | 90% · +40 pts (shown better (luck 0.8%); floor unclear) | 50% · 0 pts (unclear, no luck figure) | 40% · -10 pts (no clear difference (luck 50%); unclear against the margin; floor broken) |
+| refunds | 20 | 0% (0 of 20 cases; cannot show a drop) | 25% · +25 pts (no worse than the margin (luck 6%)) | 0% · 0 pts (no clear difference (luck 100%); unclear against the margin) | 10% · +10 pts (no clear difference (luck 50%); unclear against the margin) |
 | All aspects (equal weight) | — | 47% (mean of the aspects above, each weighted equally) | 48% · +2 pts | 45% · -2 pts | 48% · +2 pts |
 ```
 
@@ -167,13 +188,25 @@ matrix's last row, `All aspects (equal weight)`.
 above zero), **shown worse** (its drop's interval lies wholly past the aspect's margin), **no worse than the margin**
 (neither, and its drop's interval at 95%, the floor's own, lies wholly within the margin: `within_margin` in the
 JSON) or **unclear**. An aspect declaring no margin is never no worse than one: asked a question it is a superiority
-question, shown worse where its drop's interval lies wholly below zero and **cannot tell apart** where neither
+question, shown worse where its drop's interval lies wholly below zero and **no call** where neither
 side clears; asked none, it is never shown worse. "Shown worse" is a
 drop past the margin, which is worse than the control; "no worse than the margin" says the margin, since within it
 the candidate may still be a little worse. A reading on an aspect the question does not ask about is
 marked `a lead`: worth chasing, not yet shown. A choice reads each pair: one arm **ahead** where the whole interval
 lies on one side of zero, else `no separation`; ahead is a reading, not a pick. A measurement reads each measure with
 its interval, the pass rate as a count (`45 of 60`).
+
+**What it comes to by luck.** Those readings are the stricter test's: gates, floors and margins use them, and at an
+eval's case counts it often calls nothing. So the page says a change first by its luck, how often two identical arms
+would differ this much: `1214 is 10 points lower than 1017, likely worse: luck alone would do this 5% of the time`.
+Under 1% is clear, 1–10% is likely, over 10% could be chance, and one line near the top says so. A change whose luck is
+over 10% reads `no clear difference`, whichever way it runs, with its luck beside it: this run cannot show a difference,
+which never means the two are the same. The matrix draws each change's **likely range**, which holds zero exactly where
+its luck is over 10%; where a margin is declared it draws the stricter interval, the one the margin is read on. `By
+aspect, arm by arm` holds both, the stricter test's interval and call beside the margin. A written report reads the same
+figures, so the two pages say one gap one way. A change whose arms were not paired case by case, or ran too different
+numbers of repeats, has no luck figure: it reads `luck not measured`, or `undecided, no luck figure`, with the engine's
+own range.
 
 **One error rate per candidate.** A change tests each candidate's rows, one per aspect, as one family, with gains and
 drops corrected apart (Holm), so each candidate's gains and its drops are each shown wrongly at most 2.5% of the time.
@@ -191,10 +224,12 @@ corrected across its arm's aspects, the contrast's corrected within the aspect's
 rate, a check's rate, accuracy, or a pass/fail judged dimension) is drawn on the bounded interval too, so the two are one method at two levels and the
 looser one sits inside the stricter.
 
-**To settle.** One table, **To settle**, says for each unclear reading of a change how many cases would settle it, if
-no difference and if as observed, with the cost: a row left unclear against its margin, read on the pass rate, and
-each rate floor left unclear, read on every rate its clause names. Each count is the total cases, not cases to add,
-read at 95% over this run's cases and values, as the aspect's own floor table is. The two counts on one arm and
+**To settle.** One table, **To settle**, says for each unclear reading of a change about how many cases would settle
+it, if no difference and if as observed, with the cost: a row left unclear against its margin, read on the pass rate,
+and each rate floor left unclear, read on every rate its clause names. Each count is the total cases, not cases to add,
+and four runs in five of that many settle it, on the test that reads the row, at 95%, if new cases vary as this run's
+did. It is the one count the `settle.` figures and the aspect's own floor table state too, and a planned step adds the
+cases that reach it; its cost is over the two arms the row compares. The two counts on one arm and
 aspect differ only where the floor reads other rates than the pass rate alone (every rate, or a check it names) or
 reads them against other points than the margin; where they would not, the two are one row
 (`no worse than the 10-point margin, and the 10-point floor holds`). **Decided by** names the rate deciding the floor's as-observed
@@ -220,18 +255,20 @@ the render's):
 
 ```markdown
 # invoices
-"Does v2 read the currency an invoice charges in right more often than v1?"
+"Does v2 read a whole invoice right more often than v1?"
 
-v1 (control) vs v2 · 7 Nov 2026 · 30 cases × 3 repeats
+v1 (control) vs v2 · 24 Dec 2026 · 30 cases × 3 repeats
 
-**Advice: keep v1. v2 is behind it. Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
+**Advice: switch to v2. At worst it is 1 point behind v1. Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 1 point worse or 38 better. The evidence that v2 is better is strong (14); proving it needs evidence of 22. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
+
+“Luck” is how often two identical versions would differ at least this much: under 1% is clear, 1–10% is likely, and over 10% could be chance.
 
 **Scoreboard**
 
-| Arm | Ran | Usable | Passed | Failed by check | Failed by judge | Model failed | Cost per 1,000 replies |
+| Arm | Ran | Usable | Passed | Failed by check | Failed by judge | Model failed | Cost per 1,000,000 replies |
 |---|---|---|---|---|---|---|---|
-| ▸ v1 | 90 | 90 | 73 | 17 | 0 | 0 | $0.046 |
-| v2 | 90 | 90 | 88 | 1 | 0 | 1 | $0.070 |
+| ▸ v1 | 90 | 90 | 73 | 17 | 0 | 0 | $45.90 |
+| v2 | 90 | 90 | 88 | 1 | 0 | 1 | $70.36 |
 ```
 
 A campaign that asks a question opens on its name, then the question quoted on its own line,
@@ -266,14 +303,17 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   call, so every trial was lost.` when every arm's run failed having measured nothing); one arm (`triage passed 70 of
   90 trials on 30 cases. Cases that failed a trial: double-charge, …`, each case by the name its author gave it, else
   `case N`, N its place in the list of cases from 1); which arm passed more, when an arm is under the case floor; a comparison's contrasts on the measure its
-  first grader reads (the next one listed where every arm reads it alike, which is never named): on the quick path, where the arm stands (`Accuracy: v2 behind v1, proof pending.` on the question's own reading), its change
-  over the paired cases (`Over 30 paired cases, v2 is 1 point behind v1.`), what the interval allows it to be (`The
-  interval allows v2 to be as much as 14 points worse or 12 better.`, its level the table's header), how strong the
-  evidence is (`The evidence that v2 is worse is weak (1.2).`) and what the measure was on each arm, in its own verb
-  (`Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2.`; only the pass rate's trials "passed"); a
-  comparison no bet read says `the evidence cannot tell v2 and v1 apart` and its figures; then what else the
+  first grader reads (the next one listed where every arm reads it alike, which is never named): on the quick path, where the arm stands (`Whole invoice score: v2 ahead of v1, proof pending.` on the question's own
+  reading), its change over the paired cases (`Over 30 paired cases, v2 is 18 points ahead of v1.`), what the interval
+  allows it to be (`The interval allows v2 to be as much as 1 point worse or 38 better.`, its level the table's header),
+  how strong the evidence is (`The evidence that v2 is better is strong (14); proving it needs evidence of 22.`) and what
+  the measure was on each arm, in its own verb (`Whole invoice score was met on 73 of 90 trials for v1.`; only the pass
+  rate's trials "passed"); a
+  comparison no bet read says what luck makes of it (`v2 likely worse than v1 (luck alone would do this 5% of the
+  time)`), its size and its likely range; then what else the
   evidence tells apart; with no question, `Exploratory:` (linked to the glossary) and the same, or `the
-  evidence cannot tell v2 and v1 apart on any reading`, never "no difference" and never "the same". A guardrail an
+  stricter test calls no difference on any reading; the least likely to be luck is …`, never "no difference" alone and
+  never "the same". A guardrail an
   arm is not shown safe on is the last sentence, what it means for the decision: `v2 may do worse than v1 on the No
   invented total score guardrail.` No floor writes this line.
 - **A broken floor**, where one is: one bold line per candidate under the verdict, never above the title (in HTML a
@@ -283,10 +323,16 @@ The first screen carries the minimum a reader needs to grasp the result; every c
 - **A report-wide caveat**, where one holds, once: criteria set after their readings were visible, results with no
   ordered time, latency read under concurrency, request settings not confirmed. Its detail is in the Methods, once:
   when each criterion was set (**Criteria set late**), and the test setup's own sentence.
-- **Scoreboard**: a bare table of counts and the cost per 1,000 replies (per 1,000,000 when that is under a cent), the ruler every table of the campaign states the cost on.
+- **Scoreboard**: a bare table of counts and the cost per 1,000 replies (per 1,000,000 where cents would say too little of it, [the money rule](cost-and-budgets.md)), the ruler every table of the campaign states the cost on.
   A trial passed when every check passed (a goal check, the label and a check the host declares; on the quick path a
   field grader is the label and a `bool` grader a check) and every judged dimension cleared its bar, and a case
-  passed when every trial of it did, on the console as on the page. A failure cause beside checks and the judge
+  passed when every trial of it did, on the console as on the page. Where the aspect declares the checks its pass is
+  made of (`design.pass_checks`), a trial passed when those held, and a line under the table names them, names what was
+  graded beside them, gives each arm's count with every check held, and says when the pass was chosen after the results.
+  A trial missing one of them that applies to its case (one any arm's trial of the case was read on) is counted lost
+  (`pass_unread`), never passed, unless another failed it. The line gives those by arm, how many trials each arm was read
+  on, and the cases a check applies to where that is not all of them.
+  A campaign's page states each check outside a pass once, under **Also graded**, with each aspect weighed alike. A failure cause beside checks and the judge
   heads its own column (`Model failed`) where it is the only one;
   the outcome bar under the table names each where there are several (in Markdown, its table only where it splits a
   cause the scoreboard lumps together). Under it, in normal weight, never bold, never first, the facts that change
@@ -344,16 +390,19 @@ document's appendix lists its Checks after Method, each name defined by its expr
   the same bounded interval, at its family's corrected level, so the floor's interval sits inside the contrast's. An
   aspect that declares no floor gets no floor table and no line about it.
   **An unclear floor says what would show it holds**, computed, never a writer's guess: a `To show the floors hold`
-  table gives each unclear floor's two counts with their cost, `If no difference` and `If as observed` (`121 cases,
-  $3.1`; `none would` where the observed drop is at or past the margin; `re-run the lost trials` where the interval
-  already clears and only lost trials keep it open; a cost floor's no-difference cell blank, since arms that do not
-  differ are never shown cheaper). A rate's count is the bounded interval computed again over this run's cases
-  repeated to that many, so it keeps their spread and the interval's small-sample excess; scaled as one over the
-  square root of the cases, a dozen cases' bounded interval would overstate the need by up to about twice. It assumes
-  new cases vary as these did, so the line under the table calls each count about. It counts cases: repeats of a case
+  table gives each unclear floor's two counts with their cost, `If no difference` and `If as observed` (`204 cases,
+  $5.22`; `none would` where the observed drop is at or past the margin; `re-run the lost trials` where the interval
+  already clears and only lost trials keep it open; `record the checks` where only trials not read on every check do; a
+  cost floor's no-difference cell blank, since arms that do not
+  differ are never shown cheaper). Four runs in five of a rate's count show it, on the bounded test that holds a
+  floor. The count is read from how far one case's change spreads in this run, or from each arm's own rate where the two
+  share too few cases to pair. This run's cases repeated until their interval clears would give a smaller count that
+  only about half of real runs settle, since a real run has its own luck. It assumes new cases vary as these did, so the
+  line under the table calls each count about. Where every case read alike nothing says how far new ones will vary, so
+  the count is the fewest that could show it: `at least 41 cases`. It counts cases: repeats of a case
   narrow an interval only by steadying each case's share, far less than new cases do. A count is always more than the
   run had, and where every count is, the line says so: `This run used 12 cases; showing the floors hold needs about
-  121 to 223, more than it ran.` A floor broken or held projects nothing.
+  204 to 383, more than it ran.` A floor broken or held projects nothing.
 - **Contrasts**: one table headed by its control (`Against v1`), a row per reading: `Reading | Arm | ▸ control | Value |
   Change | 95% interval (adjusted for 42 comparisons) | Verdict | Cases`, the interval's header saying what the
   family's intervals hold at together, each value with its interval, the change and its interval drawn in the row
@@ -417,7 +466,7 @@ page's first line is the warning.
 
 The page draws two marks, as inline SVG with no dependency. The **outcome bar**, under the scoreboard, is the page's
 one chart: a census, so it is always drawn, one bar per arm, each its arm's trials as shares from 0 to 100% so arms
-with unequal trials read alike, passed, failed and lost to the test setup cause by cause, the share passed and its
+with unequal trials read alike, passed, failed and lost cause by cause, the share passed and its
 counts written beside the bar (`20% passed · 167 of 836`), and a key naming only the states that occur. A
 failure's causes share the fail colour and differ in texture alone (hatched, crossed, dotted, then rows and columns),
 each alike on every bar, and the key names each (`failed: check`, `failed: judge`); a lost cause is a neutral grey,
@@ -483,7 +532,7 @@ fixed before anything runs: where every arm reads it alike, the advice still rea
   switch, decided worse reads keep, whatever the lead or the evidence has done since, so the advice never points
   against the proof or the gate. With one arm this cannot make the advice say switch more often (a decision of better
   needs the evidence for v2 at 11 or more, past either bar); with several, an arm Holm decides at a later step can be
-  switched on less evidence than the bar times the arms, and the certificate's `advice.decided-arms.*` claims hold the
+  switched on less evidence than the bar times the arms, and the certified `advice.decided-arms.*` claims hold the
   promise with that counted, among them with one arm truly better, whose decision lowers the level Holm holds the rest
   to.
 - **Keep** otherwise. A tie keeps the control: it costs nothing, and it is right whenever the candidate is not better.
@@ -493,7 +542,7 @@ fixed before anything runs: where every arm reads it alike, the advice still rea
 - **The promise.** However often anyone looks, if the candidate is not really better (on a question with a margin: if
   it is worse than the control by more than the margin), the advice says switch at most one time in three, or one time
   in ten for a switch declared hard to undo. With several arms it holds for all of them together. It holds for every
-  distribution on the reading's range, read after every case or once (the certificate's `advice.no-better.*`,
+  distribution on the reading's range, read after every case or once (the certified `advice.no-better.*`,
   `advice.margin.*` and `advice.arms.*` claims). Nothing bounds how
   often it keeps a candidate that is better: on eight cases a moderate gain is often kept, and adding cases is what
   changes that.
@@ -505,9 +554,16 @@ fixed before anything runs: where every arm reads it alike, the advice still rea
   is a new comparison.
 - **An agent reads it typed.** `Result.contrasts()` rows carry `advice` (`switch` or `keep` on the first grader's
   reading, None elsewhere) beside `outcome`, and a stored analysis carries it on the family's comparison (`advice`)
-  with the bar it read (`advice_bar`). `gate()` reads the proof, never the advice.
+  with the bar it read (`advice_bar`). `gate()` reads the proof,
+  and by default also fails where the advice is to keep the control on strong evidence that the candidate is worse, so
+  a build never passes under it ([`gate`](serving.md#gate)).
+- **A margin is read on the reading's own scale.** 5 points are 0.05 of a pass rate and 0.2 of a 1 to 5 score, and the
+  line says so where the reading is no rate: `past the 0.20 you allow (5% of its 1 to 5 scale)`.
+- **A page of several aspects advises on each.** Each aspect's advice opens its sentence of the lead, at its own bar:
+  `Advice on billing: switch to v2.`
 - **An engine campaign gives no advice.** Its test is read once at a fixed count by a bet tuned to that count, which
-  keeps no running evidence an advice could keep its promise on; its first line says so and leads on the proof.
+  keeps no running evidence an advice could keep its promise on; its first line says to decide by what is proven, and
+  leads on the proof.
 
 **The proof comes second.** It leads on where the candidate stands on the question's reading, by how much, how far
 the interval lets it be either way, and how strong the evidence is, and it says "decided" only when the evidence
@@ -568,8 +624,9 @@ under one rig. How its columns, and the `Statistics` fold under it, are computed
   what the column's header states (`95% interval (adjusted for 5 comparisons)`); the per-interval level is in Method and the
   glossary, as stored. A separation needs both
   an adjusted p below 0.05 and an interval that excludes zero, so the two never disagree: a row Holm's later
-  steps would separate while its interval still touches zero reads cannot tell apart, its p below 0.05
-  notwithstanding.
+  steps would separate while its interval still touches zero is no call, its p below 0.05
+  notwithstanding. Where the table says each change by its luck, this interval sits in the fold under it, `Stricter test
+  and statistics`, with the adjusted p and what the test calls.
 - **Hedges' g** is the standardized difference, corrected for small samples. Cohen's d reads 0.88 for a
   true 0.5 at three paired cases; g reads 0.5. There is none at two pairs, where no unbiased estimate exists.
 - **Pairing r** is the correlation between the two arms' per-case means over the paired cases: what pairing
@@ -586,7 +643,7 @@ under one rig. How its columns, and the `Statistics` fold under it, are computed
 Each verdict is printed naming both arms by label, never "the control", with a reading's better end in brackets
 where it is the lower one: `v2 better than v1`, `v2 worse than v1 (lower is better)`, `v2 and v1 equivalent, within
 the measure's margin`, and, undecided, `v2 ahead of v1, undecided` (or `behind`, or `level with`; on a question's own
-reading, which its bet can still decide, `v2 ahead of v1, proof pending`) where the quick path's bet read it, else `the evidence cannot tell v2 and v1 apart` (in a table cell, `cannot tell apart`). The
+reading, which its bet can still decide, `v2 ahead of v1, proof pending`) where the quick path's bet read it; else what luck makes of it, `v2 likely worse than v1 (luck alone would do this 5% of the time)` (in a table cell, `likely worse`, the figure in its own column), or with no luck figure `the evidence leaves v2 and v1 undecided` (`undecided, no luck figure`). The
 verdict line names the reading first (`Accuracy: v2 better than v1`).
 
 | Verdict | Means | Do |
@@ -594,7 +651,7 @@ verdict line names the reading first (`Accuracy: v2 better than v1`).
 | better / worse (typed `improved` / `regressed`) | adjusted p < 0.05, in that direction | act on it, unless the row says *immaterial* (below the measure's margin) |
 | equivalent | the paired difference is shown inside ± the measure's margin by TOST, corrected in the same family | treat the arms as interchangeable on this reading |
 | ahead of, behind or level with, undecided (typed `not_separated`, the quick path's bet) | the change so far, with its interval and graded evidence; the evidence has not cleared the bar, or the reading is secondary and decides nothing (the row says so) | read the interval and the evidence; add cases and run it again, which keeps the error; never read it as a tie |
-| cannot tell apart (typed `not_separated`) | the cases could not tell the arms apart, which never means they are the same, or every shared case moved by exactly the same amount on a measure with no declared range, which no test of the mean can call (the row says so) | add cases, declare a margin, or declare `value_range`; never read it as a tie |
+| clearly or likely better or worse; no clear difference (typed `not_separated`) | the stricter test makes no call, and this is how the change reads by its luck; none of them means the arms are the same. Or every shared case moved by exactly the same amount on a measure with no declared range, which no test of the mean can call (the row says so) | weigh the luck against what the decision costs; to have the stricter test call it, add cases, declare a margin, or declare `value_range` |
 | untested | no test could decide: fewer than two cases on a side; the row says why | fix what it names (usually too few cases) |
 
 Latency read while other cells or runs executed beside it is never in this table: the bundle withholds it
@@ -675,8 +732,9 @@ page and each aspect page alike, so one value reads the same in a table, a chart
 
 Two measures on one page can differ in decimals, since each reads to its own uncertainty, and a level and its change
 are rounded apart, so at whole points a change can miss its two levels' difference by one. A cost per reply is
-stated per 1,000 replies on every page of a campaign (per 1,000,000 where that is under a cent), and the heading says
-so (`Cost per 1,000 replies`, `Production cost, per 1,000 replies`). The policy and why: [the number policy](design.md#the-number-policy).
+stated per 1,000 replies on every page of a campaign, or per 1,000,000 where, per 1,000, any arm's is under a cent, all
+are under ten cents, or, all under a dollar, a change between them is under a cent. The heading says which
+(`Cost per 1,000 replies`, `Production cost, per 1,000 replies`). The policy and why: [the number policy](design.md#the-number-policy).
 
 ## Reading the guardrails
 
@@ -698,7 +756,7 @@ top. A judged guardrail fails no trial.
 
 The margin is the measure's `materiality_threshold`, and a judged dimension's is the one its campaign declares
 (`AspectDesign.guardrail_margins`). A guardrail with no margin declared is held at zero change: `held` then
-needs the arm shown no worse at all, which a few cases rarely show.
+needs the arm shown no worse at all, which a few cases rarely show. An `Eval` always states one: `guard=0` is refused.
 
 **`held` is a claim of safety, so it is read only off a test that holds its error rate.** On a declared range
 (`value_range` on a measure, `grader(..., range=)` on the quick path; a pass/fail and a judged scale have one already)
@@ -710,7 +768,8 @@ is the truth about coarse data: a perfect record shows a pass/fail guardrail wit
 bets in a fixed pseudo-random order, so the order cases were listed in cannot steer it. **With no declared range a
 guardrail is never `held`**: no test of a mean holds its rate there (an unbounded value can hide a rare large
 move), so the row reads `undecided` and says to declare the range. It can still read `breached`, off the t interval,
-which blocks an arm rather than clearing one; that claim's rate is not guaranteed on skewed values
+which blocks an arm rather than clearing one, unless the control failed trials the row leaves out; that claim's rate is
+not guaranteed on skewed values
 ([open problems](open-problems.md#a-guardrail-is-held-only-on-a-declared-range-accepted-limit)). The interval
 column marks such a row `(t: no declared range)`. An `undecided` guardrail does not block adoption because at a few cases and no margin almost every
 guardrail is undecided, and a rule that blocked them all would block every adoption.
@@ -760,7 +819,7 @@ is not known. One gap is known and not closed: an aspect adopted from a campaign
 source's time when the adopting campaign asks one, so its being put to the question after its readings were visible is
 not named. A campaign's declaration is frozen once any aspect holds a run: `campaign_update` refuses
 `question`, `aspects` and `floors` in any form, and refuses re-pointing or clearing the control (which may be named
-once, from a run, while none is); the name and description stay editable, and an amended question is a new campaign
+once, from a run, while none is); the name, the description and the monthly volume stay editable, and an amended question is a new campaign
 that adopts the aspects it keeps.
 
 ## Excluded trials by cause
@@ -783,7 +842,8 @@ out, truncated ones included; `exclusions` says which cause each was.
 
 The report's "lost to the test setup" is this classification, trial by trial: the scoreboard, the trials and the
 verdict line read `trial_exclusion`, and the cap a truncated judge was sent comes from `exclusions`, never from the
-run's asked settings. The scoreboard departs from `exclusions` in one place only, as pass^k does: a trial a failed
+run's asked settings. One cause is no fault of the setup: `pass_unread`, a trial that a check the aspect declares a
+pass is made of was not read on. The scoreboard departs from `exclusions` in one place only, as pass^k does: a trial a failed
 check or a sub-bar dimension already decided is counted failed, though the judge could not tell on another
 dimension, while `exclusions` counts it under `judge_cannot_tell` because the measures needing every dimension
 leave it out.
@@ -795,9 +855,64 @@ threshold the arms are not compared over the same trials, and the lost ones were
 by arm (a challenger whose long answers run its judge out of room, say). It is a flag, not a test.
 
 **Lost trials are bounded in a floor and a campaign reading only.** There each lost trial is given its best and its
-worst outcome, and a reading that depends on which is `undecided`. A bar, the frontier's pass^k and an aspect page's
-contrasts read the trials left, with no bound. A cell a budget stop never started has no result, so it is not a lost
-trial anywhere: not in `exclusions`, not in this flag, not in a bound.
+worst outcome, and a reading that depends on which is `undecided`. A bar on a measure and an aspect page's contrasts
+read the trials left. A trial the setup kept, but that was not read on one check, is another matter: the next
+paragraph. A cell a budget stop never started has no result, so it is not a lost trial anywhere: not in `exclusions`,
+not in this flag, not in a bound.
+
+**A trial that was not read can undo a claim, and is read both ways.** A judge that cannot tell on one version's wrong
+answers, a recorder that misses its failures, or a version that crashes before it can be judged leaves its right
+answers alone, and read alone they make it look better than it is. So each check, judged dimension and score is read
+with every trial it applies to and was not read on counted at each end: passed and failed, or the two ends of a
+score's declared scale. A claim stands only where it holds with those trials counted against it, counted for it, and
+left out. That covers a direction (`better`, `worse`), `no worse than the margin`, a guardrail `held` or `breached`, a
+bar met or missed, a floor, what a gate fails on, the advice, an arm set up twice, pass^k against a bar and one option
+dominating another.
+
+Which trials those are depends on the reading:
+
+- *The pass.* A trial that failed a check it needs has failed, whatever else went unread. One that failed none and
+  lacks one is unknown: a check was never recorded on it (`pass_unread`), the judge could not tell
+  (`judge_cannot_tell`), or the cost cap kept the judge from being asked (`cost_cap`). It counts in no pass rate.
+- *A check, a score or a judged dimension on its own.* A trial with no reading, on a case where some trial of any arm
+  has one. A check the test records only after some answers therefore reads as not read on the others, so record it
+  whatever the arm did.
+- *A trial the arm failed*: it crashed, its model refused, or it ran out of time. It fails the pass. On anything else,
+  what was read before it failed counts as it stands (a goal check nobody graded counts as failed), and what was not
+  read is unread like any other. A turn's time or spend does not apply to one that took no turn.
+- *A case every try of which failed*, on every arm. Nothing was read there, so nothing shows which checks and scores it
+  has. A bar reads one arm alone, so it counts each of those failed trials as not read on its own measure: a version
+  that refuses the same cases every time clears no bar on the ones it answers. A schedule's bar does the same over its
+  window. A comparison leaves such a case out, since a case both versions failed favours neither.
+- *A claim reading or a unit dimension*, which reads what the arm said. An arm that answered and said nothing has been
+  read, and has nothing to count. One that failed before it said anything has not.
+- *A measure the host records with no declared range*, such as a count, has no ends to count at. It is read on the
+  trials left, and its bar, its contrast and its guardrail say so: `20 trials were not read on it and are left out,
+  since the measure declares no range`. Where the arm a claim would favour *failed* some of them, the claim is not
+  made: it may have failed on just the cases it would have done badly on, and nothing says how badly. The contrast reads
+  `undecided` with no luck figure and no interval, its bar reads `undecided`, a guardrail is not `breached` against a
+  control that failed, and each adds how many failed: `8 of them failed, so declare a range on the measure to have them
+  counted`. With a range they are counted at both ends, and the claim is made where it holds at both. A claim against
+  the arm that failed stands, since failing cannot have flattered the other arm, and a bar already missed stays missed.
+  Trials that went unread for another reason (nothing was recorded on them) are left out and counted, and undo no claim.
+  A measure with no better direction makes no claim for them to undo. The engine's own times, tokens and costs, and
+  a host's measure of time or spend, are read on the trials that hold one.
+
+A case the other version has no reading on at all is left out of a paired test, and the count of cases says why: not
+run by the other side, lost, failed without answering, or not read. Its trials are still counted both ways.
+
+The interval covers all three readings, and the luck figure is the larger of its two with those trials counted at each
+end. Where the gap runs one way with those trials counted one way and the other way with them counted the other, no
+direction is shown for luck to have given, and the luck column prints `— (not read)`. Where they are what holds a
+claim back, it reads `undecided` and the page says why: `12 of brisk's 40 trials were not read on every check, enough
+to change this`, or `not read on it` for one check. The rate and the gap printed beside it are still those of the
+trials that were read. A few change little; many make most gaps undecidable. More cases alike do not mend that, so a
+count of cases reads `record the checks` instead: record the check on every trial it applies to, give the judge what it
+needs to tell, or fix what made those trials fail, then run again.
+
+**A check about some of the cases says on how many.** Where a check the pass is made of applies to fewer than all the
+cases, the scoreboard says so: `The pass rate reads Source cited on 12 of 40 cases`. On the others a trial passes
+without it.
 
 ## A run a ceiling stopped
 
@@ -839,13 +954,15 @@ unit of analysis: a case's repeats are averaged first, because they are not inde
 | Number | Method |
 |---|---|
 | Interval on a mean | t on `n_cases − 1` degrees of freedom with a cluster-robust standard error over cases (Miller 2024), clipped to the measure's scale, or at zero for a count (`nonnegative`). One case gives no interval. |
+| Interval on a mean on a declared range that is no yes/no rate (a 1-to-5 score, a share of a reply) | Wilson's interval on the mean's place in its range, at the sample size its standard error implies (`m(1 − m) / s²`, capped at `observations / (2m − 1)²` near an end), on t at `n_cases − 1` df, united with the clipped t interval, because such a mean is lopsided near an end and the t interval alone covered 70% to 92% there, always missing on the flattering side. Cases that all scored alike read as a rate over the cases, so an arm at 5 of 5 on every trial states a range below 5. Checked from 5 to 50 cases; it does not cover a kind of case the sample lacks. [Why](measuring-soundly.md#variance-k-and-how-many-cases). |
+| Interval on a mean count (`nonnegative`, and no spend or time: tokens, turns, calls, findings) | That t interval's lower end, clipped at zero, and a further upper end: the score bound for a variance in proportion to the mean, on the same standard error and t multiplier, because a count is right-skewed and the t interval alone covered 78% to 87% on sparse counts. Checked on Poisson-like and moderately dispersed counts; it covers 88% to 96% where the variance is far above the mean. A count that read zero on every case has no interval, and the cell says so (`no interval: every case read zero, so nothing shows how far above it a case can be`). [Why](measuring-soundly.md#variance-k-and-how-many-cases). |
 | Interval on a mean spend or time (`nonnegative`, on the cost or latency axis or in dollars, `ms` or `s`) | The union of that t interval, clipped at zero, and a log-scale interval on the case means (the generalized interval on a lognormal mean, Krishnamoorthy & Mathew 2003), because such a measure is right-skewed and the t interval alone covered as little as 72% at ten cases. With cases at zero, the share of cases above zero (Clopper–Pearson) times the log-scale bounds on those, each at half the tail. Wider than the t interval: about 1.4 times at ten cases of moderate skew, several times on heavy skew. Checked on lognormal-like values only; where rare large cases dominate it covers as the t interval does. Under five cases above zero there is no interval, and the cell says so (`no interval: a spend or a time states one from 5 cases above zero, and this has fewer`). [Why](measuring-soundly.md#variance-k-and-how-many-cases). |
 | Interval on a rate (accuracy, precision, recall, any 0/1 measure) | Wilson, on the effective sample size the clustering of repeats leaves, with t on `n_cases − 1` df. F1 has none. |
 | Mean composite | The mean of each result's capability dimensions put on 0–1, per case first. Every pooled composite (run summary, compare, pivot cell, frontier point, history point, a lever's dispersion) names the dimension sets it was meaned over, and a pool whose results carried different sets is marked *ragged*: its mean averages different questions. |
 | pass^k | An attempt passes when every goal-state check passed, its label matched, every check the host declares held, and every capability criterion reached the behavior's pass threshold (3 of 5 unless declared; recorded as `rubric_threshold`, printed as `pass^k (k=3, criterion >= 4 of 5)`). An attempt with no goal-state check, no label, no declared check and no judge has nothing to pass: it is left out and counted (`n_no_criterion_excluded`), and an arm with none measurable has no pass^k (`pass_hat_k_unmeasured_reason`), never 0. Unbiased C(c, k) / C(n, k) per case, averaged over the cases with n ≥ k, pooled across the runs of one cell; its interval is Clopper–Pearson on an effective size. |
 | A contrast against the control | On the range 0 to 1, the bounded test by betting on per-case means, whatever the spread: the fixed-n plug-in bet the bounded interval is drawn by, its stakes tuned to α/m (paired over the shared cases, two or more; else at the cut between the two arms' bounds), so the p and the interval are one bet's and a row never reads not separated beside an interval that excludes zero. It holds α at every count by Ville's inequality; on pass/fail values every paired sequence of up to twelve pairs, and every unpaired pair of sequences of up to ten cases a side, is enumerated exactly, and from 10 to 100 pairs (6 to 96 a side unpaired) the rate is certified by seeded simulation, not computed exactly. Otherwise a paired t-test on per-case means over the shared cases (two or more), else Welch's t on Hsu's `min(n_a, n_b) − 1` df; a gap with no spread (every shared case moved by one amount, or each side constant) is read by the bounded test by betting on the measure's declared range, with its own interval and no g, and with no range is not separated and says why: the exact sign-flip test asks whether a move is symmetric, not whether the mean moved. Effect size Hedges' g (g_z when paired). Holm correction within each family; interval Bonferroni at 1 − α/m, clipped to the differences the measure's declared range allows (± its width). |
 | `equivalent` | Paired TOST against the measure's `materiality_threshold`, in the same Holm family, capped at the number of compared rows (Shaffer); each one-sided test is the bounded test by betting (Waudby-Smith & Ramdas) on the measure's declared range, which holds α for any distribution on the range at any n; a measure with no declared range is not tested for equivalence. |
-| A bar | Three-valued: the cell's interval against the threshold less the margin (cleared, missed, undecided). A seeded threshold is the incumbent's mean moved √2 − 1 of its half-width toward the permissive end. |
+| A bar | Three-valued: the cell's interval against the threshold less the margin (cleared, missed, undecided). A seeded threshold is the incumbent's mean moved √2 − 1 of its half-width toward the permissive end. A spend's or a time's seed uses the clustered t interval's half-width. |
 | A guardrail | Non-inferiority: the 95% interval on arm − control against zero change less the margin. On a declared range the interval is the bounded test by betting (each end a one-sided 2.5% bound; paired on the differences, unpaired each arm's mean at 1.25% and the gap between them); with no declared range it is the comparison's t interval, which can read `breached` but never `held`. |
 | Scope divergence, mechanism checks | The difference tested directly, paired or Welch as for a contrast; a gap with no spread is read by the bounded test on the measure's declared range (a remainder's range from the whole's and the part's), and with none is never called: a mechanism reads `uniform_move_needs_range`, a divergence is counted untested. |
 | Frontier | Dominance by the contrasts' test, Holm across the subject's pairs (a gap of one amount on cost or latency, which declare no range, is never shown); latency ranked on the mean; p95 median-unbiased (Hyndman–Fan type 8) from 13 observations; cost band a lognormal prediction band. |
@@ -872,22 +989,24 @@ branches on what kind of eval it is. The full design is [ANALYST.md](../../../do
    a call or a reading flips, where a difference is concentrated, which options dominate, the price of a point. A
    skill the package ships guides it: principles, story forms, charts, statistics, writing, and reasoning notes on
    worked campaigns.
-3. **Write.** It submits a report document: a headline, a lede and an optional flag; the arms it recommends; its
-   confidence and caveats; decision entries; claims in reading order, each with one or two evidence blocks; what it
+3. **Write.** It submits a report document: a headline of at most 90 characters; a line on what each aspect tests; the arms and
+   measures page one compares; the arms it recommends; its confidence and caveats; at most four short entries; claims in reading order, each with one or two evidence blocks; what it
    left out and why; next steps, each with what it would settle; and method. Every number is a figure key, which code
    renders; a digit typed outside one is refused.
-4. **Check.** Code holds the draft to six mechanical invariants: numbers through keys, every block resolves and
+4. **Check.** Code holds the draft to seven mechanical invariants: numbers through keys, every block resolves and
    draws, every caveat that bears on the call is shown, the confidence form fits the caveats left open, no internal
-   id above the appendix, and the appendix and method are present. A failing draft goes back with each fault and its
+   id above the appendix, the appendix and method are present, and page one is short, compares what was compared and says what each aspect tests. A failing draft goes back with each fault and its
    remedy, and costs no review.
 5. **Review.** An editor (the same model, in a fresh context that never sees the analyst's reasoning) reads the page
    as a reader will, with facts code computed for it to weigh, and scores seven items from 0 to 2: the first screen,
    a coherent story, honest emphasis, sound elision, confounds handled, actionable next steps, and evidence that fits
    its claims. Code adds the scores. A review passes with no 0 and at least 11 of 14. From the second review, each
    finding says which earlier finding it continues, or that it is new, and the review lists the earlier ones now
-   resolved. While a finding is open the analyst revises, at most twice. A review that passes with no blocking
+   resolved; from the third, it is also sent the findings its earlier reviews resolved. While a finding is open the analyst revises, at most twice. A review that passes with no blocking
    finding open clears the report: every must-fix blocks, and so does a finding first raised in the first review as a
-   must-fix and carried at should-fix. A should-fix first raised as a should-fix, in any review, never blocks: it is
+   must-fix and carried at should-fix. One exception: a finding that names an earlier finding of the editor's own,
+   since resolved, as the one it reverses blocks nothing, at either severity, since the analyst did what the editor
+   asked. So a finished report may carry a must-fix that names what it reverses. A should-fix first raised as a should-fix, in any review, never blocks: it is
    listed open on the page, and the report is finished.
 6. **Store.** The document is stored with its snapshot, how the writing ended, the editor's findings left open, the
    cost of each role, round and turn, and each session's transcript.
@@ -908,26 +1027,37 @@ Top to bottom, simplest first:
 |---|---|---|
 | Masthead | code's | what kind of eval it is, the system under test, its counts and when it ran |
 | Moved line | code's | only where the campaign's evidence has moved since the report was written: what moved and to regenerate |
+| Declared, and not measured | code's | only where an arm the campaign declared ahead had no run when the report was written: each by name, and that the campaign holds runs on no arm it declares, where it does |
 | Draft line | code's | on a draft only: that its editor's review left findings open, and how many |
-| Headline, lede, flag | the analyst's | the finding, in a sentence; the flag only for what a reader must know first |
-| Confidence | both | the form in code's words, then each caveat: the analyst's clause for what would make it matter, or code's line that it was checked and cannot change the call |
-| Decision | the analyst's | the call and its whys, or for a tradeoff the trade, where it flips, the lean and what would settle it |
-| Options | code's | every arm, with its settings, served model and cost (with its price source, the provider that served it and the share of calls priced); the recommended arms marked |
+| Headline | the analyst's | the call and its one reason, in at most 90 characters; "Low confidence" under it where the evidence is thin, and a lede or a flag of one sentence where one is needed |
+| The strip | both | four answers under the headline: what to do; how sure, counted from the table's own verdicts; what switching costs, per the same count as the table's cost; what would change this. With no control, how sure opens by saying a rerun has to confirm any difference |
+| What it tests | the analyst's, counted by code | one line for each aspect whose eval says what it tests: the situation and what is asked of it, after the aspect's name, then how many checks a pass takes |
+| Comparison | code's | each arm the call turns on against the control, aspect by aspect: what each scored, how often luck alone would give that gap, and what it comes to. One line says how big a real gap in pass rate may not show as likely or clear on so few cases, where a control was named and the input states how far one case's change spreads; Method says the same of the stricter test. One line says how to read luck; the analyst's line under it says what became of any other arm |
+| Entries | the analyst's | at most four lines, each opened by what it says: what favours each side first, under a heading that names what they are about, then what explains the result, or for a tradeoff the trade and where it flips |
+| Before relying on this | both | at most two caveats, those that could reverse the call, each with when it would matter; the rest folded under their count, most important first. Code ranks them; one it checked and proved harmless says so |
 | Claims | the analyst's words, code's blocks | the story in order, each with the evidence that shows it and the caveats that touch it |
 | Explore, next steps | the analyst's | what a reader could change and what it would do; each next step and what it would settle |
-| Appendix | code's | the arms key, every table the snapshot holds, what was left out and why, method, the editor's open findings, and the made line: the models, the served models, the cost, the skill's version and the date |
+| Appendix | code's | closed folds, each saying what is inside: the arms (settings in words, cost, who served them), every table the snapshot holds, what was left out and why, method, the editor's open findings, and the made line: the models, the served models, the cost, the skill's version and the date |
 
 **Confidence** says how sure the call is, read from the method and the variance of the evidence, never the result
-alone ([confidence](concepts.md#confidence)). `high` means nothing is open; `high, if the caveats below aren't material`
-lists each open caveat with its condition; `low` is always allowed. A lead's risk of reading the wrong way is stated
+alone ([confidence](concepts.md#confidence)). `high` means nothing is open;
+`high_if_immaterial` lists each open caveat with its condition; `low` is always allowed, and is said under the headline. A lead's risk of reading the wrong way is stated
 beside the lead, and does not lower the form by itself.
 
 **Cost is stated with where it came from.** The options table gives each arm's cost per run, or per 1,000 runs where any arm's is
-too small for cents, by one rule down the column (each cost to two significant figures; a third where the month beside it
-needs one), with the price source, the provider that served it and the share of
+too small for cents, to the cent under $100 and in whole dollars from it, with the
+price source, the provider that served it and the share of
 calls priced. A partly unpriced arm says how many calls were priced, and never shows a smaller total. Prices are the
 host's ([who sets the prices](cost-and-budgets.md#who-sets-the-prices)). Monthly figures appear only where the
-campaign declares a volume.
+campaign states a volume (`volume_per_month`, on `campaign_create` or `campaign_update`: an estimate is enough). It is a
+price scale and no criterion, so stating or changing it after results exist is never listed as set late; a report
+already written keeps the volume it was written with until it is regenerated. A figure a month is this eval's cost
+times that volume, so it is an estimate, and the strip says `About` and
+what it multiplies, as Method does once. The volume is the whole campaign's, so where several aspects hold a cost a
+month's cost is a range from the least to the most over them, never a sum, and a price per point is stated per 1,000
+only. What two arms' costs are apart, per 1,000 and as a multiple (`cost.gap.`), is that range too (`2.6 to 3.9 times`).
+A price sets one aspect's cost beside its gain, so it cannot be: it names the aspect it reads
+(`+$16.00 (on arrival alone)`).
 
 **A report over evidence that has since moved says so.** A report reads the evidence frozen when it was written. Once
 the campaign holds other runs, or a run the report read unfinished has finished, the page the campaign is served opens

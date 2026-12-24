@@ -580,7 +580,7 @@ async def test_a_judge_is_a_grader_its_answers_written_to_read_blind_and_read_ba
     (calibration,) = again.calibrations
     # Each label pairs once with the judge's score of the byte-identical answer in the replayed run.
     assert (calibration.dimension, calibration.labels) == ("answer.billing", 4)
-    assert calibration.kappa == pytest.approx(1.0)
+    assert (calibration.agreed, calibration.raters) == (4, ("owner",))
     read, _ = _blind(again)
     assert read is not None and read.report is not None
     assert [(s.rater, s.made_by, s.sample, s.answered) for s in read.report.samples] == [
@@ -590,7 +590,7 @@ async def test_a_judge_is_a_grader_its_answers_written_to_read_blind_and_read_ba
     assert lines[0] == "judge: 4 of 4 cases read blind by owner, in the drawn order (a random sample)"
     # Counts and exact rates (#1208): no kappa, tier word or count of results still needed.
     assert lines[1] == (
-        "  answer billing (judged)  4 results from 4 cases: the judge caught 2 of the 2 the reader failed "
+        "  answer billing (judged)  agreed on 4 of 4 results from 4 cases; the judge caught 2 of the 2 the reader failed "
         "(exact 95% interval 16 to 100%); the judge failed 0 of the 2 the reader passed (exact 95% interval 0 to 84%)"
     )
     assert len(lines) == 2
@@ -632,7 +632,7 @@ async def test_an_older_to_label_sheet_still_reads_and_counts_as_not_drawn_at_ra
     again = await ev.run(store=":memory:")
 
     (calibration,) = again.calibrations
-    assert (calibration.labels, calibration.kappa) == (4, cast(Any, pytest.approx(1.0)))
+    assert (calibration.labels, calibration.agreed) == (4, 4)
     read, loose = _blind(again)
     assert len(loose) == 4 and read.report is not None and read.report.samples == []
     (reading,) = read.report.agreement
@@ -772,11 +772,11 @@ async def test_a_model_answers_the_blind_read_and_is_read_as_a_model_never_as_a_
     # It chose output A every time, whatever was in it: the slots are balanced, so that reads as no preference, said.
     assert (
         "preference of a model (scripted/reviewer), not a person: wordy over terse on 4 of 8, output A chosen on 8 "
-        "of 8, sign test p 1.00: cannot tell apart"
+        "of 8, sign test p 1.00: undecided"
     ) in lines
     # Its calls are spend: on the ledger under their own purpose, and on the print with what they cost.
     assert (
-        "reviewer: a model (scripted/reviewer) read the blind read for $0.00080 over 8 call(s); the cost of checking "
+        "reviewer: a model (scripted/reviewer) read the blind read for under $0.01 over 8 call(s); the cost of checking "
         "the judge, in no candidate's cost"
     ) in str(result).splitlines()
     ledger = off_loop(scope_out_of_run_spend, result.host, result.scope_id, purpose="reviewer")

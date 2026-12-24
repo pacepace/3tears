@@ -6,7 +6,9 @@ file it is (one JSON object per line), and every refusal is held to naming what 
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import inspect
 import json
 import re
 from dataclasses import dataclass, replace
@@ -17,6 +19,7 @@ from typing import Any, Self
 import pytest
 from pydantic import BaseModel, ConfigDict
 
+import threetears.evals
 from threetears.evals.kernel import CallUsage, OutOfRunBudget, PlannedCall
 from threetears.evals.kernel.eval_scope import eval_running
 from threetears.evals.kernel.host import ReplayMiss
@@ -168,6 +171,90 @@ async def test_a_recording_holds_one_model_at_one_temperature(tmp_path: Path, se
         recording.write(json.dumps(_good_line(key="f" * 64, result={**_good_line()["result"], "model": "m"})) + "\n")
     with pytest.raises(RecordingRefused, match="line 2 is not a recorded call: it holds a call of model 'm'"):
         RecordedCompletions.replay(path, settings=BUDGETED)
+
+
+@pytest.mark.parametrize(
+    ("told", "named"),
+    [(0.2, "this client asks for temperature 0.2"), (None, "this client names no temperature")],
+    ids=["another-temperature", "names-none"],
+)
+@pytest.mark.parametrize("build", ["record", "record_missing"])
+async def test_a_recorder_told_its_client_s_temperature_refuses_another_before_it_sends(
+    tmp_path: Path, build: str, told: float | None, named: str
+) -> None:
+    """Appending to a file sent at 0.7, plain recording and recording what is missing alike. Flips if a client the
+    recorder was told asks for 0.2, or names none, is sent, billed and only then refused, or leaves a line."""
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held prompt.", _Reply(content="a", temperature=0.7)))
+    held = path.read_bytes()
+    inner = _FakeInner(_Reply(content="b", temperature=told))
+    builder = getattr(RecordedCompletions, build)
+    client = builder(inner, path, settings=BUDGETED, temperature=told)
+
+    with pytest.raises(RecordingRefused, match=named) as refused:
+        await client.generate(system=SYSTEM, user="A prompt the file lacks.")
+
+    assert inner.asked == [] and refused.value.paid is None
+    assert path.read_bytes() == held
+    # the temperature is the one of the calls this client holds, so the refusal says what to do if the file moved
+    assert refused.value.remedy == (
+        "build the client at temperature 0.7, or record it into a file of its own; if the file was removed or "
+        "replaced since this client was built, build the client again"
+    )
+
+
+async def test_a_temperature_given_as_text_is_read_as_its_number_or_refused_never_as_unstated(tmp_path: Path) -> None:
+    """Only the word "unstated" says nothing: a number typed as text is held to the file as that number, and a
+    misspelling is refused when the client is built, where reading either as untold would serve another
+    temperature's answers without a word."""
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held prompt.", _Reply(content="a", temperature=0.7)))
+
+    typed: Any = "0.2"  # Any: a caller's mistake the signature does not admit
+    client = RecordedCompletions.replay(path, settings=BUDGETED, temperature=typed)
+    with pytest.raises(RecordingRefused, match="a recording holds one model at one temperature"):
+        await client.generate(system=SYSTEM, user="Held prompt.")
+
+    misspelt: Any = "unstatd"
+    with pytest.raises(ValueError, match="unstatd"):
+        RecordedCompletions.replay(path, settings=BUDGETED, temperature=misspelt)
+
+    held = path.read_bytes()
+    with pytest.raises(ValueError, match="unstatd"):
+        RecordedCompletions.record(_FakeInner(), path, settings=BUDGETED, replace=True, temperature=misspelt)
+    assert path.read_bytes() == held, "a misspelt temperature is refused before the paid recording is removed"
+
+
+async def test_a_recorder_told_nothing_sends_and_the_refusal_carries_what_was_paid(tmp_path: Path) -> None:
+    """A host's client the recorder is told nothing of is held to the file by what its answer reports, as it always
+    was. Flips if the paid completion stops riding on the refusal, where whoever reports the client's spend reads it."""
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held prompt.", _Reply(content="a", temperature=0.7)))
+    paid = _Reply(content="b", temperature=0.2)
+    inner = _FakeInner(paid)
+    client = RecordedCompletions.record(inner, path, settings=BUDGETED)
+
+    with pytest.raises(RecordingRefused, match="a recording holds one model at one temperature") as refused:
+        await client.generate(system=SYSTEM, user="A prompt the file lacks.")
+
+    assert len(inner.asked) == 1 and refused.value.paid is paid
+    assert len(_lines(path)) == 1
+
+
+async def test_a_client_s_own_temperature_attribute_is_not_read(tmp_path: Path) -> None:
+    """A client may hold one temperature and send another (a provider that requires 1 beside thinking). Flips if the
+    recorder takes an attribute named ``temperature`` for what the client sends and refuses it its own recording."""
+
+    # parity-exempt: _FakeInner with the one attribute this test is about, which no protocol declares
+    class _FakeHolding(_FakeInner):
+        temperature = 0.0
+
+    path = tmp_path / "rec.jsonl"
+    inner = _FakeHolding(_Reply(content="a", temperature=1.0), _Reply(content="b", temperature=1.0))
+    client = RecordedCompletions.record(inner, path, settings=BUDGETED)
+    await client.generate(system=SYSTEM, user="First.")
+    await client.generate(system=SYSTEM, user="Second.")
+    assert [line["result"]["temperature"] for line in _lines(path)] == [1.0, 1.0]
 
 
 async def test_concurrent_identical_calls_are_numbered_without_a_gap(tmp_path: Path) -> None:
@@ -1241,3 +1328,225 @@ def test_a_recorder_of_a_plain_client_names_no_model_and_prices_nothing(tmp_path
         _ = recorder.model_name
     with pytest.raises(AttributeError, match="price_ceiling: the recorded client _FakeInner prices no call"):
         recorder.price_ceiling(system=SYSTEM, user="u")
+
+
+# --- recording only what is missing --------------------------------------------------------------------------------
+
+
+# parity-with: threetears.evals.schema.CompletionClient
+class _FakeAnswering(_FakeInner):
+    """A client that answers every call with its number, so a test need not say in advance how many are sent."""
+
+    async def generate(
+        self, *, system: str, user: str, response_format: dict[str, Any] | None = None
+    ) -> CompletionResult:
+        self.asked.append((system, user, response_format))
+        return _Reply(content=f"sent {len(self.asked)}")
+
+
+async def test_record_missing_replays_every_held_call_and_sends_and_appends_only_the_misses(tmp_path: Path) -> None:
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held.", _Reply(content="a")), ("Twice.", _Reply(content="b")))
+    held = path.read_bytes()
+    asked = ("Held.", "New.", "Twice.", "Twice.")
+    inner = _FakeInner(_Reply(content="c"), _Reply(content="d"))
+
+    async with RecordedCompletions.record_missing(inner, path, settings=BUDGETED) as client:
+        assert client.mode == "missing"
+        got = [(await client.generate(system=SYSTEM, user=user)).content for user in asked]
+
+    assert got == ["a", "c", "b", "d"]
+    assert [user for _, user, _ in inner.asked] == ["New.", "Twice."], "only what the recording lacked was sent"
+    assert inner.aclose_calls == 1
+    assert path.read_bytes().startswith(held), "no held line is rewritten"
+    assert [(line["user_head"], line["index"]) for line in _lines(path)[2:]] == [("New.", 0), ("Twice.", 1)]
+    replay = RecordedCompletions.replay(path, settings=BUDGETED)
+    assert [(await replay.generate(system=SYSTEM, user=user)).content for user in asked] == got
+
+    filled = path.read_bytes()
+    again = RecordedCompletions.record_missing(_FakeInner(), path, settings=BUDGETED)  # it has no reply to give
+    assert [(await again.generate(system=SYSTEM, user=user)).content for user in asked] == got
+    assert path.read_bytes() == filled
+
+
+async def test_record_missing_on_a_recording_that_is_not_there_records_every_call(tmp_path: Path) -> None:
+    path = tmp_path / "recordings" / "new.jsonl"
+    client = RecordedCompletions.record_missing(_FakeAnswering(), path, settings=BUDGETED)
+    for _ in range(2):
+        await client.generate(system=SYSTEM, user="Hello.")
+    assert [line["index"] for line in _lines(path)] == [0, 1]
+
+
+async def test_record_missing_sends_what_is_recorded_only_under_other_request_settings(tmp_path: Path) -> None:
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Think.", _Reply(content="budgeted")))
+    client = RecordedCompletions.record_missing(_FakeAnswering(), path, settings=BY_EFFORT)
+    assert (await client.generate(system=SYSTEM, user="Think.")).content == "sent 1"
+    for settings, content in ((BUDGETED, "budgeted"), (BY_EFFORT, "sent 1")):
+        replay = RecordedCompletions.replay(path, settings=settings)
+        assert (await replay.generate(system=SYSTEM, user="Think.")).content == content
+
+
+async def test_record_missing_refuses_a_client_of_another_model_before_anything_is_sent(tmp_path: Path) -> None:
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held.", _Reply(content="a", model="acme/small")))
+    inner = _FakeBoundInner()
+    with pytest.raises(RecordingRefused, match="holds calls of model 'acme/small', and this client is 'acme/large'"):
+        RecordedCompletions.record_missing(inner, path, settings=BUDGETED)
+    assert inner.asked == []
+
+
+async def test_record_missing_prices_a_call_as_its_inner_client_does(tmp_path: Path) -> None:
+    """A call may be sent, so a cost cap admits each at what sending it could cost."""
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held.", _Reply(content="a")))
+    client = RecordedCompletions.record_missing(_FakeBoundInner(), path, settings=BUDGETED)
+    assert (client.price_ceiling(system=SYSTEM, user="Held."), client.model_name) == (0.25, "acme/large")
+
+
+async def _ask_arms(
+    client: RecordedCompletions, asked: list[tuple[str, int]], *, own_prompt: bool, check: bool = False
+) -> dict[tuple[str, int, str], str]:
+    """Each cell's answers, by arm, repeat and prompt: its own prompt (when ``own_prompt``), the judge's every arm
+    shares, and, with ``check``, one more of its own that the recording never held."""
+    got = {}
+    for arm, repeat in asked:
+        prompts = [f"Answer as {arm}."] if own_prompt else []
+        prompts += ["Grade it."] + ([f"Check {arm}."] if check else [])
+        with bind_cell_identity(_arm(arm, repeat)):
+            for user in prompts:
+                got[(arm, repeat, user)] = (await client.generate(system=SYSTEM, user=user)).content
+    return got
+
+
+@pytest.mark.parametrize("own_prompt", [True, False], ids=["own-prompts", "identical-answers"])
+@pytest.mark.parametrize("arms", [["a", "c"], ["c", "a"]], ids=["recorded-first", "added-first"])
+async def test_record_missing_for_an_added_arm_leaves_a_recording_every_cell_replays(
+    tmp_path: Path, arms: list[str], own_prompt: bool
+) -> None:
+    """An added arm that sends the judge a recorded arm's prompt cannot be told from that arm renamed until the
+    recorded one asks too. Whichever asks first, every cell is served on the replay what it got while recording."""
+    path = tmp_path / "rec.jsonl"
+    await _record_arms(path, ["a"], own_prompt=own_prompt)
+    held = path.read_bytes()
+    asked = [(arm, repeat) for arm in arms for repeat in (0, 1)]
+    client = RecordedCompletions.record_missing(_FakeAnswering(), path, settings=BUDGETED)
+
+    got = await _ask_arms(client, asked, own_prompt=own_prompt)
+
+    assert path.read_bytes().startswith(held)
+    assert all(got[("a", repeat, "Grade it.")] == f"a{repeat} grade" for repeat in (0, 1)), "held calls are replayed"
+    for order in (asked, list(reversed(asked))):
+        replay = RecordedCompletions.replay(path, settings=BUDGETED)
+        assert await _ask_arms(replay, order, own_prompt=own_prompt) == got
+
+
+async def test_record_missing_for_a_renamed_arm_with_nothing_missing_leaves_the_file_as_it_was(tmp_path: Path) -> None:
+    path = tmp_path / "rec.jsonl"
+    await _record_arms(path, ["a"], own_prompt=False)
+    held = path.read_bytes()
+    client = RecordedCompletions.record_missing(_FakeInner(), path, settings=BUDGETED)
+    await _ask_arms(client, [("renamed", 0), ("renamed", 1)], own_prompt=False)
+    assert path.read_bytes() == held
+
+
+@pytest.mark.parametrize("new_first", [False, True], ids=["held-first", "new-first"])
+async def test_record_missing_for_a_renamed_arm_keeps_its_held_calls_reachable(tmp_path: Path, new_first: bool) -> None:
+    """A renamed arm is served the calls recorded for its old name. Once one of its own is appended, the recording
+    names it, so the ones it was served are kept under its name too: nothing is sent twice."""
+    path = tmp_path / "rec.jsonl"
+    await _record_arms(path, ["a"], own_prompt=False)
+    held = path.read_bytes()
+    inner = _FakeAnswering()
+    client = RecordedCompletions.record_missing(inner, path, settings=BUDGETED)
+    prompts = ["New check.", "Grade it."] if new_first else ["Grade it.", "New check."]
+    got = {}
+    for repeat in (0, 1):
+        with bind_cell_identity(_arm("renamed", repeat)):
+            for user in prompts:
+                got[(repeat, user)] = (await client.generate(system=SYSTEM, user=user)).content
+
+    assert [user for _, user, _ in inner.asked] == ["New check.", "New check."]
+    assert [got[(repeat, "Grade it.")] for repeat in (0, 1)] == ["a0 grade", "a1 grade"]
+    assert path.read_bytes().startswith(held)
+    replay = RecordedCompletions.replay(path, settings=BUDGETED)
+    for repeat in (1, 0):
+        with bind_cell_identity(_arm("renamed", repeat)):
+            for user in reversed(prompts):
+                assert (await replay.generate(system=SYSTEM, user=user)).content == got[(repeat, user)]
+
+
+@pytest.mark.parametrize("rerecord", [None, f"{RECORD_ENV}=1 python llm_judge.py"])
+async def test_a_miss_names_the_mode_that_records_only_what_is_missing(tmp_path: Path, rerecord: str | None) -> None:
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("My order never came.", _Reply(content="Refund it.")))
+    client = RecordedCompletions.replay(path, settings=BUDGETED, rerecord=rerecord)
+    with pytest.raises(RecordingRefused) as refused:
+        await client.generate(system=SYSTEM, user="Another question.")
+    message = str(refused.value)
+    assert "record_missing" in message and f"{RECORD_ENV}=missing" in message
+    assert "3tears-evals makes itself" not in message, "a call the host's code asks is not called the package's"
+    with pytest.raises(RecordingRefused) as past:
+        for _ in range(2):
+            await client.generate(system=SYSTEM, user="My order never came.")
+    assert "record_missing" in str(past.value)
+    with pytest.raises(RecordingRefused) as uncovered:
+        RecordedCompletions.check_covers(
+            path, [RecordedPrompt(SYSTEM, "Another question.")], settings=BUDGETED, rerecord=rerecord
+        )
+    assert "record_missing" in str(uncovered.value)
+
+
+def _package_schema_names() -> list[str]:
+    """Every strict schema name the package's own calls send, read off its source."""
+    names = set()
+    for source in Path(inspect.getfile(threetears.evals)).parent.rglob("*.py"):
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            if (
+                isinstance(node, ast.Call)
+                and getattr(node.func, "id", None) in {"strict_response_format", "_response_format"}
+                and isinstance(first := node.args[0], ast.Constant)
+                and isinstance(first.value, str)
+            ):
+                names.add(first.value)
+    assert {"judge_reply", "claim_truth", "simulated_user_reply"} <= names, "the scan found the package's calls"
+    return sorted(names)
+
+
+@pytest.mark.parametrize("name", _package_schema_names())
+async def test_a_missed_call_of_the_package_s_own_is_named_as_one(tmp_path: Path, name: str) -> None:
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held.", _Reply(content="ok")))
+    replay = RecordedCompletions.replay(path, settings=BUDGETED)
+    directive = {"type": "json_schema", "json_schema": {"name": name, "schema": {"type": "object"}}}
+    with pytest.raises(RecordingRefused) as refused:
+        await replay.generate(system=SYSTEM, user="Never asked.", response_format=directive)
+    message = str(refused.value)
+    assert "a call 3tears-evals makes itself" in message and "not one your code writes" in message
+    assert "the code now asks something" not in message and f"{RECORD_ENV}=missing" in message
+
+
+async def test_a_missed_judge_call_names_the_judge_and_the_dimension_it_grades(tmp_path: Path) -> None:
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held.", _Reply(content="ok")))
+    replay = RecordedCompletions.replay(path, settings=BUDGETED)
+    with pytest.raises(RecordingRefused) as refused:
+        await run_judge_llm(replay, SYSTEM, "An example.", [{"name": "answer.helpful"}], "Judge", "case-1")
+    message = str(refused.value)
+    assert "a judge grading 'answer.helpful'" in message
+    assert "as the grading of a Judge's examples is" in message, "it was asked outside every cell"
+
+
+async def test_a_package_call_asked_more_often_than_recorded_is_not_blamed_on_the_code(tmp_path: Path) -> None:
+    """A judge asks again when a reply does not parse, so one recorded call can be asked for twice."""
+    path = tmp_path / "rec.jsonl"
+    inner = _FakeInner(_Reply(content='{"reasoning": "r", "criteria_scores": {"preferred": "4"}}'))
+    async with RecordedCompletions.record(inner, path, settings=BUDGETED) as client:
+        await run_judge_llm(client, SYSTEM, "A report.", [{"name": "preferred"}], "Judge", "case-1")
+    replay = RecordedCompletions.replay(path, settings=BUDGETED)
+    with pytest.raises(RecordingRefused) as refused:
+        for _ in range(2):
+            await run_judge_llm(replay, SYSTEM, "A report.", [{"name": "preferred"}], "Judge", "case-1")
+    message = str(refused.value)
+    assert "a judge grading 'preferred'" in message and "when its reply does not parse" in message
+    assert "the code asks it more often" not in message

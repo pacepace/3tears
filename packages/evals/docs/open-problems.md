@@ -82,13 +82,91 @@ union of the clipped t interval and a log-scale interval
   hold their level there span orders of magnitude. A readings cell, an evidence row and a bar proposal say so, and
   that five cases above zero give one.
 
-**Three intervals beside it are still t intervals, and none is checked on skewed values.** A count's (tokens, turns,
-calls, findings), clipped at zero: counts are skewed too, and one that is zero on most cases has too few cases above
-zero for the log-scale reading, so it was left as it was. A difference between two arms on a spend or a time: it is
-paired, so most of the skew cancels within a case. And the launch estimate's fallback band for a history holding a
-zero cost, which says on the band that it assumes symmetric costs.
+**Two intervals beside it are still t intervals, and neither is checked on skewed values.** A difference between
+two arms on a spend or a time, and the launch estimate's fallback band for a history holding a zero cost, which says
+on the band that it assumes symmetric costs.
+
+### "Costs less" cannot rule out a rare, very dear reply (accepted limit)
+
+A cost floor reads `held` (the candidate costs less) on the paired t interval over the cases' costs. Pairing cancels
+the skew two arms share. It cancels nothing where the tail is one arm's own: a candidate 10% cheaper on every reply
+but one in a hundred, which costs eleven times the rest, has the control's mean cost, and over 20 cases of 6 tries the
+floor read held 20% of the time where the interval states 2.5%. All of the excess is in the samples that hold no dear
+reply (31% of them, of which 64% read held; with one in the sample, 1%). Nothing in such a sample says a dear reply
+exists, so no interval on it can know. A bounded test over a declared cap on a reply's cost would hold its level, and
+at a cap twenty times the mean reply it read nothing held at 20 cases, a candidate three times cheaper on every case
+included. So the claim stands and a page says once what it rests on: `v2 costs less per reply, from 20 cases; a rare,
+very dear reply could be missed`. A floor read broken says nothing of the kind: a rare dear reply of the candidate's
+would only strengthen it. Open: a declared cap as an opt-in for hosts that run with one, and each arm's dearest reply
+printed beside the claim.
+
+### An interval on a score holds its level on the spread it sees (accepted limit)
+
+A mean on a declared range that is no yes/no rate (a 1-to-5 score, a share of a reply) takes Wilson's interval on its
+place in the range, at the sample size its own standard error implies, united with the t interval
+([measuring soundly](measuring-soundly.md#variance-k-and-how-many-cases)). Four limits come with it.
+
+- **It does not cover a kind of case the sample lacks.** A two-humped score with a fifth of its cases low, each run
+  six times, was covered 89% at 10 cases and 94% at 20: a tenth of 10-case samples hold no low case
+  (`tests/test_simulated_ranged_mean.py` pins it). It holds there from 50 cases.
+- **Near an end it runs wide on few cases.** The size is capped at the observations near an end of the range, so
+  five cases near the ceiling read several times the t interval's width, and 20 cases of one try up to 2.5 times.
+  The t interval's narrowness there was the error (it covered 34% to 93%), but a score of fours among fives is
+  covered 97% to 100% where 95% is stated.
+  The cap loosens toward the middle of the range and is gone only there, so tight values part of the way up read wide
+  too: field accuracies close together around 78% read 68 to 85%, where the t interval read 75.5 to 80.5%. It errs
+  toward saying less than the cases show.
+- **Cases that all scored alike read as a rate over the cases.** Twenty cases at 5 of 5 read `[4.3, 5]`: at most
+  that share of cases could differ, and one that did is taken to fall anywhere in the range. Twenty cases all at 4
+  read `[3.1, 4.6]` by the same rule, wider than nineteen at 4 and one at 5.
+- **The difference between two arms is still the paired t interval.** Arms alike near the ceiling are called apart
+  at most 5.7% of the time, and a true gain is overstated (the truth below the lower end) at most 1.3% of the time.
+  Its far end is short: the true gain lay past the upper end often enough that it covered 87% to 94%. No verdict
+  reads that end on a t interval (a claim that a change is small reads the bounded test), so it is left.
+
+### An interval on a mean count holds its level on count-like spreads only (accepted limit)
+
+[#1183](https://github.com/pacepace/3tears/issues/1183). A count (tokens, turns, calls, findings) keeps the t
+interval's lower end and takes a further upper one: the score bound for a variance that grows in proportion to the
+mean, on the sample's own spread ([measuring soundly](measuring-soundly.md#variance-k-and-how-many-cases)). Five
+limits come with it.
+
+- **It is held on Poisson-like and moderately dispersed counts.** From 5 to 50 cases it covered at least 95%, less
+  the simulation's error, on Poisson counts at mean 0.1 to 10, negative-binomial counts of size 2, counts zero in
+  seven cases of ten, turns that are never zero, and cases repeated three times
+  (`tests/test_simulated_count_mean.py`).
+- **Counts whose variance is far above their mean are covered 88% to 96%.** Negative binomial at size 1 or 0.5, and
+  token counts as skewed as a spend (lognormal at log-SD 1.0), where the t interval covered 82% to 94%. A token
+  count is what a spend is priced from and is as skewed; reading it as a spend is read (the union with the
+  log-scale interval) would hold its level and state no interval under five cases. Not done: it is one line in
+  `bundle/measures.py`, and it removes intervals a page states today.
+- **Rare large cases are not covered,** as for a spend: where one case in ten holds thirty times the events of the
+  rest it covered about 55%, 65% and 88% at 5, 10 and 20 cases.
+- **Every case at zero states no interval.** A run of zeros bounds how often a case is above zero, never how far. A
+  Poisson upper end (about 3.7 events over the cases) would be right for a measure that counts whole events one at a
+  time, and a measure does not declare that it is one. A bar on such a count is then not decided; a host that needs
+  "no more than one case in ten has any" can read the share of cases above zero, a rate, which keeps its interval.
+- **Equal counts above zero state an interval of no width,** as any equal values do: three cases of three turns each
+  read `[3, 3]`.
+
+The difference between two arms on a count is the paired t interval. With no true difference it excludes zero at
+most 5% of the time on every shape above, the dispersed ones included, and it states no interval where every case
+moved by one amount. With a true difference on a heavily dispersed count (a shared level of size 0.5, the arms
+differing by a ratio) it covers 88% to 93%.
 
 ## Reporting
+
+### A count of looks misses two kinds of look (accepted limit)
+
+A look is a decision to collect more evidence after a comparison could be read. Two are not counted:
+
+- **A batch read part-way.** Runs launched together are one look. Someone who reads them before all have finished, and
+  stops the rest because of what they saw, has looked twice, and nothing stored says so.
+- **A size chosen from the control's results.** Launching the candidate on a number of cases picked after reading the
+  control alone is counted as one look. In simulation that called two identical versions apart 7.7% of the time, where
+  5% was stated.
+
+Decide the number of cases before the first run, or declare the looks (`planned_looks`), and neither arises.
 
 ### Latency read under concurrency is withheld rather than reported with a flag
 

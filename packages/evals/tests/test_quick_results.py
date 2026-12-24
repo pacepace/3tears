@@ -484,12 +484,12 @@ async def test_total_spend_splits_by_role_when_more_than_one_role_spent() -> Non
     assert candidate is not None and judge is not None
     (line,) = [line.strip() for line in judged.render().splitlines() if "total spend" in line]
     # Three candidate calls at $0.001; six judge calls (three answers, two dimensions) at $0.0002, read off the rows.
-    assert line == "total spend: $0.0042, the results' cost (candidate $0.0030, judge $0.0012)"
+    assert line == "total spend: under $0.01, the results' cost (candidate under $0.01, judge under $0.01)"
     assert candidate.cost_usd == pytest.approx(0.003) and judge.cost_usd == pytest.approx(0.0012)
 
     alone = await Eval(CASES, priced_hasty, [QUEUE], k=1).run(store=":memory:", scope=SCOPE)
     (line,) = [line.strip() for line in alone.render().splitlines() if "total spend" in line]
-    assert line == "total spend: $0.0030, the results' cost", "one role's total is not split"
+    assert line == "total spend: under $0.01, the results' cost", "one role's total is not split"
 
 
 # parity-with: threetears.evals.schema.CompletionClient
@@ -506,7 +506,7 @@ async def test_an_unpriced_role_leaves_the_total_unsplit_and_never_sums_it_as_ze
         store=":memory:", scope=SCOPE
     )
     (line,) = [line.strip() for line in result.render().splitlines() if "total spend" in line]
-    assert line == "total spend: unknown in full: $0.0030 over the priced calls, plus 6 call(s) unpriced"
+    assert line == "total spend: unknown in full: under $0.01 over the priced calls, plus 6 call(s) unpriced"
 
 
 #: Enough cases for a contrast to be tested, each priced by its length so the spend varies case to case.
@@ -602,7 +602,7 @@ async def test_a_comparison_graded_by_a_guardrail_alone_never_leads_on_cost() ->
     (guarded,) = result.guardrails("cheap")
     # No reading leads, so no figures follow a decision: what the evidence leaves undecided, then the cost.
     assert _proof_line(result) == (
-        f"{result.name}: Exploratory: the evidence cannot tell cheap and dear apart on every reading but cost; "
+        f"{result.name}: Exploratory: the evidence leaves cheap and dear undecided on every reading but cost; "
         f"{_worded([cost])}. cheap may do worse than dear on the {guarded['guardrail']} guardrail."
     )
 
@@ -722,14 +722,14 @@ def _missing(misses: int) -> Any:
 
 @pytest.mark.parametrize(
     ("misses", "reading", "words"),
-    [(0, "better", "shown better"), (30, "worse", "shown worse"), (15, "unclear", "cannot tell apart")],
+    [(0, "better", "shown better"), (30, "worse", "shown worse"), (15, "unclear", "No call")],
     ids=["shown-better", "shown-worse", "undecided"],
 )
 async def test_a_question_with_no_margin_reads_the_pass_rate_against_zero_and_files_no_margin(
     misses: int, reading: str, words: str
 ) -> None:
     """A question alone is a superiority question: v2's pass rate against v1's (who misses half) is shown better,
-    shown worse or undecided (the evidence cannot tell them apart), against zero, and no margin is filed anywhere: not on the aspect, not on the result,
+    shown worse or undecided (the evidence leaves them undecided), against zero, and no margin is filed anywhere: not on the aspect, not on the result,
     and the page never reads "no worse than the margin"."""
     result = await Eval(
         _LABELLED, {"v1": _missing(15), "v2": _missing(misses)}, ["label"], k=1, question=_BETTER, name="v1 vs v2"

@@ -190,6 +190,19 @@ class TierCriterion(EvalDocumentModel):
             "below `threshold`."
         ),
     )
+    agreed: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description="Of the `n` pairs, those both sides gave the same score: what a page says of the agreement. None "
+        "(left out) where nothing was measured.",
+    )
+    one_verdict: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether, for every rater read, one side gave every pair one score: `agreement` is then 0 or "
+        "undefined whatever they agreed on, so only `agreed` says anything. Left out while False.",
+    )
     threshold: float = Field(description="The agreement the criterion asks for.")
     min_results: int = Field(ge=1, description="The fewest distinct results it is decided over.")
 
@@ -446,6 +459,8 @@ def _criterion(
     *,
     threshold: float,
     min_results: int,
+    agreed: int | None,
+    one_verdict: bool,
 ) -> TierCriterion:
     """A criterion held to ``threshold`` over ``min_results``, its state derived from the numbers."""
     return TierCriterion(
@@ -455,32 +470,62 @@ def _criterion(
         agreement=agreement,
         lower=None if interval is None else interval[0],
         upper=None if interval is None else interval[1],
+        agreed=agreed,
+        one_verdict=one_verdict,
         threshold=threshold,
         min_results=min_results,
     )
 
 
 def calibration_criterion(
-    n: int, results: int, agreement: float | None, interval: tuple[float, float] | None = None
+    n: int,
+    results: int,
+    agreement: float | None,
+    interval: tuple[float, float] | None = None,
+    *,
+    agreed: int | None = None,
+    one_verdict: bool = False,
 ) -> TierCriterion:
     """The calibration criterion over ``n`` judge–human pairs covering ``results`` results, at ``agreement``.
 
     ``interval`` is the agreement's confidence bounds; without them the criterion cannot be decided (``insufficient``).
+    ``agreed`` and ``one_verdict`` are what a page says of it (:class:`TierCriterion`), and decide nothing.
     """
     return _criterion(
-        n, results, agreement, interval, threshold=CALIBRATION_MIN_AGREEMENT, min_results=CALIBRATION_MIN_RESULTS
+        n,
+        results,
+        agreement,
+        interval,
+        threshold=CALIBRATION_MIN_AGREEMENT,
+        min_results=CALIBRATION_MIN_RESULTS,
+        agreed=agreed,
+        one_verdict=one_verdict,
     )
 
 
 def separation_criterion(
-    n: int, results: int, agreement: float | None, interval: tuple[float, float] | None = None
+    n: int,
+    results: int,
+    agreement: float | None,
+    interval: tuple[float, float] | None = None,
+    *,
+    agreed: int | None = None,
+    one_verdict: bool = False,
 ) -> TierCriterion:
     """The separation criterion over ``n`` first-score/repeat pairs covering ``results`` results, at ``agreement``.
 
     ``interval`` is the agreement's confidence bounds; without them the criterion cannot be decided (``insufficient``).
+    ``agreed`` and ``one_verdict`` are what a page says of it (:class:`TierCriterion`), and decide nothing.
     """
     return _criterion(
-        n, results, agreement, interval, threshold=SEPARATION_MIN_AGREEMENT, min_results=SEPARATION_MIN_RESULTS
+        n,
+        results,
+        agreement,
+        interval,
+        threshold=SEPARATION_MIN_AGREEMENT,
+        min_results=SEPARATION_MIN_RESULTS,
+        agreed=agreed,
+        one_verdict=one_verdict,
     )
 
 

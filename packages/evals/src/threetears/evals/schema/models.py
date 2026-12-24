@@ -1418,12 +1418,48 @@ def _rating_id(prefix: str, *rated: str | int) -> str:
     an agent's of the same thing; they are different facts — only the person's calibrates the
     judge — and an id without the kind would let either silently overwrite the other.
 
+    A model's rating given on a blind read is one more fact again (:func:`rating_holder`): the read, and the model that
+    served the answer, are part of it, since an alias a later read asks may be served by another model.
+
     :param prefix: The kind of rating (``rating``, ``unit-rating``), so an id can never collide with the result's own,
         its trace sibling's or another kind of rating's in a shared partition.
-    :param rated: The fields that identify the rating, in order (``_RatingDocument.identified_by``).
+    :param rated: The fields that identify the rating, in order (``_RatingDocument.identified_by``), then the read and
+        served model of a model's rating given on a blind read.
     :return: The id.
     """
     return f"{prefix}:{canonical_digest(list(rated))}"
+
+
+#: What a rating's ``source`` starts with where it was given on a blind read; the read's id follows.
+BLIND_READ_SOURCE: Final[str] = "blind_read:"
+
+
+def _given_on(rater_kind: str | None, source: str | None, served_model: str | None) -> tuple[str, ...]:
+    """What tells a model's rating given on one blind read from its rating on another: the read and the served model.
+    Empty for every other rating, so its id is what it was before a rating could name either."""
+    if rater_kind != "agent":
+        return ()
+    named = (("source", source), ("served_model", served_model))
+    return tuple(f"{name}:{value}" for name, value in named if value is not None)
+
+
+def rating_holder(
+    rubric_dim: str, rater: str, rater_kind: str, *, source: str | None = None, served_model: str | None = None
+) -> tuple[str, ...]:
+    """Whose rating of a thing's criterion this is: of two ratings of one thing, the later replaces the earlier where
+    these are equal, and stands beside it where they are not.
+
+    A person, and an agent rating directly, hold one rating of a criterion of a thing. A model that read it on a blind
+    read holds one per read and per model that served its answer.
+
+    :param rubric_dim: The criterion.
+    :param rater: Who rated.
+    :param rater_kind: ``person`` or ``agent``.
+    :param source: Where it was given; part of who holds it only on an agent's rating, which names a blind read.
+    :param served_model: The model that served an agent's answer on that read.
+    :return: The holder.
+    """
+    return (rubric_dim, rater, rater_kind, *_given_on(rater_kind, source, served_model))
 
 
 def _derived_rating_id(prefix: str, identified_by: Sequence[str], data: Mapping[str, Any]) -> str:
@@ -1432,7 +1468,8 @@ def _derived_rating_id(prefix: str, identified_by: Sequence[str], data: Mapping[
     Blank when one of them failed validation, which is then the error the construction reports.
     """
     try:
-        return _rating_id(prefix, *(data[name] for name in identified_by))
+        given_on = _given_on(data["rater_kind"], data.get("source"), data.get("served_model"))
+        return _rating_id(prefix, *(data[name] for name in identified_by), *given_on)
     except KeyError:
         return ""
 
@@ -1527,7 +1564,8 @@ class _RatingDocument(DurableDocumentModel):
         description=(
             "Who rated, as the host names them: a person's account or seat, or an agent's identity. Agreement pools "
             "a person's ratings with other people's and lists them; one rater's second rating of the same dimension "
-            "of the same result, as the same kind of rater, replaces the first."
+            "of the same result, as the same kind of rater, replaces the first, but for a model's given on two blind "
+            "reads or served by two models, which both stand."
         ),
     )
     rater_kind: RaterKind = Field(
@@ -1541,9 +1579,11 @@ class _RatingDocument(DurableDocumentModel):
         default=None,
         min_length=1,
         description=(
-            "Where the person gave the rating, as the relaying caller names it (a blind read's id, a review session). "
-            "Set with collected_by on a person's rating someone else relayed, or not at all; None on an agent's "
-            "rating, and on a person's the host recorded itself."
+            "Where the rating was given. On a person's rating someone else relayed, as the relaying caller names it (a "
+            "blind read's id, a review session), set with collected_by. On an agent's, the blind read its model "
+            "answered (blind_read:<id>), with no collected_by; that read is then part of the rating's id. None on a "
+            "person's rating the host recorded itself and on an agent's given outside a read or stored before its "
+            "read was named."
         ),
     )
     collected_by: str | None = Field(
@@ -1553,6 +1593,16 @@ class _RatingDocument(DurableDocumentModel):
             "Who relayed the person's rating into the store: the calling identity the host attested for this person "
             "(EvalHost.attests_person). Set with source, on a person's rating only, so a person's rating an agent "
             "relayed names the agent beside the person."
+        ),
+    )
+    served_model: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "On a model's rating given on a blind read: the model that served the answer, as the provider named it, "
+            "where rater is the id it was asked by. Part of the rating's id, so ratings two served models gave under "
+            "one id both stand. None on every other rating, and where the read recorded no served model."
         ),
     )
     id: str = Field(default="")
@@ -1614,6 +1664,13 @@ class _RatingDocument(DurableDocumentModel):
         return _label_key_halves(self.output_fingerprint, self.criterion_fingerprint, self.called)
 
     @property
+    def holder(self) -> tuple[str, ...]:
+        """Whose rating of its criterion this is (:func:`rating_holder`)."""
+        return rating_holder(
+            self.rubric_dim, self.rater, self.rater_kind, source=self.source, served_model=self.served_model
+        )
+
+    @property
     def labelled_by(self) -> LabelledBy:
         """Whose label this is: a person's own, a person-confirmed model draft, or an agent's own."""
         if self.rater_kind == "person":
@@ -1623,7 +1680,8 @@ class _RatingDocument(DurableDocumentModel):
     @model_validator(mode="after")
     def _score_on_scale_and_id_derived(self) -> Self:
         """Refuse a score its scale cannot hold, half a label key, rated content that is not what the key says or
-        not stated either way, half a relay record or one on an agent's rating, and an id that is not the one its
+        not stated either way, half a relay record or one on an agent's rating, a served model on a rating no
+        model gave on a read, and an id that is not the one its
         fields derive."""
         low, high = SCALES[self.scale].scores
         if not low <= self.score <= high:
@@ -1631,28 +1689,49 @@ class _RatingDocument(DurableDocumentModel):
         key = _label_key_halves(self.output_fingerprint, self.criterion_fingerprint, self.called)
         self._check_rated(key)
         self._check_relayed()
-        derived = _rating_id(self.id_prefix, *(getattr(self, name) for name in self.identified_by))
+        derived = _derived_rating_id(
+            self.id_prefix, self.identified_by, {name: getattr(self, name) for name in type(self).model_fields}
+        )
         if self.id != derived:
+            read_too = _given_on(self.rater_kind, self.source, self.served_model)
+            derives = (*self.identified_by, *(named.partition(":")[0] for named in read_too))
             raise ValueError(
-                f"id {self.id!r} is not the one ({', '.join(self.identified_by)}) derive ({derived!r}): a rating "
+                f"id {self.id!r} is not the one ({', '.join(derives)}) derive ({derived!r}): a rating "
                 "under another id would stand beside the rater's own rating of the same thing instead of replacing it"
             )
         return self
 
     def _check_relayed(self) -> None:
-        """Refuse half a relay record, and a relay record on an agent's rating, which no one relays for it.
+        """Refuse half a relay record on a person's rating, a relay on an agent's, which no one relays for it, and a
+        served model anywhere but on an agent's rating that names the read it was given on.
 
-        :raises ValueError: Naming which half is missing, or that the rating is an agent's.
+        :raises ValueError: Naming which half is missing, or what the rating is.
         """
-        if (self.source is None) != (self.collected_by is None):
+        if self.rater_kind == "agent" and self.collected_by is not None:
+            raise ValueError(
+                "collected_by records a person's rating relayed for them; an agent's rating is its own writer's, so it "
+                "carries none, and its source is the blind read its model answered"
+            )
+        if self.rater_kind == "agent" and self.source is not None and not self.source.startswith(BLIND_READ_SOURCE):
+            raise ValueError(
+                f"source on an agent's rating is the blind read its model answered ({BLIND_READ_SOURCE}<id>), and this "
+                f"one is {self.source!r}: an agent's rating given anywhere else names none"
+            )
+        if self.served_model is not None and (self.rater_kind != "agent" or self.source is None):
+            raise ValueError(
+                "served_model names the model that served an answer on a blind read, so it stands on an agent's rating "
+                f"beside the read (source); this one is {'a person' if self.rater_kind == 'person' else 'an agent'}'s"
+                f"{' and names no source' if self.source is None else ''}"
+            )
+        if self.confirmed_draft is not None and self.source is not None and self.rater_kind == "agent":
+            raise ValueError(
+                "a confirmed draft names where the person confirmed it in confirmed_draft; source on an agent's rating "
+                "is the blind read its model answered, and this one was not given on a read"
+            )
+        if self.rater_kind == "person" and (self.source is None) != (self.collected_by is None):
             raise ValueError(
                 "a relayed rating names where the person gave it (source) and who relayed it (collected_by), both or "
                 f"neither; this one sets only {'source' if self.source is not None else 'collected_by'}"
-            )
-        if self.source is not None and self.rater_kind != "person":
-            raise ValueError(
-                "source and collected_by record a person's rating relayed for them; an agent's rating is its own "
-                "writer's, so it carries neither"
             )
         if self.confirmed_draft is not None and self.rater_kind != "agent":
             raise ValueError(
@@ -1717,7 +1796,9 @@ class CalibrationRating(_RatingDocument):
     run's calibration read, both through :func:`threetears.evals.analysis.judge_agreement`.
 
     One per ``(result, dimension, rater, rater_kind)``: the ``id`` is derived from the four, and a stored
-    id that disagrees with its own fields is refused.
+    id that disagrees with its own fields is refused. A model's rating given on a blind read is one per read and served
+    model as well (``source``, ``served_model``), so a later read of the same outputs replaces none of an earlier
+    one's.
 
     **Also bound to what was read** (#628): ``output_fingerprint`` and ``criterion_fingerprint`` are the
     :class:`LabelKey` of the judge score it rates, copied from that score when the rating is written. The key
@@ -1738,7 +1819,8 @@ class CalibrationRating(_RatingDocument):
     store through someone else, an agent or a host's import, rather than the person's own write. Such a rating carries
     ``collected_by`` (the caller the host attested for that person, through ``EvalHost.attests_person``) and
     ``source`` (where the person gave it), so it reads as a person's and still names the
-    caller that put it there. An agent's rating carries neither: it is its writer's own.
+    caller that put it there. An agent's rating carries no ``collected_by``: it is its writer's own. One its model gave
+    on a blind read names that read in ``source``, and the model that served the answer in ``served_model``.
     """
 
     identified_by: ClassVar[tuple[str, ...]] = ("result_id", "rubric_dim", "rater", "rater_kind")
@@ -1752,7 +1834,7 @@ class CalibrationRating(_RatingDocument):
         ),
         description=(
             "Derived from (result_id, rubric_dim, rater, rater_kind): one rating per rater, per kind of rater, per "
-            "dimension per result."
+            "dimension per result; and from source and served_model on an agent's rating that names them."
         ),
     )
 
@@ -1814,7 +1896,7 @@ class UnitRating(_RatingDocument):
         default="",
         description=(
             "Derived from (result_id, rubric_dim, unit, rater, rater_kind): one rating per rater, per kind of rater, "
-            "per unit per dimension per result."
+            "per unit per dimension per result; and from source and served_model on an agent's rating that names them."
         ),
     )
     unit: int = Field(ge=0, description="The unit rated, by its index in the result's cut (`Segment.unit`, from 0).")
@@ -1965,8 +2047,25 @@ class WebBudget(EvalDocumentModel, CoreShapeModel):
         ge=1, description="The most nominated claims checked in one cell; the rest are recorded as skipped for it."
     )
     results_per_query: int = Field(ge=1, description="The most pages read of one search's results.")
-    page_chars: int = Field(ge=1, description="The most characters of one page read and stored, in windows.")
+    page_chars: int = Field(
+        ge=1,
+        description="The most characters of one page read and stored, in windows. Under a run's cost cap a cell is "
+        "priced before any page is fetched, at four bytes a character. A page in wider text (U+FDFA is one character, "
+        "and 33 bytes once normalised) can take the criterion past the hold that price set: the call that would is "
+        "not sent, the web step stops there, and the claims it leaves are skipped (`skipped_cap`), never lost.",
+    )
     window_chars: int = Field(ge=1, description="The length of one window cut from a page around what a claim names.")
+    nominate: Literal["doubted", "uncited"] = Field(
+        default="doubted",
+        exclude_if=lambda value: value == "doubted",
+        description="Which world claims go to the web check. `doubted` (the default, left out of the document): only "
+        "a claim no case evidence cites that the judge doubts. `uncited`: those first, then every other claim no case "
+        "evidence cites, the judge's doubt or not, up to `max_checked_per_cell` in all; more searches per cell, and a "
+        "criterion fingerprint of its own. A claim case evidence cites, for or against, is never searched. Before the "
+        "web decides it, an undoubted claim naming a key entity is asked again against that entity's key facts, as a "
+        "doubted one is, so a key fact the re-ask cites decides it from the case before any web page can; one it cites "
+        "nothing for goes on to the web.",
+    )
 
     @model_validator(mode="after")
     def _windows_fit_the_trace(self) -> Self:
@@ -5239,6 +5338,18 @@ class EvalRun(CoreDocumentModel):
             "never evidence that nothing was delivered: read it as unknown."
         ),
     )
+    results_priced: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Whether any result this run stored carries a cost (`EvalResult.cost_usd`), written with `completeness` as "
+            "the run's loop ends, so a launch pricer finds the runs it could draw on without reading their results. "
+            "A re-judge, a re-grade and a re-measure leave it true: what each costs is recorded apart from the "
+            "result's cost. None = not recorded: a run still going, one lost before its loop ended, one whose loop "
+            "did not account for every result it holds, or one stored before the field existed; count its results "
+            "instead. Left out of the document when unset, and in no identity, key or digest."
+        ),
+    )
     progress: dict[str, Any] = Field(default_factory=dict)
     cancellation_reason: str | None = Field(
         default=None,
@@ -6523,7 +6634,8 @@ class JudgeEvidence(CoreShapeModel):
 #: :mod:`~threetears.evals.schema.versioning`: a claim's ``scope`` (``world``, graded for truth, or ``session``, about
 #: the output or session itself), its ``verdict`` (``supported``, ``contradicted``, ``unverifiable``,
 #: ``true_ungrounded``), what decided it (``graded_against``: ``case`` or ``web``), who nominated it for the web check
-#: (``nominated_by``: only ``judge``, never the arm's pages), whether the web checked it (``web``: ``checked``,
+#: (``nominated_by``: ``judge``, for a claim it doubts, or ``criterion``, for one it does not that a web budget
+#: nominating ``uncited`` claims sent; never the arm's pages), whether the web checked it (``web``: ``checked``,
 #: ``skipped_cap``, ``lost``, ``none``), what a web check found (``true``, ``false``, ``inconclusive``), a citation's
 #: ``stance`` (``supports``, ``contradicts``) and a call's ``role`` (``extract``, ``truth``, ``ground``, ``repair``,
 #: ``web``).
@@ -7450,7 +7562,12 @@ class GradedClaim(CoreShapeModel):
     truth_citations: tuple[ClaimCitation, ...] = ()
     ground_citations: tuple[ClaimCitation, ...] = ()
     suspect: bool = Field(default=False, description="No evidence covers it, and the judge doubts it.")
-    nominated_by: Literal["judge"] | None = Field(default=None, description="Who nominated it for the web check.")
+    nominated_by: Literal["judge", "criterion"] | None = Field(
+        default=None,
+        description="Who nominated it for the web check: `judge`, which doubts it, no case evidence citing it; or "
+        "`criterion`, whose web budget nominates every claim no case evidence cites (`WebBudget.nominate` `uncited`), "
+        "for one the judge does not doubt. None where nobody did.",
+    )
     verdict: Literal["supported", "contradicted", "unverifiable", "true_ungrounded"] | None = Field(
         default=None, description="Its truth verdict; None for a session claim."
     )
@@ -7494,7 +7611,8 @@ class GradedClaim(CoreShapeModel):
         default="none",
         description="`checked` on the web; `skipped_cap`, nominated and not checked (past the cell's web budget, "
         "refused by the cost cap, cut by the cell's deadline, or, graded again under today's definition, with no "
-        "stored web check to read: `web_unstored`); `lost`, nominated and left undecided by a web step that failed "
+        "stored web check to read: `web_unstored`); `lost`, nominated within the cell's web budget and left undecided by a "
+        "web step that failed "
         "(the grade's `web_loss`); or `none`. A restatement reads its original's.",
     )
     web_unstored: bool = Field(
@@ -7506,6 +7624,15 @@ class GradedClaim(CoreShapeModel):
         "place, or, in a repeat, of this claim). It reads unverifiable, never false, and counts under `web_skipped` "
         "and `web_unstored`. A new run, which searches live, is what checks it. False (left out) otherwise.",
     )
+    web_cut: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Why it reads `skipped_cap`: it was within the cell's web budget "
+        "(`WebBudget.max_checked_per_cell`), and the run's cost cap, the criterion's own hold or the cell's deadline stopped the web step before it was "
+        "checked, so a resume or a rerun that is not cut reaches it. False (left out) for a claim past that budget, "
+        "which the same definition never reaches, and for every other claim; and on a grade stored before core minor "
+        "15.41, which did not say which it was.",
+    )
     decided_by: int | None = Field(
         default=None, ge=0, description="The call whose answer fixed the verdict, by its place in the grade's calls."
     )
@@ -7516,7 +7643,9 @@ class GradedClaim(CoreShapeModel):
 
         :raises ValueError: The excerpt's offsets are not its length; a session claim carries a truth or web grade; a
             world claim has no verdict or no deciding call; the verdict and what decided it disagree; a web check
-            nobody nominated; a claim with no stored web check to read whose web check does not read ``skipped_cap``;
+            nobody nominated; a judge's nomination of a claim it does not doubt, or a criterion's of one the judge
+            doubts or case evidence cites; a claim with no stored web check to read, or one a cut left unchecked, whose web
+            check does not read ``skipped_cap``, or a claim that is both;
             a ground citation that contradicts; or an unresolved claim that is grounded, keeps a ground citation, or
             lacks its failure or its reply, or a failure or a reply on a claim that is not.
         """
@@ -7538,6 +7667,7 @@ class GradedClaim(CoreShapeModel):
                 self.evidence_conflict,
                 self.web != "none",
                 self.web_unstored,
+                self.web_cut,
                 self.decided_by is not None,
                 self.unresolved,
                 self.unresolved_failure is not None,
@@ -7571,8 +7701,22 @@ class GradedClaim(CoreShapeModel):
                 f"claim {self.claim!r} has no stored web check to read, and its web check reads {self.web!r}, not "
                 "'skipped_cap'"
             )
-        if self.nominated_by is not None and not self.suspect:
+        if self.web_cut and (self.web != "skipped_cap" or self.web_unstored):
+            raise ValueError(
+                f"claim {self.claim!r} was cut before its web check, and "
+                + (
+                    "has no stored web check to read, which no cut left"
+                    if self.web_unstored
+                    else f"its web check reads {self.web!r}, not 'skipped_cap'"
+                )
+            )
+        if self.nominated_by == "judge" and not self.suspect:
             raise ValueError(f"claim {self.claim!r} was nominated by the judge, which did not suspect it")
+        if self.nominated_by == "criterion" and (self.suspect or self.truth_citations):
+            raise ValueError(
+                f"claim {self.claim!r} was nominated by the criterion, which nominates only a claim the judge does not "
+                "doubt and no case evidence cites"
+            )
         if any(citation.stance != "supports" for citation in self.ground_citations):
             raise ValueError(f"claim {self.claim!r}: a ground citation only supports")
         if self.grounded and not self.ground_citations:
@@ -7811,7 +7955,8 @@ class ClaimGrade(CoreShapeModel):
         default=None,
         exclude_if=lambda value: value is None,
         description="Why the web step failed (CLAIM_LOSSES), which costs the cell only the web's decisions: the claims "
-        "it had not decided read `lost` and unverifiable, never false, and every verdict case evidence or an earlier "
+        "within the cell's web budget it had not decided read `lost` and unverifiable, never false (those past the "
+        "budget read `skipped_cap`, as they would had it not failed), and every verdict case evidence or an earlier "
         "web check decided stands. None (left out) when it did not fail, or was not asked.",
     )
     web_replayed: bool = Field(
@@ -7827,6 +7972,13 @@ class ClaimGrade(CoreShapeModel):
         'cell stored when it was graded under an earlier one (a re-grade, `claims_definition="current"`). Its web '
         "readings rest on the original run's searches and windows, a known input difference from a cell that searched "
         "live, so it joins the criterion's definitions coordinate and the two never pool. Left out while False.",
+    )
+    truth_sourced: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Whether anything could check the cell's claims for truth: a key fact of the case, a case document, "
+        "or a web search the criterion declares. False: every claim reads unverifiable whatever it says, so the cell "
+        "carries no false-claims reading, never 0. None (left out) on a grade stored before it, and for a silent cell.",
     )
 
     @model_validator(mode="after")
@@ -8000,6 +8152,21 @@ class ClaimJudgeCounts(CoreShapeModel):
         "stored web check to read (`GradedClaim.web_unstored`): no budget skipped them, and only a new run, which "
         "searches live, checks them. 0 (left out) when none was, and on a tally stored before the count.",
     )
+    web_skipped_criterion: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: value == 0,
+        description="Of `web_skipped`, less `web_unstored`, the claims the criterion nominated (`GradedClaim."
+        "nominated_by` `criterion`, a web budget that nominates uncited claims) past the cell's `max_checked_per_cell`: "
+        "the opt-in's designed reach, which a rerun skips again, so the skipped-claims caveat leaves them out. One the "
+        "cost cap, the criterion's hold or the deadline cut (`GradedClaim.web_cut`) is not among them, since a resume or "
+        "a rerun reaches it; on a grade stored before core minor 15.41, which did not say, it is. In no reading. 0 (left "
+        "out) when none was, and on a tally stored before the count: true "
+        "of one stored before core minor 15.39, when no criterion nominated a claim; one a 15.39 build stored under "
+        "`uncited` may have left the criterion's nominations unchecked, which it reads as 0 and the caveat counts as "
+        "the judge's until its cell's claims are counted again (a re-judge, a re-grade, or a re-measure that re-cuts "
+        "the cell).",
+    )
 
     @model_validator(mode="after")
     def _counts_nest(self) -> Self:
@@ -8041,6 +8208,7 @@ class ClaimJudgeCounts(CoreShapeModel):
             ("evidence_conflicts", self.evidence_conflicts, supported + self.unverifiable),
             ("web_checked + web_skipped", self.web_checked + self.web_skipped, self.claims),
             ("web_unstored", self.web_unstored, self.web_skipped),
+            ("web_skipped_criterion", self.web_skipped_criterion, self.web_skipped - self.web_unstored),
             ("true_ungrounded", self.true_ungrounded, self.web_checked),
             ("web_decided", self.web_decided, min(self.asserted, self.web_checked)),
         )
@@ -8086,7 +8254,7 @@ class ClaimCut(CoreShapeModel):
 
 
 class ClaimUnitWeb(CoreShapeModel):
-    """How a cell's web budget reached one of its units: the claims there the judge nominated for the web check, and
+    """How a cell's web budget reached one of its units: the claims there nominated for the web check, and
     how many of them were checked (:attr:`ClaimTally.web_units`). What a per-unit reading's web sampling is read from."""
 
     model_config = _CLAIM_RECORD
@@ -8095,7 +8263,8 @@ class ClaimUnitWeb(CoreShapeModel):
         ge=0, description="The unit, under the cut the tally counts under; None for the claims outside every unit."
     )
     nominated: int = Field(
-        ge=1, description="Its world claims that restate nothing the judge nominated for the web check."
+        ge=1,
+        description="Its world claims that restate nothing nominated for the web check, by the judge or the criterion.",
     )
     checked: int = Field(ge=0, description="Of them, those checked on the web (`GradedClaim.web` `checked`).")
 
@@ -8107,6 +8276,42 @@ class ClaimUnitWeb(CoreShapeModel):
                 f"unit {self.unit}: {self.checked} claims checked on the web, of {self.nominated} nominated"
             )
         return self
+
+
+class UndeterminedCauses(CoreShapeModel):
+    """Why a cell's undetermined claims are undetermined: its asserted world claims that read ``unverifiable``, each
+    counted under one cause, the first of these that holds for it (:attr:`ClaimTally.undetermined_causes`). The five
+    add up to the asserted claims neither true nor false, and say how much of them more search would reach."""
+
+    model_config = _CLAIM_RECORD
+
+    conflict: int = Field(
+        ge=0,
+        description="Case evidence both supports and contradicts it (`GradedClaim.evidence_conflict`). It cites case "
+        "evidence, so it is never nominated, and no web check reaches it.",
+    )
+    unsettled: int = Field(
+        ge=0,
+        description="Checked on the web, which did not settle it (`GradedClaim.web` `checked`). More budget does not "
+        "reach it.",
+    )
+    skipped: int = Field(
+        ge=0,
+        description="Nominated and not checked (`web` `skipped_cap`): past the cell's web budget (whether or not its "
+        "web step failed), refused by the cost cap, cut by the cell's deadline, or, graded again from what the cell stored, with no stored web check to read "
+        "(`GradedClaim.web_unstored`). More budget, or a new live run, reaches it.",
+    )
+    lost: int = Field(
+        ge=0,
+        description="Nominated within the cell's web budget and left undecided by a web step that failed (`web` "
+        "`lost`, the grade's `web_loss`). "
+        "A re-judge that finishes the web step reaches it.",
+    )
+    unsearched: int = Field(
+        ge=0,
+        description="Never sent to the web (`web` `none`): nobody nominated it, or the criterion has no web budget. "
+        "Opting the criterion in to uncited claims (`WebBudget.nominate` `uncited`) reaches the ones nobody nominated.",
+    )
 
 
 class ClaimTally(CoreShapeModel):
@@ -8179,6 +8384,13 @@ class ClaimTally(CoreShapeModel):
         "definition, and searched nothing; its readings pool apart from a cell that searched live under the same "
         "definition (claim_definitions). Left out while False.",
     )
+    truth_sourced: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Its grade's `truth_sourced`: whether a key fact, a case document or a web search could check the "
+        "cell's claims for truth. Where False the cell carries no false-claims reading, never 0. None (left out) on a "
+        "tally stored before it, and for a silent cell: not recorded, which is neither.",
+    )
     maps_dropped: bool = Field(
         default=False,
         exclude_if=lambda value: not value,
@@ -8210,6 +8422,15 @@ class ClaimTally(CoreShapeModel):
         description="Asserted world claims read true: supported, or confirmed by the web (true_ungrounded), over every "
         "judge. None (left out) for a tally stored before the count, which no other count gives, so the readings that "
         "need it are absent.",
+    )
+    undetermined_causes: UndeterminedCauses | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Its asserted world claims neither true nor false, over every judge, each counted under why: case "
+        "evidence in conflict, checked on the web and unsettled, nominated and not checked, left by a failed web step, "
+        "or never sent to the web. The parts add up to the asserted claims less the true and the contradicted, so it "
+        "needs `asserted_true`. None (left out) for a tally stored before the split, which no other count gives, so "
+        "its five readings are absent, never 0.",
     )
     web_units: tuple[ClaimUnitWeb, ...] = Field(
         default=(),
@@ -8259,7 +8480,8 @@ class ClaimTally(CoreShapeModel):
             step that was asked and not lost; a lost ground step where it asks none;
             a ground step lost to undeclared documents where documents were declared; more dropped asserted specific
             world items than dropped items; a silent cell counting a unit, a claim, a dropped item, a loss or a
-            derived reading; or two entries for one judge.
+            derived reading; undetermined causes beside no true count, whose parts do not add up to the asserted claims
+            neither true nor false, or a cause above its judges' count of that state; or two entries for one judge.
         """
         if self.silent and (
             self.units
@@ -8316,6 +8538,27 @@ class ClaimTally(CoreShapeModel):
                     f"a tally counts {self.asserted_true} asserted claims true, and its judges count {asserted} "
                     f"asserted, {false} of them false, {decided_true} claims true and {unverifiable} unverifiable"
                 )
+        if (causes := self.undetermined_causes) is not None:
+            if self.asserted_true is None:
+                raise ValueError(
+                    "a tally splits its undetermined claims by cause, and counts no true claims: the undetermined "
+                    "claims are the asserted ones less the true and the false, so the split needs asserted_true"
+                )
+            undetermined = sum(entry.asserted for entry in self.by_judge) - self.asserted_true - false
+            parts = causes.conflict + causes.unsettled + causes.skipped + causes.lost + causes.unsearched
+            if parts != undetermined:
+                raise ValueError(
+                    f"a tally splits {parts} undetermined claims by cause, and counts {undetermined} asserted claims "
+                    "neither true nor false"
+                )
+            # Each cause is a part of the claims of every tag its judges count under the same state.
+            nested = (
+                ("conflict", causes.conflict, sum(entry.evidence_conflicts for entry in self.by_judge)),
+                ("unsettled", causes.unsettled, sum(entry.web_checked for entry in self.by_judge)),
+                ("skipped", causes.skipped, sum(entry.web_skipped for entry in self.by_judge)),
+            )
+            if over := [name for name, part, whole in nested if part > whole]:
+                raise ValueError(f"a tally's undetermined causes do not nest in its judges' counts: {', '.join(over)}")
         if not self.documents_declared and any(entry.grounded_specific for entry in self.by_judge):
             raise ValueError("a tally counts grounded claims, and the cell declared no documents to ground them")
         if not self.grounded and (self.ground_loss is not None or any(e.grounded_specific for e in self.by_judge)):

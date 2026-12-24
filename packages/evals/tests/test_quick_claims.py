@@ -20,6 +20,7 @@ towers.
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -31,19 +32,25 @@ import pytest
 
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.simulation_support import SeededDraws
 from threetears.evals import Answer, Eval, Judge, grader
 from threetears.evals.quick import ClaimReading, Claims, Document, as_host
+from threetears.evals.analysis import campaign_report
+from threetears.evals.analysis.bundle.schema import FamilyComparison
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
 from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.analysis.stats import bet_decided_at
 from threetears.evals.kernel import ValidationFailedError
 from threetears.evals.kernel.host import ClaimView
 from threetears.evals.kernel.claims.readings import claim_readings
+from threetears.evals.quick import contract, one_call
 from threetears.evals.quick.one_call import JUDGED_CALLABLE_KIND
 from threetears.evals.run import get_result_trace, list_results, list_runs
 from threetears.evals.run.authoring import get_template
 from threetears.evals.run.remeasure import remeasure_run
 from threetears.evals.schema import CompletionClient, EvalTrace, Segment, WebBudget, WebPage, WebSearchResult
 from threetears.evals.schema.models import CLAIM_DOCUMENT_BYTES
+from threetears.evals.storage import InMemoryDocumentStore
 
 MODEL = "scripted/claims"
 MEMORY = ":memory:"
@@ -271,9 +278,134 @@ async def test_a_comparison_ranks_its_arms_on_false_claims_and_the_page_reads_th
     printed = result.render()
     assert "False claims per answer (answer.claims, judged): guesses worse than recalls (lower is better)" in printed
     page = report_markdown(result.report)
-    assert "| False claims per answer (answer.claims, judged) | 0 | 0.50 (0.17 to 0.83) | +0.50 |" in page
-    assert "| Share of answers with a false claim (answer.claims, judged) | 0% | 50% (17 to 83) | +50 pts |" in page
+    assert "| False claims per answer (answer.claims, judged) | 0 | 0.50 (0.17 to 0.96) | +0.50 |" in page
+    assert (
+        "| Share of answers with a false claim (answer.claims, judged) | 0% (0 to 29) | 50% (17 to 83) | +50 pts |"
+        in page
+    )
     assert "Readings not shown" not in page, "every claim reading is carried by both arms"
+
+
+async def _bridges(count: int) -> Any:
+    """``count`` cases on two arms, one of which states every other bridge's year wrong."""
+    cases = [
+        {"town": f"Town{index}", "source": f"The Town{index} bridge opened in {1900 + index}. It is old."}
+        for index in range(count)
+    ]
+
+    async def recalls(case: dict[str, Any]) -> str:
+        return cast(str, case["source"].split(" It ")[0])
+
+    async def guesses(case: dict[str, Any]) -> str:
+        index = int(case["town"].removeprefix("Town"))
+        return f"The {case['town']} bridge opened in {1900 + index + (index + 1) % 2 * 7}."
+
+    grading = Claims(cast(CompletionClient, _FakeClaimsGrader()), case_documents="source", grounded_in="case")
+    return await Eval(cases, {"recalls": recalls, "guesses": guesses}, [grading], k=1, name="bridges").run(store=MEMORY)
+
+
+def _claim_shares(result: Any) -> list[FamilyComparison]:
+    (family,) = result.report.bundle.multiple_comparisons.families
+    return [one for one in family.comparisons if one.name.endswith(("false_unit_share", "grounded_share"))]
+
+
+async def test_an_undecided_claim_share_says_about_how_many_cases_would_decide_it() -> None:
+    """Eight cases, half of them wrong on one arm, leave both share readings undecided: the page and the print say about
+    how many cases would decide them and how often a run of that many does, as an estimate to plan by, and one of that
+    many whose cases come out like these does (#1304)."""
+    few = await _bridges(8)
+    said = (
+        "Planning estimate for guesses against recalls: if new cases come out like these, about 23 cases in all would "
+        "decide Share of answers with a false claim (answer.claims, judged) and Grounded share of specific claims "
+        "(answer.claims, judged) four times in five."
+    )
+    assert [one.verdict for one in _claim_shares(few)] == ["not_separated", "not_separated"]
+    assert said in few.render().splitlines()
+    assert said in report_markdown(few.report)
+    assert said in campaign_report_markdown(few.page)
+
+    enough = await _bridges(23)
+    assert [one.verdict for one in _claim_shares(enough)] == ["regressed", "regressed"]
+    assert "Planning estimate" not in enough.render(), "a decided reading, and one every arm reads alike, plan nothing"
+
+
+@pytest.mark.parametrize(("cases", "seed"), [(8, 20270101), (12, 20270102)])
+async def test_a_planning_estimate_is_the_run_its_own_test_has_decided_in_about_four_times_in_five(
+    cases: int, seed: int
+) -> None:
+    """Seeded simulation of what the sentence says. A quick reading's test is a bet read after every case, so a run
+    decides as soon as it does, at the level its family of readings is read at: each simulated run is today's cases
+    carried on to the printed count with new ones drawn from them. The estimate once stopped where today's cases,
+    repeated in order, decide, a count such a run decides by about half the time."""
+    ran = await _bridges(cases)
+    (family,) = ran.report.bundle.multiple_comparisons.families
+    share = _claim_shares(ran)[0]
+    assert share.evidence_better is not None and share.case_values is not None, "the control: the bet reads it"
+    assert family.interval_level is not None and family.interval_level > 0.95, "the control: several readings"
+    (counted,) = re.findall(r"about (\d+) cases in all would decide .+ four times in five\.", ran.render())
+    pairs = list(zip(*share.case_values, strict=True))
+    draws, runs, decided = SeededDraws(seed), 1000, 0
+    for _ in range(runs):
+        carried = [*pairs, *(pairs[int(draws.random() * cases)] for _ in range(int(counted) - cases))]
+        control, contrast = [a for a, _ in carried], [b for _, b in carried]
+        found = bet_decided_at(control, contrast, value_range=(0.0, 1.0), alpha=1 - family.interval_level)
+        decided += found is not None
+    assert 0.76 <= decided / runs <= 0.92, (counted, decided / runs)
+
+
+def _says_something(case: Mapping[str, Any], out: str) -> bool:
+    return bool(out)
+
+
+def _compared(cases: list[dict[str, Any]], model: str) -> Eval:
+    """Two arms graded by a function, a judge and claims, the last two on ``model``."""
+    client = cast(CompletionClient, _FakeClaimsGrader(model_name=model))
+    graders = [_says_something, Judge(client, {"plain": "It is plain."}), Claims(client, case_documents="source")]
+    return Eval(cases, {"v1": careful, "v2": careless}, graders, k=1, name="towns", cell_timeout_s=60)
+
+
+async def test_a_comparison_that_cannot_continue_is_graded_by_its_claims_when_it_runs_afresh() -> None:
+    """Another judge model reads otherwise than the runs before it, which is found once the new runs have run: every
+    case then runs again as a new comparison, graded by every grader the eval lists."""
+    store = InMemoryDocumentStore()
+    await _compared(CASES[:1], MODEL).run(store=store)
+
+    again = await _compared(CASES, "scripted/other-grader").run(store=store)
+
+    assert any(said.startswith("A new comparison: ") for said in again.disclosures), again.disclosures
+    for arm, false in (("v1", 0), ("v2", 1)):
+        cells = _results(again, arm)
+        assert [cell.host_measures["_says_something"] for cell in cells] == [1.0, 1.0]
+        assert all(cell.claim_fingerprints for cell in cells), "each cell's claims were graded"
+        read = off_loop(again.claim_cells, arm)
+        assert sum(cell.readings["answer.claims_false_per_unit"] for cell in read) == false
+
+
+async def test_a_comparison_run_afresh_is_launched_with_every_argument_it_was_first_launched_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first launch and the one that takes its place when it cannot continue differ only in what they continue and
+    what they say of it, whatever a launch comes to take."""
+    launches: list[dict[str, Any]] = []
+    launch = one_call.launch_arms
+
+    async def recorded(*args: Any, **kwargs: Any) -> one_call.Launched:
+        launches.append(dict(inspect.signature(launch).bind(*args, **kwargs).arguments))
+        return await launch(*args, **kwargs)
+
+    monkeypatch.setattr(one_call, "launch_arms", recorded)
+    monkeypatch.setattr(contract, "launch_arms", recorded)
+    store = InMemoryDocumentStore()
+    await _compared(CASES[:1], MODEL).run(store=store)
+    await _compared(CASES, "scripted/other-grader").run(store=store)
+
+    _, first, afresh = launches
+    assert first.pop("earlier") is not None and afresh.pop("earlier", None) is None
+    assert first.pop("said") is None and afresh.pop("said").startswith("A new comparison: ")
+    # Named, not only equal: one left at its default reads equal until an eval sets it.
+    assert set(afresh) == set(inspect.signature(launch).parameters) - {"earlier", "said"}
+    assert {name: afresh[name] for name in first} == first
+    assert all(afresh[name] is None for name in set(afresh) - set(first)), "only what the first left at its default"
 
 
 async def test_what_the_candidate_read_grounds_its_claims_and_reading_nothing_reads_zero() -> None:
@@ -304,12 +436,18 @@ async def test_what_the_candidate_read_grounds_its_claims_and_reading_nothing_re
     assert (read.provenance, read.title) == ("run", "archive notes")
     stored = cast(EvalTrace, off_loop(get_result_trace, result.host.storage, first))
     assert "archive" not in json.dumps(stored.trace), "the answer is stored as it was given, its documents apart"
-    unchecked = (
-        "False claims on answer.claims were not checked: no case evidence or web search decides a claim's truth, so "
-        "they read 0 whatever the answers say; its grounded share reads what the answers say."
-    )
+    # Nothing decided truth, which each cell's tally records: no false-claims figure, on this result's pages or on one
+    # read again from the store (#1303).
+    unchecked = "Nothing on record checked whether the claims on answer.claims are true in "
     assert unchecked in result.render()
-    assert unchecked in report_markdown(result.report) and unchecked in campaign_report_markdown(result.page)
+    again = off_loop(campaign_report, result.host, result.campaign_id, result.scope_id)
+    for page in (report_markdown(result.report), *map(campaign_report_markdown, (result.page, again))):
+        assert unchecked in page
+        assert "never as 0" in page
+    for cell in (*_results(result, "researched"), *_results(result, "recalled")):
+        tally = cell.claim_tallies["answer.claims"]
+        assert tally.truth_sourced is False
+        assert not any("false" in name for name in claim_readings("answer.claims", tally))
 
 
 async def test_an_answer_that_says_nothing_of_what_it_read_fails_a_run_grounded_in_it() -> None:
@@ -435,8 +573,8 @@ async def test_a_doubted_claim_is_checked_on_the_search_given_and_a_skipped_one_
     }
     assert caveats["claims_web_skipped:answer.claims"] == "B", "a claim the web budget skipped is said"
     assert (
-        "The web budget of answer.claims skipped claims in 2 cells of two_claims: each reads unverifiable, never false, "
-        "so its false claims there may be undercounted."
+        "The web check of answer.claims left claims unchecked in 2 cells of two_claims: each reads unverifiable, never "
+        "false, so its false claims there may be undercounted."
     ) in page_text, "and the page says so under its scoreboard"
     assert caveats["judge_uncalibrated"] == "C", "a claims grader checked against nothing yet is said"
 

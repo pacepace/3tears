@@ -42,19 +42,20 @@ from threetears.evals.kernel.declaration import (
     AspectDesign,
 )
 from threetears.evals.kernel.host.measures import MeasureRegistry
-from threetears.evals.kernel.metrics import MetricDescriptor
+from threetears.evals.kernel.metrics import MetricDescriptor, summary_population
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.claims.readings import (
     CLAIM_LOST_OUTCOME,
     CLAIM_PENDING_OUTCOME,
     CLAIM_SILENT_OUTCOME,
+    CLAIM_UNCHECKED_OUTCOME,
     CLAIM_UNREAD_OUTCOME,
     claim_instruments,
     claim_reading_question,
     claim_reading_ranks,
     describe_judged_reading,
 )
-from threetears.evals.schema.models import SCALES, unit_dim_reading_names
+from threetears.evals.schema.models import RESERVED_DIM_IDS, SCALES, unit_dim_reading_names
 from threetears.evals.schema.reading_states import StateOf
 from threetears.evals.kernel.result_reading import ResultView
 from threetears.evals.kernel.result_condition import (
@@ -68,6 +69,7 @@ from threetears.evals.kernel.result_condition import (
     judge_truncated_dims,
     trial_exclusion,
 )
+from threetears.evals.kernel.scoring import CaseReading, PassStandard, trial_verdict, unread_readings
 from threetears.evals.kernel.surface import (
     CellFacts,
     JudgedReading,
@@ -81,7 +83,7 @@ from threetears.evals.analysis.bundle.schema import (
     JudgedArm,
     JudgedMeasure,
 )
-from threetears.evals.analysis.bundle.measures import measure_collection
+from threetears.evals.analysis.bundle.measures import in_population, measure_collection
 
 
 #: A cell's two coordinates, ``(variant_key, apparatus_class_id)`` — how the per-arm surfaces key it.
@@ -154,8 +156,8 @@ def judged_values(records: list[ScoreRecord]) -> Iterator[tuple[str, ScoreRecord
 
 #: The outcomes of a judged row with no value that an arm counts: the judge could not tell, the harness faulted the
 #: result, and, on a claim reading, its criterion lost the cell, its tally waits on its stored grade, the candidate said
-#: nothing in it, or, on a reading the host derives, its claim reader could not read the cell; on a unit dimension's
-#: rate, a unit's failed call lost the cell.
+#: nothing in it, nothing is on record as able to check its claims for truth, or, on a reading the host derives, its
+#: claim reader could not read the cell; on a unit dimension's rate, a unit's failed call lost the cell.
 _NULL_JUDGED_OUTCOMES: frozenset[str] = frozenset(
     {
         JUDGE_CANNOT_TELL_OUTCOME,
@@ -164,6 +166,7 @@ _NULL_JUDGED_OUTCOMES: frozenset[str] = frozenset(
         CLAIM_LOST_OUTCOME,
         CLAIM_PENDING_OUTCOME,
         CLAIM_SILENT_OUTCOME,
+        CLAIM_UNCHECKED_OUTCOME,
         CLAIM_UNREAD_OUTCOME,
     }
 )
@@ -187,6 +190,112 @@ def judged_rows_with_nulls(records: list[ScoreRecord]) -> Iterator[tuple[str, Sc
                 yield record.rubric_dim, record
             elif record.metric in (METRIC_TRANSCRIPT, METRIC_OUTCOME):
                 yield record.metric, record
+
+
+#: The outcomes of a judged row with no value whose cell the reading applies to: something was there to read and nothing
+#: read it. A cell whose candidate answered and said nothing holds nothing for a claim reading to be about, so it is not
+#: one, nor is one the harness faulted, which answered nothing.
+_UNREAD_JUDGED_OUTCOMES: frozenset[str] = _NULL_JUDGED_OUTCOMES - {
+    ResultOutcome.INFRA_EXCLUDE.value,
+    CLAIM_SILENT_OUTCOME,
+}
+
+
+def projected_readings(records: Iterable[ScoreRecord]) -> dict[str, frozenset[str]]:
+    """The judged readings each case holds a value of that only the projection carries: a claim's, a unit dimension's and
+    the two reserved axes'. What a trial's own rubric scores say of its case is
+    :func:`~threetears.evals.kernel.scoring.case_readings`.
+
+    :param records: The projected rows, of every arm.
+    :return: Their names, by case, for the cases with one.
+    """
+    cases: dict[str, set[str]] = {}
+    for name, record in judged_values(list(records)):
+        if record.instrument is not None or record.unit_dim is not None or name in RESERVED_DIM_IDS:
+            cases.setdefault(record.test_case_id, set()).add(name)
+    return {case: frozenset(names) for case, names in cases.items()}
+
+
+def unanswered_cases(results: Iterable[ResultView]) -> frozenset[str]:
+    """The cases no arm answered: every trial of them that the setup did not lose, its candidate failed.
+
+    Nothing was read there, so nothing says what applies, and a bar takes its own measure to
+    (:func:`~threetears.evals.analysis.bundle.bars.bar_adjudications`). Told by the failure and not by what a trial
+    holds: a failed trial's goal checks are filled in as failed.
+
+    :param results: Every trial the caller reads, of every arm and set-up.
+    :return: Their ids.
+    """
+    outcomes: dict[str, set[ResultOutcome]] = {}
+    for result in results:
+        outcomes.setdefault(result.test_case_id, set()).add(classify_result(result))
+    failed, answered = ResultOutcome.CANDIDATE_FAIL, ResultOutcome.OK
+    return frozenset(case for case, came in outcomes.items() if failed in came and answered not in came)
+
+
+def unread_by_case(
+    members: Iterable[ResultView],
+    judged_rows: Mapping[str, list[ScoreRecord]],
+    applying: Mapping[str, frozenset[CaseReading]],
+    projected: Mapping[str, frozenset[str]],
+    catalog: Mapping[str, MetricDescriptor],
+) -> dict[CaseReading, dict[str, int]]:
+    """How many of a cell's trials each reading applies to and was not read on, by case: what a comparison, a guardrail
+    and a bar on the reading count at each end of its scale before they claim anything of it.
+
+    What a trial's own checks, measures and rubric dimensions left unread is
+    :func:`~threetears.evals.kernel.scoring.unread_readings`, a trial its candidate failed included. Two things only the
+    projection and the catalog say:
+
+    - **A claim reading or a unit dimension's** is a share or a rate of what the candidate said. An answered trial is
+      unread on it where its row says so (:data:`_UNREAD_JUDGED_OUTCOMES`); one that said nothing, or has no row, held
+      nothing for it to read, which is an answer. A trial its candidate failed gave no such answer: what it would have
+      said is as unknown as how it would have been judged, so it is unread on each its case was read on elsewhere, and
+      one that said something first is read on that.
+    - **A measure of a turn's time or spend** (:func:`~threetears.evals.analysis.bundle.measures.in_population`) does not
+      apply to a trial its candidate failed before taking a turn, so such a trial is not unread on it.
+
+    :param members: The cell's results, faulted and failed ones included.
+    :param judged_rows: Projected judged-score rows by result id.
+    :param applying: What each case was read on, over every arm (:func:`~threetears.evals.kernel.scoring.case_readings`).
+    :param projected: The readings only the projection carries that each case holds, over every arm
+        (:func:`projected_readings`).
+    :param catalog: The measures the caller reads, described, by name.
+    :return: ``{reading: {test_case_id: trials}}``, for the readings and cases with one, cases in order.
+    """
+    found: dict[CaseReading, dict[str, int]] = {}
+    for result in sorted(members, key=lambda one: one.test_case_id):
+        outcome = classify_result(result)
+        if outcome is ResultOutcome.INFRA_EXCLUDE:
+            continue
+        rows = judged_rows.get(result.id, [])
+        lacking = projected.get(result.test_case_id, frozenset()) - {name for name, _ in judged_values(rows)}
+        if outcome is ResultOutcome.OK:
+            lacking &= RESERVED_DIM_IDS
+        unread = {*unread_readings(result, applying), *(("judged", name) for name in lacking)}
+        for dimension, record in judged_rows_with_nulls(rows):
+            if record.value is None and record.outcome in _UNREAD_JUDGED_OUTCOMES:
+                unread.add(("judged", dimension))
+        for reading in sorted(unread):
+            measure = catalog.get(reading[1]) if reading[0] == "measure" else None
+            if measure is not None and not in_population(summary_population(measure, "scored"), result):
+                continue
+            cases = found.setdefault(reading, {})
+            cases[result.test_case_id] = cases.get(result.test_case_id, 0) + 1
+    return found
+
+
+def failed_by_case(
+    members: Iterable[ResultView],
+    judged_rows: Mapping[str, list[ScoreRecord]],
+    applying: Mapping[str, frozenset[CaseReading]],
+    projected: Mapping[str, frozenset[str]],
+    catalog: Mapping[str, MetricDescriptor],
+) -> dict[CaseReading, dict[str, int]]:
+    """:func:`unread_by_case` over the trials the cell's candidate failed alone. On a measure that declares no range
+    nothing bounds what they would have read, so a claim in the cell's favour is not made."""
+    failed = [one for one in members if classify_result(one) is ResultOutcome.CANDIDATE_FAIL]
+    return unread_by_case(failed, judged_rows, applying, projected, catalog) if failed else {}
 
 
 def judged_measures(
@@ -283,6 +392,7 @@ def judged_measures(
             pending = [row for row in rows if row.outcome == CLAIM_PENDING_OUTCOME]
             unread = [row for row in rows if row.outcome == CLAIM_UNREAD_OUTCOME]
             silent = [row for row in rows if row.outcome == CLAIM_SILENT_OUTCOME]
+            unchecked = [row for row in rows if row.outcome == CLAIM_UNCHECKED_OUTCOME]
             unit_lost = [row for row in rows if row.outcome == UNIT_LOST_OUTCOME]
             counted = [row for row in rows if row.outcome not in _UNCOUNTED_JUDGED_OUTCOMES]
             valued = [row for row in counted if row.value is not None]
@@ -310,6 +420,7 @@ def judged_measures(
                         - len(pending)
                         - len(unread)
                         - len(silent)
+                        - len(unchecked)
                         - len(unit_lost)
                     ),
                     n_cannot_tell=len(cannot_tell),
@@ -317,6 +428,10 @@ def judged_measures(
                     n_claim_pending=len(pending),
                     n_claim_unread=len(unread),
                     n_claim_silent=len(silent),
+                    n_claim_unchecked=len(unchecked),
+                    n_claims_dropped=(
+                        0 if criterion is None else _claims_dropped(results_by_cell[key], dimension, criterion)
+                    ),
                     n_unit_lost=len(unit_lost),
                     n_units=0 if unit_dim is None else _units_scored(scored, unit_dim, key, valued),
                     n_web_skipped=(0 if criterion is None else _web_skipped_cells(results_by_cell[key], criterion)),
@@ -454,17 +569,21 @@ def _judges_of(
 
 
 def _web_skipped_cells(members: Sequence[ResultView], criterion: str) -> int:
-    """How many of a cell's results hold a claim the criterion's web check skipped past its budget (the cost cap or the
-    deadline included).
+    """How many of a cell's results hold a claim the criterion's web check left unchecked that a resume or a rerun may
+    reach: one the judge doubted, past the web budget or cut by the cost cap or the deadline; or one the criterion
+    nominated (a web budget that nominates uncited claims) that the cost cap or the deadline cut.
 
     A web step that failed is a cause apart (:func:`_web_lost_cells`, its own caveat), and so is a claim a grade made
-    again from what the cell stored had no stored check for (:func:`_web_unstored_cells`), which no budget skipped.
+    again from what the cell stored had no stored check for (:func:`_web_unstored_cells`), which no budget skipped. A
+    claim the criterion nominated past the cell's ``max_checked_per_cell`` is the opt-in's designed reach, which a rerun
+    would skip again: the undetermined_skipped reading counts it, and no caveat does (``web_skipped_criterion``). A tally
+    of claims stored before they said they were cut (``GradedClaim.web_cut``) counts a cut one there too.
     """
     return sum(
         1
         for result in members
         if (tally := result.claim_tallies.get(criterion)) is not None
-        and any(entry.web_skipped > entry.web_unstored for entry in tally.by_judge)
+        and any(entry.web_skipped - entry.web_unstored - entry.web_skipped_criterion > 0 for entry in tally.by_judge)
     )
 
 
@@ -479,16 +598,31 @@ def _web_unstored_cells(members: Sequence[ResultView], criterion: str) -> int:
     )
 
 
+def _claims_dropped(members: Sequence[ResultView], dimension: str, criterion: str) -> int:
+    """How many items the criterion's extraction dropped over an arm's results: claims a truth reading never counts,
+    so an arm dropped from more reads fewer false claims. 0 on a groundedness reading, whose bracket carries them."""
+    if claim_reading_question(dimension, criterion=criterion) == f"{criterion}.grounded":
+        return 0
+    return sum(tally.dropped for result in members if (tally := result.claim_tallies.get(criterion)) is not None)
+
+
 #: The level the test of claim losses across arms rejects at: a reading whose losses it calls uneven is withheld.
 _CLAIM_LOSS_LEVEL = 0.05
 
 #: The outcomes of a claim reading's row that leave a cell the reading could have been read on with no reading: its
-#: criterion lost it, its candidate said nothing in it, the host's reader could not read it, or its tally still waits
-#: on its stored grade. Each is missing data that may track arm (an arm going quiet on its hard cells lowers its false
+#: criterion lost it, its candidate said nothing in it, nothing is on record as able to check its claims, the host's
+#: reader could not read it, or its tally still waits on its stored grade. Each is missing data that may track arm (an arm going quiet on its hard cells lowers its false
 #: claims by selection), so the test of uneven loss counts them alike. Only a lost cell counts as a loss; a pending one
 #: normally settles on its own, so a reading withheld for an uneven backlog is read again once it settles.
 _UNREAD_CLAIM_OUTCOMES: frozenset[str] = frozenset(
-    {CLAIM_LOST_OUTCOME, CLAIM_SILENT_OUTCOME, CLAIM_UNREAD_OUTCOME, CLAIM_PENDING_OUTCOME, UNIT_LOST_OUTCOME}
+    {
+        CLAIM_LOST_OUTCOME,
+        CLAIM_SILENT_OUTCOME,
+        CLAIM_UNCHECKED_OUTCOME,
+        CLAIM_UNREAD_OUTCOME,
+        CLAIM_PENDING_OUTCOME,
+        UNIT_LOST_OUTCOME,
+    }
 )
 
 
@@ -763,7 +897,9 @@ def _no_turn(members: list[ResultView]) -> int:
     )
 
 
-def cell_arm_exclusions(results_by_cell: Mapping[CellKey, list[ResultView]]) -> list[ArmExclusions]:
+def cell_arm_exclusions(
+    results_by_cell: Mapping[CellKey, list[ResultView]], standard: PassStandard
+) -> list[ArmExclusions]:
     """Each arm's excluded trials by cause, and the caps the truncated ones' judge calls were sent.
 
     One entry per cell, in coordinate order, over every result the cell holds, each classified once by
@@ -772,7 +908,12 @@ def cell_arm_exclusions(results_by_cell: Mapping[CellKey, list[ResultView]]) -> 
     (:func:`~threetears.evals.kernel.result_condition.judge_truncated_dims`), as each call's completion reported what
     it was sent; one that reported nothing makes the arm's cap unreported rather than guessed.
 
+    Where the aspect declares the checks its pass is made of, each trial is counted here as it is on the scoreboard
+    (:func:`~threetears.evals.kernel.scoring.trial_verdict`): one whose missing judging that pass never reads is usable,
+    and one that pass was never read on is lost to that.
+
     :param results_by_cell: Each cell's results (:func:`group_results_by_cell`).
+    :param standard: What the aspect holds a trial to.
     :return: The arms' exclusions.
     """
     arms: list[ArmExclusions] = []
@@ -781,7 +922,7 @@ def cell_arm_exclusions(results_by_cell: Mapping[CellKey, list[ResultView]]) -> 
         caps: set[int] = set()
         unreported = False
         for result in members:
-            cause = trial_exclusion(result)
+            cause = _lost_to(result, standard)
             if cause is None:
                 continue
             by_cause[cause] += 1
@@ -804,6 +945,17 @@ def cell_arm_exclusions(results_by_cell: Mapping[CellKey, list[ResultView]]) -> 
             )
         )
     return arms
+
+
+def _lost_to(result: ResultView, standard: PassStandard) -> ExclusionCause | None:
+    """What left one trial out of its arm's readings, or None; under declared pass checks, what left it out of the pass."""
+    cause = trial_exclusion(result)
+    if not standard.pass_checks:
+        return cause
+    verdict = trial_verdict(result, standard)
+    if verdict.state != "lost":
+        return None
+    return "pass_unread" if verdict.cause == "pass_unread" else cause
 
 
 def differential_exclusions(
@@ -1055,4 +1207,8 @@ __all__ = [
     "member_run_ids",
     "non_faulted",
     "took_no_turn",
+    "projected_readings",
+    "unanswered_cases",
+    "unread_by_case",
+    "failed_by_case",
 ]

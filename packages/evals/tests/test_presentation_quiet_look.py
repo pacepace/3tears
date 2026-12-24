@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import colorsys
 import html
+import itertools
+import math
 import re
 from functools import cache
 from pathlib import Path
@@ -38,9 +40,10 @@ from threetears.evals.analysis.report.chart_svg import chart_drawing
 from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.html_parts import KIT_JS, check_header_links, escape, table_html
+from threetears.evals.analysis.report.kit_colours import ink_on
 from threetears.evals.analysis.report.model import TableCell, TableColumn
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.style import CANNOT_TELL_APART, CHECK_LINK_TITLE
+from threetears.evals.analysis.style import UNDECIDED_TERM, CHECK_LINK_TITLE
 from threetears.evals.kernel.report_doc import ReportDoc
 
 from packages.evals.tests.campaign_page_support import kairo_page
@@ -76,14 +79,17 @@ def _doc() -> DocPage:
 
 
 @cache
+def _page(name: str) -> str:
+    """One of :func:`_pages`, built alone, so a test reading one page builds no other."""
+    with frozen_clock():
+        if name == "doc":
+            return doc_page_html(_doc())
+        return campaign_report_html(kairo_page(), static=name == "campaign static")
+
+
 def _pages() -> dict[str, str]:
     """A code page, drawn and static, and a written report's page: every stylesheet the package serves."""
-    with frozen_clock():
-        return {
-            "campaign": campaign_report_html(kairo_page()),
-            "campaign static": campaign_report_html(kairo_page(), static=True),
-            "doc": doc_page_html(_doc()),
-        }
+    return {name: _page(name) for name in ("campaign", "campaign static", "doc")}
 
 
 def _style(page: str) -> str:
@@ -244,7 +250,8 @@ def test_quiet_text_reads_at_four_and_a_half_to_one_on_every_ground(theme: str) 
 @pytest.mark.parametrize("theme", list(_THEMES))
 def test_an_arm_s_colour_stands_as_a_mark_and_carries_its_tag_s_letter(theme: str) -> None:
     """Production, 0.94: the third arm's green drew at 2.8:1 on the surface. Each arm's colour stands at 3:1 or more
-    against the page and its cards (WCAG 1.4.11), and its tag's letter, the kit's on-fill, reads at 4.5:1 on it."""
+    against the page and its cards (WCAG 1.4.11), and its tag's letter, the ink a chip draws it in, reads at 4.5:1 on
+    it."""
     weak = {
         (arm, ground): round(_contrast(theme, arm, ground), 2)
         for arm in _ARMS
@@ -252,9 +259,9 @@ def test_an_arm_s_colour_stands_as_a_mark_and_carries_its_tag_s_letter(theme: st
         if _contrast(theme, arm, ground) < 3
     }
     weak |= {
-        (arm, "--on-fill"): round(_contrast(theme, "--on-fill", arm), 2)
+        (arm, letter): round(_contrast(theme, letter, arm), 2)
         for arm in _ARMS
-        if _contrast(theme, "--on-fill", arm) < 4.5
+        if _contrast(theme, letter := ink_on(f"var({arm})", ("--on-fill", "--surface")), arm) < 4.5
     }
     assert not weak, f"{theme}: {weak}"
 
@@ -272,6 +279,63 @@ def test_no_arm_s_colour_shares_a_hue_family_with_a_status_colour(theme: str) ->
         < 40
     }
     assert not near, f"{theme}: arm hues within 40 degrees of a status hue: {near}"
+
+
+#: What a reader with no red cone, no green cone and no blue cone sees of linear sRGB (Machado, Oliveira and Fernandes
+#: 2009, severity 1.0), a row per channel; and with every cone, unchanged.
+_SEEN_WITHOUT: dict[str, tuple[tuple[float, float, float], ...]] = {
+    "none": ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+    "red": ((0.152286, 1.052583, -0.204868), (0.114503, 0.786281, 0.099216), (-0.003882, -0.048116, 1.051998)),
+    "green": ((0.367322, 0.860646, -0.227968), (0.280085, 0.672501, 0.047413), (-0.011820, 0.042940, 0.968881)),
+    "blue": ((1.255528, -0.076749, -0.178779), (-0.078411, 0.930809, 0.147602), (0.004733, 0.691367, 0.303900)),
+}
+
+
+def _seen_apart(theme: str, one: str, other: str, without: str) -> float:
+    """How far apart tokens ``one`` and ``other`` stand in ``theme``, in OKLab x100, as a reader without the ``without``
+    cone sees them."""
+    tokens = _tokens(theme)
+
+    def seen(token: str) -> tuple[float, float, float]:
+        linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in _rgb(f"var({token})", tokens)]
+        r, g, b = (
+            min(1.0, max(0.0, sum(k * c for k, c in zip(row, linear, strict=True)))) for row in _SEEN_WITHOUT[without]
+        )
+        long = math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+        medium = math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+        short = math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+        return (
+            0.2104542553 * long + 0.7936177850 * medium - 0.0040720468 * short,
+            1.9779984951 * long - 2.4285922050 * medium + 0.4505937099 * short,
+            0.0259040371 * long + 0.7827717662 * medium - 0.8086757660 * short,
+        )
+
+    return 100 * math.dist(seen(one), seen(other))
+
+
+def _floor(one: str, other: str, without: str, floor: float) -> float:
+    """How far apart two of a chart's colours have to stand to a reader without the ``without`` cone."""
+    if (one, other) == ("--s1", "--s2") and without != "blue":
+        return 15.0
+    return 12.0 if other == "--ink-2" and without == "none" else floor
+
+
+@pytest.mark.parametrize("theme", list(_THEMES))
+def test_any_two_arms_stay_apart_with_and_without_full_colour_vision(theme: str) -> None:
+    """The owner, 2026-12-24, on a two-arm cost chart: the blue and the magenta were not colour-blind safe. They stood 9.7
+    apart to a reader without red cones, and past two arms several pairs stood under 5, one colour to those readers.
+    Every pair of arm colours, the control's ink-gray among them, stands 8 or more apart to a reader without red or
+    green cones and 5 to one without blue (far rarer), and the first two arms 15 to either of the first. To full colour
+    vision two arms stand 15 or more apart, and an arm 12 from the ink-gray, which no other arm is drawn in."""
+    drawn = (*_ARMS, "--ink-2")
+    floors = {"none": 15.0, "red": 8.0, "green": 8.0, "blue": 5.0}
+    close = {
+        (one, other, without): round(apart, 1)
+        for one, other in itertools.combinations(drawn, 2)
+        for without, floor in floors.items()
+        if (apart := _seen_apart(theme, one, other, without)) < _floor(one, other, without, floor)
+    }
+    assert not close, f"{theme}: too close for a colour-blind reader: {close}"
 
 
 # =============================================================================
@@ -317,21 +381,18 @@ def test_a_code_page_s_title_is_a_label_at_twenty_px() -> None:
     """The code page's title is the campaign's name, a label over the lead: it sets at the scale's 20 px step, where
     a written report's headline keeps the hero size."""
     for name in ("campaign", "campaign static"):
-        rules = _top_rules(_style(_pages()[name]))
+        rules = _top_rules(_style(_page(name)))
         assert rules["article > header > h1"].get("font-size") == "var(--t-lg)", name
-    assert _top_rules(_style(_pages()["doc"]))["h1"]["font-size"] == "var(--t-hero)"
+    assert _top_rules(_style(_page("doc")))["h1"]["font-size"] == "var(--t-hero)"
 
 
-def test_a_headline_over_ninety_characters_sets_in_at_twenty_px() -> None:
-    """Production, 0.94: a 40-word writer headline was set at the hero size and ran six lines at 1104 px, the size a
-    one-word campaign id got too. A headline over 90 characters is classed ``long``, which sets at the scale's 20 px
-    step; one of 90 keeps the hero size."""
-    assert '<h1 class="long">' in _pages()["doc"], "the control: Kairo's 148-character headline"
-    for length, opened in ((90, "<h1>"), (91, '<h1 class="long">')):
-        page = doc_page_html(_doc().model_copy(update={"headline": "a" * length}))
-        assert f"{opened}{'a' * length}</h1>" in page, (length, page.split("<h1", 1)[1][:120])
-    long = _top_rules(_style(_pages()["doc"]))["h1.long"]
-    assert long["font-size"] == "var(--t-lg)", long
+def test_a_written_page_s_headline_sets_at_the_hero_size_whatever_it_says() -> None:
+    """Production, 0.94: a 40-word writer headline ran six lines at the hero size, so a long one was set smaller. A
+    headline past 90 characters is refused where it is written, so a page has one headline size and none for a
+    paragraph."""
+    rules = _top_rules(_style(_pages()["doc"]))
+    assert '<h1 dir="auto">' in _pages()["doc"] and "h1.long" not in rules
+    assert rules["h1"]["font-size"] == "var(--t-hero)"
 
 
 def _diff_heatmap() -> ChartBlock:
@@ -458,7 +519,7 @@ def test_a_header_term_is_underlined_dotted_at_its_first_header_only() -> None:
     assert len(links) == 2, markup
     assert 'class="seen"' not in links[0] and 'class="seen"' in links[1], links
     for name in ("campaign", "doc"):
-        rules = _top_rules(_style(_pages()[name]))
+        rules = _top_rules(_style(_page(name)))
         assert (
             rules["th a"]["text-decoration"] == "underline dotted" and rules["th a.seen"]["text-decoration"] == "none"
         )
@@ -466,7 +527,7 @@ def test_a_header_term_is_underlined_dotted_at_its_first_header_only() -> None:
     # told by its title, the term's sentence; a goal check's link carries one title for every check and is left out.
     headed = [
         (found.group(1), 'class="seen"' in anchor)
-        for cell in re.findall(r"<th\b[^>]*>.*?</th>", _pages()["campaign"], re.S)
+        for cell in re.findall(r"<th\b[^>]*>.*?</th>", _page("campaign"), re.S)
         for anchor in re.findall(r"<a\b[^>]*>", cell)
         if (found := re.search(r'title="([^"]+)"', anchor)) is not None and found.group(1) != escape(CHECK_LINK_TITLE)
     ]
@@ -475,7 +536,7 @@ def test_a_header_term_is_underlined_dotted_at_its_first_header_only() -> None:
     for title, seen in headed:
         assert seen == (title in first), title
         first.add(title)
-    prose = re.findall(r'<a class="term"[^>]*>', _pages()["campaign"])
+    prose = re.findall(r'<a class="term"[^>]*>', _page("campaign"))
     assert prose and not any("seen" in anchor for anchor in prose)
 
 
@@ -550,23 +611,23 @@ def test_the_undecided_reading_is_linked_once_inline_else_after_the_line() -> No
     """The verdict line links the undecided reading in its sentence form where that form stands whole in one piece of
     the line; where it does not (cut by the bold, or longer than the form allows), the line links the term after its
     words, so it is never left unlinked."""
-    bracketed = "(cannot tell apart)</a>"
+    bracketed = "(undecided)</a>"
     inline = _verdict_line(
         _lead(
-            "Pass rate: the evidence cannot tell v2 and production apart. Of 3.",
-            ["Pass rate: the evidence cannot tell v2 and production apart"],
-            CANNOT_TELL_APART,
+            "Pass rate: the evidence leaves v2 and production undecided. Of 3.",
+            ["Pass rate: the evidence leaves v2 and production undecided"],
+            UNDECIDED_TERM,
         )
     )
-    assert re.findall(r"<a\b[^>]*>(.*?)</a>", inline) == ["cannot tell v2 and production apart"], inline
+    assert re.findall(r"<a\b[^>]*>(.*?)</a>", inline) == ["leaves v2 and production undecided"], inline
     cut = _verdict_line(
         _lead(
-            "Pass rate: the evidence cannot tell v2 and production apart. Of 3.",
-            ["Pass rate: the evidence cannot tell v2"],
-            CANNOT_TELL_APART,
+            "Pass rate: the evidence leaves v2 and production undecided. Of 3.",
+            ["Pass rate: the evidence leaves v2"],
+            UNDECIDED_TERM,
         )
     )
-    long = _verdict_line(_lead(f"The evidence cannot tell {'v2, ' * 50}and production apart.", [], CANNOT_TELL_APART))
+    long = _verdict_line(_lead(f"The evidence leaves {'v2, ' * 50}and production undecided.", [], UNDECIDED_TERM))
     for line in (cut, long):
         assert line.endswith(bracketed) and len(re.findall(r"<a\b", line)) == 1, line
 
@@ -590,15 +651,15 @@ def test_the_campaign_lead_sets_its_decisions_in_bold_in_its_rows_and_pairs_form
     )
     assert bold[:2] == [
         "Pass rate on billing: v2 against production shown worse",
-        "Pass rate on billing: v3 against production unclear",
+        "Pass rate on billing: v3 is 5 points lower than production, no clear difference",
     ]
-    assert len(bold) == 9 and "Of 20 cases each, production passed 18 and v2 6." in regular, (bold, regular)
+    assert len(bold) == 9 and ": luck alone would do this almost always" in regular, (bold, regular)
     pairs = s2_choice()
     bold, regular = _bold_and_regular(
         campaign_report_html(build_campaign_report(pairs.campaign, pairs.readings, pairs.reports))
     )
     assert bold == [
-        "The evidence cannot tell alpha and beta apart, alpha ahead of gamma, the evidence cannot tell beta and gamma apart"
+        "The evidence leaves alpha and beta undecided, alpha ahead of gamma, the evidence leaves beta and gamma undecided"
     ], bold
     assert regular.strip() == ".", regular
 
@@ -615,7 +676,7 @@ _HYPHENATED_MODEL = "qwen3.8-flash"
 @cache
 def _doc5() -> DocPage:
     """Kairo round 2's written report (prototype 5): Method terms carrying caveats, a made line, and a hyphenated
-    model's name in its headline, lede and decision cards."""
+    model's name in its entries, its table and its claims."""
     name = "prototype5/kairo"
     with frozen_clock():
         return build(
@@ -625,12 +686,13 @@ def _doc5() -> DocPage:
         )
 
 
-def test_a_model_s_name_in_the_headline_lede_and_cards_is_held_whole() -> None:
+def test_a_model_s_name_in_the_headline_table_entries_and_claims_is_held_whole() -> None:
     """Discodon's acceptance page broke ``qwen3.8-`` / ``flash`` across its headline's lines: a table's cell held a
     hyphenated word whole, running text did not. Every place the written page's body prints the name above its
-    appendix (headline, lede, cards, claims, captions, code's lines, chart values) holds it as one word
+    appendix (headline, comparison table, entries, claims, captions, code's lines, chart values) holds it as one word
     (``span.id``); the masthead, a row of labelled parts, is left flat."""
-    page = doc_page_html(_doc5())
+    headed = _doc5().model_copy(update={"headline": f"Keep September: {_HYPHENATED_MODEL} costs more"})
+    page = doc_page_html(headed)
     first = page[page.index("<body") : page.index('data-part="appendix"')]
     # The masthead is a flat row of labelled spans a host reads part by part, not running text.
     first = re.sub(r'<div class="mast">.*?</div>', "", first, count=1, flags=re.S)
@@ -702,27 +764,35 @@ def test_at_688_px_a_name_never_breaks_at_its_hyphen_and_the_appendix_ends_quiet
 # =============================================================================
 
 
+#: Each fault the render check must fail a page for: the rule put in the page's stylesheet, and the check's line
+#: that names it.
+_RENDER_FAULTS = {
+    "faint": ("th{color:color-mix(in srgb,var(--muted) 50%,var(--surface))!important}", "contrast:"),
+    "stray": ("p{font-size:13px!important}", "sizes:"),
+    "boxed": (".tbl{border:1px solid var(--line)!important}", "tables:"),
+    "filled": ("thead th{background:var(--sunk)!important}", "tables:"),
+}
+
+
 @pytest.mark.browser
-def test_the_render_check_holds_contrast_type_and_tables_in_both_themes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fault", [None, *_RENDER_FAULTS], ids=lambda fault: fault or "as served")
+@pytest.mark.parametrize("name", ["campaign", "doc"])
+def test_the_render_check_holds_contrast_type_and_tables_in_both_themes(
+    name: str, fault: str | None, tmp_path: Path
+) -> None:
     """``scripts/check.py`` passes Kairo's campaign page and written report at 1200, 1104, 688 and 390 px, light and
     dark, and fails each page with one fault put in: faint header text, a size off the scale, a boxed table, a filled
-    header row."""
+    header row. Each page and fault is a check of its own, one render check each."""
     reason = chromium_unavailable()
     if reason is not None:
         pytest.skip(f"headless Chromium cannot launch: {reason}")
-    faults = (
-        ("faint", "th{color:color-mix(in srgb,var(--muted) 50%,var(--surface))!important}", "contrast:"),
-        ("stray", "p{font-size:13px!important}", "sizes:"),
-        ("boxed", ".tbl{border:1px solid var(--line)!important}", "tables:"),
-        ("filled", "thead th{background:var(--sunk)!important}", "tables:"),
-    )
-    for name in ("campaign", "doc"):
-        good = tmp_path / f"{name}.html"
-        good.write_text(_pages()[name], encoding="utf-8")
-        checked, runs = render_checked(good, tmp_path / "shots")
+    page = tmp_path / f"{name}-{fault or 'as served'}.html"
+    if fault is None:
+        page.write_text(_page(name), encoding="utf-8")
+        checked, runs = render_checked(page, tmp_path / "shots")
         assert checked.returncode == 0 and len(runs) == 8, checked.stdout + checked.stderr
-        for fault, rule, said in faults:
-            bad = tmp_path / f"{name}-{fault}.html"
-            bad.write_text(_pages()[name].replace("</style>", f"{rule}</style>", 1), encoding="utf-8")
-            checked, _ = render_checked(bad, tmp_path / "shots")
-            assert checked.returncode == 1 and said in checked.stdout, (name, fault, checked.stdout)
+        return
+    rule, said = _RENDER_FAULTS[fault]
+    page.write_text(_page(name).replace("</style>", f"{rule}</style>", 1), encoding="utf-8")
+    checked, _ = render_checked(page, tmp_path / "shots")
+    assert checked.returncode == 1 and said in checked.stdout, (name, fault, checked.stdout)

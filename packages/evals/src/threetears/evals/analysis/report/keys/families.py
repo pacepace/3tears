@@ -76,20 +76,20 @@ from threetears.evals.analysis.report.keys.prices import (
     _aspect_unanswered,
     _aspect_unanswered_arms,
     _cost_gap,
+    _cost_gap_scaled_with,
     _cost_gap_seconds,
     _cost_per_month,
     _frontier_count,
     _gain_arms,
     _gain_axes,
-    _gap_compares,
-    _means_of,
+    _gap_scaled_with,
     _overall_interval,
     _pooled,
     _pooled_arms,
     _pooled_keys,
     _price,
     _slice_arms,
-    _slice_compares,
+    _slice_scaled_with,
     _slice_price,
     _slice_seconds,
     _steps_count,
@@ -100,6 +100,8 @@ from threetears.evals.analysis.report.keys.prices import (
     _unspread_keys,
 )
 from threetears.evals.analysis.report.keys.reads import (
+    cost_set,
+    money_set,
     _ARM_FIELDS,
     _ASPECT_FIELDS,
     _A_REPLY_COST,
@@ -130,6 +132,10 @@ from threetears.evals.analysis.report.keys.reads import (
     _aspect_contrast,
     _aspect_contrast_arms,
     _aspect_contrasted,
+    _pair_arms,
+    _pair_contrast,
+    _pair_contrasted,
+    _pair_others,
     _aspect_depth,
     _aspect_family,
     _aspect_flip_margin,
@@ -161,6 +167,8 @@ from threetears.evals.analysis.report.keys.reads import (
     _judged_field,
     _judged_stat,
     _late_criterion_set_at,
+    _not_compared,
+    _not_compared_measures,
     _late_names,
     _late_set_at,
     _latency,
@@ -192,11 +200,14 @@ from threetears.evals.analysis.report.keys.reads import (
     _task_measures,
     _tasks,
     _the_page_s_cost,
+    _the_page_s_cost_change,
     _the_pass_rate,
     _uplift,
     _uplift_range,
 )
 from threetears.evals.analysis.report.keys.separation import _asked_reading_arms, _aspects, _named_reading_arms
+from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_FAMILY
+from threetears.evals.analysis.report.keys.multiples import cost_multiples, multiplied_arms, multiplied_measures
 from threetears.evals.analysis.report.keys.settle import (
     _ARM,
     _ASPECT_STRATUM,
@@ -258,9 +269,13 @@ _FAMILIES: tuple[_Family, ...] = (
         _keyed("<arm>", lambda ri: dict.fromkeys(c.arm for c in ri.contrasts)),
         _Ids("<measure>", _contrasted),
         _Statistic(_CONTRAST_STATISTICS),
-        what="a corrected contrast of an arm against the control on a measure or judged dimension",
+        what="a corrected contrast of an arm against the control on a measure or judged dimension; `luck` is how often "
+        "two identical arms would differ this much, `verdict` what the delta comes to by it (`likely worse`), and `range` how big "
+        "the delta could be by the same reading, holding zero exactly where luck is over 10% (`interval` is the stricter "
+        "test's, which gates and margins are read on); "
+        "`aa_delta` and `aa_luck` are how far two copies of one arm read apart on it, where one was run twice",
         resolve=_contrast,
-        compares=lambda ri, values: _means_of(ri, values[1]),
+        scaled_with=lambda ri, values: money_set(ri, values[1]),
     ),
     _family_of(
         _Word("judged"),
@@ -377,7 +392,8 @@ _FAMILIES: tuple[_Family, ...] = (
     _family_of(
         _Word("cost.uplift"),
         _CANDIDATE,
-        what="how much more a candidate costs than the control, as a share of the control's cost",
+        what="how much more a candidate costs than the control, as a share of the control's cost; over the cases both "
+        "ran where their own costs cover different ones",
         resolve=_uplift,
         derived=True,
     ),
@@ -423,14 +439,28 @@ _FAMILIES: tuple[_Family, ...] = (
     _family_of(
         *_ON_ASPECT,
         _Word("contrast"),
+        _Ids("<to>", _pair_arms),
+        _Word("from"),
+        _Ids("<from>", _pair_others),
+        _Ids("<measure>", _pair_contrasted),
+        _Statistic(_CONTRAST_STATISTICS),
+        what="where the campaign names no control and marks no reference arm, one arm against another on one aspect: "
+        "`<to>` minus `<from>`, untested, as contrasts_list lists the pairs",
+        resolve=_pair_contrast,
+        scaled_with=lambda ri, values: money_set(ri, values[3]),
+    ),
+    _family_of(
+        *_ON_ASPECT,
+        _Word("contrast"),
         _Ids("<arm>", _aspect_contrast_arms),
         _Ids("<measure>", _aspect_contrasted),
         _Statistic(_CONTRAST_STATISTICS),
-        what="a corrected contrast on one aspect, where `contrast.` reads an arm and measure the input holds on more "
-        "than one",
+        what="a contrast on one aspect: an exploratory one, which `contrast.` never reads, or a corrected one, where "
+        "`contrast.` reads an arm and measure the input holds on more than one; in a campaign with no control, the arm "
+        "against its reference arm, untested",
         resolve=_aspect_contrast,
         example="aspects.answers.contrast.fast.v2.tone.kept.delta|pts",
-        compares=lambda ri, values: _means_of(ri, values[2]),
+        scaled_with=lambda ri, values: money_set(ri, values[2]),
     ),
     _family_of(
         *_ON_ASPECT,
@@ -692,6 +722,14 @@ _FAMILIES: tuple[_Family, ...] = (
         example="late_criteria.floor:answers/rate_drop/*.set_at",
     ),
     _family_of(
+        _Word("not_compared"),
+        _Ids("<measure>", _not_compared_measures),
+        what="the name of a measure the runs recorded and no arm is compared on, by its key: the only key that reads "
+        "one, so a page naming it says what could not be answered",
+        resolve=_not_compared,
+        example="not_compared.tone_lapses",
+    ),
+    _family_of(
         _Word("families"),
         _Ids("<family>", _family_places),
         _Statistic(_FAMILY_FIELDS, "<field>"),
@@ -711,12 +749,13 @@ _FAMILIES: tuple[_Family, ...] = (
         "1,000 of what the cost counts; `per_point` the cost gap per point gained (per unit off a points scale), its "
         "`_low` and `_high` ends read off `gain_interval`, the contrast's interval where the move is between the "
         "control and a candidate; an end the interval leaves open is refused as unbounded; `monthly_` fields at the "
-        "declared monthly volume. Cost is read as exact",
+        "declared monthly volume, an estimate (write `about`), refused where several aspects hold a cost: a price is then "
+        "the lead aspect's alone, and says so beside itself. Cost is read as exact",
         resolve=_price,
         derived=True,
         derived_note=_PRICE_NOTE,
         example="price.base.fast.v2.latency_ms.monthly_per_point",
-        compares=lambda ri, values: _gap_compares(ri, costs_per_thousand(ri), values[-1]),
+        scaled_with=lambda ri, values: _gap_scaled_with(cost_set(ri), values[-1]),
     ),
     _family_of(
         _Word("task"),
@@ -732,7 +771,7 @@ _FAMILIES: tuple[_Family, ...] = (
         resolve=_slice_price("task"),
         derived=True,
         derived_note=_PRICE_NOTE,
-        compares=_slice_compares("task"),
+        scaled_with=_slice_scaled_with("task"),
     ),
     _family_of(
         *_STRATUM,
@@ -745,7 +784,7 @@ _FAMILIES: tuple[_Family, ...] = (
         resolve=_slice_price("strata"),
         derived=True,
         derived_note=_PRICE_NOTE,
-        compares=_slice_compares("strata"),
+        scaled_with=_slice_scaled_with("strata"),
     ),
     _family_of(
         _Word("cells"),
@@ -759,7 +798,7 @@ _FAMILIES: tuple[_Family, ...] = (
         resolve=_slice_price("cells"),
         derived=True,
         derived_note=_PRICE_NOTE,
-        compares=_slice_compares("cells"),
+        scaled_with=_slice_scaled_with("cells"),
     ),
     _family_of(
         _Word("pooled"),
@@ -794,11 +833,22 @@ _FAMILIES: tuple[_Family, ...] = (
     _family_of(
         _Word("cost_per_month"),
         _keyed("<arm>", costs_per_thousand),
-        what="an arm's cost per month at the declared monthly volume",
+        what="an arm's cost per month at the declared monthly volume, an estimate: "
+        "write `about` before it; from the least to the most over the aspects where "
+        "several hold a cost, since the volume is the whole campaign's: a range, never a sum",
         resolve=_cost_per_month,
         derived=True,
         example="cost_per_month.base",
     ),
+    _family_of(
+        _Word("multiples"),
+        _keyed("<arm>", multiplied_arms),
+        _Ids("<measure>", multiplied_measures),
+        what="an arm's cost on a measure of money spent as a multiple of the control's, from the least to the most over "
+        "the aspects (`2.6 to 3.9 times`); one aspect's is its contrast's `multiple` (`3.4 times`)",
+        resolve=cost_multiples,
+    ),
+    COST_SOURCE_FAMILY,
     *_SEPARATION_FAMILIES,
     *_ASSUMED_FAMILIES,
     _family_of(
@@ -978,19 +1028,24 @@ _FAMILIES: tuple[_Family, ...] = (
         _keyed("<arm>", costs_per_thousand),
         _Ids("<arm>", _cost_gap_seconds),
         _Statistic(_COST_GAP_FIELDS, "<field>"),
-        what="two arms' costs apart, the first's minus the second's: `per_1k` per 1,000 of what the cost counts, "
-        "`monthly` per month at the declared monthly volume, `multiple` the first's cost over the second's, read with its "
+        what="two arms' costs apart, the first's minus the second's (over the cases both ran where their own costs cover "
+        "different ones, as the table and the chart read it), each from the least to the most over the aspects where "
+        "several hold a cost: `per_1k` per 1,000 of what the cost counts, "
+        "`monthly` per month at the declared monthly volume, an estimate (write `about`), `multiple` the first's cost over the second's, read with its "
         "unit under every filter (`21 times`, `2.4 times`: whole from ten up, one decimal below)",
         resolve=_cost_gap,
         derived=True,
+        ledger_as=_the_page_s_cost_change,
         example="cost.gap.fast.v2.base.multiple",
-        compares=lambda ri, values: _gap_compares(ri, costs_per_thousand(ri), values[-1]),
+        scaled_with=_cost_gap_scaled_with,
     ),
     _family_of(
         _Word("cost.unreported"),
         _keyed("<arm>", costs_per_thousand),
         _Statistic(_UNREPORTED_FIELDS, "<field>"),
-        what="an arm's cost where some of its trials report none: `missing` how many (trials run less the cost's "
+        what="an arm's cost where some of its trials' cost is not counted (withheld where part of a trial's work "
+        "was seeded or replayed and never paid for, such as a substituted delivery, or where none was reported; never "
+        "say they 'reported no cost'): `missing` how many (trials run less the cost's "
         "observations), `free` the cost per 1,000 had each cost nothing (the least the mean over every trial can be), "
         "`at_p95` had each cost the arm's own 95th percentile (a what-if, not a ceiling: the snapshot holds no "
         "highest cost); refused where the cost is not read off one measure's observations, one per trial",
@@ -1021,6 +1076,7 @@ _FAMILY_GROUPS: tuple[tuple[str, str, frozenset[str]], ...] = (
                 "depth",
                 "late_criteria",
                 "caveats",
+                "not_compared",
                 "overlap",
             }
         ),
@@ -1055,9 +1111,10 @@ _FAMILY_GROUPS: tuple[tuple[str, str, frozenset[str]], ...] = (
     ),
     (
         "cost",
-        "cost per 1,000 of what the cost counts and per month, cost uplift, a cost some trials did not report, the calls "
-        "that went unanswered beside it, and a move between options priced per point",
-        frozenset({"cost_per_1k", "cost", "price", "cost_per_month", "calls"}),
+        "cost per 1,000 of what the cost counts and per month, cost uplift, a cost as a multiple of the control's, a cost "
+        "some trials did not report, the calls "
+        "that went unanswered beside it, what each arm's cost is made of, and a move between options priced per point",
+        frozenset({"cost_per_1k", "cost", "cost_source", "multiples", "price", "cost_per_month", "calls"}),
     ),
     (
         "separation",

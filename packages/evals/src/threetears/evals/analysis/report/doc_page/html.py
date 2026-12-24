@@ -9,21 +9,31 @@ with no class, style or script of its own:
   order: where a run the document was written over did not finish, what stopped it, as a ``.callout.warn``
   (``data-part="stopped"``); on the page the campaign is served, where its evidence has moved since the document was
   written, what moved and to regenerate, as a ``.callout.warn`` (``data-part="moved"``); on a draft, that its
-  editor's review left findings open, as a ``.callout.warn`` (``data-part="draft"``); on a finished page with
-  findings open, how many, as a ``.callout`` (``data-part="open"``) linked to where they are listed; where part of a
+  editor's review left findings open, as a ``.callout.warn`` (``data-part="draft"``); where part of a
   stored document no longer reads, code's note, as a ``.callout.warn`` (``data-part="degraded"``);
-- ``.bluf``: the ``h1`` headline, the ``.lede``, the amber ``.flag`` where the document has one, the confidence
-  (``data-part="confidence"``: amber where caveats stay open or the evidence is weak, a muted ``.callout`` for plain
-  high; each caveat its label in bold, then its clause, a checked one as ``li.checked``), the ``.decision`` grid (an
-  entry set apart by its word as ``.rec``) and the options table (each recommended row ``tr.hl``);
-- each claim a ``section`` (``data-part="claim"``, ``id="claim-<place>"``) headed by its text at its weight's size
-  (an ``h2`` for a lead claim, an ``h3`` for support, a ``.takeaway`` paragraph for detail), then each evidence
-  block's ``.fig`` (or the table of its values), its caption and code's lines as ``.cap``;
+- ``.bluf``, page one: the ``h1`` headline; how weak the call is, only where it is weak (``.sure``); the ``.strip``, a
+  ``dl`` of what to do, how sure, what switching costs and what would change this, each only where something supplies it;
+  the ``.lede`` and the amber ``.flag`` where the document has one; the comparison table (``.versus``): a row per test
+  with what it tests under its name, each measure's columns side by side, how big its change could be drawn against no
+  change (or two amounts of money as two bars) and a verdict set stronger the less likely luck is; where several arms
+  are compared, a block of rows per test, an arm a row; under it the line saying what its drawn line and luck are; what
+  an aspect with no row of its own tests (``.tests``, ``data-part="tests"``), and the arms the table leaves out
+  (``.also``); the entries (``.points``), under an ``h2`` naming what they are read about, a ``dl`` of what each is and
+  what it says; and the caveats (``.before``, ``data-part="confidence"``): the ones page one says as an entry in a box of its own (``.weigh``), then the rest in one closed
+  ``<details>`` under their count, a checked one as ``li.checked``; and on a finished page with review findings open, how many (``.open``, ``data-part="open"``), linked
+  to where they are listed;
+- each claim a ``section`` (``data-part="claim"``, ``id="claim-<place>"``) headed by its first sentence at its weight's
+  size (an ``h2`` for a lead claim, an ``h3`` for support, a ``.takeaway`` paragraph for detail), what else it says as a
+  paragraph under it, then each evidence
+  block in its ``.evidence``: its caption as the ``.title`` line above it, its ``.fig`` (or the table of its values),
+  and code's lines under it as ``.cap``;
 - the explore table and the next steps, each its own ``section``;
-- the appendix under its ``.part`` divider (``data-part="appendix"``): the arms key, every table the input holds,
-  what was left out and why, Method under its own heading (``dl.method``), the review findings left open
-  (``id="findings"``), and the made line; the caveats a claim or a Method term lands, by label, as code's ``.cap``
-  line under it;
+- the appendix under its ``.part`` divider (``data-part="appendix"``), a short list of closed folds
+  (``details.record``), each summary a title and what is inside: the arms, every table the input holds
+  (:func:`~threetears.evals.analysis.report.parts.full_results.laid_out`), what was left out and why, Method
+  (``dl.method``), the checks, the review findings left open (``id="findings"``); then the made line, never folded; the
+  caveats a claim or a Method term lands, by label, as code's ``.cap`` line under it. A link's id sits inside its fold,
+  never on it: a browser opens a fold for a target within it, with no script, and leaves a targeted fold shut;
 - the kit's script, last, on the default page only.
 
 **Nothing written into a field can make the page run or load anything**, as on every page this package writes: every
@@ -35,33 +45,57 @@ the server as inline SVG.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.report.chart_levels import levels_said
+from threetears.evals.analysis.report.doc_page.appendix import first_arm, pass_rules, result_tables
 from threetears.evals.analysis.report.doc_page.model import (
+    DocCaveatLine,
     DocCheck,
     DocClaim,
+    DocCompare,
+    DocCompareGroup,
+    DocCompareRow,
     DocConfidence,
+    DocEntry,
     DocEvidence,
     DocFinding,
     DocNext,
     DocOmitted,
     DocPage,
-    DocTerm,
+    DocStripPart,
+    DocTest,
+    caveat_parts,
+    caveats_said,
     caveats_line,
     draft_line,
     masthead_parts,
     open_findings_line,
+    smaller_caveats,
 )
 from threetears.evals.analysis.report.doc_page.words import (
+    AGAINST_SAID,
     APPENDIX_TITLE,
+    BEFORE_RELYING,
     CHECKS_TITLE,
+    COMPARE_CANDIDATE,
+    COMPARE_CHANGE,
+    COMPARE_COSTS,
+    COMPARE_EXTRA,
+    COMPARE_OPTION,
+    COMPARE_PLACE,
+    COMPARE_VALUE,
     EVIDENCE_TITLE,
     FINDINGS_TITLE,
     METHOD_TITLE,
     NEXT_TITLE,
     OMITTED_TITLE,
+    OVER_COST,
+    OVER_ON,
+    OWN_FIGURE,
+    RANGE_LIKELY,
 )
 from threetears.evals.analysis.report.html_parts import (
     KIT_JS,
@@ -74,22 +108,26 @@ from threetears.evals.analysis.report.html_parts import (
     inline_html,
     one_line,
     page_head,
-    table_html,
 )
-from threetears.evals.analysis.report.parts.full_results import laid_out
+from threetears.evals.analysis.report.luck_words import LUCK_TAGS, SO_HEADER
+from threetears.evals.analysis.report.parts.appendix_words import (
+    CHECKS_SAID,
+    FINDINGS_SAID,
+    METHOD_SAID,
+    OMITTED_SAID,
+    PASS_RULE_HEADER,
+    PASS_RULE_TITLE,
+    counted,
+)
+from threetears.evals.analysis.report.parts.full_results import LaidTable, arms_laid, laid_out
 from threetears.evals.analysis.style import check_definition
-from threetears.evals.analysis.report.parts.model import PageArmsKey, PageMasthead, PageSlot
-from threetears.evals.analysis.report.parts.words import CONFIDENCE_LABEL
+from threetears.evals.analysis.report.parts.model import PageArmsKey, PageMasthead
+from threetears.evals.analysis.report.svg import amount_bars_svg, interval_glyph_svg
+from threetears.evals.analysis.report.words import label_case
 
 #: The module's entry point, which the campaign page's serializer calls for a report document's page (the report
 #: read).
 __all__ = ["doc_page_html"]
-
-#: The confidence forms set in the amber box: caveats stay open, or the evidence is weak.
-_AMBER_FORMS = frozenset({"high_if_immaterial", "low"})
-
-#: A wrapper the first screen's grid may narrow below its content's width, so a wide table scrolls in its own frame.
-_SHRINKS = ' style="min-width:0"'
 
 #: The flag's mark, hidden from a screen reader, which reads the words.
 _FLAG_MARK = '<b aria-hidden="true">!</b>'
@@ -98,7 +136,11 @@ _FLAG_MARK = '<b aria-hidden="true">!</b>'
 _CHECKED = ' class="checked"'
 
 #: Each claim weight's heading: its type size, and nothing else.
-_WEIGHT_TAGS = {"lead": ("<h2>", "</h2>"), "support": ("<h3>", "</h3>"), "detail": ('<p class="takeaway">', "</p>")}
+_WEIGHT_TAGS = {
+    "lead": ('<h2 dir="auto">', "</h2>"),
+    "support": ('<h3 dir="auto">', "</h3>"),
+    "detail": ('<p class="takeaway" dir="auto">', "</p>"),
+}
 
 
 def _prose(text: str) -> str:
@@ -128,29 +170,261 @@ def _masthead(masthead: PageMasthead, campaign: str) -> str:
     return '<div class="mast">' + "".join(spans) + "</div>"
 
 
-def _confidence(confidence: DocConfidence) -> str:
-    lines = [
-        f"<li{_CHECKED if line.checked else ''}><b>{escape(line.label)}.</b> {_prose(line.text)}</li>"
-        for line in confidence.caveats
-    ]
-    listed = f"<ul>{''.join(lines)}</ul>" if lines else ""
-    said = f"<b>{escape(CONFIDENCE_LABEL)}: {escape(confidence.words)}.</b>{listed}"
-    form = escape(confidence.form)
-    if confidence.form in _AMBER_FORMS:
-        return f'<div class="flag" data-part="confidence" data-form="{form}">{_FLAG_MARK}<div>{said}</div></div>'
-    return f'<div class="callout" data-part="confidence" data-form="{form}">{said}</div>'
+#: A range or a tag in a verdict's parentheses, which a line break never splits.
+_TOGETHER = re.compile(r"\([^()]*\)")
+
+#: What a cost's verdict opens on, which its column's head says.
+_COSTS = "costs "
 
 
-def _slot(slot: PageSlot) -> str:
-    css = ' class="rec"' if slot.highlighted else ""
+def _verdict(row: DocCompareRow, *, headed: bool) -> str:
+    """What the gap comes to over how often luck alone would give it, in one cell: a verdict and the figure it is read
+    from. A cost's drops the word its column's head says where it has one."""
+    words = row.so.removeprefix(_COSTS) if headed else row.so
+    if headed and row.strength != "none":
+        # The luck under it and its weight say the band, so the tag is not said twice.
+        words = words.replace(f" ({LUCK_TAGS[row.strength]})", "")
+    said = _TOGETHER.sub(lambda aside: aside.group().replace(" ", "\N{NO-BREAK SPACE}"), words)
+    # A verdict opening on its arm's name keeps the name as it is written; any other opens as a sentence does.
+    said = _said(said if row.arm and row.so.startswith(f"{row.arm} ") else label_case(said))
+    luck = f'<span class="luck">luck: {_said(row.luck)}</span>' if row.luck else ""
+    return f'<td class="so" data-luck="{row.strength}">{said}{luck}</td>'
+
+
+def _figure(value: str, said: str, *, first: bool = False) -> str:
+    """One figure, naming whose it is for a phone, which stacks a row and has no head over its figures."""
+    return f'<td class="r{" first" if first else ""}" data-of="{escape(said)}">{_said(value)}</td>'
+
+
+def _own(group: DocCompareGroup, arm: str) -> str:
+    return OWN_FIGURE["passes" if group.passes else "spend" if group.spend else "other"].format(arm=arm)
+
+
+def _drawn_range(row: DocCompareRow, span: float) -> str:
+    """How big the row's change could be, drawn against no change on the scale every row of its column shares, over the
+    same range in words; why there is none where there is none."""
+    if row.range is None:
+        return f'<td class="range"><span class="none">{_said(row.no_range)}</span></td>'
+    held = row.range
+    glyph = interval_glyph_svg(held.change, held.low, held.high, unit="", scale=(-span, span), said=held.title)
     return (
-        f'<div{css} data-slot="{escape(slot.key)}"><span class="k">{escape(slot.title)}</span>'
-        f'<span class="v">{_prose(slot.text)}</span></div>'
+        f'<td class="range" style="--arm:var({escape(row.token)})">{glyph}'
+        f'<span class="ends">{escape(RANGE_LIKELY.format(range=held.text))}</span></td>'
     )
 
 
+def _cells(row: DocCompareRow | None, group: DocCompareGroup, compare: DocCompare) -> str:
+    """One measure's cells of a row: the two figures or the arm's own, then what is drawn, then what it comes to."""
+    if row is None:
+        return "".join(f'<td class="{name}"></td>' for name in _columns(group, compare))
+    if group.spend and compare.several:
+        likely = f'<span class="ends">{escape(RANGE_LIKELY.format(range=row.range.text))}</span>' if row.range else ""
+        extra = _said(row.change or row.value)
+        return f'<td class="r first" data-of="{escape(COMPARE_EXTRA)}">{extra}{likely}</td>{_verdict(row, headed=True)}'
+    if compare.several:
+        # The candidate heads its own block, so what a figure is of is the measure: the pass rate's word, else its name.
+        named = label_case(_own(group, "").strip()) if group.passes else group.measure
+        figures = _figure(row.value, named, first=True)
+    else:
+        figures = _figure(row.control_value, _own(group, compare.control), first=True)
+        figures += _figure(row.value, _own(group, row.arm))
+    if not group.spend:
+        return figures + _drawn_range(row, _span(group)) + _verdict(row, headed=False)
+    bars = ""
+    if row.amounts is not None:
+        top = max(max(one.amounts) for one in group.rows if one.amounts is not None)
+        said = f"{row.control_value} against {row.value}"
+        bars = amount_bars_svg(row.amounts, top=top, tokens=(compare.token, row.token), said=said)
+    return f'{figures}<td class="bars">{bars}</td>{_verdict(row, headed=True)}'
+
+
+def _span(group: DocCompareGroup) -> float:
+    """How far each side of no change a measure's ranges are drawn: its widest row, with room at the ends."""
+    held = [row.range for row in group.rows if row.range is not None]
+    ends = [abs(end) for one in held for end in (one.low, one.high, one.change)]
+    return max(ends, default=1.0) * 1.05 or 1.0
+
+
+def _columns(group: DocCompareGroup, compare: DocCompare) -> list[str]:
+    """A measure's columns, each by its cells' class."""
+    if group.spend and compare.several:
+        return ["r first", "so"]
+    figures = ["r first"] if compare.several else ["r first", "r"]
+    return [*figures, "bars" if group.spend else "range", "so"]
+
+
+def _heads(group: DocCompareGroup, compare: DocCompare) -> str:
+    """A measure's own column heads, under its name."""
+    if group.spend and compare.several:
+        names = [COMPARE_EXTRA, COMPARE_COSTS]
+    else:
+        figures = [COMPARE_VALUE[group.passes]] if compare.several else [compare.control, compare.arm]
+        drawn = "" if group.spend else COMPARE_CHANGE[compare.controlled]
+        names = [*figures, drawn, f"{compare.arm} costs" if group.spend else SO_HEADER]
+    return "".join(
+        f'<th scope="col" class="{kind}">{_said(name)}</th>' if name else f'<td class="{kind}"></td>'
+        for name, kind in zip(names, _columns(group, compare), strict=True)
+    )
+
+
+def _test_said(test: DocTest | None) -> str:
+    """What an aspect tests, under its name: the writer's line and how many checks a pass takes."""
+    if test is None:
+        return ""
+    checks = f' <span class="n">({escape(test.checks)})</span>' if test.checks else ""
+    return f'<span class="what" dir="auto">{_prose(test.text)}{checks}</span>'
+
+
+def _against(compare: DocCompare, aspect: str) -> str:
+    """What the arm a block's rows are read against came to on each measure, said once over them."""
+    values = [next((row.control_own for row in group.rows if row.aspect == aspect), "") for group in compare.groups]
+    said = AGAINST_SAID.format(arm=compare.control, values=", ".join(value for value in values if value))
+    return f'<span class="against">{_said(said)}</span>'
+
+
+def _over(rows: Sequence[DocCompareRow | None], groups: Sequence[DocCompareGroup]) -> str:
+    """What a row's figures are over where they are not the arms' own, naming the measure where the others' are."""
+    held = [(row.over if row is not None else "", group) for row, group in zip(rows, groups, strict=True)]
+    if len({said for said, _ in held}) == 1:
+        lines = [held[0][0]]
+    else:
+        lines = [
+            OVER_ON.format(measure=OVER_COST if group.spend else group.measure, over=said)
+            for said, group in held
+            if said
+        ]
+    return "".join(f'<span class="over">{_said(said)}</span>' for said in lines if said)
+
+
+def _compare(compare: DocCompare, tests: Sequence[DocTest], tests_title: str) -> str:
+    """Page one's comparison table: a row per test, its measures side by side, where one arm is compared; a block of rows
+    per test, one an arm, where several are, with what they are read against said once over each block."""
+    held = {test.aspect: test for test in tests}
+    by_key = [{(row.aspect, row.arm): row for row in group.rows} for group in compare.groups]
+    keys = list(dict.fromkeys(key for rows in by_key for key in rows))
+    width = 1 + sum(len(_columns(group, compare)) for group in compare.groups)
+    bodies = []
+    for aspect in dict.fromkeys(aspect for aspect, _ in keys):
+        about = f"<b>{_said(aspect)}</b>{_test_said(held.get(aspect))}"
+        rows = []
+        if compare.several:
+            rows.append(
+                f'<tr class="of"><th scope="rowgroup" colspan="{width}">{about}{_against(compare, aspect)}</th></tr>'
+            )
+        for key in (key for key in keys if key[0] == aspect):
+            found = [rows_of.get(key) for rows_of in by_key]
+            named = f'<b class="arm">{_said(key[1])}</b>' if compare.several else about
+            over = _over(found, compare.groups)
+            cells = "".join(_cells(row, group, compare) for row, group in zip(found, compare.groups, strict=True))
+            rows.append(f'<tr><th scope="row">{named}{over}</th>{cells}</tr>')
+        bodies.append(f"<tbody>{''.join(rows)}</tbody>")
+    first = tests_title or COMPARE_PLACE
+    if compare.several:
+        first = COMPARE_CANDIDATE if compare.controlled else COMPARE_OPTION
+    over = "".join(
+        f'<th scope="colgroup" class="first" colspan="{len(_columns(group, compare))}">{_said(group.head)}</th>'
+        for group in compare.groups
+    )
+    heads = "".join(_heads(group, compare) for group in compare.groups)
+    gathered = dict.fromkeys(group.quiet for group in compare.groups if group.quiet)
+    quiet = "".join(f'<p class="how">{_said(said)}</p>' for said in gathered)
+    notes = [*([compare.missed] if compare.missed else []), *compare.notes]
+    reading = "".join(f'<p class="how">{_said(note)}</p>' for note in notes)
+    wide = " wide" if len(compare.groups) > 1 else ""
+    return (
+        f'<div class="versus{wide}{" several" if compare.several else ""}" data-part="compare"><div class="tbl"><table>'
+        f'<thead><tr class="heads"><td></td>{over}</tr><tr><th scope="col">{_said(first)}</th>{heads}</tr></thead>'
+        f"{''.join(bodies)}</table></div>{quiet}{reading}</div>"
+    )
+
+
+def _strip(parts: Sequence[DocStripPart]) -> list[str]:
+    """The answers under the headline, each its question over its answer, side by side, an answer of several lines (one a
+    candidate) a line each; nothing for none."""
+    if not parts:
+        return []
+
+    def said(text: str) -> str:
+        lines = text.splitlines()
+        return _prose(text) if len(lines) == 1 else "".join(f"<p>{_prose(line)}</p>" for line in lines)
+
+    drawn = "".join(
+        f'<div data-strip="{part.key}"><dt>{escape(part.title)}{_COLON}</dt><dd dir="auto">{said(part.text)}</dd></div>'
+        for part in parts
+    )
+    return [f'<dl class="strip" data-part="strip">{drawn}</dl>']
+
+
+#: The colon after a lead-in set in a column of its own: read aloud and copied, never drawn.
+_COLON = '<span class="colon">:</span>'
+
+
+def _entry(entry: DocEntry) -> str:
+    return (
+        f'<div data-slot="{escape(entry.key)}"><dt dir="auto">{_prose(entry.title)}{_COLON}</dt>'
+        f'<dd dir="auto">{_prose(entry.text)}</dd></div>'
+    )
+
+
+def _tests(page: DocPage) -> list[str]:
+    """What each aspect tests, small, where no row of the table says it: a page with no table, or an aspect the table
+    holds in a line under it."""
+    drawn = {row.aspect for group in page.compare.groups for row in group.rows} if page.compare is not None else set()
+    left = [test for test in page.tests if test.aspect not in drawn]
+    if not left:
+        return []
+    rows = "".join(
+        f'<div><dt>{_said(test.aspect)}{_COLON}</dt><dd dir="auto">{_prose(test.text)}'
+        + (f' <span class="n">({escape(test.checks)})</span>' if test.checks else "")
+        + "</dd></div>"
+        for test in left
+    )
+    title = "" if drawn else f"<p>{escape(page.tests_title)}</p>"
+    return [f'<div class="tests" data-part="tests">{title}<dl>{rows}</dl></div>']
+
+
+def _entries(page: DocPage) -> list[str]:
+    """Page one's entries, a label column and a text column, under the heading that says what they are read about."""
+    if not page.decision:
+        return []
+    title = f"<h2>{_said(page.decision_title)}</h2>" if page.decision_title else ""
+    return [f'<div class="points" data-part="decision">{title}<dl>{"".join(map(_entry, page.decision))}</dl></div>']
+
+
+def _caveat_said(line: DocCaveatLine) -> str:
+    return _prose("".join(caveat_parts(line)))
+
+
+def _confidence(confidence: DocConfidence, opened: str) -> str:
+    """Page one's caveats in the entries' two columns, boxed
+    apart from them (they qualify the call, where an entry supports it), every other in one closed fold under their
+    count, then how many review findings are ``opened``, linked to their list; nothing where there is none of it."""
+    parts = []
+    said = _prose(caveats_said(confidence, run_in=False))
+    lead = (
+        f'<dl><div><dt dir="auto">{escape(BEFORE_RELYING)}{_COLON}</dt><dd dir="auto">{said}</dd></div></dl>'
+        if said
+        else ""
+    )
+    fold = ""
+    if confidence.rest:
+        words = "" if confidence.sure or confidence.form == "low" else f"<p>{escape(confidence.words)}</p>"
+        items = "".join(
+            f'<li dir="auto"{_CHECKED if line.checked else ""}>{_caveat_said(line)}</li>' for line in confidence.rest
+        )
+        fold = f"<details><summary>{escape(smaller_caveats(confidence))}</summary>{words}<ul>{items}</ul></details>"
+    link = f'<p class="open" data-part="open"><a href="#findings">{escape(opened)}</a></p>' if opened else ""
+    if lead or fold or link:
+        # Spaces between them, so a part that wraps starts its line flush with the text above it.
+        weigh = " weigh" if lead else ""
+        parts.append(f'<div class="caveats{weigh}">{" ".join(part for part in (lead, fold, link) if part)}</div>')
+    if not parts:
+        return ""
+    return f'<div class="before" data-part="confidence" data-form="{escape(confidence.form)}">{"".join(parts)}</div>'
+
+
 def _block(evidence: DocEvidence, chart_id: str, *, static: bool) -> str:
-    """An evidence block as the page draws it, its caption under it, then code's lines."""
+    """An evidence block as the page draws it: its caption as its title line, the block, then code's lines under it."""
     drawn = ""
     if evidence.chart is not None:
         block = evidence.chart.chart
@@ -160,7 +434,7 @@ def _block(evidence: DocEvidence, chart_id: str, *, static: bool) -> str:
             drawn = f'<div class="table-block" data-table="{escape(block.name)}">{grid_html(block)}</div>'
         drawn += "".join(f'<p class="cap">{_said(note)}</p>' for note in evidence.chart.notes)
     degraded = f'<p class="cap">{_said(evidence.degraded)}</p>' if evidence.degraded else ""
-    return f'{drawn}<p class="cap">{_prose(evidence.caption)}</p>{degraded}'
+    return f'<div class="evidence"><p class="title" dir="auto">{_prose(evidence.caption)}</p>{drawn}{degraded}</div>'
 
 
 def _levels_said(claims: Sequence[DocClaim]) -> list[DocClaim]:
@@ -198,9 +472,10 @@ def _claim(claim: DocClaim, *, static: bool) -> str:
     blocks = "".join(
         _block(evidence, f"claim-{claim.place}-{index}", static=static) for index, evidence in enumerate(claim.evidence)
     )
+    body = f'<p class="body" dir="auto">{_prose(claim.body)}</p>' if claim.body else ""
     return (
         f'<section data-part="claim" data-weight="{escape(claim.weight)}" id="claim-{claim.place}">'
-        f"<header>{opening}{_prose(claim.text)}{closing}{_caveats(claim.caveats)}</header>{blocks}</section>"
+        f"<header>{opening}{_prose(claim.text)}{closing}{body}{_caveats(claim.caveats)}</header>{blocks}</section>"
     )
 
 
@@ -222,24 +497,77 @@ def _next(steps: Sequence[DocNext]) -> str:
     return f'<section data-part="next"><header><h2>{escape(NEXT_TITLE)}</h2></header><ul>{items}</ul></section>'
 
 
-def _arms_key(key: PageArmsKey) -> str:
+def _fold(part: str, title: str, said: str, body: str, *, anchor: str = "") -> str:
+    """One closed fold of the appendix: its title and what is inside, then its body, which carries the fold's id where
+    a link lands on it, so the browser opens the fold (this module's account)."""
+    landed = f' id="{anchor}"' if anchor else ""
     return (
-        f'<section data-part="arms"><header><span class="eyebrow">{escape(key.eyebrow)}</span>'
-        f'<p class="takeaway">{_said(key.takeaway)}</p></header>'
-        f'<div class="table-block" data-table="{escape(key.table.name)}">{grid_html(key.table)}</div></section>'
+        f'<details class="record" data-part="{part}"><summary><h3>{escape(title)}</h3> '
+        f'<span class="said">{_said(said)}</span></summary><div class="record-body"{landed}>{body}</div></details>'
     )
+
+
+def _laid(part: str, laid: LaidTable, *, lead: str = "") -> str:
+    """A table laid out in its fold: how to read it, then each part's headings, lines and rows, a part that is a fold
+    of its own closed inside it."""
+    body = [f'<p class="cap">{_said(line)}</p>' for line in (*([lead] if lead else []), *laid.lead)]
+    group = ""
+    for one in laid.parts:
+        if one.group and one.group != group:
+            body.append(f"<h4>{_said(one.group)}</h4>")
+        group = one.group
+        level = "h5" if one.group else "h4"
+        lines = [f'<p class="cap">{_said(line)}</p>' for line in one.lead]
+        if one.table is not None:
+            lines.append(f'<div class="table-block" data-table="{escape(laid.name)}">{grid_html(one.table)}</div>')
+        lines += [f'<p class="cap gathered">{_said(line)}</p>' for line in one.notes]
+        if one.fold:
+            body.append(
+                f'<details class="record inner"><summary><{level}>{_said(one.heading)}</{level}> '
+                f'<span class="said">{_said(one.fold)}</span></summary><div class="record-body">{"".join(lines)}</div>'
+                "</details>"
+            )
+        else:
+            body += [f"<{level}>{_said(one.heading)}</{level}>"] if one.heading else []
+            body += lines
+    return _fold(part, laid.title, laid.said, "".join(body))
+
+
+def _arms_key(key: PageArmsKey) -> str:
+    return _laid("arms", arms_laid(key), lead=key.takeaway)
 
 
 def _omitted(omitted: Sequence[DocOmitted]) -> str:
     terms = "".join(f"<dt>{_prose(item.what)}</dt><dd>{_prose(item.why)}</dd>" for item in omitted)
-    return f'<section data-part="omitted"><h3>{escape(OMITTED_TITLE)}</h3><dl class="method">{terms}</dl></section>'
+    said = OMITTED_SAID.format(count=counted(len(omitted), "thing"))
+    return _fold("omitted", OMITTED_TITLE, said, f'<dl class="method">{terms}</dl>')
 
 
-def _method(method: Sequence[DocTerm]) -> str:
+def _method(page: DocPage) -> str:
+    """The method's terms, opened by what a pass is on each aspect, in words, each check in it linked to its rule."""
     terms = "".join(
-        f"<dt>{_prose(item.term)}</dt><dd>{_prose(item.text)}{_caveats(item.caveats)}</dd>" for item in method
+        f"<dt>{_prose(item.term)}</dt><dd>{_prose(item.text)}{_caveats(item.caveats)}</dd>" for item in page.method
     )
-    return f'<section data-part="method"><h3>{escape(METHOD_TITLE)}</h3><dl class="method">{terms}</dl></section>'
+    rules = pass_rules(page)
+    if rules is not None:
+        several = len(rules.rows) > 1
+        said = "".join(
+            f"<p>{f'<b>{_said(row["aspect"].text)}.</b> ' if several else ''}"
+            f"{escape(PASS_RULE_HEADER)} {_checks_linked(row['rule'].text, page.checks)}</p>"
+            for row in rules.rows
+        )
+        terms = f'<dt>{escape(PASS_RULE_TITLE)}</dt><dd class="rules">{said}</dd>{terms}'
+    notes = METHOD_SAID.format(count=counted(len(page.method) + (rules is not None), "note"))
+    return _fold("method", METHOD_TITLE, notes, f'<dl class="method">{terms}</dl>')
+
+
+def _checks_linked(text: str, checks: Sequence[DocCheck]) -> str:
+    """A line of code's with each goal check it names linked to that check's rule."""
+    links = {escape(check.name): check_anchor(check.name) for check in checks}
+    if not links:
+        return _said(text)
+    names = re.compile("|".join(re.escape(name) for name in sorted(links, key=len, reverse=True)))
+    return held_whole(names.sub(lambda found: f'<a href="#{links[found[0]]}">{found[0]}</a>', escape(text)))
 
 
 def _checks(checks: Sequence[DocCheck]) -> str:
@@ -250,7 +578,8 @@ def _checks(checks: Sequence[DocCheck]) -> str:
         f"<dd>{check_definition([(check.expression, None)], span=lambda said: f'<code>{escape(said)}</code>')}</dd>"
         for check in checks
     )
-    return f'<section data-part="checks"><h3>{escape(CHECKS_TITLE)}</h3><dl class="method">{terms}</dl></section>'
+    said = CHECKS_SAID.format(count=counted(len(checks), "check"))
+    return _fold("checks", CHECKS_TITLE, said, f'<dl class="method">{terms}</dl>')
 
 
 def _finding(finding: DocFinding) -> str:
@@ -264,19 +593,17 @@ def _findings(findings: Sequence[DocFinding]) -> str:
     """The review findings left open, at the appendix's type size and measure (the kit's ``.method``), as Method and
     Checks beside them read."""
     items = "".join(_finding(finding) for finding in findings)
-    return (
-        f'<section data-part="findings" id="findings"><h3>{escape(FINDINGS_TITLE)}</h3>'
-        f'<ul class="method">{items}</ul></section>'
-    )
+    said = FINDINGS_SAID.format(count=counted(len(findings), "finding"))
+    return _fold("findings", FINDINGS_TITLE, said, f'<ul class="method">{items}</ul>', anchor="findings")
 
 
 def _appendix(page: DocPage) -> list[str]:
     return [
         f'<div class="part" data-part="appendix"><h2>{escape(APPENDIX_TITLE)}</h2></div>',
         _arms_key(page.arms_key),
-        "<section>" + "".join(table_html(laid_out(table)) for table in page.full_results) + "</section>",
+        *(_laid(table.name, laid_out(table, first=first_arm(page))) for table in result_tables(page)),
         *([_omitted(page.omitted)] if page.omitted else []),
-        _method(page.method),
+        _method(page),
         *([_checks(page.checks)] if page.checks else []),
         *([_findings(page.findings)] if page.findings else []),
         *([f'<p class="cap" data-part="made">{_said(page.made)}</p>'] if page.made else []),
@@ -294,11 +621,6 @@ def _evidence_record(record: Sequence[str]) -> list[str]:
     ]
 
 
-#: The most characters a headline sets in at the hero size: a longer one is a paragraph's worth, which sets in at the
-#: scale's 20 px step (``h1.long``) rather than run six lines at a 1104 px frame.
-_LONG_HEADLINE = 90
-
-
 def doc_page_html(page: DocPage, *, static: bool = False, record: Sequence[str] = ()) -> str:
     """Write a report document's page as one standalone HTML page (this module's account).
 
@@ -309,20 +631,21 @@ def doc_page_html(page: DocPage, *, static: bool = False, record: Sequence[str] 
         out closed after the document, which it leaves as it is; none by default.
     :return: The page.
     """
-    highlighted = page.recommended_rows
-    headline = one_line(page.headline)
-    opened = '<h1 class="long">' if len(headline) > _LONG_HEADLINE else "<h1>"
     bluf = [
-        f"{opened}{_prose(headline)}</h1>",
-        f'<p class="lede">{_prose(page.lede)}</p>',
+        f'<h1 dir="auto">{_prose(one_line(page.headline))}</h1>',
+        *([f'<p class="sure">{escape(page.confidence.words)}</p>'] if page.confidence.form == "low" else []),
+        *_strip(page.strip),
+        *([f'<p class="lede" dir="auto">{_prose(page.lede)}</p>'] if page.lede else []),
         *(
             [f'<div class="flag" data-part="flag">{_FLAG_MARK}<div>{_prose(page.flag)}</div></div>']
             if page.flag
             else []
         ),
-        _confidence(page.confidence),
-        '<div class="decision" data-part="decision">' + "".join(_slot(slot) for slot in page.decision) + "</div>",
-        f'<div data-table="options"{_SHRINKS}>{grid_html(page.options, highlighted=highlighted)}</div>',
+        *([_compare(page.compare, page.tests, page.tests_title)] if page.compare is not None else []),
+        *_tests(page),
+        *([f'<p class="also" data-part="also" dir="auto">{_prose(page.also_tested)}</p>'] if page.also_tested else []),
+        *_entries(page),
+        _confidence(page.confidence, open_findings_line(page)),
     ]
     parts = [
         *page_head(page.title, static=static),
@@ -332,12 +655,8 @@ def doc_page_html(page: DocPage, *, static: bool = False, record: Sequence[str] 
         _masthead(page.masthead, page.title),
         *([f'<p class="callout warn" data-part="stopped">{escape(page.stopped)}</p>'] if page.stopped else []),
         *([f'<p class="callout warn" data-part="moved">{escape(page.moved)}</p>'] if page.moved else []),
+        *([f'<p class="callout warn" data-part="awaited">{escape(page.awaited)}</p>'] if page.awaited else []),
         *([f'<p class="callout warn" data-part="draft">{escape(draft_line(page))}</p>'] if page.draft else []),
-        *(
-            [f'<p class="callout" data-part="open"><a href="#findings">{escape(opened)}</a></p>']
-            if (opened := open_findings_line(page))
-            else []
-        ),
         *([f'<p class="callout warn" data-part="degraded">{escape(page.degraded)}</p>'] if page.degraded else []),
         '<div class="bluf">',
         *bluf,

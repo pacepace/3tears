@@ -20,9 +20,10 @@ from threetears.evals.schema import RubricScore
 from threetears.evals.schema.models import EvalResult, EvalRun, GoalStateOutcome, RoleUsage
 from threetears.evals.kernel.scoring import (
     NO_PASS_CRITERION_REASON,
+    PassStandard,
     compute_pass_hat_k,
-    has_pass_criterion,
     pass_hat_k_at,
+    trial_verdict,
 )
 from threetears.evals.kernel.run_pages import ResultKey
 from packages.evals.tests.factories import (
@@ -107,8 +108,9 @@ def _labelled_right(results: list[EvalResult]) -> tuple[float, float]:
 
 def test_an_arm_with_no_criterion_has_no_pass_k_and_says_why_and_a_label_is_a_criterion() -> None:
     classifier, bare, judged, results = _arms(688)
-    assert not any(has_pass_criterion(r, catalog={}) for r in results[bare.id])
-    assert all(has_pass_criterion(r, catalog={}) for r in results[classifier.id])
+    standard = PassStandard(threshold=3, catalog={})
+    assert all(trial_verdict(r, standard).no_criterion for r in results[bare.id])
+    assert not any(trial_verdict(r, standard).no_criterion for r in results[classifier.id])
 
     rows = compute_pass_hat_k([r for rs in results.values() for r in rs], catalog={})
     unmeasured = rows[("bare-model", bare.id)]

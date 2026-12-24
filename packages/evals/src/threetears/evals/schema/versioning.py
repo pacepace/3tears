@@ -183,6 +183,8 @@ the document, so extending one is a major. Each, and why:
 - The decision rule's clause ``kind`` tags (``rate_drop``, ``cost_lower``) — what a declared rule switches on; a new
   clause is a new model, which an older build would have to settle without knowing what it asks.
 - ``VariationAxis.generator``, ``ConversationSpec.turn_scheduler`` — instructions an older build must carry out.
+- ``WebBudget.nominate`` — which claims a criterion's web check is spent on, an instruction an older build must carry
+  out; a rule it cannot name would grade the criterion's claims under another rule than its fingerprint states.
 - ``BudgetStop.currency`` — what a per-run ceiling counts; a stop in a currency an older build cannot name would be
   stated in a unit it cannot read, and its dollars and its calls are not one quantity.
 - ``HoldRefusal.phase``, ``HoldRefusal.cause`` — which judging the cost cap refused and why; a refusal of a cause an
@@ -190,6 +192,8 @@ the document, so extending one is a major. Each, and why:
 - ``Aspect.undo``, ``Aspect.undo_ignored`` — the bar the advice on a question switches at, and a lowering of it that
   was ignored; a value an older build cannot name would be read at a bar it does not know, so the promise it states
   would not be the one it keeps.
+- ``CodeSince.state`` — whether the code a comparison's cases ran on is known to have changed, over which no gate
+  passes; a state an older build cannot name would be gated as nothing to say.
 - ``MembershipChange.change`` — the engine records it, never a host, and the looks at a contrast are counted by it
   (a join after the results is a look, a departure keeps the look the run made); a change an older build cannot name
   would be counted as neither, and a look erased.
@@ -200,8 +204,9 @@ the document, so extending one is a major. Each, and why:
 - On a claim's grade: ``GradedClaim.scope``, ``GradedClaim.verdict``, ``GradedClaim.graded_against``,
   ``GradedClaim.nominated_by``, ``GradedClaim.web``, ``WebCheckRecord.outcome``, ``ClaimCitation.stance`` and
   ``ClaimCall.role`` — the truth readings count by them (a session claim is in none, a verdict is derived from its
-  citations and its web check, only the judge nominates), so a value an older build cannot name would be counted as
-  the wrong one.
+  citations and its web check, and a claim is nominated by the judge's doubt or a criterion's opt-in), so a value an
+  older build cannot name would be counted as the wrong one. (``nominated_by``'s ``criterion`` shipped in core minor
+  15.39 as a recorded exception: the minor's ledger entry says which read it is false for.)
 - ``ClaimLossCall.step`` — which step of a lost criterion asked each call it kept; a step an older build cannot name
   would place a call in the wrong step.
 - ``RaterKind`` — calibration reads a person as ground truth.
@@ -749,7 +754,52 @@ CORE_SCHEMA_VERSION: int = 15
 #:   key through the evidence the unit's judge read (``unit_judge_evidence``), and no other key, identity or digest. An
 #:   older build reads a trace carrying it under its newer-minor tolerance, keeps it and writes it back.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 38
+#: - **v15.39** — a claim's grade may say a criterion nominated it for the web check (#1587): ``GradedClaim.nominated_by``
+#:   gains ``criterion`` beside ``judge``, for a world claim no case evidence cites that the judge does not doubt, on a
+#:   grade whose criterion's web budget nominates ``uncited`` claims (``WebBudget.nominate``, durable v17.22). The
+#:   grade's validator holds both: ``judge`` with ``suspect``, ``criterion`` with neither ``suspect`` nor a truth
+#:   citation. A grade of every criterion that does not opt in is stored, measured and digested byte for byte as
+#:   before, and every criterion that does not opt in keeps its fingerprint; one that does takes a fingerprint of its
+#:   own, so its cells never pool with the default's. **A recorded exception to the closed-vocabulary rule**:
+#:   ``nominated_by`` is closed, so a new value is a major by the rule above, and this ships as a minor by the
+#:   owner's ruling of 2026-12-18, since a core major is a baseline reset that deletes every stored core document. A
+#:   v15.38 build refuses, by name (``nominated_by``), a trace holding a claim a criterion nominated:
+#:   the sentence below is false for such a trace, and true for every other document of this minor. A host that has
+#:   graded under ``uncited`` does not roll back past this build.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+#: - **v15.40** — a claim tally says why its undetermined claims are undetermined (#1587):
+#:   ``ClaimTally.undetermined_causes`` (default None, left out while None, so a tally stored before it is stored byte
+#:   for byte as before), an ``UndeterminedCauses`` counting each asserted world claim that reads unverifiable under
+#:   the first cause that holds for it: ``conflict`` (case evidence on both sides), ``unsettled`` (checked on the web),
+#:   ``skipped`` (nominated and not checked), ``lost`` (left by a failed web step) and ``unsearched`` (never sent to
+#:   the web). The five add up to the asserted claims neither true nor contradicted, so the record needs
+#:   ``asserted_true``. Five diagnostic readings read it; a tally without it carries none of them. Beside it,
+#:   ``ClaimJudgeCounts.web_skipped_criterion`` (default 0, left out while 0) counts, of ``web_skipped`` less
+#:   ``web_unstored``, the claims the criterion nominated, so the skipped-claims caveat counts only the judge's; a tally
+#:   stored before it reads 0, true before v15.39, when no criterion nominated a claim, but not of a v15.39 tally under
+#:   ``uncited``, whose unchecked nominations read 0 until its cell is counted again. Neither is in any
+#:   identity, key, label key or digest; a bundle's tally fingerprint leaves each out while unset. An older build reads
+#:   such a result under its newer-minor tolerance and keeps the fields.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+#: - **v15.41** — a claim says whether a cut left it unchecked (#1604): ``GradedClaim.web_cut`` (default False, left out
+#:   while False), True for a claim within the cell's web budget that the cost cap, the criterion's hold or the deadline
+#:   stopped the web step before. ``ClaimJudgeCounts.web_skipped_criterion`` no longer counts such a claim. A grade
+#:   stored before it does not say, and keeps its reading. In no identity, key or digest.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+#: - **v15.42** — a run says whether its results are priced (#1411): ``EvalRun.results_priced`` (default None, left out
+#:   while None), whether any result the run stored carries a cost, written with ``completeness`` as its loop ends and
+#:   cleared when it is taken up again or one of its results is deleted. None is not recorded: count the results. It is
+#:   read only to name the closest priced run in an unpriced estimate's reasons, and moves no price and no refusal. In no
+#:   identity, key or digest. A v15.41 build that takes such a run up again, or deletes a result of it, keeps what the
+#:   run said, so until this build runs it again those reasons may name another run, or none.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+#: - **v15.43** — a cell's claims say whether anything could check them for truth (#1303): ``ClaimGrade.truth_sourced``
+#:   and ``ClaimTally.truth_sourced`` (default None, left out while None). False where the cell had no key fact, case
+#:   document or web search: it then carries no false-claims reading, never 0. None is not recorded, on every grade
+#:   stored before it and on a silent cell. A v15.42 build keeps the field opaquely and reads such a cell's false-claims
+#:   figure as it did before. In no identity, key or digest.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 43
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When
@@ -838,8 +888,8 @@ the third-party quota of every corpus again.
 #: The version every stored report document and report session is written under, and the only one a read of one
 #: accepts: a space of its own, apart from :data:`REGENERABLE_SCHEMA_VERSION`, so a change to the report writer's
 #: stored record refuses report documents and their sessions and never an analysis, an insight, a judge profile, a
-#: report plan or a snapshot. A stored report document is read strictly (``kernel/report_doc.py``), so every change
-#: to its document, its generation record or its sessions moves this number, and a stale one is refused by its version
+#: report plan or a snapshot. A stored report document is read strictly (``kernel/report_doc.py``), so a change
+#: to its document, its generation record or its sessions that an older document would not read whole under moves this number, and a stale one is refused by its version
 #: alone, before its body is read, with the remedy to drop it (``EvalStorage.drop_derived(scopes)``) and write the
 #: report again.
 #:
@@ -853,7 +903,15 @@ the third-party quota of every corpus again.
 #:   catalogue row's), and every sum carries ``admitted_on_estimate`` (how many such turns) and ``unpriced_reasons``
 #:   (each distinct reason a pricer gave), which the made line reads. A v13 report document is refused on read by its
 #:   version; no host stores report documents yet, so the bump drops nothing in production.
-REPORT_DOC_SCHEMA_VERSION: int = 14
+#: - **v15** — a document says its answer on a short page one: ``compare`` (the arms and measures page one's table
+#:   compares with the control), ``also_tested``, an entry's own ``title`` and three slot words
+#:   (``what_explains_it``, ``in_its_favour``, ``against_it``); ``lede`` may be null, and at most four entries stand
+#:   where eight did. A v14 document names nothing to compare, so it is refused by its version and its report written
+#:   again; the analyses, snapshots and insights beside it are untouched. Later, under the same number: ``tests``, what
+#:   each aspect tests, left out while empty. It is the one change of shape that did not move the number: a v15
+#:   document without it is whole, so a bump would have dropped every stored report for a field it may lack. A build
+#:   from before it refuses a document that holds it as an extra field, so every reader is upgraded first.
+REPORT_DOC_SCHEMA_VERSION: int = 15
 """The version every report document and report session is written under, and the only one a read of one accepts.
 
 A bump is a drop: a report document or session written under the old version is refused on read and the report is
@@ -1355,7 +1413,46 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   criterion asked of whole outputs, nor the reverse. Beside the case's payload and not in it: an older build's judge
 #:   kind refuses a payload key it does not know, and reads such a case as one of a whole output.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 21
+#: - **v17.22** — a claim criterion's web budget may nominate every claim no case evidence cites (#1587):
+#:   ``WebBudget.nominate`` (``doubted``, the default, or ``uncited``; left out while ``doubted``), so a template that
+#:   does not opt in is stored, digested and measured exactly as v17.21 stored it, and every criterion that does not
+#:   opt in keeps its fingerprint. ``uncited`` sends, after the claims the judge doubts, every other world claim no case
+#:   evidence cites to the web check, up to the cell's ``max_checked_per_cell``; it is in the criterion's fingerprint.
+#:   A v17.21 build reading a template at this minor keeps the field opaquely and writes it back; its launch refuses
+#:   the kept field, so it never grades such a criterion under the default rule.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+#: - **v17.23** — a blind read keeps how many came before it, and a model's rating given on one names the read and the
+#:   model that served it. ``BlindRead.earlier_reads`` (default None, left out while None) is how many reads were stored
+#:   over the same population and arms when it was drawn, the count its seed was derived from; None is counted from the
+#:   stored reads (#1233). ``CalibrationRating.served_model`` and ``UnitRating.served_model`` (default None, left out
+#:   while None) stand on an agent's rating beside ``source``, which such a rating may now set with no ``collected_by``:
+#:   ``blind_read:<id>``. Both are then part of the rating's id, so a later read's rating replaces none of an earlier
+#:   one's (#1235). A person's rating, an agent's given outside a read and every rating stored before keep their id and
+#:   their document byte for byte. ``BlindReview`` may be stored while its reading is under way, and its ``stopped`` then
+#:   says so. ``ScheduleBars.window`` and ``behavior`` lose their read-time bounds (#1392): a window under 2 or a blank
+#:   behaviour is refused where a schedule is written, and a stored one reads, a window under 2 pooling 2. A v17.22 build
+#:   still refuses to read such a schedule, as it always did, and this build writes none. **A recorded exception to the
+#:   additivity rule**: a v17.22 build refuses, on its ``source`` and on its ``id``, a rating a model reviewer gave on a
+#:   read closed under this build, and a query that loads one fails there. It ships as a minor by the owner's ruling of
+#:   2026-12-22. The sentence below is false for such a rating, and true for every other document of this minor. A host
+#:   upgrades every process before it runs another model review of a blind read, and does not roll back past this build
+#:   once one has run.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+#: - **v17.24** — a campaign declares its arms before any run, and an aspect the checks its pass is made of:
+#:   ``EvalCampaign.planned_arms`` (default empty, written only when one is declared) holds each arm declared by its
+#:   coordinates (#1517). ``AspectDesign.pass_checks`` (default empty, written only when stated) names the checks a
+#:   trial must hold to pass, and ``Aspect.pass_checks_declared_at`` (default None, written only when set) dates checks
+#:   set on an aspect a create adopts; None reads as declared with the aspect (``asked_at``). ``MembershipChange.empty``
+#:   (default false, written only when true) says a run that left held no result, so it is no look (#1218).
+#:   ``EvalCampaign.code_since`` (default None, written only when set) says a runner's or a grader's code is known to have
+#:   changed since cases it reads ran, or that this is not known: a v17.23 build's gate over such a campaign reads its
+#:   verdicts alone, as it did before the field, and may pass it. None is in a
+#:   variant key or a measurement context, and a campaign stating none is stored as v17.23 stored it. A v17.23 build
+#:   reading a campaign at this minor keeps all five opaquely and writes them back: it lists no arm that has not run,
+#:   counts an empty run's departure as a look, and reads the aspect's pass as every check a trial was graded on, as it
+#:   did before the field, so its pass rate can be lower than this build's until it is upgraded.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 24
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

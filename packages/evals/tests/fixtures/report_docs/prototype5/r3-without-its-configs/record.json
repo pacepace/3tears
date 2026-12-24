@@ -8,9 +8,11 @@
   "doc": {
     "schema": "report-doc/1",
     "story": "decision",
-    "headline": "Use {arm:brisk-s.few}: of {count.arms|words} router configurations it alone clears the balanced-accuracy gate, every cell floor and the latency budget.",
-    "lede": "It clears the {criteria.overall.threshold} balanced-accuracy gate by {criteria.overall.brisk-s.few.gap|abs|pts} points, interval {overall_interval.balanced_accuracy.brisk-s.few.interval}. {arm:nano-xs.few} saves {price.nano-xs.few.brisk-s.few.balanced_accuracy.monthly_cost_gap|abs|usd_whole} a month at this run's unnamed routing (volume read as turns) but fails Complex × News and is borderline on balanced accuracy.",
+    "headline": "Use {arm:brisk-s.few}: of {count.arms|words} router configurations it alone clears the",
+    "lede": "It clears the {criteria.overall.threshold} balanced-accuracy gate by {criteria.overall.brisk-s.few.gap|abs|pts} points, interval {overall_interval.balanced_accuracy.brisk-s.few.interval}.",
     "flag": null,
+    "compare": null,
+    "also_tested": null,
     "recommends": [
       "brisk-s.few"
     ],
@@ -20,19 +22,19 @@
         {
           "id": "point_estimate:p95",
           "label": null,
-          "material_if": "The high applies to the balanced-accuracy and cell-floor readings; the latency gate stays open until {arm:brisk-s.few}'s p95 is measured in production with an interval. It becomes material if that p95 runs more than {criteria.p95.brisk-s.few.gap} above today's {measure.latency_ms.brisk-s.few.p95}: then no configuration passes every gate and the choice becomes a trade between latency and accuracy.",
+          "material_if": "the high applies to the balanced-accuracy and cell-floor readings",
           "checked": null
         },
         {
           "id": "best_of_n",
           "label": null,
-          "material_if": "Only if a fresh run reads {arm:brisk-s.few}'s balanced accuracy more than {criteria.overall.brisk-s.few.gap|abs|pts} points lower: the one pick out of {count.arms|words} reads high by chance, though today's interval sits wholly above the gate.",
+          "material_if": "a fresh run reads {arm:brisk-s.few}'s balanced accuracy more than {criteria.overall.brisk-s.few.gap|abs|pts} points lower: the one pick out of {count.arms|words} reads high by chance",
           "checked": null
         },
         {
           "id": "no_control",
           "label": null,
-          "material_if": "Only for claims that one configuration beats another: with no control, each gap is read from the two configurations' own intervals combined as independent, which reads wider than a paired comparison would. The gates read each configuration on its own figures, so the call does not rest on it.",
+          "material_if": "Only for claims that one configuration beats another: with no control",
           "checked": null
         }
       ]
@@ -40,25 +42,29 @@
     "decision": [
       {
         "slot": "recommendation",
-        "text": "Ship {arm:brisk-s.few} as the turn router's classifier now: balanced accuracy {measure.balanced_accuracy.brisk-s.few.mean}, p95 latency {measure.latency_ms.brisk-s.few.p95}, its weakest cell {cells.complex.news.brisk-s.few.accuracy.mean}, {cost_per_month.brisk-s.few|usd_whole} a month at this run's unnamed routing with the volume read as turns."
+        "title": null,
+        "text": "Ship {arm:brisk-s.few} as the turn router's classifier now: balanced accuracy {measure.balanced_accuracy.brisk-s.few.mean}, p95 latency {measure.latency_ms.brisk-s.few.p95}, its weakest cell {cells.complex.news.brisk-s.few.accuracy.mean}."
       },
       {
         "slot": "why_not",
-        "text": "Every Atlas-M prompt and {arm:brisk-s.rubric} miss the {criteria.p95.threshold} latency budget, though most are more accurate. {arm:nano-xs.few} is the cheapest near-miss but scores {cells.complex.news.nano-xs.few.accuracy.mean} on Complex × News, below the {criteria.cell_floor.threshold} floor with its interval clear of it, and its balanced accuracy is borderline. The other zero-shot and rubric prompts fall short on balanced accuracy or a cell floor."
+        "title": null,
+        "text": "Every Atlas-M prompt and {arm:brisk-s.rubric} miss the {criteria.p95.threshold} latency budget, though most are more accurate."
       },
       {
         "slot": "watch",
-        "text": "The weakest margin is the recommendation's own balanced-accuracy gate: {weakest.value} against {weakest.threshold} for {weakest.arm}, clear on its interval but picked out of {count.arms|words}. The latency budget is cleared on a point estimate only, {criteria.p95.brisk-s.few.gap} under it. Complex × News is the nearest cell, {criteria.cell_floor.brisk-s.few.complex.news.gap|abs|pts} points above the floor."
+        "title": null,
+        "text": "The weakest margin is the recommendation's own balanced-accuracy gate: {weakest.value} against {weakest.threshold} for {weakest.arm}, clear on its interval but picked out of {count.arms|words}."
       },
       {
         "slot": "next",
-        "text": "Ship now and measure production p95 with an interval in parallel; also give {arm:nano-xs.few} Complex × News examples and re-run it, the one result that could move the call to a cheaper option."
+        "title": null,
+        "text": "Ship now and measure production p95 with an interval in parallel; also give {arm:nano-xs.few} Complex × News examples and re-run it."
       }
     ],
     "claims": [
       {
         "id": "only-survivor",
-        "text": "{arm:brisk-s.few} is the only configuration that passes all three declared gates; each of the others fails at least one.",
+        "text": "{arm:brisk-s.few} is the only configuration that passes all three declared gates. Each of the others fails at least one. Use {arm:brisk-s.few}: of {count.arms|words} router configurations it alone clears the balanced-accuracy gate, every cell floor and the latency budget. {arm:nano-xs.few} saves {price.nano-xs.few.brisk-s.few.balanced_accuracy.monthly_cost_gap|abs|usd_whole} a month at this run's unnamed routing (volume read as turns) but fails Complex × News and is borderline on balanced accuracy. Ship {arm:brisk-s.few} as the turn router's classifier now: balanced accuracy {measure.balanced_accuracy.brisk-s.few.mean}, p95 latency {measure.latency_ms.brisk-s.few.p95}, its weakest cell {cells.complex.news.brisk-s.few.accuracy.mean}, {cost_per_month.brisk-s.few|usd_whole} a month at this run's unnamed routing with the volume read as turns. {arm:nano-xs.few} is the cheapest near-miss but scores {cells.complex.news.nano-xs.few.accuracy.mean} on Complex × News, below the {criteria.cell_floor.threshold} floor with its interval clear of it, and its balanced accuracy is borderline. The other zero-shot and rubric prompts fall short on balanced accuracy or a cell floor. The latency budget is cleared on a point estimate only, {criteria.p95.brisk-s.few.gap} under it. Complex × News is the nearest cell, {criteria.cell_floor.brisk-s.few.complex.news.gap|abs|pts} points above the floor. Ship now and measure production p95 with an interval in parallel; also give {arm:nano-xs.few} Complex × News examples and re-run it, the one result that could move the call to a cheaper option.",
         "weight": "lead",
         "evidence": [
           {
@@ -83,7 +89,7 @@
       },
       {
         "id": "latency-wall",
-        "text": "Every configuration with higher balanced accuracy than {arm:brisk-s.few} misses the latency budget; the most accurate, {arm:atlas-m.rubric}, runs at {measure.latency_ms.atlas-m.rubric.p95}.",
+        "text": "Every configuration with higher balanced accuracy than {arm:brisk-s.few} misses the latency budget. The most accurate, {arm:atlas-m.rubric}, runs at {measure.latency_ms.atlas-m.rubric.p95}.",
         "weight": "support",
         "evidence": [
           {
@@ -111,7 +117,7 @@
       },
       {
         "id": "nano-cell",
-        "text": "{arm:nano-xs.few} trails {arm:brisk-s.few} by only {compare.brisk-s.few.nano-xs.few.balanced_accuracy.overall.difference|abs|pts} points on balanced accuracy and stays close in most cells, but trails by {compare.brisk-s.few.nano-xs.few.accuracy.cells.complex.news.difference|abs|pts} points on Complex × News, which puts it below the cell floor.",
+        "text": "{arm:nano-xs.few} trails {arm:brisk-s.few} by only {compare.brisk-s.few.nano-xs.few.balanced_accuracy.overall.difference|abs|pts} points on balanced accuracy. Stays close in most cells, but trails by {compare.brisk-s.few.nano-xs.few.accuracy.cells.complex.news.difference|abs|pts} points on Complex × News, which puts it below the cell floor.",
         "weight": "support",
         "evidence": [
           {
@@ -162,7 +168,7 @@
       },
       {
         "id": "cost-gap",
-        "text": "As this run's unnamed provider routing served them, {arm:brisk-s.few} costs {measure.cost_per_1m.brisk-s.few.mean} against {measure.cost_per_1m.nano-xs.few.mean} for {arm:nano-xs.few}; reading the declared volume as turns, that is {price.nano-xs.few.brisk-s.few.balanced_accuracy.monthly_cost_gap|abs|usd_whole} more a month, the price of meeting the Complex × News floor.",
+        "text": "As this run's unnamed provider routing served them. {arm:brisk-s.few} costs {measure.cost_per_1m.brisk-s.few.mean} against {measure.cost_per_1m.nano-xs.few.mean} for {arm:nano-xs.few}; reading the declared volume as turns, that is {price.nano-xs.few.brisk-s.few.balanced_accuracy.monthly_cost_gap|abs|usd_whole} more a month, the price of meeting the Complex × News floor.",
         "weight": "support",
         "evidence": [
           {
@@ -189,7 +195,7 @@
       },
       {
         "id": "prompt-lever",
-        "text": "On Nano-XS, few-shot examples are what lift balanced accuracy: {lever.prompt.nano-xs.zero.nano-xs.few.balanced_accuracy.effect|abs|pts} points over zero-shot, with the rubric prompt {lever.prompt.nano-xs.few.nano-xs.rubric.balanced_accuracy.effect|abs|pts} points below few-shot. On Brisk-S, the rubric edges few-shot by {lever.prompt.brisk-s.few.brisk-s.rubric.balanced_accuracy.effect|abs|pts} points but takes p95 to {measure.latency_ms.brisk-s.rubric.p95}.",
+        "text": "On Nano-XS, few-shot examples are what lift balanced accuracy: {lever.prompt.nano-xs.zero.nano-xs.few.balanced_accuracy.effect|abs|pts} points over zero-shot. With the rubric prompt {lever.prompt.nano-xs.few.nano-xs.rubric.balanced_accuracy.effect|abs|pts} points below few-shot. On Brisk-S, the rubric edges few-shot by {lever.prompt.brisk-s.few.brisk-s.rubric.balanced_accuracy.effect|abs|pts} points but takes p95 to {measure.latency_ms.brisk-s.rubric.p95}.",
         "weight": "detail",
         "evidence": [
           {
@@ -223,7 +229,7 @@
       },
       {
         "id": "margins",
-        "text": "On balanced accuracy and all {count.cells|words} cell floors, {arm:brisk-s.few} clears its line on today's interval, Complex × News nearest at {criteria.cell_floor.brisk-s.few.complex.news.gap|abs|pts} points; the latency budget is cleared on a point estimate only, {criteria.p95.brisk-s.few.gap} under it.",
+        "text": "On balanced accuracy and all {count.cells|words} cell floors, {arm:brisk-s.few} clears its line on today's interval. Complex × News nearest at {criteria.cell_floor.brisk-s.few.complex.news.gap|abs|pts} points; the latency budget is cleared on a point estimate only, {criteria.p95.brisk-s.few.gap} under it.",
         "weight": "detail",
         "evidence": [
           {

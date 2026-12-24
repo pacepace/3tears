@@ -14,7 +14,7 @@ Evals for LLM features, from a classifier to a tool-using agent: it runs each ve
 A FIRST EVAL NEEDS AT MOST 2 NAMES
   Eval: What is evaluated: the cases, the runner under test, and what counts as right.
   Model: One model, as the engine's completion client and as three helpers for a runner of your own.
-  An app that calls no model needs Eval alone: its runner is the app's own function.
+  An app with no model needs Eval alone. cell_timeout_s= sets the seconds per cell (default 600).
 
 YOUR APP'S CASES
 Start from the cases the app already has: the data files its tests read, the tables of inputs and
@@ -64,18 +64,32 @@ GETTING THE EXAMPLES: they are not in the installed package; fetch them from the
 Then run one from that fetched directory: python -m threetears.evals 1-triage/triage.py. Each rung
   reads its cases and replays its recordings from beside itself, so keep its directory together.
 
+DOING IT WELL
+- Start from what the app must never get wrong, half the cases lookalikes that go the other way.
+- Grade with the cheapest thing that can decide: a field, then a function, then a Judge. Before you
+  quote a judge, have a person label its answers (labels=) and read how many of the bad ones it
+  caught.
+- Read the misses before the rates. A miss is the app's fault, the case's or the grader's.
+- In a comparison the first grader is the question: what the change should improve, and nothing the
+  control passes every time. What must never get worse is a later grader with guard=. Never widen a
+  guard to pass.
+- Report the advice, its luck and every guardrail not held: the advice reads the question alone.
+- In CI, exit with the command's own code or Result.exit_code().
+
 READING WHAT COMES BACK
 The first line printed is the answer. Rung 1 prints:
   emails: triage passed 70 of 90 trials on 30 cases. Cases that failed a trial: double-charge,
     refund-after-cancel, gdpr-delete, book-demo, phish-suspend, and 7 more.
-A comparison prints what to do (contrasts()'s "advice": to a v2 no better (worse by more than a
-  margin, given one): switch at most 1 time in 3, 1 in 10 with undo="hard"), then what is proven:
-  compare: Advice: keep v1. v2 is behind it.
-  compare: Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The
-    interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse
-    is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2.
-Run again with cases appended, it continues, its error kept; a runner or grader is known by its name
-  (a judge by model and criteria), not its code: rename it to compare an edit.
+A comparison prints what to do (contrasts()'s "advice"), then what is proven. A v2 that is no better
+  is called a switch at most 1 time in 3 (1 in 10 with undo="hard"):
+  compare: Advice: switch to v2. At worst it is 1 point behind v1.
+  compare: Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points
+    ahead of v1. The interval allows v2 to be as much as 1 point worse or 38 better. The evidence
+    that v2 is better is strong (14); proving it needs evidence of 22. Whole invoice score was met
+    on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2.
+Run again with cases appended, it continues, its error kept. After an edit, give the arm or the eval
+  a new name: stored answers are read again under the old one. Only a Model.prompt arm starts afresh
+  by itself. The first line says where a function's code changed, or may have.
 Below: each measure's rate, the top misses and why, where the report is. A refusal goes to stderr,
   exit 2; an action that refuses answers with refused: and a remedy:.
   Exit codes: 0 Every run completed and no gate failed; 1 A run did not complete, or an arm had no
@@ -132,18 +146,4 @@ ACTIONS: 112, called without writing Python
     claim_read_sheet, claim_read_answer, claim_read_close, claim_read_repeat, claim_recheck,
     claim_read_get, claim_reads_list, analysis_archive, writer_case_archive, run_delete,
     analysis_delete, insight_delete
-  Investigate: snapshot: report_snapshot_freeze
-  Investigate: facts: campaign_overview, readings_list, contrasts_list, measure_read, examples_list,
-    caveats_list, figure_keys_check
-  Investigate: analyses: options_dominance, decision_sensitivity, measure_breakdown, arms_compare,
-    settle_cases, price_tradeoff, levers_effects
-  Investigate: blocks: block_catalog, block_render, report_check
-  Investigate: gaps: capability_gap
-
-KINDS: every declared name is one; the surface page named above lists each under its kind
-  typed: a newcomer writes it in an eval file.
-  bound: a host implements it or hands it to the engine.
-  action: the function behind a catalogue action, which an agent or operator invokes by name.
-  invoked: a function a host's own code calls, to make the engine act or do one step its way.
-  received: a value someone is handed and reads.
-  tests: a kit, recorder or guard a host runs in its own tests.
+  Investigate: 19 more, which the report's analyst calls; the surface page lists them

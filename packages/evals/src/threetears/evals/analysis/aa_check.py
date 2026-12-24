@@ -44,8 +44,10 @@ from threetears.evals.analysis.bundle.observations import measure_definition_lev
 from threetears.evals.analysis.bundle.schema import FamilyComparison, JudgedMeasure
 from threetears.evals.analysis.checks import Check
 from threetears.evals.analysis.reporting import ScoreRecord
+from threetears.evals.analysis.luck import luck_misled, luck_p
 from threetears.evals.analysis.aspects import AspectDeclaration
 from threetears.evals.kernel.host.profile import HostProfile
+from threetears.evals.kernel.scoring import PassStandard
 from threetears.evals.kernel.evidence_tiers import CriterionState
 from threetears.evals.kernel.identity import derive_context_identity
 from threetears.evals.kernel.metrics import MetricDescriptor
@@ -156,7 +158,7 @@ def aa_pairs(
     measures_judged: list[JudgedMeasure],
     profile: HostProfile,
     run_margins: Mapping[str, float] | None,
-    rubric_threshold: int,
+    standard: PassStandard,
 ) -> list[AaPair]:
     """Every arm an aspect's runs set up again, each tested against its first set-up on every reading, uncorrected.
 
@@ -173,7 +175,7 @@ def aa_pairs(
     :param measures_judged: The bundle's judged measures.
     :param profile: The host whose vocabulary this reads.
     :param run_margins: The margins every member run declared alike on a core rate measure.
-    :param rubric_threshold: The 1–5 level a judged dimension must reach for a trial to pass.
+    :param standard: What the aspect holds a trial to.
     :return: One pair per arm and set-up, in that order.
     """
     first_of: dict[str, list[EvalRun]] = {}
@@ -211,7 +213,7 @@ def aa_pairs(
             measures_judged=measures_judged,
             profile=profile,
             run_margins=run_margins,
-            rubric_threshold=rubric_threshold,
+            standard=standard,
         )
         pairs.append(
             AaPair(
@@ -266,8 +268,10 @@ def _pair_checks(pair: AaPair, comparisons: Sequence[FamilyComparison]) -> list[
                 covers_arms=[*covered, *uncovered],
             )
         ]
+    if pair.readings is None:
+        return []
     checks: list[Check] = []
-    for comparison in comparisons:
+    for comparison, samples in zip(comparisons, pair.readings.samples, strict=True):
         result, reason, coordinate, state = _result(comparison, unrecorded=pair.unrecorded, replayed=pair.replayed)
         read = Check(
             instrument="rig",
@@ -280,6 +284,10 @@ def _pair_checks(pair: AaPair, comparisons: Sequence[FamilyComparison]) -> list[
             delta=comparison.delta,
             interval=comparison.interval,
             p_adjusted=comparison.p_adjusted,
+            luck=None
+            if comparison.failed_left_out
+            or (comparison.case_observations is not None and luck_misled(*comparison.case_observations))
+            else luck_p(*samples, paired=comparison.test == "paired"),
             reading=check_reading(comparison.reading, comparison.name),
             sample_cases=comparison.contrast.n_cases,
         )

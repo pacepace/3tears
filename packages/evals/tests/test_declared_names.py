@@ -35,7 +35,7 @@ from threetears.evals.analysis import assemble_context_bundle, build_code_only_r
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, evidence_digest
 from threetears.evals.analysis.campaign_bundle import CampaignBundle, build_campaign_bundle
-from threetears.evals.analysis.campaign_readings import campaign_readings
+from threetears.evals.analysis.campaign_readings import campaign_readings, projection_by_repeats
 from threetears.evals.actions import eval_catalogue, standard_tools
 from threetears.evals.analysis.campaigns import create_campaign, update_campaign
 from threetears.evals.analysis.judge_profiles import judged_criteria
@@ -43,7 +43,7 @@ from threetears.evals.analysis.cells import CELL_MODEL_VERSION
 from threetears.evals.analysis.report.campaign.names import AspectNames, aspect_name, legend
 from threetears.evals.analysis.report.serialize_html import campaign_report_html
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
-from threetears.evals.analysis.report.words import reason_words
+from threetears.evals.analysis.report.words import reason_words, written_reason
 from threetears.evals.analysis.stats import (
     EQUIVALENCE_NEEDS_RANGE,
     GUARDRAIL_HELD_NEEDS_RANGE,
@@ -67,7 +67,7 @@ from threetears.evals.run.authoring import update_template
 from threetears.evals.run.definition_digests import measured_template_digest, template_digest
 from threetears.evals.run.rejudge import judged_template
 from threetears.evals.schema.hashing import identity_json
-from threetears.evals.schema.models import EvalTemplate, GoalStateOutcome, RoleUsage
+from threetears.evals.schema.models import EvalTemplate, GoalStateOutcome, RoleUsage, utc_now_iso
 from threetears.evals.schema.versioning import DURABLE_SCHEMA_MINOR, DURABLE_SCHEMA_VERSION
 from threetears.evals.analysis.style import measure_name_of
 from packages.evals.tests.campaign_support import ASKED_AT, ASSEMBLED_AT, QUESTION
@@ -255,10 +255,19 @@ def identities(*, named: bool) -> dict[str, str]:
         found[f"{label} measure_catalog"] = _sha(
             {name: d.model_dump(mode="json") for name, d in bundle.measure_catalog.items()}
         )
-    campaign_bundle = built["campaign_bundle"]
+    campaign_bundle, bundles = built["campaign_bundle"], built["bundles"]
     # Every reading as 00107a5b7 read it; the figures across aspects came later, read off these readings and the
-    # bundles pinned above, and the campaign fingerprint below leaves them out.
-    found["readings"] = _sha(built["readings"].model_dump(mode="json", exclude={"aggregate"}))
+    # bundles pinned above, and the campaign fingerprint below leaves them out. So did one case's spread of the
+    # difference, a figure beside the readings that moves none of them. An unsettled row's cases are counted since for
+    # four runs in five, by the rule every size is, and are read here as the pin counted them.
+    rows = [
+        row.model_copy(update={"projection": row.projection and projection_by_repeats(row, bundles[row.aspect])})
+        for row in built["readings"].readings
+    ]
+    readings = built["readings"].model_copy(update={"readings": rows}).model_dump(mode="json", exclude={"aggregate"})
+    for reading in readings["readings"]:
+        (reading["precision"] or {}).pop("case_spread", None)
+    found["readings"] = _sha(readings)
     # Version 3, the one computed (no earlier version is: what was taken in one is regenerated), leaves the
     # campaign's name out.
     # In version 3 of the campaign's numbering, which every pin below was taken in: the digest of its frame,
@@ -294,6 +303,18 @@ def _less_case_places(document: dict[str, Any]) -> dict[str, Any]:
     return {**document, "trials": trials}
 
 
+#: What a bundle holds so a report can say how often luck alone would give a gap, and what an arm's cost is made of:
+#: values the bundle's trials already decide, beside readings none of them move.
+_LUCK_EVIDENCE = frozenset({"paired_values", "case_observations", "descriptive", "cost_sources"})
+
+
+def _less_luck_evidence(node: Any) -> Any:
+    """A bundle's document without :data:`_LUCK_EVIDENCE`, at any depth: less it each bundle is written as before."""
+    if isinstance(node, dict):
+        return {key: _less_luck_evidence(value) for key, value in node.items() if key not in _LUCK_EVIDENCE}
+    return [_less_luck_evidence(value) for value in node] if isinstance(node, list) else node
+
+
 def documents() -> dict[str, str]:
     """The stored documents of the fixture as written, named nothing: the template and the campaign byte for byte,
     and each bundle in its identity form (:func:`~threetears.evals.schema.hashing.identity_json`)."""
@@ -309,10 +330,21 @@ def documents() -> dict[str, str]:
                 identity_json(
                     {
                         k: v
-                        for k, v in _less_case_places(bundle.to_dict()).items()
+                        for k, v in _less_luck_evidence(_less_case_places(bundle.to_dict())).items()
                         # `evidence`: the manifest a bundle carries since fingerprint version 3 (#1062), the one
                         # field added; less it each bundle is written as before.
-                        if k not in ("package_version", "lever_names", "evidence")
+                        # `lever_facts`, `unreported_names`: words a page says of a lever and of a measure not
+                        # compared, declared by the host beside `lever_names`.
+                        # `definition`: the template's own words, carried so a report's writer can say what is tested.
+                        if k
+                        not in (
+                            "package_version",
+                            "lever_names",
+                            "lever_facts",
+                            "unreported_names",
+                            "evidence",
+                            "definition",
+                        )
                     }
                 ).encode()
             ).hexdigest()
@@ -371,10 +403,11 @@ PINNED: dict[str, str] = {
     # rating's confirmed draft 17.11, the schedule 17.12, its per-measure thresholds 17.13, its bars 17.14, an
     # exploratory campaign's reference arm 17.15, a campaign's arm dispositions 17.16, a design's primary readings
     # 17.17, a template's unit dimensions 17.18, a person's label of a unit 17.19, a blind read's unit 17.20, a judge
-    # case of one unit 17.21.
+    # case of one unit 17.21, a web budget's nomination rule 17.22, a model rating's read and served model 17.23, a
+    # campaign's planned arms and an aspect's pass checks 17.24.
     # It is no part of what a run, cell, pool, pairing, analysis or
     # reporter case keys on.
-    "durable version": "17.21",
+    "durable version": "17.24",
     "measured_template_digest": "16e80e0cbd36ae4d39ca180c5f08bcb9d165afaab0e7e014ff42464f11e4f3df",
     "readings": "29f0e8ce68005f27cfc8ff7c76ef3623a174125af4a46b8e587bb7af7d88ebc9",
     "run-0-candidate case_set_fingerprint": "89df90840e5dc430494c9d36ab9ae0dff05c199d54ddf7027f3f339c44bcfe56",
@@ -510,7 +543,9 @@ class TestAStoredReasonIsNeverReworded:
         assert said is not None and "can tell that from no move" in said and "not separated" not in said
         _, page = _page(named=False)
         markdown = campaign_report_markdown(page)
-        assert said in markdown
+        # Beside a luck figure, why the stricter test made no call is that test's, and says nothing is undecided.
+        beside_luck = written_reason(UNIFORM_MOVE_NEEDS_RANGE)
+        assert beside_luck is not None and beside_luck in markdown
         assert UNIFORM_MOVE_NEEDS_RANGE not in markdown
 
     def test_a_reading_s_stored_unseparated_sentence_says_the_evidence_cannot_tell_its_arms_apart(self) -> None:
@@ -518,9 +553,9 @@ class TestAStoredReasonIsNeverReworded:
         analysis's readings (test_campaign_readings holds the stored words); a page says it in the glossary's
         sentence (owner ruling), the arms as stored."""
         stored = "its interval reaches zero, so v2 and production are not separated"
-        assert reason_words(stored) == "its interval reaches zero, so the evidence cannot tell v2 and production apart"
+        assert reason_words(stored) == "its interval reaches zero, so the evidence leaves v2 and production undecided"
         assert reason_words(f"{stored}; more") == (
-            "its interval reaches zero, so the evidence cannot tell v2 and production apart; more"
+            "its interval reaches zero, so the evidence leaves v2 and production undecided; more"
         )
 
     def test_any_other_reason_reads_as_stored(self) -> None:
@@ -851,7 +886,10 @@ class TestNamingAStoredTemplateCutsNoRunOff:
         fixture, template, runs = self._stored()
         before = self._readings(fixture, template.id, runs)
 
-        update_template(fixture.host.eval_host, template.id, TOYHOST_SCOPE, {"intent": f"{template.intent} Twice."})
+        # Straight to the store, as a build that edited a run template in place left one: `update_template` refuses it.
+        fixture.host.eval_host.storage.save_template(
+            template.model_copy(update={"intent": f"{template.intent} Twice.", "updated_at": utc_now_iso()})
+        )
 
         after = self._readings(fixture, template.id, runs)
         assert after["updated_at"] > before["updated_at"]

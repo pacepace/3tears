@@ -175,6 +175,7 @@ KIND_ENTRIES: Mapping[str, Kind] = MappingProxyType(
         "threetears.evals.analysis.assemble_context_bundle": "invoked",
         "threetears.evals.analysis.campaign_report": "invoked",
         "threetears.evals.analysis.create_campaign": "invoked",
+        "threetears.evals.analysis.add_runs_to_campaign": "invoked",
         "threetears.evals.analysis.frontier": "invoked",
         "threetears.evals.analysis.gate_verdicts": "invoked",
         "threetears.evals.analysis.inspect_campaign_bundle": "invoked",
@@ -325,6 +326,7 @@ KIND_ENTRIES: Mapping[str, Kind] = MappingProxyType(
         "threetears.evals.kernel.host.Ordinal": "bound",
         "threetears.evals.kernel.host.ResolvesInto": "bound",
         "threetears.evals.kernel.host.Triggered": "bound",
+        "threetears.evals.kernel.host.UnsetMeans": "bound",
         # Shapes: records, declarations and values a callable takes as well as hands back, or that only another
         # shape or a constant names. Each is read, and none is a seam.
         "threetears.evals.RootExtra": "received",

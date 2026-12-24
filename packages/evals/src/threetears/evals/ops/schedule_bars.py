@@ -48,6 +48,7 @@ from threetears.evals.analysis.judge_profiles import judges_tiers
 from threetears.evals.analysis.reads import hold_to_read_budget
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.stats import interval_clears
+from threetears.evals.analysis.style import unread_trials_said
 from threetears.evals.kernel.analysis_measures import BarAdjudication, BarDecision, BarVerdict
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.host import Bar, BarRegistry, EvalHost
@@ -393,12 +394,18 @@ def _verdict(
         span = f"[{forms.lone(interval[0]).text}, {forms.lone(interval[1]).text}]"
         at = forms.lone(line).text
         cleared = interval_clears(interval, adjudication.threshold, margin=margin, higher_is_better=higher)
-        if cleared is True:
+        failed = 0 if verdict is None else verdict.n_failed_left_out
+        if cleared is True and failed:
+            decision = "undecided"
+            reason = f"its interval {span} lies wholly on the good side of {at} only over the trials that were read"
+        elif cleared is True:
             decision, reason = "cleared", f"its interval {span} lies wholly on the good side of {at}"
         elif cleared is False:
             decision, reason = "missed", f"its interval {span} lies wholly on the bad side of {at}"
         else:
             decision, reason = "undecided", f"its interval {span} straddles {at}"
+        if verdict is not None and (unread := unread_trials_said(verdict.n_unread, verdict.n_unread_left_out, failed)):
+            reason += f" ({unread})"
     return ScheduleBarVerdict(
         behavior=behavior,
         measure=adjudication.measure_id,
@@ -421,7 +428,8 @@ def _verdict(
 
 def refuse_unreadable_bars(declaration: ScheduleDeclaration, registry: BarRegistry) -> None:
     """Refuse bars a tick could never read, where a schedule is written: a gate token this build does not know, a
-    window under 2, verdicts asked for with no behaviour named, or a behaviour ``registry`` registers no bar for.
+    window under 2, a blank behaviour, verdicts asked for with no behaviour named, or a behaviour ``registry`` registers
+    no bar for.
 
     Never where a stored schedule is read: one unreadable schedule leaves its whole scope unticked, and a tick reads
     only the tokens it knows.
@@ -442,6 +450,12 @@ def refuse_unreadable_bars(declaration: ScheduleDeclaration, registry: BarRegist
         raise ValidationFailedError(
             f"schedule {name!r} pools {stated.window} run in its bars' window, and a window pools at least 2",
             remedy="state bars.window as 2 or more, or leave it out to pool ceil(14 / launch.k_runs)",
+        )
+    if stated.behavior is not None and not stated.behavior.strip():
+        raise ValidationFailedError(
+            f"schedule {name!r} names a blank behaviour for its bars, which no bar is registered for",
+            remedy="state bars.behavior: the behaviour whose registered bars the schedule's runs are held to, or leave "
+            "it out where bars.fail_on is empty",
         )
     if not stated.fail_on:
         return
@@ -480,7 +494,7 @@ def schedule_window_proposals(host: EvalHost, name: str, scope_id: str) -> Basel
     if schedule is None:
         raise NotFoundError("schedule", name, remedy="name a schedule the scope holds, as its host declared it")
     behavior = schedule.declaration.bars.behavior
-    if behavior is None:
+    if behavior is None or not behavior.strip():
         raise ValidationFailedError(
             f"schedule {name!r} names no behaviour for its bars, so there is none to register proposals under",
             remedy="state bars.behavior in the schedule's declaration, through the host's own edit of it: the "

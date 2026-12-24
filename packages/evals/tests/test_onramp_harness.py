@@ -27,7 +27,6 @@ from threetears.evals.negotiation import MAX_RESENDS
 from threetears.evals.providers import Catalogue, DeclinedRetry, ProviderError
 from threetears.evals.providers.wire import fallback_list_variable
 from threetears.evals.kernel import RECORD_ENV
-from threetears.evals.run.runner import DEFAULT_CELL_TIMEOUT_S
 from packages.evals.onramp.agent import (
     BILLED_SENDS_AT_MOST,
     REPLY_TOKENS,
@@ -73,6 +72,7 @@ from packages.evals.onramp.campaign import (
     spend_line,
     live_refusal,
     main,
+    onramp_eval,
     quote,
     regraded,
     stored_costs,
@@ -758,8 +758,11 @@ async def test_the_wall_cap_cuts_off_a_call_in_flight_and_charges_it(tmp_path: P
     assert json.loads(log.read_text(encoding="utf-8").splitlines()[-1]) == {"turn": 2, "stopped": "wall"}
 
 
-def test_a_run_and_its_regrade_fit_inside_the_engines_cell_budget() -> None:
-    assert CELL_BUDGET_S == DEFAULT_CELL_TIMEOUT_S
+def test_a_run_and_its_regrade_fit_inside_the_cell_budget_the_harness_sets() -> None:
+    async def runner(case: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    assert onramp_eval({"docs": runner}, k=1, max_cost_usd=None).cell_timeout_s == CELL_BUDGET_S
     # Each is cut off at its own budget, and a copy under way when it is then takes at most COPY_STOP_S to stop.
     assert Caps().wall_s + REGRADE_BUDGET_S + 2 * COPY_STOP_S < CELL_BUDGET_S
 

@@ -126,6 +126,7 @@ from threetears.evals.schema.models import (
     ClaimTally,
     ClaimUnitWeb,
     CutSegment,
+    UndeterminedCauses,
     ClientRequestSettings,
     ContextComponents,
     EvalCaseStratum,
@@ -415,10 +416,19 @@ _CLAIM_TALLY_FIXED: Final = frozenset(
 #: How a cell's web budget reached one unit: every field as stored (an empty list of them is left out, as unset).
 _CLAIM_UNIT_WEB: Final[Mapping[str, Any]] = _derived(ClaimUnitWeb, fixed=frozenset({"unit", "nominated", "checked"}))
 
+#: Why a cell's undetermined claims are undetermined: every count as stored (left out, as unset, on a tally without it).
+_UNDETERMINED_CAUSES: Final[Mapping[str, Any]] = _derived(
+    UndeterminedCauses, fixed=frozenset({"conflict", "unsettled", "skipped", "lost", "unsearched"})
+)
+
 _CLAIM_TALLY: Final[Mapping[str, Any]] = _derived(
     ClaimTally,
     fixed=_CLAIM_TALLY_FIXED,
-    nested={"by_judge": _Each(_CLAIM_COUNTS), "web_units": _Each(_CLAIM_UNIT_WEB)},
+    nested={
+        "by_judge": _Each(_CLAIM_COUNTS),
+        "web_units": _Each(_CLAIM_UNIT_WEB),
+        "undetermined_causes": _UNDETERMINED_CAUSES,
+    },
 )
 
 #: The cut a cell's claim tallies are counted under: part of the definitions its claim readings are read under.
@@ -683,6 +693,7 @@ _RUN_NOT: Final[Mapping[str, str]] = {
     "package_version": "the build that launched it: a build is not evidence",
     "package_rev": "the build that launched it: a build is not evidence",
     "progress": "a counter written while the run is in flight; what it delivered is completeness",
+    "results_priced": "a launch pricer's index of the results' own costs, which are evidence where they are stored",
     "archived": "stated by membership: an archived member is listed by id and none of its fields is read",
     "labels": "curation: a label moves no key and no fingerprint (#648)",
     "spend_mode": "what the launch spent for: a budget's bookkeeping, which moves no measurement",
@@ -727,7 +738,8 @@ _RATING_NOT: Final[Mapping[str, str]] = {
         "a copy of what was rated, for a judge case to be frozen from: which output and criterion it was is the "
         "label key's two fingerprints, which are evidence, and no reading of a bundle reads the copy"
     ),
-    "source": "where the person gave it: provenance of the relay, not what they gave",
+    "source": "where it was given: provenance, not what was given; a model's blind read is in the rating's id",
+    "served_model": "which model served a blind read's answer: in the rating's id, and no reading of a bundle reads it",
     "collected_by": "who relayed it: provenance of the relay, not what they gave",
     "rated_at": "when it was given; a rating given again replaces the one it restates",
     "confirmed_draft": (
@@ -818,6 +830,7 @@ _DECLARATION_EVIDENCE: Final[tuple[str, ...]] = (
     "asked_at",
     "margin_declared_at",
     "primary_readings_declared_at",
+    "pass_checks_declared_at",
     "design",
     "control",
     "margin",

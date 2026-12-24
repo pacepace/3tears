@@ -78,6 +78,9 @@ memo = [".cache/enforcement-scans/**"]
 # packages/ and tests/, split by marker) runs here, as do options with no path (`-- -k foo`).
 [suites.default]
 adapter = "pytest"
+# `fly`: when the queue is long, its batches may run on the pool's rented Fly machines, which take contained work only
+# and whose spend the pool caps (owner, 2026-12-23). A timing suite never carries it: testament refuses it there.
+fly = true
 command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loop_timing and not docker and not secrets and not long_simulation and not release_tags"]
 default_selection = ["packages/", "tests/"]
 default_for_paths = true
@@ -335,6 +338,7 @@ why = "names the tree a release tag points at, so the public-API ledger reads th
 # (`loop_timing`) are not here: they run in `integration_timing`, below, alone on a quiet runner.
 [suites.integration]
 adapter = "pytest"
+fly = true
 command = ["uv", "run", "--frozen", "pytest", "-m", "integration and not loop_timing and not docker and not secrets and not release_tags"]
 default_selection = [
     "packages/agent/acl/tests/integration",
@@ -442,14 +446,9 @@ uncacheable = "its subject is outside the tree: each test process starts its dat
 # The statistics certification's shards (packages/evals/tests/test_certified_simulations.py), every one of them: the
 # restated shards and the product shards alike, marked `long_simulation` so the unit suite leaves them out. Never run
 # this suite on its own: the one command `uv run python packages/evals/scripts/certify_stats.py` sends it as one
-# request, reads each shard's counts back from the metrics it records, and writes
-# packages/evals/tests/fixtures/stats_certificate.json (docs/testing.md, "Statistical simulations"); nothing runs on
-# the submitting machine but the request. Run that command when packages/evals/tests/test_stats_certificate.py says
-# the certificate is stale (a file that computes a reading or states a claim moved: stats_certificate.DECIDES), and once
-# before every tag, which is held to the whole import closure of the certification's entry points, derived from the
-# code (stats_certificate.closure()): the bet and its reading, the quick read path, the runner's launch, cut and drain
-# path, the engine's operator path, the simulations themselves, and anything they come to
-# import. Otherwise the certificate is current and nothing here needs to run.
+# request, reads each shard's counts back from the metrics it records, and says whether each claim holds
+# (docs/testing.md, "Statistical simulations"); nothing runs on the submitting machine but the request. Nothing needs
+# that command, no build, tag or consumer pin: run it by choice, when a statistical method changes or a claim is added.
 # The command prints its pid first and the request's id once accepted. A request queued behind others' work is alive;
 # it exits 3 naming the phase and why, with every thread's stack in its log, when the coordinator stops answering for
 # ten minutes, the request leaves it with no verdict, or batches run thirty minutes with none finishing. On a stall,
@@ -498,6 +497,7 @@ env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THR
 # runner within its memory. The timing suite runs each batch alone on a quiet runner, as integration_timing does.
 [suites.integration_yugabyte]
 adapter = "pytest"
+fly = true
 command = ["uv", "run", "--frozen", "pytest", "-m", "integration and not loop_timing and not docker and not secrets and not release_tags"]
 default_selection = ["packages/", "tests/"]
 max_batches_per_runner = 4

@@ -43,6 +43,7 @@ from typing import Any
 
 import pytest
 
+from threetears.evals.kernel.scoring import PassStandard
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
 from threetears.evals.analysis.bundle.schema import evidence_digest
 from threetears.evals.analysis.bundle.trials import read_trial
@@ -279,7 +280,7 @@ def test_a_derived_arm_is_printed_from_the_spelling_it_carries_and_one_that_disa
         "Size, chunk 1024tok, retrieval depth 3",
         "Size, chunk 1024tok, retrieval depth 5",
     ]
-    # And a level its host now shows too long to print whole reads as its lever alone, matched by its place in the
+    # And a level its host now shows too long to print whole reads as what changed, matched by its place in the
     # spelling: the stored name holding ", " and the display no longer the level spelled skip no rewrite.
     long = "1024 tokens, each chunk cut at the nearest paragraph break or heading"
 
@@ -300,7 +301,7 @@ def test_a_derived_arm_is_printed_from_the_spelling_it_carries_and_one_that_disa
         return aspect.model_copy(update={"variant_index": index})
 
     cut = commas.model_copy(update={"aspects": [lengthened(aspect) for aspect in commas.aspects]})
-    assert reader_arm_labels(cut, input_arm_tags(cut))[derived[0]] == "Size, chunk, retrieval depth 3"
+    assert reader_arm_labels(cut, input_arm_tags(cut))[derived[0]] == "Changed size, chunk, retrieval depth 3"
     wrong = spelled[0].model_copy(update={"levels": ["2048tok", "3"]})
     with pytest.raises(ValueError, match="does not spell|an arm's spelling is what its label was spelled from"):
         CampaignBundle.model_validate(
@@ -501,7 +502,7 @@ def test_a_trial_holds_its_failed_check_by_its_measure_key_whatever_the_measure_
     failing = make_eval_result(host_measures={check.name: True})
 
     held = [
-        read_trial(failing, rubric_threshold=3, catalog={check.name: described}).failed_checks
+        read_trial(failing, PassStandard(threshold=3, catalog={check.name: described})).failed_checks
         for described in (check, check.model_copy(update={"reader_name": "Left the balance alone"}))
     ]
 

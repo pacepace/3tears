@@ -1,4 +1,4 @@
-"""What every rung-3 file reads an invoice into, and the two prompts it compares; no eval here, so none runs twice."""
+"""What every rung-3 file reads an invoice into, the two prompts, and what right means; no eval here, so none runs twice."""
 
 from typing import Literal
 
@@ -10,6 +10,11 @@ class Invoice(BaseModel):
     currency: Literal["USD", "EUR", "GBP", "JPY", "CHF", "CAD"]
     due: str
     total: float | None
+
+
+def whole_invoice(case: dict, out: Invoice) -> bool:
+    """Every field is right: with one wrong, a person has to open the invoice."""
+    return all(getattr(out, field) == case[field] for field in Invoice.model_fields)
 
 
 V1 = "Extract the invoice number, currency, due date (YYYY-MM-DD) and total due from this invoice:\n\n{text}"

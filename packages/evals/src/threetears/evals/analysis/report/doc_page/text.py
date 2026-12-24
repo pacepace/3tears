@@ -20,6 +20,10 @@ Two readings of one page, both deterministic (a page reads to the same text ever
   heads and axis titles, each once, in the data's order. Left out are the fields that only select a mark (an ``id``, the
   ``ids`` a path joins, the ``emphasis`` a chart stresses) and colour tokens.
 
+Both lay page one out as every writer does: the headline, how weak the call is where it is weak, the strip's four answers, the lede, the flag, the
+comparison table with the line saying how to read luck and the one on the arms it leaves out, the entries, then the
+caveats: those page one says, then the rest under their count.
+
 Both carry, beside each claim and each Method term, the labels of the caveats the document lands there.
 
 Every block's values are :func:`~threetears.evals.analysis.analyst.blocks.values_table`'s, the table ``block_render``
@@ -33,16 +37,21 @@ from collections.abc import Iterator
 from threetears.evals.analysis.analyst.blocks import values_table
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.report.charts import ExamplesChart
+from threetears.evals.analysis.report.doc_page.compare_text import compare_rows, strip_lines
 from threetears.evals.analysis.report.doc_page.model import (
+    DocCaveatLine,
     DocClaim,
     DocEvidence,
     DocPage,
+    caveat_parts,
     caveats_line,
     draft_line,
     open_findings_line,
+    smaller_caveats,
 )
 from threetears.evals.analysis.report.doc_page.words import (
     APPENDIX_TITLE,
+    BEFORE_RELYING,
     CHECKED_MARK,
     FINDINGS_TITLE,
     LEVEL_WORDS,
@@ -51,7 +60,8 @@ from threetears.evals.analysis.report.doc_page.words import (
     OMITTED_TITLE,
 )
 from threetears.evals.analysis.report.md_parts import one_line, pipe_table
-from threetears.evals.analysis.report.parts.words import CONFIDENCE_LABEL, OPTIONS_TITLE, RUN_TEMPLATE, SYNTHETIC
+from threetears.evals.analysis.report.parts.full_results import arms_laid
+from threetears.evals.analysis.report.parts.words import RUN_TEMPLATE, SYNTHETIC
 
 #: The entry points, with their callers: the analyst's ``report_check`` (``ops/analyst.py``) returns a draft's
 #: ``doc_page_text``, and the writing loop's editor reads it; the store gate (``analysis/report/doc_page/store.py``), the one
@@ -121,14 +131,19 @@ def _caveats(labels: list[str]) -> str:
     return caveats_line(labels)
 
 
+def _caveat(line: DocCaveatLine) -> str:
+    """One caveat's line, a checked one marked as code's."""
+    return f"- {CHECKED_MARK + ' ' if line.checked else ''}{one_line(''.join(caveat_parts(line)))}"
+
+
 def _evidence(evidence: DocEvidence, *, editor: bool) -> list[str]:
     lines = [_fixed(evidence)] if editor else []
+    lines.append(one_line(evidence.caption))
     if evidence.chart is not None and (editor or not _cards(evidence)):
         lines += _table(evidence.chart.chart)
         lines += evidence.chart.notes
         if not editor:
             lines += _drawn_text(evidence.chart.chart)
-    lines.append(one_line(evidence.caption))
     if evidence.degraded:
         lines.append(evidence.degraded)
     return lines
@@ -137,6 +152,8 @@ def _evidence(evidence: DocEvidence, *, editor: bool) -> list[str]:
 def _claim(claim: DocClaim, *, editor: bool) -> list[str]:
     lines = [f"## Claim {claim.id} ({claim.weight})"] if editor else []
     lines.append(one_line(claim.text) if editor else f"## {one_line(claim.text)}")
+    if claim.body:
+        lines.append(one_line(claim.body))
     if claim.caveats:
         lines.append(_caveats(claim.caveats))
     for evidence in claim.evidence:
@@ -164,26 +181,52 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
         yield [one_line(page.stopped)]
     if page.moved:
         yield [one_line(page.moved)]
+    if page.awaited:
+        yield [one_line(page.awaited)]
     if page.draft:
         yield [draft_line(page)]
-    if opened := open_findings_line(page):
-        yield [opened]
     if page.degraded:
         yield [page.degraded]
     yield [f"# {one_line(page.headline)}"]
-    yield [one_line(page.lede)]
+    if page.confidence.form == "low":
+        yield [page.confidence.words]
+    if page.strip:
+        yield [line.replace("**", "") for part in page.strip for line in strip_lines(part)]
+    if page.lede:
+        yield [one_line(page.lede)]
     if page.flag:
         yield [one_line(page.flag)]
-    confidence = page.confidence
+    if page.tests:
+        yield [
+            f"{page.tests_title}:",
+            *(
+                f"- {one_line(test.aspect)}: {one_line(test.text)}{f' ({test.checks})' if test.checks else ''}"
+                for test in page.tests
+            ),
+        ]
+    if page.compare is not None:
+        yield [
+            *pipe_table(*compare_rows(page.compare)),
+            *([page.compare.missed] if page.compare.missed else []),
+            *page.compare.notes,
+        ]
+    if page.also_tested:
+        yield [one_line(page.also_tested)]
     yield [
-        f"{CONFIDENCE_LABEL}: {confidence.words}.",
-        *(
-            f"- {CHECKED_MARK + ' ' if line.checked else ''}{one_line(line.label)}. {one_line(line.text)}"
-            for line in confidence.caveats
-        ),
+        *([f"## {one_line(page.decision_title)}"] if page.decision_title else []),
+        *(f"{one_line(entry.title)}: {one_line(entry.text)}" for entry in page.decision),
     ]
-    yield [f"{slot.title}. {one_line(slot.text)}" for slot in page.decision]
-    yield [OPTIONS_TITLE, *_table(page.options)]
+    confidence = page.confidence
+    if confidence.leads:
+        yield [f"{BEFORE_RELYING}:", *(_caveat(line) for line in confidence.leads)]
+    if confidence.rest:
+        yield [
+            f"{smaller_caveats(confidence)}:",
+            *([] if confidence.sure or confidence.form == "low" else [confidence.words]),
+            *(_caveat(line) for line in confidence.rest),
+        ]
+    if opened := open_findings_line(page):
+        yield [opened]
     for claim in page.claims:
         yield _claim(claim, editor=editor)
     if page.explore is not None:
@@ -197,6 +240,8 @@ def _appendix(page: DocPage) -> Iterator[list[str]]:
     yield [f"# {APPENDIX_TITLE}"]
     key = page.arms_key
     yield [f"## {key.eyebrow}", key.takeaway, *_table(key.table)]
+    for one in arms_laid(key).parts[1:]:
+        yield [f"### {one.heading} ({one.fold})", *one.lead]
     for table in page.full_results:
         yield [f"## {table.title}", *_table(table)]
     if page.omitted:

@@ -18,6 +18,7 @@ from threetears.evals.analysis.bundle.schema import (
     GoalCheckProofReading,
     UnexercisedFactor,
 )
+from threetears.evals.analysis.bundle.trials import case_outcomes, counts_every_trial
 from threetears.evals.analysis.lenses.frontier import (
     DEFINITIONS_APART_READING,
     PASS_HAT_K_CELL_READING,
@@ -47,7 +48,6 @@ from threetears.evals.analysis.report.model import (
 from threetears.evals.analysis.report.verdict import arm_exclusions, cause_short, loss_words
 from threetears.evals.analysis.style import judged_name
 from threetears.evals.analysis.style import (
-    CANNOT_TELL_APART,
     GOAL_CHECK,
     ArmName,
     code,
@@ -112,15 +112,15 @@ def _not_tested_blocks(
         elif row.status == "thin":
             said.append(f"Each {lever} ran too few repeats to read what changing the {lever} does.")
     said += [_unexercised_sentence(factor, bundle, arm) for factor in bundle.unexercised_factors]
-    usable = {(trial.arm, trial.case_id) for trial in bundle.trials if trial.state != "lost"}
     case_name = case_namer(bundle)
-    for board in bundle.scoreboard:
+    for index, board in enumerate(bundle.scoreboard):
+        # Over every trial of the case: one whose usable trials the bundle holds no row for is no case without one.
         unusable = sorted(
-            {
-                trial.case_id
-                for trial in bundle.trials
-                if trial.arm == board.variant_key and (trial.arm, trial.case_id) not in usable
-            },
+            (
+                case.case_id
+                for case in (case_outcomes(bundle) if counts_every_trial(bundle) else ())
+                if case.arms[index] and all(state == "lost" for state, _ in case.arms[index])
+            ),
             key=case_name,
         )
         if unusable:
@@ -235,8 +235,8 @@ def _no_margin_blocks(bundle: AnalysisContextBundle) -> list[ReportBlock]:
             section="not_tested",
             source="not_tested",
             text=(
-                f"No margin is declared on these, so none can read equivalent: {CANNOT_TELL_APART} never means the "
-                "arms are alike."
+                "No margin is declared on these, so none can read equivalent: a change luck could easily give never "
+                "means the arms are alike."
             ),
         ),
         _readings_table("no_margin", "No margin", rows),

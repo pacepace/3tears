@@ -7,6 +7,133 @@
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
 
+**2026-12-24 (a chart's colours are safe for a colour-blind reader).** Shown the round B report pages redrawn before the
+truth wave merges, the owner, with a picture of a two-arm cost chart on the dark theme: "The pages you sent look great,
+except color choices on graphs which I think are not colorblind safe". So the pages stand as drawn and the arm colours
+change. The session's reading, not the owner's words: "safe" is every pair of arm colours, the control's gray among
+them, 8 or more apart in OKLab x100 to a reader without red or green cones, and 15 for the first two arms; the arms keep
+clear of the pass, warn and fail hues as before. Landed in the report kit's `kit.css` and measured by
+`test_presentation_quiet_look.py`.
+
+**2026-12-24 (page one's new first screen; money in cents under $100; no low-score line).** Relayed by the Discodon
+session, which showed the owner a mock of the report's first screen and asked three things. The owner: "1. Yes, I like
+that. There's some weird verbosity like "how to read this", where it could just say "The blue line is...". 2. Let's do
+significant digits. $16.23 makes sense. $4576.23 does not make sense. Either include cents or don't, $994.5 also
+doesh't make sense. Let's use cents if under $100, whole dollars otherwise. 3. I'm not sure what "warn" means here.
+won't the user just see low scores? is there a reason to say "warning: all scores are low"?" So: the mock's design is
+approved (a strip of what to do, how sure, what switching costs and what would change this; a likely range drawn in
+each quality row); a caption starts with the fact, with no lead-in label; money prints exactly two decimals under $100
+and whole dollars from $100, which replaces the two-significant-figures ruling of 2026-11-07 for money; no line warns
+that every score is low. The sessions' inferences, not the owner's words: the lead-in rule covers other lead-ins of
+that kind, and an amount under one cent keeps the per-1,000 scaling so none prints as $0.00. Nothing here grants a
+merge or a paid report write; rendered pages go to the owner first.
+
+**2026-12-24 (a pass is the aspect's own checks; the conversation score leaves the switching list; land it).** Relayed by
+the Discodon session, which recorded it in its own rulings file. It asked four things, each recommended yes: (1) the
+checks that make a pass on each of its three aspects, everything else reported on its own row; (2) two sentences for its
+judge's instructions; (3) code instead of the judge for some voice rules; (4) the judge's 1-5 whole-conversation score
+leaves the "what switching would change" list and stays in the full table, which reverses part of what he asked for on
+2026-12-23. The owner: "1. yes, good finds. make this accurate! / 2. yes / 3. yes, be careful of multilingual concerns!
+/ 4. yes", then "please just run and land this!" For this package: an aspect declares its pass checks (goal checks,
+judged criteria and host measures alike), and a build merges into evals/main through the normal gates without stopping
+to ask. The sessions' readings, not the owner's words: a pass rule declared after results is disclosed as set late with
+the every-check figure beside it; with no rule declared nothing changes; a check measure declared a guardrail stops
+failing trials only under a declared rule. Not covered: a paid run or report write, a tag, a merge into develop or
+main, replacing the strict statistical test, or reordering the judge's prompt.
+
+**2026-12-24 (what "shown" promises; "maybe" over 10% luck; the wave's landing plan; the certification).** Asked in one
+closing list, the owner: "Yes to all, except possibly 4. I still worry that this "certification" is empty ceremony that
+burns wall clock. Is it truly useful? If so great, keep it and do it." So, in the session's wording: (1) "shown better"
+and "shown worse" promise that the gap is more than luck on the cases tested, and the page says it can miss a kind of
+failure never tested; "safe to switch" claims keep the stricter test; (2) "maybe better" and "maybe worse" read "no clear
+difference" where the luck figure is over 10%, with the figure still beside them; (3) the pages sent merge as they are;
+(4) develop merges into the wave before its last checks. Item 4 of the plan (certify, run the suite, merge, push) is
+approved except the certification, which stays only if the session finds it useful. The session's finding,
+told to the owner the same day: not useful as a gate (62 runs since 2026-11-22, about 27 hours, no claim failed), so the
+committed certificate, its staleness rule and the tag check are removed and the simulations run by choice. That ends the
+2026-12-23 ruling that a tag is held to the deciding files. Housekeeping is approved too: a
+backlog item for the flaky `test_delta_fold.py` test, and deleting the merged remote branches. Not covered: a merge into
+develop or main, a tag, or a paid run.
+
+**2026-12-23 (a tag is held to the deciding files).** Relayed by the Discodon session, which recorded it in its own
+rulings (0371f2442). The owner asked whether certification serves a real purpose. Discodon showed: claims failed only on
+2026-11-18 while being written; no committed certificate since has a failing claim; seeds are fixed, so a rerun over
+unchanged deciding files reproduces the same counts; yet the tag check refused a tag when any of the 542 files the
+certification imports differed. The owner: "Yes to all recs", to three recommendations: (1) Discodon certifies once for
+its report branch, after it merges this wave's evals/main; (2) the tag check (`scripts/check-stats-certificate.py`, the
+release workflow, the pre-push hook, docs/testing.md) reads the files that decide the numbers, as
+`test_stats_certificate.py` already does, not the whole closure; (3) Discodon adds certified claims for the luck figure.
+This amends the 2026-12-01 ruling that a tag is held to the whole closure. Only the four quoted words are the owner's;
+the rest is the sessions' wording. Found while building (2), and sent to Discodon for the owner: a rerun does not
+reproduce the counts of the cut and second-interrupt claims, where the clock decides which cells a cut strikes; and 48
+of 223 claims run through the runner, the engine and the stores, which no check now holds. Chunk 15 of
+`build-plan-evals-burndown-w1.md`.
+
+**2026-12-23 (run through evals/main).** The owner, stepping away: "Please run as far as you can, including merging to
+evals/main and updating the PR to develop, but do not merge to develop."
+
+**2026-12-23 (seven asks, "Yes to all").** Asked seven things in one closing list, the owner: "Yes to all". The asks,
+in the session's wording: (1) merge `evals/luck-final` (1362e1759: certificate 257/257, suite green, review clean) into
+`evals/main`; (2) start the YugabyteDB suite re-measurement (Chunk 05 of `build-plan-test-speed.md`) on the pool, once
+no CI YugabyteDB run is on it; (3) the 48 product claims and the 22 engine claims re-run when runner, engine or store
+files change (Discodon builds the `certify_stats.py` subset option, this session the trigger); (4) a plain replay
+refuses a client at another temperature (#1659); (5) the devcontainer gets `libzstd-dev`; (6) the comment at
+`.testament.toml` lines 446-451, now false, is corrected (that comment only); (7) the merged branches are tidied and
+the two branches the advisories named (`fix/reply-arrow-first-build-unmeasured`, `fix/keyset-postgres-page-plan`) are
+decided by this session. Nothing here grants a merge into develop or main, or a tag.
+
+**2026-12-23 (three follow-ups to the luck work, asked in the Discodon session).** That session put seven asks with
+its recommendations; three are this repository's: correct the three exemplar notes of the analyst skill (r1, r2, r3
+give "no control" as the reason for no table), with a new skill digest and an unmeasured `PROMOTIONS.toml` entry;
+withhold the luck figure at exactly one and a half times uneven trials (6 against 4, 3 against 2), a second
+certification; and a subset option in `certify_stats.py` so the product claims can be rerun when runner, engine or
+store files move. The owner: "Yes to all, including flaky test". Landed on `evals/luck-uneven`
+(`build-plan-evals-luck-uneven.md`). Nothing here grants a merge, a pin move or a tag.
+
+**2026-12-23 (the luck follow-ups merge into evals/main).** Relayed by the Discodon session, which recorded it in its
+own rulings file: asked "Merge evals/luck-uneven into 3tears evals/main?", the owner: "1 yes". The merge is of
+fa37e2d19 (certificate 257 of 257, whole unit suite green, review clean, as that session reports). Not covered: a
+merge into develop or main, a tag, or Discodon's pin move. The owner gave the same answer in this session, to the same
+question: "1 yes".
+
+**2026-12-23 (the product claims are checked by judgment; a measurement never holds Discodon).** Shown that the six
+product jobs are 1,805 of the certification's 2,280 shards and asked how their re-run should fire (nightly, at every
+tag and pin, or at a tag over a named list of files), the owner: "We're making this too complex. It should just be a
+judgment call to run when there are major changes." So no trigger, record or check is built: `certify_stats.py --jobs`
+is run by choice after a major change to the runner, the engine or the stores, as `docs/testing.md` already says. This
+narrows ask (3) of the 2026-12-23 ruling on seven asks, "Yes to all". Asked whether to run the YugabyteDB suite measurement while CI's own
+YugabyteDB jobs are on the pool, the owner: "Yes wait, but don't block shipping to discodon".
+
+**2026-12-23 (#1659 ships; two recording clients on one file wait for #1672).** After five review rounds on #1659, every
+finding left was about two recording clients sharing one file or a file replaced under a client mid-run: duplicate ask
+numbers (the same on `evals/main`, reproduced there), a client that pays once when its file is replaced at another
+temperature (the same on `evals/main`), and a client refused on what it held once its file is removed or replaced (new
+on the branch, and it needs another client to remove or replace the file mid-run). Three ways of reading the file again
+before a call were built and removed. Asked whether to ship #1659 as it stands with those findings deferred to #1672
+(the session's recommendation), fix two-client recording inside the branch, or park it, the owner: "yes to recs". The
+third finding ships as a known limit, stated in the changelog. The question's wording is the session's; only the quoted
+words are the owner's.
+
+**2026-12-23 (#1659 merges into evals/main).** Relayed by the Discodon session, which recorded it in its own rulings
+file. It asked the owner: "Should #1659 merge into 3tears? Recommend yes, once that session confirms its full test
+suite passed on the final version." The owner, answering three numbered questions at once: "that's all good, except the
+"in its favor" table isn't clear about what "it" is." The exception is about the report's layout. The whole unit suite
+passed on f578c25f2, the commit merged (76,922 passed, 0 failed). Not covered: a tag, a release, or a merge into develop
+or main.
+
+**2026-12-23 (a decision headline says quality as well as cost; #1675's limits).** Relayed by the Discodon session and
+quoted on #1675. On the first production report written on `evals/main`, the owner: the judge's higher conversation
+scores seem "to indicate that quality is better on 1214, but this wasn't reflected in the initial heading", and
+"Marginal quality gain for signifcantly higher price" is a fair call "but the heading is only price". For that report,
+saying "1214's quality is mixed" beside the cost in the headline was approved. On the shapes a rule must cover:
+"please keep in mind what it would look like with more than control + one experiment. What if there were control, two
+experiments? Or just 3 options, none of which are the control. We don't  have to solve all of this now, but don't
+over-optimize for this one report". The slot keys `in_its_favour` and `against_it` are kept, and their old printed
+titles are not quoted in new instruction text; the page's layout and printed titles are the Discodon session's branch.
+Landed in `writing.md` (the headline) and `editor.md` on `evals/report-editor-reversal-1675`. Not ruled by the owner,
+the session's own reading of #1675's "Done when": a finding that reverses an earlier one blocks nothing, in place of a
+third revision.
+
 **2026-12-23 (YugabyteDB runs on a merge, not on every push to a pull request).** Every push to a non-draft pull
 request into develop or main started a whole YugabyteDB run on the shared pool, and four were competing for it for four
 hours. Asked (the session's wording) whether to stop pull-request pushes from starting a YugabyteDB run, the owner:
@@ -48,6 +175,48 @@ should run at `low` effort on the Claude CLI subscription route when they ask fo
 disabled thinking (Sonnet 5.6), the CLI drops the parameter and the model would otherwise think at `high`; the
 cheapest effort stands in. Every other call keeps the API route's default. Lands in
 `packages/models/src/threetears/models/providers/claude_cli.py` (`_default_effort`, `_EXPLICIT_NO_THINKING_EFFORT`).
+
+**2026-12-22 (one red test on `evals/main` until the shared certification).** The wave 0 review (rev-20261222T224009Z-b371facc)
+blocked on `test_stats_certificate.py::test_the_certificate_is_current`, red because wave 0 changes files that decide
+certified claims. Asked whether `evals/main` may carry that one failing test until Discodon's certified report branch
+merges, instead of certifying wave 0 alone and then again after that merge, the owner: "Yes 1 is fine". It covers this
+test only and ends when that certificate lands; any other red still stops a merge. The Critic's verify-resolutions pass
+on this work may run past this one red for the same reason (*this session's reading*, as on 2026-12-18).
+
+**2026-12-22 (#1235: a model reviewer's rating older builds cannot read).** Told that the fix for #1235 (a model
+reviewer's blind-read rating names its read and served model, and no later read replaces an earlier one's) stores ratings
+an older build refuses on their id and `source`, so a query that loads one fails there, and that a host must therefore
+upgrade everywhere before running another model review and cannot roll back past it, the owner was asked whether it may
+ship, with the upgrade order in the release notes and a direct warning to Discodon: "yes to all". A recorded exception to
+the additive-minor rule, as #1587's was on 2026-12-18. Existing ratings and people's ratings are untouched.
+
+**2026-12-22 (the eval backlog burn-down, all six waves planned).** Shown the program (`program-evals-burndown.md`) and the
+plan for waves 0 and 1 (`build-plan-evals-burndown-w1.md`), and asked three things, the owner: "Yes accepted now".
+(1) Start waves 0 and 1: merge them into `evals/main` once reviewed and once Discodon has answered, and close the 12
+issues with nothing to build (#1618 only after #1447 merges, #1134 only after Discodon's report branch does). (2) Two
+quick-path behaviours stay: the function under test does not receive a case's id, stratum or world (#1224), and the
+"your runner returns nothing" refusal keeps reading the function's source, the one exception to "declaration read,
+never source" (#1216). (3) The recommendations for waves 2 and 3 in the program's decision table are accepted now. Four
+were put to the owner in full: a paid report goes on after one read action breaks, logged and named on the report, and a
+second failure of the same action ends it (#1635); a cell may reserve less than its web step's worst case where the host
+states an expected size, its last claims going unchecked if it outgrows that (#1588); an out-of-run spend row may store
+its search count, an optional core field (#1616), which the 2026-12-21 "no stored units for written-over attempts"
+ruling does not cover; and the late-question gap is fixed with one optional stored field (#926), replacing the
+2026-10-23 choice to disclose it only. *Not asked, so not granted:* wave 5 (the structure work paused 2026-11-24 and the
+re-root), any paid run, and moving a claim fingerprint before Discodon says so.
+
+**2026-12-22 (a report says how likely luck is).** On a specimen of page one for Discodon's round B report, the Discodon session asked whether a
+written report should show how often luck alone would give a gap ("6% of the time"), in three bands (under 1% clear, 1-10% likely, over 10% could
+easily be chance) explained once, with a short page one and folded caveats, and whether the report's verdicts may use that figure, the strict
+test staying for automatic decisions. The owner: "Fantastic, please also be sure this kind of thinking and logic is in the instructions used for
+the report, so we don't just do a one time fix of this particular report", then "Yes this is a huge improvement / Yes to using luck figure".
+Built under `build-plan-evals-report-luck.md`. Not granted: merging into `evals/main`, `develop` or `main`, or a tag.
+**2026-12-18 (#1587: a new nominated_by value ships as a minor).** `GradedClaim.nominated_by` is a closed vocabulary, and
+the versioning rule makes a new member a major; a core major is a baseline reset that refuses and deletes every stored core
+document, Discodon's included. Asked whether `nominated_by="criterion"` (a claim a criterion opted in with
+`WebBudget.nominate = "uncited"` sent to the web check) ships as core minor 15.39, a bounded exception under which a 15.38
+build refuses, by name, only a trace graded under the opt-in, or as a core major, the owner: "Minor 15.39". The exception
+covers this value only; MIGRATIONS, the versioning ledger and the CHANGELOG say which read it is false for.
 
 **2026-12-22 (a tenant's own name in its create and rename audit details; relayed).** Relayed by the scriob session,
 not heard directly in the session that recorded it: a tenant's own name, an admin-chosen organization name, may appear
@@ -97,6 +266,12 @@ second time". So `flaky_policy` stays `warn`, and no agent may clear a red test 
 rerun that passes says so. *Reading (this session's, not the owner's words):* the PR meant is #1379 (`--retry-failed`),
 so the reason for the 2026-12-21 "no retry of failed tests" ruling no longer holds. Whether the retry goes back
 into #1558 and `evals/main` was put to the owner the same day; until answered, nothing is restored.
+
+**2026-12-21 (.32 tagged past #1555).** The whole suite on the `.32` integration tree (1929a68a0, certificate d1bb5f0fe)
+had one red outside the 12-18 version-check ruling: #1555 (`test_rebuild_streams_speed_at_real_size`, 1.72x then 1.70x
+against its 2.0x margin, both on markpace-mbp). The `.31` to `.32` diff touches only evals, which that test does not run.
+#1549 failed once and passed when retaken. Asked whether `discodon-search-extract.32` may be tagged past #1555 on this
+tag only, the owner: "Yes please do". It covers that one red on this tag only.
 
 **2026-12-21 (#1618 reaches evals/main).** Asked whether #1618, which the 2026-12-21 ruling "#1618 upstream, tagged as `.34`" kept to the Discodon
 tag, should
@@ -168,6 +343,81 @@ numbers and exit codes (#1214, #1239, #1240, #1210, #1213, #1499, #1258, #1221, 
 fixes. Asked (1) to close the six done issues and comment on the rest, (2) to build Waves 1 and 2 on branches off
 evals/main with parallel builders on a cheaper model, merged into evals/main by us, and (3) whether #1446 promotes
 `ClaimRecutRequest` and `ClaimRecutter` from provisional to host-contract, the owner: "Yes to all please".
+
+**2026-12-20 (#1603: Chunk 04 goes to a tag under the 12-18 version-check ruling).** The owner to the Discodon
+session, relayed: "Great please work with @3tears to get it done", replying to the plan to build and tag #1603 so
+Discodon moves its pin; and to this session: "please help them". The 12-18 ruling on #1587 Chunk 03 covers
+`test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads` "until the
+evals line takes v0.98.0", and the line is still on 0.97.0. Chunk 04's verify-resolutions review
+(rev-20261218T223952Z-9404a1dd's fixes) therefore runs with `--force` past those two failures, and the Discodon tag `.32`
+follows. This is the session's reading of the two statements, not new owner words. Any other red still stops the commit
+and the tag.
+
+**2026-12-18 (#1587: ask 1 before item 3).** Asked whether item 3 (an uncited claim the judge did not doubt is re-asked
+against its entity's key facts before the web decides it) is built before ask 1 (the undetermined share split by cause),
+the owner: "Yes" to keeping the order, ask 1 first. Item 3 bites only a keyed arm that opts in to `"uncited"`; Discodon's
+no-key arm is unblocked by ask 2, and its keyed arm stays on `"doubted"` until item 3 lands.
+
+**2026-12-18 (#1587's verify-resolutions review runs past the version checks).** Asked whether the verify-resolutions
+review of the final review's fixes (rev-20261218T130639Z-0fb6afd4) may run with `--force` while
+`test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads` fail, both
+failing on merge-base a70ca5345 too because the evals line has not taken develop's v0.98.0, the owner: "1 yes". It
+covers those two failures only (whole run 14:05Z, 74,741 passed); any other red still stops the commit, and the whole
+suite runs again at the PR.
+
+**2026-12-18 (#1587 Chunk 03 runs past the version checks).** Asked whether Chunk 03's review (final
+rev-20261218T150019Z-d080a328, blocking R-1 on the saved test evidence) and the Discodon tag `.31` after it may go ahead
+while `test_the_workspace_declares_an_honest_version` and `test_the_check_reads_the_ledger_the_caller_gate_reads` fail,
+both failing on the merge-base because the evals line has not taken develop's v0.98.0, the owner: "Yes those fails are
+normal... please continue". It covers those two failures only, until the evals line takes v0.98.0; any other red still
+stops the commit and the tag.
+
+**2026-12-18 (the report writer's paid check is a judgment call, not a file list).** Discodon asked 3tears-evals to
+declare the report writer's file set, so its Stage 5 would buy the paid analysis-gen check only when those files change
+between pins. The writer's static import closure is 493 of the 509 `.py` files in evals, and it also reads the analyst
+skill's `.md` files, so no narrower list is a fact. Asked whether the trigger should instead be a runbook step (the
+release agent reads the evals diff between pins and judges whether it changes what the writer sees or how it writes,
+records the call and a one-line reason in the release notes, and the check also runs on a fixed backstop schedule),
+the owner: "Yeah, I think that's right. Let's try it. The cost of being wrong is low." 3tears-evals declares no
+writer file set; the step and its backstop live in Discodon's runbook.
+
+**2026-12-18 (the report writer's paid check has no backstop).** Amends the 2026-12-18 ruling that the report writer's paid check is a judgment call. Told by Discodon that the
+check's ~20-30 recorded runs caught no writer regression (five failures: infrastructure, a flake, a harness API break),
+the owner confirmed to the Discodon session, which relayed it, that the paid analysis-gen check is a release-time
+judgment step with no scheduled backstop: "too much complexity for little benefit".
+
+**2026-12-18 (release velocity: four answers).** An audit of recent releases (develop-to-tag latency up from under half
+a day to 13-17 days; 8 of 11 release runs since 11-30 failed the pool unit gate on a tree byte-identical to a develop
+commit CI had passed; 9 of 30 sampled red CI runs were the API-growth gate between releases) put four questions. The
+owner:
+(1) At tag time, reuse a passing pool verdict for a commit with the identical tree (pool verdicts only, never the
+GitHub-shard fallback), and run only the checks a tag changes: "Yes". This amends the 11-30 release-gate design.
+(2) `test_the_workspace_declares_an_honest_version` stops failing PRs into develop between releases; it stays a hard
+gate in the version-bump PR and in `release.yml`, where a version is chosen, so API growth still cannot ship without a
+minor: "Yes". The 2026-10-19 ruling (the maintainer sets versions at release) stands.
+(3) Delegating merges of mechanical release PRs, or a fixed release cadence: "Leave these alone".
+(4) Landing the evals line (#1447) into develop in slices: "Slicing makes sense if there are parts we're confident are
+stable, and other parts still in flux". Slice only what is shown to be stable; what is still moving stays on evals/main.
+
+**2026-12-18 (#1522: the 22 engine claims re-certify when their code changes).** Since 12-01, 201 of the 223
+certificate claims gave identical counts on every run and 22 (the engine drain and cut claims) changed on every run,
+so #1522's exact-output fingerprint cannot cover those 22. Asked whether they (a) re-certify only when a file on the
+engine/drain path they exercise changes, or (b) certify once per family release, the owner: "a makes sense".
+
+**2026-12-18 (the back-merge PR without a release token).** A PR opened by a workflow with `GITHUB_TOKEN` runs no CI,
+and the Actions setting that lets a workflow open PRs could not be read. Asked whether the owner would create a scoped
+`RELEASE_PR_TOKEN` secret, the owner: "I can't do that, we need to work around for now". So `release.yml` checks that
+the tag and the GitHub Release exist and prints the next step; the releaser opens the `main` -> `develop` PR from
+their own checkout with `scripts/release-followup.sh <tag>`, so the PR is theirs and its CI runs.
+
+**2026-12-18 (slice 2 of the evals line lands without #1555).** The core and search fixes that exist only on evals/main
+go to develop the way #1558 does (one branch, a PR into develop, the same branch merged into evals/main). Asked whether
+#1555's fix (1.79x on its one run against a 2.0x bound) rides in it, the owner accepted the recommendation: land #1559,
+the #1509 keyset test and the #1463 held-cap tests now, and #1555 once it passes its bound.
+
+**2026-12-18 (#1603 rides #1597).** The owner: "build 1603 as part of the 1597 PR". The confirmed-share-of-checked
+claims ask (#1603) is Chunk 04 of `build-plan-evals-claims-nominate-1587.md`, on `evals/claims-nominate-1587`, with no
+PR of its own.
 
 **2026-12-17 (the v0.96.7 ledger tests, the date-and-float-column-types branch).** Shown that the review of the
 branch stacked on the filtered-store-contracts one blocks on the same three tests, run again that day and failing
@@ -817,6 +1067,12 @@ listing what was compared. (4) The testament cache sweep waits for testament#147
 `evals/headline-signal` (build plan `build-plan-evals-headline-signal.md`, Chunk 02). Not granted: merging any PR.
 
 **2026-12-10.** Asked (1) to delete the 3 merged remote branches git-tidy listed, and (2) to build #1465 item 2 (a pass rate the same in every arm never leads the headline) on the evals line while #1447 waits, the owner said "Yes to all". (1) found nothing left to delete when run. (2) is `evals/headline-signal` (build plan `build-plan-evals-headline-signal.md`), which also takes #1465 item 1, the issue's other half, which has no open question. Not granted: merging any PR.
+
+**2026-12-09 (test long poles).** Asked whether to `--force` the verify pass on review rev-20261209T082953Z-635adec1
+for perf/evals-test-long-poles, whose saved suite evidence holds 3 failures (the v0.96.7-sections tests, red on clean
+`evals/main` too, request 6ef36ece; they clear when the evals line takes develop after #1447), or wait for #1447. The
+owner said "Yes to recommendations": force the verify pass, then commit and push the review fixes. Not granted:
+merging any PR.
 
 **2026-12-09.** Asked whether to decline caching for the `loop_timing` suite, whose verdict measures the host rather
 than the code, the owner said "yes to all". Landed in `.testament.toml` as `uncacheable` on the three exclusive timing

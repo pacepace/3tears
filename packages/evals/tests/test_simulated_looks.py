@@ -38,16 +38,18 @@ fails and the plan holds. For sizes fixed in advance the plan's α is also a the
 the engine reads them as the theorem says.
 
 **Batches sized by the planner from the reading before** (10,000 replicates a row): at each look the contrast is read;
-where it does not separate, the planner (a parameter: today's, :func:`todays_planner`) sizes the cases to add, and they
-are added (at most :data:`EXTEND_CAP` a step: a host's corpus is finite); where it sizes none, the campaign stops. Each
-cell is how often a replicate has separated after 0, 1, 2 and 3 extends; the upper bound is at the plan's last look.
+where it does not separate, the planner (a parameter: the product's own, :func:`rate_planner` for a pass rate, which
+sizes for the strict test that reads it, and :func:`interval_planner` for a figure on a t interval) sizes the cases to
+add, and they are added (at most :data:`EXTEND_CAP` a step: a host's corpus is finite); where it sizes none, the
+campaign stops. Each cell is how often a replicate has separated after 0, 1, 2 and 3 extends; the upper bound is at the
+plan's last look.
 
 | Set-up, launched | Undeclared | Declared L = 2 | Declared L = 3 | Upper bound within plan |
 |---|---|---|---|---|
-| Pass rate 0.8, 20 cases | 0.05, 2.1, 4.4, 6.5% | 0, 1.0, 2.1, 3.0% | 0, 0.5, 1.4, 2.1% | |
-| Pass rate 0.8, 40 cases | 0.7, 3.3, 5.7, 7.9% | 0.2, 1.5, 2.8, 3.8% | 0.1, 0.8, 1.7, 2.4% | |
-| Pass rate 0.5, 20 cases | 0.2, 3.2, 5.9, 7.9% | 0.1, 1.3, 2.9, 4.1% | 0, 0.7, 1.6, 2.3% | |
-| Pass rate 0.5, 40 cases | 1.7, 4.8, 7.3, 9.2% | 0.6, 2.0, 3.5, 4.5% | 0.3, 1.25, 2.1, 2.9% | 2.3, 2.4% (5%: shown) |
+| Pass rate 0.8, 20 cases | 0.1, 2.5, 4.7, 6.5% | 0, 1.2, 2.3, 3.2% | 0, 0.9, 1.7, 2.3% | |
+| Pass rate 0.8, 40 cases | 0.8, 3.5, 5.7, 7.4% | 0.1, 1.4, 2.3, 3.2% | 0.1, 0.9, 1.7, 2.4% | |
+| Pass rate 0.5, 20 cases | 0.5, 3.5, 6.0, 7.9% | 0, 1.5, 2.6, 3.6% | 0, 1.0, 1.8, 2.6% | |
+| Pass rate 0.5, 40 cases | 1.6, 4.5, 6.6, 8.7% | 0.6, 1.9, 3.1, 4.1% | 0.4, 1.1, 1.9, 2.6% | 2.2, 2.2% (5%: shown) |
 | Mean on t, 20 cases | 4.9, 9.6, 13.0, 15.1% | 2.6, 5.6, 7.5, 8.7% | 1.5, 3.3, 4.8, 5.7% | 6.1, 5.2% (5%: NOT shown) |
 | Mean on t, 40 cases | 5.6, 10.1, 13.0, 15.1% | 2.6, 4.9, 6.7, 8.0% | 1.7, 3.2, 4.3, 5.3% | |
 | Cost floor held, equal true cost, 20 cases | 2.6, 5.0, 6.4, 7.8% | 1.2, 2.4, 3.4, 4.0% | 0.9, 1.9, 2.4, 2.9% | 2.7, 2.8% (2.5%: NOT shown) |
@@ -73,14 +75,16 @@ family at α/L, and its floors under the plan, is held in ``test_looks.py``.
 
 from __future__ import annotations
 
+import functools
 import random
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from statistics import fmean, stdev
 
 import pytest
 
+from threetears.evals.analysis.depth import case_spread
 from threetears.evals.analysis.floors import FloorReadings, RateReading, read_floor
-from threetears.evals.analysis.separation import POWER, NoSpread, cases_to_separate
+from threetears.evals.analysis.separation import POWER, NoSpread, cases_to_separate, reading_cases_to_settle
 from threetears.evals.analysis.significance import (
     FALSE_SEPARATION,
     looks_alpha,
@@ -98,7 +102,7 @@ from threetears.evals.analysis.stats import (
     separation_p,
 )
 from threetears.evals.kernel.declaration import CostLower, Floor, RateDrop
-from packages.evals.tests.simulation_support import at_most, family_verdicts, within
+from packages.evals.tests.simulation_support import Draws, SeededDraws, at_most, family_verdicts, within
 
 REPLICATES = 4000
 #: Replicates of a planner-sized row, and of a pass rate's fixed-batch row: the rate the caveat quotes is read off these.
@@ -122,19 +126,24 @@ EXTEND_CAP = 100
 #: A batch: each arm's per-case values at one look, keyed by case.
 Look = tuple[dict[str, float], dict[str, float]]
 #: Draws the looks of one replicate.
-Draw = Callable[[random.Random], list[Look]]
-#: Sizes the cases an unclear look adds: from the paired per-case differences read so far and the two-sided level the
-#: next look reads at, the cases to add; None where it can size none (the campaign then stops).
-Planner = Callable[[Sequence[float], float], int | None]
+Draw = Callable[[Draws], list[Look]]
+#: Sizes the cases an unclear look adds: from each arm's per-case values read so far, aligned by case, and the two-sided
+#: level the next look reads at, the cases to add; None where it can size none (the campaign then stops).
+Planner = Callable[[Sequence[float], Sequence[float], float], int | None]
+
+#: The trials behind each case's share of a simulated pass rate.
+_TRIALS = 3
+#: A change this near none, in points, is rounding: the estimate sits on its line, which no size settles.
+_ON_THE_LINE = 1e-9
 
 
-def todays_planner(differences: Sequence[float], confidence: float) -> int | None:
-    """The planner on this base: the caveat step's sizing (``caveats._settling``), the cases for a two-sided interval at
-    ``confidence`` centred on today's estimate to clear zero four times in five
+def interval_planner(control: Sequence[float], candidate: Sequence[float], confidence: float) -> int | None:
+    """What the product sizes a figure read on a t interval by: the cases for a two-sided interval at ``confidence``
+    centred on today's estimate to clear zero four times in five
     (:func:`~threetears.evals.analysis.separation.cases_to_separate`, ``sided=2``, at
     :data:`~threetears.evals.analysis.separation.POWER`), less the cases held, at least one. Its spread is the paired
-    differences' own; the step reads a rate's spread off its bounded interval, wider at small counts, so it asks for
-    more cases than this, which a cap reaches sooner. Chunk M0's exact-sizing planner replaces it here once built."""
+    differences' own."""
+    differences = [b - a for a, b in zip(control, candidate, strict=True)]
     if len(differences) < 2:
         return None
     try:
@@ -142,6 +151,35 @@ def todays_planner(differences: Sequence[float], confidence: float) -> int | Non
     except NoSpread:
         return None
     return max(needed - len(differences), 1)
+
+
+def rate_planner(control: Sequence[float], candidate: Sequence[float], confidence: float) -> int | None:
+    """What the product sizes a pass rate by, as the caveat step that adds cases to an unsettled aspect does: the cases
+    at which the strict test calls today's change four times in five at ``confidence``
+    (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), from the spread of one case's change its
+    trials give (:func:`~threetears.evals.analysis.depth.case_spread`), less the cases held, at least one; None on no
+    change, where the step names no size.
+
+    A size past the cap is read as the cap without being worked out: the plain size on the differences' own spread is
+    never more than the strict one (:func:`test_the_rate_planner_adds_what_the_product_s_size_asks_for_up_to_the_cap`
+    holds it), and with no true difference it is past the cap for most replicates. So is a size past any plan, for
+    which the step states no count: a host that adds cases all the same adds what it can."""
+    cases, change = len(control), 100 * (fmean(candidate) - fmean(control))
+    if abs(change) < _ON_THE_LINE:
+        return None
+    seen = 100 * stdev(b - a for a, b in zip(control, candidate, strict=True))
+    if seen > 0 and cases_to_separate(seen, change, confidence, sided=2, power=POWER) - cases >= EXTEND_CAP:
+        return EXTEND_CAP
+    return _strict_size(control, candidate, confidence) - cases
+
+
+def _strict_size(control: Sequence[float], candidate: Sequence[float], confidence: float) -> int:
+    """The whole run the product sizes these cases' change at, at least one case more than these."""
+    trials = [_TRIALS] * len(control)
+    spread = case_spread((control, candidate), (trials, trials))
+    change = 100 * (fmean(candidate) - fmean(control))
+    needed = reading_cases_to_settle(spread, change, 0.0, confidence, sided=2, power=POWER)
+    return max(needed, len(control) + 1)
 
 
 def _shown_at_or_under(rate: float, replicates: int, bar: float) -> bool:
@@ -157,16 +195,23 @@ def _sizes(looks: int, first: int = 20, last: int = 60) -> list[int]:
     return [first + round((last - first) * index / (looks - 1)) for index in range(looks)]
 
 
+@functools.cache
+def _case_keys(n: int) -> tuple[str, ...]:
+    """The keys of ``n`` cases, ``c0`` to ``c{n - 1}``: spelled once per count rather than once per case per look."""
+    return tuple(f"c{i}" for i in range(n))
+
+
 def _growing_cases(sizes: Sequence[int]) -> Draw:
     """Paired normal per-case values, no true difference, read on the first ``size`` cases at each look."""
 
-    def draw(rng: random.Random) -> list[Look]:
+    def draw(rng: Draws) -> list[Look]:
         n = sizes[-1]
+        keys = _case_keys(n)
         shared = [rng.gauss(0.0, 1.0) for _ in range(n)]
-        control = {f"c{i}": shared[i] + rng.gauss(0.0, 1.0) for i in range(n)}
-        candidate = {f"c{i}": shared[i] + rng.gauss(0.0, 1.0) for i in range(n)}
+        control = [shared[i] + rng.gauss(0.0, 1.0) for i in range(n)]
+        candidate = [shared[i] + rng.gauss(0.0, 1.0) for i in range(n)]
         return [
-            ({f"c{i}": control[f"c{i}"] for i in range(size)}, {f"c{i}": candidate[f"c{i}"] for i in range(size)})
+            (dict(zip(keys[:size], control[:size], strict=True)), dict(zip(keys[:size], candidate[:size], strict=True)))
             for size in sizes
         ]
 
@@ -176,7 +221,7 @@ def _growing_cases(sizes: Sequence[int]) -> Draw:
 def _growing_repeats(cases: int = 20, looks: int = 3) -> Draw:
     """Fixed cases, one more repeat per arm at each look; each case's value is the mean of its repeats so far."""
 
-    def draw(rng: random.Random) -> list[Look]:
+    def draw(rng: Draws) -> list[Look]:
         levels = [rng.gauss(0.0, 1.0) for _ in range(cases)]
         sides = [[[level + rng.gauss(0.0, 1.0) for _ in range(looks)] for level in levels] for _ in range(2)]
         return [
@@ -189,9 +234,10 @@ def _growing_repeats(cases: int = 20, looks: int = 3) -> Draw:
     return draw
 
 
-def _rate_shares(rng: random.Random, n: int, *, broken: float = 0.0, trials: int = 3, p: float = 0.8) -> list[float]:
+def _rate_shares(rng: Draws, n: int, *, broken: float = 0.0, trials: int = _TRIALS, p: float = 0.8) -> list[float]:
     """Per-case shares of ``trials`` trials passed at ``p``, a case broken outright with chance ``broken``."""
-    return [0.0 if rng.random() < broken else sum(rng.random() < p for _ in range(trials)) / trials for _ in range(n)]
+    draw = rng.random
+    return [0.0 if draw() < broken else sum([draw() < p for _ in range(trials)]) / trials for _ in range(n)]
 
 
 def _mean_separates(look: Look, alpha: float) -> bool:
@@ -213,7 +259,7 @@ def _rate_separates(look: Look, alpha: float) -> bool:
 
 def _first_separation_rate(draw: Draw, separates: Callable[[Look, float], bool], alpha: float, seed: str) -> float:
     """How often a replicate separates at some look, read at ``alpha`` at every one and stopped at the first."""
-    rng = random.Random(seed)
+    rng = SeededDraws(seed)
     hits = sum(any(separates(look, alpha) for look in draw(rng)) for _ in range(REPLICATES))
     return hits / REPLICATES
 
@@ -275,7 +321,7 @@ def test_a_pass_rate_on_its_bounded_interval_under_a_plan_holds_alpha_and_is_mov
     """The bounded interval is conservative at 20 to 60 cases, so even read at α at every look this row stays under
     5%: it is held by its pins, each side within four standard errors of what was measured."""
 
-    def draw(rng: random.Random) -> list[Look]:
+    def draw(rng: Draws) -> list[Look]:
         control, candidate = _rate_shares(rng, 60), _rate_shares(rng, 60)
         return [({f"c{i}": control[i] for i in range(n)}, {f"c{i}": candidate[i] for i in range(n)}) for n in _sizes(3)]
 
@@ -304,7 +350,7 @@ def _cumulative(
     replicates: int = REPLICATES,
 ) -> list[float]:
     """How often a replicate has separated by each look, read at ``alpha`` at every one."""
-    rng = random.Random(seed)
+    rng = SeededDraws(seed)
     hits = [0] * looks
     for _ in range(replicates):
         for index, look in enumerate(draw(rng)):
@@ -345,41 +391,45 @@ _FLOOR = Floor(aspect="b", clause=RateDrop(max_points=9.5))
 _FLOOR_ROW = (0.018, 0.0045)
 
 
-def _held_rate(looks: int | None, seed: str) -> float:
-    """How often the floor reads held at some look, cases growing 20 to 60 over three looks, the rate carrying
-    ``looks`` as the plan the floor is read under."""
-    rng = random.Random(seed)
-    held = 0
+def _held_rates(plans: Sequence[int | None], seed: str) -> list[float]:
+    """How often the floor reads held at some look, cases growing 20 to 60 over three looks, the rate carrying each of
+    ``plans`` as the plan the floor is read under. The draws do not depend on what is read, so one seeded draw serves
+    every plan: each replicate's cases are read under each plan still open, and its interval, which no plan changes,
+    is computed once a look."""
+    rng = SeededDraws(seed)
+    held = [0] * len(plans)
     for _ in range(REPLICATES):
         control = _rate_shares(rng, 60, p=0.95)
         candidate = _rate_shares(rng, 60, p=0.95, broken=0.1)
+        reading = list(range(len(plans)))
         for n in _sizes(3):
             a, b = tuple(control[:n]), tuple(candidate[:n])
-            rate = RateReading(
-                "the pass rate",
-                round(sum(a) * 3),
-                n * 3,
-                round(sum(b) * 3),
-                n * 3,
-                interval=bounded_difference_interval(
-                    a, b, paired=True, value_range=(0.0, 1.0), confidence=INTERVAL_LEVEL
-                ),
-                samples=(a, b),
-                confidence=INTERVAL_LEVEL,
-                looks=looks,
-            )
-            readings = FloorReadings(rates=(rate,), control_cases=n, candidate_cases=n)
-            if read_floor(_FLOOR, readings, control="control", candidate="candidate").outcome == "held":
-                held += 1
+            interval = bounded_difference_interval(a, b, paired=True, value_range=(0.0, 1.0), confidence=INTERVAL_LEVEL)
+            for index in list(reading):
+                rate = RateReading(
+                    "the pass rate",
+                    round(sum(a) * 3),
+                    n * 3,
+                    round(sum(b) * 3),
+                    n * 3,
+                    interval=interval,
+                    samples=(a, b),
+                    confidence=INTERVAL_LEVEL,
+                    looks=plans[index],
+                )
+                readings = FloorReadings(rates=(rate,), control_cases=n, candidate_cases=n)
+                if read_floor(_FLOOR, readings, control="control", candidate="candidate").outcome == "held":
+                    held[index] += 1
+                    reading.remove(index)
+            if not reading:
                 break
-    return held / REPLICATES
+    return [count / REPLICATES for count in held]
 
 
 def test_a_rate_floor_at_its_margin_under_a_plan_is_read_held_no_more_often_than_its_tail_and_is_moved_by_it() -> None:
     """The bounded interval keeps even the uncorrected reading under the 2.5% tail here, so the row is held by its
     pins: uncorrected and corrected each within four standard errors of what was measured."""
-    declared = _held_rate(3, seed="floor")
-    undeclared = _held_rate(None, seed="floor")
+    declared, undeclared = _held_rates((3, None), seed="floor")
     assert _shown_at_or_under(declared, REPLICATES, ONE_TAIL), declared
     assert within(undeclared, _FLOOR_ROW[0], REPLICATES), undeclared
     assert within(declared, _FLOOR_ROW[1], REPLICATES), declared
@@ -391,7 +441,7 @@ def test_a_rate_floor_at_its_margin_under_a_plan_is_read_held_no_more_often_than
 _COST_FLOOR = Floor(aspect="b", clause=CostLower())
 
 
-def _costs(rng: random.Random, levels: Sequence[float]) -> list[float]:
+def _costs(rng: Draws, levels: Sequence[float]) -> list[float]:
     return [level + rng.gauss(0.0, 0.002) for level in levels]
 
 
@@ -421,22 +471,24 @@ def _cost_held(control: Sequence[float], candidate: Sequence[float], planned: in
 _COST_FIXED = (0.0531, 0.019625)
 
 
-def _cost_fixed_rate(planned: int | None, seed: str, replicates: int = COST_FIXED_REPLICATES) -> float:
-    rng = random.Random(seed)
-    held = 0
+def _cost_fixed_rates(plans: Sequence[int | None], seed: str, replicates: int = COST_FIXED_REPLICATES) -> list[float]:
+    """How often the cost floor reads held at some look under each of ``plans``: the draws do not depend on what is
+    read, so one seeded draw serves every plan."""
+    rng = SeededDraws(seed)
+    held = [0] * len(plans)
     for _ in range(replicates):
         levels = [0.01 + rng.gauss(0.0, 0.003) for _ in range(60)]
         control, candidate = _costs(rng, levels), _costs(rng, levels)
-        if any(_cost_held(control[:n], candidate[:n], planned) for n in _sizes(3)):
-            held += 1
-    return held / replicates
+        for index, planned in enumerate(plans):
+            if any(_cost_held(control[:n], candidate[:n], planned) for n in _sizes(3)):
+                held[index] += 1
+    return [count / replicates for count in held]
 
 
 def test_a_cost_floor_read_held_at_every_look_with_no_plan_fails_its_tail_and_a_plan_holds_it() -> None:
     """The row whose bar the missing correction fails: on the exact t interval, three looks at the nominal level read
     a cost no lower as cheaper past the 2.5% tail; the plan holds it there."""
-    undeclared = _cost_fixed_rate(None, seed="cost-fixed")
-    declared = _cost_fixed_rate(3, seed="cost-fixed")
+    undeclared, declared = _cost_fixed_rates((None, 3), seed="cost-fixed")
     assert undeclared > at_most(ONE_TAIL, COST_FIXED_REPLICATES), undeclared
     assert _shown_at_or_under(declared, COST_FIXED_REPLICATES, ONE_TAIL), declared
     assert (round(undeclared, 4), round(declared, 4)) == pytest.approx(_COST_FIXED, abs=4e-3), (undeclared, declared)
@@ -496,13 +548,32 @@ def test_the_shortcut_never_changes_a_row_s_reading() -> None:
     assert skipped > 100 and cleared > 100, (skipped, cleared)
 
 
+@pytest.mark.parametrize("confidence", [0.95, 0.975])
+def test_the_rate_planner_adds_what_the_product_s_size_asks_for_up_to_the_cap(confidence: float) -> None:
+    """The shortcut never changes an extend: over drawn runs of 20 to 140 cases, a planner that works out every size
+    adds the same cases, with sizes past the cap and within it both drawn."""
+    rng = random.Random(f"planner-{confidence}")
+    capped = within_cap = 0
+    for _ in range(120):
+        cases, apart = rng.choice([20, 40, 80, 140]), rng.choice([0.1, 0.2, 0.3])
+        control, candidate = _rate_shares(rng, cases, p=0.5), _rate_shares(rng, cases, p=0.5 + apart)
+        added = rate_planner(control, candidate, confidence)
+        if abs(fmean(candidate) - fmean(control)) < 0.02:
+            continue  # thousands of cases, which the full size takes a second each to work out
+        assert added is not None
+        full = _strict_size(control, candidate, confidence) - cases
+        assert min(added, EXTEND_CAP) == min(full, EXTEND_CAP), (cases, apart)
+        capped, within_cap = capped + (full >= EXTEND_CAP), within_cap + (full < EXTEND_CAP)
+    assert capped > 20 and within_cap > 20, (capped, within_cap)
+
+
 def planner_extend_rates(
-    p: float, launched: int, planned: int | None, *, seed: str, planner: Planner = todays_planner
+    p: float, launched: int, planned: int | None, *, seed: str, planner: Planner = rate_planner
 ) -> list[float]:
     """How often a pass rate with no true difference has separated after zero, one, two and three planner-sized
     extends: read at :func:`~threetears.evals.analysis.significance.looks_alpha` of ``planned`` at every look, and
     stopped at the first separation."""
-    rng = random.Random(seed)
+    rng = SeededDraws(seed)
     level = looks_alpha(planned)
     hits = [0] * (len(EXTENDS) + 1)
     for _ in range(EXTEND_REPLICATES):
@@ -514,7 +585,7 @@ def planner_extend_rates(
                 break
             if look == len(EXTENDS):
                 break
-            added = planner([b - a for a, b in zip(control, candidate, strict=True)], 1.0 - level)
+            added = planner(control, candidate, 1.0 - level)
             if added is None:
                 break
             added = min(added, EXTEND_CAP)
@@ -523,14 +594,17 @@ def planner_extend_rates(
     return [count / EXTEND_REPLICATES for count in hits]
 
 
-def _paired_normal(rng: random.Random, n: int) -> tuple[list[float], list[float]]:
+def _paired_normal(rng: Draws, n: int) -> tuple[list[float], list[float]]:
     """``n`` cases' paired per-case values, no true difference: a shared case level, each arm's value around it."""
     levels = [rng.gauss(0.0, 1.0) for _ in range(n)]
     return [level + rng.gauss(0.0, 1.0) for level in levels], [level + rng.gauss(0.0, 1.0) for level in levels]
 
 
 def _keyed(control: Sequence[float], candidate: Sequence[float]) -> Look:
-    return {f"c{i}": value for i, value in enumerate(control)}, {f"c{i}": value for i, value in enumerate(candidate)}
+    return (
+        dict(zip(_case_keys(len(control)), control, strict=True)),
+        dict(zip(_case_keys(len(candidate)), candidate, strict=True)),
+    )
 
 
 def mean_planner_rates(
@@ -538,14 +612,14 @@ def mean_planner_rates(
     planned: int | None,
     *,
     seed: str,
-    planner: Planner = todays_planner,
+    planner: Planner = interval_planner,
     replicates: int = EXTEND_REPLICATES,
 ) -> list[float]:
     """How often a mean with no true difference, read on the t test by the family rule (a score, a measure or a cost
     read two-sided), has separated after zero, one, two and three planner-sized extends: read at
     :func:`~threetears.evals.analysis.significance.looks_alpha` of ``planned`` at every look, stopped at the first
     separation."""
-    rng = random.Random(seed)
+    rng = SeededDraws(seed)
     level = looks_alpha(planned)
     hits = [0] * (len(EXTENDS) + 1)
     for _ in range(replicates):
@@ -557,7 +631,7 @@ def mean_planner_rates(
                 break
             if look == len(EXTENDS):
                 break
-            added = planner([b - a for a, b in zip(control, candidate, strict=True)], 1.0 - level)
+            added = planner(control, candidate, 1.0 - level)
             if added is None:
                 break
             more_control, more_candidate = _paired_normal(rng, min(added, EXTEND_CAP))
@@ -604,7 +678,7 @@ def rate_fixed_rates(p: float, planned: int | None, *, seed: str, replicates: in
     """How often a pass rate with no true difference has separated by each of four looks at batches fixed in advance
     (:data:`_RATE_BATCHES`), read by the campaign row's rule at the level the plan gives, stopped at the first."""
 
-    def draw(rng: random.Random) -> list[Look]:
+    def draw(rng: Draws) -> list[Look]:
         control, candidate = _rate_shares(rng, _RATE_BATCHES[-1], p=p), _rate_shares(rng, _RATE_BATCHES[-1], p=p)
         return [_keyed(control[:n], candidate[:n]) for n in _RATE_BATCHES]
 
@@ -644,18 +718,18 @@ def test_a_pass_rate_at_batches_fixed_in_advance_errs_at_the_rate_the_table_stat
 #: The planner-sized rows, by (per-trial pass rate, cases launched, looks planned): how often a replicate has separated
 #: after 0, 1, 2 and 3 extends, measured at each row's seed.
 _PLANNER_EXTENDS: Mapping[tuple[float, int, int | None], tuple[float, float, float, float]] = {
-    (0.8, 20, None): (0.0005, 0.0208, 0.0444, 0.0654),
-    (0.8, 20, 2): (0.0, 0.0102, 0.0205, 0.0302),
-    (0.8, 20, 3): (0.0, 0.0052, 0.0139, 0.0206),
-    (0.8, 40, None): (0.0069, 0.0326, 0.0573, 0.0791),
-    (0.8, 40, 2): (0.0023, 0.015, 0.0275, 0.0381),
-    (0.8, 40, 3): (0.0008, 0.0078, 0.0172, 0.0239),
-    (0.5, 20, None): (0.002, 0.0321, 0.0591, 0.079),
-    (0.5, 20, 2): (0.0007, 0.0132, 0.0294, 0.0406),
-    (0.5, 20, 3): (0.0, 0.0074, 0.0159, 0.0232),
-    (0.5, 40, None): (0.0166, 0.0479, 0.0731, 0.0923),
-    (0.5, 40, 2): (0.0059, 0.0203, 0.0348, 0.0448),
-    (0.5, 40, 3): (0.0026, 0.0125, 0.0212, 0.0288),
+    (0.8, 20, None): (0.0006, 0.0246, 0.0468, 0.0653),
+    (0.8, 20, 2): (0.0, 0.012, 0.023, 0.0323),
+    (0.8, 20, 3): (0.0, 0.0093, 0.0172, 0.0229),
+    (0.8, 40, None): (0.0083, 0.0348, 0.0566, 0.074),
+    (0.8, 40, 2): (0.0009, 0.0136, 0.0231, 0.0324),
+    (0.8, 40, 3): (0.0011, 0.0086, 0.0174, 0.0237),
+    (0.5, 20, None): (0.0046, 0.0353, 0.0599, 0.0792),
+    (0.5, 20, 2): (0.0002, 0.015, 0.026, 0.0357),
+    (0.5, 20, 3): (0.0001, 0.0101, 0.0179, 0.0256),
+    (0.5, 40, None): (0.0159, 0.0449, 0.0659, 0.0873),
+    (0.5, 40, 2): (0.0059, 0.0194, 0.0309, 0.0406),
+    (0.5, 40, 3): (0.0036, 0.0112, 0.0189, 0.0264),
 }
 
 
@@ -676,11 +750,11 @@ def test_planner_sized_extends_err_at_the_rate_the_table_states(p: float, launch
 
 
 def cost_planner_rates(
-    planned: int | None, *, seed: str, launched: int = 20, planner: Planner = todays_planner
+    planned: int | None, *, seed: str, launched: int = 20, planner: Planner = interval_planner
 ) -> list[float]:
     """How often a cost floor with equal true cost reads held after zero, one, two and three planner-sized extends,
     each sized to show the candidate cheaper at the level ``held`` is read at."""
-    rng = random.Random(seed)
+    rng = SeededDraws(seed)
     confidence = looks_confidence(INTERVAL_LEVEL, planned)
     hits = [0] * (len(EXTENDS) + 1)
     for _ in range(EXTEND_REPLICATES):
@@ -693,7 +767,7 @@ def cost_planner_rates(
                 break
             if look == len(EXTENDS):
                 break
-            added = planner([b - a for a, b in zip(control, candidate, strict=True)], confidence)
+            added = planner(control, candidate, confidence)
             if added is None:
                 break
             more = [0.01 + rng.gauss(0.0, 0.003) for _ in range(min(added, EXTEND_CAP))]

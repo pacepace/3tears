@@ -9,7 +9,8 @@ caveat list, the first-screen value, the shapes of a check), all unset. Contract
   fingerprint rounds them (``fixtures/shape_move/input_digests.json``, written from the tree before the move), once
   the two keys the builder now fills are set apart: the caveat list and the first-screen value, both derived and
   outside the input's own digest; and each aspect's looks, which judges D1 fills on the bundle's reading scope and the
-  input's aspect (held by ``test_looks.py``). What the list holds is held by ``test_caveat_list.py``. The bundles' own
+  input's aspect (held by ``test_looks.py``); and what only an analyst's input states since (:data:`ANALYSTS_OWN` and
+  each contrast's luck), none of it on a page's own. What the list holds is held by ``test_caveat_list.py``. The bundles' own
   fingerprints and every page are held by the hot-path oracle.
 - **A document with no new field set holds no new key.** No built input, but for those keys, and no assembled
   bundle, but for its looks, on any hot-path campaign, dumps a key the move added, at any depth.
@@ -117,11 +118,39 @@ FILLED = frozenset({"caveat_list", "first_screen"})
 FILLED_LOOKS = "looks"
 
 
+#: What each aspect states since the move: what its eval says it tests, its template's own words. The input's digest
+#: reads it where it is held, so it is set apart here as the looks are. ``test_aspect_tests.py`` holds both.
+DEFINITION = "definition"
+
+#: What an analyst's input states since the move and a page's own never does: how often luck alone would give each
+#: contrast's gap, every contrast beside the deciding ones, tested or only described, and what each arm's cost is made of. Set apart so the pins
+#: still hold that nothing else moved; ``test_luck.py`` and ``test_cost_sources.py`` hold what they say.
+ANALYSTS_OWN = frozenset({"exploratory", "descriptive", "cost_sources"})
+
+#: What an analyst's input states of each contrast's luck: the figure, the range it leaves likely, why it is withheld,
+#: and the control's mean over the cases it was read on.
+CONTRASTS_LUCK = frozenset({"luck", "luck_range", "luck_withheld", "baseline", "baseline_n_cases"})
+
+
+#: What an input's caveats state since the move, a page's and an analyst's alike: the measures the runs recorded and no
+#: arm is compared on, read off the bundle's catalog. ``test_what_was_tested.py`` holds what it says.
+NOT_COMPARED = "not_compared"
+
+
+def _without_the_analysts_own(document: dict[str, Any]) -> dict[str, Any]:
+    """An input's document with what only an analyst's states since the move set apart."""
+    contrasts = [
+        {key: value for key, value in held.items() if key not in CONTRASTS_LUCK} for held in document["contrasts"]
+    ]
+    return {**{key: value for key, value in document.items() if key not in ANALYSTS_OWN}, "contrasts": contrasts}
+
+
 def _without_looks(document: dict[str, Any]) -> dict[str, Any]:
-    """An input's or a bundle's document with each aspect's filled looks set apart."""
+    """An input's or a bundle's document with each aspect's filled looks, and an input's aspects' definitions, set apart."""
     if "aspects" in document:
         aspects = [
-            {key: value for key, value in aspect.items() if key != FILLED_LOOKS} for aspect in document["aspects"]
+            {key: value for key, value in aspect.items() if key not in (FILLED_LOOKS, DEFINITION)}
+            for aspect in document["aspects"]
         ]
         return {**document, "aspects": aspects}
     if "reading_scope" in document:
@@ -137,6 +166,8 @@ def _rounded_digest(built: ReportInput) -> str:
     document = built.model_dump(mode="json", by_alias=True)
     assert FILLED <= set(document), "the builder fills the caveat list and the first screen"
     document = _without_looks({key: value for key, value in document.items() if key not in FILLED})
+    document = _without_the_analysts_own(document)
+    document["caveats"] = {key: value for key, value in document["caveats"].items() if key != NOT_COMPARED}
     return hashlib.sha256(identity_json(document).encode("utf-8")).hexdigest()
 
 
@@ -183,10 +214,15 @@ def test_each_stored_input_s_digest_is_what_it_was_before_the_move() -> None:
 @pytest.mark.parametrize("name", WITH_BUNDLES)
 def test_a_built_input_and_bundle_hold_no_key_the_move_added(name: str) -> None:
     bundle = _campaign(name)
-    for built in (report_input(bundle), report_input(bundle, counted=True)):
-        document = _without_looks(
-            {key: value for key, value in built.model_dump(mode="json", by_alias=True).items() if key not in FILLED}
+    page, analyst = (
+        _without_looks({key: value for key, value in document.items() if key not in FILLED})
+        for document in (
+            report_input(bundle).model_dump(mode="json", by_alias=True),
+            report_input(bundle, counted=True).model_dump(mode="json", by_alias=True),
         )
+    )
+    assert not _keys(page) & (ANALYSTS_OWN | CONTRASTS_LUCK), "a page's own input states none of what an analyst's does"
+    for document in (page, _without_the_analysts_own(analyst)):
         assert not _keys(document) & INPUT_KEYS, sorted(_keys(document) & INPUT_KEYS)
         assert not any("checks" in judged for judged in document["judged"].values())
     assert not set(bundle.frame()) & FILLED, "the campaign bundle holds its list in memory and dumps none of it"

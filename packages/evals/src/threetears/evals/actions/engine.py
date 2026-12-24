@@ -29,7 +29,7 @@ from threetears.evals.actions.blind_reads import blind_read_actions
 from threetears.evals.actions.label_queue import label_queue_actions
 from threetears.evals.actions.claim_reads import claim_read_actions
 from threetears.evals.actions.catalogue import Action, ActionCatalogue, Caller, ConformanceStage
-from threetears.evals.actions.params import AnalysisId, CampaignId, Limit, Offset
+from threetears.evals.actions.params import AnalysisId, CampaignId, Limit, NullIsAValue, Offset, PageCursor
 from threetears.evals.actions.report_writing import campaign_report_writer
 from threetears.evals.kernel.analyst_gap import GapDigest
 from threetears.evals.kernel.list_pages import LIST_PAGE_SIZE
@@ -199,6 +199,7 @@ from threetears.evals.schema.models import (
 )
 from threetears.evals.schema import Segment
 from threetears.evals.kernel.claims.cuts import cut_of
+from threetears.evals.kernel.template_content import run_template_digest
 from threetears.evals.ops.jobs import AdmittedJob, start_job
 from threetears.evals.run.ceilings import CeilingRaisedError, refuse_raised_ceiling
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
@@ -238,9 +239,6 @@ JobId = Annotated[
 ]
 RunStatus = Annotated[EvalRunStatus | None, Field(description="List only runs with this stored status.")]
 IncludeArchived = Annotated[bool, Field(description="List archived records too; they are left out by default.")]
-PageCursor = Annotated[
-    str | None, Field(description="The next of the page before, to read the page after it; unset reads the first page.")
-]
 Archived = Annotated[bool, Field(description="The state to set: true retires the record, false restores it.")]
 Reason = Annotated[str | None, Field(description="Why, recorded on a cancelled run.")]
 Confirm = Annotated[str, Field(description="Must echo the id of what is destroyed, exactly.")]
@@ -558,9 +556,13 @@ class CampaignCreateParams(EvalBaseModel):
     primary_readings: Annotated[dict[str, list[str]], CampaignDefinition.model_fields["primary_readings"]] = Field(
         default_factory=dict
     )
+    pass_checks: Annotated[dict[str, list[str]], CampaignDefinition.model_fields["pass_checks"]] = Field(
+        default_factory=dict
+    )
     aspects_from: Annotated[list[str | dict[str, str]], CampaignDefinition.model_fields["aspects_from"]] = Field(
         default_factory=list
     )
+    volume_per_month: Annotated[float | None, CampaignDefinition.model_fields["volume_per_month"]] = None
     exploratory: Annotated[bool, CampaignDefinition.model_fields["exploratory"]] = False
 
 
@@ -585,8 +587,11 @@ class CampaignUpdateParams(EvalBaseModel):
     short_names: Annotated[dict[str, str | None] | None, CampaignChanges.model_fields["short_names"]] = None
     arm_short_names: Annotated[dict[str, str | None] | None, CampaignChanges.model_fields["arm_short_names"]] = None
     campaign_arms: Annotated[list[dict[str, Any]] | None, CampaignChanges.model_fields["arms"]] = None
+    volume_per_month: Annotated[float | None, CampaignChanges.model_fields["volume_per_month"]] = None
     exploratory: Annotated[bool, CampaignChanges.model_fields["exploratory"]] = False
-    control_from_run_id: Annotated[str | None, CampaignChanges.model_fields["control_from_run_id"]] = None
+    control_from_run_id: Annotated[str | None, CampaignChanges.model_fields["control_from_run_id"], NullIsAValue()] = (
+        None
+    )
 
 
 class CampaignRunsParams(EvalBaseModel):
@@ -711,6 +716,13 @@ class CampaignParams(EvalBaseModel):
     """An action over one campaign."""
 
     campaign_id: CampaignId
+
+
+class AnalysesListParams(CampaignParams):
+    """``analyses_list``."""
+
+    cursor: PageCursor = None
+    limit: Limit = LIST_PAGE_SIZE
 
 
 class BarsProposeParams(EvalBaseModel):
@@ -1099,6 +1111,8 @@ class ResultRegradeParams(EvalBaseModel):
             "fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd), and every criterion the cell "
             "lost under today's definition, with what it lost and the loss (claims_lost), graded again under the same "
             "definition; each with its web step priced on the web checks the cell stored, since it searches nothing. "
+            "`current` reads the criterion from the run's own template revision, so a change that landed as a later "
+            "revision is never applied. "
             "Reading today's fingerprints and prices makes no model "
             "call; grading them again spends, and is applied through result_regrade_claims under a "
             "max_regrade_cost_usd cap."
@@ -1276,6 +1290,8 @@ class InsightsListParams(EvalBaseModel):
 
     subject_filter: SubjectFilter = None
     campaign_filter: CampaignFilter = None
+    cursor: PageCursor = None
+    limit: Limit = LIST_PAGE_SIZE
 
 
 class InsightParams(EvalBaseModel):
@@ -1560,10 +1576,16 @@ async def _campaign_archive(host: OpsHost, caller: Caller, params: CampaignArchi
     )
 
 
-async def _analyses_list(host: OpsHost, caller: Caller, params: CampaignParams) -> AnalysisListing:
+async def _analyses_list(host: OpsHost, caller: Caller, params: AnalysesListParams) -> AnalysisListing:
     eval_host = host.eval_host
     return await run_blocking(
-        eval_host.blocking_executor, analyses_list, eval_host, params.campaign_id, caller.scope_id
+        eval_host.blocking_executor,
+        analyses_list,
+        eval_host,
+        params.campaign_id,
+        caller.scope_id,
+        cursor=params.cursor,
+        limit=params.limit,
     )
 
 
@@ -2114,7 +2136,13 @@ async def _insights_list(host: OpsHost, caller: Caller, params: InsightsListPara
     eval_host = host.eval_host
     return await run_blocking(
         eval_host.blocking_executor,
-        partial(insights_list, subject_id=params.subject_filter, source_campaign_id=params.campaign_filter),
+        partial(
+            insights_list,
+            subject_id=params.subject_filter,
+            source_campaign_id=params.campaign_filter,
+            cursor=params.cursor,
+            limit=params.limit,
+        ),
         eval_host,
         caller.scope_id,
     )
@@ -2216,7 +2244,13 @@ def _lost_under_an_earlier_definition(eval_host: EvalHost, run_id: str, scope_id
         update={"id": str(uuid.uuid7()), "claim_criteria": [*template.claim_criteria, _REGRADE_CRITERION]}
     )
     storage.save_template(copied)
-    copy = run.model_copy(update={"id": str(uuid.uuid7()), "template_id": copied.id})
+    copy = run.model_copy(
+        update={
+            "id": str(uuid.uuid7()),
+            "template_id": copied.id,
+            "template_digest": run_template_digest(copied, run),
+        }
+    )
     storage.save_eval_run(copy)
     evidence = ClaimEvidence(
         segmentation="conformance", segments=(Segment(text="The reading room opened in 1921.", unit=0),), documents=()
@@ -2775,7 +2809,6 @@ def _engine_actions() -> tuple[Action, ...]:
                     {
                         "label": "accuracy",
                         "margin": 5,
-                        "run_ids": [run_id],
                         "design": {
                             "axes": [
                                 {
@@ -2790,14 +2823,20 @@ def _engine_actions() -> tuple[Action, ...]:
                         },
                     }
                 ],
-                "campaign_arms": [{"label": "model-a", "role": "control", "from_run_ids": [run_id]}],
+                "campaign_arms": [
+                    {"label": "model-a", "role": "control", "coordinates": {"model": "model-a"}},
+                    {"label": "model-b", "coordinates": {"model": "model-b"}},
+                ],
             },
             detail=(
                 "A campaign asks one question of its arms and measures it on its aspects: each a template and the "
                 "runs gathered on it, with the design those runs answer and a margin — how far a candidate may fall "
                 "below the control there before it is shown worse. A design is refused, naming why, when this host "
-                "cannot honour it: an axis it does not declare, a bar looser than the registered one. Each arm is "
-                "read from its runs, which must all carry one variant key, or the create is refused naming the keys. "
+                "cannot honour it: an axis it does not declare, a bar looser than the registered one. Create it before "
+                "launching: declare each arm by coordinates (a level of each axis), launch, then campaign_runs_add. "
+                "Each run joins the arm at its levels, its first run fixing the arm's stack, and a control and margin "
+                "declared before the first result are not reported as set late. Or name an arm "
+                "from runs already made, which must all carry one variant key. "
                 "Floors warn when a candidate crosses a line on an aspect; they never block. aspects_from adopts "
                 "other campaigns' aspects whole, each keeping when its design was declared; what is added at "
                 "adoption is dated now. A campaign with no settled question says exploratory: true instead of "
@@ -2819,14 +2858,15 @@ def _engine_actions() -> tuple[Action, ...]:
             example={"campaign_id": campaign_id, "question": "Is model-b as accurate as model-a, and cheaper?"},
             detail=(
                 "Changes only what it is sent: name, description, question, aspects (replacing them whole, holding "
-                "no runs), floors, short_names (what a page prints for each aspect) and arm_short_names (for each named arm). A declaration it writes is validated and gated as campaign_create's is, and "
+                "no runs), floors, short_names (what a page prints for each aspect), arm_short_names (for each named arm) and volume_per_month. A declaration it writes is validated and gated as campaign_create's is, and "
                 "dated now. Aspects none of which declares a design withdraw the declaration, only beside "
                 "exploratory: true, which clears the question, floors and arms too; exploratory: true beside a "
-                "design is refused. On an exploratory campaign, campaign_arms names its arms, replacing them whole, "
-                "at any time (labels, short names, one reference, no control); refused on a declared one. control_from_run_id names one of the campaign's runs whose variant becomes the "
+                "design is refused. campaign_arms replaces the campaign's arms whole: an exploratory one's at any time "
+                "(labels, short names, one reference, no control), a declared one's by coordinates while it holds no "
+                "run. control_from_run_id names one of the campaign's runs whose variant becomes the "
                 "control arm, resolved for you; null clears it. Once any aspect holds a run the declaration is "
-                "frozen: question, aspects and floors are refused in any form, and so is re-pointing or clearing a "
-                "control, which may be named once while none is; name, description, short_names and arm_short_names stay editable, and an "
+                "frozen: question, aspects, arms and floors are refused in any form, and so is re-pointing or clearing a "
+                "control, which may be named once while none is; name, description, short_names, arm_short_names and volume_per_month stay editable, and an "
                 "amended declaration is a new campaign (campaign_create, adopting the aspects it keeps). Runs join "
                 "and leave through campaign_runs_add and campaign_runs_remove."
             ),
@@ -2844,8 +2884,11 @@ def _engine_actions() -> tuple[Action, ...]:
             detail=(
                 "Each run joins the aspect named, or the one aspect gathered on the template it ran; a run no aspect "
                 "or several aspects could take is refused, naming them, and then none is added. A run already in "
-                "that aspect is not added twice; one in another aspect, or outside the caller's scope, is refused. "
-                "Once a run is in, campaign_update can name it the control."
+                "that aspect is not added twice, and is put on its arm if it is on none; one in another aspect, or "
+                "outside the caller's scope, is refused. "
+                "On a campaign that declares its arms by coordinates, each run also joins the arm at its levels: one "
+                "at no arm's levels, or set up otherwise than that arm's first run, is refused, naming the arms or "
+                "the levers that differ. Where no control is declared, campaign_update can name one from a run."
             ),
         ),
         Action(
@@ -3122,7 +3165,7 @@ def _engine_actions() -> tuple[Action, ...]:
             summary="List a campaign's stored analyses.",
             workflow=ANALYSE,
             permission="read",
-            params=CampaignParams,
+            params=AnalysesListParams,
             result=AnalysisListing,
             handler=_analyses_list,
             render=render.render_model,
@@ -3131,7 +3174,9 @@ def _engine_actions() -> tuple[Action, ...]:
                 "Each analysis says what wrote it (basis): doc, for one the report writer wrote, with its report "
                 "document's id (report_read reads it, any version by report_doc_id); or memo or plan, for one a retired "
                 "writer wrote (the memo writer or the report planner), which report_read renders code-only with one "
-                "line to regenerate it. needs_regeneration says when an analysis no longer reads, and why."
+                "line to regenerate it. needs_regeneration says when an analysis no longer reads, and why. Paged: each "
+                "call reads limit analyses (100 unless named), archived ones included, and returns next, the cursor for "
+                "the page after; call again with cursor=next until next is None to read every analysis."
             ),
         ),
         Action(
@@ -3147,7 +3192,9 @@ def _engine_actions() -> tuple[Action, ...]:
             detail=(
                 "Each insight with where it stands: live (fed to every later analysis of its subject as prior "
                 "context), retracted (the analysis that minted it is archived) or orphaned (that analysis was "
-                "deleted). Both filters match ids exactly; one that matches nothing lists nothing."
+                "deleted). Both filters match ids exactly; one that matches nothing lists nothing. Paged: each call "
+                "reads limit insights (100 unless named) and returns next, the cursor for the page after; call again "
+                "with cursor=next, and the same filters, until next is None to read every insight."
             ),
         ),
         Action(
@@ -3172,7 +3219,7 @@ def _engine_actions() -> tuple[Action, ...]:
             render=render.render_model,
             example={},
             detail=(
-                "Read from each stored analysis's variant index on every call, never stored: each such analysis "
+                "Looks at every analysis of the scope, archived ones included, and lists each one holding such an arm, "
                 "with how many of its arms carry levels_unavailable and why. Most useful after an identity "
                 "version bump, when arms stamped before it can no longer be described."
             ),
@@ -3216,8 +3263,9 @@ def _engine_actions() -> tuple[Action, ...]:
             detail=(
                 "Every capability_gap call an analyst or editor made (missing: a capability no tool gave; suspect: a "
                 "result that looked wrong, with the keys and calls that reproduce it), and code's notices from report "
-                "writes (unresolved_key: a figure key that sent a draft back; editor_score: a rubric item scored 0 or "
-                "1). Gaps group by kind and need, the need compared with its case, spacing, punctuation, the ids the "
+                "writes (suspect: an analyst tool whose own code broke on a call, or an internal id code printed on a "
+                "stored page; unresolved_key: a figure key that sent a draft back; editor_score: a rubric item scored 0 "
+                "or 1). Gaps group by kind and need, the need compared with its case, spacing, punctuation, the ids the "
                 "engine mints and the figure keys it names set aside, and no model reads them. Groups rank suspect "
                 "first, then those a must_fix finding is about (a gap touching a claim it names), then the rest; "
                 "within each, the larger count, then the later last seen. Each group carries a title and a body to "

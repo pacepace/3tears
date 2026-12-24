@@ -17,6 +17,7 @@ import pytest
 from threetears.evals import Eval
 from threetears.evals.kernel.errors import NotFoundError
 from threetears.evals.kernel.host import EvalHost
+from threetears.evals.kernel.host import ReplayMiss
 from threetears.evals.quick import HostCommand, as_host, run_cli
 from threetears.evals.quick.cli import ENGINE_COMMANDS
 
@@ -103,6 +104,16 @@ def test_a_refusal_a_host_command_raises_exits_two(capsys: pytest.CaptureFixture
     command = HostCommand(name="capture", help="capture", configure=lambda _parser: None, handler=handle)
     assert run_cli(["capture", "--scope", "dev"], host_factory=_host, commands=[command]) == 2
     assert "capture: " in capsys.readouterr().err
+
+
+def test_a_replay_miss_a_host_command_meets_is_a_refusal_and_no_traceback(capsys: pytest.CaptureFixture[str]) -> None:
+    def handle(host: Any, args: argparse.Namespace) -> int:
+        raise ReplayMiss("recording judge.jsonl: no call is recorded for the prompt 'x'")
+
+    command = HostCommand(name="capture", help="capture", configure=lambda _parser: None, handler=handle)
+    assert run_cli(["capture", "--scope", "dev"], host_factory=_host, commands=[command]) == 2
+    said = capsys.readouterr().err
+    assert "no call is recorded" in said and "Traceback" not in said
 
 
 @pytest.mark.parametrize("name", ENGINE_COMMANDS)

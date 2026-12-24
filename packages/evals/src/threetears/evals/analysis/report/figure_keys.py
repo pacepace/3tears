@@ -4,7 +4,7 @@ The analyst never types a figure into a sentence (GENERATOR.md §6.2). It writes
 ``{<path>|<filter>|<filter>}`` — and :func:`render` replaces each with the value read from the
 :class:`~threetears.evals.analysis.report_input.ReportInput`, spelled by the package's number rule
 (:mod:`threetears.evals.kernel.numbers`, :mod:`threetears.evals.analysis.quantities`). ``{arm:<id>}`` prints an
-arm's short name with its letter tag.
+arm's short name alone: its letter tag is for tables and charts, where a reader looks it up.
 
 **Single braces only.** A double brace (``{{…}}``, the retired figure reference's grammar) is refused, never read
 as a key.
@@ -26,10 +26,14 @@ axis (:func:`gain_axis`): the gain, signed toward better, the cost gap per 1,000
 (:func:`cost_basis`), and the price per point
 gained, whose low and high ends are read off the gain's interval where a contrast states one (an end the interval
 leaves open is refused as unbounded, never written as a number). ``cost_per_month.<arm>`` and the ``monthly_`` price
-fields read the same at the declared ``meta.volume_per_month``. All are derived and marked so.
+fields read the same at the declared ``meta.volume_per_month``; where several aspects hold a cost, the first is a range
+over them and the second are refused, since the volume is the whole campaign's. All are derived and marked so.
 
-**A cost some trials did not report.** ``cost.unreported.<arm>.<field>`` reads the page's cost
-(``cost_per_1k.<arm>``) where some of the arm's trials report no cost: ``missing`` counts them (the trials the arm's
+**A cost some trials do not count.** ``cost.unreported.<arm>.<field>`` reads the page's cost
+(``cost_per_1k.<arm>``) where some of the arm's trials have no cost counted: one is withheld where part of the trial's
+work was seeded or replayed and never paid for (a substituted delivery;
+:func:`~threetears.evals.kernel.usage_capture.production_replicating_cost`), as well as where none was reported, so a
+page says "no cost counted", never "reported no cost". ``missing`` counts them (the trials the arm's
 scoreboard says ran, less the cost measure's observations), ``free`` is the cost per 1,000 had each of them cost
 nothing (the mean times observations over trials run: the least the arm's mean over every trial can be), and
 ``at_p95`` had each cost the arm's own 95th percentile, a what-if, not a ceiling: the snapshot holds no highest
@@ -46,8 +50,11 @@ from a declared criterion's threshold, a hypothetical line (``settle.hypothetica
 key), or another arm (:mod:`~threetears.evals.analysis.separation`): one-sided against a line, with the two-sided
 size beside it, and two-sided between arms, each ``level`` a text that says which. A size counts cases, each run as
 often as today, with the trials it takes beside it. ``settle.margin.`` and ``settle.floor.`` settle a candidate's
-change from the control against minus an aspect's margin or a floor's, on the reading's own interval. Derived, read
-off stated spreads: a normal approximation, never a test the pipeline ran. ``assumed.<cases>.`` (or
+change from the control against minus an aspect's margin or a floor's. A size read on a reading (those two, and a
+paired ``settle.passed.`` row) is the cases at which the strict test that reads the rerun calls it, from the spread of
+one case's change the reading states and never from its interval's width, and says about what it costs
+(``cost_needed``, beside today's ``cases``). Derived, read off stated spreads: a normal approximation where the
+figure's interval is one, a model of the strict test where it reads the rerun, never a test the pipeline ran. ``assumed.<cases>.`` (or
 ``assumed.share.``) before a spread, compare or settle key reads it as if each slice whose figure states no count held
 that many cases (or the arm's own distinct cases times the slice's traffic share): a what-if the key names, refused overall and
 where the figures state their count.
@@ -63,7 +70,7 @@ derived, and refused, as unstated with why, wherever the figure does not qualify
 many trials the snapshot froze as examples and how many trials the run failed, for any cause;
 ``overlap.<aspect>.<aspect>.`` whether two aspects ran the same cases; ``confusion.<axis>.<arm>.<expected>.<predicted>``
 one cell of a classifier's confusion; ``cost.gap.<arm>.<arm>.`` two arms' costs apart, per 1,000, per month and as a
-multiple. A count the input
+multiple, each from the least to the most over the aspects that hold a cost. A count the input
 does not hold (an uncounted input counts no failures, a bare one holds no case ids) is refused as unstated, never read
 as none.
 
@@ -81,6 +88,12 @@ checked, and ``.description`` the rule in a sentence. An input that states no ru
 **What a contrast counted.** ``contrast.<arm>.<measure>.n_cases`` reads the cases the contrast's test read, one mean
 per case, ``.control_n_cases`` the control's where they differ, ``.paired`` the word ``paired`` or ``unpaired``, and
 ``.pairing_r`` the arms' correlation across the paired cases. An input that states none refuses them as unstated.
+
+**How likely luck is.** ``contrast.<arm>.<measure>.luck`` (under ``aspects.<aspect>.`` for an exploratory contrast)
+reads how often two identical arms would differ by at least the delta. It prints only in the words
+:mod:`~threetears.evals.analysis.report.luck_words` holds: its share, ``|said`` for the phrase that completes "luck
+alone would do this", ``|tag`` for its band. A contrast's ``.verdict`` and a reading's say the direction as strongly as
+that figure supports (``likely worse``) wherever the input holds it, so no sentence's verdict disagrees with its luck.
 
 **A figure held on more than one aspect is named by its aspect.** Every figure that sits on an aspect has an
 ``aspects.<aspect>.`` form. Where the input holds a contrast's arm and measure, a stratum id or a contrast family on
@@ -109,7 +122,6 @@ from threetears.evals.analysis.report.keys.figure import (
     Figure,
     FigureKey,
     PERCENTILE_NAMES,
-    written_arm,
 )
 from threetears.evals.analysis.report.keys.grammar import figure_key_grammar, figure_key_index, figure_key_pages
 from threetears.evals.analysis.report.keys.levers import arm_settings, lever_of
@@ -118,6 +130,7 @@ from threetears.evals.analysis.report.keys.names import (
     input_check_name,
     page_arm_names,
     printed_arm_name,
+    prose_arm_names,
     reader_name,
     reader_names,
 )
@@ -209,7 +222,7 @@ __all__ = [
     "page_arm_names",
     "plus_signed",
     "printed_arm_name",
-    "written_arm",
+    "prose_arm_names",
     "reader_name",
     "reader_names",
     "render",

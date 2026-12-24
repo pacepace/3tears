@@ -8,7 +8,7 @@ at. Its stakes are set from the values before each, so under the null its capita
 Ville's inequality bounds the chance it ever reaches 1/level: α holds at every count. Here every pass/fail sequence of
 up to twelve pairs is enumerated (``engine_take_up.plug_in_separating``, held sequence for sequence to the product's p
 up to seven): the chance is at most α, and at most α/3 at each look of a plan of three. From 10 to 100 pairs the
-statistics certificate counts it by seeded simulation, not exactly (the plug-in's stakes follow the running variance,
+statistics certification counts it by seeded simulation, not exactly (the plug-in's stakes follow the running variance,
 so its capital is path-dependent). The paired t test the engine read by before separated fair coin pairs 5.28% of the
 time at 40 cases.
 
@@ -193,7 +193,7 @@ def test_the_enumeration_is_the_product_s_test_sequence_for_sequence(level: floa
 def test_the_bounded_test_holds_alpha_exactly_on_every_pass_fail_sequence_up_to_twelve_pairs(plus: Fraction) -> None:
     """Enumerated in full, every sequence of up to twelve pass/fail pairs of equal mean: the chance the engine's reading
     separates is at most α at α, and at most α/3 at each look of a plan of three. Ville's inequality holds it at every
-    count; from 10 to 100 pairs the statistics certificate counts it by seeded simulation (``engine.null.*``)."""
+    count; from 10 to 100 pairs the statistics certification counts it by seeded simulation (``engine.null.*``)."""
     for level in (SIGNIFICANCE_ALPHA, SIGNIFICANCE_ALPHA / 3):
         for cases in range(2, 13):
             rate = exact_small_rate(plug_in_separating(cases, level), cases, plus)
@@ -320,7 +320,7 @@ def test_the_unpaired_enumeration_is_the_restated_test_pair_for_pair() -> None:
 def test_the_unpaired_test_holds_alpha_exactly_on_every_pair_of_sequences_up_to_ten_a_side(rate: Fraction) -> None:
     """Enumerated in full, every pair of pass/fail sequences of up to ten cases a side, both arms passing at ``rate``:
     the chance the engine's unpaired reading separates is at most α at α, and at most α/3 at each look of a plan of
-    three. From 6 to 96 a side the certificate counts it by seeded simulation (``engine.null.unpaired.*``)."""
+    three. From 6 to 96 a side the certification counts it by seeded simulation (``engine.null.unpaired.*``)."""
     for level in (SIGNIFICANCE_ALPHA, SIGNIFICANCE_ALPHA / 3):
         for cases in (2, 4, 6, 8, 10):
             chance = exact_unpaired_rate(cases, level, rate)

@@ -9,7 +9,7 @@ compared with the family's pinned set (:data:`PINNED`), less what that campaign 
   code-only, in every form with both trial details;
 - **aggregates:** ``pivot``, ``history``, ``frontier``, ``program_budget``, ``orphaned_runs``, ``comparison_sets``,
   and the regression watch's ``scope_history`` and judged tiers (checked on a step that regressed, so the tiers are
-  read);
+  read), in pieces (:data:`AGGREGATE_PIECES`), each held to a pin of its own (:data:`PIECE_LEAVES`);
 - **planning:** ``detectable_effects``, which reads its history through ``planning_readings``.
 
 The campaigns: the production-shaped corpus at ``scale=1`` and its two-aspect variant, the toy host's corpus campaign,
@@ -414,12 +414,6 @@ def read_bundle(read: Campaign, part: str) -> list[str]:
     return [report_read(read.host, read.campaign_id, read.scope_id, format=form, trials=trials).body]
 
 
-def read_whole_bundle(read: Campaign) -> list[str]:
-    """The bundle family whole, its parts in :data:`BUNDLE_PARTS` order: every aspect's bundle and its fingerprint, the
-    campaign's frame, then the code-only pages."""
-    return [output for part in BUNDLE_PARTS for output in read_bundle(read, part)]
-
-
 def regressed_steps(read: Campaign) -> list[tuple[str, str]]:
     """Each tracked measure's first run whose step into it reads ``regressed``, as ``(measure, run_id)``.
 
@@ -442,34 +436,110 @@ def regressed_steps(read: Campaign) -> list[tuple[str, str]]:
     return found
 
 
-def read_aggregates(read: Campaign, steps: list[tuple[str, str]], *, lenses: bool = True) -> list[str]:
-    """The aggregates family: the regression watch on ``steps``, then each lens over the campaign's scope (unless
-    ``lenses`` is off)."""
+#: The aggregates family's reads in pieces, in the family's order (:func:`read_aggregates`): a test that reads the family
+#: twice over (on both read paths, or as results and as readings) compares it a piece at a time, so the pool spreads
+#: the pieces and no test reads the whole family twice. The regression watch reads in :data:`WATCH_PIECE`, the only
+#: piece a family read without its lenses holds.
+AGGREGATE_PIECES = (
+    "watch-pivots",
+    "pivots",
+    "more-pivots",
+    "histories",
+    "histories-frontiers",
+    "spend-comparison-sets",
+)
+WATCH_PIECE, _PIVOTS, _MORE_PIVOTS, _HISTORIES, _FRONTIERS, _SPEND = AGGREGATE_PIECES
+
+#: The piece each measure's pivot is read in, by measure: one for each of :data:`PIVOT_MEASURES`.
+_PIVOT_PIECES = {
+    METRIC_COMPOSITE: WATCH_PIECE,
+    METRIC_TRANSCRIPT: WATCH_PIECE,
+    METRIC_OUTCOME: _PIVOTS,
+    "goal_state": _PIVOTS,
+    "cost_usd": _MORE_PIVOTS,
+    "score": _MORE_PIVOTS,
+}
+
+#: The piece each measure's history is read in, by measure: one for each of :data:`MEASURES`.
+_HISTORY_PIECES = {
+    METRIC_COMPOSITE: _HISTORIES,
+    METRIC_TRANSCRIPT: _HISTORIES,
+    METRIC_OUTCOME: _HISTORIES,
+    "cost_usd": _FRONTIERS,
+    "total_ms": _FRONTIERS,
+}
+
+
+def _pieces_by_measure(pieces: dict[str, str], measures: tuple[str, ...], what: str) -> dict[str, str]:
+    """``pieces``, checked to give each of ``measures`` exactly one piece of :data:`AGGREGATE_PIECES` and no other
+    measure one: a measure added to ``measures`` and given no piece fails here by name, never read in no piece."""
+    unmapped = [measure for measure in measures if measure not in pieces]
+    assert not unmapped, f"{what} measures read in no piece of the aggregates family: {unmapped}; give each a piece"
+    unread = sorted(set(pieces) - set(measures))
+    assert not unread, f"{what} pieces for measures the family does not read: {unread}"
+    strays = {measure: piece for measure, piece in pieces.items() if piece not in AGGREGATE_PIECES}
+    assert not strays, f"{what} measures in a piece that is not one of AGGREGATE_PIECES: {strays}"
+    return pieces
+
+
+def _aggregate_reads(
+    read: Campaign, steps: list[tuple[str, str]], *, lenses: bool
+) -> list[tuple[str, Callable[[], str]]]:
+    """Each read of the aggregates family, in its order, beside the piece (:data:`AGGREGATE_PIECES`) it is read in."""
     host, scope_id = read.host, read.scope_id
-    outputs = []
+    reads: list[tuple[str, Callable[[], str]]] = []
     for measure, run_id in steps:
-        watch = RegressionWatch(host=host, sink=_unused_sink, measures=(measure,))
-        outputs.append(_json([alert.model_dump(mode="json") for alert in watch.check(run_id, scope_id)]))
+
+        def checked(measure: str = measure, run_id: str = run_id) -> str:
+            watched = RegressionWatch(host=host, sink=_unused_sink, measures=(measure,))
+            return _json([alert.model_dump(mode="json") for alert in watched.check(run_id, scope_id)])
+
+        reads.append((WATCH_PIECE, checked))
     if not lenses:
-        return outputs
+        return reads
+    pivot_pieces = _pieces_by_measure(_PIVOT_PIECES, PIVOT_MEASURES, "pivot")
     for measure in PIVOT_MEASURES:
-        pivoted = scope_pivot(host, scope_id, row_factor="model", column_factor="test_case_id", metric=measure)
-        outputs.append(pivoted.model_dump_json())
+
+        def pivoted(measure: str = measure) -> str:
+            return scope_pivot(
+                host, scope_id, row_factor="model", column_factor="test_case_id", metric=measure
+            ).model_dump_json()
+
+        reads.append((pivot_pieces[measure], pivoted))
+    history_pieces = _pieces_by_measure(_HISTORY_PIECES, MEASURES, "history")
     for measure in MEASURES:
-        outputs.append(scope_history(host, scope_id, metric=measure).model_dump_json())
-    outputs.append(scope_frontier(host, scope_id).model_dump_json())
-    outputs.append(scope_frontier(host, scope_id, bar=0.5).model_dump_json())
-    outputs.append(_json(program_budget(host.storage, scope_id, list_runs=_lister(host))))
-    outputs.append(_json(orphaned_runs(host.storage, scope_id, list_runs=_lister(host))))
-    outputs.append(_json(comparison_sets(host.storage, scope_id, list_runs=_lister(host), profile=host.profile)))
-    outputs.append(
-        _json(
-            comparison_sets(
-                host.storage, scope_id, list_runs=_lister(host), profile=host.profile, campaign_id=read.campaign_id
-            )
-        )
-    )
-    return outputs
+
+        def seriesed(measure: str = measure) -> str:
+            return scope_history(host, scope_id, metric=measure).model_dump_json()
+
+        reads.append((history_pieces[measure], seriesed))
+    reads += [
+        (_FRONTIERS, lambda: scope_frontier(host, scope_id).model_dump_json()),
+        (_FRONTIERS, lambda: scope_frontier(host, scope_id, bar=0.5).model_dump_json()),
+        (_SPEND, lambda: _json(program_budget(host.storage, scope_id, list_runs=_lister(host)))),
+        (_SPEND, lambda: _json(orphaned_runs(host.storage, scope_id, list_runs=_lister(host)))),
+        (
+            _SPEND,
+            lambda: _json(comparison_sets(host.storage, scope_id, list_runs=_lister(host), profile=host.profile)),
+        ),
+        (
+            _SPEND,
+            lambda: _json(
+                comparison_sets(
+                    host.storage, scope_id, list_runs=_lister(host), profile=host.profile, campaign_id=read.campaign_id
+                )
+            ),
+        ),
+    ]
+    return reads
+
+
+def read_aggregates(
+    read: Campaign, steps: list[tuple[str, str]], *, lenses: bool = True, piece: str | None = None
+) -> list[str]:
+    """The aggregates family: the regression watch on ``steps``, then each lens over the campaign's scope (unless
+    ``lenses`` is off); or only its reads in ``piece`` (:data:`AGGREGATE_PIECES`), in the family's order."""
+    return [output() for at, output in _aggregate_reads(read, steps, lenses=lenses) if piece in (None, at)]
 
 
 async def _unused_sink(alert: RegressionAlert) -> None:
@@ -501,13 +571,22 @@ FAMILIES: dict[str, tuple[Callable[..., list[str]], tuple[str, ...]]] = {
 }
 
 
-#: Every ``(family, campaign, part)`` read, one test each: a recorded read of a production-shaped campaign is minutes of
-#: work. Only the bundle family has parts (:data:`BUNDLE_PARTS`); another family's part is ``""``, its whole read.
+def parts(family: str, name: str) -> tuple[str, ...]:
+    """The parts ``family`` is read in over the campaign ``name``, one test each: a recorded read of a
+    production-shaped campaign is minutes of work, and one test doing all of it holds a runner's memory that long.
+    The bundle family reads in :data:`BUNDLE_PARTS` and the aggregates in :data:`AGGREGATE_PIECES` (over the regressed
+    campaign its regression watch's piece alone, being read without its lenses); planning's part is ``""``, its whole
+    read."""
+    if family == "bundle":
+        return BUNDLE_PARTS
+    if family == "aggregates":
+        return (WATCH_PIECE,) if name == "regressed" else AGGREGATE_PIECES
+    return ("",)
+
+
+#: Every ``(family, campaign, part)`` read.
 READS = tuple(
-    (family, name, part)
-    for family, (_, names) in FAMILIES.items()
-    for name in names
-    for part in (BUNDLE_PARTS if family == "bundle" else ("",))
+    (family, name, part) for family, (_, names) in FAMILIES.items() for name in names for part in parts(family, name)
 )
 
 
@@ -535,17 +614,19 @@ def listed_trials(outputs: list[str], n_aspects: int) -> frozenset[str]:
 
 @functools.cache
 def measured(family: str, name: str, part: str = "") -> Measured:
-    """``family`` read over the campaign ``name`` (the bundle family's ``part`` of it), recorded, once per process."""
+    """``family``'s ``part`` (:func:`parts`) read over the campaign ``name``, recorded, once per process."""
     reader, _ = FAMILIES[family]
     read = campaign(name)
     args: tuple[Any, ...] = ()
     steps: list[tuple[str, str]] = []
+    family_reader = reader
     if family == "aggregates":
-        steps = regressed_steps(read)
+        # only the watch's piece reads the regressed steps, which take every measure's history to find
+        steps = regressed_steps(read) if part == WATCH_PIECE else []
         args = (steps,)
+        family_reader = functools.partial(reader, lenses=name != "regressed", piece=part)
     if family == "bundle":
         args = (part,)
-    family_reader = functools.partial(reader, lenses=False) if name == "regressed" else reader
     listed = None
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(analysis_service, "utc_now_iso", lambda: REPORT_NOW)
@@ -570,7 +651,16 @@ def _where(site: str) -> str:
 
 
 #: Every attribute path each family reads of a result, over every campaign it is read over (see the module
-#: docstring for the path syntax). Sizes: bundle 205, aggregates 105, planning 133.
+#: docstring for the path syntax). Sizes: bundle 205, aggregates 105, planning 134.
+#:
+#: Planning reads ``rubric_scores[].clears()`` and the names of the dimensions a judge could not tell on
+#: (``judge_cannot_tell`` at ``kernel/scoring.py _capability_cannot_tell``, :data:`PROSE_SITES`) since the launch
+#: estimate came to plan the trial pass rate: it ends each earlier trial as the bundle's census does
+#: (``kernel.scoring.trial_verdict``), so a score under the bar fails it and a judge that could not tell loses it. Both
+#: are carried by every reading on the planning read's path, which leaves out only the verbatim fields and the judge's
+#: reasoning; ``test_rerun_size.py`` holds the estimate's pass rate to the bundle's trial rows on a run with such
+#: trials. The names are read, not only whether there are any: a declared pass check is lost only where the judge
+#: could not tell on that dimension.
 #:
 #: The measure walk reads each model type's declared fields, never the judge's prose
 #: (``analysis/bundle/measures.py``), so no family reads ``judge_reasoning``, ``world_events`` or ``kind_payload``
@@ -1001,6 +1091,7 @@ PINNED: dict[str, frozenset[str]] = {
             "precondition_outcomes[].presumes",
             "rubric_scores",
             "rubric_scores[].axis",
+            "rubric_scores[].clears()",
             "rubric_scores[].criterion_fingerprint",
             "rubric_scores[].dim",
             "rubric_scores[].judge_sent_settings",
@@ -1792,12 +1883,6 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
         ),
         "toyhost": frozenset(
             {
-                "unit_scores",
-                "candidate_code_raised",
-                "claim_cut",
-                "claim_failures",
-                "claim_tallies",
-                "written_over",
                 "async_deliveries",
                 "async_deliveries[].acknowledged_turn",
                 "async_deliveries[].cost_usd",
@@ -1819,9 +1904,13 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "async_deliveries[].substituted",
                 "async_deliveries[].summary",
                 "async_deliveries[].tool",
+                "candidate_code_raised",
                 "candidate_error",
                 "candidate_instance_id",
                 "candidate_kind",
+                "claim_cut",
+                "claim_failures",
+                "claim_tallies",
                 "cost_roles",
                 "cost_usd",
                 "covariates",
@@ -1841,6 +1930,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "judge_cut_short",
                 "judge_error",
                 "judge_model",
+                "judging_set_aside",
                 "k_iteration",
                 "latency",
                 "latency.async_wait_ms",
@@ -1854,7 +1944,6 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "model",
                 "model_copy()",
                 "model_unserved",
-                "judging_set_aside",
                 "outcome_score",
                 "outcome_score.axis",
                 "outcome_score.criterion_fingerprint",
@@ -1873,6 +1962,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "precondition_outcomes[].presumes",
                 "rubric_scores",
                 "rubric_scores[].axis",
+                "rubric_scores[].clears()",
                 "rubric_scores[].criterion_fingerprint",
                 "rubric_scores[].dim",
                 "rubric_scores[].judge_sent_settings",
@@ -1905,12 +1995,14 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "transcript_score.score",
                 "transcript_score.served_model",
                 "turns_delivered",
+                "unit_scores",
                 "usage",
                 "usage[].actor_id",
                 "usage[].answers_nothing",
                 "usage[].call_count",
                 "usage[].completion_tokens",
                 "usage[].cost_usd",
+                "usage[].maybe_billed_sends",
                 "usage[].model",
                 "usage[].price_source",
                 "usage[].prompt_tokens",
@@ -1925,9 +2017,9 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "usage[].served_model",
                 "usage[].served_provider",
                 "usage[].unanswered_lost",
-                "usage[].maybe_billed_sends",
                 "usage[].unanswered_retried",
                 "variant_key",
+                "written_over",
             }
         ),
         "courierhost": frozenset(
@@ -1979,6 +2071,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "precondition_outcomes[].expression",
                 "precondition_outcomes[].presumes",
                 "rubric_scores[].axis",
+                "rubric_scores[].clears()",
                 "rubric_scores[].criterion_fingerprint",
                 "rubric_scores[].dim",
                 "rubric_scores[].judge_sent_settings",
@@ -2016,7 +2109,8 @@ PROSE_SITES: dict[str, dict[str, frozenset[str]]] = {
                 "analysis/bundle/trials.py _row",
                 "analysis/reporting.py project_score_records",
                 "kernel/result_condition.py judged_on_every_dim",
-                "kernel/scoring.py has_pass_criterion",
+                "kernel/scoring.py _capability_cannot_tell",
+                "kernel/scoring.py unread_readings",
             }
         ),
         "judge_repeats[].scores[].cannot_tell": frozenset(
@@ -2045,7 +2139,7 @@ PROSE_SITES: dict[str, dict[str, frozenset[str]]] = {
             {
                 "analysis/reporting.py project_score_records",
                 "kernel/result_condition.py judged_on_every_dim",
-                "kernel/scoring.py has_pass_criterion",
+                "kernel/scoring.py _capability_cannot_tell",
             }
         ),
         "judge_repeats[].scores[].cannot_tell": frozenset(
@@ -2059,6 +2153,7 @@ PROSE_SITES: dict[str, dict[str, frozenset[str]]] = {
             {
                 "analysis/reporting.py project_score_records",
                 "kernel/result_condition.py judged_on_every_dim",
+                "kernel/scoring.py _capability_cannot_tell",
             }
         ),
     },
@@ -2069,21 +2164,25 @@ PROSE_UNREAD: dict[str, dict[str, frozenset[str]]] = {
     "bundle": {
         "scaled": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
         "scaled_two_aspects": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
         "toyhost": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
                 "outcome_score.reasoning at analysis/bundle/trials.py _row",
                 "transcript_score.reasoning at analysis/bundle/trials.py _row",
             }
         ),
+        "enriched": frozenset({"judge_cannot_tell at kernel/scoring.py _capability_cannot_tell"}),
         "courierhost": frozenset(
             {
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
@@ -2096,19 +2195,23 @@ PROSE_UNREAD: dict[str, dict[str, frozenset[str]]] = {
     "aggregates": {
         "scaled": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
         "scaled_two_aspects": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
         "toyhost": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
+        "enriched": frozenset({"judge_cannot_tell at kernel/scoring.py _capability_cannot_tell"}),
         "courierhost": frozenset(
             {
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
@@ -2117,20 +2220,272 @@ PROSE_UNREAD: dict[str, dict[str, frozenset[str]]] = {
         "regressed": frozenset(
             {
                 "judge_cannot_tell at analysis/reporting.py project_score_records",
-                "judge_cannot_tell at kernel/scoring.py has_pass_criterion",
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
     },
     "planning": {
+        "enriched": frozenset({"judge_cannot_tell at kernel/scoring.py _capability_cannot_tell"}),
+        "scaled": frozenset({"judge_cannot_tell at kernel/scoring.py _capability_cannot_tell"}),
         "toyhost": frozenset(
             {
                 "judge_cannot_tell at analysis/reporting.py project_score_records",
                 "judge_cannot_tell at kernel/result_condition.py judged_on_every_dim",
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
             }
         ),
     },
 }
+
+
+#: The family's pinned paths that every aggregates piece but the frontiers' leaves unread: the judge's repeats, latency
+#: and the other fields only the piece holding the frontiers and the spend and latency histories reads.
+_LEFT_BUT_BY_FRONTIERS = frozenset(
+    {
+        "async_deliveries[].model_copy()",
+        "candidate_kind",
+        "judge_model",
+        "judge_repeats[].judge_config_ids",
+        "judge_repeats[].scores",
+        "judge_repeats[].scores[].cannot_tell",
+        "judge_repeats[].scores[].dim",
+        "judge_repeats[].scores[].first_judge_config_id",
+        "judge_repeats[].scores[].first_judge_sent_settings",
+        "judge_repeats[].scores[].first_judge_sent_settings.model_dump()",
+        "judge_repeats[].scores[].first_judge_temperature",
+        "judge_repeats[].scores[].first_score",
+        "judge_repeats[].scores[].first_served_model",
+        "judge_repeats[].scores[].repeat",
+        "judge_repeats[].scores[].repeat.judge_sent_settings",
+        "judge_repeats[].scores[].repeat.judge_sent_settings.==",
+        "judge_repeats[].scores[].repeat.judge_temperature",
+        "judge_repeats[].scores[].repeat.score",
+        "judge_repeats[].scores[].repeat.served_model",
+        "judge_repeats[].scores[].scale",
+        "latency",
+        "latency.async_wait_ms",
+        "latency.judge_ms",
+        "latency.llm_ms",
+        "latency.tool_ms",
+        "latency.total_ms",
+        "model_copy()",
+        "rubric_scores[].clears()",
+        "termination",
+        "turns_delivered",
+    }
+)
+
+#: The paths of the family's pinned set that a pivot piece leaves unread besides: neither pivot piece reads them.
+_PIVOTS_LEAVE = _LEFT_BUT_BY_FRONTIERS | frozenset(
+    {
+        "judge_repeats",
+        "judge_score()",
+        "judge_scores()",
+        "outcome_score.criterion_fingerprint",
+        "outcome_score.label_key",
+        "outcome_score.output_fingerprint",
+        "outcome_score.scale",
+        "rubric_scores[].criterion_fingerprint",
+        "rubric_scores[].label_key",
+        "rubric_scores[].output_fingerprint",
+        "scored_at",
+        "transcript_score.criterion_fingerprint",
+        "transcript_score.label_key",
+        "transcript_score.output_fingerprint",
+        "transcript_score.scale",
+    }
+)
+
+#: Each aggregates piece's pin, as what it leaves of the family's (:data:`PINNED`): a piece reads exactly the
+#: family's set less these, over its campaigns together. A path the family gains is named here for each piece that
+#: does not read it, and :func:`test_the_aggregates_pieces_add_up_to_the_family_s_pin` holds the pieces to the family.
+PIECE_LEAVES: dict[str, frozenset[str]] = {
+    WATCH_PIECE: _LEFT_BUT_BY_FRONTIERS
+    | frozenset(
+        {
+            "scored_at",
+        }
+    ),
+    _PIVOTS: _PIVOTS_LEAVE,
+    _MORE_PIVOTS: _PIVOTS_LEAVE,
+    _HISTORIES: _LEFT_BUT_BY_FRONTIERS
+    | frozenset(
+        {
+            "async_deliveries",
+            "async_deliveries[].substituted",
+            "cost_roles",
+            "cost_usd",
+            "goal_state_outcomes",
+            "goal_state_outcomes[].expression",
+            "goal_state_outcomes[].passed",
+            "judge_config_ids",
+            "judge_cut_short",
+            "judge_repeats",
+            "judge_score()",
+            "judge_scores()",
+            "k_iteration",
+            "model_unserved",
+            "outcome_score.criterion_fingerprint",
+            "outcome_score.judge_sent_settings",
+            "outcome_score.judge_sent_settings.model_dump()",
+            "outcome_score.judge_temperature",
+            "outcome_score.label_key",
+            "outcome_score.output_fingerprint",
+            "outcome_score.scale",
+            "outcome_score.served_model",
+            "rubric_scores[].criterion_fingerprint",
+            "rubric_scores[].judge_sent_settings",
+            "rubric_scores[].judge_sent_settings.model_dump()",
+            "rubric_scores[].judge_temperature",
+            "rubric_scores[].label_key",
+            "rubric_scores[].output_fingerprint",
+            "rubric_scores[].served_model",
+            "scope_id",
+            "scored_at",
+            "transcript_score.criterion_fingerprint",
+            "transcript_score.judge_sent_settings",
+            "transcript_score.judge_sent_settings.model_dump()",
+            "transcript_score.judge_temperature",
+            "transcript_score.label_key",
+            "transcript_score.output_fingerprint",
+            "transcript_score.scale",
+            "transcript_score.served_model",
+            "unit_scores",
+            "usage[].sent_settings",
+            "usage[].sent_settings[].model_dump()",
+        }
+    ),
+    _FRONTIERS: frozenset(
+        {
+            "k_iteration",
+            "outcome_score.score",
+            "scope_id",
+            "scored_at",
+            "transcript_score.score",
+        }
+    ),
+    _SPEND: _LEFT_BUT_BY_FRONTIERS
+    | frozenset(
+        {
+            "async_deliveries",
+            "async_deliveries[].substituted",
+            "candidate_code_raised",
+            "candidate_error",
+            "cost_roles",
+            "cost_usd",
+            "covariates",
+            "goal_state_outcomes",
+            "goal_state_outcomes[].expression",
+            "goal_state_outcomes[].passed",
+            "identity_version",
+            "infra_error",
+            "judge_cannot_tell",
+            "judge_cannot_tell_boundary",
+            "judge_cut_short",
+            "judge_error",
+            "judge_repeats",
+            "judge_score()",
+            "judge_scores()",
+            "judging_set_aside",
+            "k_iteration",
+            "model_unserved",
+            "outcome_score.criterion_fingerprint",
+            "outcome_score.dim",
+            "outcome_score.label_key",
+            "outcome_score.output_fingerprint",
+            "outcome_score.scale",
+            "outcome_score.score",
+            "rubric_scores[].axis",
+            "rubric_scores[].criterion_fingerprint",
+            "rubric_scores[].dim",
+            "rubric_scores[].label_key",
+            "rubric_scores[].normalized",
+            "rubric_scores[].output_fingerprint",
+            "rubric_scores[].scale",
+            "rubric_scores[].score",
+            "scope_id",
+            "subject_id",
+            "test_case_id",
+            "transcript_score.criterion_fingerprint",
+            "transcript_score.dim",
+            "transcript_score.label_key",
+            "transcript_score.output_fingerprint",
+            "transcript_score.scale",
+            "transcript_score.score",
+            "unit_scores",
+            "variant_key",
+        }
+    ),
+}
+
+#: What only the regression watch reads of its piece, so a campaign with no regressed step leaves unread there.
+_ONLY_THE_WATCH_READS = frozenset(
+    {
+        "judge_repeats",
+        "judge_score()",
+        "judge_scores()",
+        "outcome_score.criterion_fingerprint",
+        "outcome_score.label_key",
+        "outcome_score.output_fingerprint",
+        "outcome_score.scale",
+        "rubric_scores[].criterion_fingerprint",
+        "rubric_scores[].label_key",
+        "rubric_scores[].output_fingerprint",
+        "transcript_score.criterion_fingerprint",
+        "transcript_score.label_key",
+        "transcript_score.output_fingerprint",
+        "transcript_score.scale",
+    }
+)
+
+#: The judge prose each aggregates piece reads, as its pins of the family's (:data:`PROSE_SITES`).
+_JUDGED = "judge_cannot_tell at kernel/result_condition.py judged_on_every_dim"
+_SCORED = "judge_cannot_tell at analysis/reporting.py project_score_records"
+PIECE_PROSE: dict[str, frozenset[str]] = {
+    WATCH_PIECE: frozenset({_JUDGED, _SCORED}),
+    _PIVOTS: frozenset({_JUDGED, _SCORED}),
+    _MORE_PIVOTS: frozenset({_JUDGED, _SCORED}),
+    _HISTORIES: frozenset({_JUDGED}),
+    _FRONTIERS: frozenset(
+        {
+            _JUDGED,
+            "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
+            "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
+        }
+    ),
+    _SPEND: frozenset(),
+}
+
+
+def piece_unread(name: str, piece: str) -> frozenset[str]:
+    """What the campaign ``name`` leaves unread of an aggregates ``piece``'s pin, beyond what it leaves unread of the
+    family's (:data:`UNREAD`): paths another piece does read over it."""
+    unread: set[str] = set()
+    if piece == WATCH_PIECE and name != "regressed":
+        unread |= _ONLY_THE_WATCH_READS
+    # only a frontier prices a result from its usage rows where a result's own cost is recorded
+    if name in ("scaled", "scaled_two_aspects", "toyhost") and piece != _FRONTIERS:
+        unread.add("usage[].cost_usd")
+    if name == "courierhost" and piece in (WATCH_PIECE, _PIVOTS):
+        unread.add("claim_cut")
+    if name == "courierhost" and piece == _HISTORIES:
+        unread |= {"judge_cannot_tell", "judge_cannot_tell_boundary", "test_case_id"}
+    return frozenset(unread)
+
+
+def pinned_read(family: str, name: str, part: str) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """``family``'s pin for its ``part``, and what that part must read over the campaign ``name``: the attribute paths
+    and the judge prose."""
+    pinned, prose = PINNED[family], prose_pins(PROSE_SITES[family])
+    unread = UNREAD[family].get(name, frozenset())
+    prose_unread = PROSE_UNREAD[family].get(name, frozenset())
+    if family == "aggregates":
+        pinned, prose = pinned - PIECE_LEAVES[part], PIECE_PROSE[part]
+        unread |= piece_unread(name, part)
+        if name == "courierhost" and part == _HISTORIES:
+            prose_unread |= {_JUDGED}
+    return pinned, pinned - unread, prose - prose_unread
 
 
 class TestTheRecorderRecordsWhatIsReadAndChangesNothing:
@@ -2250,10 +2605,10 @@ def test_each_family_reads_exactly_its_pinned_attributes(family: str, name: str,
     (:data:`UNREAD`), so over its campaigns together it reads exactly its pinned set; its judge prose only where
     pinned; and (the bundle) its trials section reads the prose of the trials it lists and of no other result (at most
     ``MAX_TRIALS`` per aspect, never the whole campaign). The bundle family is held to all of this in each of its
-    parts (:data:`BUNDLE_PARTS`)."""
+    parts (:data:`BUNDLE_PARTS`), and each aggregates piece to its own pin (:data:`PIECE_LEAVES`)."""
     measurement = measured(family, name, part)
     read = measurement.access.paths
-    expected = PINNED[family] - UNREAD[family].get(name, frozenset())
+    pinned, expected, expected_prose = pinned_read(family, name, part)
 
     assert not measurement.moved, f"the recorder moved {family}'s output over {name}"
     if name == "regressed":
@@ -2262,12 +2617,12 @@ def test_each_family_reads_exactly_its_pinned_attributes(family: str, name: str,
         f"{family} reads {path} over {name}, outside its pinned set, at "
         f"{', '.join(sorted(measurement.access.sites[path]))}: the reading must carry it, and the pin add it, "
         "deliberately"
-        for path in sorted(read - PINNED[family])
+        for path in sorted(read - pinned)
     ]
     problems += [
         f"{family} reads {path} over {name}, pinned as unread there (UNREAD), at "
         f"{', '.join(sorted(measurement.access.sites[path]))}"
-        for path in sorted((read & PINNED[family]) - expected)
+        for path in sorted((read & pinned) - expected)
     ]
     problems += [
         f"{family} no longer reads {path} over {name}: unpin it there (UNREAD), or from the family if no campaign "
@@ -2277,7 +2632,6 @@ def test_each_family_reads_exactly_its_pinned_attributes(family: str, name: str,
     prose = frozenset(
         f"{path} at {_where(site)}" for path, by_site in measurement.access.prose.items() for site in by_site
     )
-    expected_prose = prose_pins(PROSE_SITES[family]) - PROSE_UNREAD[family].get(name, frozenset())
     problems += [
         f"{family} reads judge prose {pin} over {name}, unpinned there" for pin in sorted(prose - expected_prose)
     ]
@@ -2294,6 +2648,23 @@ def test_each_family_reads_exactly_its_pinned_attributes(family: str, name: str,
                 if _where(site).startswith("analysis/bundle/trials.py ") and not reads.results <= listed:
                     problems.append(f"{name}: {path} read at {site} of {len(reads.results - listed)} unlisted results")
     assert not problems, "\n".join(problems)
+
+
+def test_the_aggregates_pieces_add_up_to_the_family_s_pin() -> None:
+    """The pieces' pins together are the family's, so a path or prose site no piece reads cannot stay pinned; and each
+    piece's pin is read by some campaign the piece is read over, so no piece claims a read it never makes."""
+    assert set(PIECE_LEAVES) == set(PIECE_PROSE) == set(AGGREGATE_PIECES)
+    assert all(leaves <= PINNED["aggregates"] for leaves in PIECE_LEAVES.values())
+    pins = {piece: PINNED["aggregates"] - PIECE_LEAVES[piece] for piece in AGGREGATE_PIECES}
+
+    assert frozenset().union(*pins.values()) == PINNED["aggregates"]
+    assert frozenset().union(*PIECE_PROSE.values()) == prose_pins(PROSE_SITES["aggregates"])
+    for piece in AGGREGATE_PIECES:
+        over = [
+            pinned_read(family, name, part) for family, name, part in READS if (family, part) == ("aggregates", piece)
+        ]
+        assert frozenset().union(*(expected for _, expected, _ in over)) == pins[piece], piece
+        assert frozenset().union(*(prose for _, _, prose in over)) == PIECE_PROSE[piece], piece
 
 
 @pytest.mark.parametrize("family", sorted(FAMILIES))

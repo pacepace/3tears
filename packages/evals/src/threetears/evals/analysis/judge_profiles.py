@@ -66,6 +66,7 @@ from threetears.evals.kernel.evidence_tiers import (
 )
 from threetears.evals.kernel.judge_cases import judge_criterion_digest
 from threetears.evals.kernel.judge_profiles import EvalJudgeProfile, JudgeProfileAgreement, judge_profile_id
+from threetears.evals.kernel.template_content import template_edited_since
 from threetears.evals.schema.base import EvalDocumentModel
 from threetears.evals.schema.models import OUTCOME_DIM_ID, TRANSCRIPT_DIM_ID, utc_now_iso
 
@@ -205,8 +206,8 @@ def judged_criteria(
     """The criterion each judge behind a campaign's judged scores was asked, as the digest a profile is keyed by.
 
     Read off the template each run was judged against, under the rule a re-judge reads it by: a run with no
-    template, or whose template was edited after the run was created, read a wording nothing records, so its
-    judges' criterion is unknown. A judge whose scores were asked two wordings across the runs is unknown too.
+    template, or whose template was edited since (:func:`~threetears.evals.kernel.template_content.template_edited_since`),
+    read a wording nothing records, so its judges' criterion is unknown. A judge whose scores were asked two wordings across the runs is unknown too.
 
     :param runs: The campaign's resolved runs.
     :param results_by_run: Each run's results.
@@ -216,7 +217,7 @@ def judged_criteria(
     criteria: dict[JudgeKey, str | None] = {}
     for run in runs:
         template = templates.get(run.template_id) if run.template_id else None
-        readable = template is not None and template.updated_at <= run.created_at
+        readable = template is not None and not template_edited_since(template, run)
         for result in results_by_run.get(run.id, ()):
             for score in (*result.rubric_scores, result.transcript_score, result.outcome_score):
                 if score is None or (key := judge_key(result, score.dim)) is None:

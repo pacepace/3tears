@@ -29,9 +29,9 @@ from threetears.evals.analysis.stats import (
     exact_decimal,
     hedges_j,
     level_difference,
-    no_spread_p,
     paired_case_variance,
     paired_change,
+    no_spread_p,
     pairing_correlation,
     prediction_powered_mean,
     separation_p,
@@ -1105,6 +1105,13 @@ class TestLevelDifference:
         tested = level_difference({"c1": 1.0}, {"c1": 2.0, "c2": 3.0})
         assert (tested.separated, tested.p_value, tested.test) == (None, None, None)
         assert tested.untested_reason == "fewer than two cases on a side"
+
+    @pytest.mark.parametrize("n", [519, 520, 5_000])
+    def test_two_flat_sides_are_read_however_many_cases_there_are(self, n: int) -> None:
+        """Past about 520 cases a side the ways to split them are past what a float holds, and the reading crashed."""
+        assert no_spread_p([Fraction(1)] * n, [Fraction(2)] * n, paired=False) == pytest.approx(0.0, abs=1e-300)
+        sides = ({f"{side}{case}": level for case in range(n)} for side, level in (("a", 1.0), ("b", 2.0)))
+        assert level_difference(*sides).delta == 1.0
 
     @pytest.mark.parametrize("n", [2, 6, 40])
     def test_an_alike_shift_with_no_range_is_not_separated_and_says_why(self, n: int) -> None:

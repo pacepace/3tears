@@ -14,7 +14,7 @@ from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.quantities import PERCENT
-from threetears.evals.analysis.report.cost_unit import priced_in_part
+from threetears.evals.analysis.report.cost_unit import MoneySet, money_ruler, priced_in_part, typed_after, typed_counts
 from threetears.evals.analysis.report.keys.families import _FAMILIES, _grouped
 from threetears.evals.analysis.report.keys.figure import (
     Figure,
@@ -28,19 +28,16 @@ from threetears.evals.analysis.report.keys.figure import (
     _SCALE_COUNTS,
     _SPELLINGS,
     _UNIT_PHRASES,
-    _WHOLE_DOLLARS_FROM,
     _count,
     _listed,
-    written_arm,
 )
-from threetears.evals.analysis.report.keys.names import page_arm_names
+from threetears.evals.analysis.report.keys.names import prose_arm_names
 from threetears.evals.analysis.report.keys.prices import _KEPT_UNITS
 from threetears.evals.analysis.report.keys.reads import (
     _SLICE_DERIVED,
     _input_unit_phrases,
     _money_per,
-    cost_basis,
-    held_means,
+    money_set,
 )
 from threetears.evals.analysis.report.keys.separation import _arms
 from threetears.evals.analysis.report.keys.vocabulary import (
@@ -57,9 +54,10 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _refuse,
 )
 from threetears.evals.analysis.report.keys.weakest import _COMPARISONS_SLOT
+from threetears.evals.analysis.report.luck_words import LUCK_TAGS, luck_band, luck_said, luck_share
 from threetears.evals.analysis.per_input import kept_for
-from threetears.evals.analysis.report.words import arm_tags
 from threetears.evals.analysis.report_input import SHARE_UNIT, ReportInput
+from threetears.evals.analysis.report_margins import held_means
 from threetears.evals.kernel.numbers import CENT
 
 if TYPE_CHECKING:
@@ -95,7 +93,7 @@ class _InputCache:
 
     figures: dict[str, Figure | UnresolvableReference]
     offered: _Offered
-    amounts: dict[tuple[int, tuple[str, ...], str, bool], tuple[float, ...]]
+    amounts: dict[tuple[int, tuple[str, ...], str, bool], MoneySet]
 
 
 def _empty_input_cache() -> _InputCache:
@@ -170,18 +168,42 @@ def _slot_name(slot: _Slot) -> str:
     return slot.spelling if isinstance(slot, _Word) else slot.name
 
 
+def _first_words() -> tuple[dict[str, tuple[int, ...]], tuple[int, ...], tuple[int, ...]]:
+    """Each family's place in :data:`_FAMILIES` by the word it begins with, every length such a word has, and the
+    places of the families that begin with no word."""
+    places: dict[str, list[int]] = {}
+    unworded: list[int] = []
+    for place, family in enumerate(_FAMILIES):
+        first = family.slots[0]
+        if isinstance(first, _Word):
+            places.setdefault(first.spelling, []).append(place)
+        else:
+            unworded.append(place)
+    by_word = {word: tuple(held) for word, held in places.items()}
+    return by_word, tuple(sorted({len(word) for word in by_word})), tuple(unworded)
+
+
+#: The families by their first word (:func:`_first_words`): a path is walked only through the families whose first word
+#: it begins with, found by its own beginnings rather than by asking every family.
+_BY_FIRST_WORD, _FIRST_WORD_LENGTHS, _UNWORDED = _first_words()
+
+
 def _readings(path: str, report_input: ReportInput) -> tuple[list[_Reading], _Stop]:
     found: list[_Reading] = []
     stop = _Stop()
     offered = _input_cache(report_input).offered
-    for family in _FAMILIES:
-        first = family.slots[0]
-        if isinstance(first, _Word) and not path.startswith(first.spelling):
-            # A family whose first word the path does not begin with stops at its start, where no refusal reads what
-            # it expected (:func:`_one_reading` names every beginning there), so it is passed over unwalked.
+    beginnings = (path[:length] for length in _FIRST_WORD_LENGTHS if length <= len(path))
+    places = sorted((*_UNWORDED, *(place for beginning in beginnings for place in _BY_FIRST_WORD.get(beginning, ()))))
+    # A family whose first word the path does not begin with stops at its start, where no refusal reads what it
+    # expected (:func:`_one_reading` names every beginning there), so it is passed over unwalked: the first one passed
+    # over, in the families' order, marks the start as reached.
+    passed_over = next((at for at, place in enumerate(places) if place != at), len(places))
+    for place in places:
+        if place > passed_over:
             stop.at = max(stop.at, 0)
-            continue
-        _walk(path, 0, family, family.slots, (), report_input, offered, found, stop)
+        _walk(path, 0, _FAMILIES[place], _FAMILIES[place].slots, (), report_input, offered, found, stop)
+    if passed_over < len(_FAMILIES):
+        stop.at = max(stop.at, 0)
     return found, stop
 
 
@@ -337,15 +359,8 @@ def _resolved(key: str, report_input: ReportInput) -> Figure:
         return Figure(path=key, kind="arm", value=arm_id)
     reading = _one_reading(key, report_input)
     figure = reading.family.resolve(report_input, reading.values, key)
-    if figure.scale in PER_THOUSAND_FACTORS and not figure.per:
+    if figure.scale in PER_THOUSAND_FACTORS and not figure.per and not figure.total:
         figure = replace(figure, per=_money_per(report_input, reading.values))
-    if figure.scale in PER_THOUSAND_FACTORS and figure.kind in ("number", "interval"):
-        figure = replace(
-            figure,
-            amounts=_money_amounts(reading, figure, report_input),
-            spread=_change_spread(reading, figure, report_input),
-            reconciles=_beside_its_month(reading, figure, report_input),
-        )
     if figure.kind in ("number", "interval") and (
         figure.scale in PER_THOUSAND_FACTORS or _family_word(reading) in _COST_RATIOS
     ):
@@ -361,6 +376,9 @@ def _resolved(key: str, report_input: ReportInput) -> Figure:
         )
         # Where the tables hold it is the ledger's alone (Figure.ledger_as): set_of above still picks its digits.
         figure = replace(figure, ledger_as=reading.family.ledger_as(report_input, reading.values, figure))
+        if figure.scale in PER_THOUSAND_FACTORS and not figure.total:
+            held = _money_amounts(reading, figure, report_input)
+            figure = replace(figure, amounts=held.amounts, beside=held.beside)
     return replace(figure, derived=figure.derived or _is_derived(reading))
 
 
@@ -505,14 +523,6 @@ def is_rubric_score(report_input: ReportInput, key: str, *, kind: str | None = N
     )
 
 
-def _beside_its_month(reading: _Reading, figure: Figure, report_input: ReportInput) -> bool:
-    """Whether a money figure is the page's cost per 1,000 (``cost_per_1k.<arm>``, or the cost basis measure it is read
-    from) where a monthly volume is declared, so its month (``cost_per_month.<arm>``) is printed from it."""
-    if report_input.meta.volume_per_month is None or figure.change or figure.total:
-        return False
-    return _family_word(reading) == "cost_per_1k" or cost_basis(report_input).source in reading.values
-
-
 #: The families whose figure is a ratio of two arms' costs, not money, which a partly priced cost leaves a ratio to a
 #: smaller total.
 _COST_RATIOS = frozenset({"cost.uplift", "cost.gap", "cost.uplift_range"})
@@ -630,51 +640,41 @@ def _numbers_of(figures: Iterable[Figure]) -> list[float]:
     return held
 
 
-def _money_amounts(reading: _Reading, figure: Figure, report_input: ReportInput) -> tuple[float, ...]:
-    """The set a money figure is spelled with (:class:`Figure`'s ``amounts``): a change's compared amounts where its
-    family says what a change compares; else every amount its family states of the same statistic on its scale across
-    the arms.
+def _money_amounts(reading: _Reading, figure: Figure, report_input: ReportInput) -> MoneySet:
+    """The set a money figure is scaled with (:class:`Figure`'s ``amounts`` and ``beside``), so a key reads per the
+    count the page's tables state it per: the one its family names (:attr:`_Family.scaled_with`); else everything the
+    page prints of the measure it is a figure of (:func:`~threetears.evals.analysis.report.keys.reads.money_set`), with
+    a line no arm holds (a criterion's threshold); else, for a figure of no money measure (a price per point), every
+    amount its family states of the same statistic on its scale across the arms.
 
     The set is the family's, never the figure's: every key of ``cost_per_1k.*`` reads the same set, so each is spelled
     in one form. Read once per family and fixed ids on an input."""
     cached = _input_cache(report_input).amounts
-    key = (id(reading.family), _fixed_values(reading), figure.scale, figure.change)
+    fixed = _fixed_values(reading)
+    key = (id(reading.family), fixed, figure.scale, figure.change)
     held = cached.get(key)
-    if held is not None:
-        return held
-    compared = reading.family.compares(report_input, reading.values) if reading.family.compares is not None else None
-    if figure.change and compared is not None:
-        found = tuple(compared)
-    else:
-        siblings = [one for one in _sibling_figures(reading, report_input) if one.scale == figure.scale]
-        amounts = _numbers_of(one for one in siblings if not one.change)
-        found = tuple(amounts or _numbers_of(siblings))
-    cached[key] = found
-    return found
+    if held is None:
+        held = cached[key] = _scaled_with(reading, figure, report_input, fixed)
+    return held
 
 
-def _change_spread(reading: _Reading, figure: Figure, report_input: ReportInput) -> float | None:
-    """The width of the interval a money change is read with: its own, for an interval; for a number, its family's
-    interval at the same arms (a contrast's delta beside its ``interval``), where it states one."""
-    if not figure.change:
-        return None
-    if isinstance(figure.value, tuple):
-        return abs(figure.value[1] - figure.value[0])
-    statistic = reading.family.statistic()
-    if statistic is None:
-        return None
-    at = [slot for slot in reading.family.slots if not isinstance(slot, _Word)].index(statistic)
-    for option in ("interval", "ci", "gain_interval"):
-        if option in statistic.options:
-            values = list(reading.values)
-            values[at] = option
-            try:
-                held = reading.family.resolve(report_input, tuple(values), ".".join(values))
-            except UnresolvableReference:
-                # NOSILENT: a change whose family states no interval at these arms reads its set's own decimals.
-                return None
-            return abs(held.value[1] - held.value[0]) if isinstance(held.value, tuple) else None
-    return None
+def _scaled_with(reading: _Reading, figure: Figure, report_input: ReportInput, fixed: tuple[str, ...]) -> MoneySet:
+    """:func:`_money_amounts`, read off the input."""
+    family = reading.family
+    named = family.scaled_with(report_input, reading.values) if family.scaled_with is not None else None
+    if named is not None and named.amounts:
+        return named
+    key = (figure.ledger_as or figure.set_of or ("",))[0]
+    measure = report_input.measures.get(key)
+    per_thousand = PER_THOUSAND_FACTORS.get(measure.unit or "") if measure is not None else None
+    if per_thousand is not None:
+        factor = per_thousand / PER_THOUSAND_FACTORS[figure.scale]
+        held = money_set(report_input, key).times(factor)
+        if held.amounts:
+            alone = "" not in fixed and not figure.change
+            return MoneySet((*held.amounts, *_numbers_of([figure])), held.beside) if alone else held
+    siblings = [one for one in _sibling_figures(reading, report_input) if one.scale == figure.scale]
+    return MoneySet(tuple(_numbers_of(one for one in siblings if not one.change) or _numbers_of(siblings)))
 
 
 def _one_reading(key: str, report_input: ReportInput) -> _Reading:
@@ -798,7 +798,7 @@ _GROUP_OF: Final[Mapping[_Family, str]] = {
 }
 
 #: An arm key's form, as a key check names it.
-_ARM_FORM = KeyForm(form="arm:<id>", what="an arm, printed by its short name and letter tag", group="campaign")
+_ARM_FORM = KeyForm(form="arm:<id>", what="an arm, printed by its short name", group="campaign")
 
 
 def key_form(key: str, report_input: ReportInput) -> KeyForm:
@@ -859,16 +859,21 @@ def plus_signed(text: str, value: float) -> str:
     return f"+{text}" if value > 0 and not text.startswith(("<", "+")) and shown else text
 
 
-def _counted_under_a_cent(figure: Figure) -> bool:
-    """Whether a money figure counts something (its ``per``) and its family holds an amount under a cent: one its
-    ``usd`` spelling states per 1,000 of what it counts, with the count, rather than as a bare amount."""
+def _moves(figure: Figure) -> bool:
+    """Whether a money figure counts something (its ``per``) and cents would say too little of its family per the count
+    it is stored at (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`), so its ``usd`` spelling states it
+    per 1,000 more of what it counts, with the count, rather than as a bare amount."""
     if not figure.per:
         return False
-    own = (
-        figure.value if isinstance(figure.value, tuple) else (figure.value,) if isinstance(figure.value, float) else ()
-    )
-    stated = [abs(amount) for amount in (figure.amounts or own) if isinstance(amount, float) and amount]
-    return bool(stated) and min(stated) < CENT
+    if figure.stated_per:
+        return True
+    own = figure.value if isinstance(figure.value, tuple) else (figure.value,)
+    amounts = figure.amounts or tuple(one for one in own if isinstance(one, float))
+    counts = _SCALE_COUNTS[figure.scale]
+    if money_ruler(amounts, per=counts, beside=figure.beside).counted > counts:
+        return True
+    # Per 1,000,000 no ruler moves further, and an amount cents cannot state says what it counts.
+    return any(0 < abs(one) < CENT for one in amounts)
 
 
 #: The spelling a figure on the ``usd_per_1m`` scale reads in without a filter: dollars with the words of what it
@@ -893,9 +898,7 @@ def _spelling_for(figure: Figure, filters: tuple[str, ...]) -> str:
     return defaults.get(figure.scale, "plain")
 
 
-def _spell(
-    value: float, figure: Figure, spelling: str, absolute: bool, forms: PageForms, *, finer: bool = False
-) -> _Spelled:
+def _spell(value: float, figure: Figure, spelling: str, absolute: bool, forms: PageForms) -> _Spelled:
     """A figure's number by the spelling its filters chose, or the filter refused: which spelling suits which scale is
     the grammar's, and every number's text is the page's forms' (each ``PageForms.key_*``)."""
     if absolute:
@@ -913,35 +916,23 @@ def _spell(
             raise _refuse(figure.path, f"cannot read in points: it is on the {figure.scale} scale")
         text = forms.key_points(figure, hundred)
         return _Spelled(plus_signed(text, hundred) if spelling == "pts" and not absolute else text)
-    if spelling in ("usd", "usd_per_1k"):
+    if spelling in ("usd", "usd_per_1k", "usd_whole"):
         if figure.scale not in PER_THOUSAND_FACTORS:
             raise _refuse(figure.path, f"cannot read as dollars: it is on the {figure.scale} scale")
-        if spelling == "usd" and not _counted_under_a_cent(figure):
-            return _Spelled(forms.key_money(figure, value, per=0, finer=finer, signed=signed)[0])
+        if spelling != "usd_per_1k" and not _moves(figure):
+            return _Spelled(forms.key_money(figure, value, per=0, signed=signed)[0])
         counts = _SCALE_COUNTS[figure.scale]
-        amount, words = forms.key_money(figure, value, per=counts, start=1_000, finer=finer, signed=signed)
-        if spelling == "usd":
+        amount, words = forms.key_money(figure, value, per=counts, start=1_000, signed=signed)
+        if spelling != "usd_per_1k":
             # The count said once after an interval's two ends (``+$0.17 to +$0.81 per 1,000 replies``).
             return _Spelled(amount, f" {words}")
-        # Per 1,000 of what the cost counts (a reply's cost under a cent reads ``$0.49 per 1,000 replies``, never a
-        # bare ``$0.00049`` a reader takes for a total), or per 1,000,000 where the family is under a cent even so: the
+        # Per 1,000 of what the cost counts (a reply's cost under ten cents reads ``$0.49 per 1,000 replies``, never a
+        # bare ``$0.00049`` a reader takes for a total), or per 1,000,000 where cents say too little of the family even so: the
         # ruler moves (the one owner's rule), and the count is said with the amount, since an amount whose count is
         # left unsaid reads as one per reply, a thousand or a million times what it is.
         return _Spelled(f"{amount} {words}")
-    if spelling == "usd_whole":
-        if figure.scale not in PER_THOUSAND_FACTORS:
-            raise _refuse(figure.path, f"cannot read as dollars: it is on the {figure.scale} scale")
-        if abs(value) < _WHOLE_DOLLARS_FROM:
-            amount, floor = forms.key_refused_whole(figure, value, _WHOLE_DOLLARS_FROM, finer=finer, signed=signed)
-            raise _refuse(
-                figure.path, f"is {amount}, under ${floor}, which whole dollars would round away: write it with `usd`"
-            )
-        dollars = "$" + forms.key_whole(figure, abs(value))
-        return _Spelled(f"-{dollars}" if value < 0 else plus_signed(dollars, value) if signed else dollars)
     if spelling == _PER_MILLION:
-        # In its family's one form, as every other money key: a price per million of anything is whole dollars or near
-        # it, so the form's cents are its precision.
-        amount, words = forms.key_money(figure, value, per=1_000_000, finer=finer, signed=signed)
+        amount, words = forms.key_money(figure, value, per=1_000_000, signed=signed)
         return _Spelled(f"{amount} {words}")
     if spelling == "words":
         whole = forms.key_whole_count(value)
@@ -967,6 +958,19 @@ def _spell(
     if not figure.unit:
         return _Spelled(text)
     return _Spelled(f"{text} {figure.unit}")
+
+
+def _luck_text(figure: Figure, value: float, filters: tuple[str, ...]) -> str:
+    """A luck figure's text (:attr:`Figure.luck`): its share, or by ``said`` or ``tag`` its phrase or its band; every
+    other filter is refused, since each would print it as something its band does not say."""
+    refused = [name for name in filters if name not in ("pct", "said", "tag")]
+    if refused:
+        raise _refuse(
+            figure.path, f"is how often luck alone would do this, which `said` or `tag` spells, not {refused[0]}"
+        )
+    if "said" in filters:
+        return luck_said(value)
+    return LUCK_TAGS[luck_band(value)] if "tag" in filters else luck_share(value)
 
 
 def format_figure(figure: Figure, filters: Sequence[str] = (), *, forms: PageForms) -> str:
@@ -996,7 +1000,8 @@ def format_figure(figure: Figure, filters: Sequence[str] = (), *, forms: PageFor
         size = _formatted_figure(_count(figure.path, figure.joint[1]), (), forms)
         after = after.replace(_COMPARISONS_SLOT, size)
     text = before + _formatted_figure(figure, tuple(filters), forms) + after
-    return f"{text} ({figure.priced_in_part})" if figure.priced_in_part else text
+    beside = "; ".join(filter(None, (figure.read_on, figure.priced_in_part)))
+    return f"{text} ({beside})" if beside else text
 
 
 def _formatted_figure(figure: Figure, filters: tuple[str, ...], forms: PageForms) -> str:
@@ -1013,6 +1018,8 @@ def _formatted_figure(figure: Figure, filters: tuple[str, ...], forms: PageForms
                 f"{word} {_formatted_figure(_count(figure.path, count), (), forms)}" for word, count in figure.counts
             )
         return str(figure.value)
+    if not figure.luck and (own := next((name for name in chosen if name in ("said", "tag")), None)):
+        raise _refuse(figure.path, f"is no luck figure, and `{own}` spells one")
     if "signed" in chosen:
         if not figure.change:
             raise _refuse(figure.path, "is no change, and `signed` signs a change")
@@ -1025,6 +1032,8 @@ def _formatted_figure(figure: Figure, filters: tuple[str, ...], forms: PageForms
             raise _refuse(figure.path, "is one number, and `interval` reads an interval")
         if not isinstance(figure.value, float):
             raise TypeError(f"{figure.path} is a number figure holding {figure.value!r}, not a float")
+        if figure.luck:
+            return _luck_text(figure, figure.value, chosen)
         spelled = _spell(figure.value, figure, spelling, absolute, forms)
         return spelled.number + spelled.suffix
     if not isinstance(figure.value, tuple):
@@ -1033,18 +1042,29 @@ def _formatted_figure(figure: Figure, filters: tuple[str, ...], forms: PageForms
     if absolute:
         low, high = sorted((abs(low), abs(high)))
 
-    def one_end(end: float, finer: bool) -> tuple[str, str]:
-        one = _spell(end, figure, spelling, absolute, forms, finer=finer)
+    def one_end(end: float) -> tuple[str, str]:
+        one = _spell(end, figure, spelling, absolute, forms)
         return one.number, one.suffix
 
     # How the two ends read together, and are joined, is the page's forms' (:meth:`PageForms.key_interval`).
-    return forms.key_interval(
+    said = forms.key_interval(
         figure, (low, high), one_end, spelling=spelling, absolute=absolute, joined="interval" in chosen
+    )
+    # A unit each end keeps under every filter is still said once, after the high end (``2.6 to 3.9 times``).
+    return (
+        said.replace(f" {figure.unit}", "", said.count(f" {figure.unit}") - 1) if figure.unit in _KEPT_UNITS else said
     )
 
 
 def render(text: str, arm_names: Mapping[str, str], *, forms: PageForms) -> str:
-    """Replace every figure key in report prose with its value, and every ``{arm:<id>}`` with the arm's name and tag.
+    """Replace every figure key in report prose with its value, and every ``{arm:<id>}`` with the arm's name
+    (:func:`~threetears.evals.analysis.report.keys.names.prose_arm_names`), its letter tag left to tables and charts.
+
+    **A sentence says a cost's unit once**: the first cost in it prints what it is per (``$16 per 1,000 replies``), and
+    each later one in the sentence that is per the same prints its amount alone (``against $4.82``).
+
+    **A cost never reads per two counts.** Where the prose types the count itself, after the amount (``{...} per 1k
+    calls``) or elsewhere in its sentence, the amount is written on that count, and never followed by another.
 
     :param text: Report prose.
     :param arm_names: Each arm's computed short name, by id (GENERATOR §6.1). An arm declaring a short name
@@ -1057,33 +1077,87 @@ def render(text: str, arm_names: Mapping[str, str], *, forms: PageForms) -> str:
     :raises ValueError: The forms are a code page's or an off-page surface's, which carry no report input.
     """
     report_input = forms.report_input
-    control = _control(report_input)
-    tags = arm_tags([arm.id for arm in report_input.arms], control.id if control else None)
-    page: dict[str, str] | None = None
+    named: dict[str, str] | None = None
     pieces: list[str] = []
+    units: set[str] = set()
     at = 0
     for key in keys_in(text):
         if key.span is None:
             raise TypeError(f"{key.path} was found in the text with no span")
         start, end = key.span
+        if _SENTENCE_ENDS.search(text[at:start]):
+            units.clear()
         figure = resolve(key.path, report_input)
         if figure.kind == "arm":
-            arm = _arm(report_input, str(figure.value))
-            if page is None:
-                page = page_arm_names(report_input)
-            name = arm.short_name or arm_names.get(arm.id) or page[arm.id]
-            written = written_arm(name, tags[arm.id])
+            if named is None:
+                named = prose_arm_names(report_input, arm_names)
+            written = named[str(figure.value)]
         else:
-            written = format_figure(figure, key.filters, forms=forms)
+            written = _written(figure, key.filters, text, key.span, forms)
             if "words" in key.filters and _opens_sentence(text[:start]) and text[end:].strip():
                 # A count spelled as a word that opens a sentence reads as one does, with a capital: the writer
                 # cannot capitalise a word code spells for it ("Ten conversations", never "ten conversations"). A key
                 # alone is a figure, not a sentence, and reads as its filter spells it.
                 written = written[:1].upper() + written[1:]
+            if (per := _PER_COUNT.search(written)) is not None and "$" in written:
+                if per.group(0) in units:
+                    written = written[: per.start()] + written[per.end() :]
+                units.add(per.group(0))
         pieces.extend((text[at:start], written))
         at = end
     pieces.append(text[at:])
     return "".join(pieces)
+
+
+def _written(figure: Figure, filters: tuple[str, ...], text: str, span: tuple[int, int], forms: PageForms) -> str:
+    """One key's figure as its sentence prints it: a cost on the count the prose types for it, where it types one. The
+    count is settled before the figure is formatted, so the page's ledger holds only the amount printed."""
+    figure, _ = on_typed_count(figure, filters, text, span)
+    written = format_figure(figure, filters, forms=forms)
+    if figure.per and "$" in written and typed_after(text[span[1] :], figure.per) is not None:
+        # The prose says the count itself, so the amount prints alone.
+        return _PER_COUNT.sub("", written, count=1)
+    return written
+
+
+def on_typed_count(figure: Figure, filters: tuple[str, ...], text: str, span: tuple[int, int]) -> tuple[Figure, bool]:
+    """A key's figure on the count its prose types for it: right after the key, else the one count its sentence states
+    of what the cost counts, before or after, whichever count the page reads.
+
+    :param figure: What the key resolved to.
+    :param filters: The key's filters.
+    :param text: The prose.
+    :param span: Where in it the key stands.
+    :return: The figure, :attr:`Figure.stated_per` set where the prose settles a count the amount would not already be
+        written on; and whether the sentence states a count of the same thing that the amount is not written on: two
+        that differ, or one no cost is written on (``per ten thousand calls``).
+    """
+    if not figure.per:
+        return figure, False
+    start, end = span
+    if (after := typed_after(text[end:], figure.per)) is not None:
+        return replace(figure, stated_per=after), False
+    opens = max((found.end() for found in _SENTENCE_ENDS.finditer(text, 0, start)), default=0)
+    ends = _SENTENCE_ENDS.search(text, end)
+    counts = typed_counts(_KEY.sub("|", text[opens : ends.start() if ends is not None else len(text)]), figure.per)
+    within = next(iter(counts)) if len(counts) == 1 else None
+    if within is None:
+        return figure, bool(counts)
+    if within == _SCALE_COUNTS[figure.scale] and not _says_its_count(figure, filters):
+        return figure, False
+    return replace(figure, stated_per=within), False
+
+
+def _says_its_count(figure: Figure, filters: tuple[str, ...]) -> bool:
+    """Whether a cost prints the count it is per beside its amount."""
+    return "usd_per_1k" in filters or figure.scale == "usd_per_1m" or _moves(figure)
+
+
+#: What a cost is per, as code writes it after an amount: `` per 1,000 replies``, up to what it says beside the amount.
+_PER_COUNT = re.compile(r" per [\d,]+ [^(]+?(?= \(|$)")
+
+#: A sentence's end in the writer's words between two keys.
+_SENTENCE_ENDS = re.compile(r"[.!?…][\"'”’)\]]*\s|\n")
 
 
 def _opens_sentence(before: str) -> bool:
@@ -1161,6 +1235,7 @@ __all__ = [
     "key_form",
     "key_subjects",
     "keys_in",
+    "on_typed_count",
     "literal_numbers",
     "parse_key",
     "plus_signed",

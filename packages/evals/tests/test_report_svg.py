@@ -45,6 +45,7 @@ from threetears.evals.analysis.quantities import MONEY
 from threetears.evals.analysis.report.svg import GLYPH_STYLE, interval_glyph_svg
 from threetears.evals.analysis.report.words import arm_tags
 from threetears.evals import Eval
+from threetears.evals.kernel.numbers import spell_dollars
 
 
 def _bar_chart() -> ChartBlock:
@@ -458,22 +459,16 @@ def _nice_ticks(top: float, n: int = 5) -> list[float]:
     return [round(index * step, 10) for index in range(int(top / step + 1e-9) + 1)]
 
 
-def _usd(value: float, spec: str) -> str:
-    """A value as the kit's ``usd:N`` prints it."""
-    return f"${value:,.{int(spec.split(':')[1])}f}"
-
-
 @pytest.mark.parametrize("costs", [(0.00042, 0.00018), (0.002, 0.0002), (0.0000042, 0.0000018)])
 def test_a_cost_axis_at_a_real_reply_cost_prints_distinct_ticks_none_reading_as_zero(costs: tuple[float, ...]) -> None:
     """A reply costs a fraction of a cent, so the chart draws cost per 1,000 replies (per 1,000,000 where a cost is
-    under a cent even per 1,000, the one owner's ruler) and gives the axis the digits its ticks need: every tick past
-    the origin prints a figure of its own, none of them zero."""
+    under a cent even per 1,000, the one owner's ruler) and gives the axis the money's own rule: every tick past the
+    origin prints a figure of its own, none of them zero."""
     _, data = _drawn(_cost_chart(*costs))
     count = 1000 if min(costs) * 1000 >= 0.01 else 1_000_000
     assert [p["x"] for p in data["points"]] == pytest.approx([cost * count for cost in costs])
     assert data["x_title"] == f"Cost per {count:,} replies"
-    spec = data["x_fmt"]
-    assert re.fullmatch(r"usd:\d", spec)
-    labels = [_usd(tick, spec) for tick in _nice_ticks(data["x_domain"][1])]
+    assert data["x_fmt"] == "usd"
+    labels = [spell_dollars(tick) for tick in _nice_ticks(data["x_domain"][1])]
     assert len(labels) >= 3 and len(set(labels)) == len(labels), labels
     assert all(re.search(r"[1-9]", label) for label in labels[1:]), labels

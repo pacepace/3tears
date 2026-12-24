@@ -103,7 +103,8 @@ no digest: a stored nameless template case is given its corpus case's name, and 
 corpus's **presentation names** it lacks (``goal_check_names`` and ``stratum_names``, the
 :data:`~threetears.evals.schema.models.TEMPLATE_PRESENTATION_FIELDS` no digest reads). The second fills, on the
 template's current revision, each entry the stored template holds none for: a goal check the stored template has
-and names nothing, a stratum it names nothing, with a name it gives no other check or stratum. An entry the store
+and names nothing, a stratum it names nothing, with a name it gives no other check or stratum. A declared name it
+cannot give is reported with why (``SeedOutcome.presentation_skipped``). An entry the store
 holds when the seed reads the template is never overwritten, and ``updated_at`` is left as it is, as
 ``update_template`` leaves it for a presentation-only edit; a second pass writes nothing. The write is not
 conditional, so an ``update_template`` landing between the read and the write can be lost, the race two
@@ -543,10 +544,12 @@ class SeedOutcome:
     #: cases runs were measured against, under the same revision id), and a case set listing such a case. Reported on
     #: every boot until ``reset_definitions`` writes the template's next revision with every corpus case of it.
     needs_reset: dict[str, list[str]] = field(default_factory=dict)
-    #: Natural keys NOT written because the template they belong to is retired, per doc type: a template case whose
-    #: template has no live revision (every revision archived). Archiving is how an operator says a template is gone,
-    #: so it is absent to the seed, as an archived rubric dim or judge config is: nothing is written into any of its
-    #: revisions, and it is neither counted as created, skipped nor failed. Reported on every boot.
+    #: Natural keys NOT written because an operator archived what they belong to or list, per doc type: a template case
+    #: whose template has no live revision (every revision archived), and a case set over such a template or listing a
+    #: case stored only archived. Archiving is how an operator says a definition is gone, so it is absent to the seed,
+    #: as an archived rubric dim or judge config is: nothing is written into a retired template's revisions, no set is
+    #: minted over a retired case, and neither is counted as created, skipped nor failed. A set some version of which
+    #: is stored is left as it is. Reported on every boot.
     archived: dict[str, list[str]] = field(default_factory=dict)
     #: Natural keys of stored cases whose EMPTY ``name`` the seed filled from the corpus case of the same content, per
     #: doc type (``template_case``). Fill-only: a stored non-empty name is never overwritten.
@@ -566,6 +569,12 @@ class SeedOutcome:
     #: Names of stored templates whose presentation-name fill the store refused (``StorageError``), each with the
     #: store's reason, per doc type (``eval_template``). Logged at WARNING; the next boot tries again.
     presentation_fill_failed: dict[str, dict[str, str]] = field(default_factory=dict)
+    #: Names of stored templates a presentation name of the corpus could not be given, per doc type
+    #: (``eval_template``), each with one line per name skipped and why (``goal check <check>: not held by the stored
+    #: template``, ``stratum <id>: name '<name>' already on stratum <other>``). Each is logged at WARNING, and reported
+    #: on every boot until the corpus or the stored template moves. A check or stratum that holds a name keeps it, and
+    #: is not reported.
+    presentation_skipped: dict[str, dict[str, list[str]]] = field(default_factory=dict)
 
     @property
     def total_created(self) -> int:
@@ -599,7 +608,7 @@ class SeedOutcome:
 
     @property
     def total_archived(self) -> int:
-        """Definitions withheld because their template is retired (every revision archived)."""
+        """Definitions withheld because their template is retired, or a case they list is archived."""
         return sum(len(keys) for keys in self.archived.values())
 
     @property
@@ -628,6 +637,11 @@ class SeedOutcome:
         return sum(len(names) for names in self.presentation_fill_failed.values())
 
     @property
+    def total_presentation_skipped(self) -> int:
+        """Stored templates a presentation name of the corpus could not be given."""
+        return sum(len(names) for names in self.presentation_skipped.values())
+
+    @property
     def nothing_to_do(self) -> bool:
         """True when the pass neither wrote, skipped, failed nor withheld anything.
 
@@ -649,6 +663,7 @@ class SeedOutcome:
             or self.total_name_fill_contended
             or self.total_presentation_named
             or self.total_presentation_fill_failed
+            or self.total_presentation_skipped
         )
 
     def summary(self) -> str:
@@ -676,6 +691,7 @@ class SeedOutcome:
             | set(self.name_fill_contended)
             | set(self.presentation_named)
             | set(self.presentation_fill_failed)
+            | set(self.presentation_skipped)
         ):
             part = f"{doc_type}: {self.created.get(doc_type, 0)} created"
             if keys := self.created_keys.get(doc_type):
@@ -693,7 +709,8 @@ class SeedOutcome:
                     f"({', '.join(needs_reset)})"
                 )
             if archived := self.archived.get(doc_type):
-                part += f", {len(archived)} not written, its template is archived ({', '.join(archived)})"
+                why = "its template or a case it lists" if doc_type == "case_set" else "its template"
+                part += f", {len(archived)} not written, {why} is archived ({', '.join(archived)})"
             if named := self.named.get(doc_type):
                 part += f", {len(named)} nameless, named from the corpus ({', '.join(named)})"
             if fill_failed := self.name_fill_failed.get(doc_type):
@@ -710,6 +727,9 @@ class SeedOutcome:
             if presentation_failed := self.presentation_fill_failed.get(doc_type):
                 reasons = ", ".join(f"{name}: {reason}" for name, reason in presentation_failed.items())
                 part += f", {len(presentation_failed)} PRESENTATION NAMES REFUSED BY STORAGE ({reasons})"
+            if presentation_skipped := self.presentation_skipped.get(doc_type):
+                skips = ", ".join(f"{name}: {', '.join(entries)}" for name, entries in presentation_skipped.items())
+                part += f", {len(presentation_skipped)} PRESENTATION NAMES SKIPPED ({skips})"
             parts.append(part)
         return "; ".join(parts)
 
@@ -797,8 +817,9 @@ def seed_eval_definitions(host: EvalHost, corpus: SeedCorpus) -> SeedOutcome:
     A stored template is given each presentation name (``goal_check_names``, ``stratum_names``) the corpus's
     template of its name declares for an entry the stored current revision names nothing, reported under
     ``presentation_named``, or under ``presentation_fill_failed`` when the store refuses the write. An entry the store
-    holds is never overwritten, a name the stored template already gives another entry is not given twice, a goal
-    check the stored template does not hold is not named, and ``updated_at`` is left as it is.
+    holds is never overwritten, and ``updated_at`` is left as it is. A name the stored template already gives another
+    entry is not given twice and a goal check the stored template does not hold is not named: each is reported under
+    ``presentation_skipped`` with its reason.
 
     A write the storage layer refuses (``StorageError``) is counted as ``failed``, never as
     created, and does not abort the seed: one refused definition is no reason to leave the
@@ -821,7 +842,7 @@ def seed_eval_definitions(host: EvalHost, corpus: SeedCorpus) -> SeedOutcome:
     holds no version of is minted over its cases' stored ids (judge cases or template cases, as it lists them)
     through ``mint_case_set``, the path ``case_set_mint`` takes, reported under ``case_set`` keyed by its label
     (``<name> v1``); one listing a case withheld under ``needs_reset``, ``archived`` or ``conflicted`` is withheld
-    with it, by name, and one whose cases did not all land (a write the store refused) is counted failed and minted
+    with it, by name, one listing a case stored only archived is withheld under ``archived``, and one whose cases did not all land (a write the store refused) is counted failed and minted
     on the next boot.
 
     :param host: The host: the store being seeded, the profile a template is held to, and the template checks
@@ -904,9 +925,12 @@ def seed_eval_definitions(host: EvalHost, corpus: SeedCorpus) -> SeedOutcome:
         lambda t: (t.name,),
         lambda t: storage.save_template(t.model_copy(update={"seed_digest": template_digest(t)})),
     )
-    outcome.presentation_named, outcome.presentation_fill_failed = fill_presentation_names(
+    fill = fill_presentation_names(
         storage, corpus.scope_id, templates, current_revisions(stored_templates), event="eval.seed"
     )
+    outcome.presentation_named = fill.named
+    outcome.presentation_fill_failed = fill.failed
+    outcome.presentation_skipped = fill.skipped
     _seed_doc_type(
         outcome,
         "rubric_dim",
@@ -946,14 +970,38 @@ def seed_eval_definitions(host: EvalHost, corpus: SeedCorpus) -> SeedOutcome:
 
 
 class PresentationFill(NamedTuple):
-    """What one presentation-name fill wrote and what the store refused, in the shape :class:`SeedOutcome` and
-    :class:`~threetears.evals.run.definition_drift.DefinitionReset` report them."""
+    """What one presentation-name fill wrote, what the store refused and what it skipped, in the shape
+    :class:`SeedOutcome` and :class:`~threetears.evals.run.definition_drift.DefinitionReset` report them."""
 
     #: Per doc type (``eval_template``), each template name given names -> the entries written (``goal check <check>``,
     #: ``stratum <id>``).
     named: dict[str, dict[str, list[str]]]
     #: Per doc type (``eval_template``), each template name whose fill the store refused -> the store's reason.
     failed: dict[str, dict[str, str]]
+    #: Per doc type (``eval_template``), each template name a declared name could not be given -> one line per name
+    #: skipped, with why.
+    skipped: dict[str, dict[str, list[str]]]
+
+
+def _skipped_names(corpus: EvalTemplate, stored: EvalTemplate) -> list[str]:
+    """One line for each presentation name of ``corpus`` that ``stored`` cannot be given, with why: its goal check is
+    not one ``stored`` holds, or ``stored`` gives the name to another. An entry ``stored`` names is no skip."""
+    on_check = {name: check for check, name in stored.goal_check_names.items()}
+    on_stratum = {name: stratum for stratum, name in stored.stratum_names.items()}
+    skips = []
+    for check, name in corpus.goal_check_names.items():
+        if check in stored.goal_check_names:
+            continue
+        if check not in stored.goal_state_checks:
+            skips.append(f"goal check {check}: not held by the stored template")
+        elif name in on_check:
+            skips.append(f"goal check {check}: name {name!r} already on goal check {on_check[name]}")
+    skips += [
+        f"stratum {stratum}: name {name!r} already on stratum {on_stratum[name]}"
+        for stratum, name in corpus.stratum_names.items()
+        if stratum not in stored.stratum_names and name in on_stratum
+    ]
+    return skips
 
 
 def fill_presentation_names(
@@ -981,15 +1029,22 @@ def fill_presentation_names(
     :param templates: The corpus's templates, whose names are given.
     :param stored: Each template name's current revision, as the caller read it.
     :param event: The log event the fill's lines open with (``eval.seed``, ``eval.reset_definitions``).
-    :return: The templates filled, with the entries written, and those whose write the store refused, with its reason.
+    :return: The templates filled, with the entries written; those whose write the store refused, with its reason; and
+        those a declared name could not be given, with each name skipped and why (also logged at WARNING).
     """
-    fill = PresentationFill(named={}, failed={})
+    fill = PresentationFill(named={}, failed={}, skipped={})
     for template in templates:
         if not (template.goal_check_names or template.stratum_names) or (held := stored.get(template.name)) is None:
             continue
         current = storage.load_template(held.id, scope_id)
         if current is None or current.archived:
             continue  # retired, as the seed reads an archived definition: nothing is written into it
+        if skips := _skipped_names(template, current):
+            fill.skipped.setdefault("eval_template", {})[template.name] = skips
+            for skip in skips:
+                log.warning(
+                    "%s eval_template=%s scope=%s presentation name skipped, %s", event, template.name, scope_id, skip
+                )
         checks = {
             check: name
             for check, name in template.goal_check_names.items()
@@ -1351,9 +1406,12 @@ def _seed_judge_cases(
             continue
         if judge.id not in held:
             # Read once per revision, before this pass writes into it: what it held when the boot began.
-            held[judge.id] = {
-                c.content_hash or "": c.id for c in storage.query_test_cases(scope_id, template_id=judge.id)
-            }
+            # Archived first, so a live case of one content is the id the index keeps.
+            ordered = sorted(
+                storage.query_test_cases(scope_id, template_id=judge.id),
+                key=lambda stored_case: not stored_case.archived,
+            )
+            held[judge.id] = {c.content_hash or "": c.id for c in ordered}
         digest = JudgeCase.from_authored(authored).content_digest()
         if (case, authored) in drifted:
             if digest in held[judge.id]:
@@ -1403,8 +1461,8 @@ def _seed_case_sets(
 ) -> None:
     """Mint each corpus case set whose name the scope holds no version of, recording it under ``case_set``: created
     (as ``<name> v<version>``), already present (some version is stored), withheld (``needs_reset``: it lists a case
-    only a reset writes; ``archived`` or ``conflicted``: its template's cases are, as ``template_case`` records them),
-    or failed (a case of it, or its template, did not land, or the store refused the set; the next boot retries it).
+    only a reset writes; ``archived``: its template is retired, or a case it lists is archived; ``conflicted``: its
+    template's cases are, as ``template_case`` records them), or failed (a case of it, or its template, did not land, or the store refused the set; the next boot retries it).
 
     Every case a set lists was refused at build unless the corpus carries it for the set's template, so a set reaching
     here names only cases this seed stored, or failed to: a judge case by its corpus name (``frozen``), a template
@@ -1437,8 +1495,14 @@ def _seed_case_sets(
             ids = [own.get((case_set.template, name)) for name in case_set.template_cases]
         else:
             ids = [frozen.get(name) for name in case_set.judge_cases]
-        if template is None or None in ids:
+        listed_ids = [case_id for case_id in ids if case_id is not None]
+        if template is None or len(listed_ids) < len(ids):
             failed += 1
+            continue
+        if any(case.archived for case in storage.load_test_cases_by_ids(listed_ids, corpus.scope_id)):
+            # An archived case still fills its slot, so it has an id to list; a set over it would have every launch of
+            # the set run, and pay for, a case an operator retired.
+            archived.append(case_set.name)
             continue
         try:
             minted = mint_case_set(
@@ -1446,7 +1510,7 @@ def _seed_case_sets(
                 scope_id=corpus.scope_id,
                 name=case_set.name,
                 template_id=template.id,
-                test_case_ids=[case_id for case_id in ids if case_id is not None],
+                test_case_ids=listed_ids,
                 tracked=case_set.tracked,
                 seed_digest=seed_case_set_digest(case_set, authored, corpus.template_cases),
             )

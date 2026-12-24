@@ -32,6 +32,7 @@ from packages.evals.tests.report_shapes_support import SHAPES
 from threetears.evals.analysis.campaign_bundle import build_campaign_bundle
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.keys.luck import contrast_said, printed_change
 from threetears.evals.analysis.report.figure_keys import (
     figure_key_grammar,
     format_figure,
@@ -113,10 +114,10 @@ class TestAContrastOnOneAspect:
         for contrast in kairo.contrasts:
             prefix = f"aspects.{contrast.aspect}.contrast.{contrast.arm}.{contrast.measure}"
             if contrast.delta is not None:
-                assert _value(f"{prefix}.delta", kairo) == contrast.delta
+                assert _value(f"{prefix}.delta", kairo) == printed_change(kairo, contrast)
             if contrast.interval is not None:
                 assert _value(f"{prefix}.interval", kairo) == tuple(contrast.interval)
-            assert _value(f"{prefix}.verdict", kairo) == contrast.verdict
+            assert _value(f"{prefix}.verdict", kairo) == contrast_said(kairo, contrast)
             assert _value(f"{prefix}.level", kairo) == contrast.level
             assert _value(f"{prefix}.materiality", kairo) == contrast.materiality
 
@@ -151,7 +152,7 @@ class TestAContrastOnOneAspect:
                 with pytest.raises(UnresolvableReference, match=f"holds {len(held)} times"):
                     resolve(key, report_input)
             qualified = f"aspects.{contrast.aspect}.contrast.{contrast.arm}.{contrast.measure}.verdict"
-            assert _value(qualified, report_input) == contrast.verdict
+            assert _value(qualified, report_input) == contrast_said(report_input, contrast)
 
 
 # --- G2 and G3: a measure's and a judged dimension's figures -------------------------------------------------------
@@ -624,15 +625,18 @@ class TestAnArmsSettings:
         if name == "r2":
             assert kinds == {"number", "text"}, "the control: r2's retry is a number, its reasoning text"
 
-    def test_a_setting_the_input_does_not_state_is_named_by_its_lever_s_reader_name_never_its_id(self) -> None:
+    def test_a_setting_an_arm_left_unset_reads_not_changed_and_never_as_an_absence(self) -> None:
         data = reference_data("r2")
         arm = next(arm for arm in data["arms"] if arm["settings"])
         setting = next(iter(arm["settings"]))
         arm["settings"][setting] = None
-        data["lever_names"] = {**data.get("lever_names", {}), setting: "Reasoning budget"}
-        report_input = ReportInput.model_validate(data)
-        with pytest.raises(UnstatedFigure, match="names the arm's Reasoning budget setting, which the input does not"):
-            resolve(f"settings.{arm['id']}.{setting}", report_input)
+        assert resolve(f"settings.{arm['id']}.{setting}", ReportInput.model_validate(data)).value == (
+            "not changed (its own)"
+        )
+        data["unset_means"] = {setting: "the model's own effort"}
+        assert resolve(f"settings.{arm['id']}.{setting}", ReportInput.model_validate(data)).value == (
+            "not changed (the model's own effort)"
+        )
 
 
 def _depth(report_input: ReportInput, aspect: str, arm: str) -> tuple[int, int, float]:

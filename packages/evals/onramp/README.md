@@ -30,7 +30,7 @@ the agent's commands and every re-grade run only in trial containers, never on t
 |---|---|---|
 | `./scripts/onramp-agent.sh --dry-run` | prints the arms and the quote; builds nothing | free |
 | `./scripts/onramp-agent.sh --scripted succeeds --k 1` | fixed transcripts that should pass every check on every app | free |
-| `./scripts/onramp-agent.sh --scripted stuck --k 1` | a fixed transcript that gets stuck: every check fails | free |
+| `./scripts/onramp-agent.sh --scripted stuck --k 1` | a fixed transcript that gets stuck: every check fails, and the command exits 0, because failed checks are a measurement | free |
 | `... --scripted succeeds --host` | the same, with commands run on this machine (scripted only) | free |
 | `./scripts/onramp-agent.sh --regrade packages/evals/onramp/runs/<stamp>` | grades a stored run again with today's checks | free |
 | `THREETEARS_EVALS_ONRAMP_LIVE=1 ./scripts/onramp-agent.sh --cap 4.50 --k 7 --arm docs@candidate=PATH.whl` | the live comparison: cheap tier, 3 apps, 2 arms | see below |
@@ -146,8 +146,8 @@ its own comparison, the plan's primary first; the others are leads. Each tier is
 The primary check is the comparison's question, which the package tests alone and one-sided, toward the candidate;
 the other checks are read with no question, as leads. The error rate the reading holds under the on-ramp's null (apps
 as cases, three trials each, an arm-by-app spread) is the package's certified claim (`small-n.once.onramp` and
-`small-n.continued.onramp.separates` in `tests/fixtures/stats_certificate.json`). `tests/test_onramp_reading.py`
-reads those claims, and guards on seeded noise-only runs that the replay hands the package apps, not trials: read with
+`small-n.continued.onramp.separates` in `tests/stats_certificate.py`). `tests/test_onramp_reading.py`
+holds those claims to the 5% level, and guards on seeded noise-only runs that the replay hands the package apps, not trials: read with
 each trial as its own case, the same runs separate where the apps do not.
 
 What it costs to read a difference this way is apps. `--power APPS K EFFECT` simulates a plan through the same

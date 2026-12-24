@@ -103,6 +103,7 @@ from threetears.evals.analysis.report.call import (
 from threetears.evals.analysis.report.gates import GateFinding, GateStatus, gate_check, gate_findings, routing_picks
 from threetears.evals.analysis.report_input import Aspect, Criterion, ReportInput
 from threetears.evals.analysis.report_margins import (
+    higher_is_better,
     CriterionFigure,
     criterion_aspect,
     criterion_figures,
@@ -432,8 +433,9 @@ class SurvivorRow(BaseModel):
         "by its id; the figures of each floor it is not shown to hold are among its figures."
     )
     dominated_by: list[str] = Field(
-        description="The survivors at least as good on every axis while it is not as good as them, as arm:<id>; "
-        "empty for every survivor where cost is the only axis declared."
+        description="Pair by pair: the survivors at least as good as this one on every axis, cost among them, while it "
+        "is not as good as them, as arm:<id>. An option can be dominated here with `dominant` empty, since `dominant` "
+        "must beat every survivor, not this one. Empty for every survivor where cost is the only axis declared."
     )
     dominated_with_axes: list[str] = Field(
         description="The survivors at least as good on cost, the declared axes and every extra axis with a direction, "
@@ -522,8 +524,9 @@ class Dominance(BaseModel):
         "cost."
     )
     dominant: list[str] = Field(
-        description="The survivors each at least as good as every other on every axis; two or more tie, none: none "
-        "dominates, or cost is the only axis declared (code_call.withheld says so).",
+        description="The survivors each at least as good as every other survivor on every axis, cost among them; two "
+        "or more tie. None: no one option beats them all (one may still beat another: each survivor's dominated_by), or "
+        "cost is the only axis declared (code_call.withheld says so).",
     )
     axes: list[AxisRow] = Field(description="The extra axes asked for, each compared on point estimates.")
     dominant_with_axes: list[str] = Field(
@@ -649,7 +652,7 @@ def _axis_figure(report_input: ReportInput, axis: str, arm: str) -> CitedFigure 
 def _axis(report_input: ReportInput, axis: str, survivors: Sequence[str]) -> tuple[AxisRow, dict[str, float] | None]:
     """One extra axis over the survivors, and the values it compares by (None for an axis with no direction)."""
     figures = {arm: _axis_figure(report_input, axis, arm) for arm in survivors}
-    higher: bool | None = True if axis in report_input.judged else report_input.measures[axis].higher_is_better
+    higher = higher_is_better(report_input, axis)
     values = {
         arm: float(figure.value)
         for arm, figure in figures.items()
@@ -688,6 +691,12 @@ def _code_reading(report_input: ReportInput, decision: DecisionAt) -> DecisionAt
         return DecisionAt(modes=frozenset({"tradeoff"}), dominant=())
     return decision
 
+
+#: What a result says where one option beats another and none beats them all, so the two answers are not read as one.
+_PAIRS_ONLY_NOTE = (
+    "{pairs}, pair by pair, cost weighed. No option is dominant because none is at least as good as every other "
+    "survivor: the tradeoff is with the options not listed as dominated"
+)
 
 #: What a dominance result says where some options are undecided.
 _UNDECIDED_NOTE = (
@@ -839,6 +848,10 @@ def dominance(
     if undecided:
         notes.append(_UNDECIDED_NOTE.format(arms=_named_arms(undecided)))
     dominant = [] if alone else dominant_options(report_input)
+    beaten = {} if alone or dominant else {arm: over for arm in survivors if (over := dominated(arm, at_least))}
+    if beaten:
+        pairs = "; ".join(f"{_arm(arm)} is dominated by {', '.join(over)}" for arm, over in beaten.items())
+        notes.append(_PAIRS_ONLY_NOTE.format(pairs=pairs))
     dominant_with_axes = [arm for arm in survivors if all(with_axes(arm, other) for other in survivors if other != arm)]
     declared = _code_reading(report_input, decision_at(report_input))
     rule = list(dict.fromkeys(axis for family in report_input.contrast_families for axis in family.merit_axes))
@@ -1168,8 +1181,8 @@ def _read_call(report_input: ReportInput) -> DecisionAt:
 
 def _directed_keys(report_input: ReportInput) -> list[str]:
     """The measures and judged dimensions a hypothetical line can be swept on: those stating which way is better."""
-    measures = [key for key, measure in report_input.measures.items() if measure.higher_is_better is not None]
-    return list(dict.fromkeys([*report_input.judged, *measures]))
+    keys = dict.fromkeys([*report_input.judged, *report_input.measures])
+    return [key for key in keys if higher_is_better(report_input, key) is not None]
 
 
 def _parameters(report_input: ReportInput) -> list[str]:
@@ -1354,7 +1367,7 @@ def _line_sweep(report_input: ReportInput, spec: str, low: float | None, high: f
             parameters=("parameter",),
             valid_values=[f"{_HYPOTHETICAL}:{held}" for held in directed],
         )
-    higher = True if key in report_input.judged else bool(report_input.measures[key].higher_is_better)
+    higher = higher_is_better(report_input, key)
     taken = {criterion.id for criterion in report_input.criteria}
     line_id = next(
         f"{_HYPOTHETICAL}{index or ''}"

@@ -209,7 +209,7 @@ def test_a_campaign_spanning_a_reset_refuses_to_pool_the_two_revisions() -> None
         exploratory=True,
     )
     with pytest.raises(ValidationFailedError, match="revision"):
-        add_runs_to_campaign(storage, alone.id, TOYHOST_SCOPE, ["run-seven"])
+        add_runs_to_campaign(storage, alone.id, TOYHOST_SCOPE, ["run-seven"], profile=toyhost_profile())
     assert storage.load_campaign(alone.id, TOYHOST_SCOPE).run_ids == ["run-four"], "nothing was attached"  # type: ignore[union-attr]
 
     each = [
@@ -260,7 +260,7 @@ def test_two_templates_sharing_a_name_at_revision_one_are_not_two_revisions_and_
     # A run of the other template is refused by the aspect gathered on the first, for its template, never as a
     # revision: an aspect reads its own template's runs, while a campaign created over both pools them.
     with pytest.raises(ValidationFailedError, match="is gathered on 'one-name-1'") as refused:
-        add_runs_to_campaign(storage, alone.id, TOYHOST_SCOPE, ["run-second"])
+        add_runs_to_campaign(storage, alone.id, TOYHOST_SCOPE, ["run-second"], profile=toyhost_profile())
     bundle = assemble_context_bundle(_campaign(["run-first", "run-second"]), storage=storage, profile=profile)
 
     assert "revision" not in str(refused.value)
@@ -1140,6 +1140,25 @@ def test_a_set_over_a_template_s_own_cases_seeds_v1_listing_exactly_them_in_orde
     assert _states(_drift(storage, _monitored("c", "a")))[MONITOR_KEY] == "current"
 
 
+def test_a_set_over_cases_the_host_s_own_seed_stored_with_no_content_hash_reads_current_until_one_is_edited() -> None:
+    storage = _host_seeded_before_32()
+    corpus = SeedCorpus(
+        scope_id=TOYHOST_SCOPE,
+        templates=(_template(),),
+        template_cases=(_own("a"), _own("b", host_payload={"persona": "an old buyer b"})),
+        case_sets=(_monitor("b", "a"),),
+    )
+
+    assert _boot(storage, corpus).created_keys["case_set"] == ["persona_monitor v1"]
+
+    assert {case.content_hash for case in _cases_on(storage, _subject(storage))} == {None}
+    drift = _drift(storage, corpus)
+    assert set(_states(drift).values()) == {"current"}, drift.render()
+    (edited, _) = _cases_on(storage, _subject(storage))
+    storage.save_test_case(edited.model_copy(update={"host_payload": {"persona": "another buyer"}}))
+    assert _states(_drift(storage, corpus))[MONITOR_KEY] == "customized", "the set's cases are read as they are stored"
+
+
 def test_a_set_over_a_template_s_cases_already_stored_lists_the_stored_ones() -> None:
     storage, _ = memory_storage()
     _boot(storage, _own_corpus(_own("a"), _own("b"), _own("c")))
@@ -1365,6 +1384,19 @@ def test_a_case_set_over_a_retired_template_is_named_archived_not_failed_and_is_
     assert boot.archived["case_set"] == ["persona_monitor"]
     assert boot.failed["case_set"] == 0
     assert not storage.query_case_sets(TOYHOST_SCOPE, name="persona_monitor")
+
+
+def test_a_set_listing_a_template_case_an_operator_archived_is_withheld_on_every_boot() -> None:
+    storage, _ = memory_storage()
+    _boot(storage, _own_corpus(_own("a"), _own("b"), _own("c")))
+    retired = next(case for case in _cases_on(storage, _subject(storage)) if case.name == "b")
+    storage.save_test_case(retired.model_copy(update={"archived": True}))
+
+    for outcome in (_boot(storage, _monitored("a", "b")), _boot(storage, _monitored("a", "b"))):
+        assert outcome.archived == {"case_set": ["persona_monitor"]} and outcome.failed["case_set"] == 0
+        assert outcome.skipped["template_case"] == 3, "the archived case is stored, so its slot is taken"
+    assert not storage.query_case_sets(TOYHOST_SCOPE, name="persona_monitor")
+    assert _boot(storage, _monitored("a", "c")).created_keys["case_set"] == ["persona_monitor v1"]
 
 
 def test_a_case_set_over_a_template_name_the_store_holds_as_a_judge_is_named_conflicted_not_failed() -> None:
@@ -2082,6 +2114,19 @@ def test_a_template_the_reset_leaves_current_is_given_the_names_it_lacks_and_a_s
     assert store.documents == written, "a second reset writes nothing"
     assert (again.presentation_named, again.presentation_fill_failed) == ({}, {})
     assert "presentation" not in again.render()
+
+
+def test_a_name_the_reset_cannot_give_is_reported_with_its_reason_and_logged(caplog: pytest.LogCaptureFixture) -> None:
+    storage, _, stored = _seeded_bare_then_named_by_an_operator()
+    clashing = _template().model_copy(update={"stratum_names": {"plain": "Operator's lookalikes"}})
+    skip = 'stratum plain: name "Operator\'s lookalikes" already on stratum lookalike'
+
+    with caplog.at_level(logging.WARNING, logger="threetears.evals.run.definition_seed"):
+        reset = _reset(storage, _corpus(clashing), [TEMPLATE_KEY])
+
+    assert reset.presentation_skipped == {"eval_template": {stored.name: [skip]}} and reset.presentation_named == {}
+    assert f"{TEMPLATE_KEY}: PRESENTATION NAMES SKIPPED ({skip})" in reset.render().splitlines(), reset.render()
+    assert any("eval.reset_definitions" in r.getMessage() and skip in r.getMessage() for r in caplog.records)
 
 
 def test_a_template_the_reset_was_not_named_is_filled_when_it_reads_current_after() -> None:

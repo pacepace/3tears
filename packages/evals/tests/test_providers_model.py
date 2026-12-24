@@ -1410,6 +1410,29 @@ async def test_record_starts_a_stale_recording_afresh_and_adds_to_one_written_th
     assert (await replay.generate(system="", user="x")).content == "new"
 
 
+async def test_record_missing_sends_only_what_the_recording_lacks_and_no_mode_sends_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(RECORD_ENV, raising=False)
+    path = tmp_path / "triage.jsonl"
+    await model("vendor/m", Scripted(chat("held")), recording=path).text("x")
+    held = path.read_bytes()
+    server = Scripted(chat("new"))
+    # A key and a transport are there, and a miss with no mode set is still refused with nothing sent.
+    with pytest.raises(RecordingRefused, match=f"{RECORD_ENV}=missing"):
+        await model("vendor/m", server, recording=path).text("y")
+    assert server.sent == [] and path.read_bytes() == held
+
+    monkeypatch.setenv(RECORD_ENV, "missing")
+    filling = model("vendor/m", server, recording=path)
+    assert (await filling.text("x"), await filling.text("y")) == ("held", "new")
+    assert len(server.sent) == 1 and path.read_bytes().startswith(held)
+
+    monkeypatch.delenv(RECORD_ENV)
+    replayed = Model("vendor/m", recording=path)
+    assert (await replayed.text("x"), await replayed.text("y")) == ("held", "new")
+
+
 def test_importing_the_model_module_reads_no_clock() -> None:
     script = (
         "import time\n"

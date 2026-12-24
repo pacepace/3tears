@@ -27,18 +27,21 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from threetears.evals.analysis.bundle.assemble import CampaignReadStore, assemble_aspects, assemble_context_bundle
+from threetears.evals.analysis.aspects import aspect_view
 from threetears.evals.analysis.bundle.insights import superseding_insights
 from threetears.evals.analysis.campaign_bundle import (
     CampaignBundle,
     build_campaign_bundle,
 )
 from threetears.evals.analysis.campaign_readings import campaign_readings
+from threetears.evals.analysis.comparison_luck import luck_figured_once
 from threetears.evals.analysis.evidence_moved import evidence_moved
+from threetears.evals.analysis.planned_arms import awaited_arms_words
 from threetears.evals.analysis.caveats import call_read, disposition_read
 from threetears.evals.schema.reading_states import Maker
 from threetears.evals.analysis.campaigns import campaign_arms_spelled
 from threetears.evals.analysis.generation_tally import GenerationTally
-from threetears.evals.analysis.bundle.schema import BundleInspection
+from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, BundleInspection
 from threetears.evals.analysis.report import CampaignReport, Verdict
 from threetears.evals.analysis.report.keys.names import input_check_name
 from threetears.evals.analysis.report_input import DispositionRead
@@ -63,7 +66,7 @@ from threetears.evals.analysis.report.campaign.answer_blocks import NO_LONGER_RE
 from threetears.evals.analysis.report.doc_page.store import StoredReportPage, read_report_doc
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.kernel.campaign import CampaignDeclaration, EvalAnalysisAttempt, EvalCampaign
-from threetears.evals.kernel.campaign_writes import serialized_campaign_write
+from threetears.evals.kernel.campaign_writes import rewrite_campaign
 from threetears.evals.kernel.declaration import (
     ArmDisposition,
     CampaignArm,
@@ -849,6 +852,35 @@ def assemble_campaign_bundle(host: EvalHost, campaign_id: str, scope_id: str) ->
     return _assembled_campaign_bundle(campaign, storage=host.storage, profile=host.profile)
 
 
+def _inspected_aspect(
+    campaign: EvalCampaign,
+    aspect: str | None,
+    *,
+    storage: EvalStorage,
+    profile: HostProfile,
+    insights_as_of: str | None = None,
+) -> AnalysisContextBundle:
+    """One aspect's bundle as the campaign bundle holds it, its A/A checks included: an arm set up again is corrected as
+    one family over every aspect it ran on, so on a campaign of several the aspect is assembled with the others
+    (:func:`~threetears.evals.analysis.bundle.assemble.assemble_aspects`), never alone with its checks left out.
+
+    :param campaign: The campaign.
+    :param aspect: The aspect's label; None reads the campaign's only aspect.
+    :param storage: Where its runs, results and insights are read.
+    :param profile: The host's vocabulary.
+    :param insights_as_of: The insight ledger's cutoff, or None for now.
+    :return: The aspect's bundle.
+    :raises RefusedInput: ``aspect`` is None and the campaign has several aspects, or it names none of them.
+    """
+    if len(campaign.aspects) <= 1:
+        return assemble_context_bundle(
+            campaign, aspect=aspect, storage=storage, profile=profile, insights_as_of=insights_as_of
+        )
+    label = aspect_view(campaign, aspect).aspect
+    bundles = assemble_aspects(campaign, storage=storage, profile=profile, insights_as_of=insights_as_of)
+    return next(bundle for bundle in bundles if bundle.aspect == label)
+
+
 def inspect_campaign_bundle(
     host: EvalHost,
     campaign_id: str,
@@ -883,7 +915,7 @@ def inspect_campaign_bundle(
     # unresolved_run_ids and archived_run_ids, which of the two causes emptied
     # it, and that is the diagnosis an operator whose generation just refused
     # came here to read.
-    bundle = assemble_context_bundle(campaign, aspect=aspect, storage=host.storage, profile=host.profile)
+    bundle = _inspected_aspect(campaign, aspect, storage=host.storage, profile=host.profile)
     return BundleInspection.over(bundle)
 
 
@@ -940,9 +972,9 @@ def inspect_analysis_bundle(
     # the cutoff is the instant stamped before assembly, never `generated_at`, which is
     # stamped after the call returns.
     held = _analysed_aspect(analysis, aspect)
-    bundle = assemble_context_bundle(
+    bundle = _inspected_aspect(
         campaign,
-        aspect=held.label,
+        held.label,
         storage=storage,
         profile=host.profile,
         insights_as_of=analysis.generation.bundle_assembled_at,
@@ -1090,8 +1122,10 @@ def _declared(declared: CampaignDeclaration) -> dict[str, Any]:  # Any: the camp
         "declared_at": declared.declared_at,
         "declared_by": declared.declared_by or "",
         "arms": list(declared.arms),
+        "planned_arms": list(declared.planned_arms),
         "aspects": list(declared.aspects),
         "floors": list(declared.floors),
+        "volume_per_month": declared.volume_per_month,
     }
 
 
@@ -1100,6 +1134,7 @@ def _with_declaration(campaign: EvalCampaign, declared: CampaignDeclaration) -> 
     return campaign.model_copy(update=_declared(declared))
 
 
+@luck_figured_once()
 def campaign_report(
     host: EvalHost,
     campaign_id: str,
@@ -1189,6 +1224,7 @@ def campaign_report(
     )
 
 
+@luck_figured_once()
 def report_doc_report(
     host: EvalHost, campaign_id: str, scope_id: str, report_doc_id: str, *, trials: TrialDetail = "table"
 ) -> CampaignReport:
@@ -1257,7 +1293,9 @@ def _doc_page(
     Served as the campaign's report (``observation_refs`` given: the runs its analysis read), the page opens with
     code's line saying so where the campaign's evidence has moved since
     (:func:`~threetears.evals.analysis.evidence_moved.evidence_moved`, the check its listing line reads too). A
-    version read by its id is read as it was written, and says nothing of the campaign since. Blocking."""
+    version read by its id is read as it was written, and says nothing of the campaign since. Either way it names the
+    arms declared ahead that the evidence it was written over held no run of
+    (:func:`~threetears.evals.analysis.planned_arms.awaited_arms_words`). Blocking."""
     try:
         return _doc_laid_out(
             campaign,
@@ -1307,13 +1345,14 @@ def _doc_laid_out(
     )
     # Read against the campaign as it stands, never as the bundle declared it.
     said = evidence_moved(moved[0], moved[1], campaign, bundle).line if moved is not None else ""
+    notices = {"moved": said, "awaited": awaited_arms_words(declared, bundle.readings.arm_labels()) or ""}
     return CampaignReport.model_validate(
         {
             **dict(page),
             "basis": "analysis",
             "analysis_id": analysis_id,
             "blocks": [],
-            "doc_page": read.page if not said else read.page.model_copy(update={"moved": said}),
+            "doc_page": read.page.model_copy(update={key: line for key, line in notices.items() if line}),
             "report_doc": read.summary(),
             "doc_trials": trials == "all",
         }
@@ -1484,7 +1523,8 @@ def record_campaign_call(
         another campaign's, archived, not the campaign's report, or frozen over a bundle of a shape this build no
         longer reads (generate it again); a broken floor or missed bar of the arm is not overridden, or an override names one the
         arm did not break or miss; or a floor or bar is named twice.
-    :raises ConflictError: The campaign changed while its readings were read.
+    :raises ConflictError: The campaign changed while its readings were read, or other writers kept changing it while
+        this was recorded; nothing was written.
     """
     _refuse_a_misnamed_maker(made_by, model, on_behalf_of, what="call")
     campaign = _load_campaign(host.storage, campaign_id, scope_id)
@@ -1638,7 +1678,8 @@ def record_arm_disposition(
     :raises ValidationFailedError: The arm is none of the campaign's; the reason is blank; a model is named on what no
         model decided, or a model's decision names none; the analysis is another campaign's, archived, not the
         campaign's report, or frozen over a bundle of a shape this build no longer reads.
-    :raises ConflictError: The campaign changed while its readings were read.
+    :raises ConflictError: The campaign changed while its readings were read, or other writers kept changing it while
+        this was recorded; nothing was written.
     """
     _refuse_a_misnamed_maker(made_by, model, on_behalf_of, what="disposition")
     campaign = _load_campaign(host.storage, campaign_id, scope_id)
@@ -1690,48 +1731,54 @@ def _reported_analysis(storage: AnalysisStore, campaign_id: str, scope_id: str, 
     return named
 
 
-@serialized_campaign_write
 def _save_call(storage: EvalStorage, read: EvalCampaign, call: CampaignCall) -> EvalCampaign:
     """Write ``call`` onto the campaign ``read`` was, refusing when it has changed since: the call was read against
     its readings then.
 
-    :raises ConflictError: The stored campaign's declaration or membership is no longer ``read``'s.
+    :return: The campaign as this wrote it.
+    :raises ConflictError: The stored campaign's declaration or membership is no longer ``read``'s, or other writers
+        kept changing it (:func:`~threetears.evals.kernel.campaign_writes.rewrite_campaign`).
     :raises NotFoundError: The campaign was deleted meanwhile.
     """
-    current = _unchanged_since(storage, read, what="call")
-    storage.save_campaign(current.model_copy(update={"call": call}))
+
+    def _called(current: EvalCampaign) -> EvalCampaign:
+        _refuse_changed_since(current, read, what="call")
+        return current.model_copy(update={"call": call})
+
+    recorded = rewrite_campaign(storage, read.id, read.scope_id, _called).after
     log.info("eval.record_campaign_call campaign=%s scope=%s arm=%s", read.id, read.scope_id, call.variant_key)
-    return _load_campaign(storage, read.id, read.scope_id)
+    return recorded
 
 
-def _unchanged_since(storage: EvalStorage, read: EvalCampaign, *, what: str) -> EvalCampaign:
-    """The campaign as stored now, refused where its declaration or membership is no longer ``read``'s: a decision
-    (``what``) read against ``read``'s readings would be recorded on another campaign.
+def _refuse_changed_since(current: EvalCampaign, read: EvalCampaign, *, what: str) -> None:
+    """Refuse the campaign as stored now (``current``) where its declaration or membership is no longer ``read``'s: a
+    decision (``what``) read against ``read``'s readings would be recorded on another campaign.
 
     :raises ConflictError: The question, arms, aspects or floors changed since ``read``.
-    :raises NotFoundError: The campaign was deleted meanwhile.
     """
-    current = _load_campaign(storage, read.id, read.scope_id)
     unchanged = ("question", "arms", "aspects", "floors")
     if any(getattr(current, field) != getattr(read, field) for field in unchanged):
         raise ConflictError(
             f"campaign {read.id} changed while its readings were read, so the {what} was read against another campaign",
             remedy=f"record the {what} again; it is read against the campaign as it stands",
         )
-    return current
 
 
-@serialized_campaign_write
 def _save_disposition(storage: EvalStorage, read: EvalCampaign, disposition: ArmDisposition) -> None:
     """Write ``disposition`` onto the campaign ``read`` was, replacing its arm's earlier one and keeping every other
     arm's, refusing when the campaign has changed since: the disposition was read against its readings then.
 
-    :raises ConflictError: The stored campaign's declaration or membership is no longer ``read``'s.
+    :raises ConflictError: The stored campaign's declaration or membership is no longer ``read``'s, or other writers
+        kept changing it (:func:`~threetears.evals.kernel.campaign_writes.rewrite_campaign`).
     :raises NotFoundError: The campaign was deleted meanwhile.
     """
-    current = _unchanged_since(storage, read, what="disposition")
-    kept = [held for held in current.dispositions if held.variant_key != disposition.variant_key]
-    storage.save_campaign(current.model_copy(update={"dispositions": [*kept, disposition]}))
+
+    def _disposed(current: EvalCampaign) -> EvalCampaign:
+        _refuse_changed_since(current, read, what="disposition")
+        kept = [held for held in current.dispositions if held.variant_key != disposition.variant_key]
+        return current.model_copy(update={"dispositions": [*kept, disposition]})
+
+    rewrite_campaign(storage, read.id, read.scope_id, _disposed)
     log.info(
         "eval.record_arm_disposition campaign=%s scope=%s arm=%s disposition=%s",
         read.id,

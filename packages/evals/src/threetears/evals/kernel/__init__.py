@@ -42,6 +42,7 @@ if TYPE_CHECKING:
         strict_response_format,
     )
     from threetears.evals.kernel.campaign import (
+        PlannedArm,
         AspectAnalysis,
         CampaignDeclaration,
         AttemptOutcome,
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
         SweepOutcome,
         GenerationProvenance,
         CampaignWindow,
+        CodeSince,
         CoverageLens,
         EvidenceRow,
         EvidenceTier,
@@ -384,13 +386,14 @@ if TYPE_CHECKING:
     from threetears.evals.kernel.world_session import WorldSession, WorldSessionError
     from threetears.evals.kernel.eval_file import beside_eval_file
     from threetears.evals.kernel.runner_spend import note_spend
-    from threetears.evals.kernel.record_switch import RECORD_ENV, rerecording
+    from threetears.evals.kernel.record_switch import RECORD_ENV, recording_missing, rerecording
     from threetears.evals.kernel.capped_completion import prompt_token_bound
     from threetears.evals.kernel.capped_completion import turn_prompt_token_bound
 
 __all__ = [
     "EarlierControl",
     "RECORD_ENV",
+    "recording_missing",
     "rerecording",
     "EvalGenerationSlot",
     "ANALYSIS_JOB",
@@ -471,6 +474,7 @@ __all__ = [
     "CallUsage",
     "CampaignDeclaration",
     "CampaignWindow",
+    "CodeSince",
     "DIFFERENTIAL_EXCLUSION_SHARE",
     "ExclusionCause",
     "CandidateKind",
@@ -590,6 +594,7 @@ __all__ = [
     "OutOfRunBudget",
     "PassHatPoint",
     "CompositeBasis",
+    "PlannedArm",
     "PlannedCall",
     "DEFAULT_TEMPERATURE_REPEATS",
     "MIN_TEMPERATURE_REPEATS",
@@ -728,6 +733,7 @@ _LAZY_EXPORTS: Mapping[str, str] = MappingProxyType(
     {
         "EarlierControl": "threetears.evals.kernel.surface",
         "RECORD_ENV": "threetears.evals.kernel.record_switch",
+        "recording_missing": "threetears.evals.kernel.record_switch",
         "rerecording": "threetears.evals.kernel.record_switch",
         "EvalGenerationSlot": "threetears.evals.kernel.campaign",
         "ANALYSIS_JOB": "threetears.evals.kernel.job_leases",
@@ -802,6 +808,7 @@ _LAZY_EXPORTS: Mapping[str, str] = MappingProxyType(
         "CallUsage": "threetears.evals.kernel.usage_capture",
         "CampaignDeclaration": "threetears.evals.kernel.campaign",
         "CampaignWindow": "threetears.evals.kernel.campaign",
+        "CodeSince": "threetears.evals.kernel.campaign",
         "DIFFERENTIAL_EXCLUSION_SHARE": "threetears.evals.kernel.result_condition",
         "ExclusionCause": "threetears.evals.kernel.result_condition",
         "CandidateKind": "threetears.evals.kernel.candidate_kind",
@@ -921,6 +928,7 @@ _LAZY_EXPORTS: Mapping[str, str] = MappingProxyType(
         "OutOfRunBudget": "threetears.evals.kernel.out_of_run",
         "PassHatPoint": "threetears.evals.kernel.scoring",
         "CompositeBasis": "threetears.evals.kernel.scoring",
+        "PlannedArm": "threetears.evals.kernel.campaign",
         "PlannedCall": "threetears.evals.kernel.out_of_run",
         "DEFAULT_TEMPERATURE_REPEATS": "threetears.evals.kernel.judge_temperature",
         "MIN_TEMPERATURE_REPEATS": "threetears.evals.kernel.judge_temperature",

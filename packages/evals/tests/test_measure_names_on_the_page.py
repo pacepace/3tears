@@ -24,7 +24,6 @@ import pytest
 
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.serialize import ReportFormat
-from threetears.evals.kernel.numbers import MoneyForm
 from threetears.evals.analysis import build_code_only_report, campaign_report, campaign_report_html, report_html
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
@@ -180,11 +179,11 @@ def test_every_table_names_each_check_by_its_name(page: str) -> None:
 @pytest.mark.parametrize(
     ("page", "lead"),
     [
-        # An engine campaign asking a question opens its lead on why it gives no advice, then names the check.
+        # An engine campaign asking a question opens its lead on what to read, then names the check.
         (
             "campaign",
-            "No advice: this comparison's test is read once at a fixed count, which keeps no running evidence to "
-            f"advise on, so read what is proven. {LONG_NAME}: v2 worse than production.",
+            "Decide by what is proven: this comparison is tested at a set number of cases. "
+            f"{LONG_NAME}: v2 worse than production.",
         ),
         ("aspect", f"{LONG_NAME}: v2 worse than production; Pass rate: v2 worse than production."),
     ],
@@ -379,7 +378,7 @@ def test_no_glossary_term_is_linked_inside_a_measure_s_name_wherever_a_line_prin
             {
                 "aspect": TableCell(value="Research quality"),
                 "budget": PageForms.off_page().unit_cell(0.0, "", (0.0, 0.0)),
-                "spend": PageForms.off_page().money_cell(MoneyForm(decimals=1), 2.7, (2.5, 3.0)),
+                "spend": PageForms.off_page().money_cell(2.7, (2.5, 3.0)),
             }
         ],
         order="aspect by aspect",
@@ -459,9 +458,11 @@ def test_a_written_page_and_its_record_name_a_check_in_one_form() -> None:
     # record laid out after them names it so too, through the one call over the one set of checks.
     read = subject("toyhost_doc")
     body = report_read(read.host, read.campaign_id, read.scope_id, format="markdown", static=False, trials="all").body
-    # One spelling per figure on the page: the options table and Every arm by measure read the pass rate alike (N-4).
-    assert body.count("44% (16 of 36)") >= 2 and "44.4%" not in body, "one figure, one spelling"
-    assert "| Field accuracy check | 0% | 44% |" in body, "the document's table names the check by what it tests"
+    # One spelling per figure on the page (N-4).
+    assert "44% (16 of 36)" in body and "44.4%" not in body, "one figure, one spelling"
+    assert "| Field accuracy check\N{NO-BREAK SPACE}↑ | 0% | 44% |" in body, (
+        "the document's table names the check by what it tests"
+    )
     assert "| failed | Field accuracy check |" in body, "the record's trials name it so too"
     assert "- `Field accuracy check`: `field_accuracy >= 0.92`" in body, "a trial's record prints its expression"
     assert "| `field_accuracy >= 0.92` |" not in body, "no table names it by its expression"
@@ -519,7 +520,7 @@ def test_a_stored_two_arm_document_s_turned_table_heads_each_row_and_links_its_c
     # (scope="row"), so the check's links its Checks entry as a column header naming it does (0.94.0 linked none: the
     # label was a <td>, and the Checks list had no link to it on the stored page).
     body, page = _written("html")
-    assert page.doc_page is not None and len(page.doc_page.options.rows) == 2, "the control: two arms"
+    assert page.doc_page is not None and len(page.doc_page.arms_key.table.rows) == 2, "the control: two arms"
     table = _laid_out_table(body, "arms_by_measure")
     assert '<th scope="col">Measure</th>' in table, "the control: the table is turned, a figure per row"
     rows = re.findall(r"<tr>(.*?)</tr>", table.split("<tbody>", 1)[1])
@@ -527,7 +528,7 @@ def test_a_stored_two_arm_document_s_turned_table_heads_each_row_and_links_its_c
     # A header link after the term's first is plain (``class="seen"``), its link kept.
     assert re.search(
         r'<th scope="row"[^>]*><a (?:class="seen" )?href="#g-check-field-accuracy-check" title="[^"]*">'
-        r"Field accuracy check</a></th>",
+        r"Field accuracy check\s↑</a></th>",
         table,
     ), table
 
@@ -600,7 +601,12 @@ def test_every_measure_a_written_page_s_full_results_name_starts_with_a_capital(
         ]
     ]
     named += [
-        row["measure"].text for table in page.doc_page.full_results for row in laid_out(table).rows if "measure" in row
+        row["measure"].text
+        for table in page.doc_page.full_results
+        for part in laid_out(table).parts
+        if part.table is not None
+        for row in part.table.rows
+        if "measure" in row
     ]
     # A judged score is named with its scale, so its two decimals read on a scale a reader knows.
     assert "extraction layout fidelity (1–5)" in [name.casefold() for name in named], (

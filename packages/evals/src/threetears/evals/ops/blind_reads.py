@@ -32,8 +32,8 @@ catalogue: none is exported from :mod:`threetears.evals.ops`.
 
 from __future__ import annotations
 
-import hashlib
-from collections.abc import Callable, Mapping, Sequence
+import asyncio
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Final, Literal, NamedTuple
 
@@ -43,6 +43,7 @@ from threetears.evals.analysis.blind_read import (
     BLIND_READ_SEED,
     UNITS_OF_ONE_ARM,
     agreed_pairs,
+    blind_ratings,
     blind_sheet,
     blind_sitting,
     check_answer,
@@ -54,7 +55,7 @@ from threetears.evals.analysis.blind_read import (
     shares_family,
     sitting_order,
 )
-from threetears.evals.analysis.report.blind_rates import StatedRate, blind_rates
+from threetears.evals.analysis.report.blind_rates import SAME_CASE, StatedRate, blind_rates
 from threetears.evals.analysis.service import assemble_campaign_bundle
 from threetears.evals.kernel.declaration import CampaignArm, resolve_control_arm
 from threetears.evals.kernel.errors import (
@@ -67,11 +68,19 @@ from threetears.evals.kernel.errors import (
 from threetears.evals.kernel.host.eval_host import EvalHost, PersonOperation
 from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.job_context import running_job
-from threetears.evals.kernel.offload import run_blocking
+from threetears.evals.kernel.list_pages import (
+    LIST_PAGE_SIZE,
+    NEXT_DESCRIPTION,
+    check_page_limit,
+    decode_list_cursor,
+    encode_list_cursor,
+)
+from threetears.evals.kernel.offload import run_blocking, wait_through_cancellation
 from threetears.evals.kernel.out_of_run import OutOfRunBudget
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.ops.host import OpsHost
-from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted, job_poll, start_job
+from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted
+from threetears.evals.ops.read_door import ReadDoor, named_runs, read_seed
 from threetears.evals.ops.runs import aspect_labels, attested_person, campaign_read_runs
 from threetears.evals.run.blind_review import REVIEWER_PURPOSE, answer_score, answer_sheet, plan_review
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
@@ -102,6 +111,7 @@ from threetears.evals.schema.models import (
     RubricDim,
     RubricScale,
     UnitRating,
+    rating_holder,
 )
 from threetears.evals.schema.reading_states import Maker, SampleKind, StateOf
 
@@ -123,12 +133,6 @@ REVIEW_ACTION: Final = "blind_read_review"
 
 #: What a read's answer is written as: a rating of a whole output, or of the one unit an item showed.
 type _Rating = CalibrationRating | UnitRating
-
-#: A change to a read, applied to it as stored.
-_Apply = Callable[[BlindRead], BlindRead]
-
-#: How often a write that lost its race to another answer is read again and applied again before it is refused.
-_WRITE_ATTEMPTS: Final = 3
 
 #: What a caller relaying a person's answer does when the host vouches for no person at all.
 _UNCHECKED_REMEDY: Final = (
@@ -198,17 +202,19 @@ class BlindReadCheck(EvalBaseModel):
         "on pass/fail, the full cross-table on 1-5."
     )
     catch: BlindReadRate | None = Field(
-        description="Pass/fail: of the answers the reader failed, how many the judge failed too. None where the reader "
-        "failed none, or on 1-5."
+        description="Pass/fail: of the answers the reader failed, how many the judge failed too. Its interval counts "
+        "each answer as independent, which several answers on one case are not. None where the reader failed none, or "
+        "on 1-5."
     )
     false_fail: BlindReadRate | None = Field(
-        description="Pass/fail: of the answers the reader passed, how many the judge failed (the miss the other way). "
-        "None where the reader passed none, or on 1-5."
+        description="Pass/fail: of the answers the reader passed, how many the judge failed (the miss the other way), "
+        "its interval as `catch`'s. None where the reader passed none, or on 1-5."
     )
     shares_family: bool = Field(description="A model's check only: the model and the judge name one provider.")
     said: list[str] = Field(
         default_factory=list,
-        description="Plain statements: a side that gave a single verdict, and a rate that does not exist, with why.",
+        description="Plain statements: a side that gave a single verdict, a rate that does not exist, with why, and that "
+        "the intervals count answers on one case as independent, where there are any.",
     )
 
 
@@ -264,7 +270,8 @@ class BlindReadPreference(EvalBaseModel):
 class BlindReadLine(EvalBaseModel):
     """A blind read as its door reads it: what was drawn, who has answered how far, and once closed what it found.
 
-    It never names a result, and while the read is open it carries no check, preference or rating.
+    While the read is open it names no result and carries no check, preference or rating. A closed read takes no answer,
+    so its line may name one: the result of each rating not stored, where a person finds it.
     """
 
     read_id: str
@@ -298,35 +305,27 @@ class BlindReadLine(EvalBaseModel):
     ratings_not_written: list[str] = Field(
         default_factory=list, description="On the close's own line: each rating it did not write, with why."
     )
+    ratings_stored: int | None = Field(
+        default=None,
+        ge=0,
+        description="On a closed read's own line (blind_read_get): how many of its answers' ratings the store holds, "
+        "counted as it is read. None on an open read, and in a listing or a close's answer, which count none.",
+    )
+    ratings_missing: list[str] = Field(
+        default_factory=list,
+        description="Beside ratings_stored: each rating the store does not hold, by its rater, criterion and result. "
+        "Closing the read again (blind_read_close) writes those that can be written.",
+    )
 
 
 class BlindReadListing(EvalBaseModel):
-    """The blind reads in a scope, oldest first."""
+    """One page of a scope's blind reads, oldest first."""
 
     reads: list[BlindReadLine]
+    next: str | None = Field(description=NEXT_DESCRIPTION)
 
 
 # --- reading the store -----------------------------------------------------------------------------------------
-
-
-def _loaded(host: EvalHost, read_id: str, scope_id: str) -> tuple[BlindRead, str]:
-    """The read and its etag.
-
-    :raises NotFoundError: No blind read with that id in the scope.
-    """
-    read, etag = host.storage.load_blind_read_with_etag(read_id, scope_id)
-    if read is None or etag is None:
-        raise NotFoundError("blind read", read_id, remedy=FIND_BLIND_READ)
-    return read, etag
-
-
-def _refuse_closed(read: BlindRead, what: str) -> None:
-    """:raises ConflictError: The read is closed."""
-    if read.closed_at is not None:
-        raise ConflictError(
-            f"blind read {read.id} was closed at {read.closed_at}, so it takes no {what}",
-            remedy="draw another read over the same outputs (blind_read_create)",
-        )
 
 
 def _same_population(read: BlindRead, other: BlindRead) -> bool:
@@ -335,13 +334,18 @@ def _same_population(read: BlindRead, other: BlindRead) -> bool:
     ) == sorted(arm.key for arm in read.arms)
 
 
-def _earlier(reads: Sequence[BlindRead], read: BlindRead) -> int:
-    """How many of ``reads`` were drawn over ``read``'s population and arms before it."""
-    return sum(
-        1
-        for other in reads
-        if other.id != read.id and _same_population(read, other) and other.created_at <= read.created_at
-    )
+#: How a blind read is stored, claimed and refused, by the steps it shares with a claim read's door.
+_DOOR: Final = ReadDoor[BlindRead](
+    noun="blind read",
+    find=FIND_BLIND_READ,
+    redraw="draw another read over the same outputs (blind_read_create)",
+    load=lambda storage, read_id, scope_id: storage.load_blind_read_with_etag(read_id, scope_id),
+    save=lambda storage, read, etag: storage.save_blind_read(read, if_match=etag),
+    same_population=_same_population,
+    work="review",
+    job_field="review_job_id",
+    get="blind_read_get",
+)
 
 
 def _line(read: BlindRead, earlier: int, **close: object) -> BlindReadLine:
@@ -431,6 +435,8 @@ def _rates(
 def _check(entry: BlindAgreement) -> BlindReadCheck:
     """A stored agreement as the door serves it: its counts, and the rates read off them on load."""
     catch, false_fail, said = _rates(entry.table, "the reader", "the judge")
+    if entry.pairs > entry.cases and (catch or false_fail) is not None:
+        said = [*said, SAME_CASE]
     return BlindReadCheck(
         dim=entry.dim,
         scale=entry.scale,
@@ -468,7 +474,11 @@ def _reviewer_check(check: BlindReviewerCheck) -> BlindReadReviewerCheck:
 
 
 def _line_of(host: EvalHost, read: BlindRead, **close: object) -> BlindReadLine:
-    return _line(read, _earlier(host.storage.query_blind_reads(read.scope_id), read), **close)
+    """The read's line. Only a read stored before reads kept how many came before it loads the scope's others."""
+    earlier = read.earlier_reads
+    if earlier is None:
+        earlier = _DOOR.earlier(host.storage.query_blind_reads(read.scope_id), read)
+    return _line(read, earlier, **close)
 
 
 # --- the draw --------------------------------------------------------------------------------------------------
@@ -493,17 +503,6 @@ def _named_arm(arms: Sequence[CampaignArm], named: str, campaign_id: str) -> Cam
             remedy=f"name one of its arms by label or variant key: {[each.label for each in arms]}",
         )
     return arm
-
-
-def _runs(host: EvalHost, run_ids: Sequence[str], scope_id: str) -> list[EvalRun]:
-    """:raises NotFoundError: A run named is not stored."""
-    runs: list[EvalRun] = []
-    for run_id in dict.fromkeys(run_ids):
-        run = host.storage.load_eval_run(run_id, scope_id)
-        if run is None:
-            raise NotFoundError("run", run_id, remedy="runs_list names this scope's runs")
-        runs.append(run)
-    return runs
 
 
 class _Drawn(NamedTuple):
@@ -555,7 +554,7 @@ def _campaign_arms(
     results: list[EvalResult] = []
     runs_of: dict[str, list[str]] = {arm.variant_key: [] for arm, _ in chosen}
     label, run_ids = campaign_read_runs(campaign, aspect)
-    for run in _runs(host, run_ids, scope_id):
+    for run in named_runs(host, run_ids, scope_id):
         held = host.storage.query_eval_results_by_run(run.id, scope_id)
         holders = {arm.variant_key for arm, _ in chosen if any(r.variant_key in _arm_keys(arm) for r in held)}
         if len(holders) > 1:
@@ -592,7 +591,7 @@ def _run_arm(host: EvalHost, run_ids: Sequence[str], scope_id: str) -> tuple[lis
     :raises ValidationFailedError: Their results carry more than one variant key, or none.
     """
     results: list[EvalResult] = []
-    for run in _runs(host, run_ids, scope_id):
+    for run in named_runs(host, run_ids, scope_id):
         results.extend(host.storage.query_eval_results_by_run(run.id, scope_id))
     keys = sorted({result.variant_key for result in results})
     if len(keys) != 1:
@@ -669,7 +668,7 @@ def _criteria(
 def _seed(digest: str, arms: Sequence[BlindArm], earlier: int) -> int:
     """The seed of the next read over a population: its digest, its arms and how many were drawn over it before."""
     keys = "|".join(sorted(f"{arm.role}:{arm.key}" for arm in arms))
-    return int(hashlib.sha256(f"blind-read-seed|{digest}|{keys}|{earlier}".encode()).hexdigest()[:15], 16)
+    return read_seed("blind-read-seed", digest, keys, earlier=earlier)
 
 
 def blind_read_create(
@@ -742,7 +741,7 @@ def blind_read_create(
     asked = _asked(host, scope_id, [drawn], criteria, reviewer)
     on = f", aspect {drawn.aspect}" if drawn.aspect is not None else ""
     label = name or (f"blind read of campaign {campaign_id}{on}" if campaign_id else "blind read")
-    read, earlier = _draw_over(
+    read = _draw_over(
         host,
         scope_id,
         _mine(drawn),
@@ -756,7 +755,7 @@ def blind_read_create(
     )
     host.storage.save_blind_read(read, create_only=True)
     log.info("eval.blind_read_create read=%s scope=%s by=%s cases=%d", read.id, scope_id, created_by, len(read.items))
-    return _line(read, earlier)
+    return _line_of(host, read)
 
 
 def _mine(drawn: _Drawn) -> list[EvalResult]:
@@ -787,7 +786,7 @@ def _asked(
         model, whose answers would repeat the judge and check nothing.
     """
     results = list({result.id: result for drawn in draws for result in _mine(drawn)}.values())
-    runs = _runs(host, [run_id for drawn in draws for arm in drawn.arms for run_id in arm.run_ids], scope_id)
+    runs = named_runs(host, [run_id for drawn in draws for arm in drawn.arms for run_id in arm.run_ids], scope_id)
     asked, of_units = _criteria(host, runs, results, scope_id, criteria, draws[0].one_template)
     if of_units and any(len(drawn.arms) > 1 for drawn in draws):
         raise ValidationFailedError(
@@ -835,10 +834,10 @@ def _draw_over(
     campaign_id: str | None,
     planned_items: int | None,
     reviewer: str | None,
-) -> tuple[BlindRead, int]:
+) -> BlindRead:
     """Draw a read over ``results`` under the seed its population, arms and earlier draws give; not stored.
 
-    :return: The read, and how many reads were drawn over the same population before.
+    :return: The read, which keeps how many reads were drawn over the same population before.
     :raises ValidationFailedError: No case has a judged answer with stored evidence from every arm.
     """
 
@@ -865,11 +864,9 @@ def _draw_over(
             remedy="judge the runs on the criteria asked, or ask fewer criteria",
         )
     stored = host.storage.query_blind_reads(scope_id)
-    earlier = sum(1 for other in stored if _same_population(probe, other))
+    earlier = _DOOR.drawn_over(stored, probe)
     read = draw(_seed(probe.draw.population_digest, arms, earlier))
-    if reviewer is not None:
-        read = read.model_copy(update={"reviewer": reviewer})
-    return read, earlier
+    return read.model_copy(update={"earlier_reads": earlier, "reviewer": reviewer})
 
 
 # --- the sheet and a person's answer ---------------------------------------------------------------------------
@@ -886,7 +883,7 @@ def blind_read_sheet(host: EvalHost, read_id: str, scope_id: str, *, rater: str 
     :return: The sheet.
     :raises NotFoundError: No such read.
     """
-    read, _ = _loaded(host, read_id, scope_id)
+    read, _ = _DOOR.loaded(host, read_id, scope_id)
     return blind_sheet(read, rater=rater, label_keys=False)
 
 
@@ -1010,7 +1007,7 @@ def _record_answer(
     """
 
     def apply(read: BlindRead) -> BlindRead:
-        _refuse_closed(read, "answer")
+        _DOOR.refuse_closed(read, "answer")
         try:
             answer = BlindAnswer(
                 item=item,
@@ -1034,7 +1031,7 @@ def _record_answer(
         ]
         return read.model_copy(update={"answers": [*kept, answer]})
 
-    return _rewrite(host, read_id, scope_id, apply)
+    return _DOOR.rewrite(host, read_id, scope_id, apply)
 
 
 # --- a sitting: one sheet over several reads -------------------------------------------------------------------
@@ -1057,7 +1054,7 @@ def _sat(host: EvalHost, read_ids: Sequence[str], scope_id: str) -> list[BlindRe
     :raises NotFoundError: A read named is not stored.
     :raises ValidationFailedError: The reads cannot be sat together (:func:`sitting_order`).
     """
-    reads = [_loaded(host, read_id, scope_id)[0] for read_id in read_ids]
+    reads = [_DOOR.loaded(host, read_id, scope_id)[0] for read_id in read_ids]
     try:
         sitting_order(reads)
     except ValueError as refused:
@@ -1151,7 +1148,7 @@ def blind_read_sitting_create(
     reads = []
     for drawn, share in zip(draws, shares, strict=True):
         cases = set(share)
-        read, earlier = _draw_over(
+        read = _draw_over(
             host,
             scope_id,
             [result for result in _mine(drawn) if result.test_case_id in cases],
@@ -1163,19 +1160,17 @@ def blind_read_sitting_create(
             planned_items=planned_items,
             reviewer=reviewer,
         )
-        reads.append((read, earlier))
-    for read, _ in reads:
+        reads.append(read)
+    for read in reads:
         host.storage.save_blind_read(read, create_only=True)
     log.info(
         "eval.blind_read_sitting_create reads=%s scope=%s by=%s cases=%d",
-        ",".join(read.id for read, _ in reads),
+        ",".join(read.id for read in reads),
         scope_id,
         created_by,
-        sum(len(read.items) for read, _ in reads),
+        sum(len(read.items) for read in reads),
     )
-    return BlindSittingDrawn(
-        read_ids=sorted(read.id for read, _ in reads), reads=[_line(read, earlier) for read, earlier in reads]
-    )
+    return BlindSittingDrawn(read_ids=sorted(read.id for read in reads), reads=[_line_of(host, read) for read in reads])
 
 
 def blind_read_sitting(
@@ -1295,29 +1290,17 @@ def _verdicts(read: BlindRead, labels: Mapping[str, str], reason: str) -> list[B
     return verdicts
 
 
-def _rewrite(host: EvalHost, read_id: str, scope_id: str, apply: _Apply) -> BlindRead:
-    """Read the read, apply ``apply`` and write it back conditionally, again on a lost race, a few times.
-
-    :raises ConflictError: Every attempt lost its race.
-    """
-    for attempt in range(_WRITE_ATTEMPTS):
-        read, etag = _loaded(host, read_id, scope_id)
-        changed = apply(read)
-        try:
-            host.storage.save_blind_read(changed, if_match=etag)
-        except ConflictError:
-            if attempt + 1 == _WRITE_ATTEMPTS:
-                raise
-            continue
-        return changed
-    raise AssertionError("unreachable: the last attempt returns or raises")
-
-
 # --- a model's reading -----------------------------------------------------------------------------------------
 
 
 def keep_review(
-    host: EvalHost, read_id: str, scope_id: str, answers: Sequence[BlindAnswer], review: BlindReview
+    host: EvalHost,
+    read_id: str,
+    scope_id: str,
+    answers: Sequence[BlindAnswer],
+    review: BlindReview,
+    *,
+    at: int | None = None,
 ) -> BlindRead:
     """Keep a model's answers on the read: only inside the read's own review job, and only the declared reviewer's.
 
@@ -1325,11 +1308,17 @@ def keep_review(
     must be the one the read recorded when the review was started; anything else is refused and nothing is written,
     so no caller can put a model's answer on a read by any other door.
 
+    The job keeps each answer as its call returns, and its reading so far with it: the first keep adds the reading, and
+    each later one writes it again in its place (``at``). An answer replaces the model's earlier one to its item, so a
+    keep made twice leaves what one leaves.
+
     :param host: The host whose store holds the read.
     :param read_id: The read.
     :param scope_id: Its scope.
     :param answers: The model's answers, each named by the reviewer.
     :param review: The reading: its calls, cost and what went unanswered.
+    :param at: Where in the read's ``reviews`` this reading stands since its first keep; None for a first keep, which
+        adds it last.
     :return: The read as stored.
     :raises EvalServiceError: Status 403: not inside the read's review job, or an answer is not the declared
         reviewer's; nothing is written.
@@ -1362,7 +1351,7 @@ def keep_review(
                 details={"read_id": read_id},
                 remedy="have the read's declared reviewer read it (blind_read_review)",
             )
-        _refuse_closed(read, "model's answers")
+        _DOOR.refuse_closed(read, "model's answers")
         for answer in answers:
             check_answer(read, answer)
         given = {answer.item for answer in answers}
@@ -1371,9 +1360,10 @@ def keep_review(
             for each in read.answers
             if not (each.item in given and each.rater == read.reviewer and each.made_by == "model")
         ]
-        return read.model_copy(update={"answers": [*kept, *answers], "reviews": [*read.reviews, review]})
+        reviews = [*read.reviews, review] if at is None else [*read.reviews[:at], review, *read.reviews[at + 1 :]]
+        return read.model_copy(update={"answers": [*kept, *answers], "reviews": reviews})
 
-    return _rewrite(host, read_id, scope_id, apply)
+    return _DOOR.rewrite(host, read_id, scope_id, apply)
 
 
 async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsStarted:
@@ -1381,9 +1371,10 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
 
     Each unanswered item is one call (:func:`~threetears.evals.run.blind_review.plan_review`), admitted together
     against the host's out-of-run cap under the purpose ``reviewer``; a cap that cannot pay refuses the call and
-    nothing is spent. The read records the job before it starts, and the job's answers are kept only from inside it
-    (:func:`keep_review`); a job that fails to start gives the read back its earlier job, and the failure reaches the
-    caller, so a later review can start. ``job_poll`` on the job returns the read's line once it ends.
+    nothing is spent. The job asks nothing until the read names it, and its answers are kept only from inside it
+    (:func:`keep_review`), each as its call returns: a review cancelled, out of time or failed part way leaves what it
+    paid for on the read, and the next review asks the rest. A job that fails to start leaves the read as it was, and
+    the failure reaches the caller, so a later review can start. ``job_poll`` on the job returns the read's line once it ends.
 
     :param host: The host whose clients and job manager serve the review.
     :param read_id: The read.
@@ -1396,21 +1387,14 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
     :raises StorageError: The job's record could not be written; nothing started, and the read is as it was.
     """
     eval_host = host.eval_host
-    read, _ = await run_blocking(eval_host.blocking_executor, _loaded, eval_host, read_id, scope_id)
-    _refuse_closed(read, "review")
+    read, _ = await run_blocking(eval_host.blocking_executor, _DOOR.loaded, eval_host, read_id, scope_id)
+    _DOOR.refuse_closed(read, "review")
     if read.reviewer is None:
         raise ValidationFailedError(
             f"blind read {read_id} declared no reviewer, and one is declared when a read is drawn, never after",
             remedy="draw a read with a reviewer (blind_read_create, reviewer)",
         )
-    if (
-        read.review_job_id is not None
-        and not (await job_poll(host, f"{ACTION_JOB_PREFIX}{read.review_job_id}", scope_id)).done
-    ):
-        raise ConflictError(
-            f"blind read {read_id}'s review is running as job {ACTION_JOB_PREFIX}{read.review_job_id}",
-            remedy="poll it (job_poll) and ask again once it ends",
-        )
+    await _DOOR.refuse_under_way(host, read)
     answered = {answer.item for answer in read.answers if answer.made_by == "model"}
     todo = {item.item for item in read.items} - answered
     if not todo:
@@ -1441,21 +1425,44 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
     reviewer = read.reviewer
 
     async def made() -> BlindReadLine:
+        at: int | None = None
+
+        async def keep(answers: Sequence[BlindAnswer], review: BlindReview) -> BlindRead:
+            nonlocal at
+            # Named by the model the read declared: the client may name an alias of it, and its served model is kept.
+            writing = asyncio.ensure_future(
+                run_blocking(
+                    eval_host.blocking_executor,
+                    keep_review,
+                    eval_host,
+                    read_id,
+                    scope_id,
+                    [answer.model_copy(update={"rater": reviewer}) for answer in answers],
+                    review.model_copy(update={"reviewer": reviewer}),
+                    at=at,
+                )
+            )
+            try:
+                # A cancel waits for the write: one still queued for a worker would be dropped with the answer paid for.
+                cancelled = await wait_through_cancellation(writing)
+                kept = writing.result()
+            finally:
+                # It holds the write's error, which raises through this frame: let go, or the two are a cycle.
+                del writing
+            if cancelled:
+                raise asyncio.CancelledError
+            at = len(kept.reviews) - 1 if at is None else at
+            return kept
+
+        async def keep_one(answer: BlindAnswer, so_far: BlindReview) -> None:
+            await keep([answer], so_far)
+
         try:
-            answers, review = await answer_sheet(sheet, client, budget, calls, reused=len(answered))
+            _, review = await answer_sheet(sheet, client, budget, calls, reused=len(answered), keep=keep_one)
         finally:
             await client.aclose()
-        # Named by the model the read declared: the client may name an alias of it, and its served model is kept.
-        named = [answer.model_copy(update={"rater": reviewer}) for answer in answers]
-        kept = await run_blocking(
-            eval_host.blocking_executor,
-            keep_review,
-            eval_host,
-            read_id,
-            scope_id,
-            named,
-            review.model_copy(update={"reviewer": reviewer}),
-        )
+        # Every answer is kept; what is left to write is the reading as it ended.
+        kept = await keep([], review)
         return await run_blocking(eval_host.blocking_executor, _line_of, eval_host, kept)
 
     label = f"{reviewer} reads blind read {read.name}"
@@ -1468,35 +1475,13 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
         discard=client.aclose,
     )
 
-    def claim(current: BlindRead) -> BlindRead:
-        _refuse_closed(current, "review")
-        if current.review_job_id != read.review_job_id:
-            raise ConflictError(
-                f"blind read {read_id}'s review was started by another call as this one was",
-                remedy="poll its job (blind_read_get names it) and ask again once it ends",
-            )
-        return current.model_copy(update={"review_job_id": work.record_id})
-
-    try:
-        await run_blocking(eval_host.blocking_executor, _rewrite, eval_host, read_id, scope_id, claim)
-    # prawduct:ok-broad-except — not handled: the admitted client is released, and what refused is re-raised
-    except BaseException:
-        await client.aclose()
-        raise
-
-    def release(current: BlindRead) -> BlindRead:
-        # The claim this call made, and no later one, goes back to the job before it.
-        if current.review_job_id != work.record_id:
-            return current
-        return current.model_copy(update={"review_job_id": read.review_job_id})
-
-    try:
-        return await start_job(host, AdmittedJob(work=work, kind="action", target_id=REVIEW_ACTION, label=label))
-    # prawduct:ok-broad-except — not handled: a job that did not start releases its claim, and what refused is re-raised
-    except BaseException:
-        # A claim on a job with no record would refuse every later review of the read (job_poll finds no such job).
-        await run_blocking(eval_host.blocking_executor, _rewrite, eval_host, read_id, scope_id, release)
-        raise
+    return await _DOOR.start(
+        host,
+        read,
+        AdmittedJob(work=work, kind="action", target_id=REVIEW_ACTION, label=label),
+        client.aclose,
+        admits=lambda current: _DOOR.refuse_closed(current, "review"),
+    )
 
 
 # --- close, and reading back -----------------------------------------------------------------------------------
@@ -1504,8 +1489,11 @@ async def blind_read_review(host: OpsHost, read_id: str, scope_id: str) -> JobsS
 
 def _unwritten(host: EvalHost, ratings: Sequence[_Rating], scope_id: str) -> list[_Rating]:
     """Those of a closed read's ``ratings`` the store does not hold: none is stored under the rating's id given at the
-    same time or later (a later one is the rater's own, which stands)."""
-    stored: dict[tuple[str, str], dict[str, _Rating]] = {}
+    same time or later (a later one is the rater's own, which stands).
+
+    A model's rating stored before ratings named their read is under the id its result, criterion and name alone give,
+    and counts as this one: a read closed then has nothing left to write."""
+    stored: dict[tuple[str, str], list[_Rating]] = {}
     pending: list[_Rating] = []
     for rating in ratings:
         place = (rating.doc_type, rating.result_id)
@@ -1515,8 +1503,10 @@ def _unwritten(host: EvalHost, ratings: Sequence[_Rating], scope_id: str) -> lis
                 if isinstance(rating, CalibrationRating)
                 else host.storage.query_unit_ratings
             )
-            stored[place] = {each.id: each for each in query(scope_id, result_id=rating.result_id)}
-        held = stored[place].get(rating.id)
+            stored[place] = list(query(scope_id, result_id=rating.result_id))
+        held = next((each for each in stored[place] if each.id == rating.id), None) or next(
+            (each for each in stored[place] if _before_reads_were_named(each, rating)), None
+        )
         if held is None:
             pending.append(rating)
             continue
@@ -1528,6 +1518,23 @@ def _unwritten(host: EvalHost, ratings: Sequence[_Rating], scope_id: str) -> lis
         if behind:
             pending.append(rating)
     return pending
+
+
+def _before_reads_were_named(stored: _Rating, rating: _Rating) -> bool:
+    """Whether ``stored`` is a model's rating of what ``rating`` rates, written before a rating named its read."""
+    unnamed = rating_holder(rating.rubric_dim, rating.rater, rating.rater_kind)
+    return (
+        rating.rater_kind == "agent"
+        and stored.holder == unnamed
+        and stored.confirmed_draft is None
+        and (isinstance(stored, CalibrationRating) or (isinstance(rating, UnitRating) and stored.unit == rating.unit))
+    )
+
+
+def _named(rating: _Rating) -> str:
+    """A rating as a line names one that is not stored: whose, on what criterion, of what."""
+    unit = "" if isinstance(rating, CalibrationRating) else f"unit {rating.unit} of "
+    return f"{rating.rater} on {rating.rubric_dim} of {unit}result {rating.result_id}"
 
 
 def _write(host: EvalHost, rating: _Rating, scope_id: str) -> None:
@@ -1545,6 +1552,7 @@ def _write(host: EvalHost, rating: _Rating, scope_id: str) -> None:
         "score": rating.score,
         "reason": rating.reason,
         "source": rating.source,
+        "served_model": rating.served_model,
         "collected_by": rating.collected_by,
         "rated_at": rating.rated_at,
     }
@@ -1583,7 +1591,8 @@ def blind_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
     refuses it (ask again), and no rating is written for a read still open. Only then is each verdict written through
     :func:`~threetears.evals.run.rate_result` (of a unit, :func:`~threetears.evals.run.ratings.rate_unit`), which reads
     the result and binds the rating to what was rated: a
-    person's as the person's (naming the read and the caller that relayed it), a model's as an agent's. A rating not
+    person's as the person's (naming the read and the caller that relayed it), a model's as an agent's (naming the read
+    and the model that served the answer, so it stands beside the ratings of any other read). A rating not
     written (its result gone, or the person's own later rating stands) is listed with why, never dropped.
 
     A rating write that fails (the store) reaches the caller with the read closed. Closing it again writes the ratings
@@ -1603,34 +1612,34 @@ def blind_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
     :raises StorageError: The store refused a rating; the read is closed, the store's failure is the cause, and the
         remedy is to close it again, which writes the ratings still missing.
     """
-    read, etag = _loaded(host, read_id, scope_id)
+    read, etag = _DOOR.loaded(host, read_id, scope_id)
     ratings: list[_Rating]
-    result_ids = list(dict.fromkeys(output.result_id for item in read.items for output in item.outputs))
-    results = [
-        result for result_id in result_ids if (result := host.storage.load_eval_result(result_id, scope_id)) is not None
-    ]
-    run_ids = sorted({run_id for arm in read.arms for run_id in arm.run_ids})
-    judges = {
-        run.judge_model for run_id in run_ids if (run := host.storage.load_eval_run(run_id, scope_id)) is not None
-    }
-    judge_models = {judge for judge in judges if judge is not None}
     if read.closed_at is None:
+        result_ids = list(dict.fromkeys(output.result_id for item in read.items for output in item.outputs))
+        results = [
+            result
+            for result_id in result_ids
+            if (result := host.storage.load_eval_result(result_id, scope_id)) is not None
+        ]
+        run_ids = sorted({run_id for arm in read.arms for run_id in arm.run_ids})
+        judges = {
+            run.judge_model for run_id in run_ids if (run := host.storage.load_eval_run(run_id, scope_id)) is not None
+        }
+        judge_models = {judge for judge in judges if judge is not None}
         closed = close_blind_read(read, results, judge_models=judge_models, closed_by=closed_by)
         host.storage.save_blind_read(closed.read, if_match=etag)
         stored, ratings = closed.read, [*closed.ratings, *closed.unit_ratings]
     else:
         # A close whose rating writes failed after the read was closed: what it left unwritten, from the read as stored.
         stored = read
-        again = close_blind_read(read, results, judge_models=judge_models)
-        ratings = _unwritten(host, [*again.ratings, *again.unit_ratings], scope_id)
+        ratings = _unwritten(host, blind_ratings(read), scope_id)
     written = 0
     not_written: list[str] = []
     for rating in ratings:
         try:
             _write(host, rating, scope_id)
         except (NotFoundError, ConflictError, ValidationFailedError) as refused:
-            unit = "" if isinstance(rating, CalibrationRating) else f"unit {rating.unit} of "
-            not_written.append(f"{rating.rater} on {rating.rubric_dim} of {unit}result {rating.result_id}: {refused}")
+            not_written.append(f"{_named(rating)}: {refused}")
             continue
         except StorageError as failed:
             log.warning(
@@ -1649,7 +1658,7 @@ def blind_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
     if read.closed_at is not None and not written:
         if not not_written:
             # Every rating is stored: nothing is left to close.
-            _refuse_closed(read, "second close")
+            _DOOR.refuse_closed(read, "second close")
         refused_all = ConflictError(
             f"blind read {read_id} is closed, and none of the {len(not_written)} rating(s) it has not written can be: "
             + "; ".join(not_written),
@@ -1671,7 +1680,8 @@ def blind_read_close(host: EvalHost, read_id: str, scope_id: str, *, closed_by: 
 
 
 def blind_read_get(host: EvalHost, read_id: str, scope_id: str) -> BlindReadLine:
-    """One read's line: what was drawn, who has answered how far, and once closed what it found.
+    """One read's line: what was drawn, who has answered how far, and once closed what it found, and which of its
+    ratings the store holds: a close whose rating writes failed left some out, and closing again writes them.
 
     :param host: The host whose store holds the read.
     :param read_id: The read.
@@ -1679,21 +1689,56 @@ def blind_read_get(host: EvalHost, read_id: str, scope_id: str) -> BlindReadLine
     :return: Its line.
     :raises NotFoundError: No such read.
     """
-    read, _ = _loaded(host, read_id, scope_id)
-    return _line_of(host, read)
+    read, _ = _DOOR.loaded(host, read_id, scope_id)
+    if read.closed_at is None:
+        return _line_of(host, read)
+    ratings = blind_ratings(read)
+    missing = _unwritten(host, ratings, scope_id)
+    return _line_of(
+        host,
+        read,
+        ratings_stored=len(ratings) - len(missing),
+        ratings_missing=[_named(rating) for rating in missing],
+    )
 
 
-def blind_reads_list(host: EvalHost, scope_id: str, *, campaign_id: str | None = None) -> BlindReadListing:
-    """The scope's blind reads, oldest first, optionally those drawn over one campaign.
+def blind_reads_list(
+    host: EvalHost,
+    scope_id: str,
+    *,
+    campaign_id: str | None = None,
+    cursor: str | None = None,
+    limit: int = LIST_PAGE_SIZE,
+) -> BlindReadListing:
+    """One page of the scope's blind reads, oldest first, optionally of those drawn over one campaign, and the next
+    page's cursor.
 
     :param host: The host whose store holds them.
     :param scope_id: The caller's scope.
-    :param campaign_id: Only the reads over this campaign; None for every read.
-    :return: Each read's line.
+    :param campaign_id: Only the reads over this campaign; None for every read. The cursor is bound to it.
+    :param cursor: The ``next`` of the page before; None reads the first page.
+    :param limit: The reads a page holds, 1 to :data:`~threetears.evals.kernel.list_pages.LIST_PAGE_MAX`.
+    :return: The page: each read's line.
+    :raises ValidationFailedError: ``cursor`` is not one ``blind_reads_list`` returned under this filter, or ``limit``
+        is out of range.
     """
-    every = host.storage.query_blind_reads(scope_id)
-    shown = [read for read in every if campaign_id is None or read.campaign_id == campaign_id]
-    return BlindReadListing(reads=[_line(read, _earlier(every, read)) for read in shown])
+    filters = {"campaign_id": campaign_id}
+    page, after = host.storage.query_blind_reads_page(
+        scope_id,
+        limit=check_page_limit(limit),
+        after=None if cursor is None else decode_list_cursor("blind_reads_list", filters, cursor),
+        campaign_id=campaign_id,
+    )
+    # Reads stored before a read kept its own count are counted over the scope, read once for the page that holds any.
+    uncounted = any(read.earlier_reads is None for read in page)
+    every = host.storage.query_blind_reads(scope_id) if uncounted else []
+    return BlindReadListing(
+        reads=[
+            _line(read, _DOOR.earlier(every, read) if read.earlier_reads is None else read.earlier_reads)
+            for read in page
+        ],
+        next=None if after is None else encode_list_cursor("blind_reads_list", filters, *after),
+    )
 
 
 __all__ = [

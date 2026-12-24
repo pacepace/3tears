@@ -11,10 +11,9 @@ from typing import Literal, get_args
 
 from threetears.evals.analysis.report.figures import PER_MILLION_REPLIES, PER_THOUSAND_LABEL, PER_THOUSAND_REPLIES
 from threetears.evals.analysis.report.number_forms.kinds import Role
-from threetears.evals.analysis.report.words import TOLD_APART
 
 
-#: What a figure is: a number, an interval (low, high), a piece of text, or an arm (rendered by name and tag).
+#: What a figure is: a number, an interval (low, high), a piece of text, or an arm (rendered by its name).
 FigureKind = Literal["number", "interval", "text", "arm"]
 
 #: The scale a figure's number is on, which decides the filters it takes. ``share``: 0 to 1. ``percent``: 0 to 100.
@@ -24,10 +23,26 @@ FigureKind = Literal["number", "interval", "text", "arm"]
 Scale = Literal["share", "percent", "points", "usd", "usd_per_1k", "usd_per_1m", "count", "plain"]
 
 #: The filters a key may carry. One spelling at most (``pct``, ``pts``, ``usd``, ``usd_per_1k``, ``int``,
-#: ``pct10``), plus ``abs`` and ``interval``, in any order.
-Filter = Literal["pct", "pts", "abs", "signed", "usd", "int", "pct10", "interval", "usd_per_1k", "usd_whole", "words"]
+#: ``pct10``, and a luck figure's own ``said`` and ``tag``), plus ``abs`` and ``interval``, in any order.
+Filter = Literal[
+    "pct",
+    "pts",
+    "abs",
+    "signed",
+    "usd",
+    "int",
+    "pct10",
+    "interval",
+    "usd_per_1k",
+    "usd_whole",
+    "words",
+    "said",
+    "tag",
+]
 _FILTERS: tuple[str, ...] = get_args(Filter)
-_SPELLINGS: frozenset[str] = frozenset({"pct", "pts", "usd", "usd_per_1k", "int", "pct10", "usd_whole", "words"})
+_SPELLINGS: frozenset[str] = frozenset(
+    {"pct", "pts", "usd", "usd_per_1k", "int", "pct10", "usd_whole", "words", "said", "tag"}
+)
 #: The filters that choose a key's spelling, at most one to a key, in the grammar's order.
 FILTER_SPELLINGS: tuple[str, ...] = tuple(name for name in _FILTERS if name in _SPELLINGS)
 
@@ -38,40 +53,25 @@ _FILTER_MEANS: dict[str, str] = {
     "abs": "the magnitude, without its sign",
     "signed": "a change with its sign, `+` on a rise: a criterion's gap or the weakest margin, which reads without "
     "one as a distance the prose's own words place (`inside the margin`), in any unit",
-    "usd": "dollars, in one form for the key's whole family: each amount to two significant figures, cents at least, "
-    "and the family moved per 1,000 more of what it counts where any of its amounts is under a cent",
+    "usd": "dollars: cents under $100, whole dollars from it, and the family moved per 1,000 more of what it counts "
+    "where any of its amounts is under a cent, all are under ten cents, or, all under a dollar, a change between "
+    "them is under a cent",
     "int": "the nearest whole number, its thousands separated; a multiple keeps its unit (`21 times`), every other "
     "unit is left for the prose to write",
     "pct10": "a rate rounded to the nearest 10%",
     "interval": "an interval's two ends, joined by 'to'",
     "usd_per_1k": "dollars per 1,000 of what the cost counts, with the words (`per 1,000 conversations` where the "
-    "measure's label counts conversations); per 1,000,000 where the family's least cost is under a cent per 1,000",
-    "usd_whole": "dollars to the whole dollar, thousands grouped, for a monthly or other large amount whose cents are "
-    "noise; refused under $10, which it would round away",
+    "measure's label counts conversations); per 1,000,000 where, per 1,000, any of the family's costs is "
+    "under a cent, all are under ten cents, or, all under a dollar, a change between them is under a cent",
+    "usd_whole": "the same as `usd`, which writes whole dollars from $100",
     "words": "a count spelled as a word up to twenty, in grouped digits above",
+    "said": "on a luck figure alone, the figure as it completes `luck alone would do this`",
+    "tag": "on a luck figure alone, its band as the short tag a finding carries in parentheses: `clear` (under 1%), "
+    "`likely` (1% to 10%) or `could be chance` (over 10%)",
 }
 
-#: The least amount :data:`Filter` ``usd_whole`` reads: under it, whole dollars round away too much of the figure.
-_WHOLE_DOLLARS_FROM = 10.0
-
-#: The phrases a rendered figure is joined with, one template each, so a translation replaces them here; an interval's
-#: two ends are joined by :func:`~threetears.evals.analysis.report.unit_once.interval_beside`, and the phrase a cost's
-#: count reads in is :func:`~threetears.evals.analysis.report.cost_unit.per_count`'s.
-ARM_TEMPLATE = "{name} ({tag})"
-
-
-def written_arm(name: str, tag: str) -> str:
-    """An arm as prose writes it: its name, then its letter tag (:data:`ARM_TEMPLATE`, ``v2 (A)``). A name told apart
-    by its tag already (``Extractor instructions (B)``,
-    :data:`~threetears.evals.analysis.report.words.TOLD_APART`) is not tagged twice.
-
-    :param name: The arm's name on the page.
-    :param tag: Its letter tag.
-    :return: The arm, written.
-    """
-    told = TOLD_APART.format(name="", tag=tag)
-    return name if name.endswith(told) else ARM_TEMPLATE.format(name=name, tag=tag)
-
+#: The unit a cost read as a multiple of another is written in.
+MULTIPLE_UNIT = "times"
 
 #: How a count from zero to twenty reads as a word (the ``words`` filter), in order; a translation replaces them here.
 _COUNT_WORDS: tuple[str, ...] = (
@@ -150,18 +150,18 @@ class Figure:
     two significant figures (``97.5%``, ``99.69%``, ``98.3%`` for 98.33%), so two levels that differ past those
     figures print alike while the figure keeps them apart.
 
-    A money figure also carries the set it is spelled with (#993): ``amounts``, its statistic's amount for every arm of its
-    family, on its scale, or, for a change, the amounts it compares, from which
-    :func:`~threetears.evals.kernel.numbers.money_form` chooses one form for the whole family, so ``cost_per_1k.*`` never
-    reads ``$0.008`` beside ``$0.11``; and ``spread``, the width of the interval a change is read with, which caps its
-    decimals. :func:`resolve` fills both; a figure made without them is spelled as a set of its own value. ``total``
-    marks money that counts nothing (a month's cost, a run's), which reads to cents whatever its size, where money per
-    something reads in whole dollars from $10; ``reconciles`` marks the page's cost per 1,000 where a monthly volume is
-    declared, so its figures take a third where two would leave it off the month printed beside it
-    (:class:`~threetears.evals.kernel.numbers.MoneyForm`). None of these takes part in a figure's equality: they say
-    how it reads, not what it is. Nor does ``priced_in_part``: beside a cost of an
+    A money figure also carries the set it is scaled with (#993): ``amounts``, its statistic's amount for every arm of
+    its family, on its scale, or, for a change, the amounts it compares, from which
+    :func:`~threetears.evals.analysis.report.cost_unit.money_ruler` chooses one scale for the whole family.
+    :func:`resolve` fills it, with ``beside``, the changes and range ends the page prints on that scale; a figure made
+    without it is scaled as a set of its own value. ``total`` marks money that counts nothing (a month's, a run's, a
+    rerun's), which is never scaled and names no count. ``stated_per`` is the count the prose around a key types for the
+    amount itself (``{...} per 1k calls``), which it is then written on, whatever its family's scale; 0 where the prose
+    types none. None of the four takes part in a figure's equality: it says how the figure reads, not what it is. Nor does ``priced_in_part``: beside a cost of an
     arm whose cost counts only part of its calls, the words its pricing gives (``850 of 897 calls priced``), which
-    :func:`format_figure` prints after the amount, so no key states a smaller total bare. Nor do ``statistic`` and
+    :func:`format_figure` prints after the amount, so no key states a smaller total bare. Nor does ``read_on``: beside a
+    figure read on one aspect alone where several hold one, that aspect in words (``on refunds alone``), printed after
+    the amount too, so no key passes one aspect's figure off as the campaign's. Nor do ``statistic`` and
     ``set_of``: the statistic a plain figure's path names last (None where it names none), and the measure whose set
     the page's tables print the figure in, by key and kind (``judged`` for a 1–5 score), from which the page's forms
     read the decimals a key prints the figure at (:meth:`~threetears.evals.analysis.report.forms.PageForms.key_number`),
@@ -190,6 +190,10 @@ class Figure:
     family's size, which the words print where they hold ``{comparisons}`` (``the 95% interval, adjusted for
     16 comparisons``, owner ruling); None for every other figure. The per-interval level a correction sets
     (``99.69%``) is no such figure: its own keys state it as the input does.
+
+    ``luck`` marks how often luck alone would give a contrast's delta, a share read in the words
+    :mod:`~threetears.evals.analysis.report.luck_words` holds and no other: a percent of one decimal would print a tiny
+    one as ``0%``, or as a string of zeros, and one near a band's edge as the next band's.
     """
 
     path: str
@@ -203,10 +207,11 @@ class Figure:
     per: str = ""
     level: bool = False
     amounts: tuple[float, ...] = field(default=(), compare=False, repr=False)
-    spread: float | None = field(default=None, compare=False, repr=False)
-    priced_in_part: str = field(default="", compare=False, repr=False)
+    beside: tuple[float, ...] = field(default=(), compare=False, repr=False)
     total: bool = field(default=False, compare=False, repr=False)
-    reconciles: bool = field(default=False, compare=False, repr=False)
+    stated_per: int = field(default=0, compare=False, repr=False)
+    priced_in_part: str = field(default="", compare=False, repr=False)
+    read_on: str = field(default="", compare=False, repr=False)
     statistic: str | None = field(default=None, compare=False, repr=False)
     set_of: tuple[str, str] | None = field(default=None, compare=False, repr=False)
     measure: str = field(default="", compare=False, repr=False)
@@ -215,6 +220,7 @@ class Figure:
     counts: tuple[tuple[str, int], ...] = ()
     distance: bool = field(default=False, compare=False, repr=False)
     joint: tuple[float, int] | None = field(default=None, compare=False, repr=False)
+    luck: bool = field(default=False, compare=False, repr=False)
 
 
 def _count(path: str, value: int) -> Figure:
@@ -231,9 +237,9 @@ def _listed(options: Sequence[str]) -> str:
 _SCALE_COUNTS: dict[str, int] = {"usd": 1, "usd_per_1k": 1000, "usd_per_1m": 1_000_000}
 
 __all__ = [
+    "MULTIPLE_UNIT",
     "FILTER_SPELLINGS",
     "PERCENTILE_NAMES",
     "Figure",
     "FigureKey",
-    "written_arm",
 ]

@@ -88,13 +88,16 @@ from threetears.evals.run.runner import (
     refuse_misfit_host_measures,
     run_one_result,
 )
-from threetears.evals.schema import ClaimCut, ClaimEvidence, CutReread, EvalResult, EvalRun, Segment
+from threetears.evals.schema import ClaimCut, ClaimEvidence, CutReread, EvalResult, EvalRun, ReferenceFact, Segment
 from threetears.evals.schema.models import (
+    ClaimCitation,
     ClaimCriterion,
     ClaimTally,
     DroppedClaim,
     EvalTemplate,
     EvalTestCase,
+    EvidenceRef,
+    GradedClaim,
     JudgedArtifact,
     PageBudget,
     RepairBudget,
@@ -575,6 +578,93 @@ async def test_the_view_carries_the_items_the_extraction_dropped_each_in_its_seg
     assert claim_view(trace.claim_grades[_SHOW], _SHOW_EVIDENCE).dropped == ()
 
 
+_CHECKED = f"{_SHOW}_confirmed_share_checked"
+
+
+def _world(web: str, verdict: str, **changes: Any) -> GradedClaim:
+    """An asserted specific world claim in segment 1 ("Lowland Air"): doubted and nominated by the judge, unless
+    ``changes`` says otherwise."""
+    fields: dict[str, Any] = {
+        "segment": 1,
+        "unit": 0,
+        "claim": "Lowland Air recorded Second Tide",
+        "excerpt": "Lowland Air",
+        "start": 9,
+        "end": 20,
+        "scope": "world",
+        "specific": True,
+        "hedged": False,
+        "attributed": False,
+        "suspect": True,
+        "nominated_by": "judge",
+        "verdict": verdict,
+        "graded_against": "web" if verdict == "true_ungrounded" else None,
+        "web": web,
+        "decided_by": 0,
+        **changes,
+    }
+    return GradedClaim(**fields)
+
+
+#: A claim a key fact confirms, never sent to the web, and two the web did not settle: one past the cell's budget and
+#: one left by its failed web step (the grade's ``web_loss``).
+_WEB_CLAIMS = (
+    _world(
+        "none",
+        "supported",
+        suspect=False,
+        nominated_by=None,
+        graded_against="case",
+        truth_citations=(ClaimCitation(ref="K1", stance="supports"),),
+    ),
+    _world("skipped_cap", "unverifiable"),
+    _world("lost", "unverifiable"),
+)
+_WEB_GRADE = {
+    "claims": _WEB_CLAIMS,
+    "evidence": (
+        EvidenceRef(
+            ref="K1",
+            provenance="case",
+            entity="Lowland Air",
+            fact=ReferenceFact(claim="Lowland Air recorded Second Tide.", source_url="https://example.org/lowland"),
+        ),
+    ),
+    "web_loss": "provider_error",
+}
+
+
+def confirmed_share_of_checked(view: ClaimView) -> Mapping[str, float | bool]:
+    """The confirmed share of the asserted specific world claims, over those the web did not leave unchecked past
+    the cell's budget; not carried where every one was left so."""
+    population = [
+        claim
+        for claim in view.claims
+        if claim.scope == "world" and claim.specific and not claim.hedged and not claim.attributed
+    ]
+    checked = [claim for claim in population if claim.web != "skipped_cap"]
+    if not checked:
+        return {}
+    return {_CHECKED: sum(claim.verdict in {"supported", "true_ungrounded"} for claim in checked) / len(checked)}
+
+
+async def test_the_view_carries_each_claims_web_check() -> None:
+    judge = _FakeListingJudge(listings=[_announced("Lowland Air", "Copper Bells")])
+    _, trace = await _cell(_host(), judge, _template())
+    grade = trace.claim_grades[_SHOW].model_copy(update=_WEB_GRADE)
+
+    view = claim_view(grade, _SHOW_EVIDENCE)
+
+    assert [(claim.web, claim.verdict) for claim in view.claims] == [
+        ("none", "supported"),
+        ("skipped_cap", "unverifiable"),
+        ("lost", "unverifiable"),
+    ]
+    assert confirmed_share_of_checked(view) == {_CHECKED: 1 / 2}, "the claim past the budget leaves the denominator"
+    session = claim_view(trace.claim_grades[_SHOW], _SHOW_EVIDENCE)
+    assert {claim.web for claim in session.claims} == {"none"}, "no web step grades a session claim"
+
+
 def _derivation_of(reader: ClaimReader) -> Mapping[str, ClaimDerivation]:
     return claim_derivations(_profile({_SHOW: reader, _TABLE: game_state}))
 
@@ -608,6 +698,22 @@ def test_launch_refuses_a_reader_that_fails_only_on_a_cell_with_a_dropped_item()
 
     with pytest.raises(ValidationFailedError, match=r"raised KeyError.*reads_each_drops_segment_as_a_track.*1 dropped"):
         refuse_unsound_claim_readers(_template(), profile=profile)
+
+
+def test_launch_refuses_a_share_over_the_claims_the_web_checked_with_nothing_to_divide_by() -> None:
+    def unguarded(view: ClaimView) -> Mapping[str, float | bool]:
+        world = [claim for claim in view.claims if claim.scope == "world"]
+        if not world:
+            return {}
+        checked = [claim for claim in world if claim.web != "skipped_cap"]
+        return {_ORDER: sum(claim.verdict == "supported" for claim in checked) / len(checked)}
+
+    def guarded(view: ClaimView) -> Mapping[str, float | bool]:
+        return {_ORDER: answer} if (answer := confirmed_share_of_checked(view).get(_CHECKED)) is not None else {}
+
+    with pytest.raises(ValidationFailedError, match=r"raised ZeroDivisionError.*unguarded.*2 claim\(s\)"):
+        refuse_unsound_claim_readers(_template(), profile=_profile({_SHOW: unguarded, _TABLE: game_state}))
+    refuse_unsound_claim_readers(_template(), profile=_profile({_SHOW: guarded, _TABLE: game_state}))
 
 
 def _flaky(failing: set[int]) -> ClaimReader:
@@ -979,6 +1085,33 @@ async def test_a_re_measure_reads_a_moved_derived_reading_again_from_the_stored_
     assert stored.host_measures == result.host_measures
     rerun = off_loop(moved.storage.load_eval_run, run.id, "u")
     assert rerun is not None and rerun.measure_definitions == moved.profile.measures.definition_digests()
+
+
+async def test_a_re_measure_reads_a_new_reading_of_the_web_check_from_the_stored_grade_calling_no_model() -> None:
+    first = _profile()
+    judge = _FakeListingJudge(listings=[_announced("Lowland Air", "Copper Bells")])
+    host = _host(first, judge)
+    run, result, trace = await _stored(
+        host, judge, _template(), measure_definitions=first.measures.definition_digests()
+    )
+    graded = trace.model_copy(update={"claim_grades": {_SHOW: trace.claim_grades[_SHOW].model_copy(update=_WEB_GRADE)}})
+    off_loop(host.storage.save_eval_result, result, graded)
+    added = _derived(_CHECKED, _SHOW, diagnostic=True, value_range=(0.0, 1.0))
+
+    def reading(view: ClaimView) -> Mapping[str, float | bool]:
+        return {**back_announce_order(view), **confirmed_share_of_checked(view)}
+
+    # No completion clients: a re-measure that called a model would fail.
+    later = toyhost_host(
+        profile=_profile({_SHOW: reading, _TABLE: game_state}, derived=(*_DERIVED, added)), storage=host.storage
+    )
+
+    report = await remeasure_run(later, run.id, "u", apply=True)
+
+    assert (report.moved, report.reread) == ([_CHECKED], [_CHECKED])
+    stored = off_loop(later.storage.load_eval_result, result.id, "u")
+    assert stored is not None
+    assert stored.claim_tallies[_SHOW].derived == {**result.claim_tallies[_SHOW].derived, _CHECKED: 1 / 2}
 
 
 async def test_a_re_measure_refuses_a_moved_derived_reading_with_no_stored_grade_to_read_it_from() -> None:

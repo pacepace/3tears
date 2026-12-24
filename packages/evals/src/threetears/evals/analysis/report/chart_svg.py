@@ -40,6 +40,7 @@ from pydantic import BaseModel
 from threetears.evals.analysis.report.blocks import ChartBlock
 from threetears.evals.analysis.report.charts import (
     KIT_CHARTS,
+    BarRow,
     BarsChart,
     BarsPanel,
     ChartReference,
@@ -49,7 +50,9 @@ from threetears.evals.analysis.report.charts import (
     DiffHeatmapChart,
     DotIntervalChart,
     DotIntervalPanel,
+    DotIntervalRow,
     ForestChart,
+    ForestRow,
     GateScatterChart,
     GateScatterPanel,
     HeatmapChart,
@@ -63,6 +66,7 @@ from threetears.evals.analysis.report.charts import (
 )
 from threetears.evals.analysis.report.kit_colours import ink_on
 from threetears.evals.analysis.report.svg import tenth_px
+from threetears.evals.kernel.numbers import spell_dollars
 from threetears.evals.schema.hashing import round_floats
 from threetears.evals.analysis.report.unit_once import interval_beside
 
@@ -73,6 +77,10 @@ _WIDTHS: tuple[tuple[str, int], ...] = (("viz-narrow", 360), ("viz-mid", 640), (
 
 #: A small multiple's width: the kit's narrowest panel (``.mult``'s 15.5rem) and a little over.
 _PANEL_WIDTH = 280
+
+#: The width each of two panels is drawn at where the page has room for both at full size: two share a row that three or
+#: four fill, and a panel drawn for a quarter of it would be blown up to nearly twice its size, text and all.
+_PAIR_WIDTH = 490
 
 #: The one line a figure carries where its kind is not drawn here.
 AS_TABLE_NOTE = "This chart is shown as its table."
@@ -99,6 +107,8 @@ CHART_STYLE = """
   .chart-drawn svg.viz-narrow { display: block; }
 }
 @container (min-width: 800px) {
+  .chart-drawn .pair svg.viz-panel { display: none; }
+  .chart-drawn .pair svg.viz-pair { display: block; }
   .chart-drawn svg.viz-mid { display: none; }
   .chart-drawn svg.viz-wide { display: block; }
 }
@@ -154,30 +164,13 @@ def _grouped(value: float, digits: int) -> str:
 
 
 def _usd(value: float) -> str:
-    """The kit's money by its size: whole dollars from $10, cents from ten cents, three significant figures below."""
-    size = abs(value)
-    if size >= 10:
-        text = f"{_rounded(size):,}"
-    elif size == 0:
-        text = "0"
-    elif size >= 0.1:
-        text = _grouped(size, 2)
-    else:
-        text = _fixed(size, 2 - math.floor(math.log10(size)))
-    return ("-" if value < 0 and size != 0 else "") + "$" + text
-
-
-def _usd_at(value: float, digits: int | None) -> str:
-    """The kit's ``usd`` format, at its own rounding or at ``digits`` decimals."""
-    if digits is None:
-        return _usd(value)
-    return ("-" if value < 0 else "") + "$" + _grouped(abs(value), digits)
+    return spell_dollars(value)
 
 
 def _usdk(value: float) -> str:
     if abs(value) >= 1000:
         return "$" + _fixed(value / 1000, 1) + "k"
-    return "$" + f"{_rounded(value):,}"
+    return _usd(value)
 
 
 def _ms(value: float, digits: int | None) -> str:
@@ -194,7 +187,7 @@ _FORMATS: dict[str, Callable[[float, int | None], str]] = {
     "int": lambda value, _digits: f"{_rounded(value):,}",
     "pct": lambda value, digits: _short(value, digits) + "%",
     "pts": lambda value, digits: _short(value, digits) + " pts",
-    "usd": _usd_at,
+    "usd": lambda value, _digits: _usd(value),
     "usdk": lambda value, _digits: _usdk(value),
     "ms": _ms,
     "s": lambda value, digits: _short(value, digits) + " s",
@@ -211,13 +204,13 @@ def _tick_format(spec: str) -> Callable[[float], str]:
 
 
 #: The formats whose digits are decimals of the value drawn, which a tick takes from its axis's step (``K_STEP_FMTS``).
-_STEP_FORMATS = frozenset({"num", "pct", "pts", "usd", "ms", "s", "x"})
+_STEP_FORMATS = frozenset({"num", "pct", "pts", "ms", "s", "x"})
 
 
 def _tick_labels(spec: str, ticks: Sequence[float]) -> Callable[[float], str]:
-    """The labels of the ticks placed (``kTickLabels``), every one at the decimals the axis's step needs (``$0.00``,
-    ``$0.05``, ``$0.10``; ``0.0%``, ``0.5%``, ``1.0%``; ``0%``, ``50%``, ``100%``), so one axis reads at one precision,
-    never at the decimals a value is stated to; a format whose digits mean something else keeps its own."""
+    """The labels of the ticks placed (``kTickLabels``), every one at the decimals the axis's step needs (``0.0%``,
+    ``0.5%``, ``1.0%``; ``0%``, ``50%``, ``100%``), so one axis reads at one precision, never at the decimals a value is
+    stated to; money, and a format whose digits mean something else, keeps its own rule."""
     match = _FORMAT_SPEC.fullmatch(spec)
     if match is None or match[2] not in _STEP_FORMATS:
         return _tick_format(spec)
@@ -294,20 +287,26 @@ def _ticks(a: float, b: float, n: int = 5) -> list[float]:
     return _ticks_raw(a, b, n)
 
 
+def _once(values: Sequence[float], f: Callable[[float], str]) -> list[float]:
+    """Ticks, each label once (``kOnce``): one whose label repeats the label before it names no second position, so it is
+    dropped."""
+    return [value for i, value in enumerate(values) if not i or f(value) != f(values[i - 1])]
+
+
 def _format_ticks(a: float, b: float, n: int, f: Callable[[float], str]) -> list[float]:
     """Nice ticks whose labels are all distinct: the step widens until each label names one position."""
     for k in range(n, 1, -1):
         found = _ticks(a, b, k)
         if len({f(v) for v in found}) == len(found):
             return found
-    return _ticks(a, b, 2)
+    return _once(_ticks(a, b, 2), f)
 
 
 def _thin_ticks(values: Sequence[float], x: _Scale, f: Callable[[float], str]) -> list[float]:
     """Explicit tick values, thinned left to right so no two labels touch at the drawn width."""
     out: list[float] = []
     last = -1e9
-    for value in values:
+    for value in _once(values, f):
         half = len(f(value)) * 3.2
         if x(value) - half < last + 6:
             continue
@@ -691,6 +690,15 @@ def _region_label(
     return markup, (lx, ly - 10, lx + widest, ly + 3 + (len(lines) - 1) * 14, 10.0)
 
 
+def _noted[R: (BarRow, ForestRow, DotIntervalRow)](rows: Sequence[R], w: float) -> list[R]:
+    """A chart's rows with the note each prints at width ``w`` (``kNoted``): its short one below 480 px, where a whole
+    one would leave the plot no width, else its own."""
+    return [
+        row.model_copy(update={"note": row.short_note}) if w < 480 and row.short_note is not None else row
+        for row in rows
+    ]
+
+
 def _need[T](value: T | None, name: str) -> T:
     """A field the kit refuses to draw without, which the chart's model has already required.
 
@@ -723,7 +731,7 @@ _BarsLike = BarsChart | BarsPanel
 def _bars(d: _BarsLike, w: float) -> _Drawn:
     """Horizontal bars (``barsH``): plain or stacked, diverging from a no-preference point, grouped, with whiskers and
     a reference line; changes, and every row on a log axis, as dots."""
-    rows, (d0, d1) = _need(d.rows, "rows"), _need(d.domain, "domain")
+    rows, (d0, d1) = _noted(_need(d.rows, "rows"), w), _need(d.domain, "domain")
     f = _kit_format(_need(d.fmt, "fmt"))
     tf = _kit_format(d.tick_fmt) if d.tick_fmt else f
     ref = d.reference
@@ -746,7 +754,7 @@ def _bars(d: _BarsLike, w: float) -> _Drawn:
     # One label form for the chart, every label whole on one line or two, else every row its short label, never a tag
     # alone; rows apart by the lines a label takes, so it clears a group's heading.
     lines_of = _row_lines(rows, math.floor((ml - 14 - tag_w) / 6.6))
-    row_h = _row_h(rows, lines_of, d.row_height or 28)
+    row_h = _row_h(rows, lines_of, d.row_height or 28, mr - 10 if dots else w * 0.3 - 10)
     head = drawn_head(d)
     mt = 20 if (line_ref is not None or head or origin_label) else 6
     x = _Scale(d0, d1, ml, w - mr, log=bool(d.log))
@@ -924,12 +932,16 @@ def _bars(d: _BarsLike, w: float) -> _Drawn:
     return "".join(out), h
 
 
-def _level_x(w: float, mr: float, head: str) -> float:
+def _level_x(w: float, mr: float, head: str, zero: float | None = None) -> float:
     """Where a chart's head (its interval level) ends (``kLevelX``): over the plot's right end, else, where the head is
-    wider than everything left of that, as far right as it must go to start inside the chart, never past its edge."""
+    wider than everything left of that, as far right as it must go to start inside the chart, never past its edge; and
+    left of the zero line (``zero``) where it would otherwise lie across it and there is room, so the line is whole."""
     if not head:
         return w - mr
-    return min(w, max(w - mr, _text_width(head, 12) * _FALLBACK_MARGIN))
+    width = _text_width(head, 12) * _FALLBACK_MARGIN
+    end = min(w, max(w - mr, width))
+    crossed = zero is not None and end - width - 6 < zero < end + 6
+    return zero - 8 if crossed and zero is not None and zero - 8 >= width else end
 
 
 def _head_clear(level_x: float, mt: float, head: str, label: _RefLabel | None) -> list[_Clear]:
@@ -1097,11 +1109,20 @@ def _fit_label(label: str, short: str | None, room: int) -> list[str]:
     return _two_lines(label, room) or (_two_lines(short, room) if short else None) or _wrap_all(short or label, room)
 
 
-def _row_h(rows: Sequence[Any], lines_of: Callable[[Any], list[str]], base: float) -> float:
+def _row_h(
+    rows: Sequence[Any], lines_of: Callable[[Any], list[str]], base: float, note_room: float | None = None
+) -> float:
     """The row pitch (``kRowH``): ``base`` (the chart's own where it sets one) where every label takes one line, else
-    room for the most lines a label takes, 13 px each, so a wrapped label never runs into the next row."""
+    room for the most lines a label takes, 13 px each, so a wrapped label never runs into the next row; and, given the
+    room its notes wrap to, for a note's two lines with air between one row's and the next's."""
     most = max(len(lines_of(r)) for r in rows)
-    return max(base, 13 * most + 8) if most > 1 else base
+    pitch = max(base, 13 * most + 8) if most > 1 else base
+    wrapped = note_room is not None and any(len(_wrapped(r.note, note_room)) > 1 for r in rows if r.note is not None)
+    return max(pitch, _TWO_LINE_NOTE) if wrapped else pitch
+
+
+#: The row pitch that keeps two rows' two-line notes apart (``K_NOTE2``).
+_TWO_LINE_NOTE = 38.0
 
 
 def _row_lines(rows: Sequence[Any], room: int) -> Callable[[Any], list[str]]:
@@ -1191,7 +1212,7 @@ def _log_ticks(a: float, b: float, f: Callable[[float], str], x: _Scale) -> list
         return found
 
     def fits(found: list[float]) -> bool:
-        return all(
+        return len(_once(found, f)) == len(found) and all(
             not i or x(v) - x(found[i - 1]) >= (len(f(v)) + len(f(found[i - 1]))) * 3.2 + 6 for i, v in enumerate(found)
         )
 
@@ -1203,7 +1224,7 @@ def _log_ticks(a: float, b: float, f: Callable[[float], str], x: _Scale) -> list
 
 def _forest(d: ForestChart, w: float) -> _Drawn:
     """A forest plot (``forest``): each change against the control with its interval, and an optional margin band."""
-    rows, (d0, d1), f = d.rows, d.domain, _kit_format(d.fmt)
+    rows, (d0, d1), f = _noted(d.rows, w), d.domain, _kit_format(d.fmt)
     narrow = w < 480
     need = max(len(r.label) for r in rows) * 6.6 + 18
     lw = (d.label_width_narrow if narrow else d.label_width) or min(need, w * 0.42 if narrow else min(230, w * 0.32))
@@ -1227,14 +1248,14 @@ def _forest(d: ForestChart, w: float) -> _Drawn:
     mb += better_h
     ref = d.reference
     head = drawn_head(d)
-    head_x = _level_x(w, mr, head)
+    head_x = _level_x(w, mr, head, x(0) if has_zero else None)
     level_room = head_x - _text_width(head, 12) - 8 if head else w
     label = _ref_label(x(max(d0, ref.value)), ref.label, 0, level_room, w) if ref is not None and ref.label else None
     if label is not None:
         mt += (len(label.lines) - 1) * 13 + label.raised * _RAISED
     # One label form for the chart: every label whole on one line or two, else every row its short label.
     lines_of = _row_lines(rows, math.floor((ml - 14) / 6.6))
-    row_h = _row_h(rows, lines_of, d.row_height or 30)
+    row_h = _row_h(rows, lines_of, d.row_height or 30, mr - 10 if noted else None)
     grouped = any(r.group for r in rows)
     heads = _group_heads(rows, w, every=False)
     h = mt + mb + row_h * len(rows) + gaps * 14 + (14 if grouped else 0) + _heads_height(heads)
@@ -1287,7 +1308,11 @@ def _forest(d: ForestChart, w: float) -> _Drawn:
         lines = _wrapped(r.note, mr - 10) if noted and r.note is not None else [_as(r.value_text, f, r.value)]
         marks = [
             _label_text(lines_of(r), ml - 10, cy, strong),
-            _line(at(r.lo), cy, at(r.hi), cy, style=f"stroke:var({color});stroke-width:3;stroke-linecap:round"),
+            *(
+                [_line(at(r.lo), cy, at(r.hi), cy, style=f"stroke:var({color});stroke-width:3;stroke-linecap:round")]
+                if r.lo is not None and r.hi is not None
+                else []
+            ),
             _el(
                 "rect",
                 {
@@ -1301,7 +1326,9 @@ def _forest(d: ForestChart, w: float) -> _Drawn:
             ),
             _lines_text(w - mr + 8, cy + 4 - 6 * (len(lines) - 1), lines, "lbl-strong" if strong else "tick"),
         ]
-        said = f"{_as(r.value_text, f, r.value)} ({interval_beside(_as(r.lo_text, f, r.lo), _as(r.hi_text, f, r.hi))})"
+        said = _as(r.value_text, f, r.value)
+        if r.lo is not None and r.hi is not None:
+            said += f" ({interval_beside(_as(r.lo_text, f, r.lo), _as(r.hi_text, f, r.hi))})"
         tip = _tip_or(r.tip, r.label, said)
         out.append(_titled(tip, "".join(marks), (0, cy - row_h / 2, w, row_h)))
     return "".join(out), h
@@ -1462,7 +1489,7 @@ def _scatter(d: _ScatterLike, w: float, gate: bool) -> _Drawn:
     xf, yf = _kit_format(_need(d.x_fmt, "x_fmt")), _kit_format(_need(d.y_fmt, "y_fmt"))
     (x0, x1), (y0, y1) = _need(d.x_domain, "x_domain"), _need(d.y_domain, "y_domain")
     narrow = w < 560
-    y_ticks = d.y_ticks or _format_ticks(y0, y1, 5, yf)
+    y_ticks = _once(d.y_ticks, yf) if d.y_ticks else _format_ticks(y0, y1, 5, yf)
     h = d.height or round(min(380, max(300, w * 0.45)))
     # a y title takes a line of its own above the plot, top left, so no mark is ever drawn over it (kScatter)
     head = drawn_head(d)
@@ -1659,17 +1686,18 @@ def _dot_interval(d: _DotLike, w: float) -> _Drawn:
     shape, its interval, the floor dashed; a change chart's zero line named at the top, an open mark where a row has no
     interval, each label on two lines before it takes its short label, and each note at the right edge. Its column,
     margin, label form and rows are the dots :func:`_bars` draws."""
-    rows, (d0, d1), f = _need(d.rows, "rows"), _need(d.domain, "domain"), _kit_format(_need(d.fmt, "fmt"))
+    rows, (d0, d1), f = _noted(_need(d.rows, "rows"), w), _need(d.domain, "domain"), _kit_format(_need(d.fmt, "fmt"))
     ml = (d.label_width_narrow if w < 480 else d.label_width) or _dot_label_w(rows, w)
     lines_of = _row_lines(rows, math.floor((ml - 12) / 6.6))
-    row_h = _row_h(rows, lines_of, d.row_height or 28)
     mr, mt, mb = 14.0, 22.0, 22.0
-    if any(r.note is not None for r in rows):
+    noted = any(r.note is not None for r in rows)
+    if noted:
         mr = _note_margin(rows, w)
+    row_h = _row_h(rows, lines_of, d.row_height or 28, mr - 10 if noted else None)
     x = _Scale(d0, d1, ml, w - mr)
     ref = d.reference
     head = drawn_head(d)
-    head_x = _level_x(w, mr, head)
+    head_x = _level_x(w, mr, head, x(0) if d.zero_label and d0 <= 0 <= d1 else None)
     level_room = head_x - _text_width(head, 12) - 8 if head else w
     label = _ref_label(x(ref.value), ref.label, 0, level_room, w) if ref is not None and ref.label else None
     if label is not None:
@@ -2032,16 +2060,17 @@ def _holds_no_row(chart: Any) -> bool:
 
 
 def _panels(chart: Any, draw: _Drawer, title: str) -> str:
-    """Small multiples, as the kit lays them out: each panel the chart's fields overlaid with its own, drawn once at
-    a panel's width; a panel of text alone a text card."""
+    """Small multiples, as the kit lays them out: each panel the chart's fields overlaid with its own, drawn at a
+    panel's width, and one of two at :data:`_PAIR_WIDTH` too, for a wide page; a panel of text alone a text card."""
     shared = chart.model_dump(mode="json", exclude_none=True, by_alias=True, exclude=set(_CHART_ONLY))
     model = _PANEL_MODELS[type(chart)]
     width = max(_PANEL_WIDTH, (chart.panel_min_rem or 0) * 16)
     style = (
-        f' style="grid-template-columns:repeat(auto-fill,minmax(min(100%,{_n(chart.panel_min_rem)}rem),1fr))"'
+        f' style="grid-template-columns:repeat(auto-fit,minmax(min(100%,{_n(chart.panel_min_rem)}rem),1fr))"'
         if chart.panel_min_rem is not None
         else ""
     )
+    pair = len(chart.panels) == 2 and width < _PAIR_WIDTH
     cards = []
     for panel in chart.panels:
         own = panel.model_dump(mode="json", exclude_none=True, by_alias=True, exclude=set(_PANEL_TEXT))
@@ -2054,7 +2083,10 @@ def _panels(chart: Any, draw: _Drawer, title: str) -> str:
             if _holds_no_row(one):
                 card += f'<p class="chart-note">{_escape(AS_TABLE_NOTE)}</p>'
             else:
-                card += f'<div class="chart-panel">{_svg(draw(one, width), width, "viz-panel", named)}</div>'
+                drawn = _svg(draw(one, width), width, "viz-panel", named)
+                if pair:
+                    drawn += _svg(draw(one, _PAIR_WIDTH), _PAIR_WIDTH, "viz-pair", named)
+                card += f'<div class="chart-panel{" pair" if pair else ""}">{drawn}</div>'
         cards.append(f'<div class="fig">{card}</div>')
     return f'<div class="mult"{style}>{"".join(cards)}</div>'
 

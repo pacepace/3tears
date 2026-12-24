@@ -16,10 +16,12 @@ score, and a campaign whose arms were scored by another judge or rubric, are ref
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field, replace
 import json
 import re
 from types import SimpleNamespace
+from collections.abc import Callable
 from typing import Any, get_args
 
 import pytest
@@ -40,6 +42,7 @@ from packages.evals.tests.report_writer_support import (
     review,
     submitted,
 )
+import threetears.evals.actions.analyst_price as analyst_price
 from threetears.evals.actions.report_writing import report_writer_kind
 from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
 from threetears.evals.analysis.judge_profiles import judges_tiers
@@ -156,6 +159,23 @@ def _kairo_sessions() -> dict[str, FakeToolTurnClient]:
     }
 
 
+def _kairo_reversed_sessions() -> dict[str, FakeToolTurnClient]:
+    """As :func:`_kairo_sessions`, but the first review raises a must_fix and the second, the last, resolves it and
+    raises a must_fix that reverses it: the editor's change of mind, on a report stored finished."""
+    kairo = _snapshot_id(KAIRO)
+    asked = {"severity": "must_fix", "claim": "c1", "finding": "say which routing", "continues": "new"}
+    undone = {**asked, "finding": "drop the routing: it is not the cause", "reverses": "f1.1"}
+    return {
+        "analyst": FakeToolTurnClient(
+            reply(call(1, "options_dominance", kairo)), reply(submitted()), reply(submitted())
+        ),
+        "editor-1": FakeToolTurnClient(reply(review(scores=(2, 2, 2, 2, 2, 2, 2), findings=[asked]))),
+        "editor-2": FakeToolTurnClient(
+            reply(review(scores=(2, 2, 2, 2, 2, 2, 2), findings=[undone], resolved=["f1.1"]))
+        ),
+    }
+
+
 def _r1_sessions() -> dict[str, FakeToolTurnClient]:
     """An analyst whose every reply holds no document: bounced three times, then refused."""
     return {"analyst": FakeToolTurnClient(*(reply(TurnText("I have no report yet.")) for _ in range(4)))}
@@ -169,13 +189,14 @@ class _FakeCaseRoutedModel:
     effort: EffortWord | None
     model_name: str = MODEL
     sessions: dict[str, FakeToolTurnClient] = field(default_factory=dict)
+    kairo: Callable[[], dict[str, FakeToolTurnClient]] = _kairo_sessions
 
     async def turn_pricing_refusal(self) -> str | None:
         return None
 
     def turn_session(self, name: str, *, snapshot: str) -> ToolTurnClient:
         if not self.sessions:
-            self.sessions.update(_kairo_sessions() if snapshot == _snapshot_id(KAIRO) else _r1_sessions())
+            self.sessions.update(self.kairo() if snapshot == _snapshot_id(KAIRO) else _r1_sessions())
         return self.sessions[name]
 
 
@@ -184,9 +205,10 @@ class _Models:
     """The host's model factory: a fresh scripted model per cell, every one kept."""
 
     built: list[_FakeCaseRoutedModel] = field(default_factory=list)
+    kairo: Callable[[], dict[str, FakeToolTurnClient]] = _kairo_sessions
 
     def __call__(self, effort: EffortWord | None) -> _FakeCaseRoutedModel:
-        model = _FakeCaseRoutedModel(effort)
+        model = _FakeCaseRoutedModel(effort, kairo=self.kairo)
         self.built.append(model)
         return model
 
@@ -288,6 +310,19 @@ def _analyst_system(models: _Models, snapshot: str) -> str:
     systems: set[str] = {request["system"] for request in model.sessions["analyst"].requests}
     (system,) = systems
     return system
+
+
+async def test_a_must_fix_that_reverses_the_editor_s_own_finding_is_not_counted_against_the_writer() -> None:
+    """Flips if the open must_fix count takes in a reversal: a writer that did what its editor asked would read
+    worse on quality than one whose editor never changed its mind."""
+    host = off_loop(_host)
+    run = _arm(load_skill(), effort="low")
+
+    await _execute(host, run, _Models(kairo=_kairo_reversed_sessions), skills={})
+
+    kairo, _r1 = _results(host, run)
+    assert kairo.host_measures[ENDING_MEASURE] == "stored" and kairo.host_measures[FINISHED_MEASURE] is True
+    assert kairo.host_measures[MUST_FIX_OPEN_MEASURE] == 0.0
 
 
 async def test_two_arms_differing_by_one_line_of_skill_produce_results_keyed_apart_with_their_measures() -> None:
@@ -909,3 +944,32 @@ async def test_a_turn_whose_client_failed_is_routed_by_whose_failure_the_host_sa
     assert (result.infra_error, result.candidate_error) == (infra, candidate)
     assert result.host_measures[ENDING_MEASURE] == "failed"
     assert (stopped is AccountExhaustedError) is refused, "only the account's refusal stops the run"
+
+
+@pytest.mark.expect_contained(TypeError, why="the test drives a TypeError from a tool's package code into the writer")
+async def test_a_writing_the_package_broke_excludes_the_cell_and_is_not_the_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def price_fails(*args: Any, **kwargs: Any) -> Any:  # Any: stands in for the package's arithmetic
+        raise TypeError("unsupported operand type(s) for +: 'float' and 'NoneType'")
+
+    monkeypatch.setattr(analyst_price, "price_tradeoff", price_fails)
+    priced = {"gain_key": "cost_usd", "arm_filter": "arm:September"}
+
+    def factory(effort: EffortWord | None) -> FakeTurnModel:
+        analyst = FakeToolTurnClient(*(reply(call(n, "price_tradeoff", _snapshot_id(KAIRO), **priced)) for n in (1, 2)))
+        return FakeTurnModel(analyst=analyst)
+
+    host = off_loop(_host)
+    run = _arm(load_skill()).model_copy(update={"test_case_ids": ["writer-kairo round 2"]})
+
+    with contextlib.suppress(NothingMeasuredError):
+        await _execute(host, run, factory, skills={}, cases=_cases()[:1])  # type: ignore[arg-type]
+
+    (result,) = _results(host, run)
+    assert result.candidate_error is None, "a defect of the package's is never the candidate's"
+    assert (result.infra_error or "").startswith(
+        "apparatus: report_writer: the writing ended on an internal error, not the provider's: TypeError raised in "
+    ), result.infra_error
+    assert "price_tradeoff" in (result.infra_error or ""), "the defect's record is kept on the output"
+    assert result.host_measures[ENDING_MEASURE] == "failed"

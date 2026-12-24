@@ -65,6 +65,7 @@ from threetears.evals.schema.models import (
     LabelledBy,
     RubricDim,
     UnitRating,
+    rating_holder,
 )
 
 log = get_logger(__name__)
@@ -582,17 +583,16 @@ def label_queue_rate(
             None if draft_by is None else ConfirmedDraft(drafted_by=draft_by, collected_by=collected_by, source=source)
         ),
     )
-    given = (dim, canonical, kind)
+    holder = rating_holder(dim, canonical, kind)
     rating: CalibrationRating | UnitRating
     if unit is None:
         prior = any(
-            (held.rubric_dim, held.rater, held.rater_kind) == given
-            for held in host.storage.query_calibration_ratings(scope_id, result_id=result.id)
+            held.holder == holder for held in host.storage.query_calibration_ratings(scope_id, result_id=result.id)
         )
         rating = rate_result(host.storage, **label)
     else:
         prior = any(
-            (held.rubric_dim, held.rater, held.rater_kind) == given and held.unit == unit
+            held.holder == holder and held.unit == unit
             for held in host.storage.query_unit_ratings(scope_id, result_id=result.id)
         )
         rating = rate_unit(host.storage, unit=unit, **label)

@@ -247,3 +247,42 @@ async def test_a_repeat_under_another_definition_is_refused_before_any_call() ->
     with pytest.raises(ValueError, match="another definition measures another instrument"):
         await repeat_grade(edited, _EVIDENCE, first, key=None, client=cast(CompletionClient, judge))
     assert judge.asked == []
+
+
+#: The criterion opted in to nominating every claim no case evidence cites, the judge's doubt or not.
+_UNCITED = _CRITERION.model_copy(
+    update={"web": cast(WebBudget, _CRITERION.web).model_copy(update={"nominate": "uncited"})}
+)
+
+
+async def test_a_repeat_of_an_opted_in_grade_nominates_as_it_did_and_rereads_the_stored_checks_of_both() -> None:
+    """Under ``uncited`` the first grade checked the claim the judge doubted and the one it did not; a repeat whose
+    judge doubts neither still nominates both, as the first grade did, and asks each verdict again over its stored
+    windows, searching nothing."""
+    search = _Search()
+    graded = await grade_criterion(
+        _UNCITED,
+        _EVIDENCE,
+        key=None,
+        client=cast(CompletionClient, _judge()),
+        graded={},
+        search=search,
+        derivation=None,
+        cut=None,
+    )
+    first = graded.grade
+    assert [claim.nominated_by for claim in first.claims] == ["judge", "criterion"]
+    assert [record.claim for record in first.web] == [0, 1] and len(search.queries) == 2
+    judge = _judge(doubted=(False, False))
+
+    repeat = await repeat_grade(_UNCITED, _EVIDENCE, first, key=None, client=cast(CompletionClient, judge))
+
+    assert repeat.reread == (0, 1) and repeat.unsearched == ()
+    assert judge.asked.count("claim_web_verdict") == 2 and "claim_web_queries" not in judge.asked
+    assert len(search.queries) == 2, "the repeat searched nothing"
+    assert repeat.grade is not None
+    assert [(claim.nominated_by, claim.verdict) for claim in repeat.grade.claims] == [
+        ("criterion", "true_ungrounded"),
+        ("criterion", "true_ungrounded"),
+    ]
+    assert repeat_agreement(first, repeat).web == {("true", "true"): 2}

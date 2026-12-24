@@ -142,6 +142,33 @@ async def test_the_continued_reading_has_a_fresh_read_of_every_app_as_its_cases_
     assert again.contrasts(PRIMARY)[0]["p_adjusted"] == one["p_adjusted"], "one committed order, read the same twice"
 
 
+async def test_an_earlier_trial_with_no_stored_primary_grade_is_read_as_its_run_ended_it_never_graded_today(
+    tmp_path: Path,
+) -> None:
+    """A stored trial can hold its checks' facts and no primary grade. Today's rule would pass every one of these; the
+    continuation reads the one the run lost as lost, and the one whose runner failed as failed, and grades neither."""
+    later_dir, later = _runs(tmp_path)
+    earlier_file = tmp_path / "runs" / "R1" / "trials.jsonl"
+    rows = [json.loads(line) for line in earlier_file.read_text(encoding="utf-8").splitlines()]
+    for app, state in (("a", "lost"), ("b", "failed")):
+        row = next(row for row in rows if row["arm"] == "docs@control" and row["app"] == app and row["repeat"] == 3)
+        del row["scores"][PRIMARY]
+        row["state"] = state
+    earlier_file.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    meta = json.loads((later_dir / "run.json").read_text(encoding="utf-8"))
+
+    (stage,) = earlier_stages(meta, tmp_path / "runs", later)
+
+    ungraded = [row for row in stage.rows if PRIMARY not in row["scores"]]
+    assert [(row["app"], row["state"]) for row in ungraded] == [("a", "lost"), ("b", "failed")]
+    assert all(row["scores"]["read_right"] == 1.0 for row in ungraded), "its secondary checks are graded by today's"
+    result = await read_continued([stage], PRIMARY, question=QUESTION)
+    read_as = {(trial.input["app"], trial.repeat): trial for trial in result.results("docs@control")}  # type: ignore[index,call-overload]
+    ended = [[read_as[(app, repeat)].outcome for repeat in (1, 2, 3)] for app in ("a", "b")]
+    assert ended == [["scored", "scored", "excluded"], ["scored", "scored", "failed"]]
+    assert "no stored primary grade" in EARLIER_REGRADED and "never graded" in EARLIER_REGRADED
+
+
 def test_a_continuation_is_refused_by_name_on_any_term_of_the_comparison(tmp_path: Path) -> None:
     later_dir, later = _runs(tmp_path)
     meta = json.loads((later_dir / "run.json").read_text(encoding="utf-8"))

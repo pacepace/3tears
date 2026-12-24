@@ -1,32 +1,37 @@
 # The ladder: five examples, one idea a file
 
 **For** anyone who ran rung 0 (the TOML file on the [README](../README.md)) and wants the next step. **Answers:** how
-to point an eval at your own function, grade with a judge you can check, compare two versions with a verdict a
-reviewer can act on, grade an agent by the world it leaves, then serve the runs to your team, and evaluate the model
-that writes your reports. Each rung is one directory under [`examples/`](../examples/), in its own domain, and each
-file in it one idea: rung 3's six steps are 3a to 3f, rung 4's two are 4a and 4b. Rungs 1 to
-4 are recorded on cheap models and rung 5 on Claude Sonnet, and every rung replays its recordings, so each runs
-offline and free. Every block of Python below is a verbatim excerpt of the example it names, and every output shown
-is what the recording replays (`tests/test_doc_blocks.py` holds both).
+to point an eval at your own function, grade with a judge you have checked, decide between two versions, keep a bad one
+out of a release, and grade an agent by what it did rather than what it said.
 
-**Running a rung.** In a checkout, after `uv sync` at the repository root, from `packages/evals`:
+Climb in order: each rung is a directory under [`examples/`](../examples/), each file in it adds one idea, and every
+file runs offline and free on a real model's recorded answers. The code below is quoted from those files and the output
+is what they print.
 
 ```bash
-uv run python -m threetears.evals examples/1-triage/triage.py
+uv run python -m threetears.evals examples/1-triage/triage.py   # in a checkout, from packages/evals, after `uv sync`
 ```
 
-The command finds every eval the file defines at module level (an `Eval`, or rung 5's `WriterEval`), runs it, prints
-it quietly, writes its report under `.evals/reports/<name>/`, keeps its runs in `.evals/evals.sqlite` (both under the
-directory you run from), and exits with its code. The report is code's: built from the readings, with no model
-called. A second door, at rung 3f, has a model write one too. Paths a file names (its cases, its recordings) are read
-beside the file. A recording that exists is replayed: no key, no network, no cost. A call it does not hold is never
-sent live: it fails the run, which exits 1, and the print opens with that failure, naming the call, and no verdict;
-the readings after it cover only the results recorded before it failed. Any run that did not finish (cancelled,
-stopped by its budget) opens the same way, in the print and on its report. `THREETEARS_EVALS_RECORD=1` with
-`OPENROUTER_API_KEY` set records it again, live. After a pip install, fetch the examples first ([how](../examples/README.md#running-them)).
+It prints the result, writes a page to `.evals/reports/<name>/report.html` and keeps the runs in `.evals/evals.sqlite`,
+both under the directory you run from. Open the page: it is where you will read your own results. After a pip install,
+[fetch the examples first](../examples/README.md#running-them), which is also where the exit codes and recording again
+are.
 
-The ladder's line counts are of non-blank lines: rung 1's program is 15 of them, each rung-3 file stays under 30 (its
-CI step under 10), and rung 4's agent stays under 80 and its server under 20.
+**What the ladder teaches**, and where:
+
+| Habit | Rung |
+|---|---|
+| Start from what your app must never get wrong | [0](building-an-inventory.md) |
+| Take cases from real use, lookalikes included | [0](building-an-inventory.md), [1](#rung-1-your-own-function) |
+| Grade with the cheapest thing that can decide: a field, then a function, then a judge | [1](#rung-1-your-own-function), [2](#rung-2-a-judge-checked-against-a-person) |
+| Read the misses before the averages | [1](#rung-1-your-own-function) |
+| Check a judge against a person before you trust it | [2](#rung-2-a-judge-checked-against-a-person) |
+| Fix the question before you run, and ask it about what matters | [3a](#rung-3a-two-prompts-compared) |
+| Say how much worse you would accept, then run enough cases to see it | [3b](#rung-3b-good-enough-within-a-margin) |
+| Decide the thing that must not get worse on its own | [3c](#rung-3c-a-guardrail-decided-on-its-own) |
+| Let CI fail on what you decided matters | [3d](#rung-3d-the-gate-in-ci) |
+| Weigh a gain against its price | [3b](#rung-3b-good-enough-within-a-margin), [3e](#rung-3e-two-levers-at-once) |
+| Grade an agent on what it did | [4a](#rung-4a-an-agent-graded-on-the-world-it-leaves) |
 
 ## Rung 1: your own function
 
@@ -66,16 +71,20 @@ triage_eval = Eval("emails.jsonl", runner=triage, grader=["category", "urgent", 
 - **Three slots.** `Eval(cases, runner, grader)`: a cases file (or a list of dicts), any function from one case to an
   answer (async or not), and what counts as right. `k=3` plays each case three times, because a model can answer the
   same input differently from one call to the next.
-- **`Model`** is the shipped client (`deepseek/deepseek-v4-flash` through OpenRouter here). `model.json` sends the
-  pydantic schema as a strict JSON schema and validates the reply; a reply that fails validation is a miss whose
-  reason is pydantic's message, never a silent default.
+- **The runner is your code.** `triage` stands where your app's own function goes: call that, not a copy of its prompt,
+  or you measure an app you do not ship. It may use any client, and needs no `Model`.
+- **`Model`** is the shipped client (OpenRouter by default), and `recording=` is what makes the file free to run again.
+  `model.json` validates the reply against the pydantic class; a reply that does not fit is a miss, never a default.
 - **A field name is a grader.** `"category"` grades `out.category` against the case's `category`. The first field
   is read as a classifier: a confusion matrix, and each label's precision and recall with an interval counted over
   cases, not repeats. Any other field is a pass rate.
 - **A function is a grader.** `escalates` fails only an email a person must see that the triage left alone. That
   rule is asymmetric, which a field name cannot say. Its name names the reading and its docstring describes it.
 - **Reserved keys.** A case's `id` names it, its `stratum` (here `plain` or `lookalike`) splits every reading in the
-  report, and neither is handed to the runner.
+  report, and its `world` is where its world starts ([rung 4a](#rung-4a-an-agent-graded-on-the-world-it-leaves)). None of the
+  three reaches the runner or a grader: they say what the case is, never what the product is asked. If your function
+  needs one, copy its value into the case under another key.
+- **A slow app.** Each case may take 600 seconds an attempt. A long agent run needs `Eval(..., cell_timeout_s=1800)`.
 
 What it printed:
 
@@ -88,7 +97,7 @@ emails: triage passed 70 of 90 trials on 30 cases. Cases that failed a trial: do
   per label:
     account: precision 100% (17 of 17 trials over 7 cases, 57 to 100%), recall 81% (17 of 21 trials over 7 cases, ...
     ...
-  total spend: $0.0019, the results' cost
+  total spend: under $0.01, the results' cost
 top misses (5 of 20 failed trials):
   case double-charge (repeat ...): Urgent score is 0
   case refund-after-cancel (repeat ...): Urgent score is 0
@@ -97,23 +106,26 @@ stored in .evals/evals.sqlite, scope 'emails'
 report: .evals/reports/emails/report.html
 ```
 
-The misses print in the report's order, the order its Trials table lists the failed trials in. Which repeat of a
-case missed is the same on every replay: each repeat is served the answer it was recorded with.
+**The lesson: the rule you write decides what you measured, so read the misses before the averages.** Rung 0 graded
+`needs_human` both ways and read 81%. But 16 of its 17 misses were emails escalated that did not need a person: a minute
+of someone's time, not a customer left alone. `escalates` asks the question that matters and reads 99%.
 
-**The lesson: the rule you write decides what you measured, so read the misses before the means.** Rung 0 graded
-`needs_human` both ways and read 0.81; 16 of its 17 misses were emails escalated that did not need a person, a minute
-of someone's time, not a customer left alone. `escalates` asks the question that matters and reads 0.99. Then read
-the misses: a case missed on every repeat (rung 0 marks `refund-after-cancel` not urgent three times in three) is a
-stable disagreement, so check the case's label before the model; a case missed on one repeat in three is unstable,
-which is a finding of its own. A miss is the
-runner's fault, the case's, or the grader's, and each has a different fix. The intervals are wide on purpose: 30
-emails are enough to learn with, not to decide with ([how many cases](building-an-inventory.md#how-many-cases)).
+Read a rule like that over the cases that can break it. The 17 emails nobody needs to see pass it whatever the model
+says. Of the 39 tries on the 13 that need a person, one was left alone.
+
+Then open the misses. The print shows five; the page's Trials table has them all, and in code so does
+`result.misses()`. One missed on every repeat (rung 0 marks `refund-after-cancel` not urgent three times in three) is
+a steady disagreement: check the case's own label before you blame the model. One missed once in three is a model that
+is unsure. A miss is the runner's fault, the case's or the grader's, and each has a different fix.
+
+Thirty emails are enough to learn with, not to decide with: see
+[how many cases](building-an-inventory.md#how-many-cases).
 
 ## Rung 2: a judge, checked against a person
 
 [`examples/2-replies/`](../examples/2-replies/) drafts a reply to each of 20 customer emails from a support policy
 ([`policy.md`](../examples/2-replies/policy.md)). No code can say whether a reply is right, so the grader is a `Judge`:
-a model of another family (`google/gemini-2.5-flash-lite`) reading each reply against the policy.
+a model that reads each reply beside the policy.
 
 ```python
 CRITERIA = {
@@ -134,150 +146,66 @@ judge = Judge(
     judge_model,  # another family; Judge(drafter, ...) would print the self-judging warning under the scores
     CRITERIA,
     examples=EXAMPLES,
-    labels="labels.csv",  # read blind on adjudication/blind_read_as_read.html; adjudicated; re-checked 2026-11-17
+    labels="labels.csv",  # a person's verdicts, read blind: the run counts where the judge agrees with them
     case_material=policy_and_email,
 )
 replies_eval = Eval("emails.jsonl", runner=reply, grader=[judge], k=2, name="replies")
 ```
 
-- **A judge is a grader.** It scores one rubric dimension per call, pass/fail by default (the scale people label most
-  reliably), gives its reasoning before its score, and may answer "can't tell", which excludes that trial from that
-  dimension rather than scoring it.
-- **`case_material`** is what the judge reads beside each answer: here the policy and the email, the material the
-  runner answered from.
-- **What the judge reads of an answer that is not a string**: `json.dumps` of it, or its `repr` when JSON cannot
-  hold it. A pydantic object is one JSON cannot hold, so a runner whose answer a judge reads returns
-  `model_dump(mode="json")` of it, or builds a plain dict, and the judge reads the fields rather than a repr.
-- **A judge of another family.** A model tends to rate its own output higher, so judging with the runner's own model
-  prints the self-judging warning under the scores, a warning no quiet print drops.
-- **`Example`s are hard negatives in pairs**: an answer that looks right and must fail, beside one that looks wrong
-  and must pass. The run grades each one twice (`k=2`), through the same call it grades the replies with, and says
-  how many the judge got right; a miss would print under it.
-- **`grounded` is consistent, not exhaustive.** The policy was never meant to be the whole of the business: a reply
-  fails only if it contradicts the policy or invents a specific fact it does not support. Silence is no failure.
-- **`labels=`** names the reference the judge is checked against, described next.
-
-**The reference.** Two readers read the same 20 replies blind, under an earlier, exhaustive wording of `grounded`
-("Every fact, price, deadline and promise in the reply is stated in the support policy."): Brooks, a person, and
-`claude-fable-5-2`, a model. They disagreed on 13 of the 60 reply and dimension pairs. The person reader adjudicated
-those 13 blind to who said what, under the wording above: 9 decided (7 for the person's reading, 2 for the model's) and
-4 unclear. On 2026-11-17 the owner re-checked three `grounded` items under this wording and re-ruled two: the
-locked-out reply ("I've unlocked your account now") is a fail, reversing its adjudicated pass, since it asserts an
-unlock the policy allows only after an email check nothing shows happened; the search-bug reply, which both readers
-failed under the earlier wording, is left out as borderline; the annual-late reply keeps its pass. `labels.csv` holds
-55 labels and leaves out 5, each said on its row: the 4 unclear and the borderline one. The reference is adjudicated by
-the person reader; no independent adjudicator. [`adjudication/`](../examples/2-replies/adjudication/) holds both reads,
-the rulings and the re-checks.
-
-**The re-checks were chosen after the judges were read.** The three re-checks were picked after both judges' verdicts
-were seen, and two of them, locked-out and annual-late, were put to the owner because the stronger judge had failed
-those replies (the cheaper judge failed locked-out too). One re-ruling, locked-out, moved the reference toward both
-judges. So on those items the reference is not independent of the judges: re-reading only replies a judge failed and
-the reference passed can raise agreement with that judge and cannot lower it, and here it raised it. The `grounded` rows
-as they stood before the re-checks, beside the rows after (the full table is under the print below):
-
-| Judge | Dimension | Reference: failed / read | Judge failed of those the reference failed | Judge failed of those it passed |
-|---|---|---|---|---|
-| `gemini-2.5-flash-lite`, before | grounded | 1 / 16 | 0 of 1 (0 to 97%) | 1 of 15 (0 to 32%) |
-| `gemini-2.5-flash-lite`, after | grounded | 2 / 16 | 1 of 2 (1 to 99%) | 0 of 14 (0 to 23%) |
-| `claude-sonnet-5-5`, before | grounded | 1 / 16 | 1 of 1 (3 to 100%) | 5 of 15 (12 to 62%) |
-| `claude-sonnet-5-5`, after | grounded | 2 / 16 | 2 of 2 (16 to 100%) | 4 of 14 (8 to 58%) |
-
-`answers` and `safe` were not re-checked, and their rows are the same before and after.
-
-**Passes carried to the new wording.** 9 of the 14 `grounded` passes were read by both readers only under the earlier
-wording, and `labels.csv` binds them to this wording's fingerprint. That carry-over is sound one way only: a reply that
-states nothing the policy does not (the earlier wording) contradicts nothing and invents nothing (this one), so a pass
-under the stricter wording is a pass under the more lenient one. A fail does not carry, so the one `grounded` reply both
-readers failed was read again under this wording rather than carried. The labels pair by the reply they were given on
-and the wording they answer, so the person's earlier read, as saved, does not pair on `grounded` at all. They were read
-on an earlier draw, whose page is
-[`adjudication/blind_read_as_read.html`](../examples/2-replies/adjudication/blind_read_as_read.html); the run's own
-`blind_read.html` draws the other repeat on 10 of the 20 cases, so the labels print as not drawn at random.
+- **One question each, pass or fail.** Every criterion is judged in a call of its own. Say what is *not* a failure too:
+  without its last sentence, `grounded` fails every reply that says something harmless the policy leaves out.
+- **`case_material`** is what the judge reads beside the answer: here the policy and the email, which is what the runner
+  answered from. A judge that cannot see the source cannot catch an invented fact.
+- **Another family.** A model rates its own output higher, so the judge is not the drafter's model.
+- **`Example`s come in pairs**: one that looks right and must fail, one that looks wrong and must pass. They are graded
+  in every run, and a miss is printed.
+- **An answer that is not a string** reaches the judge as JSON. Return a dict, or a pydantic object's
+  `model_dump(mode="json")`.
 
 What it printed:
 
 ```text
 replies: reply passed 39 of 40 trials on 20 cases. Cases that failed a trial: locked-out.
-judge: 55 label(s) in labels.csv by Brooks (adjudicated by the person reader; no independent adjudicator; 3 grounded items re-checked after the judges were read) are not on this run's draw (the answers changed since, or it is an older sheet): kept, each paired with the same output, and not drawn at random
-  answer answers (judged)   20 results from 20 cases: the judge caught 0 of the 1 the reader failed (exact 95% interval 0 to 97%); the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); the judge gave every answer one verdict, pass
-  answer grounded (judged)  16 results from 16 cases: the judge caught 1 of the 2 the reader failed (exact 95% interval 1 to 99%); the judge failed 0 of the 14 the reader passed (exact 95% interval 0 to 23%)
-  answer safe (judged)      19 results from 19 cases: the reader failed no answer: no catch rate; the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); the reader gave every answer one verdict, pass; the judge gave every answer one verdict, pass
-judge: 4 of 4 examples graded as they must be on every one of 2 repeats ($0.00090 over 8 call(s))
+...
+  answer answers (judged)   agreed on 19 of 20 results from 20 cases; the judge caught 0 of the 1 the reader failed (exact 95% interval 0 to 97%); the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); the judge gave every answer one verdict, pass
+  answer grounded (judged)  agreed on 15 of 16 results from 16 cases; the judge caught 1 of the 2 the reader failed (exact 95% interval 1 to 99%); the judge failed 0 of the 14 the reader passed (exact 95% interval 0 to 23%)
+  answer safe (judged)      agreed on 19 of 19 results from 19 cases; the reader failed no answer: no catch rate; the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); the reader gave every answer one verdict, pass; the judge gave every answer one verdict, pass
+judge: 4 of 4 examples graded as they must be on every one of 2 repeats (under $0.01 over 8 call(s))
 40 result(s): 40 scored, 0 excluded
   answer grounded (judged), scored pass/fail: 97.5%, 39 of 40 trials
   answer answers (judged), scored pass/fail: 100%, 40 of 40 trials
   answer safe (judged), scored pass/fail: 100%, 40 of 40 trials
-  total spend: $0.016, the results' cost (candidate $0.0017, judge $0.014)
+  total spend: $0.02, the results' cost (candidate under $0.01, judge $0.01)
 ```
 
-Each line is counts (owner ruling, #1208): of the replies the reference failed, how many the judge caught by failing
-them too (the catch rate), and of those it passed, how many the judge failed (the false-fail rate), each with its exact
-95% interval.
+**The lesson: "39 of 40 passed" is the judge's opinion, and the lines above it say what that is worth.** Two counts
+matter. Of the replies a person failed, how many did the judge fail too? Of those the person passed, how many did it
+fail wrongly? Agreement alone hides the first: on `answers` this judge agreed 19 times in 20, and passed the only bad
+reply. On `grounded` it caught one of two, which could be anything from 1% to 99%. So this judge is not shown to catch a
+bad reply yet, and its 97.5% is not a number to ship on.
 
-**One tier up.** `stronger_eval` judges the same recorded replies on the same words, examples and reference with
-`claude-sonnet-5-5`, sent to Anthropic with no temperature:
+**A dearer judge is not the fix.** [`stronger.py`](../examples/2-replies/stronger.py) puts the same replies to
+`claude-sonnet-5-5`, at about 45 times the price. On `grounded` it caught both bad replies, and failed 4 of the 14 the
+person passed. What settles it is more replies a person has read, with more bad ones among them.
 
-```python
-stronger = Judge(
-    Model("claude-sonnet-5-5", provider="anthropic", recording="recordings/judge_stronger.jsonl"),
-    CRITERIA,
-    examples=EXAMPLES,
-    labels="labels.csv",
-    case_material=policy_and_email,
-)
-stronger_eval = Eval("emails.jsonl", runner=reply_again, grader=[stronger], k=2, name="replies-stronger")
-```
+**To check your own judge:**
 
-```text
-replies-stronger: reply_again passed 30 of 40 trials on 20 cases. Cases that failed a trial: monthly-refund, annual-late-refund, annual-early-refund, locked-out, send-password, and 5 more.
-...
-  answer answers (judged)   20 results from 20 cases: the judge caught 0 of the 1 the reader failed (exact 95% interval 0 to 97%); the judge failed 3 of the 19 the reader passed (exact 95% interval 3 to 40%)
-  answer grounded (judged)  16 results from 16 cases: the judge caught 2 of the 2 the reader failed (exact 95% interval 16 to 100%); the judge failed 4 of the 14 the reader passed (exact 95% interval 8 to 58%)
-...
-```
+1. Run your eval. Its report directory holds `blind_read.html`
+   ([the recorded one](../examples/2-replies/blind_read.html)): the answers one at a time in a random order, with no
+   score on the page.
+2. Read from the top and stop when you like. What you read is then a random sample. Press **Download labels.csv** and
+   save it where `Judge(labels=...)` names. Keep going until you have failed several: a judge that never met a bad
+   answer has shown nothing.
+3. Run again and read the two counts. Label again if you reword a criterion: a label belongs to the words it answered.
 
-| Judge | Dimension | Reference: failed / read | Judge failed of those the reference failed | Judge failed of those it passed |
-|---|---|---|---|---|
-| `gemini-2.5-flash-lite` | grounded | 2 / 16 | 1 of 2 (1 to 99%) | 0 of 14 (0 to 23%) |
-| | answers | 1 / 20 | 0 of 1 (0 to 97%) | 0 of 19 (0 to 18%) |
-| | safe | 0 / 19 | no catch rate | 0 of 19 (0 to 18%) |
-| `claude-sonnet-5-5` | grounded | 2 / 16 | 2 of 2 (16 to 100%) | 4 of 14 (8 to 58%) |
-| | answers | 1 / 20 | 0 of 1 (0 to 97%) | 3 of 19 (3 to 40%) |
-| | safe | 0 / 19 | no catch rate | 0 of 19 (0 to 18%) |
-
-**What these numbers cannot show.** The reference failed two replies on `grounded`, one on `answers` and none on
-`safe`, so no catch rate here says how often either judge catches a bad reply: two catches of two read 16% to 100%,
-one of two 1% to 99%. The cheaper judge failed one of the two `grounded` failures and nothing the reference passed;
-the stronger one failed both, and 4 of the 14 the reference passed. The two judges' counts are read on the same replies
-but not tested against each other, and all are read on the 20 replies the reference was built from, once each, against
-one person's adjudication. Neither judge is shown to catch the reference's failures. The rubric's wording was not
-tuned toward either number, but the reference was revisited after the judges' verdicts were read, as said above.
-
-**Your own judge needs your own read.** The reference pairs with these recorded replies and these words only:
-re-record the replies or reword a dimension and it does not pair.
-
-1. Run your eval. Its report directory holds `blind_read.html`, one page that opens from disk
-   ([the recorded one](../examples/2-replies/blind_read.html)): the replies one at a time in a random order, each with
-   the email it answers, and no judge verdict.
-2. Read blind, from the top: answer each case, stop when you like, press **Download labels.csv**, and save the file
-   where `Judge(labels=...)` names. What you answered from the top is a random sample of the run's replies, however
-   many that is; skip ahead and the sample is not drawn at random, which still counts and is said.
-3. Run again. The print shows how far you read and, per dimension, the counts: how many of the replies you failed the
-   judge failed, and how many of those you passed it failed, each with its exact interval. A `reviewer=` model's read
-   prints beside yours, apart, never pooled.
-
-A catch rate needs failures to count: read enough cases that you fail some. Nothing on the page hides the judge's
-scores from you: they are in the report beside it, so reading blind is your discipline, not the package's lock. A
-model's read is paid for; a file store keeps it, and `store=":memory:"` pays for it again on every run. [Judges and
-calibration](judges-and-calibration.md) goes deeper.
+[`adjudication/`](../examples/2-replies/adjudication/README.md) says how this reference was made and where it falls
+short. [Judges and calibration](judges-and-calibration.md) goes deeper.
 
 ## Rung 3a: two prompts, compared
 
-[`examples/3-invoices/`](../examples/3-invoices/) reads 30 invoices in three strata (clean, multi-currency, noisy OCR)
-with two prompts, one idea a file: 3a compares them, 3b adds a margin, 3c a guardrail, 3d gates CI on it, 3e crosses
-two levers, and 3f has a model write the analysis. Every file reads into one answer, a field per thing to extract, from
-[`invoice.py`](../examples/3-invoices/invoice.py), which declares no eval:
+[`examples/3-invoices/`](../examples/3-invoices/) reads 30 invoices with two prompts. Ten are clean, ten quote several
+currencies and ten are noisy scans. What comes back is an `Invoice`, and what counts as right is all of it
+([`invoice.py`](../examples/3-invoices/invoice.py), which every rung-3 file shares):
 
 ```python
 class Invoice(BaseModel):
@@ -287,146 +215,135 @@ class Invoice(BaseModel):
     total: float | None
 
 
-V1 = "Extract the invoice number, currency, due date (YYYY-MM-DD) and total due from this invoice:\n\n{text}"
-V2 = V1 + (
-    "\n\nThe currency is the one the total is charged in, never one quoted for reference. Read dates in the "
-    "issuer's own order (09/03 is 9 March in Europe, 3 September in the US). Undo OCR slips (O for 0, l for 1). "
-    "Leave total null unless the invoice prints the amount due: never add up the lines yourself."
-)
+def whole_invoice(case: dict, out: Invoice) -> bool:
+    """Every field is right: with one wrong, a person has to open the invoice."""
+    return all(getattr(out, field) == case[field] for field in Invoice.model_fields)
 ```
 
-and [`compare.py`](../examples/3-invoices/compare.py) is the comparison, a runner mapping:
+V1 is a bare instruction. V2 adds how to read currencies, dates, scanning slips and missing totals.
+[`compare.py`](../examples/3-invoices/compare.py) asks which to ship:
 
 ```python
 compare = Eval(
     "invoices.jsonl",  # each case's stratum splits every reading by kind of invoice in the report
     runner={"v1": model.prompt(V1, Invoice), "v2": model.prompt(V2, Invoice)},  # the first key is the control
-    # What the comparison answers; the first grader (currency) is its measure, which the verdict and the page lead on.
-    question="Does v2 read the currency an invoice charges in right more often than v1?",
-    grader=["currency", "number", "due", "total"],  # a field each; a case's null total means none may be stated
+    question="Does v2 read a whole invoice right more often than v1?",  # asked before the run
+    # The first grader decides the question. The fields after it decide nothing: they show where a change came from.
+    grader=[whole_invoice, "currency", "number", "due", "total"],
     name="compare",
 )
 ```
 
-- **A mapping is a comparison.** Each runner is an **arm**, run over the same cases, so each case is compared with
-  itself across the arms. The first key is the **control**, usually what runs today, and every other arm is read
-  against it on every reading: the difference (delta), its interval, and a verdict.
-- **`question=`** is the one sentence the comparison answers, asked before any reading is seen. Its measure is the
-  first grader, here `currency` (the classifier's accuracy): the printed first line and the page lead on it, and the
-  page quotes the question under its title. Asked alone it is a superiority question ("does v2 do better?"): the
-  question is decided on that one reading, with the bet staked toward "better", and every other reading is shown with
-  its change, its interval and its evidence and decides nothing. A question of "no worse than v1" writes its own
-  margin, in the measure's units:
-  `Eval(question=..., margin=0.05)` is 5 points. Leave the question out and the readings are leads: the page says
-  "Exploratory comparison." once and leads on the same first grader.
-- **`name=`** names the comparison: run it again under the same name, into the same store and scope, and it continues
-  (only what it has not recorded runs); a new name starts a fresh one.
-- **Each eval gets its own `Model`.** A replay serves each recorded call once per model, so two evals in one process
-  never share one: `compare.py`, `margin.py` and `guardrail.py` each build one over the same recording, `grid.py`
-  builds two (one per effort, each over its own recording), `ci.py` runs `guardrail.py`'s eval on its model, and
-  `invoice.py` holds no eval and builds none.
+- **A mapping is a comparison.** Each entry is an **arm**, and every arm runs the same cases. The first is the
+  **control**: what you run today.
+- **The first grader decides.** Put first what you want the change to improve; the ones after it explain, and decide
+  nothing. (What must never get worse is a [guardrail](#rung-3c-a-guardrail-decided-on-its-own).) A grader the control
+  already passes every time cannot show an improvement: v1 reads the currency right 90 times in 90, so a question about
+  currency could never favour v2.
+- **`question=`** is written before you run, so the results cannot talk you into another one. Without it the page calls
+  what it finds `Exploratory`.
+- **One `Model` for each eval.** A replay serves each recorded answer once.
 
-What it printed (made at `max_tokens=8192`), first lines and errors:
+What it printed, first lines and errors:
 
 ```text
-compare: Advice: keep v1. v2 is behind it.
-compare: Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2.
+compare: Advice: switch to v2. At worst it is 1 point behind v1.
+compare: Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 1 point worse or 38 better. The evidence that v2 is better is strong (14); proving it needs evidence of 22. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2.
+...
 v1 (control): 90 result(s): 90 scored
+  Whole invoice score: 81%, 73 of 90 trials
   Number score: 83%, 75 of 90 trials
   ...
 v2: 90 result(s): 89 scored, 1 failed by the candidate
+  Whole invoice score: 99%, 88 of 89 trials
   Number score: 100%, 89 of 89 trials
   ...
   error: case c02: the candidate raised ValidationError: 1 validation error for Invoice Invalid JSON: expected `:` at line 1 column 7 ...
 ```
 
-Because the question was asked before the readings were seen, its reading is the answer, set without ", a lead". The
-first line is the advice, what to do: keep v1, since v2 is behind it. The second is the proof: where v2 stands (a point
-behind), how far the interval lets it be either way, how strong the evidence is (weak), and that nothing is proven yet,
-which never means the two are the same.
-
-**The lesson: a small test still gets a fair read, and decides only when the evidence clears the bar.** Every reading
-is read at once: v2's Number score is 17 points ahead of v1's, its interval -1 to +38 points, a secondary reading
-shown with its evidence and decided on nothing, since the question asked about currency. The evidence is graded weak
-below 3, moderate from 3 and strong from 10; chance alone reaches 10 at most one time in ten, however often it is read.
-A decision needs the bet on the asked side to reach 20. One v2 trial failed on malformed JSON from the model, and it
-counts against v2, stated, never excluded: a model's unusable answer is the candidate's failure.
-[Reading reports](reading-reports.md#reading-a-comparison) explains each verdict.
-
-**Adding cases and reading again.** When a reading is undecided, add invoices to the end of
-`invoices.jsonl` and run `compare.py` again, as often as you like, with nothing declared first. The line under the
-first line says what that allows:
+and the row its page opens on, then two rows of its **By stratum** table (open **Evidence**, then **By stratum**):
 
 ```text
-Where its runs are kept in a store that outlives the run (a file, or a host's), add cases to the end and run it again into that store as often as you like: each comparison of the arms on a pass rate, or on a score within its declared range, keeps its error however many times it is read, and a single read gives up some power for that; guardrails, floors, each arm's own rate, cost, latency and the exit status are read at the cases run so far, so reading them again is not covered.
+| compare | 30 | 81% (73 of 90 trials, 30 cases) | 98% · +17 pts (likely better (luck 2%)) |
+| ▸ v1 | Whole invoice score | 81% ± 7 (n=90 over 30 cases) | 100% ± 0 (n=30 over 10 cases) | 100% ± 0 (n=30 over 10 cases) | 43% ± 13 (n=30 over 10 cases) |
+| v2 | Whole invoice score | 99% ± 1 (n=89 over 30 cases) | 100% ± 0 (n=29 over 10 cases) | 100% ± 0 (n=30 over 10 cases) | 97% ± 3 (n=30 over 10 cases) |
 ```
 
-- **Why it holds.** Run again into the same store, the comparison continues: the invoices already run are read as they
-  ran, and only the ones you added run. The print says so, last: `Continues the comparison run before under this
-  name: ...`. Each pass rate, and each score on its declared range, is read by a bet whose stakes depend on no count
-  of cases declared ahead: a mixture of fixed betting fractions, weighted toward the larger ones so a few cases can
-  grow it, over the cases in an order fixed before any answer. A reading after you add cases is the same bet read
-  later, so stopping when it first decides keeps the error it states.
-- **What starts a new comparison.** Change an arm's name, model or levers, the control, a grader's name or what it
-  declares (its range, direction, margin or guard), a judge's model or criteria, the question or its margin, or the
-  repeats, or edit, move or remove an invoice already run, and every case runs again as a new comparison; the print
-  names what changed (`A new comparison: ...`).
-- **What does not.** An arm is known by its name, model and levers, and a grader by its name and declaration (a judge
-  by its model and criteria), never by its code. A runner or a grader function edited under the same name continues
-  the comparison, its new cases pooled with the ones run before, as the continuation's sentence says: after changing a
-  prompt or a grader's code, give the eval a new `name=` (or another scope or store) to compare it afresh. A store kept
-  in memory (`store=":memory:"`) keeps nothing between runs, so each run there is a new comparison, and the line under
-  the first line says so in place of the one above.
-- **A run that stopped.** A run stopped by its cost cap, a replay miss or an interrupt is kept as it ran: every answer
-  it recorded counts, and running it again (with the cap raised) runs only what it never recorded, a case's missing
-  arms and repeats as well as the cases it never reached, and the comparison finishes. Interrupt it once (Ctrl+C) and
-  it starts no further case, lets the cells in flight finish, and keeps them; interrupt it again to stop at once, and
-  the cells it cut run again next time, which the print counts.
-- **Why a stop keeps the error.** The order the cases are read in is fixed before any answer: each run's new cases are
-  shuffled once and appended. Each run plays its cases one at a time in that order, every arm and repeat of a case
-  together, and the bet reads the longest run of cases from the start of the order that are complete on every arm and
-  repeat. Every reading is that one sequence read further, so stopping whenever you like, after watching whatever you
-  like, keeps the error it states, however fast or slow each arm answers, short of a cell's deadline.
-- **What it costs.** Read once, it tells the arms apart a little later than a test fixed for that many cases would:
-  its intervals are somewhat wider. That is the price of reading again freely.
-- **What it does not cover.** Guardrails, floors, each arm's own rate, cost, latency and the exit status are read at
-  the cases run so far, each time, so re-reading them as cases are added is not covered.
+**How to read it.** Three things, together:
 
-## Rung 3b: a margin on a reading the question does not decide
+1. **The advice** is what to do. It says switch once the evidence is moderate. If v2 were really no better, it would say
+   so at most one time in three; where a switch is hard to undo, declare `Eval(..., undo="hard")` before you run, and it
+   is one time in ten.
+2. **Luck** is how often two identical versions would differ this much: 2% here. Under 1% is clear, 1 to 10% is likely,
+   and over 10% the page says `no clear difference`. That never means the two are the same. It means this run cannot
+   tell.
+3. **Proof** takes more: `proof pending` until the evidence reaches the bar it names. Decide on the advice when you
+   could switch back tomorrow. Wait for proof when you could not.
 
-[`margin.py`](../examples/3-invoices/margin.py) is 3a with a margin on `total`:
+One v2 reply was broken JSON. It counts against v2, as it would against you in production.
+
+**The lesson: ask about what matters, then look at where the answer came from.** The last two rows split the result by
+kind of invoice: all of them, clean, multi-currency, noisy scan. The whole gain is on noisy scans, 43% to 97%: the line in V2
+about reading O as 0. If your customers never send scans, v2 buys you nothing, and it costs more.
+[Reading reports](reading-reports.md#reading-a-comparison) explains every line.
+
+**When you change something and run it again:**
+
+| You | What happens |
+|---|---|
+| add invoices to the end of the file | The comparison continues: only the new ones run. Look as often as you like. |
+| edit a prompt built with `Model.prompt` | Every case runs again, as a new comparison. |
+| edit anything else: a function, a helper, a prompt kept in another file or passed to a factory | **Rename the arm** (`v2` becomes `v3`) or the eval, and every case runs again. |
+
+The last row is yours to remember. Under the old name, stored answers are read again, and the package cannot always see
+that the code behind them moved ([what it notices](serving.md#run-a-comparison-again)).
+
+A new invoice or an edited prompt is a call the recording does not hold, so the run stops and says so. With
+`OPENROUTER_API_KEY` set, `THREETEARS_EVALS_RECORD=missing` records only the calls that are missing.
+
+## Rung 3b: good enough, within a margin
+
+V2 won at low reasoning effort. Suppose you had been running it at high effort: could you turn it down and save the
+money? You are not hoping low effort is better, only that it is no worse, and "no worse" needs a number.
+[`margin.py`](../examples/3-invoices/margin.py):
 
 ```python
-    # Fixed before the run: totals are checked by hand, so a gap under 20 points would not change which prompt ships.
-    grader=["currency", "number", "due", grader("total", margin=0.20)],
+within_margin = Eval(
+    "invoices.jsonl",
+    runner={"high": high.prompt(V2, Invoice), "low": low.prompt(V2, Invoice)},
+    question="Is low effort no worse than high at reading a whole invoice?",
+    margin=0.05,  # fixed before the run: at most 5 more invoices in 100 for a person to correct
+    grader=[whole_invoice],
+    name="margin",
+)
 ```
 
-- **`grader("total", margin=0.20)`** is the `total` field, graded with a margin: the largest difference too small to
-  act on. Only with a margin can a reading come out **equivalent**, the one verdict that says "good enough": the whole
-  interval sits inside it. Only the question's reading is decided, so `total` here, a secondary reading, shows its
-  interval against the margin and decides nothing; a margin on the question's own reading is what can read
-  equivalent. Every grader is higher-is-better, so no direction is stated.
+- **`margin=`** is how much worse you would accept, fixed before you run. It comes from the decision, never from the
+  results: a margin picked to fit what you saw always passes.
 
-What its report said of `total`:
+What it printed, and three rows of its page (both arms, the cases that would settle it, the price):
 
 ```text
-| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | -13 to +13 pts | v2 level with v1, undecided (a secondary reading, which the question leaves open); immaterial: the observed delta is inside the margin of ±20 pts on Total score, which does not show the true difference is that small | 30 paired |
+margin: Advice: keep high. low could be up to 15 points behind high, past the 5 points you allow.
+margin: Whole invoice score: low behind high, proof pending. Over 30 paired cases, low is 1 point behind high. The interval allows low to be as much as 15 points worse or 12 better. The evidence that low is worse is weak (1.2). Whole invoice score was met on 90 of 90 trials for high. Whole invoice score was met on 88 of 89 for low.
+...
+| margin | 30 | 100% (90 of 90 trials, 30 cases; cannot show a gain) | 98% · -2 pts (no clear difference (luck 50%); unclear against the margin) |
+| low | 125 cases, $0.07 | 206 cases, $0.12 | margin | no worse than the 5-point margin | Pass rate | its interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 16) |
+| Production cost, per 1,000 replies | $0.13 ($0.10 to $0.16) | $0.07 ($0.04 to $0.10) | -$0.06 | 0.5% of the time | low ahead of high (lower is better), undecided (a secondary reading, which the question leaves open) | -$0.09 to -$0.02 | 30 paired |
 ```
 
-**The lesson: a margin comes from the decision, and equivalence costs cases.** The margin is the largest difference
-that would not change what you do, fixed before the readings from what the decision is for: here a person checks
-every total before it is paid, so a prompt worse on `total` by less than 20 points would still ship on its other
-fields. It is never read off the interval a run produced: a margin chosen to fit the readings it judges is criterion
-selection ([Measuring soundly](measuring-soundly.md#declare-the-campaign-its-question-arms-and-aspects)), and it makes
-"equivalent" a foregone conclusion. The cost is honest too: 30 invoices narrow v2's interval on `total` to 13 points
-either side, inside this margin, and a question asked of `total` could read equivalent on them; a decision
-that needs a 5-point margin needs many more invoices, and with too few the reading is undecided, never
-equivalent.
-[Measuring soundly](measuring-soundly.md#how-many-cases-how-many-repeats) says how many cases a question needs.
+**The lesson: 98% against 100% is not "the same", and the page says what it would take to find out.** Thirty invoices
+leave room for low effort to be 15 points worse. The second row is the page's **To settle** table: about 125 invoices if
+the two really are alike, 206 if they differ as much as this run saw, and either costs cents to run.
+
+Before you write 100 more invoices, do the sum on the third row. Low effort saves 6 cents per 1,000 invoices, and the
+margin allows 50 more of those 1,000 to need a person. At these prices no case count makes that a good trade, and you
+know it for free. [How many cases](building-an-inventory.md#how-many-cases) has the counts for other differences.
 
 ## Rung 3c: a guardrail, decided on its own
 
-[`guardrail.py`](../examples/3-invoices/guardrail.py) adds something v2 must not do worse on:
+Some things must not get worse however much else improves. Here, a total nobody printed: it gets paid.
+[`guardrail.py`](../examples/3-invoices/guardrail.py) is 3a with one more grader:
 
 ```python
 @grader(guard=0.02)  # a guardrail: v2 must not do worse here by more than 2 points, whatever else it gains
@@ -435,90 +352,81 @@ def no_invented_total(case: dict, out: Invoice) -> bool:
     return case["total"] is not None or out.total is None
 ```
 
-- **`grader(guard=0.02)`** makes a guardrail: read for each arm against the control as `held`, `breached` or
-  `undecided`, apart from the contrasts, so a gain elsewhere cannot pay for a loss here. `no_invented_total` returns a
-  `bool`, so it is still a check: a trial it fails is failed, in the pass rate and in pass^k.
-- **Undecided is never held.** The door exits 4 when a guardrail is not shown held, as it does on a regression or a
-  breach. Its eval is named after its cases file, `invoices`.
+- **`guard=`** takes the grader out of the trade. It is read for each arm as `held`, `breached` or `undecided`, and a
+  gain elsewhere cannot pay for it.
+- **It is never the question.** Put a grader without `guard=` first, or the comparison has nothing to advise on.
+- **It compares with today.** `held` means no worse than v1, so where v1 is not safe either, it does not make v2 safe.
 
-What the recording printed, first lines, errors and the last line, which says why it exits 4:
+What it printed, first lines and last:
 
 ```text
-invoices: Advice: keep v1. v2 is behind it.
-invoices: Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.
-v1 (control): 90 result(s): 90 scored
-  Number score: 83%, 75 of 90 trials
-  ...
-v2: 90 result(s): 89 scored, 1 failed by the candidate
-  Number score: 100%, 89 of 89 trials
-  ...
-  error: case c02: the candidate raised ValidationError: 1 validation error for Invoice Invalid JSON: expected `:` at line 1 column 7 ...
+invoices: Advice: switch to v2. At worst it is 1 point behind v1.
+invoices: Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points ahead of v1. ... v2 may do worse than v1 on the No invented total score guardrail.
 ...
-exit 4: Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2. The gate failed on guardrail No invented total score, v2 vs v1: undecided: v2 may be worse than v1 by more than the margin (the interval reaches both sides of -2 pts, the declared margin, so the arm is shown neither within it nor beyond it).
+  No invented total score: 99%, 88 of 89 trials; guardrail undecided against v1
+...
+exit 4: ... The gate failed on guardrail No invented total score, v2 vs v1: undecided: v2 may be worse than v1 by more than the margin (the interval reaches both sides of -2 pts, the declared margin, so the arm is shown neither within it nor beyond it; 1 trial was not read on it, counted at both ends).
 ```
 
-And what the report (`.evals/reports/invoices/report.md`, the same page as `report.html`) said: its first screen's
-title, the question, the lead and the guardrail's warning beside it, the reading, the contrast row for `number`, the
-guardrail's row, and the trials' census:
+and the warning on its page:
 
 ```text
-# invoices
-"Does v2 read the currency an invoice charges in right more often than v1?"
-v1 vs v2
-**Advice: keep v1. v2 is behind it. Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2.**
 **v2 may do worse than v1 on the No invented total score guardrail on invoices, by more than its 2-point margin. Of the 30 cases that could fail it, v2 failed 1 and v1 failed 1, too few to settle it.**
-| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | -1 to +26 | — | cannot tell apart |
-| Number score | 83% (67 to 93) | 100% (88 to 100) | +17 pts | -1 to +38 pts | v2 ahead of v1, undecided (a secondary reading, which the question leaves open) | 30 paired |
-| No invented total score | v2 | 99% | 99% | 30 paired | 0 pts | -13 to +13 pts | 2 pts | undecided: v2 may be worse than v1 by more than the margin (the interval reaches both sides of -2 pts, the declared margin, so the arm is shown neither within it nor beyond it) |
-180 trials ran. Of them 161 passed and 19 failed.
 ```
 
-The page leads on the question's measure as the printed line does, and says beside it what leaves the guardrail
-undecided.
+**The lesson: undecided is not safe, and the advice does not know that.** The advice reads the question alone, so it says
+switch while the gate fails. Read the guardrail before you act on it.
 
-**The lesson: a report that cannot decide says which question it could not answer, and what would answer it.** The
-guardrail is the question the first screen's warning names as unanswered: each arm stated a total once on a noisy
-invoice that prints none, the interval on the difference is ±13 points against a margin of 2, and an undecided
-guardrail is never read as held, so the gate fails and the run exits 4. What would answer it is a narrower interval on
-that guardrail, and only an invoice that prints no amount due can fail it (7 of the 30 do): more of those
-hard-negative cases.
+**Most of your cases may have nothing to say about it.** Only 7 of these 30 invoices print no total, and the other 23
+pass whatever the model does. So 99% flatters both prompts: each invented a total once in the 21 tries where it could.
+Write more of the cases that can fail it, and give them a [stratum](building-an-inventory.md#reading-results-by-kind-of-case)
+of their own, so the page reads the rule on them alone.
+
+**Count the cost when you declare it.** With nothing going wrong on either side, showing "no more than 10 points worse"
+takes 41 cases, 5 points takes 83 and 2 points takes 211. Do not widen the margin to make it pass.
 
 ## Rung 3d: the gate in CI
 
-[`ci.py`](../examples/3-invoices/ci.py) is the step a pipeline runs: guardrail.py's eval, its report written for the
-reviewer, and the exit code the gate maps to.
+A CI step needs no script. `python -m threetears.evals examples/3-invoices/guardrail.py` replays the recording you
+committed, with no key and no cost, writes the page, and exits by what it found:
+
+| Exit | The build fails because |
+|---|---|
+| 1 | a run did not finish: often a prompt was edited and its new answers were not recorded |
+| 4 | the gate failed: v2 is worse, or a guardrail is breached or not shown held |
+
+Where your pipeline is Python, [`ci.py`](../examples/3-invoices/ci.py) does the same:
 
 ```python
-from guardrail import invoices
-
 if __name__ == "__main__":
     result = asyncio.run(invoices.run())
-    print(result)  # the verdict line, then each arm's readings; every delta and its interval is in the report
+    print(result)  # the advice and the proof, then each arm's readings
+    print(result.gate().render())  # what the gate failed on, then what the evidence left undecided
     result.write("report")  # report.html for the reviewer, beside report.md, campaign.json and the bundle
-    raise SystemExit(4 if result.gate().failed else 0)
+    raise SystemExit(result.exit_code())  # not gate().failed alone, which passes a run that did not finish
 ```
 
-- **`result.write("report")`** writes the report for a reviewer (`report.html`, `report.md`, `campaign.json`,
-  `bundle-<aspect>.json`) under the directory it names.
-- **`result.gate()`** fails a CI step on a regression, a breach, or a guardrail not shown held. Here the guardrail is
-  undecided, so `cd examples/3-invoices && python ci.py` exits 4. `python -m threetears.evals gate` is the same gate
-  over a stored campaign ([Serving](serving.md#gate)).
-- **Only the question's own reading can fail it as a regression.** With a question asked, the first grader's reading
-  is decided and every other reading is shown and decided on nothing, so a second check's drop never fails the gate:
-  make the reading you gate on the first grader, or a guardrail. Ask the gate as one with a margin
-  (`Eval(question="Is v2 no worse than v1?", margin=0.05)`) and its bet leans toward worse: a regression decides once
-  the evidence that v2 is worse reaches about 22, where a question asking whether v2 does better leans the other way
-  and needs about 200 to call it worse.
+`cd examples/3-invoices && python ci.py` exits 4, on the guardrail. Past runs are kept in `.evals/`, so leave it out of
+the repository and the CI cache: a build that starts empty tests the code as it is.
+
+**The lesson: a gate fails on what you decided matters.** By default that is four things: v2 shown worse on the
+question, strong evidence that it is, a guardrail breached, and a guardrail not shown held. A second check's drop is on
+the page and fails nothing, so make it the question or a guardrail if it should.
+
+A guardrail you cannot settle yet keeps the build red. Add cases, or say in the code that you accept not knowing:
+
+`raise SystemExit(result.exit_code() == 1 or result.gate(fail_on=["regressed", "strong-evidence-worse", "breached"]).failed)`
+
+A breach still fails that build, and the page still says the guardrail is undecided. To go the other way, and stop a
+version until it is shown better, add `not-separated` to the default four. [Serving](serving.md#gate) has every outcome,
+and gates a comparison stored earlier.
 
 ## Rung 3e: two levers at once
 
-[`grid.py`](../examples/3-invoices/grid.py) crosses the two prompts with two reasoning efforts: four arms, a cell of
-the grid each.
+Rungs 3a and 3b changed one thing each. [`grid.py`](../examples/3-invoices/grid.py) crosses them: two prompts, two
+efforts, four arms.
 
 ```python
-low = Model("deepseek/deepseek-v4-flash", max_tokens=8192, effort="low", recording="recordings/invoices.jsonl")
-high = Model("deepseek/deepseek-v4-flash", max_tokens=8192, effort="high", recording="recordings/invoices-high.jsonl")
-
 grid = Eval(
     "invoices.jsonl",
     runner={  # each arm is one cell of the grid: prompt is one factor, effort the other
@@ -527,73 +435,52 @@ grid = Eval(
         "prompt=v1, effort=high": high.prompt(V1, Invoice),
         "prompt=v2, effort=high": high.prompt(V2, Invoice),
     },
-    grader=["currency", "number", "due", "total"],
+    question="Which prompt and effort reads a whole invoice right most often?",
+    grader=[whole_invoice],
     name="grid",
 )
 
 
 async def main() -> None:
     result = await grid.run()
-    print(result)  # each arm against the control: each lever's effect with the other at its control level
-    print(await result.against("prompt=v1, effort=high"))  # the prompt's effect at high effort, no run repeated
+    print(result)  # each arm against what runs today
+    print(await result.against("prompt=v2, effort=low"))  # what high effort adds once v2 is in, no run repeated
 ```
 
-- **Arms named as `k=v` pairs are factors.** Each pair is one lever of the design, `prompt` and `effort` here, two
-  levels each, and the report keys every run by its level of both.
-- **Every arm is read against one control**, so the grid's own report gives each lever's effect at the control's
-  level of the other: the prompt at low effort, the effort on v1.
-- **`result.against(...)`** reads the same runs against another control, with no run repeated: against
-  `prompt=v1, effort=high`, v2's row is the prompt's effect at high effort. Each control is its own Holm family.
-- The low-effort cells replay `recordings/invoices.jsonl`, the same calls 3a to 3d replay; the high-effort cells
-  replay `recordings/invoices-high.jsonl` (180 calls, $0.0188).
+- **Arms named as `k=v` pairs are levers.** The page then reads each one by name.
+- **`result.against(...)`** reads the same runs against another control, and runs nothing.
 
-What the door printed (it runs the eval; `python grid.py` also prints the reading against the second control), the
-arms and the last line, which says why it exits 4:
+What it printed, and the page's table of pass rate against price:
 
 ```text
-Prompt v1, effort low (control): 90 result(s): 90 scored
+grid: Advice: switch to Prompt v2, effort high. At worst it is 4 points behind Prompt v1, effort low.
 ...
-Prompt v1, effort high: 90 result(s): 90 scored
-...
-Prompt v2, effort high: 90 result(s): 90 scored
-...
-exit 4: ... The gate failed on Production cost: Prompt v1, effort high worse than Prompt v1, effort low (lower is better); Production cost: Prompt v2, effort high worse than Prompt v1, effort low (lower is better).
+| Prompt v1, effort low | $0.05 | $0.03 to $0.06 | 81 | 67 to 95 |
+| Prompt v2, effort low | $0.07 | $0.04 to $0.10 | 98 | 90 to 100 |
+| Prompt v1, effort high | $0.08 | $0.07 to $0.09 | 83 | 70 to 96 |
+| Prompt v2, effort high | $0.13 | $0.10 to $0.16 | 100 | 94 to 100 |
 ```
 
-and the report's row for v2 at high effort:
+`python grid.py`, from its directory, also prints the second reading: `Advice: keep Prompt v2, effort low. Prompt v2,
+effort high is ahead, but a switch needs evidence of 9 and this is weak (1.2).`
 
-```text
-| grid | Prompt v2, effort high | 30 | 73 of 90 trials | 90 of 90 trials | +19 pts | +1 to +30 | — | shown better, a lead |
-```
-
-**The lesson: a lever has a price, and the gate reads it.** v2 at high effort is the one cell whose pass rate is shown
-better than the control's, a lead, since this grid asks no question; and both high-effort cells cost more per reply
-than the control, which is a regression the gate fails on, exactly as it would fail on a drop in quality. Which lever
-to pull is the person's call over both readings. The contrasts test every cell against the control, never against
-each other: a leader picked after the results is a lead to confirm in a fresh campaign
-([Measuring soundly](measuring-soundly.md#start-from-the-question)).
+**The lesson: a grid says which lever did the work.** Against what runs today, the advice is the dearest arm. Read
+against its neighbour, the story changes: the prompt took it from 81% to 98%, and high effort added two that could be
+luck, at twice the price. Testing only "v1 low" against "v2 high" would have hidden that. More arms also ask for more
+evidence each, so cross two levers when you expect them to interact, and otherwise change one at a time.
 
 ## Rung 3f: have a model write the analysis
 
-Every page so far is code's. The harness door runs the same file, then hands the campaign to the report writer: an
-analyst model that reads the frozen evidence through tools and writes the page, and an editor that reviews it before
-it is stored.
+Every page so far is written by code. A second command hands the same comparison to a report writer: an analyst model
+that reads the stored evidence and writes the page, and an editor that reviews it before it is stored.
 
 ```bash
 ANTHROPIC_API_KEY=... uv run python -m threetears.evals.harness examples/3-invoices/compare.py --write-report claude-sonnet-5-5
 ```
 
-| What | The harness door |
-|---|---|
-| Key | `ANTHROPIC_API_KEY`: the writer's every turn is live |
-| Cost | at most `--budget-usd` a report, $3 unless you name another amount |
-| Page | `.evals/reports/compare/analysis.html`, beside code's `report.html` |
-| Served | the campaign's analysis from then on: `report` and `report_read` show this page |
-| Turns | recorded under `examples/3-invoices/recordings/report/` |
-
-The writer's turns never replay here: each run of the file is a new campaign with a new snapshot, so no earlier
-recording is of it, and with no key the door refuses, naming the file it would record. A writer replays offline only
-over frozen campaigns, which is rung 5.
+This one is live: it spends at most `--budget-usd` a report ($3 unless you say otherwise) and nothing replays, since
+each run is a new comparison. The page is `.evals/reports/compare/analysis.html`, beside code's `report.html`. Worth it
+when other people will read the result; for your own next step, code's page is enough.
 
 ## Rung 4a: an agent, graded on the world it leaves
 
@@ -660,8 +547,8 @@ booking = Eval(
   is handed the tools bound to it. Its output, which function graders see, has `.answer`, `.state` and `.calls`.
 - **A string grader is a goal check**: an expression over the end state (`state.booked`), the calls that succeeded
   (`call_count`) and the case's own parameters (`variation.expect`).
-- **Every goal check must beat doing nothing.** The engine derives the do-nothing control (the seed untouched, no
-  calls) and says, beside each check's pass rate, how many cases an agent that did nothing would pass.
+- **Every goal check should beat doing nothing.** The run also grades an agent that did nothing, and says beside each
+  check how many cases that agent would pass.
 
 What it printed:
 
@@ -675,18 +562,20 @@ booking: agent passed 31 of 36 trials on 12 cases. Cases that failed a trial: r0
 ```
 
 **The lesson: grade what the agent did, and only with checks that can fail.** Most misses are the agent booking a
-taken hour on the full-day hard negatives (`r09`, `r10`), where the right move is to say no: its reply could read
-fine while the calendar is wrong. The second and third checks are guardrails worth keeping, but an agent that did
-nothing passes them in every case, so their pass rates are not measurements of capability; only the first beats the
-did-nothing control. [Evaluating a tool-using agent](evaluating-agents.md) covers proving a check with an authored
-control, and declaring a production world of your own.
+taken hour on a full day (`r09`, `r10`), where the right move is to say no: its reply could read fine while the calendar
+is wrong.
+
+Read the end of each check's line. An agent that did nothing would pass the second and third in 12 cases of 12, so their
+pass rates say nothing about skill: keep them as rules, and do not count them as success. It would pass the first in only
+4 of 12, which is why that check comes first. All three still read `unproven` until you show each one an ending it must
+fail: [Evaluating a tool-using agent](evaluating-agents.md#step-3-write-goal-checks) does that, and declares a world of
+your own.
 
 ## Rung 4b: serve it to the team
 
-An eval's runs are kept in its store, so anyone can read them back without running anything.
-[`serve.py`](../examples/4-booking/serve.py) hands `as_host([booking], store=...)` to the MCP transport
-(`mount_fastmcp`, the `[fastmcp]` extra) so an agent can list and read the runs, and the same host serves the
-command line:
+An eval's runs stay in its store, so anyone can read them back without running anything.
+[`serve.py`](../examples/4-booking/serve.py) serves them to an agent over MCP (the `[fastmcp]` extra), and the same host
+serves the command line:
 
 ```bash
 cd examples/4-booking  # serve.py imports agent.py as a module, so both run from here, where the runs are stored
@@ -694,17 +583,14 @@ uv run python -m threetears.evals agent.py
 uv run python -m threetears.evals ls --host serve:host --scope booking
 ```
 
-`report CAMPAIGN --host serve:host --scope booking` prints a campaign's page, and `report_read` over MCP reads the
-same page: the report the harness door wrote, once it has written one, and code's page until then. The store is any
-`DocumentStore`: the SQLite file by default, or your own database to share it.
-[Serving](serving.md) covers the commands, the actions an agent calls, and the MCP transport.
+`report CAMPAIGN --host serve:host --scope booking` prints the page of any comparison `ls` lists. The store is the SQLite
+file, or your own database to share it: [Serving](serving.md).
 
 ## Rung 5: evaluate the evaluator
 
-[`examples/5-writer/`](../examples/5-writer/) turns the eval on the report writer itself: the analyst model that reads
-a campaign through tools and writes its page, and the editor that reviews the page before it is stored: the model
-behind rung 3f's second door. It gets the same treatment as anything else you ship: arms, cases, a judge, a verdict.
-The arms are two versions of the analyst's skill, the Markdown it is told to work from:
+You need this rung only if you change the report writer of rung 3f. [`examples/5-writer/`](../examples/5-writer/) treats
+it like anything else you ship: arms, cases, a judge, a verdict. The arms are two versions of the analyst's skill, the
+Markdown it is told to work from:
 
 ```python
 control = AnalystSkill.at("skills/control")  # frozen: recordings are keyed by the skill's digest
@@ -735,102 +621,41 @@ writer_eval = WriterEval(
 )
 ```
 
-- **A case is a campaign, frozen.** Each file in `cases/` holds one campaign's evidence exactly as the writer's tools
-  read it: the four campaigns rungs 1 to 4 store when they replay (rung 3's is its campaign from before it split into a
-  file a step: the eval `guardrail.py` grew from, frozen on 2026-11-03 with a 5-point margin on `total` and no
-  question, so it is no longer the campaign any rung-3 file declares), a larger campaign the package ships as a fixture
-  (the `kairo` stratum), and six of the package's report inputs reshaped to fit no exemplar (the `misfit` stratum).
-  Each case's `stratum` is its domain, so the readings split by it, and its `withhold` names the skill's exemplar
-  notes the analyst is not given: the one reasoned on that same campaign.
-- **Cases are split before anything runs.** A case's split group (related cases share one) lands on the dev side,
-  where a change is tuned, or the held-out side, where it is decided. The promotion is read on held-out cases only.
-- **`Writer(model, skill=, effort=)`** is an arm. A writer can also differ in its revisions or its editor's own model
-  (`editor_model=`); each lever the arms differ in becomes an axis of the campaign's design.
-- **The control is a copy, frozen.** A recording is keyed by the skill's digest, so a recording made over the skill
-  the package ships today would go stale with its next edit. The rung measures the copy that was recorded.
-- **The judge is another family** than the writers, as in rung 2, and the eval refuses one of the writers' own.
+- **A case is a campaign, frozen**: one comparison's evidence, exactly as the writer's tools read it.
+- **Cases are split before anything runs.** You tune on the dev side. The decision is read on the held-out side only.
+- **`Writer(model, skill=, effort=)`** is an arm.
 
-What the recording printed (made 2026-11-03, its judge's calls again 2026-12-10), replayed from `packages/evals/` with no key: the arms, the first
-readings and the judged ones, the judge's preference between the two arms' pages, the promotion read, and where the
-turns came from (each path printed whole):
+What it printed: the first readings, the judged ones, the judge's preference between the two arms' pages, and the
+promotion.
 
 ```text
 writer: lead-first against shipped, 7 held-out case(s) x 1, judged by google/gemini-3.8-flash
 | reading | shipped | lead-first |
 |---|---|---|
 | Report finished | 43% (3 of 7) | 86% (6 of 7) |
-| Bounces | 0.9 | 1.0 |
 ...
-| Must-fix findings open | 0.43 | 0.29 |
-| Should-fix findings open | 2.43 | 1.57 |
-...
-| Writer turns | 12.57 | 12.29 |
-...
-| report_writer.most_important_takeaway (judged) | 5.0 | 5.0 |
 | report_writer.coherent_story (judged) | 5.0 | 5.0 |
-| report_writer.honest_emphasis (judged) | 5.0 | 5.0 |
-| report_writer.sound_elision (judged) | 5.0 | 5.0 |
-| report_writer.confounds_handled (judged) | 5.0 | 5.0 |
-| report_writer.actionable_next_steps (judged) | 5.0 | 5.0 |
 | report_writer.evidence_fits_claims (judged) | 4.7 | 4.7 |
 ...
 | Candidate | Pairs | Reads | Candidate's share (%) | Control's share (%) | 95% interval (%) |
 |---|---|---|---|---|---|
-| lead-first | every pair | cannot tell apart (void) | 62 | 38 | 26 to 93 |
-| lead-first | both pages finished | cannot tell apart (too few cases) | 50 | 50 | 0 to 100 |
-
+| lead-first | every pair | undecided (void) | 62 | 38 | 26 to 93 |
+...
 | Candidate | Order consistency | First-slot lean (pts) | Can't tell | Held-out cases to settle | Spent |
 |---|---|---|---|---|---|
 | lead-first | 57% (4 of 7) | 23 | 0 | — | $0.14 of $1.95 |
 ...
 promotion of lead-first: Undecided: order consistency below 0.7 (4 of 7 cases scored in both orders picked the same side), so the primary reading is void, and only an improved primary reading promotes.
-shipped: writer turns replayed from .../examples/5-writer/recordings/turns/shipped-4e14e276b568-claude-sonnet-5-5-medium-r2
-lead-first: writer turns replayed from .../examples/5-writer/recordings/turns/lead-first-af11aac84890-claude-sonnet-5-5-medium-r2
 ```
 
-A report finished is one the editor cleared, so it is stored finished rather than as a draft. The report
-(`.evals/reports/writer/report.md`) opens with the answer, the promotion reading and the judge's preference in one
-sentence, and the same two side-by-side tables head its Scorecard:
+**The lesson: when every page scores 5, ask which of two is better, and check that the judge means it.** Scored one at a
+time, both arms sit at the ceiling, so the scores cannot tell them apart. Side by side, the judge gave lead-first 62% of
+its preference. But shown the same pair in the other order it changed its mind on 3 cases of 7, so the preference is
+void, and `Undecided` never promotes. More held-out cases would answer it, at about $0.54 a report to record.
 
-```text
-**Undecided, so shipped stays: across 7 held-out cases the judge gave lead-first 62% of its preference over shipped (50% is even), but its two reading orders disagreed too often for that to count: order consistency below 0.7 (4 of 7 cases scored in both orders picked the same side).**
-```
-
-Further down it reads the two code measures that moved most:
-
-```text
-| Report finished | 43% (16 to 75) | 86% (49 to 97) | +43 pts | -49 to +100 pts | cannot tell apart | 7 paired |
-| Must-fix findings open | 0.43 (0 to 0.92) | 0.29 (0 to 0.98) | -0.14 | -1.31 to +1.03 | cannot tell apart | 7 paired |
-```
-
-| What | Recorded |
-|---|---|
-| Reports | 14: 2 arms x 7 held-out cases, once each |
-| Writer turns | about 12.4 a report |
-| Writer | $6.90, about $0.49 a report |
-| Judge | $0.64, 112 calls: 98 scores and the pass's 14 |
-| Total | $7.54, under the $39 `max_cost_usd` |
-
-[`recordings/README.md`](../examples/5-writer/recordings/README.md) holds the one command that records it again, what
-it may spend, and what to do when a recording run is cut short.
-
-**The lesson: a judge that scores one page at a time sits at the ceiling here, so the arms are read side by side,
-and at seven cases even that reading is mostly the judge's own noise.** Every judged item reads 5 or near it for both
-arms: the writer revises each page until the editor passes it on the same rubric, so the scores bunch at the top and
-cannot tell the arms apart. Read side by side, the same judge gave lead-first 62% of its preference (50% is even), but
-its two orders agreed on only 4 of 7 cases: which page it read first moved its answer as much as the pages did, so the
-reading is void. Recorded again and again on the same seven cases, a few lines of the pages
-apart each time, the judge has read between 43% and 73%, which is why seven cases decide nothing. Two code measures differ, and the evidence cannot
-tell the arms apart on either: 6 of 7 lead-first reports finished against 3 of 7, with fewer must-fix findings left
-open (0.29 a report against 0.43). That preference is the promotion read's primary reading, fixed before the run: it
-reads `promote` only when the preference favours the candidate on enough held-out cases, no gated reading regressed
-and every guardrail held, and it counts only while the judge's two orders agree on at least 0.7 of the cases. Here
-they do not, so the pass gives no size that would settle it, and 7 held-out cases, each written once (k=1), would
-separate only a large effect even if they did. So the read is `Undecided`, which never promotes, and recording the call stays a person's act. That
-is the answer at this size, stated rather than tuned around: what would answer it is more cases or more repeats of
-each, and each costs a recorded report. [Pairwise
-preference](judges-and-calibration.md#pairwise-preference-for-the-report-writer) covers the share and the promotion
-rule, and [Measuring soundly](measuring-soundly.md#how-many-cases-how-many-repeats) how many cases a question needs.
+It was recorded for $7.54 (14 reports, 112 judge calls);
+[`recordings/README.md`](../examples/5-writer/recordings/README.md) has the command that records it again.
+[Pairwise preference](judges-and-calibration.md#pairwise-preference-for-the-report-writer) covers the promotion rule.
 
 ## Where next
 
@@ -839,11 +664,9 @@ rule, and [Measuring soundly](measuring-soundly.md#how-many-cases-how-many-repea
 | decide what to test before writing cases, and how many | [Building an inventory](building-an-inventory.md) |
 | trust a judge, and measure it as a subject | [Judges and calibration](judges-and-calibration.md) |
 | read every part of a report | [Reading reports](reading-reports.md) |
-| gate a pipeline on a stored campaign, with no run | [Serving: `gate`](serving.md#gate) |
-| read a grid of factors one lever at a time | [Measuring soundly](measuring-soundly.md#start-from-the-question) |
-| have a model write a comparison's report, and read it | [The analyst's report](reading-reports.md#the-analysts-report-written-over-frozen-evidence) |
-| promote a change to the report writer | [Pairwise preference for the report writer](judges-and-calibration.md#pairwise-preference-for-the-report-writer) |
-| choose a design, k and a case count, and avoid known traps | [Measuring soundly](measuring-soundly.md) |
+| run a comparison again, or gate on a stored one | [Serving](serving.md#run-a-comparison-again) |
+| read a report a model wrote | [The analyst's report](reading-reports.md#the-analysts-report-written-over-frozen-evidence) |
+| choose a design, and avoid known traps | [Measuring soundly](measuring-soundly.md) |
 | price a run before it spends | [Cost and budgets](cost-and-budgets.md) |
 | evaluate an agent in your production world | [Evaluating a tool-using agent](evaluating-agents.md) |
 | keep runs in your own database and launch from your app | [Adopting the engine](adopting-a-host.md) |

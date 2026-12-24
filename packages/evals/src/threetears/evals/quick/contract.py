@@ -25,8 +25,8 @@ vocabulary: ``Eval(...).run(host=as_host([...], store=...), scope=...)``.
 
 from __future__ import annotations
 
-import annotationlib
 import ast
+import asyncio
 import csv
 import inspect
 import json
@@ -36,7 +36,6 @@ import textwrap
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from enum import Enum
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, TypeIs
@@ -49,7 +48,7 @@ from threetears.evals.kernel import CONFUSION_CELL_MEASURE, GuardrailMargin
 from threetears.evals.kernel.metrics import confusion_of
 from threetears.evals.kernel.host import CompletionClients, EvalHost
 from threetears.evals.schema import DEFAULT_LAUNCH_K_RUNS, DocumentStore
-from threetears.evals.schema.logs import contain, get_logger
+from threetears.evals.schema.logs import get_logger
 from threetears.evals.schema.models import utc_now_iso
 from threetears.evals.quick.graders import UNUSABLE_ANSWER, GraderPlan, expected_label, plan_graders
 from threetears.evals.quick.levers import refuse_unusable_lever_names
@@ -58,16 +57,19 @@ from threetears.evals.quick.one_call import (
     ARM_LEVER,
     CALLABLE_KIND,
     JUDGED_CALLABLE_KIND,
+    NO_NAME_FOR_THE_ARM,
     SHARED_ARM_MODEL,
     CallableArm,
+    InterruptedFiling,
     Launched,
     callable_host,
     grade_judge_examples,
     launch_arms,
     launched_as_run,
     refuse_an_unusable_cap,
+    refuse_an_unusable_time_limit,
 )
-from threetears.evals.quick.claims import Claims, unchecked_truth
+from threetears.evals.quick.claims import Claims
 from threetears.evals.quick.continuation import (
     MEMORY_WHERE,
     design_facts,
@@ -75,6 +77,8 @@ from threetears.evals.quick.continuation import (
     new_comparison_sentence,
     same_margin,
 )
+from threetears.evals.quick.ran import asked_of
+from threetears.evals.quick.source import written_in
 from threetears.evals.quick.result import (
     CREATED_BY,
     Result,
@@ -85,10 +89,12 @@ from threetears.evals.quick.result import (
     read_blind,
     refuse_an_unusable_margin,
     refuse_an_unusable_undo,
-    with_judge_examples,
-    with_said,
+    with_code_since,
+    with_judge_checks,
+    with_prompts,
 )
-from threetears.evals.kernel.record_switch import rerecording
+from threetears.evals.quick.signatures import CannotTell, signature_as_called
+from threetears.evals.kernel.record_switch import record_asked, rerecording
 from threetears.evals.quick.world import World, WorldRunner
 from threetears.evals.run.curation import set_run_archived
 from threetears.evals.storage import InMemoryDocumentStore, SqliteDocumentStore
@@ -204,23 +210,6 @@ def _runner_name(runner: Any) -> str | None:
     return name if isinstance(name, str) and name.isidentifier() else None
 
 
-def _bare(signature: inspect.Signature) -> inspect.Signature:
-    """A signature as its parameters' names and defaults, the annotations left out: what the author wrote to call it."""
-    return signature.replace(
-        parameters=[
-            parameter.replace(annotation=inspect.Parameter.empty) for parameter in signature.parameters.values()
-        ],
-        return_annotation=inspect.Signature.empty,
-    )
-
-
-class _CannotTell(Enum):
-    """What reading an author's function finds when it cannot be read. Cannot tell means do not refuse: it is run."""
-
-    NO_SIGNATURE = "no signature to read"
-    NO_SOURCE = "no source to read"
-
-
 def _refuse_an_unusable_runner(runner: Any, arm: str | None) -> None:
     said = "the runner" if arm is None else f"the arm {arm!r}"
     if not isinstance(runner, WorldRunner | Log) and not callable(runner):
@@ -234,31 +223,28 @@ def _refuse_an_unusable_runner(runner: Any, arm: str | None) -> None:
     called, handed, written = (
         (runner.agent, "case, tools", "async def") if isinstance(runner, WorldRunner) else (runner, "case", "def")
     )
-    signature = _signature_as_called(called)
-    if isinstance(signature, _CannotTell):
+    signature = signature_as_called(called)
+    if isinstance(signature, CannotTell):
         return
     try:
         signature.bind(*handed.split(", "))
     except TypeError:
         name, fix = _declare_as(called, handed, written)
         raise ValueError(
-            f"{said} {name}{_bare(signature)} cannot be called as {name}({handed}), which is how each case is handed to it; "
+            f"{said} {name}{signature} cannot be called as {name}({handed}), which is how each case is handed to it; "
             f"{fix}"
         ) from None
 
 
-def _signature_as_called(called: Any) -> inspect.Signature | _CannotTell:
-    """The signature ``called`` is called through, or :attr:`_CannotTell.NO_SIGNATURE` when it has none to read.
+def _refuse_a_runner_with_no_name(runner: Any) -> None:
+    """Refuse the one runner of an eval that names no arm where it has no name of its own to label the arm by: a
+    callable object, or a ``functools.partial``. A :class:`Log` is named by its file.
 
-    The outermost one: a decorator's wrapper is what is called, even one that copies the function's name with
-    ``functools.wraps`` and takes other arguments than it. Annotations are read as forward references, never
-    evaluated, so a name imported only for type checking is no error.
+    :raises ValueError: It has no ``__name__``, naming it and how to name the arm.
     """
-    try:
-        return inspect.signature(called, follow_wrapped=False, annotation_format=annotationlib.Format.FORWARDREF)
-    except TypeError, ValueError:
-        # inspect.signature's own refusal: a builtin or a C wrapper (functools.cache) shows no signature to read.
-        return _CannotTell.NO_SIGNATURE
+    called = runner.agent if isinstance(runner, WorldRunner) else runner
+    if not isinstance(called, Log) and not getattr(called, "__name__", None):
+        raise ValueError(NO_NAME_FOR_THE_ARM.format(runner=called))
 
 
 def _declare_as(called: Any, handed: str, written: str) -> tuple[str, str]:
@@ -286,9 +272,10 @@ def _refuse_a_runner_that_returns_nothing(runner: Any, arm: str | None, field_na
     """Refuse a runner whose own code returns no value anywhere: every answer would be ``None``, so a field graded off
     it reads none, and the run would score 0% for the author's wiring.
 
-    Read from its source, and only where that settles it: a function, a method, a partial of one or an object's
-    ``__call__``, not wrapped by a decorator (whose wrapper may return something the function does not), whose source
-    can be read. A runner that has a ``return`` and returns ``None`` on every case is the product answering nothing,
+    The one reading of an author's source, where every other reads the declaration alone
+    (:mod:`threetears.evals.quick.signatures` says why). It refuses only where the source settles it: a function, a
+    method, a partial of one or an object's ``__call__``, not wrapped by a decorator (whose wrapper may return
+    something the function does not), whose source can be read. A runner that has a ``return`` and returns ``None`` on every case is the product answering nothing,
     and is scored.
 
     :raises ValueError: Its code holds no ``return`` of a value, no ``yield`` and no ``raise``, naming it and what to
@@ -303,7 +290,7 @@ def _refuse_a_runner_that_returns_nothing(runner: Any, arm: str | None, field_na
     if not inspect.isfunction(target) or target.__name__ == "<lambda>" or hasattr(target, "__wrapped__"):
         return  # cannot be read, or its value is its expression's: it cannot be told, so it is run
     tree = _source_of(target)
-    if isinstance(tree, _CannotTell):
+    if isinstance(tree, CannotTell):
         return
     defined = tree.body[0] if tree.body else None
     if not isinstance(defined, ast.FunctionDef | ast.AsyncFunctionDef) or defined.name != target.__name__:
@@ -317,13 +304,13 @@ def _refuse_a_runner_that_returns_nothing(runner: Any, arm: str | None, field_na
     )
 
 
-def _source_of(function: Callable[..., Any]) -> ast.Module | _CannotTell:
-    """The parsed source of ``function``, or :attr:`_CannotTell.NO_SOURCE` when it has none to read."""
+def _source_of(function: Callable[..., Any]) -> ast.Module | CannotTell:
+    """The parsed source of ``function``, or :attr:`CannotTell.NO_SOURCE` when it has none to read."""
     try:
         return ast.parse(textwrap.dedent(inspect.getsource(function)))
     except OSError, SyntaxError:
         # Defined where no file holds it (exec, a REPL): OSError; the file changed since it was loaded: SyntaxError.
-        return _CannotTell.NO_SOURCE
+        return CannotTell.NO_SOURCE
 
 
 def _returns_a_value(body: Sequence[ast.stmt]) -> bool:
@@ -363,6 +350,9 @@ class Eval:
         flight when it is reached finishes and the eval can end over it by that, which the result states; spend nobody
         priced stops what has not started, since a cap cannot bound it. ``None`` runs uncapped, which every summary
         states.
+    :ivar cell_timeout_s: The most one cell (one case, once, on one arm: the runner's answer and its grading) may take,
+        in seconds, on every arm; ``None`` for the engine's default, 600. A cell that outlasts it is cut and lost to the
+        test setup. Each run stores the limit it ran under.
     :ivar measure_latency: Declare latency under test: the cases run one at a time, the arms one after another.
     :ivar question: The one sentence the eval answers, filed as its campaign's question; ``None`` asks none.
     :ivar margin: The question's margin in the measure's units, a non-inferiority question's; ``None`` declares none.
@@ -378,6 +368,7 @@ class Eval:
         k: int = DEFAULT_LAUNCH_K_RUNS,
         name: str | None = None,
         max_cost_usd: float | None = None,
+        cell_timeout_s: float | None = None,
         measure_latency: bool = False,
         question: str | None = None,
         margin: float | None = None,
@@ -398,6 +389,9 @@ class Eval:
             are refused: a name built from the arms would move the runs every time an arm is added, renamed or dropped.
         :param max_cost_usd: The most the eval may spend: each arm's run capped at an equal share, and a judge's examples
             held to what the arms left (:attr:`max_cost_usd`).
+        :param cell_timeout_s: The most one cell may take, in seconds, in place of the engine's 600
+            (:attr:`cell_timeout_s`): what a runner that is a long agent run raises. No part of what a comparison
+            declares, so a comparison run again under another limit continues the one before.
         :param measure_latency: Declare latency under test.
         :param question: The one sentence a comparison answers (``"Does v2 read the currency right more often than
             v1?"``), as a writer eval's ``question`` is: filed as the campaign's question, so its page quotes it and
@@ -408,7 +402,8 @@ class Eval:
         :param margin: How far a candidate's pass rate may fall below the control's before it is shown worse, in the
             measure's units as ``grader(margin=)``'s are (``0.05`` is 5 points): the author's own, which makes the
             question a non-inferiority one, its pass rate reading no worse than the margin, shown worse or neither.
-            Needs ``question``; ``None`` declares none, and the package never assumes one.
+            The advice reads it on the first grader's own scale: on a score from 1 to 5, ``0.05`` is 5% of that scale,
+            0.2 of a point. Needs ``question``; ``None`` declares none, and the package never assumes one.
         :param undo: How hard switching to a candidate would be to undo, declared with the question before anything
             runs. The first line advises what to do on the first grader's reading, beside what is proven (the glossary's "advice"): ``"easy"`` (the default: a prompt, a model, a config a revert undoes) switches at
             moderate evidence, ``"hard"`` (a migration, a published claim) at strong.
@@ -417,10 +412,11 @@ class Eval:
             blank arm name, arms naming ``k=v`` factors unlike one another, arms on two worlds, no grader or one of no
             known form, an expression grader with no world with state to read, several arms with no name and no
             cases file to name the eval by, a runner that cannot be called with a case (a world's agent with a case
-            and its tools), a runner whose code returns no value while a field grader reads its answer, a function
+            and its tools), one runner with no ``__name__`` to label its arm by, a runner whose code returns no value while a field grader reads its answer, a function
             grader that cannot take ``(case, out)``, a function grader written ``async def`` or whose return
             annotation is read as both kinds, neither, or names ``None``, or a case a field grader other than the
-            classifier cannot read a label from.
+            classifier cannot read a label from, or a spend ceiling or a time limit that is no positive finite
+            number.
         """
         if question is not None and not question.strip():
             raise ValueError("an eval's question is filed on its campaign, and this one is blank")
@@ -472,13 +468,18 @@ class Eval:
         )
         if not self.name or not self.name.strip():
             raise ValueError("an eval is named by name=, its cases file or its runner, and this one has none of them")
+        if None in arms:
+            _refuse_a_runner_with_no_name(arms[None])
         refuse_an_unusable_cap(max_cost_usd)
+        refuse_an_unusable_time_limit(cell_timeout_s)
         self.k = k
         self.max_cost_usd = max_cost_usd
+        self.cell_timeout_s = cell_timeout_s
         self.measure_latency = measure_latency
         self.question = question
         self.margin = margin
         self.undo: Literal["easy", "hard"] = undo
+        self._written_in = written_in()
 
     def __repr__(self) -> str:
         """The eval, by name, cases and arms."""
@@ -696,21 +697,14 @@ class Eval:
                     undo=self.undo,
                     measure_order=self.plan.readings,
                     runs=runs_of,
+                    code_since=launched.code_since,
                 )
 
             return keyed, control, runs_of, filed
 
-        async def file_cancelled(launched: Launched) -> None:
+        def file_cancelled(launched: Launched) -> None:
             # Filed as a stopped comparison is, and nothing more is read or asked of a model: the cancel goes on.
-            try:
-                await run_blocking(host.blocking_executor, campaign(launched)[3])
-            except Exception as exc:
-                contain(
-                    exc,
-                    log=log,
-                    what="a cancelled comparison's runs could not be filed; a run again starts a new comparison",
-                    level="error",
-                )
+            campaign(launched)[3]()
 
         launched = await launch_arms(
             self.cases,
@@ -728,6 +722,8 @@ class Eval:
             goal_checks=self.plan.goal_checks,
             k=self.k,
             max_cost_usd=None if self.max_cost_usd is None else self.max_cost_usd / len(arms),
+            cell_timeout_s=self.cell_timeout_s,
+            fields=self.plan.fields,
             # A comparison's arms are variants of one subject, never a subject each: the frontier ranks the variants of
             # a subject, so a model is a lever it ranks across rather than a subject of its own.
             subject=self.name if self.comparison else None,
@@ -739,6 +735,7 @@ class Eval:
             # A comparison cancelled while it runs is filed as a stopped one is, before the cancel goes on: every result
             # it recorded is kept, and a run again runs only the cells it never recorded.
             on_cancel=file_cancelled if self.comparison else None,
+            written_in=self._written_in,
         )
         summaries = launched.summaries
         if (
@@ -754,16 +751,28 @@ class Eval:
             # Graded once for the eval, after its arms, through the judge every arm's answers were graded by, each
             # example judged as a cell's answer is (the classifier's label hidden alike), and held to what the arms
             # left of the eval's cap. A grading that fails is said on the reading, so the arms' results still land.
-            examples = await grade_judge_examples(
-                host,
-                judge,
-                summaries[0].template_id,
-                scope_id,
-                k=self.k,
-                expected=None if self.plan.classifier is None else partial(expected_label, name=self.plan.classifier),
-                max_cost_usd=self.max_cost_usd,
-                landed_usd=_landed_usd(summaries),
-            )
+            try:
+                examples = await grade_judge_examples(
+                    host,
+                    judge,
+                    summaries[0].template_id,
+                    scope_id,
+                    k=self.k,
+                    expected=None
+                    if self.plan.classifier is None
+                    else partial(expected_label, name=self.plan.classifier),
+                    max_cost_usd=self.max_cost_usd,
+                    landed_usd=_landed_usd(summaries),
+                )
+            except (asyncio.CancelledError, KeyboardInterrupt) as first:
+                # Every run has finished, so they are filed before the interrupt goes on, as one cut while they ran is:
+                # a run again reads their cells rather than drawing them anew, and grades the examples then.
+                if self.comparison:
+                    filing = InterruptedFiling(partial(file_cancelled, launched))
+                    further = await filing.to_its_end(host.blocking_executor)
+                    if further is not None:
+                        raise further from first
+                raise
         keyed, control, runs_of, filed = campaign(launched)
 
         def declared() -> Result:
@@ -775,7 +784,7 @@ class Eval:
             result = filed()
             closed, _loose = read_blind(judge, host, keyed, control, scope_id, self.name, runs=runs_of)
             drawn.extend([closed.read.id] if closed is not None else [])
-            said_result = with_judge_examples(
+            said_result = with_judge_checks(
                 replace(
                     result,
                     store=where,
@@ -786,11 +795,11 @@ class Eval:
                 ),
                 examples,
             )
-            claims = self.plan.claims
-            if claims is not None and not claims.checks_truth:
-                # Nothing decided a claim's truth, so its false claims read 0 whatever the answers say: said beside them.
-                said_result = with_said(said_result, unchecked_truth(claims.name), anchor="claims-unchecked")
-            return said_result
+            asked = {
+                name: sent for name, given in zip(keyed, self.arms.values(), strict=True) if (sent := asked_of(given))
+            }
+            said_result = with_prompts(said_result, asked)
+            return said_result if launched.code_since is None else with_code_since(said_result, launched.code_since)
 
         # Filing the campaign and reading its report and labels are store reads and writes, so they run off the loop.
         drawn: list[str] = []
@@ -808,11 +817,16 @@ class Eval:
         """What the result must say about how the runner's answers were come by, beside its readings."""
         said: list[str] = []
         if self.world is not None and self.world.recording is not None:
-            recorded = rerecording() or not self.world.recording.is_file()
-            said.append(
-                f"tool answers {'recorded to' if recorded else 'replayed from'} {self.world.recording}: every arm "
-                "faced the same answers"
+            # Said before the run, so only what holds of every answer: a mode that replays the calls the file holds and
+            # records the rest does both, and which it did of each is not known here.
+            come_by = (
+                "recorded to"
+                if rerecording() or not self.world.recording.is_file()
+                else "replayed from"
+                if not record_asked()
+                else "held in"
             )
+            said.append(f"tool answers {come_by} {self.world.recording}: every arm faced the same answers")
         for given in self.arms.values():
             if not isinstance(given, Log):
                 continue
@@ -929,6 +943,9 @@ def _a_field_no_answer_carries(
     absent). An arm whose answers lack a field another arm's carry is the product's, scored as it is. So are answers
     that are all ``None`` from a runner that returns a value somewhere (one with no return is refused before it runs):
     a runner returning ``None`` where the model's output never parsed is the product answering nothing.
+
+    Whether an answer carried a field is what its grading recorded (:attr:`CaseResult.fields_present`), and is read off
+    the stored answer only for a result recorded before gradings did.
     """
     answered = [
         result
@@ -944,7 +961,9 @@ def _a_field_no_answer_carries(
         if not answers or all(case.get(name) is None for case in cases):
             continue
         if any(
-            _carries(answer, result, name, classifier=name == plan.classifier)
+            result.fields_present[name]
+            if result.fields_present is not None and name in result.fields_present
+            else _carries(answer, result, name, classifier=name == plan.classifier)
             for answer, result in zip(answers, answered, strict=True)
         ):
             continue
@@ -966,11 +985,12 @@ def _a_field_no_answer_carries(
 
 
 def _carries(answer: Any, result: CaseResult, name: str, *, classifier: bool) -> bool:
-    """Whether one stored answer carries field ``name``: an object holding it, or a plain value, its own label.
+    """Whether one stored answer carries field ``name``, for a result whose grading recorded no such thing (one an
+    earlier version stored, read again by a continued comparison): an object holding it, or a plain value, its own label.
 
     The stored answer is not always the answer graded: one JSON could not hold is stored as its ``repr``, a string like
     a plain value, and a named tuple as a list. So for the classifier, the label its grading read decides (a plain
-    string that is not blank is always a label); any other field's grading leaves no such record, so an answer stored
+    string that is not blank is always a label); any other field's leaves nothing to tell by, so an answer stored
     in a form that may have hidden the field is given the benefit.
     """
     if isinstance(answer, dict):

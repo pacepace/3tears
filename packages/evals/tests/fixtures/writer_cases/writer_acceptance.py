@@ -107,7 +107,7 @@ from packages.evals.tests.writer_eval_support import lay_recording
 from threetears.evals.analysis import EvalSummary, RunMeasureSummary
 from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
 from threetears.evals.analysis.report.blocks import Verdict
-from threetears.evals.analysis.style import CANNOT_TELL_APART
+from threetears.evals.analysis.style import UNDECIDED_TERM
 from threetears.evals.kernel.numbers import spell_count
 from threetears.evals.harness import Writer, WriterEval, WriterResult
 from threetears.evals.harness.writer_cases import WriterCaseFile
@@ -612,13 +612,13 @@ def _interval(verdict: Verdict | None) -> str:
 
 def _outcome_words(outcome: str) -> str:
     """A verdict's outcome as the readout prints it: the undecided one in the glossary's words."""
-    return CANNOT_TELL_APART if outcome == "not_separated" else outcome.replace("_", " ")
+    return UNDECIDED_TERM if outcome == "not_separated" else outcome.replace("_", " ")
 
 
 #: A verdict's reason, as the criterion's table reads it.
 _REASON_WORDS: Final = {
     "separated": "separated",
-    "no_margin": CANNOT_TELL_APART,
+    "no_margin": UNDECIDED_TERM,
     "too_few_cases": "too few cases",
     "untestable": "untestable",
 }

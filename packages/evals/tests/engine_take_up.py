@@ -30,16 +30,22 @@ twenty times that when wrong; the control's arms both 2 ms right and 40 ms wrong
 take-up) is interrupted in four of five at a point drawn apart from any answer (after a uniform count of the answers left
 to land), at most five holdings, the last run to its end.
 
+**What a tag fixes.** Every coin is drawn from a seed of its own, the comparison's tag with the arm, the case and how
+many times the cell drew before (:func:`lands_right`). So a drained comparison, whose every cell draws once, draws and
+reads alike in every run, whatever order its cells ran in. One that is cut does not: the clock says which cells a cut
+strikes, so its count moves a little from run to run.
+
 **Against what.** α. The bounded test holds it by Ville's inequality; the reading's own rate on pass/fail pairs,
 uninterrupted, is enumerated exactly to about twelve pairs (:func:`plug_in_separating`) and simulated from 10 to 100
-(:func:`null_reads_separate`, the certificate's ``engine.null`` claims). The paired t test the engine read by before
+(:func:`null_reads_separate`, the certification's ``engine.null`` claims). The paired t test the engine read by before
 separated coin pairs 5.28% and 4.49% of the time (:func:`t_test_rate`). A drained comparison is held exactly to the
-uninterrupted reading of its first draws (:func:`drained_as_uninterrupted`), and every simulation's count to α by its
-Clopper-Pearson bound, except those that cut at every interrupt, which show the lean the cuts add (:data:`SHOWN`). The
-family is read as the product builds it (:func:`reading_separates`): an eval of one check holds that check alone, its
-pass rate being the check case for case, and a grade on 0 to 1 is alone in its family too.
+uninterrupted reading of its first draws (:func:`drained_as_uninterrupted`), one that was cut to that of the draws that
+stood (:func:`read_as_standing`), and every simulation's count to α by its Clopper-Pearson bound, except those that cut
+at every interrupt, which show the lean the cuts add (:data:`SHOWN`). The family is read as the product builds it
+(:func:`reading_separates`): an eval of one check holds that check alone, its pass rate being the check case for case,
+and a grade on 0 to 1 is alone in its family too.
 
-The statistics certificate runs these (``stats_certificate.py``); ``test_engine_take_up_null.py`` holds the interrupt
+The statistics certification runs these (``stats_certificate.py``); ``test_engine_take_up_null.py`` holds the interrupt
 rule cell by cell, the exact rates and a smoke check of every simulation.
 """
 
@@ -59,11 +65,13 @@ from typing import Any, Literal, cast
 from threetears.evals.actions import eval_catalogue, standard_tools
 from threetears.evals.actions.catalogue import Caller
 from threetears.evals.analysis import ComparisonFamily, assemble_context_bundle
+from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.campaigns import get_campaign
-from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, composite_significance, exact_rate_interval
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, composite_significance
 from threetears.evals.kernel import ValidationFailedError, default_job_timeout
-from threetears.evals.kernel.declaration import AspectDesign, ControlDeclaration, SweptAxis
+from threetears.evals.kernel.declaration import AspectDesign, CampaignArm, ControlDeclaration, SweptAxis
 from threetears.evals.kernel.host.profile import CANDIDATE_MODEL_LEVER
+from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.result_condition import runs_again
 from threetears.evals.ops import LaunchArguments, OpsHost, job_cancel, job_poll, job_resume, run_launch
 from threetears.evals.ops.jobs import parse_job_id
@@ -79,10 +87,20 @@ from threetears.evals.run import (
     list_results,
 )
 from threetears.evals.schema import EvalTemplate, EvalTestCase, SubjectSnapshot
+from threetears.evals.schema.models import GoalStateOutcome
 from threetears.evals.schema.values import SweepableValue
 from threetears.evals.storage import InMemoryDocumentStore
 
+from packages.evals.tests.factories import (
+    fixture_variant_key,
+    make_aspect_campaign,
+    make_eval_result,
+    make_eval_run,
+    minimal_aspect_design,
+)
+from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
 from packages.evals.tests.fixtures.toyhost.host import with_registry
+from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.simulation_support import family_verdicts
 
@@ -117,7 +135,7 @@ FIXED_CASES, LOOK_CASES, PLANNED = 40, 20, 3
 FIXED_REPLICATES, LOOKS_REPLICATES, SMOKE = 2400, 1500, 3
 
 #: The most the uninterrupted watcher over the plan of looks (20, 40 and 60 coin pairs at α/3) separates at, which the
-#: certificate shows of its restated reading (``engine.null.3.60.0.25.baseline``), and above which a comparison whose
+#: certification shows of its restated reading (``engine.null.3.60.0.25.baseline``), and above which a comparison whose
 #: interrupts every one cut is shown to lean.
 UNINTERRUPTED_LOOKS = 0.03
 
@@ -199,10 +217,17 @@ class Engine:
     landings: Landings
 
 
-def make_engine(rng: random.Random, law: Law, grader: Grader, *, lease_s: float | None = None) -> Engine:
+def lands_right(tag: str, arm: str, case: int, attempt: int) -> bool:
+    """Whether ``arm``'s coin on ``case`` lands right in the comparison tagged ``tag``, the cell having drawn
+    ``attempt`` times before: half the time, by a seed of its own. The launch orders its cells by an id that is new every
+    run, so a stream the cells drew from in turn would land them differently each time."""
+    return random.Random(f"{tag}-coin-{arm}-{case}-{attempt}").random() < 0.5
+
+
+def make_engine(tag: str, law: Law, grader: Grader, *, lease_s: float | None = None) -> Engine:
     """A fresh engine host: the callable kind (``quick.one_call.callable_kind``) wired by a launcher of its own through
-    the engine's ``launch_run``, each arm a coin that lands right half the time and takes as long as ``law`` says; its
-    job leases last ``lease_s`` where given, the engine's default otherwise."""
+    the engine's ``launch_run``, each arm a coin that lands right half the time (:func:`lands_right`, under ``tag``) and
+    takes as long as ``law`` says; its job leases last ``lease_s`` where given, the engine's default otherwise."""
     scorer, ranges = GRADERS[grader]
     host = callable_host([scorer], ranges=ranges, store=InMemoryDocumentStore())
     off_loop(
@@ -213,9 +238,10 @@ def make_engine(rng: random.Random, law: Law, grader: Grader, *, lease_s: float 
 
     def coin(arm: str) -> Callable[[Mapping[str, Any]], Any]:
         async def run(case: Mapping[str, Any]) -> str:
-            right = rng.random() < 0.5
+            drew = landings.draws.setdefault((arm, int(case["n"])), [])
+            right = lands_right(tag, arm, int(case["n"]), len(drew))
             landings.drawn[arm, right] += 1
-            landings.draws.setdefault((arm, int(case["n"])), []).append(right)
+            drew.append(right)
             if landings.held is not None:
                 landings.holding += 1
                 try:
@@ -453,42 +479,56 @@ def _grader_p(family: ComparisonFamily, grader: Grader) -> tuple[float | None, f
     return compared.p_raw, family.look_alpha if family.look_alpha is not None else family.alpha
 
 
-def drained_as_uninterrupted(outcome: Outcome) -> str | None:
-    """Where a drained comparison's reading is not the uninterrupted one on the same answers, as a sentence; ``None``
-    where it is. Drained, every cell drew once, so each value read is a fresh fair coin assigned before it was seen and
-    the values are those of an uninterrupted launch; and each look's p and verdict are the family's rule on those first
-    draws (``simulation_support.family_verdicts``, which reads 0 to 1 by the bounded test), so the comparison separates
-    exactly where the uninterrupted reading does."""
-    redrawn = sorted(cell for cell, draws in outcome.draws.items() if len(draws) != 1)
-    if redrawn:
-        return f"cells drew more than once: {redrawn[:5]}"
+def read_as_standing(outcome: Outcome) -> str | None:
+    """Where a comparison's reading is not the uninterrupted one on the answers that stood after its take-ups, as a
+    sentence; ``None`` where it is. A cell a cut struck drew again when it was taken up, and its last draw is the one
+    its row records: so no arm's cells drew again more often than its take-ups ran rows again, and each look's p and
+    verdict are the family's rule on the last draws (``simulation_support.family_verdicts``, which reads 0 to 1 by the
+    bounded test). Which cells were struck follows the clock; that the reading is of the draws that stood does not."""
+    for arm in "ab":
+        extra = sum(len(draws) - 1 for (of, _), draws in outcome.draws.items() if of == arm)
+        if extra > outcome.cuts.again[arm]:
+            return (
+                f"arm {arm}'s cells drew again {extra} times, and its take-ups ran {outcome.cuts.again[arm]} rows again"
+            )
     restated_separated, restated_looks = False, 0
     for cases, p, level in outcome.reads:
-        control = {f"case-{n:04d}": float(outcome.draws["a", n][0]) for n in range(cases)}
-        contrast = {f"case-{n:04d}": float(outcome.draws["b", n][0]) for n in range(cases)}
+        control = {f"case-{n:04d}": float(outcome.draws["a", n][-1]) for n in range(cases)}
+        contrast = {f"case-{n:04d}": float(outcome.draws["b", n][-1]) for n in range(cases)}
         (rule,) = family_verdicts([(control, contrast, True)], value_ranges=[(0.0, 1.0)], alpha=level)
         recomputed = rule.p_raw
         if (p is None) != (recomputed is None) or (
             p is not None and recomputed is not None and not math.isclose(p, recomputed, rel_tol=1e-9, abs_tol=1e-12)
         ):
-            return f"at {cases} cases the product read p {p}, the first draws {recomputed}"
+            return f"at {cases} cases the product read p {p}, the draws that stood {recomputed}"
         restated_looks += 1
         if rule.verdict in ("improved", "regressed"):
             restated_separated = True
             break
     if (restated_separated, restated_looks) != (outcome.separated, outcome.looks):
         return (
-            f"the product separated {outcome.separated} at look {outcome.looks}; the first draws read "
+            f"the product separated {outcome.separated} at look {outcome.looks}; the draws that stood read "
             f"{restated_separated} at look {restated_looks}"
         )
     return None
+
+
+def drained_as_uninterrupted(outcome: Outcome) -> str | None:
+    """Where a drained comparison's reading is not the uninterrupted one on the same answers, as a sentence; ``None``
+    where it is. Drained, every cell drew once, so each value read is a fresh fair coin assigned before it was seen and
+    the values are those of an uninterrupted launch; and each look reads those first draws, which are the ones that
+    stood (:func:`read_as_standing`), so the comparison separates exactly where the uninterrupted reading does."""
+    redrawn = sorted(cell for cell, draws in outcome.draws.items() if len(draws) != 1)
+    if redrawn:
+        return f"cells drew more than once: {redrawn[:5]}"
+    return read_as_standing(outcome)
 
 
 async def at_a_fixed_count(tag: str, law: Law, grader: Grader, stop: Stop) -> Outcome:
     """One comparison read once by the engine's default reading: :data:`FIXED_CASES` cases launched, interrupted and
     taken up to their end, then filed as a campaign (control ``a``) and read at α."""
     rng = random.Random(tag)
-    engine = make_engine(rng, law, grader)
+    engine = make_engine(tag, law, grader)
     cuts = Cuts()
     a, b = await _launched(engine, rng, engine_cases(0, FIXED_CASES), cuts, stop)
     filed = await act(
@@ -513,7 +553,7 @@ async def watched_over_planned_looks(tag: str, law: Law, grader: Grader, stop: S
     :data:`LOOK_CASES` new cases on both arms, held to its end as :func:`_launched` holds it, joins the campaign and is
     read at α/L; the watcher stops at the first look that separates."""
     rng = random.Random(tag)
-    engine = make_engine(rng, law, grader)
+    engine = make_engine(tag, law, grader)
     cuts = Cuts()
     planned = await act(
         engine,
@@ -570,15 +610,6 @@ async def simulate(
             total.again[arm] += again
         total.lost += outcome.cuts.lost
     return separated, total
-
-
-def said(reading: Reading, law: Law, grader: Grader, stop: Stop, separated: int, count: int, cuts: Cuts) -> str:
-    """The share, its 95% Clopper-Pearson interval, and what the take-ups ran again, for a report or a failure."""
-    return (
-        f"{reading} {law} {grader} {stop}: {separated}/{count} separated, {exact_rate_interval(separated, count)}; "
-        f"holdings {cuts.holdings}; rows run again a={cuts.again['a']} b={cuts.again['b']}; answers the cuts lost, "
-        f"right/wrong: a {cuts.lost['a', True]}/{cuts.lost['a', False]}, b {cuts.lost['b', True]}/{cuts.lost['b', False]}"
-    )
 
 
 # --- the interrupt rule, held cell by cell -------------------------------------------------------------------------
@@ -686,7 +717,7 @@ def plug_in_separating(cases: int, level: float) -> Counter[tuple[int, int]]:
 def _bet_step(
     state: tuple[float, float, float, float], z: float, t: int, alpha: float, horizon: int
 ) -> tuple[float, float, float, float]:
-    """One value of the plug-in bet against the null 1/2, as ``stats._plug_in_stakes`` and ``stats._log_capital_path``
+    """One value of the plug-in bet against the null 1/2, as ``stats._plug_in_stakes`` and ``stats._log_capitals``
     compute it: ``(total, squares, log capital, most log capital)`` after ``z``, the ``t``-th value."""
     total, squares, log_capital, most = state
     stake = math.sqrt(2.0 * math.log(1.0 / alpha) / (horizon * ((0.25 + squares) / (t + 1))))
@@ -743,7 +774,7 @@ def null_reads_separate(tag: str, cases: int, plus: float, looks: int) -> bool:
     return False
 
 
-#: The null comparisons the certificate reads, as (cases, share each arm alone gets a pair right, looks): at a fixed
+#: The null comparisons the certification reads, as (cases, share each arm alone gets a pair right, looks): at a fixed
 #: count from 10 to 100 and over three looks at α/3, each with coin pairs, pairs that never tie, and rare discordance.
 NULL_READS: tuple[tuple[int, float, int], ...] = tuple(
     (cases, plus, looks)
@@ -774,7 +805,71 @@ def unpaired_null_separates(tag: str, cases: tuple[int, int], rate: float, looks
     return False
 
 
-#: The unpaired null comparisons the certificate reads, as (control's cases, contrast's cases, each arm's pass rate,
+#: The two checks each trial of :func:`declared_pass_separates` is graded on: the one its aspect's pass is made of, and
+#: one the pass leaves out; how often each holds on either arm, and the comparisons the certification reads.
+PASS_CHECK, LEFT_OUT = "state.request.resolved == true", "state.reply.words <= 90"
+PASS_HOLDS, LEFT_OUT_HOLDS, PASS_REPLICATES = 0.5, 0.3, 2400
+
+
+def declared_pass_separates(tag: str) -> bool:
+    """One seeded null comparison of two identical arms over :data:`FIXED_CASES` cases, read by the engine
+    (``assemble_context_bundle``) under a design whose pass is one check of the two each trial is graded on
+    (``AspectDesign.pass_checks``) and whose question that pass decides alone: whether the family separates the arms.
+    Each comparison is held first to the declared check: the family is the pass rate alone, and its counts are the
+    trials that held that check, whatever the other did."""
+    rng = random.Random(tag)
+    runs = [make_eval_run(id=f"{tag}-{arm}", status="completed", candidate_model=arm) for arm in "ab"]
+    held = {run.id: [rng.random() < PASS_HOLDS for _ in range(FIXED_CASES)] for run in runs}
+    results = {
+        run.id: [
+            make_eval_result(
+                id=f"{run.id}-{case}",
+                eval_run_id=run.id,
+                scope_id=run.scope_id,
+                model=run.candidate_model,
+                test_case_id=f"case-{case:04d}",
+                goal_state_outcomes=[
+                    GoalStateOutcome(expression=PASS_CHECK, passed=passed),
+                    GoalStateOutcome(expression=LEFT_OUT, passed=rng.random() < LEFT_OUT_HOLDS),
+                ],
+                rubric_scores=[],
+                judge_model=None,
+            )
+            for case, passed in enumerate(held[run.id])
+        ]
+        for run in runs
+    }
+    asked = min(run.created_at for run in runs)
+    campaign = make_aspect_campaign(
+        run_ids=[run.id for run in runs],
+        design=minimal_aspect_design(
+            merit_axes=["quality"], primary_readings=[TRIAL_PASS_NAME], pass_checks=[PASS_CHECK]
+        ),
+        question="is b better?",
+        asked_at=asked,
+        control=CampaignArm(
+            label="a",
+            role="control",
+            variant_key=fixture_variant_key("a"),
+            identity_version=IDENTITY_VERSION,
+            named_at=asked,
+        ),
+        scope_id=runs[0].scope_id,
+        name=tag,
+        subject_id=runs[0].subject_snapshot.subject_id,
+        subject_kind="s",
+    )
+    bundle = assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=toyhost_profile())
+    (family,) = bundle.multiple_comparisons.families
+    (compared,) = family.comparisons
+    assert (compared.reading, compared.basis) == ("trial", "bounded"), (compared.reading, compared.basis)
+    assert [side.mean for side in (compared.control, compared.contrast)] == [
+        sum(held[run.id]) / FIXED_CASES for run in runs
+    ]
+    return compared.verdict in ("improved", "regressed")
+
+
+#: The unpaired null comparisons the certification reads, as (control's cases, contrast's cases, each arm's pass rate,
 #: looks): at a fixed count from 6 to 96 a side and over three looks at α/3, with arms equal in size and not, at rare,
 #: even and near-certain passing.
 NULL_UNPAIRED: tuple[tuple[int, int, float, int], ...] = tuple(
@@ -867,7 +962,7 @@ Shown = Literal["at_most", "above"]
 SHOWN: dict[tuple[Reading, Law, Grader, Stop], Shown] = {
     # The engine as it is: a first interrupt drains, so no cell is cut and none drawn afresh, whatever the latency law;
     # each such comparison reads exactly as the uninterrupted one on its first draws (:func:`drained_as_uninterrupted`),
-    # which the certificate holds comparison by comparison, and the count holds α.
+    # which the certification holds comparison by comparison, and the count holds α.
     **{
         (reading, law, grader, "drain"): "at_most"
         for reading in ("fixed", "looks")

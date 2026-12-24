@@ -50,7 +50,9 @@ from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.blocks import TableBlock
 from threetears.evals.analysis.report.parts.full_results import every_table
+from threetears.evals.analysis.report.cost_unit import money_ruler
 from threetears.evals.analysis.report.gates import gate_check
+from threetears.evals.analysis.report.keys.luck import printed_change
 from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report.words import arm_tags
 from threetears.evals.analysis.report_input import (
@@ -122,9 +124,13 @@ def _charts_of(kind: str, source: str | None = None) -> list[Any]:
 
 
 def _scale_factor(key: str, report_input: ReportInput) -> float:
-    """What a figure key's value is multiplied by to be drawn: a share as a percent, money per reply per 1,000."""
+    """What a figure key's value is multiplied by to be drawn: a share as a percent, money to the count its page states
+    it per."""
     figure = resolve(key, report_input)
-    return {"share": 100.0, "usd": 1000.0}.get(figure.scale, 1.0)
+    counts = {"usd": 1, "usd_per_1k": 1_000, "usd_per_1m": 1_000_000}
+    if figure.per and figure.scale in counts:
+        return money_ruler(figure.amounts, per=counts[figure.scale], start=1_000, beside=figure.beside).scale
+    return 100.0 if figure.scale == "share" else 1.0
 
 
 # --- resolvers ------------------------------------------------------------------------------------------------------
@@ -205,7 +211,7 @@ def test_a_forest_of_contrasts_draws_each_delta_on_its_scale_and_names_what_is_n
     for contrast in contrasts:
         assert contrast.delta is not None
         factor = _scale_factor(f"contrast.{contrast.arm}.{contrast.measure}.delta", report_input)
-        expected.add((contrast.arm, contrast.delta * factor))
+        expected.add((contrast.arm, (printed_change(report_input, contrast) or 0.0) * factor))
     assert {(arm, round(value, 9)) for arm, value in drawn} == {(arm, round(value, 9)) for arm, value in expected}
     verdicts = {contrast.verdict for contrast in contrasts}
     assert any(row.strong for row in data.rows) == bool(verdicts & {"regressed", "improved"})
@@ -285,9 +291,11 @@ def test_diverging_bars_of_strata_draw_each_arm_less_the_control_bold_by_the_des
     if any(row.strong or row.muted for row in drawn):
         assert any("uncorrected" in note for note in notes), "a descriptive rule's bold says it is uncorrected"
     if spec.query.small_multiples_by == "arm" and len(arms) > 1:
-        assert data.panels is not None and [panel.tag for panel in data.panels] == [
-            arm_tags([arm.id for arm in report_input.arms], control)[arm] for arm in by_arm
-        ]
+        names = {fact.id: fact.name for fact in fact_arms(report_input)}
+        assert data.panels is not None
+        assert [(panel.title, panel.tag) for panel in data.panels] == [(names[arm], None) for arm in by_arm], (
+            "an arm is its name, with no letter beside it"
+        )
 
 
 @pytest.mark.parametrize(
@@ -577,7 +585,13 @@ def test_diverging_bars_over_contrasts_bold_the_directed_verdicts_and_mute_the_r
     for contrast in contrasts:
         assert contrast.delta is not None
         factor = _scale_factor(f"contrast.{contrast.arm}.{contrast.measure}.delta", report_input)
-        expected.append((contrast.arm, contrast.delta * factor, contrast.verdict in ("regressed", "improved")))
+        expected.append(
+            (
+                contrast.arm,
+                (printed_change(report_input, contrast) or 0.0) * factor,
+                contrast.verdict in ("regressed", "improved"),
+            )
+        )
     drawn = [(row.id, row.value, bool(row.strong)) for row in _bars_of(data)]
     assert sorted(drawn) == pytest.approx(sorted(expected))
     assert all(bool(row.muted) != bool(row.strong) for row in _bars_of(data))
@@ -756,7 +770,8 @@ def test_every_corrected_comparison_is_a_row_its_change_the_input_s_on_its_scale
     table = _full(name, "contrasts")
     assert len(table.rows) == len(report_input.contrasts)
     for contrast, row in zip(report_input.contrasts, table.rows, strict=True):
-        if contrast.delta is None:
+        change = printed_change(report_input, contrast)
+        if change is None:
             continue
         drawn = _number(row["change"].value)
         # Read at its measure's one precision on the page (number policy, rule 2), so within half its last digit.
@@ -764,9 +779,8 @@ def test_every_corrected_comparison_is_a_row_its_change_the_input_s_on_its_scale
         tolerance = 0.051 if places is None else 0.51 * 10**-places
         # The scale is the drawn one: a rate in points, money per reply per 1,000 replies, any other figure as it is.
         assert any(
-            math.isclose(drawn, float(contrast.delta) * factor, rel_tol=0.01, abs_tol=tolerance)
-            for factor in (1.0, 100.0, 1000.0)
-        ), f"{contrast.arm} on {contrast.measure}: {row['change'].value} is not {contrast.delta} on any scale"
+            math.isclose(drawn, change * factor, rel_tol=0.01, abs_tol=tolerance) for factor in (1.0, 100.0, 1000.0)
+        ), f"{contrast.arm} on {contrast.measure}: {row['change'].value} is not {change} on any scale"
         assert (row["verdict"].status == "bad") == (contrast.verdict == "regressed")
 
 

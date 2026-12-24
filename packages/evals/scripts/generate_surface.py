@@ -547,7 +547,9 @@ def _agent_lines(surface: Surface) -> Iterator[str]:
     yield f"A FIRST EVAL NEEDS AT MOST {len(first)} NAMES"
     for name in first:
         yield from _wrapped(_plain(f"{short(name)}: {summary(name, surface.objects[name])}"), "  ")
-    yield from _wrapped("An app that calls no model needs Eval alone: its runner is the app's own function.", "  ")
+    yield from _wrapped(
+        "An app with no model needs Eval alone. cell_timeout_s= sets the seconds per cell (default 600).", "  "
+    )
     yield ""
     yield "YOUR APP'S CASES"
     yield from _wrapped(
@@ -574,19 +576,33 @@ def _agent_lines(surface: Surface) -> Iterator[str]:
         "its cases and replays its recordings from beside itself, so keep its directory together."
     )
     yield ""
+    yield "DOING IT WELL"
+    for habit in (
+        "Start from what the app must never get wrong, half the cases lookalikes that go the other way.",
+        "Grade with the cheapest thing that can decide: a field, then a function, then a Judge. Before you quote a "
+        "judge, have a person label its answers (labels=) and read how many of the bad ones it caught.",
+        "Read the misses before the rates. A miss is the app's fault, the case's or the grader's.",
+        "In a comparison the first grader is the question: what the change should improve, and nothing the control "
+        "passes every time. What must never get worse is a later grader with guard=. Never widen a guard to pass.",
+        "Report the advice, its luck and every guardrail not held: the advice reads the question alone.",
+        "In CI, exit with the command's own code or Result.exit_code().",
+    ):
+        yield from _wrapped(f"- {habit}")
+    yield ""
     yield "READING WHAT COMES BACK"
     yield from _wrapped("The first line printed is the answer. Rung 1 prints:")
     for line in printed_first_line("Rung 1: your own function"):
         yield from _wrapped(line, "  ")
     yield from _wrapped(
-        'A comparison prints what to do (contrasts()\'s "advice": to a v2 no better (worse by more than a margin, given one): switch '
-        'at most 1 time in 3, 1 in 10 with undo="hard"), then what is proven:'
+        'A comparison prints what to do (contrasts()\'s "advice"), then what is proven. A v2 that is no better is called a '
+        'switch at most 1 time in 3 (1 in 10 with undo="hard"):'
     )
     for line in printed_first_line("Rung 3a: two prompts, compared", 2):
         yield from _wrapped(line, "  ")
     yield from _wrapped(
-        "Run again with cases appended, it continues, its error kept; a runner or grader is known by its name (a "
-        "judge by model and criteria), not its code: rename it to compare an edit."
+        "Run again with cases appended, it continues, its error kept. After an edit, give the arm or the eval a new name: "
+        "stored answers are read again under the old one. Only a Model.prompt arm starts afresh by itself. The first line "
+        "says where a function's code changed, or may have."
     )
     yield from _wrapped(
         "Below: each measure's rate, the top misses and why, where the report is. A refusal goes to stderr, "
@@ -624,13 +640,14 @@ def _agent_lines(surface: Surface) -> Iterator[str]:
         f"({at_tag('docs/serving.md')}).",
         "  ",
     )
+    # What an analyst model calls as it investigates is on the surface page, whose address is given once, above.
+    investigating = 0
     for workflow, each in actions:
-        yield from _wrapped(f"{workflow}: {', '.join(name for name, _ in each)}", "  ")
-    yield ""
-    # The surface page's address is given once, under EMBEDDING IT IN AN APP.
-    yield from _wrapped("KINDS: every declared name is one; the surface page named above lists each under its kind")
-    for kind in KINDS:
-        yield from _wrapped(f"{kind}: {KIND_MEANINGS[kind]}.", "  ")
+        if workflow.startswith("Investigate"):
+            investigating += len(each)
+        else:
+            yield from _wrapped(f"{workflow}: {', '.join(name for name, _ in each)}", "  ")
+    yield f"  Investigate: {investigating} more, which the report's analyst calls; the surface page lists them"
 
 
 # --- main --------------------------------------------------------------------------------------------------------

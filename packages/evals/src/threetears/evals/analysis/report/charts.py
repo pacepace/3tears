@@ -37,14 +37,13 @@ from typing import Annotated, Any, ClassVar, Literal, Self, cast
 from pydantic import ConfigDict, Field, JsonValue, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from threetears.evals.kernel.numbers import (
-    MONEY_FIGURES,
     POINT_PLACES,
     WHOLE_FROM,
-    MoneyForm,
     ends_places,
     group_thousands,
     spell_at,
     spell_count,
+    spell_dollars,
 )
 from threetears.evals.analysis.quantities import (
     MONEY,
@@ -54,6 +53,7 @@ from threetears.evals.analysis.quantities import (
     signed_with_unit,
     with_unit,
 )
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER, SO_HEADER
 from threetears.evals.analysis.report.unit_once import (
     ends_beside,
     interval_alone,
@@ -117,17 +117,15 @@ _FORMAT_UNITS: dict[str, str] = {
 }
 
 #: A format spec's parts: the sign flag, the name and the digits. The digits are the axis's, not the table's, but for
-#: money's: a chart chooses money's one form from every amount it draws (#993), and its table writes it too.
+#: a rate's, which both write.
 _FORMAT_SPEC = re.compile(r"^(\+?)([a-z]+)(?::(\d))?$")
 
 
-def _formatted(spec: str, value: float, read_at: str = "", *, finer: bool = False, places: int | None = None) -> str:
+def _formatted(spec: str, value: float, read_at: str = "", *, places: int | None = None) -> str:
     """``value`` as a chart's table prints it: in the unit the kit's named format ``spec`` states it in, by the
     package's one number rule, signed where the spec signs it; whatever digits the spec rounds its axis to, a table
-    never rounds away what the value holds, but money: a money format with digits (``usd:2``) is the chart's one money
-    form, chosen from every amount it draws, and its table writes each amount in it, as its notes do: to its own two
-    significant figures (its ticks to the largest amount's decimals). A format of no decimals (``usd:0``) is a rate's
-    from $10 up, which reads in whole dollars; any other reads to cents at least.
+    never rounds away what the value holds, but money: every amount reads by money's one rule
+    (:func:`~threetears.evals.kernel.numbers.spell_dollars`), as the chart's notes and ticks do.
 
     Where the format names no unit (``num``) and its block says the unit its values are read at (``read_at``, a
     chart of what an analysis computes: two arms' difference, a lever's effect, in points), the value is spelled at
@@ -138,8 +136,6 @@ def _formatted(spec: str, value: float, read_at: str = "", *, finer: bool = Fals
     :param spec: A kit format (:data:`Fmt`).
     :param value: The value, in display units.
     :param read_at: The unit the block's values are read at, where its format names none; empty for the format's.
-    :param finer: Whether money is written to one significant figure more: an interval whose two ends would otherwise
-        read alike.
     :param places: The decimals a change in points reads at where its interval needs more than a point's one (an end
         of -0.037 reads ``-0.04``, never a ``0.0`` that hides which side of zero it is on); None for one decimal.
     :return: The value as text.
@@ -149,11 +145,8 @@ def _formatted(spec: str, value: float, read_at: str = "", *, finer: bool = Fals
     if match is None or match[2] not in _FORMAT_UNITS:
         raise ValueError(f"fmt {spec!r} is not one of {', '.join(_FORMAT_UNITS)}")
     unit = _FORMAT_UNITS[match[2]]
-    if unit == MONEY and match[3] is not None:
-        # The chart's money form (money_form): each amount to its own two significant figures, cents at least.
-        decimals = int(match[3])
-        form = MoneyForm(decimals=decimals, figures=MONEY_FIGURES + finer, rate=decimals == 0)
-        return form.spell(value, signed=bool(match[1]))
+    if unit == MONEY:
+        return spell_dollars(value, signed=bool(match[1]))
     if unit in (PERCENT, POINTS) and match[3] is not None:
         # A format naming its digits is the set's one precision, as every set reads at one: a share read to three
         # decimals near even prints ``49.998%`` in the table as in the line under the chart, never ``50%``.
@@ -421,9 +414,8 @@ def _even_precision(rows: Sequence[Sequence[str]]) -> list[list[str]]:
     same but for their numbers (``94 ms · 3 calls``, ``96.4 ms · 4 calls``), wherever they sit in the table, have each
     number in the same place padded with zeros to the most decimals that place holds among them (``94.0 ms``), up to
     three. A percentage is never padded, since it reads at its measure's decided precision. Money is never padded, since
-    each amount reads to its own two significant figures
-    (:func:`~threetears.evals.kernel.numbers.money_form`): its whole dollars are only grouped by thousands (``$1,239``,
-    :func:`_money_by_column`), as the figure keys write money.
+    each amount reads by its own size (:func:`~threetears.evals.kernel.numbers.spell_dollars`): its whole dollars are
+    only grouped by thousands (``$1,239``, :func:`_money_by_column`), as the figure keys write money.
 
     Padding never rounds: a cell keeps every digit it had, so a table still never rounds away what a value holds,
     and two figures a reader compares read at one precision. Nor does it state a digit the number was never rounded
@@ -490,8 +482,8 @@ def _padded_cell(cell: str, most: Sequence[int]) -> str:
             found.string[found.start(2) - 1 : found.start(2)] == "$"
             or found.string[found.end() : found.end() + 1] == "%"
         ):
-            # Money is never padded: each amount reads to its own two significant figures (money_form, by owner ruling),
-            # so $0.11 beside $0.008 stays $0.11, never $0.110. A percentage keeps its measure's decided precision.
+            # Money is never padded: each amount reads by its own size, so $4.69 sits beside $135. A percentage keeps
+            # its measure's decided precision.
             return found.group(0)
         if wanted > _MOST_PADDED:
             return found.group(0)
@@ -517,9 +509,6 @@ def _ends(spec: str, low: float, high: float, read_at: str = "") -> tuple[str, s
         said = (_formatted(spec, low, read_at, places=at), _formatted(spec, high, read_at, places=at))
         return _unit_once(spec, said)
     said = (_formatted(spec, low, read_at), _formatted(spec, high, read_at))
-    if said[0] == said[1] and low != high:
-        # Two ends that read alike at their own figures read to one figure more, as the money form spells an interval.
-        said = (_formatted(spec, low, read_at, finer=True), _formatted(spec, high, read_at, finer=True))
     return _unit_once(spec, said)
 
 
@@ -596,6 +585,36 @@ def _restates(note: str | None, value: float | None, said: str, spec: str, read_
     return note in spellings
 
 
+def _beside(
+    rows: Sequence[BarRow | ForestRow | DotIntervalRow],
+    values: Sequence[float | None],
+    said: Sequence[str],
+    spec: str,
+    read_at: str,
+) -> tuple[list[str], list[list[str]]]:
+    """What a values table says of its rows after each one's value and interval: the heads of the columns, and each
+    row's cells. Where a row carries its luck, how often luck alone would do this and what the change comes to stand in
+    columns of their own and the note keeps only what it says besides, so nothing is printed twice; else the note as the
+    picture prints it. A note that only restates its row's value is left out (:func:`_restates`), and so is a column no
+    row fills."""
+    lucky = any(row.read is not None for row in rows)
+    notes = [row.read.note if row.read is not None else row.note for row in rows]
+    kept = [
+        None if _restates(note, value, text, spec, read_at) else note
+        for note, value, text in zip(notes, values, said, strict=True)
+    ]
+    noted = any(kept)
+    heads = [*([LUCK_HEADER, SO_HEADER] if lucky else []), *(["Note"] if noted else [])]
+    cells = [
+        [
+            *([row.read.said, row.read.so] if row.read is not None else ["", ""] if lucky else []),
+            *([note or ""] if noted else []),
+        ]
+        for row, note in zip(rows, kept, strict=True)
+    ]
+    return heads, cells
+
+
 #: An interval open above, as a table cell or a tooltip writes it: its low end, and no upper bound.
 OPEN_ABOVE = "from {low} up, no upper bound"
 
@@ -627,9 +646,12 @@ def _reference_spelled(reference: ChartReference | None, spec: str, read_at: str
 _GLOSSED_LEVEL = re.compile(r"^(\S+) (\(.+\))$")
 
 
-def _interval_head(level: str | None) -> str:
+def _interval_head(level: str | None, name: str | None = None) -> str:
     """A values table's interval column head: ``95% interval``; a glossed level keeps its gloss last, as the chart's
-    head does (``95% interval (adjusted for 16 comparisons)``)."""
+    head does (``95% interval (adjusted for 16 comparisons)``); what the chart calls its intervals (``range_name``),
+    then the level (``Likely range, 90%``)."""
+    if name:
+        return f"{name[:1].upper()}{name[1:]}, {level}"
     glossed = _GLOSSED_LEVEL.fullmatch(level or "")
     return f"{glossed[1]} interval {glossed[2]}" if glossed else f"{level} interval"
 
@@ -642,29 +664,53 @@ _LEVEL_HEAD_WORDS = (
 )
 
 
-def level_head(level: str) -> str:
+#: What a chart's ``range_name`` says, on the kinds that draw a change's likely range.
+_RANGE_NAME_WORDS = (
+    "What the chart calls its intervals, where they are not plainly intervals at the level (`likely range`): its head "
+    "prints the name, then the level (`likely range, 90%`). None for intervals."
+)
+
+#: What a chart's ``unit_head`` says, on the kinds whose values are amounts of something counted.
+_UNIT_HEAD_WORDS = (
+    "What every value on the chart is in, where a value does not say it itself (`$ per 1,000 replies`): printed once, "
+    "first in the chart's head, and in its values table's value column. None where each value carries its unit."
+)
+
+
+def _value_head(name: str, unit: str | None) -> str:
+    """A values table's value column head: ``Value``, or with what each value is in (``Value, $ per 1,000 replies``)."""
+    return f"{name}, {unit}" if unit else name
+
+
+def level_head(level: str, name: str | None = None) -> str:
     """An interval level as a chart's head prints it (the kit's ``kLevelHead``): ``95% intervals``; a glossed level
-    keeps its gloss last, ``99.7% intervals (95% across 16 comparisons)``.
+    keeps its gloss last, ``99.7% intervals (95% across 16 comparisons)``; a chart that names its intervals, the name
+    first (``likely range, 90%``).
 
     :param level: The level, as a chart carries it.
+    :param name: What the chart calls its intervals (``range_name``); None for intervals.
     :return: The head.
     """
+    if name:
+        return f"{name}, {level}"
     glossed = _GLOSSED_LEVEL.fullmatch(level)
     return f"{glossed[1]} intervals {glossed[2]}" if glossed else f"{level} intervals"
 
 
 def drawn_head(chart: object) -> str:
-    """What a chart's head prints of its level (the kit's ``kHead``): its ``level_head`` where its page set one (empty
-    for nothing), else the level's own head (:func:`level_head`), else nothing.
+    """What a chart's head prints (the kit's ``kHead``): what its values are in (``unit_head``), then its level: its
+    ``level_head`` where its page set one (empty for nothing), else the level's own head (:func:`level_head`), else
+    nothing.
 
     :param chart: The chart or the panel as drawn: any kind, a kind carrying no level printing nothing.
     :return: The head; empty for none.
     """
+    unit: str | None = getattr(chart, "unit_head", None)
     said: str | None = getattr(chart, "level_head", None)
-    if said is not None:
-        return said
     level: str | None = getattr(chart, "level", None)
-    return level_head(level) if level else ""
+    if said is None:
+        said = level_head(level, getattr(chart, "range_name", None)) if level else ""
+    return " · ".join(part for part in (unit, said) if part)
 
 
 def _need_level(level: str | None, intervals: bool) -> None:
@@ -685,6 +731,15 @@ class BarSegment(_KitModel):
     value_text: str | None = Field(
         default=None, description="The part's size as printed (its values table's Parts); spelled from `fmt` when none."
     )
+
+
+class LuckRead(_KitModel):
+    """What a change comes to by how likely luck is, as a values table prints it in columns of its own; the picture
+    prints it in the row's note, which has no column to stand under."""
+
+    said: str = Field(description="How often luck alone would do this, in words, or that it was not measured.")
+    so: str = Field(description="What the change comes to: its direction, as strongly as its luck supports.")
+    note: str | None = Field(default=None, description="What the row's note says besides; none for nothing more.")
 
 
 class BarRow(_KitModel):
@@ -710,8 +765,10 @@ class BarRow(_KitModel):
     strong: bool | None = Field(default=None, description="Bold label and note.")
     muted: bool | None = Field(default=None, description="Faded bar.")
     note: str | None = Field(default=None, description="Printed at the bar's end; the formatted value when none.")
+    short_note: str | None = Field(default=None, description="Printed in place of `note` below 480 px.")
     tip: list[str] | None = Field(default=None, description="Tooltip lines, the first bold.")
     group: str | None = Field(default=None, description="Rows sharing a group sit under its heading.")
+    read: LuckRead | None = Field(default=None, description="How likely luck is for the change, for the values table.")
     value_text: str | None = Field(
         default=None,
         description="The bar's value (its segments' sum) as printed (tooltip, end label, values table); spelled from `fmt` when none.",
@@ -769,6 +826,8 @@ class _BarsFields(_Kind):
     )
     level: str | None = Field(default=None, description='The intervals\' level ("95%"); required with intervals.')
     level_head: str | None = Field(default=None, description=_LEVEL_HEAD_WORDS)
+    range_name: str | None = Field(default=None, description=_RANGE_NAME_WORDS)
+    unit_head: str | None = Field(default=None, description=_UNIT_HEAD_WORDS)
     emphasis: str | None = Field(default=None, description="The id of the one row to bold.")
     label_width: float | None = Field(default=None, description="The label column in px, 480 px wide and over.")
     label_width_narrow: float | None = Field(default=None, description="The label column in px below 480 px.")
@@ -794,21 +853,17 @@ class _BarsFields(_Kind):
         intervals = any(row.lo is not None for row in rows)
         unit = _table_unit(self._format, read_at)
         said = [unit_after(_said(row.value_text), unit) for row in rows]
-        kept = [
-            None if _restates(row.note, row.total, text, self._format, read_at) else row.note
-            for row, text in zip(rows, said, strict=True)
-        ]
-        notes = any(kept)
+        beside, said_beside = _beside(rows, [row.total for row in rows], said, self._format, read_at)
         headers = [
             *(["Group"] if grouped else []),
             "Row",
-            "Value",
+            _value_head("Value", self.unit_head),
             *(["Parts"] if stacked else []),
-            *([_interval_head(self.level)] if intervals else []),
-            *(["Note"] if notes else []),
+            *([_interval_head(self.level, self.range_name)] if intervals else []),
+            *beside,
         ]
         body: list[list[str]] = []
-        for row, text, note in zip(rows, said, kept, strict=True):
+        for row, text, more in zip(rows, said, said_beside, strict=True):
             parts = " · ".join(
                 (f"{names[seg.color, seg.pattern]} " if (seg.color, seg.pattern) in names else "")
                 + _said(seg.value_text)
@@ -821,7 +876,7 @@ class _BarsFields(_Kind):
                     text,
                     *([parts] if stacked else []),
                     *([_bar_interval(row.lo_text, row.hi_text, unit)] if intervals else []),
-                    *([note or ""] if notes else []),
+                    *more,
                 ]
             )
         reference = _reference_row(self.reference, len(headers) - grouped, unit)
@@ -865,15 +920,17 @@ class ForestRow(_KitModel):
 
     label: str = Field(description="The row's label.")
     value: float = Field(description="The estimate.")
-    lo: float = Field(description="The interval's low end.")
-    hi: float = Field(description="The interval's high end.")
+    lo: float | None = Field(default=None, description="The interval's low end; none for a mark alone.")
+    hi: float | None = Field(default=None, description="The interval's high end; set with `lo`.")
     id: str | None = Field(default=None, description="What `emphasis` names.")
     short_label: str | None = Field(default=None, description="Used when `label` does not fit.")
     color: Token | None = Field(default=None, description="The row's colour token.")
     strong: bool | None = Field(default=None, description="Bold label and note.")
     note: str | None = Field(default=None, description="Printed at the row's right edge.")
+    short_note: str | None = Field(default=None, description="Printed in place of `note` below 480 px.")
     tip: list[str] | None = Field(default=None, description="Tooltip lines, the first bold.")
     group: str | None = Field(default=None, description="Rows sharing a group sit under its heading.")
+    read: LuckRead | None = Field(default=None, description="How likely luck is for the change, for the values table.")
     value_text: str | None = Field(
         default=None,
         description="The estimate as printed (tooltip, end label, values table); spelled from `fmt` when none.",
@@ -891,6 +948,8 @@ class ForestChart(_Drawable):
     fmt: Fmt = Field(description="The values' format.")
     level: str = Field(description='The intervals\' level ("95%").')
     level_head: str | None = Field(default=None, description=_LEVEL_HEAD_WORDS)
+    range_name: str | None = Field(default=None, description=_RANGE_NAME_WORDS)
+    unit_head: str | None = Field(default=None, description=_UNIT_HEAD_WORDS)
     reference: ChartReference | None = Field(default=None, description="The margin (kind `margin`).")
     zero_label: str | None = Field(
         default=None,
@@ -918,17 +977,13 @@ class ForestChart(_Drawable):
         grouped = any(row.group is not None for row in self.rows)
         unit = _table_unit(self.fmt, read_at)
         said = [unit_after(_said(row.value_text), unit) for row in self.rows]
-        kept = [
-            None if _restates(row.note, row.value, text, self.fmt, read_at) else row.note
-            for row, text in zip(self.rows, said, strict=True)
-        ]
-        notes = any(kept)
+        beside, said_beside = _beside(self.rows, [row.value for row in self.rows], said, self.fmt, read_at)
         headers = [
             *(["Group"] if grouped else []),
             "Row",
-            "Change",
-            _interval_head(self.level),
-            *(["Note"] if notes else []),
+            _value_head("Change", self.unit_head),
+            _interval_head(self.level, self.range_name),
+            *beside,
         ]
         body = [
             [
@@ -936,9 +991,9 @@ class ForestChart(_Drawable):
                 row.label,
                 text,
                 _interval(row.lo_text, row.hi_text, unit),
-                *([note or ""] if notes else []),
+                *more,
             ]
-            for row, text, note in zip(self.rows, said, kept, strict=True)
+            for row, text, more in zip(self.rows, said, said_beside, strict=True)
         ]
         reference = _reference_row(self.reference, len(headers) - grouped, unit)
         return headers, body + [[""] * grouped + line for line in reference]
@@ -1206,7 +1261,9 @@ class DotIntervalRow(_KitModel):
     )
     strong: bool | None = Field(default=None, description="A bold label.")
     note: str | None = Field(default=None, description="Printed at the row's right edge; nothing when none.")
+    short_note: str | None = Field(default=None, description="Printed in place of `note` below 480 px.")
     tip: list[str] | None = Field(default=None, description="Tooltip lines, the first bold.")
+    read: LuckRead | None = Field(default=None, description="How likely luck is for the change, for the values table.")
     value_text: str | None = Field(
         default=None, description="The value as printed (tooltip, values table); spelled from `fmt` when none."
     )
@@ -1226,6 +1283,8 @@ class _DotIntervalFields(_Kind):
         default=None, description='The intervals\' level ("95%"); required with intervals, unprinted without them.'
     )
     level_head: str | None = Field(default=None, description=_LEVEL_HEAD_WORDS)
+    range_name: str | None = Field(default=None, description=_RANGE_NAME_WORDS)
+    unit_head: str | None = Field(default=None, description=_UNIT_HEAD_WORDS)
     ticks: list[float] | None = Field(default=None, description="Explicit tick positions.")
     reference: ChartReference | None = Field(default=None, description="The floor.")
     zero_label: str | None = Field(
@@ -1259,20 +1318,21 @@ class _DotIntervalFields(_Kind):
         rows = self.rows or []
         unit = _table_unit(self._format, read_at)
         said = [unit_after(_said(row.value_text), unit) for row in rows]
-        kept = [
-            None if _restates(row.note, row.value, text, self._format, read_at) else row.note
-            for row, text in zip(rows, said, strict=True)
+        beside, said_beside = _beside(rows, [row.value for row in rows], said, self._format, read_at)
+        headers = [
+            "Row",
+            _value_head("Value", self.unit_head),
+            *([_interval_head(self.level, self.range_name)] if self.level else []),
+            *beside,
         ]
-        notes = any(kept)
-        headers = ["Row", "Value", *([_interval_head(self.level)] if self.level else []), *(["Note"] if notes else [])]
         body = [
             [
                 row.label,
                 text,
                 *([_interval(row.lo_text, row.hi_text, unit)] if self.level else []),
-                *([note or ""] if notes else []),
+                *more,
             ]
-            for row, text, note in zip(rows, said, kept, strict=True)
+            for row, text, more in zip(rows, said, said_beside, strict=True)
         ]
         return headers, body + _reference_row(self.reference, len(headers), unit)
 
@@ -1973,6 +2033,7 @@ __all__ = [
     "LatticeRow",
     "LegendItem",
     "LineSeries",
+    "LuckRead",
     "LinesChart",
     "OPEN_ABOVE",
     "PriceLine",

@@ -285,7 +285,8 @@ async def test_a_loop_out_of_revisions_with_round_one_should_fix_findings_open_s
     assert page is not None and not page.draft
     text = doc_page_text(page)
     assert "Draft" not in text
-    assert [line for line in text.splitlines() if line][1].endswith("open, listed at the end.")
+    said = next(line for line in text.splitlines() if line.endswith("open, listed at the end."))
+    assert text.index("\n# ") < text.index(said), "page one's last line, never above the headline"
     assert [finding.finding for finding in page.findings] == [SHOULD_FIX["finding"], other["finding"]]
 
 
@@ -325,7 +326,7 @@ async def test_a_new_should_fix_in_round_two_gets_one_more_revision_and_stays_op
     assert [finding.finding for finding in page.findings] == [LATE["finding"]], "listed open where open findings are"
     text = doc_page_text(page)
     assert "Draft" not in text
-    assert [line for line in text.splitlines() if line][1] == "1 review finding open, listed at the end."
+    assert text.index("\n# ") < text.index("\n1 review finding open, listed at the end.\n")
 
 
 async def test_a_new_should_fix_in_round_two_that_its_revision_resolves_stores_a_clean_report() -> None:
@@ -539,6 +540,152 @@ async def test_out_of_revisions_with_a_round_one_must_fix_carried_as_a_should_fi
     assert result.page is not None and result.page.draft
     lines = [line for line in doc_page_text(result.page).splitlines() if line]
     assert lines[1] == "Draft: its editor's review left 2 findings open."
+
+
+#: The editor's change of mind: a must_fix against what its round-1 must_fix asked for, which the analyst wrote.
+REVERSAL: Final[dict[str, Any]] = {
+    "claim": "c2",
+    "severity": "must_fix",
+    "finding": "Drop what clearing the margin would buy: the margin is not cleared.",
+    "reverses": "f1.1",
+}
+
+
+async def test_a_last_review_that_reverses_what_the_first_asked_for_stores_the_report_finished() -> None:
+    """The shape that made a production report a draft: round 1 prescribes, round 2 finds it answered, round 3 raises
+    a must_fix against the prescribed words with no revision left. The third review is shown the resolved finding, and
+    a finding that names it as reversed makes no draft."""
+    third = FakeToolTurnClient(reply(review(findings=[marked(REVERSAL, "new")], resolved=["f2.1"])))
+    model = FakeTurnModel(
+        analyst=analyst(reply(submitted()), reply(submitted()), reply(submitted(revised()))),
+        editor_1=editor(reply(review(findings=[MUST_FIX]))),
+        editor_2=FakeToolTurnClient(reply(review(findings=[marked(LATE, "new")], resolved=["f1.1"]))),
+        editor_3=third,
+    )
+
+    result = await written(model)
+
+    assert result.ending == "stored", result.outcome.reason
+    asked = _texts(third.requests[0])
+    assert "Findings of yours that earlier reviews marked resolved" in asked
+    assert f"- f1.1 [must_fix] c2: {MUST_FIX['finding']}" in asked, "the third review reads what the first asked for"
+    last = result.outcome.reviews[2]
+    assert last.must_fix and last.blocking == () and last.findings[0].reverses == "f1.1"
+    assert result.stored is not None and not result.stored.draft
+    assert result.stored.findings == [{**kept(REVERSAL, "f3.1", 3), "reverses": "f1.1"}]
+    assert result.page is not None and not result.page.draft
+    assert result.generation["reviews"][2]["blocking"] == []
+
+
+async def test_a_reversal_beside_another_must_fix_still_stores_a_draft() -> None:
+    other = {"claim": "c1", "severity": "must_fix", "finding": "The first claim's block contradicts it."}
+    model = FakeTurnModel(
+        analyst=analyst(reply(submitted()), reply(submitted()), reply(submitted(revised()))),
+        editor_1=editor(reply(review(findings=[MUST_FIX]))),
+        editor_2=FakeToolTurnClient(reply(review(findings=[marked(LATE, "new")], resolved=["f1.1"]))),
+        editor_3=FakeToolTurnClient(
+            reply(review(findings=[marked(REVERSAL, "new"), marked(other, "new")], resolved=["f2.1"]))
+        ),
+    )
+
+    result = await written(model)
+
+    assert result.ending == "stored_with_findings", result.outcome.reason
+    assert [finding.id for finding in result.outcome.reviews[2].blocking] == ["f3.2"]
+    assert result.stored is not None and result.stored.draft
+
+
+async def test_a_reversal_raised_while_a_revision_remains_is_sent_back_named_and_stays_one_when_continued() -> None:
+    """A round-2 reversal of a finding that same review resolves: the analyst is told which finding it reverses, and
+    a third review that continues it without saying so again keeps it a reversal."""
+    analyst_client = analyst(reply(submitted()), reply(submitted()), reply(submitted(revised())))
+    model = FakeTurnModel(
+        analyst=analyst_client,
+        editor_1=editor(reply(review(findings=[MUST_FIX]))),
+        editor_2=FakeToolTurnClient(reply(review(findings=[marked(REVERSAL, "new")], resolved=["f1.1"]))),
+        editor_3=FakeToolTurnClient(reply(review(findings=[{**MUST_FIX, "continues": "f2.1"}]))),
+    )
+
+    result = await written(model)
+
+    assert result.ending == "stored", result.outcome.reason
+    sent_back = _texts({"messages": [analyst_client.requests[-1]["messages"][-1]]})
+    assert "- f2.1 [must_fix, reverses f1.1] c2:" in sent_back
+    assert "asks you to undo what that earlier finding asked for" in sent_back
+    assert [finding.reverses for finding in result.outcome.reviews[2].findings] == ["f1.1"]
+    assert result.stored is not None and not result.stored.draft
+
+
+async def test_a_finding_already_open_cannot_become_a_reversal_and_a_continued_reversal_stays_one() -> None:
+    """Only the review that first raises a finding says what it reverses: said later, on a must_fix still open, it
+    would stop that finding blocking with nothing on the page changed, and the answer is asked for again with that
+    one fault. A continued reversal stays one though the answer writes null for it, as a model does for a field it
+    is not using."""
+    plain = {"claim": "c1", "severity": "must_fix", "finding": "The first claim's block contradicts it."}
+    nulled: Any = {**REVERSAL, "continues": "f2.2", "reverses": None}  # Any: a JSON null where an id goes
+    third = FakeToolTurnClient(
+        reply(review(findings=[{**plain, "continues": "f2.1", "reverses": "f1.1"}, marked(REVERSAL, "f2.2")])),
+        reply(review(findings=[marked(plain, "f2.1"), nulled])),
+    )
+    model = FakeTurnModel(
+        analyst=analyst(reply(submitted()), reply(submitted()), reply(submitted(revised()))),
+        editor_1=editor(reply(review(findings=[MUST_FIX]))),
+        editor_2=FakeToolTurnClient(
+            reply(review(findings=[marked(plain, "new"), marked(REVERSAL, "new")], resolved=["f1.1"]))
+        ),
+        editor_3=third,
+    )
+
+    result = await written(model)
+
+    again = _texts({"messages": [third.requests[1]["messages"][-1]]})
+    assert "findings[0].reverses is 'f1.1' on a finding that continues f2.1" in again
+    assert "neither continued nor resolved" not in again, "the refused finding was still read as continuing f2.1"
+    assert "- f2.2 [must_fix, reverses f1.1] c2:" in _texts(third.requests[0]), "the editor sees what it reversed"
+    assert [finding.id for finding in result.outcome.reviews[1].blocking] == ["f2.1"]
+    assert [finding.id for finding in result.outcome.reviews[2].blocking] == ["f2.1"]
+    assert result.outcome.reviews[2].findings[1].reverses == "f1.1"
+    assert result.ending == "stored_with_findings", result.outcome.reason
+
+
+@pytest.mark.parametrize(
+    ("reverses", "fault"),
+    [
+        ("f1.1", "reverses 'f1.1', which is not a resolved earlier finding"),  # still open: this review continues it
+        ("f9.9", "reverses 'f9.9', which is not a resolved earlier finding"),
+        ("", "findings[1].reverses is ''"),
+    ],
+)
+async def test_a_finding_that_reverses_no_resolved_earlier_finding_is_asked_for_again(
+    reverses: str, fault: str
+) -> None:
+    second = FakeToolTurnClient(
+        reply(review(findings=[marked(SHOULD_FIX, "f1.1"), {**marked(LATE, "new"), "reverses": reverses}])),
+        reply(review(resolved=["f1.1"])),
+    )
+    model = FakeTurnModel(
+        analyst=analyst(reply(submitted()), reply(submitted())),
+        editor_1=editor(reply(review(findings=[SHOULD_FIX]))),
+        editor_2=second,
+    )
+
+    result = await written(model)
+
+    assert result.ending == "stored", result.outcome.reason
+    assert fault in _texts({"messages": [second.requests[1]["messages"][-1]]})
+
+
+async def test_a_review_with_no_resolved_finding_before_it_is_sent_none() -> None:
+    second = FakeToolTurnClient(reply(review(resolved=["f1.1"])))
+    model = FakeTurnModel(
+        analyst=analyst(reply(submitted()), reply(submitted())),
+        editor_1=editor(reply(review(findings=[SHOULD_FIX]))),
+        editor_2=second,
+    )
+
+    await written(model)
+
+    assert "marked resolved" not in _texts(second.requests[0])
 
 
 @pytest.mark.parametrize(
@@ -797,7 +944,8 @@ async def test_the_editor_request_carries_nothing_of_the_analysts_session() -> N
 
 
 def test_the_editor_function_takes_nothing_an_analyst_session_could_be_passed_through() -> None:
-    """Isolation is structural: every parameter is the document, its snapshot, earlier findings or a session's makings."""
+    """Isolation is structural: every parameter is the document, its snapshot, the editor's own earlier findings (open
+    or resolved) or a session's makings."""
     parameters = inspect.signature(review_report).parameters
     assert list(parameters) == [
         "doc",
@@ -812,6 +960,7 @@ def test_the_editor_function_takes_nothing_an_analyst_session_could_be_passed_th
         "tally",
         "budget",
         "limits",
+        "answered",
     ]
     annotations = " ".join(str(parameter.annotation) for parameter in parameters.values())
     for leak in ("AnalystSession", "TurnMessage", "TurnBlock", "SessionStop", "AnalystOutcome"):

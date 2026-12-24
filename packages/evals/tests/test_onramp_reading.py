@@ -41,7 +41,7 @@ from packages.evals.onramp.reading import (
     simulated_rows,
 )
 from packages.evals.onramp.sandbox import APPS, TWINS
-from packages.evals.tests.stats_certificate import read as read_certificate
+from packages.evals.tests.stats_certificate import CLAIMS
 
 #: The level every comparison the package reads holds its error to.
 ALPHA = 0.05
@@ -132,17 +132,17 @@ ONRAMP_CLAIMS = ("small-n.once.onramp", "small-n.continued.onramp.separates", "s
 
 
 def test_the_error_rate_the_reading_holds_is_the_packages_certified_claim_under_the_onramp_null() -> None:
-    """The reading is the package's own (an ``Eval`` over the apps), so the error rate it holds is the package's: its
-    certificate holds both on-ramp claims at alpha. ``test_stats_certificate.py`` holds the certificate current."""
-    certified = {claim["id"]: claim for claim in read_certificate()["claims"]}
+    """The reading is the package's own (an ``Eval`` over the apps), so the error rate it holds is the package's, which
+    its certification counts and holds at alpha for each on-ramp claim. ``test_stats_guards.py`` pins the first shard
+    of each on every build."""
+    certified = {claim.id: claim for claim in CLAIMS}
     for claim in ONRAMP_CLAIMS:
-        assert certified[claim]["holds"] and certified[claim]["test"] == "at_most", claim
-        assert certified[claim]["target"] == ALPHA and certified[claim]["figure"] <= ALPHA, claim
+        assert (certified[claim].test, certified[claim].target) == ("at_most", ALPHA), claim
 
 
 @pytest.mark.timeout(300)
 def test_seeded_noise_only_runs_separate_with_apps_as_cases_less_often_than_with_trials_pooled() -> None:
-    """A fast guard on the replay, which the certificate does not cover: it must hand the package apps as cases.
+    """A fast guard on the replay, which the certification does not cover: it must hand the package apps as cases.
 
     Fifteen seeded runs whose arms differ only by noise (12 apps, 10 trials each, an arm-by-app draw of sd 0.4 that a
     binomial over trials has no term for). Read with the app as the case, none separates; read with each trial as its

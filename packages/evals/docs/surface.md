@@ -35,7 +35,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 
 - `Answer`: What a candidate returns to report its own spend beside its answer. Taught in [cost-and-budgets](cost-and-budgets.md).
 
-## The host's contract: 107 names a host implements or hands the engine
+## The host's contract: 108 names a host implements or hands the engine
 
 ### Ports a host implements (20)
 
@@ -60,7 +60,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `run.KindFactory`: Builds the candidate kind for one cell.
 - `providers.Pricer`: What a call is billed at, as the host knows it: the port a `Model` is handed (`pricer=`), or `AnthropicPublishedRates` by default (the module docstring says when).
 
-### What a host builds and hands the engine (87)
+### What a host builds and hands the engine (88)
 
 - `schema.CellTrace`: What one cell's tracing yielded — filled by the sink, read by the engine.
 - `schema.Clock`: What returns the current instant, timezone-aware (UTC).
@@ -100,6 +100,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `kernel.host.SweepableRegistry`: The declared inputs for one host, validated at construction.
 - `kernel.host.TemplateChecks`: The questions about a template, and about one of its own cases, that only the host can answer, and the kinds it launches, read wherever a template or a template case is admitted.
 - `kernel.host.Triggered`: State that arrives on a condition rather than at t=0.
+- `kernel.host.UnsetMeans`: Say what applies where a launch leaves an overlay knob unset (`None`) — its lever's `unset_means`.
 - `kernel.host.WebSearchFactory`: Builds the host's web search port (`WebSearch`) for one unit of the engine's work that searches the web after a run: a claims re-check calls it once per job, before it prices anything, and that one port makes every search of the job and prices its worst case.
 - `kernel.host.WorldRegistry`: One host's world declarations, its resolution table, and the algebra over them.
 - `run.ArmPlan`: What one arm of a launch will run, as its kind says before its launcher runs.
@@ -150,7 +151,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `providers.describe_failure`: What the engine may know of a call through the client that raised: the host's `failure_describer`.
 - `providers.Model`: the same as `Model`.
 
-## Functions a host's code calls: 97
+## Functions a host's code calls: 98
 
 Each is `invoked`: your code imports it and calls it. None is an action; the actions follow.
 
@@ -230,12 +231,13 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `run.update_template`: Apply a partial update to a template and persist it.
 - `run.WitnessedJudging`: One judged witnessed run's judging in this process: its ceiling checks, one cell at a time, and what it judged unsaved.
 
-### `analysis` (17)
+### `analysis` (18)
 
+- `analysis.add_runs_to_campaign`: Attach runs to one aspect of a campaign each (de-duplicated, order-preserving) and persist.
 - `analysis.campaign_report`: The campaign's page — THE answer to "what is this campaign's report", for every caller and every campaign.
 - `analysis.create_campaign`: Create and persist a campaign: one question, its arms, its aspects and its floors.
 - `analysis.declarable_axes`: The axes a campaign may declare on this host, read off the registry the gate decides with.
-- `analysis.dollars_text`: Spend as a person reads it: two significant figures, and dollars and cents from ten cents up.
+- `analysis.dollars_text`: Spend as a person reads it, by the one money rule (`spell_dollars`): cents under $100, whole dollars from it, so a sentence and the table beside it read one amount alike.
 - `analysis.format_number`: Spell a number for a reader, the same way on every analysis surface.
 - `analysis.frontier`: Rank each subject's variants on quality x cost x latency, cheapest above bar.
 - `analysis.humanize`: An identifier as a reader is shown it after its first mention.
@@ -283,7 +285,7 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 Each is `action`: the function an action of the catalogue (below) runs, under the same name. An agent or an
 operator invokes the action by name; a host's code may also call the function.
 
-- `ops.campaign_create`: Create a campaign over runs already in the scope, declared as it is created when the definition says so.
+- `ops.campaign_create`: Create a campaign, over runs already in the scope or before any, declared as it is created when the definition says so.
 - `ops.campaign_disposition`: Record what was decided about one arm of a campaign — advanced, not advanced or stopped — why, and who decided.
 - `ops.campaign_record`: Record a call on a campaign — the arm decided, why, who made it, and each broken floor and missed bar it overrides.
 - `ops.campaigns_list`: One page of the scope's campaigns, newest first, and the next page's cursor.
@@ -418,7 +420,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 
 - `campaign_overview`: Read what a snapshot holds first: its campaign, arms, aspects, measures, criteria and caveats.
 - `readings_list`: List each aspect's readings against the control, pair readings, floors and bars, by their keys.
-- `contrasts_list`: List the corrected contrasts of each arm against the control, and the families correcting them.
+- `contrasts_list`: List each arm's contrasts against the control, corrected and exploratory, and the correcting families.
 - `measure_read`: Read one measure's or judged dimension's statistics, by arm or within each stratum, task or cell.
 - `examples_list`: List the failed trials the snapshot froze: each trial's reply, reason and stored result.
 - `caveats_list`: List every caveat, stated or implied: where it may land, whether it matters, and what it touches.
@@ -466,7 +468,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `actions.ConformanceSample`: One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - `actions.ConformanceStage`: What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 
-## Shapes: 291 values a reader is handed
+## Shapes: 292 values a reader is handed
 
 ### Protocols the engine implements and hands a host (10)
 
@@ -530,7 +532,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `run.SeedJudgeCase`: One authored judge case a seed corpus writes: `judge_case_author`'s arguments, its templates named by name.
 - `analysis.Verdict`: One verdict the report states, typed: what a program reads instead of the words printed from it.
 - `quick.Grader`: A function or a field with what its reading declares: a margin, a guardrail, or a range.
-- `quick.JudgeCalibration`: How a judge's scores on one dimension agree with a person's labels, and the evidence tier that bears.
+- `quick.JudgeCalibration`: How a judge's scores on one dimension agree with people's labels, as counts (#1208).
 - `ops.JudgeCaseAuthor`: What authoring one judge case by hand names: the judge template, the output, its criterion and its verdict.
 - `ops.JudgeProfilesRecord`: What recording judge profiles names: the judge campaign's runs whose trials make up the measurement.
 - `ops.LabelItem`: One item as a blind page shows it: what to read, what to answer, and the handle to answer it by.
@@ -736,7 +738,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `ops.ScheduleOutcome`: One outcome of a schedule a host hears about: which schedule and slot, what happened, and why.
 - `ops.ScheduleTick`: What one tick did: each slot record it wrote or moved, and each schedule it suspended.
 
-### Constants (65)
+### Constants (66)
 
 - `__version__`: The installed distribution's version, as its metadata states it (`importlib.metadata`): the build a host records beside what it stores, since no stored document or analysis bundle carries it.
 - `PUBLIC_ROOTS`: The public roots, as absolute module names.
@@ -761,6 +763,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `schema.LEASE_POOL_WORKERS`: How many threads the job leases' own pool runs store round-trips on: enough that every lease a busy launch holds (a launch and each of its runs) renews at once; renewals past it wait only for each other.
 - `schema.NON_TERMINAL_RUN_STATUSES`: Statuses a run can still leave under its own power — it is either queued or executing, and something in-process is expected to write its terminal status.
 - `schema.PROSE_SCHEMA_KEY`: The JSON Schema keyword marking a string property as model prose, for vocabularies declared as schema rather than as Pydantic models (a world dimension's value schema).
+- `schema.QUERY_UNIT`: The unit a web search port's searches are billed in: the `provider_unit` of the `judge` rows of a run's spend that count them, and the unit a declared rate for them is keyed by (`ExternalRateTable`, `(identity, unit)`).
 - `schema.REFUSAL_KINDS`: The refusal kinds this build knows, one per public engine error class, in the order its readers list them.
 - `schema.REGENERABLE_SCHEMA_VERSION`: The version every regenerable document is written under, the cassette apart (`CASSETTE_SCHEMA_VERSION`), and the only one a read of one accepts.
 - `schema.RESERVED_DIM_IDS`: The reserved dim ids, which are deliberately NOT namespaced: they identify the two dual-score axes rather than a rubric dimension scored in some context, so there is no context to name. `require_namespaced_dim_name` exempts them — a judge service is built for these ids on every run.
@@ -878,12 +881,12 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | Kind | Names | Who meets it |
 |---|---|---|
 | `typed` | 12 | a newcomer writes it in an eval file |
-| `bound` | 113 | a host implements it or hands it to the engine |
+| `bound` | 114 | a host implements it or hands it to the engine |
 | `action` | 20 | the function behind a catalogue action, which an agent or operator invokes by name |
-| `invoked` | 111 | a function a host's own code calls, to make the engine act or do one step its way |
-| `received` | 291 | a value someone is handed and reads |
+| `invoked` | 112 | a function a host's own code calls, to make the engine act or do one step its way |
+| `received` | 292 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 566 | |
+| all | 569 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.

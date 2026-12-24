@@ -65,7 +65,9 @@ frontier with that option admitted, each step touching it, and its move against 
 against. Its figures are the same price keys, which resolve for any costed option.
 
 **A month's cost.** Only at the declared ``meta.volume_per_month``: ``cost_per_month.<arm>``, and the ``monthly_``
-price fields. With no declared volume no monthly figure is stated, and the result says so. A volume the caller
+price fields. With no declared volume no monthly figure is stated, and the result says so. The volume is the whole
+campaign's and is not split over its aspects, so where several hold a cost ``cost_per_month.<arm>`` is the range over
+them, and a price, read on the lead aspect alone, is stated per 1,000 only. A volume the caller
 supplies is never used: no key could state a figure on it.
 
 **Paging.** A page covers a window of the options, the frontier's first, cheapest first, then every other in the
@@ -91,6 +93,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from threetears.evals.analysis.analyst.analyses import GateRead, breached_guardrails, gate_reads
 from threetears.evals.analysis.analyst.cited import CitedFigure, cite, cite_if
 from threetears.evals.analysis.errors import UnresolvableReference
+from threetears.evals.analysis.costs import costs_per_thousand
 from threetears.evals.analysis.report.cost_unit import per_count
 from threetears.evals.analysis.report.keys.prices import (
     POOL_WEIGHT_WORDS,
@@ -100,11 +103,13 @@ from threetears.evals.analysis.report.keys.prices import (
     gain_axis,
     pooled_figures,
     price_frontier,
+    priced_by_month,
+    priced_on,
 )
 from threetears.evals.analysis.report.keys.reads import cost_basis
 from threetears.evals.analysis.report.call import control_arm, surviving_options
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.report_margins import undecided_arms
+from threetears.evals.analysis.report_margins import higher_is_better, undecided_arms
 from threetears.evals.kernel.errors import RefusedInput
 
 __all__ = ["PRICE_PAGE", "PriceTradeoff", "price_tradeoff"]
@@ -522,11 +527,7 @@ def _refuse_unknown(report_input: ReportInput, gain_key: str) -> None:
     try:
         gain_axis(report_input, gain_key)
     except UnresolvableReference as refused:
-        directed = [
-            key
-            for key in known
-            if key in report_input.judged or report_input.measures[key].higher_is_better is not None
-        ]
+        directed = [key for key in known if higher_is_better(report_input, key) is not None]
         raise RefusedInput(
             f"gain_key {gain_key!r} states no direction (higher or lower is better), so no gain is read on it",
             remedy=f"name a measure with a direction, or a judged dimension: {_listed(directed)}",
@@ -635,12 +636,30 @@ def price_tradeoff(
             "no monthly volume is declared (meta.volume_per_month): prices are "
             f"{per_count(cost_basis(report_input).noun)}, and no monthly figure is stated"
         )
+    elif not priced_by_month(report_input):
+        notes.append(
+            "the monthly volume is the whole campaign's, not one aspect's: prices are "
+            f"{per_count(cost_basis(report_input).noun)}, and a month's cost (cost_per_month.<arm>, "
+            "cost.gap.<arm>.<arm>.monthly) is a range from the least to the most over the aspects, never a sum"
+        )
+    if not frontier.cost_key and (alone := priced_on(report_input)):
+        notes.append(
+            f"every cost here is read {alone}, and several aspects hold one: the gap over them all, from the least to "
+            "the most, is cost.gap.<arm>.<arm>.per_1k, and .multiple as a ratio"
+        )
     if frontier.axis.basis == "pooled" and any(
         figure.weights == "equal" for figure in pooled_figures(report_input, gain_key).values()
     ):
         notes.append(
             f"caveat: the gain axis pools each option's figures on {gain_key} over its slices weighted equally, "
             "because the input states no traffic share for every slice; a traffic mix would move every price"
+        )
+    own = costs_per_thousand(report_input)
+    elsewhere = [held for held in priced if not frontier.cost_key and frontier.costs[held] != own.get(held)]
+    if elsewhere:
+        notes.append(
+            f"caveat: {_listed(elsewhere)} answered other cases than the arm they are read against, so a gap to one is "
+            "over the cases both ran, and is not the difference of their two cost_per_1k figures"
         )
     survivors = set(surviving_options(report_input))
     undecided = undecided_arms(report_input)
@@ -657,7 +676,7 @@ def price_tradeoff(
         )
     elif len(priced) == 1:
         notes.append("one option is priced: there is no trade to price")
-    monthly = volume is not None
+    monthly = volume is not None and priced_by_month(report_input)
     baseline = arm if arm is not None else control_arm(report_input)
     if baseline is not None and baseline not in priced:
         notes.append(f"{_arm(baseline)} is not priced, so no option is priced against it; name arm_filter")
@@ -680,7 +699,9 @@ def price_tradeoff(
         frontier_options=None if frontier.within else cite(f"count.frontier.{gain_key}", report_input),
         frontier_steps=None if frontier.within else cite(f"count.steps.{gain_key}", report_input),
         frontier=[
-            _frontier_option(report_input, frontier, held, monthly) for held in frontier.frontier if held in window
+            _frontier_option(report_input, frontier, held, volume is not None)
+            for held in frontier.frontier
+            if held in window
         ],
         steps=[
             _price(report_input, frontier, cheaper, dearer, monthly)

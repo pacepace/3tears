@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 from markdown_it import MarkdownIt
+from pydantic import ValidationError
 
 from packages.evals.tests.clock_support import frozen_clock
 from packages.evals.tests.hostile_page_support import HOSTILE, hostile_campaign_page, hostile_report
@@ -303,8 +304,9 @@ async def test_a_campaign_page_of_hostile_fields_holds_no_element_the_package_di
 async def test_a_report_document_s_page_and_the_record_after_it_hold_no_element_the_package_did_not_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every free-text field of a written report's page (masthead, headline, lede, flag, confidence, decision, options,
-    claims with their captions and notes, explore, next steps, the appendix's tables, omitted, Method, Checks and
+    """Every free-text field of a written report's page (masthead, headline, lede, flag, the comparison table and the
+    arms it leaves out, the entries, the caveats said and folded, claims with their captions and notes, explore, next
+    steps, the appendix's tables, omitted, Method, Checks and
     findings) holds a hostile string naming the field; each prints as the text it was."""
     doc = _hostile_doc_page()
     markdown = doc_page_markdown(doc)
@@ -396,6 +398,7 @@ _STRUCTURE = frozenset(
         "id",
         "ref",
         "status",
+        "strength",
         "block",
         "unit",
         "run_date",
@@ -407,6 +410,7 @@ _STRUCTURE = frozenset(
         "domain",
         "reference",
         "tag",
+        "better",
     }
 )
 
@@ -427,18 +431,50 @@ def _marked(node: Any, path: str = "", key: str = "") -> Any:
     return node
 
 
+def _restore_closed_words(marked: dict[str, Any], written: dict[str, Any]) -> None:
+    """Put back, in ``marked``, each field the page's model holds to a closed set of words, which no text can enter.
+
+    The model says which those are, by refusing the marked string as none of its literals, so a field opened to free
+    text is marked again with nothing edited here. Any other refusal is left for the caller's own validation to raise."""
+    try:
+        DocPage.model_validate(marked)
+    except ValidationError as refused:
+        for error in refused.errors():
+            if error["type"] == "literal_error":
+                *parents, field = error["loc"]
+                into, source = marked, written
+                for step in parents:
+                    into, source = into[step], source[step]  # type: ignore[index]
+                into[field] = source[field]  # type: ignore[index]
+
+
 #: The fields a written report's page prints as text, which each must show as the hostile string it holds.
 _PRINTED = [
     "masthead.system",
     "headline",
+    "strip[0].title",
+    "strip[0].text",
     "lede",
     "flag",
     "confidence.words",
-    "confidence.caveats[0].label",
-    "confidence.caveats[0].text",
+    "confidence.leads[0].label",
+    "confidence.leads[1].remark",
+    "confidence.rest[0].label",
+    "confidence.rest[0].text",
+    "compare.groups[0].head",
+    "compare.groups[0].rows[0].aspect",
+    "compare.groups[0].rows[0].so",
+    "compare.notes[0]",
+    "tests_title",
+    "tests[0].aspect",
+    "tests[0].text",
+    "tests[0].checks",
+    "also_tested",
+    "decision_title",
     "decision[0].title",
     "decision[0].text",
     "claims[0].text",
+    "claims[0].body",
     "claims[0].evidence[0].caption",
     "next[0].text",
     "next[0].settles",
@@ -454,12 +490,24 @@ def _hostile_doc_page() -> DocPage:
     """Kairo's written report with a marked hostile string before every free-text field, and a goal check whose name
     and expression carry markup."""
     name = "prototype3/kairo"
+    held = ReportInput.model_validate(snapshot_of(name).report_input)
     with frozen_clock():
         page = build(
-            ReportDoc.model_validate(converted_doc(name)),
-            ReportInput.model_validate(snapshot_of(name).report_input),
+            ReportDoc.model_validate(
+                {
+                    **converted_doc(name),
+                    "also_tested": "Another arm was also tested.",
+                    "tests": [
+                        {"aspect": held.aspects[0].id, "text": "A listener chats. Does the reply stay in character?"}
+                    ],
+                    "decision": [{"slot": "against_it", "text": "It wanders."}],
+                }
+            ),
+            held,
             strict=True,
         )
-    dump = _marked(page.model_dump(mode="json"))
+    written = page.model_dump(mode="json")
+    dump = _marked(written)
+    _restore_closed_words(dump, written)
     dump["checks"] = [{"name": HOSTILE, "expression": f"{HOSTILE} > 1"}]
     return DocPage.model_validate(dump)

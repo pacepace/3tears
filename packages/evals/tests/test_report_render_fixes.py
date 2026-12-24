@@ -25,7 +25,7 @@ from threetears.evals.analysis.report.charts import ExampleField, ExamplesChart
 from threetears.evals.analysis.report.figure_keys import reader_name, render, resolve
 from threetears.evals.analysis.report.parts.charting import measure_words
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
-from threetears.evals.analysis.report.parts.tables import arms_table
+from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.report_margins import weakest_margin
@@ -194,7 +194,7 @@ def test_a_goal_check_with_no_declared_name_is_named_alike_by_every_reader() -> 
 
 
 def _cost_cells(held: ReportInput) -> dict[str, str | None]:
-    table = arms_table(held, block_look(held, fact_arms(held)), (), forms=PageForms.of(held))
+    table = arms_key(held, block_look(held, fact_arms(held)), forms=PageForms.of(held)).table
     assert any(column.key == "cost_per_1k" for column in table.columns)
     return {arm.id: row["cost_per_1k"].value for arm, row in zip(held.arms, table.rows, strict=True)}  # type: ignore[misc]
 
