@@ -24,15 +24,18 @@ from threetears.evals.analysis.contention import (
     withheld_latency,
     withhold_contended_latency,
 )
-from threetears.evals.kernel.numbers import format_number
+from threetears.evals.kernel.numbers import format_number, round_half_even
 from threetears.evals.analysis.said import Said, SaidFigure
 from threetears.evals.analysis.stats import (
     SIGNIFICANCE_ALPHA,
+    GuardrailVerdict,
     case_rate_interval,
     contrast_samples,
     covering_interval,
     exact_decimal,
     guardrail_decision,
+    guardrail_whichever_way,
+    ReadingCounts,
     holm_adjust,
     interval_clears,
     separation_test,
@@ -56,7 +59,9 @@ from threetears.evals.kernel.evidence_tiers import JudgedEvidenceTier, JudgeEvid
 from threetears.evals.kernel.identity import IDENTITY_VERSION, resolve_context_identity
 from threetears.evals.kernel.metrics import holds_host_measure
 from threetears.evals.kernel.scoring import (
+    CaseReading,
     CompositeBasis,
+    case_readings,
     capability_scores,
     PassHatPoint,
     case_pass_hat_k,
@@ -75,7 +80,9 @@ from threetears.evals.kernel.scoring import (
     pool_pass_hat_k,
     pool_pass_hat_k_attempts,
     result_composite,
+    unread_readings,
 )
+from threetears.evals.analysis.style import unknown_passes_said
 from threetears.evals.analysis.completeness import completeness_disclosure
 from threetears.evals.analysis.depth import (
     CommonDepth,
@@ -194,7 +201,8 @@ class FrontierBoundaryCheck(EvalBaseModel):
 
     Decided by the one guardrail rule (:func:`~threetears.evals.analysis.stats.guardrail_decision`) the bundle's
     guardrails are decided by, over the samples every contrast reads
-    (:func:`~threetears.evals.analysis.stats.contrast_samples`): ``held`` when the contestant is shown no worse than
+    (:func:`~threetears.evals.analysis.stats.contrast_samples`), and with every trial the judge did not read counted at
+    each end (:func:`~threetears.evals.analysis.stats.guardrail_whichever_way`): ``held`` when the contestant is shown no worse than
     the control by more than the dimension's declared margin, ``breached`` when it is shown worse, ``undecided``
     otherwise.
     """
@@ -1937,6 +1945,50 @@ def _boundary_values(results: Sequence[ResultView]) -> dict[str, dict[str, float
     return {dim: {case: sum(v) / len(v) for case, v in cases.items()} for dim, cases in scores.items()}
 
 
+def _boundary_counts(
+    results: Sequence[ResultView],
+    values: Mapping[str, Mapping[str, float]],
+    scales: Mapping[str, RubricScale],
+    applying: Mapping[str, frozenset[CaseReading]],
+) -> dict[str, ReadingCounts]:
+    """One contestant's trials on each boundary dimension as counts, the ones its judge read and the ones it answered and
+    was not read on (:func:`~threetears.evals.kernel.scoring.unread_readings`)."""
+    read: dict[str, dict[str, int]] = {}
+    unread: dict[str, dict[str, int]] = {}
+    for result in results:
+        if not harness_faulted(result):
+            for score in result.rubric_scores:
+                if score.dim in scales and score.axis == "boundary":
+                    held = read.setdefault(score.dim, {})
+                    held[result.test_case_id] = held.get(result.test_case_id, 0) + 1
+        for kind, dim in unread_readings(result, applying):
+            if kind == "judged" and dim in scales:
+                lacking = unread.setdefault(dim, {})
+                lacking[result.test_case_id] = lacking.get(result.test_case_id, 0) + 1
+    return {
+        dim: ReadingCounts(
+            {
+                case: (float(round_half_even(mean * read[dim][case], 0)), read[dim][case])
+                for case, mean in values.get(dim, {}).items()
+            },
+            unread.get(dim, {}),
+            len(results),
+            SCALES[scale].value_range,
+        )
+        for dim, scale in scales.items()
+    }
+
+
+def _boundary_decision(
+    samples: tuple[list[float], list[float], bool], *, margin: float | None, scale: RubricScale
+) -> GuardrailVerdict:
+    """One boundary dimension decided on the control's and a contestant's samples."""
+    ours, theirs, paired = samples
+    return guardrail_decision(
+        ours, theirs, paired=paired, margin=margin, higher_is_better=True, value_range=SCALES[scale].value_range
+    )
+
+
 def _boundary_scales(results: Iterable[ResultView]) -> dict[str, RubricScale]:
     """The scale each boundary dimension was scored on."""
     return {score.dim: score.scale for result in results for score in result.rubric_scores if score.axis == "boundary"}
@@ -1978,21 +2030,32 @@ def _decide_boundary_pillar(
             f"not checked: the control {control_variant_key} has no point in this subject, so no contestant was held "
             f"against it on {named}"
         )
+    applying = case_readings(result for group in members for result in group)
     reference = _boundary_values(members[control[0]])
+    reference_counts = _boundary_counts(members[control[0]], reference, scales, applying)
     for index, point in enumerate(points):
         if index in control or point.earlier_control is not None:
             continue
         values = _boundary_values(members[index])
+        counts = _boundary_counts(members[index], values, scales, applying)
         checks = []
         for dim in dimensions:
-            low, high = SCALES[scales[dim]].scores
             a, b, paired = contrast_samples(reference.get(dim, {}), values.get(dim, {}))
             margin = margins.get(dim)
-            verdict = guardrail_decision(
-                a, b, paired=paired, margin=margin, higher_is_better=True, value_range=(float(low), float(high))
+            verdict, held_open = guardrail_whichever_way(
+                partial(_boundary_decision, margin=margin, scale=scales[dim]),
+                (a, b, paired),
+                (reference_counts[dim], counts[dim]),
             )
             reason = None
-            if verdict.decision == "undecided":
+            if verdict.decision == "undecided" and held_open:
+                reason = unknown_passes_said(
+                    "the control",
+                    "the arm",
+                    unknown=(sum(reference_counts[dim].unknown.values()), sum(counts[dim].unknown.values())),
+                    ran=(reference_counts[dim].ran, counts[dim].ran),
+                )
+            elif verdict.decision == "undecided":
                 reason = verdict.refusal or (
                     "a side carries fewer than two cases scored on it"
                     if len(a) < 2 or len(b) < 2

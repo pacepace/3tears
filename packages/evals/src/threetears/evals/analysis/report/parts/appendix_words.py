@@ -15,6 +15,7 @@ from typing import Final, Protocol
 
 __all__ = [
     "every_check_said",
+    "PASS_CHECK_REACH",
     "PassGaps",
     "pass_said",
     "ADDS_LEAD",
@@ -188,6 +189,11 @@ _PASS_FINISHED: Final = "the arm answered, and all of these hold."
 #: arm was read on one it was read on less than it should be, and the trials left out of each arm's pass rate for it.
 _PASS_NONE_READ: Final = "the arm answered, and holds every check its pass is made of."
 _PASS_SOME_CASES: Final = "{name}, on the {cases} that {have} it"
+#: What the scoreboard says beside its counts of a declared check that applied to some cases only.
+PASS_CHECK_REACH: Final = (
+    "The pass rate reads {name} on {cases}: the rest held no reading of it on any arm, so a trial there passes "
+    "without it."
+)
 _PASS_NEVER_READ: Final = "Never read on any trial: {names}."
 _PASS_NOT_READ_ON: Final = "Read on fewer trials than it applies to: {checks}."
 _PASS_UNREAD: Final = "Trials missing a check their pass needs, which no pass rate counts: {arms}."

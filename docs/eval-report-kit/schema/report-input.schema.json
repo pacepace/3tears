@@ -605,13 +605,14 @@
     "arm_ran": {"type": "integer", "description": "The trials the arm ran."},
     "control": {"type": "integer", "description": "The control's."},
     "control_ran": {"type": "integer", "description": "The trials the control ran."},
+    "opposed": {"type": "boolean", "description": "Whether the arm reads ahead with them counted one way and behind with them counted the other: then no luck is given, since no direction is shown for luck to have given."},
     "luck_without": {
      "type": ["number", "null"],
      "description": "What luck would read over the other trials alone: past a band from the contrast's own luck, the unknown trials are enough to change what the gap comes to. Never the figure to state."
     }
    },
    "additionalProperties": false,
-   "description": "On a contrast of the pass, the trials whose pass is unknown: a check the pass needs was never recorded on them, or the judge could not tell or was never asked. Its luck and range hold with every one failed and with every one passed."
+   "description": "On a contrast of the pass, a check or a score, the trials the arms answered that were not read on it: a check was never recorded on them, or the judge could not tell or was never asked. Its luck and range hold with every one of them at either end of the scale."
   },
   "Contrast": {
    "type": "object",
@@ -744,7 +745,7 @@
     },
     "unknown_passes": {
      "anyOf": [{"$ref": "#/$defs/UnknownTrials"}, {"type": "null"}],
-     "description": "On the pass, the trials whose pass is unknown, which the luck and its range allow for; none where every trial's pass is known."
+     "description": "The answered trials that were not read on it, which the luck and its range allow for; none where every one was, and where its scale has no ends."
     },
     "delta_note": {
      "anyOf": [
@@ -995,7 +996,8 @@
      "items": {"$ref": "#/$defs/FloorRate"},
      "description": "The rates a rerun must settle for the floor to be settled, each with what it is sized from, the one that decided the status first: every rate an unclear floor leaves open, since it holds only when each does; else the deciding one alone, since any one breaks it. None where that is the pass rate alone, whose change and spread the aspect's reading states."
     },
-    "reason": {"type": ["string", "null"], "description": "Why, in one plain sentence."}
+    "reason": {"type": ["string", "null"], "description": "Why, in one plain sentence."},
+    "open_on_unread": {"type": "boolean", "description": "Whether the floor would be shown held or broken with the trials not read on it left out, and is not with them: more cases do not settle it until the checks are recorded."}
    },
    "additionalProperties": false,
    "description": "One floor on one candidate: held, broken or unclear, as the pipeline read it."
@@ -1366,7 +1368,8 @@
       }
      ],
      "description": "The pair's state where it is not counted, with its reason; none reads counted."
-    }
+    },
+    "open_on_unread": {"type": "boolean", "description": "Whether one of the two would be shown ahead with the trials not read on every check left out, and is not with them: more cases do not settle it until the checks are recorded."}
    },
    "additionalProperties": false,
    "description": "Two arms of a choice on one aspect: the difference between them, and which one is shown ahead."
@@ -1582,6 +1585,11 @@
       }
      ],
      "description": "The margin at which the reading would read the other way, in points."
+    },
+    "open_on_unread": {
+     "type": "array",
+     "items": {"enum": ["zero", "margin"], "type": "string"},
+     "description": "What the trials the arms answered would show if those not read on every check were left out, and do not show with them: which way the change goes (zero), or which side of the margin it is on (margin). More cases settle neither until the checks are recorded."
     }
    },
    "additionalProperties": false,
@@ -3729,6 +3737,7 @@
         "on_the_line",
         "past_any_plan",
         "no_count",
+        "not_read",
         "nothing_to_settle"
        ],
        "type": "string"

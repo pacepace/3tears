@@ -240,6 +240,13 @@ class Reading(_Part):
         exclude_if=lambda value: value is None,
         description="The margin at which the reading would read the other way, in points.",
     )
+    open_on_unread: list[Literal["zero", "margin"]] = Field(
+        default_factory=list,
+        exclude_if=lambda lines: not lines,
+        description="What the trials the arms answered would show if those not read on every check were left out, and do "
+        "not show with them: which way the change goes (zero), or which side of the margin it is on (margin). More cases "
+        "settle neither until the checks are recorded.",
+    )
 
     def rests_on(self) -> int | None:
         """The cases the change rests on, each arm: those both ran where it is read case by case, else the fewer of
@@ -447,6 +454,12 @@ class PairRead(_Part):
         exclude_if=lambda value: value is None,
         description="The pair's state where it is not counted, with its reason; none reads counted.",
     )
+    open_on_unread: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether one of the two would be shown ahead with the trials not read on every check left out, and "
+        "is not with them: more cases do not settle it until the checks are recorded.",
+    )
 
     def rests_on(self) -> int | None:
         """The cases the change rests on, each arm, as :meth:`Reading.rests_on` reads them."""
@@ -624,6 +637,12 @@ class FloorRead(_Part):
         "one that decided the status first: every rate an unclear floor leaves open, since it holds only when each "
         "does; else the deciding one alone, since any one breaks it. None where that is the pass rate alone, whose "
         "change and spread the aspect's reading states.",
+    )
+    open_on_unread: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the floor would be shown held or broken with the trials not read on it left out, and is "
+        "not with them: more cases do not settle it until the checks are recorded.",
     )
     reason: str | None = Field(default=None, description="Why, in one plain sentence.")
 
@@ -874,13 +893,20 @@ class Judged(_Part):
 
 
 class UnknownTrials(_Part):
-    """On a contrast of the pass, the trials whose pass is unknown: a check the pass needs was never recorded on them, or
-    the judge could not tell or was never asked. Its luck and range hold with every one failed and with every one passed."""
+    """On a contrast of the pass, a check or a score, the trials the arms answered that were not read on it: a check was
+    never recorded on them, or the judge could not tell or was never asked. Its luck and range hold with every one of
+    them at either end of the scale."""
 
     arm: int = Field(description="The arm's.")
     arm_ran: int = Field(description="The trials the arm ran.")
     control: int = Field(description="The control's.")
     control_ran: int = Field(description="The trials the control ran.")
+    opposed: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the arm reads ahead with them counted one way and behind with them counted the other: then no "
+        "luck is given, since no direction is shown for luck to have given.",
+    )
     luck_without: Number | None = Field(
         default=None,
         description="What luck would read over the other trials alone: past a band from the contrast's own luck, the "
@@ -990,8 +1016,8 @@ class Contrast(_Part):
     unknown_passes: UnknownTrials | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="On the pass, the trials whose pass is unknown, which the luck and its range allow for; none where "
-        "every trial's pass is known.",
+        description="The answered trials that were not read on it, which the luck and its range allow for; none where "
+        "every one was, and where its scale has no ends.",
     )
     delta_note: Literal["paired_cases", "adjusted"] | None = Field(
         default=None,
@@ -1666,9 +1692,12 @@ Remedy = Literal[
 #: settle states no interval or standard error; ``no_spread``, every case read alike, so at today's estimate no added
 #: case is expected to differ and no size can be promised; ``on_the_line``, today's estimate sits exactly on its line,
 #: so no finite size settles it there; ``past_any_plan``, a size there is, and it is more cases than any plan holds;
-#: ``no_count``, no count says how many cases the figure rests on;
+#: ``no_count``, no count says how many cases the figure rests on; ``not_read``, only trials that were not read on every
+#: check hold it open, so more cases alike settle nothing until the checks are recorded;
 #: ``nothing_to_settle``, the caveat names no figure with a line, a margin or a floor a size could be read against.
-UnsizedReason = Literal["no_interval", "no_spread", "on_the_line", "past_any_plan", "no_count", "nothing_to_settle"]
+UnsizedReason = Literal[
+    "no_interval", "no_spread", "on_the_line", "past_any_plan", "no_count", "not_read", "nothing_to_settle"
+]
 
 #: Why no catalogue action takes a step: ``unclassed_kind``, an analyst's own kind, outside the package's classes;
 #: ``method_only``, a kind that only ever lands in the method section and qualifies no answer;

@@ -69,7 +69,7 @@ from threetears.evals.kernel.result_condition import (
     judge_truncated_dims,
     trial_exclusion,
 )
-from threetears.evals.kernel.scoring import PassStandard, trial_verdict
+from threetears.evals.kernel.scoring import CaseReading, PassStandard, trial_verdict, unread_readings
 from threetears.evals.kernel.surface import (
     CellFacts,
     JudgedReading,
@@ -190,6 +190,47 @@ def judged_rows_with_nulls(records: list[ScoreRecord]) -> Iterator[tuple[str, Sc
                 yield record.rubric_dim, record
             elif record.metric in (METRIC_TRANSCRIPT, METRIC_OUTCOME):
                 yield record.metric, record
+
+
+#: The outcomes of a judged row with no value whose cell the reading applies to: something was there to read and nothing
+#: read it. A cell whose candidate said nothing holds nothing for a claim reading to be about, so it is not one, nor is
+#: one the harness faulted, which answered nothing.
+_UNREAD_JUDGED_OUTCOMES: frozenset[str] = _NULL_JUDGED_OUTCOMES - {
+    ResultOutcome.INFRA_EXCLUDE.value,
+    CLAIM_SILENT_OUTCOME,
+}
+
+
+def unread_by_case(
+    members: Iterable[ResultView],
+    judged_rows: Mapping[str, list[ScoreRecord]],
+    applying: Mapping[str, frozenset[CaseReading]],
+) -> dict[CaseReading, dict[str, int]]:
+    """How many of a cell's answered trials each reading applies to and was not read on, by case: what a comparison, a
+    guardrail and a bar on the reading count at each end of its scale before they claim anything of it.
+
+    What a trial's own checks, measures and rubric dimensions left unread is
+    :func:`~threetears.evals.kernel.scoring.unread_readings`. A reading made from the projection alone, a claim's or a
+    unit dimension's, is unread where its row says so (:data:`_UNREAD_JUDGED_OUTCOMES`): a trial with no row of one
+    held nothing for it to read.
+
+    :param members: The cell's results, faulted and failed ones included.
+    :param judged_rows: Projected judged-score rows by result id.
+    :param applying: What each case was read on, over every arm (:func:`~threetears.evals.kernel.scoring.case_readings`).
+    :return: ``{reading: {test_case_id: trials}}``, for the readings and cases with one, cases in order.
+    """
+    found: dict[CaseReading, dict[str, int]] = {}
+    for result in sorted(members, key=lambda one: one.test_case_id):
+        if classify_result(result) is not ResultOutcome.OK:
+            continue
+        unread = unread_readings(result, applying)
+        for dimension, record in judged_rows_with_nulls(judged_rows.get(result.id, [])):
+            if record.value is None and record.outcome in _UNREAD_JUDGED_OUTCOMES:
+                unread.add(("judged", dimension))
+        for reading in sorted(unread):
+            cases = found.setdefault(reading, {})
+            cases[result.test_case_id] = cases.get(result.test_case_id, 0) + 1
+    return found
 
 
 def judged_measures(
@@ -1101,4 +1142,5 @@ __all__ = [
     "member_run_ids",
     "non_faulted",
     "took_no_turn",
+    "unread_by_case",
 ]

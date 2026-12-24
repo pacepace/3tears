@@ -216,6 +216,8 @@ class _Slot:
     boundary: tuple[str, ...] = ()
     other_arm_passed: int | None = None
     faulted: int = 0
+    #: How many of its last cases nothing recorded the field accuracy of.
+    unread: int = 0
     missed: bool = False
     #: The judged dimension's score on every case, served by the profiled judge; None scores the default tone alone.
     layout: tuple[int, int] | None = None
@@ -229,11 +231,12 @@ def _results(
     *,
     model: str,
     faulted: int,
+    unread: int = 0,
     layout: tuple[int, int] | None = None,
     served: str | None = None,
 ) -> list[EvalResult]:
-    """One result per case: the first ``passed`` cases right, the rest wrong; the last ``faulted`` faulted. With
-    ``layout``, each case is also scored on the judged layout dimension by the profiled judge, the two scores in
+    """One result per case: the first ``passed`` cases right, the rest wrong; the last ``faulted`` faulted, and the
+    last ``unread`` with no field accuracy recorded. With ``layout``, each case is also scored on the judged layout dimension by the profiled judge, the two scores in
     turn."""
     return [
         make_eval_result(
@@ -242,7 +245,8 @@ def _results(
             scope_id=_SCOPE,
             test_case_id=case,
             model=model,
-            host_measures={"field_accuracy": 1.0 if index < passed else 0.0, "fields_stripped": 0.0},
+            host_measures={"fields_stripped": 0.0}
+            | ({} if index >= len(_CASES) - unread else {"field_accuracy": 1.0 if index < passed else 0.0}),
             rubric_scores=[RubricScore(dim=_TONE, score=4, scale="ordinal", axis="capability", judge_temperature=0.0)]
             if layout is None
             else [
@@ -304,7 +308,13 @@ def _store_window(
             )
             storage.save_eval_run(run)
             for result in _results(
-                run, passed, model=model, faulted=slot.faulted, layout=slot.layout, served=slot.served
+                run,
+                passed,
+                model=model,
+                faulted=slot.faulted,
+                unread=slot.unread,
+                layout=slot.layout,
+                served=slot.served,
             ):
                 storage.save_eval_result(result)
             run_ids.append(run.id)
@@ -616,6 +626,17 @@ def test_a_faulted_result_is_left_out_of_a_bar_as_the_assembly_leaves_it_out() -
 
     (verdict,) = outcomes[0].bars
     assert verdict.n == 27 and verdict.value == pytest.approx(12 / 27)
+
+
+def test_results_the_measure_was_not_read_on_are_counted_at_both_ends_before_a_bar_is_cleared() -> None:
+    """Every result it was read on is right, and twelve of thirty were not read: under the bar had each been wrong."""
+    slots = [_Slot(passed=10), _Slot(passed=4, unread=6), _Slot(passed=4, unread=6)]
+    _, outcomes = _settled(slots, bars=_GATED, profile=_profile(_ACCURACY))
+
+    (verdict,) = outcomes[0].bars
+    assert (verdict.n, verdict.value, verdict.decision) == (18, 1.0, "undecided")
+    assert verdict.ci_low is not None and verdict.ci_low < 0.6
+    assert verdict.reason.endswith("straddles 0.7 (12 trials were not read on it, counted at both ends)")
 
 
 def test_the_window_is_prepared_as_the_assembly_prepares_a_campaign_then_each_result_read_as_its_own_case() -> None:

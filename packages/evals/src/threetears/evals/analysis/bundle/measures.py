@@ -1167,6 +1167,18 @@ def pooled_rates(pool: _MeasurePool) -> dict[str, float]:
     }
 
 
+def pooled_total(pool: _MeasurePool, name: str) -> float:
+    """What a measure's observations add up to, the figure its mean (:func:`pooled_means`) or its rate
+    (:func:`pooled_rates`) divides by their count, to the last bit.
+
+    :param pool: The pooled observations (:func:`pool_measures`).
+    :param name: A measure the pool holds, a number or a yes or no per result.
+    :return: The sum, a boolean's the count held True.
+    """
+    descriptor, values, _cases = pool.pooled[name]
+    return _boolean_rate(values)[0] if descriptor.data_type == "boolean" else sum(sorted(float(v) for v in values))
+
+
 def pooled_means(pool: _MeasurePool) -> dict[str, float]:
     """Every mean the pool's collection would carry, by measure name, without building the collection.
 

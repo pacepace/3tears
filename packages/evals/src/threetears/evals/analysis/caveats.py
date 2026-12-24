@@ -152,6 +152,7 @@ from threetears.evals.analysis.report_margins import (
     criterion_figures,
     criterion_other_aspect,
     lead_aspect,
+    measures_named,
     on_aspect,
     trial_share_scale,
 )
@@ -1285,7 +1286,8 @@ def _bar_rate(report_input: ReportInput, bar: BarRead) -> tuple[int, int, float]
     :return: ``(held, observations, line)``; None for a bar on anything but a rate, or whose arm's figure states no
         mean or no count of observations.
     """
-    table = report_input.measures.get(bar.measure) or report_input.judged.get(bar.measure)
+    named = measures_named(report_input, bar.measure)
+    table = report_input.measures[named[0]] if len(named) == 1 else report_input.judged.get(bar.measure)
     graded = (isinstance(table, Measure) and table.grade == "pass_fail") or (
         isinstance(table, Judged) and table.scale == "pass_fail"
     )
@@ -1798,7 +1800,7 @@ def _reading_plan(report_input: ReportInput, aspect: Aspect, reading: Reading, *
     (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), from the spread of one case's change
     the reading states and never from its interval's width, or, where it says its two arms share too few cases to pair,
     from the control's rate, each arm on cases of its own. A reading that states neither (an input built before
-    readings carried a spread) reads no size. A step that adds cases plans the size less the cases the reading rests
+    readings carried a spread) reads no size, nor does one that only the trials not read on every check hold open. A step that adds cases plans the size less the cases the reading rests
     on: those both arms ran, where it pairs them."""
     if reading.within_interval is None and reading.gain_interval is None:
         return Plan(unsized="no_interval")
@@ -1814,6 +1816,8 @@ def _reading_plan(report_input: ReportInput, aspect: Aspect, reading: Reading, *
     line = 0.0 if margin is None else -float(margin)
     if abs(change - line) <= _ON_THE_LINE * max(1.0, abs(change)):
         return Plan(unsized="on_the_line")
+    if ("zero" if margin is None else "margin") in reading.open_on_unread:
+        return Plan(unsized="not_read")
     level = reading_rerun_level(
         level_share(reading.gain_confidence),
         change=change,
@@ -1886,7 +1890,8 @@ def _late_plan(report_input: ReportInput, caveat: CaveatEntry) -> Plan:
     if late is None:
         return _NOTHING_TO_SETTLE
     survivors = surviving_options(report_input)
-    criteria = [held for held in report_input.criteria if held.kind == late.criterion and held.measure == late.name]
+    named = {late.name, *(measures_named(report_input, late.name) if late.name is not None else ())}
+    criteria = [held for held in report_input.criteria if held.kind == late.criterion and held.measure in named]
     if criteria:
         return _criteria_plan(report_input, criteria, survivors, fresh=True)
     aspect_id, _measure = late_subject(report_input, late)

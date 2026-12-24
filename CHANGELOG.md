@@ -28,6 +28,9 @@ report, an earlier build can no longer list campaigns or read reports there, so 
   claim that one arm passes more often stands only if it holds with those trials all passed and all failed; otherwise the
   page reads undecided and says how many there were. In simulation two equal arms, one with 30% of its judging lost, read
   "likely better" up to 40% of the time before, and no more often than with none lost now.
+  Every check, judged dimension and score is read the same way: the trials it was not read on are counted at both ends of
+  its scale, and a direction, a guardrail held or breached, and a bar met or missed stand only where both ends agree.
+  Where only those trials hold a floor or a margin open, the page says to record the checks and gives no number of cases.
 - **A campaign can declare its arms and margins before any run** (`coordinates` on an arm). Each run joins the arm at its
   levels, a planned comparison no longer reads as set late (#1517), and a declared arm that never ran is named.
 - **A written report opens on the decision**: what to do, how sure, what switching costs, what would change it. One table

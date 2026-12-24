@@ -492,7 +492,8 @@ def _lead_blocks(
                 if by_figure and luck is not None and luck.undecided:
                     closed = f"{decision}: {held_open}{against}."
                 elif by_figure and luck is not None:
-                    closed = f"{decision}: luck alone would do this {luck_said(luck.luck)}{against}."
+                    chance = "" if luck.opposed else f": luck alone would do this {luck_said(luck.luck)}"
+                    closed = f"{decision}{chance}{against}."
                     closed += f" {held_open}." if held_open else ""
                 else:
                     closed = f"{decision}."

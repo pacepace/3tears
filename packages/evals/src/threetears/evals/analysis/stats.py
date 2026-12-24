@@ -1993,6 +1993,60 @@ def contrast_cases(control: Collection[str], contrast: Collection[str]) -> tuple
     return (shared, shared, True) if len(shared) >= 2 else (sorted(control), sorted(contrast), False)
 
 
+class ReadingCounts(NamedTuple):
+    """One cell's trials per case on one reading, as counts: what the reading's per-case values are with its unread trials
+    left out, and with each of them at an end of its scale.
+
+    An unread trial is one the arm answered, that the reading applies to and that holds none of it: on the pass, one
+    whose pass is unknown (:class:`~threetears.evals.analysis.bundle.schema.UnknownPasses`); on any other reading,
+    :func:`~threetears.evals.analysis.bundle.cell_reads.unread_by_case`'s.
+
+    :ivar graded: What each case's read trials add up to (on a pass or a check, how many held it), and how many they are.
+    :ivar unknown: Each case's unread trials, for the cases with one.
+    :ivar ran: Every trial the cell ran.
+    :ivar ends: What an unread trial counts as at the reading's worst and at its best
+        (:func:`~threetears.evals.analysis.bundle.comparisons.unread_ends`).
+    """
+
+    graded: dict[str, tuple[float, int]]
+    unknown: dict[str, int]
+    ran: int
+    ends: tuple[float, float] = (0.0, 1.0)
+
+    def shares(self, *, unknown: bool | None = None) -> dict[str, float]:
+        """Each case's value: over its read trials, or with every unread trial counted at the reading's best (True) or
+        at its worst (False), when a case holding only those has a value too."""
+        if unknown is None:
+            return {case: total / read for case, (total, read) in self.graded.items()}
+        end = self.ends[1] if unknown else self.ends[0]
+        found = {}
+        for case in sorted({*self.graded, *self.unknown}):
+            total, read = self.graded.get(case, (0, 0))
+            unread = self.unknown.get(case, 0)
+            found[case] = (total + unread * end if unread else total) / (read + unread)
+        return found
+
+    def trials(self, case: str) -> int:
+        """A case's trials the reading applies to, read and unread."""
+        return self.graded.get(case, (0, 0))[1] + self.unknown.get(case, 0)
+
+
+def unread_samples(
+    control: ReadingCounts, contrast: ReadingCounts
+) -> tuple[tuple[list[float], list[float], bool], tuple[list[float], list[float], bool]] | None:
+    """The two samples a contrast's unread trials leave open, each the control's values, the arm's and whether they are
+    paired (:func:`contrast_samples`): with every one of the arm's at the reading's worst and of the control's at its
+    best, then the reverse.
+
+    :param control: The control's trials on the reading.
+    :param contrast: The arm's.
+    :return: The two, or None where neither side holds an unread trial among those the samples read.
+    """
+    worst = contrast_samples(control.shares(unknown=True), contrast.shares(unknown=False))
+    best = contrast_samples(control.shares(unknown=False), contrast.shares(unknown=True))
+    return None if worst[:2] == best[:2] else (worst, best)
+
+
 #: The fewest paired cases a between-arm correlation is reported over. Two points always lie on a line, so a
 #: correlation over two is ±1 whatever the arms did; from three it can say something.
 MIN_PAIRS_FOR_CORRELATION: Final[int] = 3
@@ -2283,6 +2337,33 @@ def guardrail_decision(
     if cleared is False:
         return GuardrailVerdict("breached", t_interval, "t")
     return GuardrailVerdict("undecided", t_interval, "t", GUARDRAIL_HELD_NEEDS_RANGE)
+
+
+def guardrail_whichever_way(
+    decide: Callable[[tuple[list[float], list[float], bool]], GuardrailVerdict],
+    samples: tuple[list[float], list[float], bool],
+    counts: tuple[ReadingCounts | None, ReadingCounts | None],
+) -> tuple[GuardrailVerdict, bool]:
+    """A guardrail decided so that no trial it was not read on could undo it: over the trials read, and with the unread
+    ones at each end of the reading (:func:`unread_samples`). It is held, or breached, only where all three say so, and
+    its interval covers all three: an arm whose judge could not tell on its unsafe answers holds nothing by the safe
+    ones alone. A bundle's guardrails and the frontier's boundary pillar are both decided here.
+
+    :param decide: The guardrail, decided on the control's sample, the arm's and whether they are paired.
+    :param samples: The samples over the trials read, and whether they are paired.
+    :param counts: The control's trials on the reading and the arm's; None on a side with none to count.
+    :return: The verdict, and whether the unread trials alone keep it undecided.
+    """
+    graded = decide(samples)
+    ours, theirs = counts
+    ends = None if ours is None or theirs is None else unread_samples(ours, theirs)
+    if ends is None or graded.interval is None:
+        return graded, False
+    each = [decide(end) for end in ends]
+    verdict = graded._replace(interval=covering_interval([graded.interval, *(one.interval for one in each)]))
+    if all(one.decision == graded.decision for one in each):
+        return verdict, False
+    return verdict._replace(decision="undecided"), graded.decision != "undecided"
 
 
 class SeparationTest(NamedTuple):
@@ -4216,6 +4297,8 @@ __all__ = [
     "composite_significance",
     "contrast_cases",
     "contrast_samples",
+    "ReadingCounts",
+    "unread_samples",
     "difference_interval",
     "equivalence_untested_reason",
     "exact_decimal",
@@ -4227,6 +4310,7 @@ __all__ = [
     "interval_permits_separation",
     "bounded_mean_lower_bound",
     "guardrail_decision",
+    "guardrail_whichever_way",
     "hedges_j",
     "holm_adjust",
     "interval_clears",

@@ -85,6 +85,7 @@ from threetears.evals.analysis.report_margins import (
     aspect_of,
     criterion_figures,
     higher_is_better,
+    measures_named,
     on_aspect,
     trial_share_scale,
 )
@@ -102,7 +103,6 @@ from threetears.evals.analysis.separation import (
     wrong_side_share,
 )
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, paired_detectable_difference
-from threetears.evals.kernel.metrics import goal_check_of
 
 
 # --- settling a candidate's reading against its aspect's margin, or a floor read on it --------------------------------
@@ -331,6 +331,13 @@ def _change_arms(report_input: ReportInput, arm_id: str) -> tuple[str, ...]:
     return (arm_id,) if control is None else (control.id, arm_id)
 
 
+#: Why a size is refused where only trials that were not read hold a change open.
+_RECORD_THE_CHECKS = (
+    "names what a rerun needs, and more cases would not settle it: only the trials not read on every check hold it "
+    "open. Record the checks, then run again"
+)
+
+
 def _settle_change(
     report_input: ReportInput,
     path: str,
@@ -341,17 +348,21 @@ def _settle_change(
     field: str,
     *,
     two_sided: bool = False,
+    unread: bool = False,
 ) -> Figure:
     """What settling a change in pass rate against ``line`` reads at ``field``, in points: the change, its distance
     from the line, the level a rerun of it is judged at, how often a fresh run of today's size lands on the line's
     other side, and each size for the test that reads the rerun, with the trials it takes at today's repeats and what
-    it costs. ``two_sided``: two arms apart, whose every size is for the two-sided interval."""
+    it costs. ``two_sided``: two arms apart, whose every size is for the two-sided interval. ``unread``: only trials that
+    were not read on every check hold it open, so no size settles it and each is refused saying so."""
     if field in ("change", "difference"):
         return _number(path, read.change, "the change in pass rate", "points", change=True)
     if field == "distance":
         return _number(path, read.change - line, "the figure's distance from the line", "points", change=True)
     if field == "level":
         return _sided_level(path, read.level, 2 if two_sided else 1)
+    if unread:
+        raise _unstated(path, _RECORD_THE_CHECKS)
     if read.unsized:
         raise _unstated(path, f"reads a change with no spread: {read.unsized}")
     if field == "wrong_side":
@@ -396,7 +407,9 @@ def _settle_margin_figure(report_input: ReportInput, values: tuple[str, ...], pa
         stated, change=float(reading.change), line=-margin, planned_looks=_planned_looks(aspect)
     )
     read = _reading_change(report_input, aspect, reading, level, path)
-    return _settle_change(report_input, path, aspect_id, arms, read, -margin, field)
+    return _settle_change(
+        report_input, path, aspect_id, arms, read, -margin, field, unread="margin" in reading.open_on_unread
+    )
 
 
 def _floored_aspects(report_input: ReportInput, _: tuple[str, ...] = ()) -> list[str]:
@@ -421,7 +434,7 @@ def _floored_arms(report_input: ReportInput, prior: tuple[str, ...]) -> list[str
 
 def _floor_measure(report_input: ReportInput, rate: str, path: str) -> str:
     """The one measure a floor's rate names: the measure of that key, else the check measure minted for it."""
-    named = [key for key in report_input.measures if key == rate or goal_check_of(key) == rate]
+    named = measures_named(report_input, rate)
     if len(named) != 1:
         found = "no measure" if not named else f"{len(named)} measures"
         raise _unstated(path, f"reads the floor's rate {rate!r}, which names {found} the input holds")
@@ -530,7 +543,14 @@ def _settle_floor_figure(report_input: ReportInput, values: tuple[str, ...], pat
     if field == "cases":
         return _cases_today(report_input, aspect_id, arms, path)
     return _settle_change(
-        report_input, path, aspect_id, arms, _floor_change(report_input, read, line, path), line, field
+        report_input,
+        path,
+        aspect_id,
+        arms,
+        _floor_change(report_input, read, line, path),
+        line,
+        field,
+        unread=read.open_on_unread,
     )
 
 
@@ -742,7 +762,13 @@ def _settle_passed_figure(report_input: ReportInput, values: tuple[str, ...], pa
         return _number(path, repeats, "the trials each case ran today, where both arms ran each alike", "plain")
     if field.startswith("detectable_gap"):
         return _detectable_gap(report_input, aspect_id, (arm_id, other), apart, field, path)
-    return _settle_change(report_input, path, aspect_id, (arm_id, other), apart, 0.0, field, two_sided=True)
+    between = _read_between(report_input, aspect_id, arm_id, other)
+    unread = between is not None and (
+        between.held.open_on_unread if isinstance(between.held, PairRead) else "zero" in between.held.open_on_unread
+    )
+    return _settle_change(
+        report_input, path, aspect_id, (arm_id, other), apart, 0.0, field, two_sided=True, unread=unread
+    )
 
 
 def _detectable_gap(

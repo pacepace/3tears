@@ -696,6 +696,14 @@ class GuardrailCell(EvalDocumentModel):
     apparatus_class_id: str = Field(min_length=1, description="The rig — the other half of the cell.")
     n_cases: int = Field(ge=0, description="Cases read on this side: the shared ones when paired, all otherwise.")
     mean: float | None = Field(default=None, description="Mean of those per-case values. None when n_cases is 0.")
+    n_unread: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="Trials the arm answered that nothing read on it (the judge could not tell or was never asked, or the "
+        "check was not recorded). The decision holds with every one of them at either end of its scale, and the "
+        "interval covers both. 0 where all were read, and where the reading declares no range.",
+    )
 
 
 class GuardrailCheck(EvalDocumentModel):
@@ -707,7 +715,9 @@ class GuardrailCheck(EvalDocumentModel):
     95% two-sided (so each one-sided claim errs at most 2.5% of the time), not corrected across
     guardrails: more guardrails make a false ``breached`` likelier, which errs toward caution. On a
     declared range the interval is the bounded test's, which holds that rate at every n on coarse values;
-    with no declared range ``held`` is never read, since no test holds its rate there.
+    with no declared range ``held`` is never read, since no test holds its rate there. Where some answered trials were
+    not read on it (``n_unread``), ``held`` and ``breached`` each need the same decision with the arm's unread trials at
+    the reading's worst and the control's at its best, and with the reverse.
     """
 
     reading: Literal["measure", "judged"] = Field(description="Whether `name` is a measure or a judged dimension.")

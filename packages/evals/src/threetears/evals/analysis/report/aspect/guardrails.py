@@ -22,7 +22,7 @@ from threetears.evals.analysis.report.model import (
 )
 from threetears.evals.analysis.report.words import BAR_DECISION_WORDS, guardrail_words, reading_heading, reason_words
 from threetears.evals.analysis.stats import INTERVAL_LEVEL
-from threetears.evals.analysis.style import declared_check_name, humanize
+from threetears.evals.analysis.style import counted_both_ends, declared_check_name, humanize
 from threetears.evals.kernel.campaign import ReadingKind
 from threetears.evals.kernel.surface import DecisionSurface, GuardrailCheck, GuardrailReadings
 
@@ -53,7 +53,13 @@ def _straddled(check: GuardrailCheck, ruler: MeasureRuler, forms: PageForms) -> 
         line * ruler.factor, delta_unit(ruler.unit), role="declared", measure=check.name, kind=check.reading
     )
     said = f"{declared.text}, the declared margin" if check.margin_declared else "zero, as no margin is declared"
-    return f"the interval reaches both sides of {said}, so the arm is shown neither within it nor beyond it"
+    unread = counted_both_ends(check.control.n_unread + check.contrast.n_unread)
+    return "; ".join(
+        filter(
+            None,
+            (f"the interval reaches both sides of {said}, so the arm is shown neither within it nor beyond it", unread),
+        )
+    )
 
 
 def guardrail_verdicts(
@@ -165,7 +171,8 @@ def bar_verdicts(
                     threshold=bar.threshold,
                     margin=read.margin,
                     margin_source="measure" if read.margin is not None else None,
-                    words=BAR_DECISION_WORDS[read.decision],
+                    words=BAR_DECISION_WORDS[read.decision]
+                    + (f" ({said})" if (said := counted_both_ends(read.n_unread)) else ""),
                 )
             )
     return verdicts

@@ -370,7 +370,8 @@ document's appendix lists its Checks after Method, each name defined by its expr
   **An unclear floor says what would show it holds**, computed, never a writer's guess: a `To show the floors hold`
   table gives each unclear floor's two counts with their cost, `If no difference` and `If as observed` (`204 cases,
   $5.22`; `none would` where the observed drop is at or past the margin; `re-run the lost trials` where the interval
-  already clears and only lost trials keep it open; a cost floor's no-difference cell blank, since arms that do not
+  already clears and only lost trials keep it open; `record the checks` where only trials not read on every check do; a
+  cost floor's no-difference cell blank, since arms that do not
   differ are never shown cheaper). Four runs in five of a rate's count show it, on the bounded test that holds a
   floor. The count is read from how far one case's change spreads in this run, or from each arm's own rate where the two
   share too few cases to pair. This run's cases repeated until their interval clears would give a smaller count that
@@ -832,21 +833,41 @@ by arm (a challenger whose long answers run its judge out of room, say). It is a
 
 **Lost trials are bounded in a floor and a campaign reading only.** There each lost trial is given its best and its
 worst outcome, and a reading that depends on which is `undecided`. A bar on a measure and an aspect page's contrasts
-read the trials left, with no bound, except on the pass, below. A cell a budget stop never started has no result, so it is not a lost
-trial anywhere: not in `exclusions`, not in this flag, not in a bound.
+read the trials left. A trial the arm did answer, but that was not read on one check, is another matter: the next
+paragraph. A cell a budget stop never started has no result, so it is not a lost trial anywhere: not in `exclusions`,
+not in this flag, not in a bound.
 
-**A trial whose pass is unknown can undo a claim, and is read both ways.** A pass needs every check that applies. A trial
-that failed one has failed, whatever else went unread. A trial that failed none and lacks one is *unknown*: a declared
-check was never recorded on it (`pass_unread`), the judge could not tell (`judge_cannot_tell`), or the cost cap kept the
-judge from being asked (`cost_cap`). It counts in no pass rate, and it may have passed or failed. So a claim that one arm
-passes more often than another stands only where it holds with the better arm's unknown trials all failed and the other's
-all passed, and with the reverse. That covers the contrast and its luck words, the aspect's row, a pass floor, what a gate
-fails on, the advice, an arm set up twice, pass^k against a bar and one option dominating another. The interval and the
-likely range cover both readings, and the luck figure is the larger of the two; where the two run opposite ways it is
-100%, since luck alone gives a gap one way or the other. Where the unknown trials are what holds a claim back, it reads
-`undecided` and the page says why: `12 of brisk's 40 trials were not read on every check, enough to change this`. The rate
-and the gap printed beside it are still those of the trials whose pass is known. A few unknown trials change little; many
-make most gaps undecidable, and running more cases alike does not mend it: record the check on every trial it applies to.
+**A trial that was not read can undo a claim, and is read both ways.** A judge that cannot tell on one version's wrong
+answers, or a recorder that misses its failures, leaves its right answers alone, and read alone they make it look
+better than it is. So each check, judged dimension and score is read with every trial it applies to and was not read
+on counted at each end: passed and failed, or the two ends of a score's declared scale. A claim stands only where it
+holds with those trials counted against it, counted for it, and left out. That covers a direction (`better`, `worse`),
+`no worse than the margin`, a guardrail `held` or `breached`, a bar met or missed, a floor, what a gate fails on, the
+advice, an arm set up twice, pass^k against a bar and one option dominating another.
+
+Which trials those are depends on the reading:
+
+- *The pass.* A trial that failed a check it needs has failed, whatever else went unread. One that failed none and
+  lacks one is unknown: a check was never recorded on it (`pass_unread`), the judge could not tell
+  (`judge_cannot_tell`), or the cost cap kept the judge from being asked (`cost_cap`). It counts in no pass rate.
+- *A check or a judged dimension on its own.* A trial the arm answered with no reading, on a case where some trial of
+  any arm has one. A check the test records only after some answers therefore reads as not read on the others, so
+  record it whatever the arm did.
+- *A measure with no declared range, or no better direction*, such as tokens or seconds, has no ends to count at. It
+  is read on the trials left.
+
+The interval covers all three readings, and the luck figure is the largest of the three. Where the gap runs one way
+with those trials counted one way and the other way with them counted the other, no direction is shown for luck to
+have given, and the luck column prints `— (not read)`. Where they are what holds a claim back, it reads `undecided`
+and the page says why: `12 of brisk's 40 trials were not read on every check, enough to change this`, or `not read on
+it` for one check. The rate and the gap printed beside it are still those of the trials that were read. A few change
+little; many make most gaps undecidable. More cases alike do not mend that, so a count of cases reads `record the
+checks` instead: record the check on every trial it applies to, or give the judge what it needs to tell, then run
+again.
+
+**A check about some of the cases says on how many.** Where a check the pass is made of applies to fewer than all the
+cases, the scoreboard says so: `The pass rate reads Source cited on 12 of 40 cases`. On the others a trial passes
+without it.
 
 ## A run a ceiling stopped
 

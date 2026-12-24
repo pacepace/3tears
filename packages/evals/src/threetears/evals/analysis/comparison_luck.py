@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Literal
 
-from threetears.evals.analysis.bundle.comparisons import PassCounts, gap_way, unknown_passes_of
+from threetears.evals.analysis.bundle.comparisons import gap_way, unknown_passes_of
 from threetears.evals.analysis.bundle.schema import (
     FLOOR_COST_MEASURE,
     AnalysisContextBundle,
@@ -25,7 +25,7 @@ from threetears.evals.analysis.bundle.schema import (
 )
 from threetears.evals.analysis.luck import luck_misled, luck_p, luck_range
 from threetears.evals.kernel.numbers import round_half_even
-from threetears.evals.analysis.stats import contrast_cases, covering_interval
+from threetears.evals.analysis.stats import ReadingCounts, contrast_cases, covering_interval
 
 __all__ = [
     "Observations",
@@ -169,22 +169,45 @@ def cells_read(
 
 
 def cells_unknown(
-    cells: tuple[ArmCases, ArmCases], kind: Literal["trial", "measure", "judged"], name: str
+    cells: tuple[ArmCases, ArmCases],
+    kind: Literal["trial", "measure", "judged"],
+    name: str,
+    *,
+    ends: tuple[float, float] | None,
 ) -> UnknownPasses | None:
-    """The trials of two arms' cells whose pass is unknown on a reading of the pass, and its values with every one failed
-    or passed; None where neither cell holds one."""
-    return unknown_passes_of(*(_pass_counts(cell, kind, name) for cell in cells))
+    """The trials of two arms' cells a reading holds nothing of, and its values with every one of them at each end of its
+    scale; None where neither cell holds one.
+
+    :param cells: The cell read against, and the compared one.
+    :param kind: The kind of reading.
+    :param name: Its key.
+    :param ends: What an unread trial counts as at its worst and at its best
+        (:func:`~threetears.evals.analysis.bundle.comparisons.unread_ends`); None where nothing bounds it.
+    """
+    if ends is None:
+        return None
+    return unknown_passes_of(*(_reading_counts(cell, kind, name, ends) for cell in cells))
 
 
-def _pass_counts(cell: ArmCases, kind: Literal["trial", "measure", "judged"], name: str) -> PassCounts:
-    """A cell's trials on the pass per case, as counts."""
+def _reading_counts(
+    cell: ArmCases, kind: Literal["trial", "measure", "judged"], name: str, ends: tuple[float, float]
+) -> ReadingCounts:
+    """A cell's trials on a reading per case, as counts."""
     read = zip(cell.cases, cell.values[kind][name], strict=True)
     unknown = cell.unknown_passes.get(kind, {}).get(name, [0] * len(cell.cases))
-    return PassCounts(
-        graded={case: (int(round_half_even(one[0] * one[1], 0)), one[1]) for case, one in read if one is not None},
+    return ReadingCounts(
+        graded={case: (_total(*one), one[1]) for case, one in read if one is not None},
         unknown={case: count for case, count in zip(cell.cases, unknown, strict=True) if count},
         ran=cell.ran or 0,
+        ends=ends,
     )
+
+
+def _total(mean: float, count: int) -> float:
+    """What ``count`` observations of ``mean`` add up to: the whole number of passes a share is of, where it is one."""
+    total = mean * count
+    whole = float(round_half_even(total, 0))
+    return whole if math.isclose(total, whole, rel_tol=0.0, abs_tol=1e-9) else total
 
 
 def _withheld(observations: Observations) -> bool:
@@ -217,16 +240,16 @@ def luck_read(
     """How often luck alone would give a paired gap (:func:`luck_p`), how big the gap could be (:func:`luck_range`), and
     the control's mean over the cases both read, as a contrast holds them; or why the first two are withheld.
 
-    **On the pass, where some trial's pass is unknown**, both are read with every such trial of the arm failed and of the
-    control passed, and the reverse: the luck is the larger, the range covers both, and where the two run opposite ways
-    luck is certain (1.0), since a gap at least as far that way is no evidence of one. So no word a page chooses by them
-    is stronger than the trials bear whatever the unknown ones did.
+    **Where some answered trial was not read on it**, both are read with every such trial of the arm at the reading's
+    worst and of the control at its best, and the reverse: the luck is the larger and the range covers both. Where the
+    two run opposite ways there is no luck to give (``opposed``): it is how often chance would give a gap that way, and
+    no way is shown. So no word a page chooses by them is stronger than the trials bear whatever the unread ones held.
 
     :param sample: The control's and the arm's per-case values, aligned; None where the arms were not paired, or the
         values are not held.
     :param observations: How many trials each value averages, on each side; None where not recorded, which withholds
         nothing.
-    :param unknown: The contrast's trials whose pass is unknown, where there are any.
+    :param unknown: The contrast's unread trials, where there are any.
     :return: The contrast's fields, empty for no sample.
     """
     if sample is None or not sample[0]:
@@ -241,7 +264,7 @@ def luck_read(
         lucks = [luck for sides in both_ways if (luck := _luck(*sides)) is not None]
         return {
             **base,
-            "luck": (max(lucks) if len(ways) == 1 else 1.0) if lucks else None,
+            "luck": max(lucks) if lucks and len(ways) == 1 else None,
             "luck_range": covering_interval([_range(*sides) for sides in both_ways]),
             "unknown_passes": {
                 "arm": unknown.contrast,
@@ -249,6 +272,7 @@ def luck_read(
                 "control": unknown.control,
                 "control_ran": unknown.control_ran,
                 "luck_without": _luck(control, arm),
+                "opposed": len(ways) > 1,
             },
         }
     if _withheld(observations):

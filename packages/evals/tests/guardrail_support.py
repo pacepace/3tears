@@ -47,8 +47,9 @@ BOUNDARY = "boundary.correct"
 QUALITY_QUESTION = "does the contrast do the job better?"
 QUALITY_AXES: tuple[MeritAxis, ...] = ("quality",)
 
-#: Per dimension: its name, axis and each arm's per-case scores (control, contrast).
-Scored = tuple[str, RubricAxis, tuple[Sequence[int], Sequence[int]]]
+#: Per dimension: its name, axis and each arm's per-case scores (control, contrast), None where the judge could
+#: not tell.
+Scored = tuple[str, RubricAxis, tuple[Sequence[int | None], Sequence[int | None]]]
 
 
 def two_arm_bundle(
@@ -85,7 +86,9 @@ def two_arm_bundle(
     runs = []
     results: dict[str, list[EvalResult]] = {}
     for side, model in enumerate((CONTROL, CONTRAST)):
-        run = make_eval_run(status="completed", candidate_model=model)
+        run = make_eval_run(
+            status="completed", candidate_model=model, rubric_scales={name: scale for name, _, _ in dimensions}
+        )
         runs.append(run)
         results[run.id] = [
             make_eval_result(
@@ -98,8 +101,15 @@ def two_arm_bundle(
                 cost_usd=None,
                 host_measures=dict(host_measures[side][case]) if host_measures is not None else {},
                 rubric_scores=[
-                    RubricScore(dim=name, scale=scale, axis=axis, score=scores[side][case], judge_temperature=0.0)
+                    RubricScore(dim=name, scale=scale, axis=axis, score=score, judge_temperature=0.0)
                     for name, axis, scores in dimensions
+                    if (score := scores[side][case]) is not None
+                ],
+                judge_cannot_tell={
+                    name: "It does not say." for name, _, scores in dimensions if scores[side][case] is None
+                },
+                judge_cannot_tell_boundary=[
+                    name for name, axis, scores in dimensions if axis == "boundary" and scores[side][case] is None
                 ],
             )
             for case in range(n_cases)

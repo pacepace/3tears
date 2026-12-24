@@ -62,7 +62,7 @@ from typing import Any, Literal
 from threetears.evals.analysis.also_graded import also_graded
 from threetears.evals.analysis.arms import writer_arms
 from threetears.evals.analysis.bundle.caps import capped_text
-from threetears.evals.analysis.bundle.comparisons import described_measures
+from threetears.evals.analysis.bundle.comparisons import described_measures, unread_ends
 from threetears.evals.analysis.bundle.schema import (
     FLOOR_COST_MEASURE,
     SEPARATED_VERDICTS,
@@ -90,8 +90,14 @@ from threetears.evals.analysis.campaign_bundle import KIND_MEANS, CampaignBundle
 from threetears.evals.analysis.cells import split_arms
 from threetears.evals.analysis.aa_check import check_reading
 from threetears.evals.analysis.checks import Check
-from threetears.evals.analysis.campaign_readings import AspectReading, PairReading, reading_name
-from threetears.evals.analysis.floors import floor_subject
+from threetears.evals.analysis.campaign_readings import (
+    AspectReading,
+    PairReading,
+    bar_unread,
+    open_on_unread,
+    reading_name,
+)
+from threetears.evals.analysis.floors import FloorStatus, floor_projection, floor_readings, floor_subject, read_floor
 from threetears.evals.analysis.depth import REPEATS_FLOOR
 from threetears.evals.analysis.depth import Precision as BundlePrecision
 from threetears.evals.analysis.depth_reading import AspectDepth, aspect_depth
@@ -180,6 +186,7 @@ from threetears.evals.kernel.metrics import (
     MATCH_MEASURE,
     RUBRIC_FAMILY,
     MetricDescriptor,
+    goal_check_measure,
     goal_check_of,
     reads_as_share,
 )
@@ -622,6 +629,7 @@ class _Builder:
             confirmatory=row.confirmatory,
             why=row.reason or None,
             precision=self.precision(row.precision),
+            open_on_unread=open_on_unread(row, self.of_aspect(row.aspect)),
         )
 
     def pair(self, pair: PairReading) -> PairRead:
@@ -639,6 +647,7 @@ class _Builder:
             paired_cases=pair.paired_cases,
             why=pair.reason or None,
             precision=self.precision(pair.precision),
+            open_on_unread=bool(open_on_unread(pair, self.of_aspect(pair.aspect))),
         )
 
     def precision(self, precision: BundlePrecision | None) -> Precision | None:
@@ -674,6 +683,7 @@ class _Builder:
                     FloorRate(reading=rate.reading, change=rate.change, cases=rate.cases, case_spread=rate.case_spread)
                     for rate in status.to_settle
                 ],
+                open_on_unread=self.floor_on_unread(status),
                 # Worded here, the rate named as the floor read it off its aspect: the readings hold it by its key.
                 reason=status.reason(
                     floor_subject(status.decision, self.of_aspect(status.aspect)),
@@ -682,6 +692,23 @@ class _Builder:
             )
             for status in self.bundle.readings.floors
         ]
+
+    def floor_on_unread(self, status: FloorStatus) -> bool:
+        """Whether only trials that were not read keep a floor open, by the projection a page sizes it by."""
+        aspect, control = self.of_aspect(status.aspect), self.bundle.readings.control
+        floor = next((held for held in self.bundle.declaration.floors if held.key == status.floor), None)
+        if status.status != "unclear" or control is None or floor is None:
+            return False
+        figures = floor_readings(aspect, control, status.arm)
+        if all(rate.unknown is None for rate in figures.rates):
+            return False
+        verdict = read_floor(
+            floor, figures, control=self.bundle.readings.control_label or control, candidate=status.arm_label
+        )
+        projection = floor_projection(verdict)
+        return status.decision.unknown_passes is not None or (
+            projection is not None and projection.if_observed.kind == "unread"
+        )
 
     def bars(self) -> list[BarRead]:
         """Every arm against every absolute bar, as code read it."""
@@ -696,7 +723,10 @@ class _Builder:
                 value=status.value,
                 interval=status.interval,
                 # Worded here, the measure named as its aspect's catalog names it: the readings hold its key.
-                why=status.reason(reading_name(self.of_aspect(status.aspect), status.measure)),
+                why=status.reason(
+                    reading_name(self.of_aspect(status.aspect), status.measure),
+                    unread=bar_unread(status, self.of_aspect(status.aspect)),
+                ),
             )
             for status in self.bundle.readings.bars
         ]
@@ -733,7 +763,10 @@ class _Builder:
             Criterion(
                 id=f"{aspect.aspect}/bar/{bar.measure_id}",
                 kind="bar",
-                measure=bar.measure_id,
+                # A bar on a goal check names it by its text; its figures stand under the check's measure.
+                measure=checked
+                if (checked := goal_check_measure(bar.measure_id)) in aspect.measure_catalog
+                else bar.measure_id,
                 direction=bar.direction,
                 threshold=bar.threshold,
                 aspect=aspect.aspect,
@@ -1151,6 +1184,7 @@ class _Builder:
     ) -> Contrast:
         """One arm against another on one reading, from what each scored case by case."""
         (before, after), counts, paired = cells_read(cells, kind, name)
+        ends = unread_ends((kind, name), aspect.measure_catalog, aspect.judged_measures)
         base, arm = cells
         return Contrast(
             arm=self.arm(arm.variant_key),
@@ -1165,7 +1199,7 @@ class _Builder:
             control_n_cases=len(before) if len(before) != len(after) else None,
             paired=paired,
             aa=_aa_check(aspect.checks, check_reading(kind, name), arm.variant_key),
-            **luck_read((before, after) if paired else None, counts, cells_unknown(cells, kind, name)),
+            **luck_read((before, after) if paired else None, counts, cells_unknown(cells, kind, name, ends=ends)),
         )
 
     def described(self, aspect: AnalysisContextBundle, one: DescriptiveContrast) -> Contrast:

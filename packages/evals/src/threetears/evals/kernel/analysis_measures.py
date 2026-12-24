@@ -335,11 +335,23 @@ class BarVerdict(EvalDocumentModel):
             "it — left out of the value, and not a fault. Zero for every other bar."
         ),
     )
+    n_unread: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description=(
+            "The cell's answered trials the bar's measure applies to and that were not read on it: a check nothing "
+            "recorded, or a dimension its judge could not tell on or was never asked. `value` leaves them out; the "
+            "interval, and so the verdict, holds with every one of them at either end of the scale. 0 where all were "
+            "read, and where the measure declares no range."
+        ),
+    )
     ci_low: float | None = Field(
         default=None,
         description=(
             "Low bound of the interval on `value` the verdict was decided on — the cell's own interval on the "
-            "measure, as its summary states it. None below two observations."
+            "measure, as its summary states it; where `n_unread` is set, the lowest of that and the same with every "
+            "unread trial counted at each end. None below two observations."
         ),
     )
     ci_high: float | None = Field(

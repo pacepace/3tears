@@ -3,14 +3,15 @@ reader would take the pass count for every check's."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
-from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
+from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, ArmScoreboard
 from threetears.evals.analysis.bundle.trials import declared_pass_checks
 from threetears.evals.analysis.cells import split_arms
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.model import DisclosureBlock
 from threetears.evals.analysis.report.parts.appendix_words import (
+    PASS_CHECK_REACH,
     PASS_RULE_HEADER,
     PassGaps,
     every_check_said,
@@ -77,6 +78,18 @@ def pass_rule_blocks(
             count=lambda count: forms.count(count).text,
         ),
     )
+    # Beside the counts and never folded: a pass rate over cases a check was never read on is a rate without it.
+    reach = [
+        DisclosureBlock(
+            section="scoreboard",
+            source="caveat",
+            text=PASS_CHECK_REACH.format(
+                name=dimension(key) if key in judged_names else named(key),
+                cases=cases,
+            ),
+        )
+        for key, cases in _some_cases(bundle.scoreboard, arm, forms)
+    ]
     apart = split_arms(bundle.cells)
     counts = [
         (arm(board.variant_key), forms.count(every.passed).text, forms.count(every.usable).text)
@@ -85,4 +98,23 @@ def pass_rule_blocks(
     ]
     late = any(criterion.criterion == "pass_rule" for criterion in bundle.reading_scope.late_criteria)
     text = " ".join(filter(None, (PASS_RULE_HEADER, rule, every_check_said(counts, late=late))))
-    return [DisclosureBlock(section="scoreboard", source="basis", text=text)]
+    return [DisclosureBlock(section="scoreboard", source="basis", text=text), *reach]
+
+
+def _some_cases(boards: Sequence[ArmScoreboard], arm: Callable[[str], str], forms: PageForms) -> list[tuple[str, str]]:
+    """Each declared pass check read on some of an arm's cases and not on all: its key, and how many of how many, said
+    once where every arm's are the same. One read on none is what the rule itself says was never read."""
+    found = []
+    for key in sorted({key for board in boards for key in board.unread_pass_checks}):
+        reads = [
+            (board, board.cases if (on := board.unread_pass_checks.get(key)) is None else on.cases) for board in boards
+        ]
+        if all(cases == board.cases for board, cases in reads) or not any(cases for _board, cases in reads):
+            continue
+        shares = [
+            f"{forms.count(cases).text} of {forms.count(board.cases).text} case{'' if board.cases == 1 else 's'}"
+            for board, cases in reads
+        ]
+        named = [f"{share} on {arm(board.variant_key)}" for share, (board, _) in zip(shares, reads, strict=True)]
+        found.append((key, shares[0] if len(set(shares)) == 1 else "; ".join(named)))
+    return found

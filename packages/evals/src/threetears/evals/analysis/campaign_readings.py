@@ -97,7 +97,7 @@ from threetears.evals.analysis.stats import (
     interval_withheld,
     pooled_rate_interval,
 )
-from threetears.evals.analysis.style import code, measure_name
+from threetears.evals.analysis.style import counted_both_ends, code, measure_name, unknown_passes_said
 from threetears.evals.kernel.analysis_measures import BarDecision, BarVerdict
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import CampaignArm
@@ -129,6 +129,8 @@ __all__ = [
     "PASSED_READING",
     "reading_name",
     "projection_by_repeats",
+    "bar_unread",
+    "open_on_unread",
     "reading_projection",
     "reading_reason",
 ]
@@ -494,16 +496,21 @@ class BarStatus(EvalDocumentModel):
         )
     )
 
-    def reason(self, measure: str) -> str:
+    def reason(self, measure: str, *, unread: int = 0) -> str:
         """Why, in one plain sentence naming the arm and the measure, the measure called ``measure``: worded when a
         page is rendered, since the readings hold the measure by its key and no name is evidence (owner ruling,
         2026-11-11). A page names it as its aspect's catalog does (:func:`reading_name`), or a goal check by its
         declared display name.
 
         :param measure: What the page calls the bar's measure.
+        :param unread: The arm's trials that were not read on it (:func:`bar_unread`), which the interval counts at
+            both ends.
         :return: The sentence.
         """
-        return _bar_reason(self.arm_label, self.status, measure, _BAR_STATES[self.decision][1])
+        why = _BAR_STATES[self.decision][1]
+        if said := counted_both_ends(unread):
+            why = f"{why} ({said})"
+        return _bar_reason(self.arm_label, self.status, measure, why)
 
 
 class MeasureReading(EvalDocumentModel):
@@ -1254,6 +1261,44 @@ def reading_projection(reading: AspectReading, bundle: AnalysisContextBundle) ->
     return project_rate(rate, cases=run_cases, margin=reading.margin, per_case_usd=per_case)
 
 
+def open_on_unread(
+    reading: AspectReading | PairReading, bundle: AnalysisContextBundle
+) -> list[Literal["zero", "margin"]]:
+    """What a row or a pair left open would be shown to be on the trials that were read alone, and is not with the
+    others: which way the change goes (``zero``), or which side of the row's margin it is on (``margin``). More cases
+    alike settle neither, so no size is stated for one.
+
+    :param reading: The row or the pair, as read.
+    :param bundle: The evidence of its aspect, the bundle it was read from.
+    :return: Each line it would be settled against, zero first; empty where every trial was read, and where the trials
+        not read are not what keeps it open.
+    """
+    if not any(contrast.unknown_passes for contrast in bundle.floor_contrasts):
+        return []
+    if isinstance(reading, PairReading):
+        first, second = sorted((reading.first, reading.second))
+        settled, level = reading.ahead is not None, reading.confidence
+    else:
+        control = _bundle_control(bundle)
+        if control is None:
+            return []
+        first, second = control, reading.arm
+        settled, level = reading.reading != "unclear", reading.gain_confidence
+    rate = floor_readings(bundle, first, second).pass_rate()
+    if settled or rate is None or rate.unknown is None:
+        return []
+    read = rate if level is None else replace(rate, interval=rate.interval_at(level), confidence=level)
+    found: list[Literal["zero", "margin"]] = [] if read.held_open(first, second) is None else ["zero"]
+    if isinstance(reading, AspectReading) and reading.margin is not None:
+        projection = reading_projection(reading, bundle)
+        within = projection is not None and projection.if_observed.kind == "unread"
+        alone = rate.known()
+        past = replace(alone, interval=alone.interval_at(reading.drop_confidence or INTERVAL_LEVEL)).least_drop()
+        if within or (past is not None and past > reading.margin):
+            found.append("margin")
+    return found
+
+
 def projection_by_repeats(reading: AspectReading, bundle: AnalysisContextBundle) -> SampleProjection | None:
     """One row's projection as a version 3 campaign fingerprint digested it, read again from its aspect's evidence: the
     counts at which the interval on these cases, repeated, clears the margin
@@ -1317,6 +1362,18 @@ def _reason(
         return Said.of(f"{arm}'s gain clears zero, but the lost trials could still take it back")
     if (held_open := rate.held_open(control, arm) or row.at(drop_level).held_open(control, arm)) is not None:
         return Said.of(held_open)
+    if (unread := row.rate.unknown) is not None and row.margin is not None:
+        within, past = row.rate.known().held_worst_drop(), row.at(drop_level).known().least_drop()
+        if (within is not None and within <= row.margin) or (past is not None and past > row.margin):
+            return Said.of(
+                unknown_passes_said(
+                    control,
+                    arm,
+                    unknown=(unread.control, unread.contrast),
+                    ran=(unread.control_ran, unread.contrast_ran),
+                    whole_pass=True,
+                )
+            )
     if row.against_zero:
         # A superiority question: each direction against zero, at the level its family read it at.
         at_nominal = row.at(INTERVAL_LEVEL).interval or rate.interval
@@ -1813,6 +1870,23 @@ def _bar_statuses(
                     )
                 )
     return statuses
+
+
+def bar_unread(status: BarStatus, bundle: AnalysisContextBundle) -> int:
+    """The arm's answered trials that were not read on a bar's measure (:attr:`~threetears.evals.kernel.
+    analysis_measures.BarVerdict.n_unread`), over every rig it was read under.
+
+    :param status: The arm against the bar.
+    :param bundle: The evidence of its aspect.
+    :return: How many; 0 where every trial was read.
+    """
+    return sum(
+        verdict.n_unread
+        for bar in bundle.bar_adjudications
+        if bar.measure_id == status.measure
+        for verdict in bar.verdicts
+        if verdict.variant_key == status.arm
+    )
 
 
 def reading_name(bundle: AnalysisContextBundle, measure: str) -> str:

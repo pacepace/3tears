@@ -91,7 +91,7 @@ from threetears.evals.kernel.judge_cases import JUDGE_KIND
 from threetears.evals.kernel.run_pages import VERBATIM_RESULT_FIELDS
 from threetears.evals.kernel.declaration import aware_instant, lever_names_of, resolve_control_arm
 from threetears.evals.kernel.host.profile import HostProfile
-from threetears.evals.kernel.scoring import PassStandard, case_pass_checks, measure_catalog_of
+from threetears.evals.kernel.scoring import PassStandard, case_pass_checks, case_readings, measure_catalog_of
 from threetears.evals.kernel.metrics import (
     MetricDescriptor,
     describe_measure,
@@ -787,6 +787,9 @@ def _assembled(
     case_checks = case_pass_checks(
         every_trial, catalog=measure_catalog_of(every_trial, profile.measures), pass_checks=pass_checks
     )
+    # What each case was read on, checks and scores alike, over the same trials: what a comparison, a guardrail and a bar
+    # read an arm's unread trials by.
+    applying = case_readings(every_trial)
     # The campaign's effective bar on the measure the frontier ranks on, or why it takes none.
     frontier_bar, frontier_bar_withheld = read_frontier_bar(view.behavior, declared_design, profile=profile)
     # Ratings are read once, because the agreement and the prediction-powered estimates both pair them with the
@@ -998,6 +1001,7 @@ def _assembled(
         tiers=bundle.judge_evidence_tiers,
         frontier_bar=frontier_bar,
         profile=profile,
+        applying=applying,
     )
     bundle.verdict_order = verdict_order(bundle.bar_adjudications, view.aspect, declared)
     # One rule across the campaign: every aspect names a lever alike, by the first of the campaign's declared axes to
@@ -1079,6 +1083,7 @@ def _assembled(
         catalog=bundle.measure_catalog,
         pass_checks=pass_checks,
         case_checks=case_checks,
+        case_readings=applying,
     )
     bundle.run_margins, bundle.run_margins_withheld = _run_margins(runs)
     bundle.launch_declarations = launch_declarations
