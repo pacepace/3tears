@@ -19,7 +19,9 @@ something to qualify adds a raiser and one row of :data:`CLASS_OF_KIND`, and ren
   holds of an arm not being one cell (an arm read per answering model, an arm holding several cells of one rig), all
   grouped once; then every check of a judge that does not speak for it (a claim criterion's readings sharing one
   caveat per question and rater), every aspect an arm lost trials on whose bars, contrasts or pass^k read only the
-  trials that are left (``trials_lost:<aspect>``, reason ``trials_lost``), every claim criterion whose readings lost
+  trials that are left (``trials_lost:<aspect>``, reason ``trials_lost``, and ``trials_lost:<aspect>:pass_unread``,
+  reason ``not_recorded``, for trials none of the declared pass checks was read on), every claim criterion whose
+  readings lost
   cells, hold cells still pending, hold
   cells the host's claim reader could not read, hold cells whose candidate said nothing, or had claims skipped past
   the web budget (``claims_lost:<criterion>``, ``claims_pending:<criterion>``, ``claims_unread:<criterion>``,
@@ -1238,6 +1240,35 @@ def _lost_arms(report_input: ReportInput, aspect_id: str | None, measure: str) -
     return lost
 
 
+#: The causes of a lost trial, as the reasons a caveat's remedy is chosen by (:data:`REMEDY_OF_REASON`), in the order
+#: their caveats are raised: the rig lost it, or nothing recorded the checks its pass is made of.
+_LOST_CAUSES: Final[tuple[Reason, ...]] = ("trials_lost", "not_recorded")
+
+
+def _lost_causes(row: ScoreboardRow | None, measure: str) -> set[Reason]:
+    """Why a claim on ``measure`` lost trials of one arm that lost some, as the reason its remedy follows from.
+
+    A trial none of its aspect's declared pass checks was read on (``pass_unread``) was lost by no fault of the rig:
+    the checks were not recorded, so the reason is ``not_recorded``, whose remedy is to record them and run again.
+    Every other cause is the rig's (``trials_lost``, whose remedy is its repair), and so is the loss of an arm no
+    row counts a lost trial for (a run that came up short): nothing says the checks were at fault.
+
+    :param row: The arm's scoreboard row on the aspect; None where it has none.
+    :param measure: The claim's measure, by key.
+    :return: The reasons, one or both.
+    """
+    if row is None:
+        return {"trials_lost"}
+    lost = _lost_to(row, measure)
+    unread = row.lost.get("pass_unread", 0) if measure in _READS_THE_PASS else 0
+    causes: set[Reason] = set()
+    if unread:
+        causes.add("not_recorded")
+    if lost > unread or not lost:
+        causes.add("trials_lost")
+    return causes
+
+
 def _bar_rate(report_input: ReportInput, bar: BarRead) -> tuple[int, int, float] | None:
     """What a bar on a rate holds for its arm, as the rule reads it: the observations that held, the observations
     counted, and the bar's line as a share.
@@ -1328,6 +1359,13 @@ def _lost_trials(report_input: ReportInput) -> Iterator[CaveatEntry]:
     not whole and its remedy is the rig's repair. A trial none of its aspect's declared pass checks was read on is
     lost to the pass rate and pass^k alone (:func:`_lost_to`).
 
+    **The caveat's reason is the loss's cause, and its remedy follows from the reason.** Trials the rig lost raise
+    ``trials_lost:<aspect>`` with the reason ``trials_lost`` (repair the rig). Trials none of the declared pass
+    checks was read on raise ``trials_lost:<aspect>:pass_unread`` with the reason ``not_recorded`` (record the
+    checks and run again): nothing in the rig broke. An aspect that lost trials both ways raises both, each naming
+    the arms and readings it is the cause on, so a page that words a caveat by its remedy says both and reads no
+    cause itself (:func:`_lost_causes`).
+
     **It leads only where the lost trials could change a claim** (:func:`_could_flip`): one cell lost of nine
     hundred changes no claim's side, and a caveat that led every such page would be read past on the page where a
     third of an arm's trials were lost. A bar on a rate is read on its own counts, so forty trials lost of nine
@@ -1367,19 +1405,27 @@ def _lost_trials(report_input: ReportInput) -> Iterator[CaveatEntry]:
             if measured := lost - set(compared.unmeasured_for):
                 touched.setdefault(FRONTIER_RANKING_MEASURE, set()).update(measured)
                 flips = flips or any(_could_flip(board, FRONTIER_RANKING_MEASURE, arm, None, lost) for arm in measured)
-        if not touched:
-            continue
-        arms = set().union(*touched.values())
         report_wide = not asked or here is None or here in asked
-        yield _entry(
-            report_input,
-            "trials_lost" if here is None else f"trials_lost:{here}",
-            "trials_lost",
-            "method" if not flips else "report" if report_wide else "scoped",
-            reason="trials_lost",
-            arms=[arm.id for arm in report_input.arms if arm.id in arms] or sorted(arms),
-            readings=[f"{here or ''}/{measure}" for measure in sorted(touched)],
-        )
+        base = "trials_lost" if here is None else f"trials_lost:{here}"
+        for cause in _LOST_CAUSES:
+            # The readings and arms this cause is behind: a caveat per cause, its remedy its reason's.
+            caused = {
+                measure: {arm for arm in arms if cause in _lost_causes(board.get(arm), measure)}
+                for measure, arms in touched.items()
+            }
+            caused = {measure: arms for measure, arms in caused.items() if arms}
+            if not caused:
+                continue
+            arms = set().union(*caused.values())
+            yield _entry(
+                report_input,
+                base if cause == "trials_lost" else f"{base}:pass_unread",
+                "trials_lost",
+                "method" if not flips else "report" if report_wide else "scoped",
+                reason=cause,
+                arms=[arm.id for arm in report_input.arms if arm.id in arms] or sorted(arms),
+                readings=[f"{here or ''}/{measure}" for measure in sorted(caused)],
+            )
 
 
 #: The claim caveats, by the count on a claim reading's input that raises each.
