@@ -325,9 +325,10 @@ def plan_unshown(
 
 
 def plan_condition(level: str, unkept: UnkeptPlan, readings: Sequence[str], *, per_arm: bool = False) -> str:
-    """The sentence a page states in place of a level it cannot show held (:func:`plan_unshown`): the level, the
-    plan it is for (or that it is one look's, where the design plans no second), and why it is not shown, naming the readings behind that, every word from
-    :mod:`~threetears.evals.analysis.report.parts.words`. It never says the level holds for a reading.
+    """The sentence a page states in place of a level it cannot show held (:func:`plan_unshown`): the level, the plan it
+    is for (or that it is one look's, where the design plans no second), and why it is not shown, naming the readings
+    behind that, every word from :mod:`~threetears.evals.analysis.report.parts.words`. It never says the level holds
+    for a reading.
 
     :param level: The level as the page prints it (``95% (adjusted for 16 comparisons)``).
     :param unkept: The plan, and why its level is not shown.
@@ -363,16 +364,8 @@ def joint_level(family: ContrastFamily | None, looks: Looks | None = None) -> tu
     """
     if family is None or plan_unshown(looks) is not None:
         return None
-    return joint_guarantee(family.alpha, family.family_size or 0, corrected=corrects(family))
-
-
-def corrects(family: ContrastFamily) -> bool:
-    """Whether a family corrects its comparisons: it names a correction, and not ``none``.
-
-    :param family: The contrast family.
-    :return: Whether it does.
-    """
-    return (family.correction or "").strip().lower() not in ("", "none")
+    corrected = (family.correction or "").strip().lower() not in ("", "none")
+    return joint_guarantee(family.alpha, family.family_size or 0, corrected=corrected)
 
 
 def looks_of(report_input: ReportInput, aspect: str | None) -> Looks | None:
@@ -478,7 +471,6 @@ def _printed_stratum(report_input: ReportInput, stratum: Stratum) -> str:
 
 __all__ = [
     "at_each_look",
-    "corrects",
     "looks_of",
     "joint_guarantee",
     "joint_level",
