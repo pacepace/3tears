@@ -28,6 +28,7 @@ import asyncpg
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
+from prometheus_client import REGISTRY
 
 from threetears.core.backends.protocol import LoadFile
 from threetears.core.backends.sql import SqlL3Backend
@@ -67,6 +68,9 @@ _EACH = 150
 #: times at most (``yb_max_query_layer_retries``); a session that loses the race each time gets 40001. Seen in 0 to 5 of
 #: 600 transactions, most on the fastest runner, whatever its load
 _ATTEMPTS = 5
+#: the most of the transactions YugabyteDB may refuse: six times the most seen (5 of 600), and a third of the fewest the
+#: plain upsert saw deadlock. More says the touch lost its order or the database its re-runs
+_REFUSED_AT_MOST = 0.05
 _FIRST_WAIT = 0.1
 
 #: the scopes every transaction stamps: four, as the production deadlocks named
@@ -178,7 +182,8 @@ async def test_many_transactions_stamping_the_same_scopes_all_commit_none_deadlo
 ) -> None:
     """Flips if the touch's rows are written before they are locked in one order: on YugabyteDB two transactions then
     each win a row or its index entry and wait on the other (DeadlockDetectedError, about 1 in 6 transactions); or if a
-    transaction refused with a conflict and run again whole does not commit, or PostgreSQL refuses one at all."""
+    transaction refused with a conflict and run again whole does not commit, if PostgreSQL refuses one at all, or if
+    YugabyteDB refuses more than :data:`_REFUSED_AT_MOST` of them."""
     keys = _keys(touch, _SCOPES)
     async with table.pool.acquire() as conn, conn.transaction():
         # the scopes' rows exist, as on a night: every touch finds them (a new scope is the test below)
@@ -187,7 +192,9 @@ async def test_many_transactions_stamping_the_same_scopes_all_commit_none_deadlo
     committed = [stamp for result in results for stamp in result.committed]
     deadlocks = sum(result.deadlocks for result in results)
     assert deadlocks == 0, f"{deadlocks} of {_SESSIONS * _EACH} transactions deadlocked (yugabyte={table.yugabyte})"
-    assert table.yugabyte or not any(result.conflicts for result in results), results
+    conflicts = sum(result.conflicts for result in results)
+    refused_at_most = int(_REFUSED_AT_MOST * _SESSIONS * _EACH) if table.yugabyte else 0
+    assert conflicts <= refused_at_most, f"{conflicts} of {_SESSIONS * _EACH} refused: {results}"
     assert len(committed) == _SESSIONS * _EACH
     rows = await _last_epochs(table, keys)
     assert {key: rows[key]["last_epoch"] for key in keys} == dict.fromkeys(keys, max(committed))
@@ -252,12 +259,21 @@ _RESULTS = TableSchema(
 
 _STATES = ["MN", "OH", "WI"]
 
-#: loads each session runs, one transaction a load
+#: loads each session runs a round, one transaction a load
 _LOADS = 25
 
-#: the statement re-runs YugabyteDB itself may make in the loads' sessions, in place of its 60: about 1 in 5 of the
-#: touches of four sessions is then refused (129 and 130 of 600), so the refusal is met on every run
+#: the statement re-runs YugabyteDB itself may make in the loads' sessions, in place of its 60: 3 to 7 of a round's 100
+#: loads are then refused, none more than twice (3 rounds, 2026-12-24)
 _FEW_RERUNS = "3"
+
+#: the rounds run, at most, until a load was refused: at the fewest seen a round without one is 1 in 20
+_ROUNDS = 8
+
+
+def _loads_run_again() -> float:
+    """the refusals of a load's transaction run again so far in this process (``retry_serialization_conflicts``)."""
+    counted = REGISTRY.get_sample_value("threetears_serialization_reruns_total", {"what": "a load's transaction"})
+    return counted or 0.0
 
 
 @pytest.mark.yugabyte_only
@@ -277,7 +293,7 @@ async def test_loads_racing_over_the_same_scopes_all_land_where_yugabytedb_refus
         path.write_bytes(sink.getvalue())
         return LoadFile(url=path.as_uri(), rows=len(rows))
 
-    files = [[file(session, load) for load in range(_LOADS)] for session in range(_SESSIONS)]
+    refused_before = _loads_run_again()
     async with asyncpg.create_pool(
         db_container,
         min_size=_SESSIONS,
@@ -302,7 +318,14 @@ async def test_loads_racing_over_the_same_scopes_all_land_where_yugabytedb_refus
                 loaded += result.row_count
             return loaded
 
-        loaded = await asyncio.gather(*(loads(mine) for mine in files))
-    expected = _SESSIONS * _LOADS * len(_STATES)
+        loaded: list[int] = []
+        for round_ in range(_ROUNDS):
+            each = range(round_ * _LOADS, (round_ + 1) * _LOADS)
+            files = [[file(session, load) for load in each] for session in range(_SESSIONS)]
+            loaded += await asyncio.gather(*(loads(mine) for mine in files))
+            if _loads_run_again() > refused_before:
+                break
+    assert _loads_run_again() > refused_before, "no load was refused, so nothing here ran one again"
+    expected = len(loaded) * _LOADS * len(_STATES)
     assert sum(loaded) == expected
     assert await table.pool.fetchval(f"SELECT count(*) FROM {_RESULTS.name}") == expected  # noqa: S608 - a constant
