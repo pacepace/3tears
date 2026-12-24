@@ -41,6 +41,7 @@ from threetears.evals.kernel.evidence_tiers import (
     separation_criterion,
     tier_of,
 )
+from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.schema.base import EvalDocumentModel
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.models import (
@@ -214,14 +215,14 @@ class EvalJudgeProfile(EvalDocumentModel):
             people.results if people else 0,
             people.agreement if people else None,
             people.interval if people else None,
-            agreed=round(people.n * people.exact_agreement) if people else None,
+            agreed=int(round_half_even(people.n * people.exact_agreement, 0)) if people else None,
         )
         separation = separation_criterion(
             itself.n if itself else 0,
             itself.results if itself else 0,
             itself.agreement if itself else None,
             itself.interval if itself else None,
-            agreed=round(itself.n * itself.exact_agreement) if itself else None,
+            agreed=int(round_half_even(itself.n * itself.exact_agreement, 0)) if itself else None,
         )
         return calibration, separation
 

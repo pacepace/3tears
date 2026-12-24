@@ -119,6 +119,8 @@ from dataclasses import dataclass
 from statistics import NormalDist
 from typing import Literal
 
+from threetears.evals.kernel.numbers import round_half_even, spell_count
+
 __all__ = [
     "POWER",
     "NoSpread",
@@ -423,7 +425,11 @@ def _bounded_power(cases: int, gap: float, spread: float, null: float, tail: flo
     cap = _STAKE_CAP / null
     # Stakes settle as the variance is learned, so they are read to three decimals and each one's growth once.
     stakes = [
-        round(min(math.sqrt(2.0 * line * (seen + 1) / (cases * (_PRIOR_VARIANCE + seen * spread**2))), cap), 3)
+        float(
+            round_half_even(
+                min(math.sqrt(2.0 * line * (seen + 1) / (cases * (_PRIOR_VARIANCE + seen * spread**2))), cap), 3
+            )
+        )
         for seen in range(cases)
     ]
     shares = []
@@ -495,7 +501,7 @@ def _bounded_cases_to_separate(
     while _bounded_power(reaching, gap, spread, null, tail) < asked:
         if reaching >= _SIZE_CAP:
             raise NoSpread(
-                f"the strict test needs more than {_SIZE_CAP:,} cases to call a change this small against "
+                f"the strict test needs more than {spell_count(_SIZE_CAP)} cases to call a change this small against "
                 "its spread, which is no size to plan"
             )
         failing, reaching = reaching, min(2 * reaching, _SIZE_CAP)
