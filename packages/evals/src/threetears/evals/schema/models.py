@@ -7993,8 +7993,7 @@ class ClaimGrade(CoreShapeModel):
             twice, of a restatement, or for a claim not checked; a claim's verdict that is not the one its web check
             gives; a claim grounded where the ground step was lost, or unresolved where it was lost to anything but its
             unresolved ceiling, or an unresolved claim's grounded not False where the step stands and not None where
-            it was lost; a claim or a dropped item in a segment the grade digests none of; a claim whose truth something
-            decided, where the grade says nothing could; or a grade that made no
+            it was lost; a claim or a dropped item in a segment the grade digests none of; or a grade that made no
             call and holds anything but its identity (a silent cell's grade lists no claim, drops no item, numbers no
             evidence and loses no step).
         """
@@ -8013,8 +8012,6 @@ class ClaimGrade(CoreShapeModel):
                 "a claim grade that made no call is a silent cell's: it lists no claim, drops no item, numbers no "
                 "evidence, checks nothing on the web and loses no step"
             )
-        if self.truth_sourced is False and any(claim.graded_against is not None for claim in self.claims):
-            raise ValueError("a claim grade decides a claim's truth, and says nothing could check it (truth_sourced)")
         if self.ground_loss is not None and any(claim.grounded for claim in self.claims):
             raise ValueError(
                 f"a claim grade grounds a claim, and its ground step was lost ({self.ground_loss!r}), which grounds none"
