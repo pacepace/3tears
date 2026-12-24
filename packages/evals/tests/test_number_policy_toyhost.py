@@ -1,6 +1,7 @@
 """One measure prints one way across a campaign's pages (number rule 1, owner ruling on set scope): the toy host's
 field accuracy, a host's fraction on 0 to 1 (``value_range=(0, 1)``, no unit), is a rate on its code page, so its
-written page reads it as a rate too, ``78.0%``, never the bare proportion ``0.780`` (rule 4: a rate carries its ``%``).
+written page reads it as a rate too, ``78%``, never the bare proportion ``0.78`` (rule 4: a rate carries its ``%``), in
+whole percents since its interval, that of a mean on a declared range (``stats.reading_mean_interval``), is that wide.
 """
 
 from __future__ import annotations
@@ -30,15 +31,15 @@ def _code() -> str:
 
 def test_field_accuracy_reads_as_a_rate_on_the_written_page() -> None:
     (row,) = [line for line in _written().splitlines() if line.startswith("| A · 256tok | $20.00 |")]
-    assert "| 78.0% | 75.5 to 80.5% |" in row, row
-    assert "0.780" not in _written()
+    assert "| 78% | 68 to 85% |" in row, row
+    assert "0.78" not in _written()
 
 
 def test_field_accuracy_prints_the_same_text_on_the_written_and_the_code_page() -> None:
     (code,) = [line for line in _code().splitlines() if line.startswith("| Field accuracy | 256tok |")]
-    assert "| 78.0% | 75.5 to 80.5% |" in code, code
+    assert "| 78% | 68 to 85% |" in code, code
     (written,) = [line for line in _written().splitlines() if line.startswith("| A · 256tok | $20.00 |")]
-    assert "| 78.0% | 75.5 to 80.5% |" in written, written
+    assert "| 78% | 68 to 85% |" in written, written
 
 
 def test_a_cost_per_reply_reads_on_one_ruler_across_the_code_page() -> None:

@@ -41,6 +41,7 @@ from threetears.evals.analysis.style import (
     measure_name,
 )
 from threetears.evals.analysis.report.level_words import EMPTY, NOT_CHANGED, is_empty, is_unset
+from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.kernel.campaign import (
     ConfidenceTier,
 )
@@ -338,7 +339,7 @@ def allowed_words(size: str, *, points: str | None = None, scale: tuple[str, str
     :return: The words.
     """
     said = f"the {size} you allow"
-    return said if points is None or scale is None else f"{said} ({points}% of its {scale[0]} to {scale[1]} scale)"
+    return said if points is None or scale is None else f"{said} ({points}% of its {interval_beside(*scale)} scale)"
 
 
 def advice_worst_words(

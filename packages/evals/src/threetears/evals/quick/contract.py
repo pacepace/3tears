@@ -88,7 +88,7 @@ from threetears.evals.quick.result import (
     read_blind,
     refuse_an_unusable_margin,
     refuse_an_unusable_undo,
-    with_changed_since,
+    with_code_since,
     with_judge_checks,
     with_prompts,
 )
@@ -695,6 +695,7 @@ class Eval:
                     undo=self.undo,
                     measure_order=self.plan.readings,
                     runs=runs_of,
+                    code_since=launched.code_since,
                 )
 
             return keyed, control, runs_of, filed
@@ -795,9 +796,7 @@ class Eval:
                 name: sent for name, given in zip(keyed, self.arms.values(), strict=True) if (sent := asked_of(given))
             }
             said_result = with_prompts(said_result, asked)
-            if launched.changed_since is not None:
-                said_result = with_changed_since(said_result, launched.changed_since)
-            return said_result
+            return said_result if launched.code_since is None else with_code_since(said_result, launched.code_since)
 
         # Filing the campaign and reading its report and labels are store reads and writes, so they run off the loop.
         drawn: list[str] = []

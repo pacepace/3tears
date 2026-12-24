@@ -130,6 +130,11 @@ ALLOWED: dict[tuple[str, str], str] = {
         "work belongs to, set and reset around one Eval.run, read only to name the eval a replayed call was already "
         "served to. It holds no host data, and a second host in the process never sees the first's value"
     ),
+    ("threetears/evals/analysis/comparison_luck.py", "_FIGURED"): (
+        "a ContextVar, set to a fresh dict around one page's synchronous build and reset when it ends, so two hosts' "
+        "pages never share one. It keeps how often luck gives a gap, keyed by every value the figure is worked out "
+        "from, so a reader can only be handed what it would work out itself; no host, scope or campaign is in it"
+    ),
     ("threetears/evals/testing/recorded_completions.py", "_APPEND_LOCK"): (
         "serialises appends to recording files in the process, so two recording clients on one file never "
         "interleave a line or give two calls one index. It holds no value and nothing a host reads; a file is "

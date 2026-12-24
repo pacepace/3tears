@@ -61,7 +61,8 @@ PINNED_DURABLE_SCHEMA_MINOR = 24
 #: Each durable type's validation JSON schema, normalised as the core pins normalise it, by ``doc_type``.
 DURABLE_SHAPE_DIGESTS: dict[str, str] = {
     # Re-taken under durable 17.24: every durable type's ``schema_minor`` default moved, and the campaign gained
-    # ``planned_arms``, ``AspectDesign.pass_checks``, ``Aspect.pass_checks_declared_at`` and ``MembershipChange.empty``.
+    # ``planned_arms``, ``AspectDesign.pass_checks``, ``Aspect.pass_checks_declared_at``, ``MembershipChange.empty`` and
+    # ``code_since`` (``CodeSince``).
     # Under 17.23 every durable type's ``schema_minor`` default moved, the blind read gained
     # ``earlier_reads``, the calibration and unit ratings gained ``served_model``, and ``ScheduleBars.window`` and
     # ``behavior`` lost their read-time bounds. Under 17.22 every durable type's ``schema_minor`` default moved, and a claim criterion's web
@@ -83,7 +84,7 @@ DURABLE_SHAPE_DIGESTS: dict[str, str] = {
     "case_set": "bfa8074eb09ddd9bb1304165535e6d4ebe9dc8cb3f38d710c0470124c00db5b1",
     "claim_read": "a6c75d275d9359f311530cead927d6697529a95f08ef26725ad98101e3901145",
     "eval_analyst_gap": "0d95148211a73b4fd87cdca4530c886b69fc6e78c7e43c796cda38ac950c99be",
-    "eval_campaign": "115fcfae2425f82ab98e66edf053f9e556da23f6bf55fcc6b23b0140b7713075",
+    "eval_campaign": "a5b530a2f16678b097f49c0b689aa4b23ccc429e5fc7b241f276bcb1ce0dd25c",
     "eval_schedule": "fa5275e24c81f001e3ba5cee853d8a7f857adb84f410bced56aab9f5a011f67e",
     "eval_template": "232dd1d5e9aa4b95146d94fa4aeca004554d3ac8c43b5e7721d0ee958722062e",
     "eval_test_case": "3440dea4ef44e40cc7d58452ae10f185dcf31a8da651b6b1fc73c7ce4a9a5d30",

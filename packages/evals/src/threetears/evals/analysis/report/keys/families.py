@@ -76,6 +76,7 @@ from threetears.evals.analysis.report.keys.prices import (
     _aspect_unanswered,
     _aspect_unanswered_arms,
     _cost_gap,
+    _cost_gap_compares,
     _cost_gap_seconds,
     _cost_per_month,
     _frontier_count,
@@ -747,13 +748,13 @@ _FAMILIES: tuple[_Family, ...] = (
         "1,000 of what the cost counts; `per_point` the cost gap per point gained (per unit off a points scale), its "
         "`_low` and `_high` ends read off `gain_interval`, the contrast's interval where the move is between the "
         "control and a candidate; an end the interval leaves open is refused as unbounded; `monthly_` fields at the "
-        "declared monthly volume, an estimate (write `about`), refused where several aspects hold a cost. Cost is read "
-        "as exact",
+        "declared monthly volume, an estimate (write `about`), refused where several aspects hold a cost: a price is then "
+        "the lead aspect's alone, and says so beside itself. Cost is read as exact",
         resolve=_price,
         derived=True,
         derived_note=_PRICE_NOTE,
         example="price.base.fast.v2.latency_ms.monthly_per_point",
-        compares=lambda ri, values: _gap_compares(ri, costs_per_thousand(ri), values[-1]),
+        compares=lambda ri, values: _gap_compares(ri, costs_per_thousand(ri).values(), values[-1]),
     ),
     _family_of(
         _Word("task"),
@@ -1027,22 +1028,22 @@ _FAMILIES: tuple[_Family, ...] = (
         _Ids("<arm>", _cost_gap_seconds),
         _Statistic(_COST_GAP_FIELDS, "<field>"),
         what="two arms' costs apart, the first's minus the second's (over the cases both ran where their own costs cover "
-        "different ones, as the table and the chart read it): `per_1k` per 1,000 of what the cost counts, "
-        "`monthly` per month at the declared monthly volume, an estimate (write `about`; from the least to the most over "
-        "the aspects where several hold a cost), `multiple` the first's cost over the second's, read with its "
+        "different ones, as the table and the chart read it), each from the least to the most over the aspects where "
+        "several hold a cost: `per_1k` per 1,000 of what the cost counts, "
+        "`monthly` per month at the declared monthly volume, an estimate (write `about`), `multiple` the first's cost over the second's, read with its "
         "unit under every filter (`21 times`, `2.4 times`: whole from ten up, one decimal below)",
         resolve=_cost_gap,
         derived=True,
         ledger_as=_the_page_s_cost_change,
         example="cost.gap.fast.v2.base.multiple",
-        compares=lambda ri, values: _gap_compares(ri, costs_per_thousand(ri), values[-1]),
+        compares=_cost_gap_compares,
     ),
     _family_of(
         _Word("cost.unreported"),
         _keyed("<arm>", costs_per_thousand),
         _Statistic(_UNREPORTED_FIELDS, "<field>"),
         what="an arm's cost where some of its trials' cost is not counted (withheld where part of a trial's work "
-        "was seeded or replayed and never paid for, such as a research delivery, or where none was reported; never "
+        "was seeded or replayed and never paid for, such as a substituted delivery, or where none was reported; never "
         "say they 'reported no cost'): `missing` how many (trials run less the cost's "
         "observations), `free` the cost per 1,000 had each cost nothing (the least the mean over every trial can be), "
         "`at_p95` had each cost the arm's own 95th percentile (a what-if, not a ceiling: the snapshot holds no "

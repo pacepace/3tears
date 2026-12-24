@@ -154,7 +154,9 @@ class Figure:
     :func:`resolve` fills it; a figure made without it is scaled as a set of its own value. It takes no part in a
     figure's equality: it says how the figure reads, not what it is. Nor does ``priced_in_part``: beside a cost of an
     arm whose cost counts only part of its calls, the words its pricing gives (``850 of 897 calls priced``), which
-    :func:`format_figure` prints after the amount, so no key states a smaller total bare. Nor do ``statistic`` and
+    :func:`format_figure` prints after the amount, so no key states a smaller total bare. Nor does ``read_on``: beside a
+    figure read on one aspect alone where several hold one, that aspect in words (``on refunds alone``), printed after
+    the amount too, so no key passes one aspect's figure off as the campaign's. Nor do ``statistic`` and
     ``set_of``: the statistic a plain figure's path names last (None where it names none), and the measure whose set
     the page's tables print the figure in, by key and kind (``judged`` for a 1–5 score), from which the page's forms
     read the decimals a key prints the figure at (:meth:`~threetears.evals.analysis.report.forms.PageForms.key_number`),
@@ -201,6 +203,7 @@ class Figure:
     level: bool = False
     amounts: tuple[float, ...] = field(default=(), compare=False, repr=False)
     priced_in_part: str = field(default="", compare=False, repr=False)
+    read_on: str = field(default="", compare=False, repr=False)
     statistic: str | None = field(default=None, compare=False, repr=False)
     set_of: tuple[str, str] | None = field(default=None, compare=False, repr=False)
     measure: str = field(default="", compare=False, repr=False)

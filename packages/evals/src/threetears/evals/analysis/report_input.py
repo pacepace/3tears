@@ -1783,10 +1783,18 @@ class AlsoGradedArm(_Part):
     passed: int = Field(description="Trials that held it, over the check's aspects.")
     graded: int = Field(description="Trials it graded there.")
     rate: Number | None = Field(
-        default=None, description="The aspects' own shares averaged, each weighed alike, 0 to 1; none with `missing`."
+        default=None,
+        description="The aspects' own shares averaged, each weighed alike, 0 to 1; none with `missing` or `apart`.",
     )
     missing: list[str] = Field(
         default_factory=list, description="The aspects it graded another arm on and not this one, by id."
+    )
+    # Left out of the document when empty, so an input that keeps no arm apart digests as it did.
+    apart: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="The aspects it graded the arm on that keep the arm's results apart, so it has no one count there, "
+        "by id.",
     )
 
 

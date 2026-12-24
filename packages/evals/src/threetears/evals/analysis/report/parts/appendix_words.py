@@ -79,6 +79,7 @@ __all__ = [
     "ALSO_GRADED_CHECK",
     "ALSO_GRADED_COUNT",
     "ALSO_GRADED_LEAD",
+    "ALSO_GRADED_APART",
     "ALSO_GRADED_MISSING",
     "ALSO_GRADED_ON",
     "ALSO_GRADED_SAID",
@@ -206,6 +207,8 @@ ALSO_GRADED_CHECK: Final = "Check"
 ALSO_GRADED_ON: Final = "Graded on"
 ALSO_GRADED_COUNT: Final = "{passed} of {graded}"
 ALSO_GRADED_MISSING: Final = "not graded on {places}"
+#: The same where it was graded and the arm's results there are more than one answering model's or definition's.
+ALSO_GRADED_APART: Final = "results kept apart on {places}"
 
 #: The arms table's heads.
 SETTING_HEADER: Final = "What"

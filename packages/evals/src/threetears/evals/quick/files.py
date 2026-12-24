@@ -179,6 +179,8 @@ def load_evals(path: Path) -> list[Runnable]:
         raise ValueError(f"{path} cannot be imported as a module")
     module = importlib.util.module_from_spec(spec)
     _importable_beside(path)
+    # Held as an imported module is, so what its evals run can be read from its source (threetears.evals.quick.ran).
+    sys.modules[spec.name] = module
     with loading_eval_file(path):  # the paths it names are read beside it, as a TOML file's are
         spec.loader.exec_module(module)
     found = [value for value in vars(module).values() if runnable(value)]

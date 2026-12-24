@@ -67,6 +67,7 @@ from threetears.evals.analysis.report.doc_page.caveats import (
     caveat_line,
     code_condition,
     page_order,
+    says_nothing,
 )
 from threetears.evals.analysis.report.doc_page.compare import compare_table, compared_with
 from threetears.evals.analysis.report.doc_page.stopped import stopped_method, stopped_said
@@ -315,6 +316,8 @@ class _Labels:
 
     reader: _Reader
     look: PageLook
+    against: str | None
+    silent: frozenset[str]
     code: Mapping[str, Caveat | ImpliedCaveat]
     touches: Mapping[str, CaveatTouch]
     declared: Mapping[str, str]
@@ -326,7 +329,7 @@ class _Labels:
         """
         assigned = self.code.get(caveat_id)
         if assigned is not None:
-            return caveat_label([assigned], self.reader.report_input, self.look)
+            return caveat_label([assigned], self.reader.report_input, self.look, against=self.against)
         own = self.declared.get(caveat_id)
         if is_analyst_caveat(caveat_id) and own is not None:
             # The analyst's label is the document's prose, so its figure keys are written out as every other field's.
@@ -345,6 +348,8 @@ class _Labels:
         causes: dict[str, list[str]] = {}
         labels: dict[str, str] = {}
         for index, caveat_id in enumerate(caveat_ids):
+            if caveat_id in self.silent:
+                continue
             labels[caveat_id] = self.label(caveat_id, f"{path}[{index}]")
             if caveat_id not in said:
                 touch = self.touches.get(caveat_id)
@@ -352,18 +357,22 @@ class _Labels:
         return list(dict.fromkeys(self._of_one_cause(held, labels) for held in causes.values()))
 
     def _of_one_cause(self, caveat_ids: Sequence[str], labels: Mapping[str, str]) -> str:
-        distinct = list(dict.fromkeys(caveat_ids))
+        distinct = [one for one in dict.fromkeys(caveat_ids) if one not in self.silent]
         if len(distinct) == 1:
             return labels[distinct[0]]
-        return caveat_label([self.code[one] for one in distinct], self.reader.report_input, self.look)
+        held = [self.code[one] for one in distinct]
+        return caveat_label(held, self.reader.report_input, self.look, against=self.against)
 
 
 def _labels(doc: ReportDoc, reader: _Reader, look: PageLook) -> _Labels:
+    against = compared_with(reader.report_input, doc.compare)
     return _Labels(
         reader=reader,
         look=look,
+        against=against,
+        silent=says_nothing(doc, reader.report_input),
         code={caveat.id: caveat for caveat in every_caveat(reader.report_input)},
-        touches=caveat_touches(reader.report_input),
+        touches=caveat_touches(reader.report_input, against),
         declared={caveat.id: caveat.label for caveat in doc.confidence.caveats if caveat.label is not None},
     )
 
@@ -390,7 +399,9 @@ def _caveat(
     # Only code's caveats are said together, so a line of several is one code words whole.
     label = said[0]
     if assigned:
-        label = caveat_label(assigned, reader.report_input, labels.look, only=ranked.only, why=landed)
+        label = caveat_label(
+            assigned, reader.report_input, labels.look, against=labels.against, only=ranked.only, why=landed
+        )
     if held and held[0][1].checked is not None:
         lines = dict.fromkeys(_checked_line(caveat, path, reader, materiality) for path, caveat in held)
         return DocCaveatLine(label=label, text=" ".join(lines), checked=True)
@@ -564,8 +575,9 @@ def _strip(
 
 def _condition(doc: ReportDoc, confidence: DocConfidence, leads: Sequence[RankedCaveat]) -> tuple[str, DocConfidence]:
     """What would make the first caveat that could reverse the call do so, in the document's words, and the confidence
-    with it said there and not again beside the caveat. Empty where the document gives none, since code's own condition says
-    what a kind of caveat is, never what would move this call."""
+    with it said there and not again beside the caveat. One whose words finish no "if" keeps them, and the next is read.
+    Empty where the document gives none, since code's own condition says what a kind of caveat is, never what would move
+    this call."""
     stated = {caveat.id for caveat in doc.confidence.caveats if caveat.material_if is not None}
     for place, (ranked, line) in enumerate(zip(leads, confidence.leads, strict=True)):
         if ranked.could_reverse and stated & set(ranked.ids) and line.text and not line.checked:

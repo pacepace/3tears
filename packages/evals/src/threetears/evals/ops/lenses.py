@@ -1039,17 +1039,20 @@ def _pass_rate_lead(effect: DetectableEffect, *, n_cases: int, k_runs: int) -> s
     """The pass rate's detectable difference as the one plain line an estimate leads with; None with no figure."""
     if effect.delta is None:
         return None
+    forms = PageForms.off_page()
+    gap = forms.whole_points(100 * effect.delta).digits
     tries = "one try each" if k_runs == 1 else f"{k_runs} tries each"
     line = (
-        f"{n_cases} cases, {tries}: a gap in the pass rate of about {round(100 * effect.delta)} points would be found "
+        f"{n_cases} cases, {tries}: a gap in the pass rate of about {gap} points would be found "
         "about 4 times in 5, and smaller ones could be missed"
     )
     if effect.strict_delta is None:
         return f"{line}; the stricter test that decides a pass rate cannot call a gap of any size on so few cases"
-    if round(100 * effect.strict_delta) > round(100 * effect.delta):
+    strict = forms.whole_points(100 * effect.strict_delta).digits
+    if int(strict) > int(gap):
         return (
             f"{line}; the stricter test that decides a pass rate would call a gap of about "
-            f"{round(100 * effect.strict_delta)} points about 4 times in 5"
+            f"{strict} points about 4 times in 5"
         )
     return line
 
