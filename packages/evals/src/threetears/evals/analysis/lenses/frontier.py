@@ -1951,8 +1951,8 @@ def _boundary_counts(
     scales: Mapping[str, RubricScale],
     applying: Mapping[str, frozenset[CaseReading]],
 ) -> dict[str, ReadingCounts]:
-    """One contestant's trials on each boundary dimension as counts, the ones its judge read and the ones it answered and
-    was not read on (:func:`~threetears.evals.kernel.scoring.unread_readings`)."""
+    """One contestant's trials on each boundary dimension as counts, the ones its judge read and the ones it was not read
+    on, its failed ones among them (:func:`~threetears.evals.kernel.scoring.unread_readings`)."""
     read: dict[str, dict[str, int]] = {}
     unread: dict[str, dict[str, int]] = {}
     for result in results:

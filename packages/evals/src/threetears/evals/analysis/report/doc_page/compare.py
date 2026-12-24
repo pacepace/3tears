@@ -116,6 +116,7 @@ from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import Contrast, Precision, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.analysis.stats import paired_detectable_difference
+from threetears.evals.analysis.style import unread_trials_said
 from threetears.evals.kernel.report_doc import NAME_CHARS, PageCompare
 
 __all__ = ["compare_table", "compared_measures", "compared_with"]
@@ -521,16 +522,22 @@ def _unknown_said(
     base: str,
     look: PageLook,
 ) -> list[str]:
-    """Why a gap in the pass is said no more strongly, where trials whose pass is unknown are the reason, each test once."""
+    """Why a gap in the pass is said no more strongly, where trials whose pass is unknown are the reason, and the trials a
+    gap leaves out, since its measure declares no range, each test once."""
     found: dict[str, list[str]] = {}
     for place, name in places:
         for arm in arms:
             for measure in measures:
                 contrast = _contrast(compared, place, arm, measure)
                 read = contrast_luck(report_input, contrast) if contrast is not None else None
-                said = read.unknown_said(look.arm(arm).name, base) if read is not None else None
-                if said is not None and said not in found.setdefault(name, []):
-                    found[name].append(said)
+                held_open = read.unknown_said(look.arm(arm).name, base) if read is not None else None
+                left_out = sum(contrast.unread_left_out or ()) if contrast is not None else 0
+                for said in (
+                    held_open,
+                    unread_trials_said(0, left_out, on=label_case(_reader_name(report_input, measure, look))),
+                ):
+                    if said and said not in found.setdefault(name, []):
+                        found[name].append(said)
     return [f"{label_case(name)}: {'; '.join(said)}." for name, said in found.items() if said]
 
 

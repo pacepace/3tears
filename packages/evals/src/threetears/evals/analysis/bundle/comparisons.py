@@ -709,11 +709,10 @@ def _in_every_reading(one: _Tested) -> _Tested:
     """``one`` with the p's that hold with its unknown trials at either end of their scale: the largest over its readings,
     and 1 for a separation where the readings differ in direction, since no one direction is then shown.
 
-    **What the two ends bound.** A test on a bounded range, the pass's among them, reads no way of filling the unknown
-    trials as stronger than the weaker of its two ends, so its p holds whatever they were. A t test does not: its
-    p rests on the spread too, and a filling between the ends can spread the cases more, so some filling could read
-    less sure than both. Its two ends keep the error rate, since where no difference is real one of them is no more
-    favourable to a claim than what the trials would have read, and they are never a bound on every filling."""
+    **What the two ends bound.** The bounded and sequential tests only gain from a higher value on the arm's side and a
+    lower one on the control's, so no way of filling the unknown trials reads outside their two ends. A t test rests on
+    the spread too, and a filling between the ends can spread the cases more than either. On one, holding at both ends
+    controls the error rate, and does not bound every filling."""
     if one.both_ways is None:
         return one
     ways = {gap_way(control, contrast) for control, contrast in (reading.samples for reading in one.readings)}

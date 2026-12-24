@@ -36,7 +36,7 @@ from typing import Any
 
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
 from threetears.evals.analysis.agreement import claim_judge_keys
-from threetears.evals.analysis.bundle.cell_reads import judged_measures, judged_values
+from threetears.evals.analysis.bundle.cell_reads import judged_measures, judged_values, projected_readings
 from threetears.evals.analysis.bundle.schema import ClaimCheckReading, ClaimQuestionCheck
 from threetears.evals.analysis.bundle.trials import read_trial
 from threetears.evals.analysis.caveats import caveat_step, uncalibrated_judges
@@ -507,6 +507,27 @@ def test_a_lopsided_loss_withholds_the_reading_and_keeps_it_out_of_the_family() 
     assert measures[f"{SCOUT}_false_per_unit"].withheld is None, "another criterion keeps its cells"
 
 
+@pytest.mark.parametrize("ended", ["failed", "silent"])
+def test_a_failed_trial_is_unread_on_what_it_would_have_said_and_one_that_said_nothing_is_not(ended: str) -> None:
+    """A cell in twelve of the lookup arm's. One that answered and said nothing has nothing to count, which is its answer;
+    one that failed gave none, so its claims are as unknown as how they would have been judged."""
+
+    def cell(case: int, k: int) -> dict[str, Any]:
+        held = _lookup_cell(case, k)
+        if (case * K + k) % 12:
+            return held
+        if ended == "failed":
+            return {"candidate_error": "the model refused"}
+        return {"claim_tallies": {**held["claim_tallies"], RULES: _SILENT_TALLY}}
+
+    (family,) = _bundle(lookup=cell).multiple_comparisons.families
+    read = {comparison.name: comparison for comparison in family.comparisons}
+    failed = CASES * K // 12 if ended == "failed" else 0
+    share, per_unit = read[f"{RULES}_false_unit_share"], read[f"{RULES}_false_per_unit"]
+    assert (0 if share.unknown_passes is None else share.unknown_passes.contrast) == failed
+    assert (per_unit.unread_left_out or (0, 0)) == (0, failed), "a rate per answer has no top end"
+
+
 def test_a_withheld_claim_reading_raises_its_withheld_caveat_on_each_arm() -> None:
     built = report_input(campaign_bundle(_bundle(lookup=_lookup_losing("cut_short", share=2))))
     assert built.caveat_list is not None
@@ -917,6 +938,7 @@ def test_no_bar_is_read_on_a_claim_reading_ranked_diagnostic_or_withheld() -> No
         frontier_bar=None,
         profile=toyhost_profile(),
         applying=case_readings(every),
+        projected=projected_readings(records),
     )
     assert adjudication.state != "adjudicated" and not adjudication.verdicts, "a withheld claim reading clears no bar"
 

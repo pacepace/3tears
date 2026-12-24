@@ -612,18 +612,19 @@ def unknown_passes_said(
     return f"{counted} {was} not read on {'every check' if whole_pass else 'it'}, enough to change this"
 
 
-def unread_trials_said(both_ends: int, left_out: int = 0) -> str:
+def unread_trials_said(both_ends: int, left_out: int = 0, *, on: str = "it") -> str:
     """What a claim on a measure makes of the trials not read on it, those the candidate failed first among them: how many
     its interval counts at both ends of the measure's range, or how many it leaves out, since a measure that declares no
     range bounds none of them.
 
     :param both_ends: How many are counted at both ends.
     :param left_out: How many are left out.
+    :param on: What the sentence calls the measure, where nothing beside it names it.
     :return: The clause, with no closing stop; empty where every trial was read.
     """
 
     def said(count: int, became: str) -> str:
-        return f"{count} trial{' was' if count == 1 else 's were'} not read on it{became}" if count else ""
+        return f"{count} trial{' was' if count == 1 else 's were'} not read on {on}{became}" if count else ""
 
     out = f" and {'is' if left_out == 1 else 'are'} left out, since the measure declares no range"
     return "; ".join(filter(None, (said(both_ends, ", counted at both ends"), said(left_out, out))))

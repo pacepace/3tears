@@ -639,7 +639,10 @@ def _comparison_cases(bundle: AnalysisContextBundle, comparison: FamilyCompariso
             )
             else "not run by the other side",
         ),
-        ([(side, cell.n_left_failed) for side, cell in sides], "the other side failed on them without answering"),
+        (
+            [(side, cell.n_left_failed) for side, cell in sides],
+            f"the other side failed on {'it' if sum(cell.n_left_failed for _, cell in sides) == 1 else 'them'} without answering",
+        ),
         ([(side, cell.n_left_unread) for side, cell in sides], "not read on the other side"),
     ):
         if left_out := [f"{count} of the {side}'s" for side, count in counts if count]:

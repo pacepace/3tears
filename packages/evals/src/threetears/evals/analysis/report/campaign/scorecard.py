@@ -1807,8 +1807,8 @@ def _settle_note(sizings: Sequence[_Sizing], words: RateWords = PASS_WORDS) -> s
         said.append('A "re-run the lost trials" means only the lost trials keep the interval open.')
     if any(need.kind == "unread" for need in needs):
         said.append(
-            'A "record the checks" means only the trials not read on every check keep it open: more cases alike would '
-            "leave it open too."
+            'A "record the checks" means only the trials not read on every check keep it open, those that failed before '
+            "they could be read among them: more cases alike would leave it open too."
         )
     said += [
         "A count is rough: it assumes new cases vary as these did and lose no trial, and it would not show an arm "

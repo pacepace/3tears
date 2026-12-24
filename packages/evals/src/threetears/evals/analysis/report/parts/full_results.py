@@ -127,7 +127,7 @@ from threetears.evals.analysis.report_margins import (
     higher_is_better,
     on_aspect,
 )
-from threetears.evals.analysis.style import humanize, lever_reader_name
+from threetears.evals.analysis.style import humanize, lever_reader_name, unread_trials_said
 
 from threetears.evals.kernel.metrics import MEASURING_SPEND_MEASURES
 
@@ -647,11 +647,12 @@ def _strict_verdict(contrast: Contrast) -> TableCell:
 def _verdict(report_input: ReportInput, contrast: Contrast, look: PageLook) -> TableCell:
     """What a comparison comes to, as its pill: as strongly as its luck supports, with why no more where trials whose pass
     is unknown are the reason; the strict test's own verdict where the comparison holds no luck, with why it was not
-    tested."""
+    tested. Either says how many trials it leaves out, where its measure declares no range."""
     read = contrast_luck(report_input, contrast)
+    left_out = unread_trials_said(0, sum(contrast.unread_left_out or ()))
     if read is None:
-        strict = _strict_verdict(contrast)
-        return strict.model_copy(update={"flag": arms_shown(contrast.reason, report_input) if contrast.reason else None}) if contrast.verdict == _UNTESTED else strict
+        why = arms_shown(contrast.reason, report_input) if contrast.verdict == _UNTESTED and contrast.reason else None
+        return _strict_verdict(contrast).model_copy(update={"flag": "; ".join(filter(None, (why, left_out))) or None})
     flag: str | None
     status: ChartStatus
     if contrast.verdict == "equivalent":
@@ -664,6 +665,8 @@ def _verdict(report_input: ReportInput, contrast: Contrast, look: PageLook) -> T
     if read.unknown is not None and against is not None:
         held_open = read.unknown_said(look.arm(contrast.arm).name, look.arm(against).name)
         flag = "; ".join(one for one in (flag, held_open) if one) or None
+    if left_out:
+        flag = f"{flag}; {left_out}" if flag else left_out
     # The row's own arm cell names the arm, so the pill says the rest alone.
     said = label_case(read.verdict())
     return TableCell(value=said, status=status, flag=flag)
