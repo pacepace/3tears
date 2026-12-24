@@ -93,7 +93,7 @@ What a pass is, each aspect's row in `campaign_overview` states (`pass_rule`, `c
 
 A judged figure is only as good as the judge. Read each judged dimension's `judge` figures in the overview (`judged.<dimension>.tier`, `.calibration`, `.calibration_ratings`, `.agreement`).
 
-- An **uncalibrated** judge is a caveat on every judged finding: no person's check of its scoring is on record. It bears on the call only where the deciding finding is judged.
+- An **uncalibrated** judge is a caveat on every judged finding: we have no record of a person checking its scoring. It bears on the call only where the deciding finding is judged.
 - **Relative** comparisons on one judge are sturdier than **absolute** claims: "lower than the control on the same cases" survives a biased judge better than "holds character 85% of the time".
 - Where labels come from humans, human agreement is the ceiling: errors where annotators also disagree are partly label noise.
 - No tool sizes the human ratings that would calibrate a judge: log a `capability_gap` and say it in words.

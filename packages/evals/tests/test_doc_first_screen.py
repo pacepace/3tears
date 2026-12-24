@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
+from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
@@ -29,6 +30,7 @@ from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.doc_page.text import above_appendix_text
 from threetears.evals.analysis.report.keys.resolve import resolve
 from threetears.evals.analysis.report_input import ReportInput
+from threetears.evals.analysis.stats import paired_detectable_difference
 from threetears.evals.kernel.report_doc import ReportDoc
 
 _KAIRO = "prototype3/kairo"
@@ -368,19 +370,32 @@ def _spreads(*spreads: float | None) -> _Change:
 @pytest.mark.parametrize(
     ("spreads", "said"),
     [
-        ((20.0,), "a gap in pass rate under about {0} points could be missed."),
-        ((20.0, 20.0), "a gap in pass rate under about {0} points could be missed."),
-        ((20.0, 30.0), "a gap in pass rate under about {0} to {1} points could be missed, depending on the test."),
-        ((30.0, None), "a gap in pass rate under about {0} points could be missed on Character adherence (v2)."),
+        ((20.0,), "a real gap in pass rate smaller than about {0} points may not show here as likely or clear."),
+        ((20.0, 20.0), "a real gap in pass rate smaller than about {0} points may not show here as likely or clear."),
+        (
+            (20.0, 60.0),
+            "a real gap in pass rate smaller than about {0} to {1} points (depending on the test) may not show here as "
+            "likely or clear.",
+        ),
+        (
+            (60.0, None),
+            "a real gap in pass rate on Character adherence (v2) smaller than about {0} points may not show here as "
+            "likely or clear.",
+        ),
     ],
 )
-def test_one_line_first_under_the_table_says_how_big_a_gap_so_few_cases_could_miss(
+def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_page_s_words(
     spreads: tuple[float | None, ...], said: str
 ) -> None:
+    """Of the page's own words: a plain paired test at the edge of "likely", never the test that decides, whose size is
+    in Method under its own name."""
     given = (_tests(*[(0.05, -0.1)] * len(spreads)), _spreads(*spreads))
     held = _input(*given)
-    keys = [f"settle.passed.{aspect.id}.{_OTHER}.{_CONTROL}.detectable_gap" for aspect in held.aspects]
-    gaps = [round(float(str(resolve(key, held).value))) for key, spread in zip(keys, spreads, strict=True) if spread]
+    stated = [one.id for one, spread in zip(held.aspects, spreads, strict=True) if spread]
+    prefixes = [f"settle.passed.{aspect}.{_OTHER}.{_CONTROL}" for aspect in stated]
+    cases = int(float(str(resolve(f"{prefixes[0]}.cases", held).value)))
+    gaps = [round(paired_detectable_difference(cases, spread, alpha=LUCK_EDGE)) for spread in spreads if spread]
+    strict = [round(float(str(resolve(f"{prefix}.detectable_gap_strict", held).value))) for prefix in prefixes]
     line = f"With this many cases, {said.format(*gaps)}"
 
     page = _page(given=given)
@@ -389,6 +404,9 @@ def test_one_line_first_under_the_table_says_how_big_a_gap_so_few_cases_could_mi
     for form in (doc_page_html, doc_page_markdown, above_appendix_text):
         assert form(page).count(line) == 1
         assert form(page).index(line) < form(page).index("true change likely lies")
+    (method,) = [term.text for term in page.method if term.term == "Page one's table"]
+    assert "the one behind “proven”, would usually call a gap in pass rate" in method and max(strict) > max(gaps)
+    assert all(f"{points}" in method for points in strict) and "“proven”" not in above_appendix_text(page)
 
 
 def test_no_line_on_a_missed_gap_where_no_case_s_change_is_stated_or_no_control_was_named() -> None:

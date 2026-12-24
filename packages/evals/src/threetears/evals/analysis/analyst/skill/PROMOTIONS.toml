@@ -126,8 +126,8 @@ monthly_envelope_usd = 50
 reason = "a production report said what a pass is twice in Method, once from code and once from its writer (#1678): SKILL.md and statistics.md asked for the term code has printed there since the rule was stored; both now say code prints it and no method term does; no paid write was approved for it; and an uncalibrated judge reads as having no person's check on record, since labels read from a file are not stored (#1254). Also the owner's approval of 2026-12-24 of a new first screen, on a specimen drawn from a production report: a strip under the headline answers what to do, how sure, what switching costs and what would change this, and the table draws how big each change could be; the writer is told which entries the strip prints, untitled and one short sentence each, and which answers code writes itself, and what the table now shows; and a headline never leaves out a lean against the option it discusses, which that report's headline did ('for no clear gain in pass rate' over a test that leaned against the candidate); the editor's text is unchanged; no paid write was approved for it. Also a production report told its owner to rerun an aspect with 219 cases an arm where its case differences support about 100, and gave no price: a next step that asks for a run states today's cases, the cases it needs and about what it costs, from the settle row's keys, and says when the run costs more than its answer is worth; a pass-rate size is said to be the stricter test's; and trials whose cost was withheld for a seeded research delivery are said to have no cost counted, never to have reported none; not measured"
 
 [[shipped]]
-skill = "1a89deea9a7f064bc0856da23b432cedd5f0ab1b988995881a51ead236949377"
-analyst = "3c9850a7233e32b76f95be013ecc0e7dec82b9cad6028c5846044706ef337e00"
+skill = "8179e94fe09512dccb7e315a44630663ae199e565ec556c9b70ae7baf9322d30"
+analyst = "73ab778e03ec07e874bd09a7a2b144886b9534a65a0ff234e8acf29e5273f7d5"
 editor = "fe870a9b7de8cccd4a776645faf57f11a9c4b16ac52bfeee892b9b7e4a0a7f5c"
 date = 2026-12-24
 basis = "unmeasured"
