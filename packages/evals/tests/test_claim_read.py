@@ -18,6 +18,7 @@ import pytest
 from pydantic import ValidationError
 
 from packages.evals.tests.claim_read_support import CRITERION, FINGERPRINT, graded_cell
+from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from threetears.evals.analysis.claim_read import (
     EXCLUDED_OTHER_EVIDENCE,
     EXCLUDED_REDEFINED,
@@ -28,7 +29,9 @@ from threetears.evals.analysis.claim_read import (
     draw_claim_read,
     read_claim_calibration,
 )
+from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.kernel.storage import EvalStorage
+from threetears.evals.ops.claim_reads import claim_reads_list
 from threetears.evals.schema import Segment
 from threetears.evals.schema.claim_read import (
     ClaimAnswer,
@@ -211,6 +214,30 @@ def test_a_claim_read_is_stored_and_read_back_whole() -> None:
     assert loaded == read and etag is not None
     assert storage.query_claim_reads("u", campaign_id="c-1") == [read]
     assert storage.query_claim_reads("u", campaign_id="c-2") == []
+
+
+def test_claim_read_pages_count_the_earlier_reads_on_every_page() -> None:
+    """A line counts the reads drawn over its population before it, those of earlier pages and other campaigns too."""
+    host = toyhost_host(storage=EvalStorage(InMemoryDocumentStore()))
+    cells = _campaign()
+    reads = [
+        _draw(
+            cells, planned_items=10, seed=second, campaign_id=campaign, created_at=f"2026-11-22T00:00:0{second}+00:00"
+        )
+        for second, campaign in enumerate(("c-1", "c-2", "c-1", "c-1"))
+    ]
+    for read in reads:
+        host.storage.save_claim_read(read, create_only=True)
+
+    pages = [claim_reads_list(host, "u", campaign_id="c-1", limit=2)]
+    pages.append(claim_reads_list(host, "u", campaign_id="c-1", limit=2, cursor=pages[0].next))
+
+    lines = [line for page in pages for line in page.reads]
+    assert [len(page.reads) for page in pages] == [2, 1] and pages[1].next is None
+    assert [line.read_id for line in lines] == [reads[0].id, reads[2].id, reads[3].id]
+    assert [line.earlier_reads for line in lines] == [0, 2, 3]
+    with pytest.raises(ValidationFailedError, match="campaign_id"):
+        claim_reads_list(host, "u", cursor=pages[0].next)
 
 
 # --- the reading -----------------------------------------------------------------------------------------------------

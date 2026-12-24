@@ -109,7 +109,7 @@ class AspectDeclaration(EvalDocumentModel):
         default=None,
         description=(
             "Why a margin or floors stored on this aspect are not read: the campaign names no control, which each is "
-            "read against, so `margin` is None and `floors` empty here and the page says this sentence once. None "
+            "read against, or holds no run of the one it declared, so `margin` is None and `floors` empty here and the page says this sentence once. None "
             "when nothing stored was left unread."
         ),
     )
@@ -177,10 +177,16 @@ def aspect_view(campaign: EvalCampaign, aspect: str | None = None) -> AspectView
     return found
 
 
-def _unread_without_control(label: str, margin: float | None, floors: Sequence[Floor]) -> str:
-    """The sentence a page says of a margin and floors stored on an aspect of a campaign naming no control."""
+def _unread_without_control(label: str, margin: float | None, floors: Sequence[Floor], *, awaited: str | None) -> str:
+    """The sentence a page says of a margin and floors stored on an aspect of a campaign naming no control, or whose
+    control, declared ahead as ``awaited``, no run has joined."""
     terms = [f"a margin of {format_number(margin)} points"] if margin is not None else []
     terms += [f"floor {floor.key}" for floor in floors]
+    if awaited is not None:
+        return (
+            f"No run of the control, {awaited}, has joined the campaign, so {' and '.join(terms)} declared on {label} "
+            f"{'is' if len(terms) == 1 else 'are'} not read yet; its arms are held to its bars."
+        )
     return (
         f"The campaign names no control, so {' and '.join(terms)} declared on {label} "
         f"{'is' if len(terms) == 1 else 'are'} read against nothing and not read; its arms are held to its bars."
@@ -192,13 +198,15 @@ def _view(campaign: EvalCampaign, aspect: Aspect) -> AspectView:
 
     A campaign naming no control reads no margin and no floor: each is read against the control, so a stored one
     (a v15 campaign whose design declared a rule and no control) is left out of the declaration and named in
-    :attr:`AspectDeclaration.unread_without_control`, never refused.
+    :attr:`AspectDeclaration.unread_without_control`, never refused. So does a campaign whose control was declared
+    before its runs until the first of them joins, when it has the stack each is read against.
     """
     floors = [floor for floor in campaign.floors if floor.aspect == aspect.label]
     margin = aspect.margin
     unread = None
     if campaign.control is None and (margin is not None or floors):
-        unread = _unread_without_control(aspect.label, margin, floors)
+        awaited = next((arm.label for arm in campaign.planned_arms if arm.role == "control"), None)
+        unread = _unread_without_control(aspect.label, margin, floors, awaited=awaited)
         margin, floors = None, []
     declared = (
         None

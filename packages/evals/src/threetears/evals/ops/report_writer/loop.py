@@ -33,8 +33,9 @@
 - ``refused``: a submission still had faults after its round's bounces; nothing is stored, the faults are returned;
 - ``review_failed``: the editor's answer could not be read twice; nothing is stored;
 - ``failed``: the model refused, a reply stopped short, the client failed (the provider, after its own retries), or
-  the package's own code raised (an internal error: a tool call's handler or parameters, the submission check, the
-  review's reading); nothing is stored. The tally is the caller's and keeps every turn sent, and the sessions are on
+  the package's own code raised (an internal error: the submission check, the review's reading, or one tool action for
+  the second time in the report, since the first is answered and the report goes on,
+  :mod:`~threetears.evals.ops.report_writer.session`); nothing is stored. The tally is the caller's and keeps every turn sent, and the sessions are on
   the outcome. A client's failure is :attr:`WritingOutcome.failure`, described through the host's describer; an
   internal error is :attr:`WritingOutcome.defect`, which names where it was raised and the last tool call, and is
   never described as the client's or the provider's.

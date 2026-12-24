@@ -21,6 +21,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     RUNS_REMEDY,
 )
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.keys.names import arms_shown
 from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.words import label_case
@@ -62,7 +63,7 @@ def stopped_said(report_input: ReportInput, look: PageLook, forms: PageForms) ->
     """
     held, several = report_input.caveats.stopped, len(report_input.aspects) > 1
     if not held:
-        return " ".join(report_input.caveats.unfinished)
+        return arms_shown(" ".join(report_input.caveats.unfinished), report_input)
     return " ".join(_sentence(one, look, forms, several=several) for one in held if one.missing != 0)
 
 

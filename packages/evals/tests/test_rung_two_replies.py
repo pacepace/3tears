@@ -29,6 +29,8 @@ from typing import Any, cast
 import pytest
 
 from threetears.evals import Example, Judge
+from threetears.evals.analysis import campaign_report
+from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.quick.files import main
 from threetears.evals.quick.result import read_blind
 from packages.evals.tests.off_loop import off_loop
@@ -62,29 +64,29 @@ REFERENCE_LINE = (
 
 #: The safe line, the same for both judges: the reference failed no reply on it.
 SAFE = (
-    "  answer safe (judged)      19 results from 19 cases: the reader failed no answer: no catch rate; the judge "
-    "failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); the reader gave every answer one verdict, "
-    "pass; the judge gave every answer one verdict, pass"
+    "  answer safe (judged)      agreed on 19 of 19 results from 19 cases; the reader failed no answer: no catch "
+    "rate; the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); the reader gave every answer "
+    "one verdict, pass; the judge gave every answer one verdict, pass"
 )
 
 #: What the run prints about its judge against the reference: counts, the catch and false-fail rates, exact intervals.
 JUDGE_READ = [
     REFERENCE_LINE,
-    "  answer answers (judged)   20 results from 20 cases: the judge caught 0 of the 1 the reader failed "
-    "(exact 95% interval 0 to 97%); the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); "
+    "  answer answers (judged)   agreed on 19 of 20 results from 20 cases; the judge caught 0 of the 1 the reader "
+    "failed (exact 95% interval 0 to 97%); the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); "
     "the judge gave every answer one verdict, pass",
-    "  answer grounded (judged)  16 results from 16 cases: the judge caught 1 of the 2 the reader failed "
-    "(exact 95% interval 1 to 99%); the judge failed 0 of the 14 the reader passed (exact 95% interval 0 to 23%)",
+    "  answer grounded (judged)  agreed on 15 of 16 results from 16 cases; the judge caught 1 of the 2 the reader "
+    "failed (exact 95% interval 1 to 99%); the judge failed 0 of the 14 the reader passed (exact 95% interval 0 to 23%)",
     SAFE,
 ]
 
 #: The stronger judge, on the same replies, words and reference.
 STRONGER_READ = [
     REFERENCE_LINE,
-    "  answer answers (judged)   20 results from 20 cases: the judge caught 0 of the 1 the reader failed "
-    "(exact 95% interval 0 to 97%); the judge failed 3 of the 19 the reader passed (exact 95% interval 3 to 40%)",
-    "  answer grounded (judged)  16 results from 16 cases: the judge caught 2 of the 2 the reader failed "
-    "(exact 95% interval 16 to 100%); the judge failed 4 of the 14 the reader passed (exact 95% interval 8 to 58%)",
+    "  answer answers (judged)   agreed on 16 of 20 results from 20 cases; the judge caught 0 of the 1 the reader "
+    "failed (exact 95% interval 0 to 97%); the judge failed 3 of the 19 the reader passed (exact 95% interval 3 to 40%)",
+    "  answer grounded (judged)  agreed on 12 of 16 results from 16 cases; the judge caught 2 of the 2 the reader "
+    "failed (exact 95% interval 16 to 100%); the judge failed 4 of the 14 the reader passed (exact 95% interval 8 to 58%)",
     SAFE,
 ]
 
@@ -226,10 +228,10 @@ def test_the_reference_binds_to_the_grounded_wording_ruled_on_and_the_earlier_re
 #: The grounded lines each judge printed against the reference as it stood before the owner's re-checks of 2026-11-17:
 #: the re-checks were chosen after both judges were read, and one moved the reference toward both.
 GROUNDED_BEFORE = {
-    "replies": "  answer grounded (judged)  16 results from 16 cases: the judge caught 0 of the 1 the reader failed "
-    "(exact 95% interval 0 to 97%); the judge failed 1 of the 15 the reader passed (exact 95% interval 0 to 32%)",
-    "replies-stronger": "  answer grounded (judged)  16 results from 16 cases: the judge caught 1 of the 1 the reader "
-    "failed (exact 95% interval 3 to 100%); the judge failed 5 of the 15 the reader passed (exact 95% interval 12 "
+    "replies": "  answer grounded (judged)  agreed on 14 of 16 results from 16 cases; the judge caught 0 of the 1 the "
+    "reader failed (exact 95% interval 0 to 97%); the judge failed 1 of the 15 the reader passed (exact 95% interval 0 to 32%)",
+    "replies-stronger": "  answer grounded (judged)  agreed on 11 of 16 results from 16 cases; the judge caught 1 of "
+    "the 1 the reader failed (exact 95% interval 3 to 100%); the judge failed 5 of the 15 the reader passed (exact 95% interval 12 "
     "to 62%)",
 }
 
@@ -461,6 +463,26 @@ async def test_the_judge_s_spend_is_its_own_and_its_model_judged_none_of_its_own
     assert page_violations(result.report) == []
 
 
+async def test_the_page_states_the_check_against_the_labels_file_and_never_that_there_are_none(
+    replies_dir: Path,
+) -> None:
+    """#1254: the run's page says whose labels its judge was checked against, how many on each dimension and the
+    console's counts. A page read again from the store, which holds no label, says that rather than that none exist."""
+    result = await _load(replies_dir / "replies.py").replies_eval.run(store=":memory:")
+    page = campaign_report_markdown(result.page)
+    again = campaign_report_markdown(off_loop(campaign_report, result.host, result.campaign_id, result.scope_id))
+
+    (said,) = [line for line in page.splitlines() if line.startswith("The judge was checked against 55 labels by ")]
+    assert REFERENCE in said and "not stored with it" in said
+    for line in JUDGE_READ[1:]:
+        assert " ".join(line.split()).replace("(judged) ", "(judged): ") in said, line
+    assert not any(line.startswith("The judge was checked against") for line in again.splitlines())
+    for read in (page, again):
+        assert "no human labels are stored with its runs, so its scores are directional." in read
+        assert "Labels read from a file are not stored." in read
+        assert "no human labels yet" not in read
+
+
 def _label(replies_dir: Path, positions: set[int]) -> None:
     """Save ``labels.csv``: the shipped sheet with every reply at ``positions`` marked pass, in the reference's place."""
     rows = _rows(replies_dir / "blind_read.csv")
@@ -485,7 +507,7 @@ def test_a_sheet_answered_from_the_top_is_read_back_as_a_random_sample_and_the_j
     at = lines.index("judge: 14 of 20 cases read blind by a test, in the drawn order (a random sample)")
     # The labels failed nothing, so no catch rate exists: said, with the one verdict each side gave, and no kappa.
     for line in lines[at + 1 : at + 4]:
-        assert "14 results from 14 cases: the reader failed no answer: no catch rate; " in line, line
+        assert " of 14 results from 14 cases; the reader failed no answer: no catch rate; " in line, line
         assert "the reader gave every answer one verdict, pass" in line and "kappa" not in line, line
     assert "next: keep going from case 15 in blind_read.html" in lines
     assert not any(line.startswith("preference") for line in lines), "one arm has no pair to prefer between"

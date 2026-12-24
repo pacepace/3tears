@@ -662,6 +662,89 @@ def test_a_silent_arm_raises_a_class_b_caveat_naming_it_and_the_page_says_so() -
     ), line
 
 
+def _unsourced(sourced: bool | None, *, every: int = 1) -> Any:
+    """An arm whose claims all read unverifiable, in one cell of ``every`` with what its tally records of a source, and
+    whose other cells had a source that settled them."""
+
+    def cell(case: int, k: int) -> dict[str, Any]:
+        held = _lookup_cell(case, k)
+        if not case % every:
+            unsettled = _tally(by_judge=(_counts(4, specific=4).model_copy(update={"unverifiable": 4}),))
+            held["claim_tallies"][RULES] = unsettled.model_copy(update={"truth_sourced": sourced})
+        return held
+
+    return cell
+
+
+_TRUTH_READINGS = (f"{RULES}_false_per_unit", f"{RULES}_false_unit_share")
+
+
+@pytest.mark.parametrize("sourced", [False, None])
+def test_claims_nothing_could_check_have_no_false_claims_figure_and_raise_a_caveat_from_the_store(
+    sourced: bool | None,
+) -> None:
+    """#1303: with no key fact, case document or web search every claim reads unverifiable, so 0 false claims says
+    nothing. The stored tally records it (False), or was stored before it did (None) and no cell of either arm shows a
+    claim was ever checked: either way the truth readings carry no figure, the grounded share stands, and the caveat
+    and the page say why."""
+    bundle = _bundle(memory=_unsourced(sourced), lookup=_unsourced(sourced))
+    measures = {measure.name: measure for measure in bundle.judged_measures}
+    for name in _TRUTH_READINGS:
+        assert [(arm.n, arm.mean, arm.n_claim_unchecked) for arm in measures[name].arms] == [(0, None, CASES * K)] * 2
+    assert all(arm.n == CASES * K for arm in measures[f"{RULES}_grounded_share"].arms)
+
+    built = report_input(campaign_bundle(bundle))
+    assert built.caveat_list is not None
+    caveat = next(c for c in built.caveat_list if c.id == f"claims_unchecked:{RULES}")
+    assert (caveat.kind, caveat.cls, len(caveat.arms)) == ("claims_unchecked", "B", 2)
+    assert set(caveat.readings) == {f"rules/{name}" for name in _TRUTH_READINGS}
+    page = report_markdown(build_code_only_report(bundle, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c"))
+    (line,) = [held for held in page.splitlines() if held.startswith("Nothing on record checked")]
+    assert "read as not checked, never as 0" in line and line.count("24 cells of ") == 2
+
+
+def test_one_unsettled_cell_stored_before_the_record_is_no_false_alarm() -> None:
+    """A tally stored before it recorded a source, whose claims nothing settled, is read as it was where any other cell
+    shows the criterion's claims were checked: a source may settle none of one cell's claims."""
+    bundle = _bundle(lookup=_unsourced(None, every=3))
+    for name in _TRUTH_READINGS:
+        measure = next(m for m in bundle.judged_measures if m.name == name)
+        assert {(arm.n, arm.n_claim_unchecked) for arm in measure.arms} == {(CASES * K, 0)}
+
+
+def test_a_case_with_no_source_leaves_the_mean_and_is_counted() -> None:
+    """Where some cases hold no evidence, the arm's false claims are read over the cells that could be checked."""
+    bundle = _bundle(memory=_unsourced(False, every=3), lookup=_unsourced(False, every=3))
+    measure = next(m for m in bundle.judged_measures if m.name == _TRUTH_READINGS[0])
+    unchecked = len(range(0, CASES, 3)) * K
+    assert {(arm.n, arm.n_claim_unchecked) for arm in measure.arms} == {(CASES * K - unchecked, unchecked)}
+    assert measure.withheld is None, "the same cases on both arms: no arm is favoured"
+
+
+def _dropping(case: int, k: int) -> dict[str, Any]:
+    """The lookup arm, its extraction having dropped two items in one cell of six."""
+    held = _lookup_cell(case, k)
+    if (case * K + k) % 6 == 0:
+        held["claim_tallies"][RULES] = held["claim_tallies"][RULES].model_copy(update={"dropped": 2})
+    return held
+
+
+def test_dropped_claims_raise_a_caveat_naming_the_arm_and_how_many() -> None:
+    """#1510: a dropped item has no verdict, so an arm that loses more of them can read fewer false claims. The truth
+    readings carry how many each arm lost; the grounded shares do not, since their bracket already counts them."""
+    bundle = _bundle(lookup=_dropping)
+    dropped = 2 * sum((case * K + k) % 6 == 0 for case in range(CASES) for k in range(1, K + 1))
+    built = report_input(campaign_bundle(bundle))
+    assert built.caveat_list is not None
+    caveat = next(c for c in built.caveat_list if c.id == f"claims_dropped:{RULES}")
+    assert (caveat.kind, caveat.cls, len(caveat.arms)) == ("claims_dropped", "B", 1)
+    assert set(caveat.readings) == {f"rules/{name}" for name in _TRUTH_READINGS}
+    assert built.judged[_TRUTH_READINGS[0]].dropped == {caveat.arms[0]: dropped}
+    page = report_markdown(build_code_only_report(bundle, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c"))
+    (line,) = [held for held in page.splitlines() if held.startswith("Claim grading dropped")]
+    assert f"dropped {dropped} claims of " in line and "may be undercounted" in line
+
+
 def _undeclared(share: int) -> Any:
     """The lookup arm with one cell in ``share`` declaring no documents: its ground step lost as documents_undeclared."""
 

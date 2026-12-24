@@ -370,7 +370,8 @@ def _floor(report_input: ReportInput, values: tuple[str, ...], path: str) -> Fig
         return _number(path, -float(end), f"the floor's {field}", "points")
     if field in ("worst_drop", "margin", "short_by"):
         return _number(path, getattr(read, field), f"the floor's {field}", "points")
-    return _text(path, getattr(read, field), f"the floor's {field}")
+    said = getattr(read, field)
+    return _text(path, arms_shown(said, report_input) if said is not None else None, f"the floor's {field}")
 
 
 _BAR_FIELDS = ("status", "value", "bar", "interval", "low", "high", "why")

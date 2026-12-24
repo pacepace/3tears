@@ -1,4 +1,4 @@
-"""The run and campaign listings read a page at a time, and a caller reading every page reads every row once (#1145).
+"""The listings that grow with use read a page at a time, and a caller reading every page reads every row once (#1145).
 
 ``runs_list`` and ``campaigns_list`` read and hydrated every row of the scope on every call, so their cost grew with
 the store. Each now reads one page, newest first by ``(created_at, id)``, and answers with ``next``:
@@ -24,9 +24,9 @@ import pytest
 from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.kernel.list_pages import LIST_PAGE_SIZE, decode_list_cursor, encode_list_cursor
 from threetears.evals.kernel.host import EvalHost
-from threetears.evals.ops import CampaignDefinition, campaign_create, campaigns_list, runs_list
+from threetears.evals.ops import CampaignDefinition, campaign_create, campaigns_list, insights_list, runs_list
 from threetears.evals.storage import InMemoryDocumentStore
-from packages.evals.tests.factories import make_eval_run
+from packages.evals.tests.factories import make_eval_run, make_insight
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SUBJECT
 from packages.evals.tests.ops_support import CALLER, TOYHOST_SCOPE, ops_fixture
 
@@ -238,3 +238,21 @@ def test_campaign_pages_read_every_campaign_once_and_feeds_reach_across_pages() 
             assert line.feeds == [fixture.campaign.id], "the declared campaign it feeds is on another page"
     with pytest.raises(ValidationFailedError, match="runs_list"):
         campaigns_list(host, TOYHOST_SCOPE, cursor=encode_list_cursor("runs_list", {}, None, "r"))
+
+
+def test_insight_pages_read_the_whole_ledger_once_newest_observation_first() -> None:
+    host = ops_fixture().host.eval_host
+    kept = [make_insight(scope_id=TOYHOST_SCOPE, subject_id="page-reader", observed_at=at) for at in _TIMES]
+    for insight in [*kept, make_insight(scope_id=TOYHOST_SCOPE, subject_id="another", observed_at=_TIMES[0])]:
+        host.storage.save_insight(insight)
+
+    pages = [insights_list(host, TOYHOST_SCOPE, subject_id="page-reader", limit=3)]
+    while pages[-1].next is not None:
+        assert len(pages) < 10, "the walk never ends"
+        pages.append(insights_list(host, TOYHOST_SCOPE, subject_id="page-reader", limit=3, cursor=pages[-1].next))
+
+    assert [len(page.insights) for page in pages] == [3, 3, 2]
+    newest_first = sorted(kept, key=lambda insight: (insight.observed_at, insight.id), reverse=True)
+    assert [line.id for page in pages for line in page.insights] == [insight.id for insight in newest_first]
+    with pytest.raises(ValidationFailedError, match="subject_id"):
+        insights_list(host, TOYHOST_SCOPE, cursor=pages[0].next)

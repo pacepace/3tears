@@ -241,7 +241,7 @@ async def test_evaluating_agents_runs_top_to_bottom(capsys: pytest.CaptureFixtur
 
 
 async def test_measuring_soundly_runs_after_the_world_it_names(capsys: pytest.CaptureFixture[str]) -> None:
-    """The page's three blocks after the one block of another page it names (``ROOM``), printing what it shows."""
+    """The page's blocks after the one block of another page it names (``ROOM``), printing what it shows."""
     namespace: dict[str, Any] = {}
     await run_in_order(page_blocks("evaluating-agents.md")[:1], namespace, page="evaluating-agents.md")
     assert "ROOM" in namespace, "the first block of evaluating-agents.md no longer declares ROOM"
@@ -250,6 +250,7 @@ async def test_measuring_soundly_runs_after_the_world_it_names(capsys: pytest.Ca
     # What the page's comments say the blocks print: the design's shape, each frontier point, the cost decision.
     shown = [
         "one_factor_at_a_time [{'candidate': 'v2'}]",
+        """[("today's wording", 'control'), ('reworded', 'candidate')]""",
         "0.002 1.0 0.82 cleared",
         "0.0005 0.9 0.67 undecided",
         "only_cleared",

@@ -235,11 +235,11 @@ def test_a_margin_lead_opens_on_its_cell_s_reading_then_says_an_arm_lies_below_t
     # Re-pinned deliberately (T1, coordinator ruling): qwen3.8-flash ran 897 trials and 2 were not graded (lost to the
     # test setup); its count left them out of its denominator without saying so. The lead now says so after it, through
     # the one owner of a pass count, with the two cases the bundle holds and whose failure the bundle records (the
-    # judge's call); everything before those sentences is unchanged.
+    # judge's call). Its count names its trials as the graded ones (#1211); the control's, all graded, does not.
     assert lead.text == (
         "Pass rate: qwen3.8-flash against September no worse than the margin, though below September. The stricter "
         "test calls it; luck alone would do this under 0.1% of the time. Of 897 trials, "
-        "September passed 765. Of 895, qwen3.8-flash passed 695. The interval puts qwen3.8-flash between 3.4 and 10.8 "
+        "September passed 765. Of 895 graded, qwen3.8-flash passed 695. The interval puts qwen3.8-flash between 3.4 and 10.8 "
         "points worse. Pass rate: 1017 against September no worse than the margin. The stricter test calls it; "
         "luck alone would do this 5% of the time. Of 897 trials each, September "
         "passed 765 and 1017 738. The interval allows 1017 to be as much as 5.8 points worse or 1.1 better. "

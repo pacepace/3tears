@@ -83,6 +83,8 @@ from threetears.evals.analysis.bundle.schema import (
 )
 from threetears.evals.analysis.bundle.trials import (
     PassCount,
+    cases_ended,
+    counts_every_trial,
     declared_kind,
     declared_readings,
     holds_a_check,
@@ -591,7 +593,8 @@ _FAILED_ROLE_WORDS: Final[dict[str, str]] = {
 
 def ungraded_sentence(count: PassCount, case_name: Callable[[str], str], *, arm: str | None = None) -> str:
     """`` Not graded: c0, c1, c2 (`the grader right raised TypeError: ...`).`` — after :func:`passed_clause`, the
-    cases of the trials nothing graded, the first :data:`_MISSES_NAMED` by name and a count of the rest, and why, in
+    cases of the trials nothing graded, the first :data:`_MISSES_NAMED` by name and a count of the rest (``and
+    others`` where the evidence names only some of them), and why, in
     the words the run recorded and whose failure it was: a grader's own error as it reads (``the grader right
     raised ...``), a judge's as ``the judge's call failed`` (its error names dimensions by stored ids no page prints),
     any other with its role (``the test setup failed: ...``), and where no trial's error is held, the census's cause in
@@ -623,21 +626,27 @@ def ungraded_sentence(count: PassCount, case_name: Callable[[str], str], *, arm:
     cases = count.ungraded_cases
     shown = [case_name(case) or case for case in cases[:_MISSES_NAMED]]
     more = f", and {len(cases) - _MISSES_NAMED} more" if len(cases) > _MISSES_NAMED else ""
+    if count.ungraded_cases_in_part:
+        # Fewer lost trials are held than were lost, so how many more cases there are is not known.
+        more = " and others"
     return f" Not graded{on}: {', '.join(shown)}{more} ({why})."
 
 
-def not_graded_words(count: PassCount) -> str:
+def not_graded_words(count: PassCount, ungraded: int | None = None) -> str:
     """``3 not graded``, or ``6 trials not graded`` where cases ran more than once: a cell's note beside a count over
     the graded trials, from the same count as :func:`passed_clause`; empty where every trial was graded.
 
     :param count: The arm's count.
+    :param ungraded: How many of its trials nothing graded on the reading the cell is over, where that is one grader's
+        and not the pass rate; None for the pass rate's, the count's own.
     :return: The words, or empty.
     """
-    if not count.ungraded:
+    lost = count.ungraded if ungraded is None else ungraded
+    if not lost:
         return ""
     if count.ran == count.cases:
-        return f"{count.ungraded} not graded"
-    return f"{count.ungraded} trial{'' if count.ungraded == 1 else 's'} not graded"
+        return f"{lost} not graded"
+    return f"{lost} trial{'' if lost == 1 else 's'} not graded"
 
 
 def ungraded_sentences(
@@ -1005,8 +1014,12 @@ def caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> li
 #: groundedness readings lost beyond the ones its truth readings lost, said apart since they cost no truth reading.
 _GROUND_LOST: Final = "n_ground_lost"
 
+#: The one count that is of claims, not of cells: those the extraction dropped.
+_DROPPED_CLAIMS: Final = "n_claims_dropped"
+
 #: The page's line for each way a claim criterion's cells are not what they appear, by the count on a claim reading's
-#: arm that raises it: ``{criterion}`` the criterion, ``{who}`` each arm with its cells (``3 cells of v2``). The
+#: arm that raises it: ``{criterion}`` the criterion, ``{who}`` each arm with its cells (``3 cells of v2``) or, for the
+#: dropped ones, its claims (``3 claims of v2``). The
 #: caveat list's claim kinds (:mod:`~threetears.evals.analysis.caveats`), said on the page under the scoreboard.
 _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
     ("n_claim_lost", "Claim grading lost {who} on {criterion}, so its readings there rest on the cells it graded."),
@@ -1028,6 +1041,17 @@ _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
         "n_claim_silent",
         "The candidate said nothing in {who} on {criterion}, so its claim readings there rest on the cells it spoke in; "
         "a silent cell is no loss and never reads as 0 false claims.",
+    ),
+    (
+        "n_claim_unchecked",
+        "Nothing on record checked whether the claims on {criterion} are true in {who}: no key fact, case document or "
+        "web search. Its false claims there read as not checked, never as 0. Give the cases evidence, or the "
+        "criterion a web search, and run again.",
+    ),
+    (
+        _DROPPED_CLAIMS,
+        "Claim grading dropped {who} on {criterion}, since the words it quoted for each did not match the output, so "
+        "none was checked and its false claims there may be undercounted.",
     ),
     (
         "n_web_skipped",
@@ -1054,8 +1078,8 @@ _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
 
 def claim_caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> list[str]:
     """What qualifies a claim criterion's readings, said under the scoreboard: a line for each criterion whose cells
-    were lost, lost its ground step alone, are pending, went unread by its claim reader, said nothing, or had claims
-    the web left unchecked (past its budget, or, in a re-grade from what was stored, with no stored check), naming
+    were lost, lost its ground step alone, are pending, went unread by its claim reader, said nothing, had nothing able
+    to check their claims, had claims dropped by the extraction, or had claims the web left unchecked (past its budget, or, in a re-grade from what was stored, with no stored check), naming
     each arm.
 
     Each count is an arm's most over the criterion's readings, so a cell is named once however many readings it
@@ -1092,7 +1116,10 @@ def claim_caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str])
     other_missing = {
         measure.instrument
         for measure in bundle.judged_measures
-        if any(arm.n_claim_lost or arm.n_claim_silent or arm.n_claim_unread for arm in measure.arms)
+        if any(
+            arm.n_claim_lost or arm.n_claim_silent or arm.n_claim_unread or arm.n_claim_unchecked
+            for arm in measure.arms
+        )
     }
     backlogged = withheld - other_missing
     lines: list[str] = []
@@ -1102,7 +1129,8 @@ def claim_caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str])
             if not held:
                 continue
             ranked = sorted(held, key=lambda key: order.get(key, len(order)))
-            who = ", ".join(f"{held[key]} {'cell' if held[key] == 1 else 'cells'} of {arm(key)}" for key in ranked)
+            noun = "claim" if field == _DROPPED_CLAIMS else "cell"
+            who = ", ".join(f"{held[key]} {noun if held[key] == 1 else f'{noun}s'} of {arm(key)}" for key in ranked)
             said = line.format(criterion=criterion, who=who)
             if field == "n_claim_pending" and criterion in backlogged:
                 # Pending is missing data the withholding test counts: an uneven backlog withholds, and settles.
@@ -1312,11 +1340,11 @@ _MISSES_NAMED = 5
 def _missed_cases(bundle: AnalysisContextBundle, case_name: Callable[[str], str]) -> str:
     """`` Cases that failed a trial: crash, both.`` — the cases one arm failed on at least one usable trial, in the
     trials' order, the first :data:`_MISSES_NAMED` by name and a count of the rest, a sentence of its own so the
-    count line before it keeps its three figures; empty where it failed on none, or where the bundle holds only some
-    of its failed trials (``trials_omitted``)."""
-    if bundle.trials_omitted:
+    count line before it keeps its three figures; empty where it failed on none, or where the bundle does not say how
+    every trial ended (:func:`~threetears.evals.analysis.bundle.trials.counts_every_trial`)."""
+    if not counts_every_trial(bundle):
         return ""
-    missed = list(dict.fromkeys(trial.case_id for trial in bundle.trials if trial.state == "failed"))
+    missed = cases_ended(bundle, "failed")
     if not missed:
         return ""
     shown = [case_name(case) or case for case in missed[:_MISSES_NAMED]]

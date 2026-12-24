@@ -36,6 +36,7 @@ from threetears.evals.analysis.bundle.trials import holds_a_check, pass_count
 from threetears.evals.analysis.campaign_readings import CampaignReadings
 from threetears.evals.analysis.campaign_title import arms_line, title_arm_names
 from threetears.evals.analysis.depth_reading import PAIRING_METHOD
+from threetears.evals.analysis.planned_arms import awaited_arms_words
 from threetears.evals.analysis.report.campaign.aggregate import aggregate_blocks
 from threetears.evals.analysis.report.campaign.depth_blocks import depth_blocks, depth_provenance_blocks
 from threetears.evals.analysis.report.campaign.answer_blocks import (
@@ -244,6 +245,7 @@ def build_campaign_report_in_aspect_forms(
         *floor_warnings(readings, names=names, forms=forms),
         *guardrail_warnings(campaign, readings, reports, names=names, forms=forms),
         *answer_split_warnings(readings, names=names),
+        *_awaited_arm_warnings(campaign),
         *caveat_blocks(bundles, section="warnings", names=names),
     ]
     if kind == "change":
@@ -369,8 +371,9 @@ def _lead_blocks(
     the first reading that does separate the arms (``Reply cites policy check: Bad worse than C.``), or where none does
     on the plain conclusion that the evidence leaves them undecided, never listing what was compared; a choice,
     which reads its arms on the pass rate alone, leads on that plain conclusion (``The evidence leaves C,
-    R-ground and Bad undecided.``). The tied rows and pairs stay in the scorecard as data. On a page of one aspect the
-    advice opens the lead, read off the reading fixed in advance whatever the lead passes over
+    R-ground and Bad undecided.``). The tied rows and pairs stay in the scorecard as data. Each aspect's advice
+    opens its sentence of the lead (``Advice: switch to v2.``; on a page of several, ``Advice on billing: switch to
+    v2.``), at its own family's bar, read off the reading fixed in advance whatever the lead passes over
     (:func:`~threetears.evals.analysis.report.verdict.advised_verdicts`). A reading
     the question does not ask is marked a lead, unless the campaign asks none, which its first line says once
     (``Exploratory comparison.``). A choice leads on each aspect's pairs. One arm measured leads on its pass rate, as
@@ -420,9 +423,9 @@ def _lead_blocks(
             return figures(verdict)
 
         # What to do first, as the aspect's own page and the print say it, read off the reading fixed in advance
-        # whatever the lead below passes over as tied; a page of several aspects leaves it to each aspect's page.
-        if not several and (fixed := advised_verdicts(report.bundle, report.verdicts, order)):
-            advised = contrast_advice(report.bundle, forms=aspect_forms.get(aspect.label))(fixed)
+        # whatever the lead below passes over as tied; on a page of several aspects, each naming its own.
+        if fixed := advised_verdicts(report.bundle, report.verdicts, order):
+            advised = contrast_advice(report.bundle, forms=aspect_forms.get(aspect.label), on=on)(fixed)
             sentences += [advised] if advised else []
         if led := led_sentences(report.bundle, report.verdicts, order, asked=asked, on=on, evidence=evidence):
             undecided = undecided or any(led_undecided)
@@ -495,6 +498,8 @@ def _lead_blocks(
                     words=words,
                     luck=luck,
                     brief=several and luck is not None,
+                    bundle=report.bundle,
+                    control_key=readings.control,
                 )
                 sentences.append(f"{closed} {figures_said}".rstrip())
                 decisions.append(decision)
@@ -624,6 +629,13 @@ def _arms_blocks(
         candidates = [label for key, label in readings.arm_labels().items() if key != readings.control]
     line = arms_line(_title(campaign), control=control, candidates=candidates, aspects=aspects)
     return [DisclosureBlock(section="header", source="arms", text=line)] if line else []
+
+
+def _awaited_arm_warnings(campaign: EvalCampaign) -> list[ReportBlock]:
+    """The arms declared before their runs that the campaign holds no run of, said once; nothing where it holds one of
+    each."""
+    words = awaited_arms_words(campaign)
+    return [DisclosureBlock(section="warnings", source="arms", text=words)] if words is not None else []
 
 
 def _checked_reports(

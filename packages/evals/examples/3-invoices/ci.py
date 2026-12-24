@@ -1,5 +1,6 @@
 """Rung 3d: the gate in CI. ``python ci.py`` runs guardrail.py's eval, writes the report for the reviewer, and exits 4
-when the gate fails: a regression, a breach, or a guardrail not shown held (as this one is not), else 0."""
+when the gate fails: a regression, strong evidence of one, a breach, or a guardrail not shown held (as this one is not),
+else 0."""
 
 import asyncio
 

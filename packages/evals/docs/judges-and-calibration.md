@@ -560,10 +560,13 @@ With one person rating 24 results, some of them differently from the judge, it r
 
 ```text
 answer.grounded (judge-model, built-in prompt builtin:c2362452be2f, temperature 0, request settings unconfirmed):
-undetermined — agreement with people 0.4085 (bounds 0.05449 to 0.7088) over 24 pairs from 24 results, undecided —
-the bounds straddle (bar 0.6 over at least 20 results) — about 35 more results would decide it if agreement holds;
-with its own repeats not measured (bar 0.8 over at least 120 results) — needs 120 results.
+undetermined — agreement with people on 17 of 24 scores over 24 results, not yet clearly enough beyond chance; about
+35 more results would decide it if agreement holds; with its own repeats not measured (needs 120 results).
 ```
+
+The sentence prints counts and no kappa. Kappa still decides the tier (it is what "beyond chance" means) and stands on
+`judge_agreement`; but where one side gave every answer the same score it can only be 0 or undefined, however often the
+two agreed, so there the sentence says that instead, and asks for answers that should score differently.
 
 **Pin a concrete model id for a judge, never an alias.** The served model, as the provider names it in its response,
 is part of the judge's calibration key (`JudgeKey`), so a provider alias that quietly re-points to a new model under
@@ -1419,8 +1422,8 @@ reaches).
   it then cites decides it before any page can.
 
 A `Claims` with nothing to check a claim against (no `case_documents`, no `search`, no `grounded_in`) is refused,
-since its every reading would read 0. With `grounded_in="run"` alone, nothing decides truth, and the result says its
-false claims were not checked. The run's judge model is the grader's, so an eval graded by a `Judge` and `Claims`
+since its every reading would read 0. With `grounded_in="run"` alone, nothing decides truth, so the result shows no
+figure for its false claims and says they were not checked. The run's judge model is the grader's, so an eval graded by a `Judge` and `Claims`
 gives both one model, and calls the `Judge`'s client for both.
 
 ## What to read next

@@ -160,6 +160,33 @@ def test_a_template_no_run_used_is_edited_and_stamped() -> None:
     assert edited.intent == "Extract only the totals." and edited.updated_at > template.updated_at
 
 
+def test_a_template_no_run_used_is_edited_without_reading_the_runs_of_any_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scope's run history, each run with its host's payload, was paged on every edit of an unused template."""
+    storage, store = memory_storage()
+    template = _stored_template()
+    storage.save_template(template)
+    for index in range(5):
+        storage.save_eval_run(
+            make_eval_run(id=f"run-{index}", scope_id=TOYHOST_SCOPE, template_id="another-template", status="completed")
+        )
+    runs_shipped: list[int] = []
+    read = store.by_doc_type
+
+    def counted(doc_type: str, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        rows = read(doc_type, *args, **kwargs)
+        if doc_type == "eval_run":
+            runs_shipped.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(store, "by_doc_type", counted)
+    edited = update_template(toyhost_host(storage=storage), template.id, TOYHOST_SCOPE, MEASURED_EDITS["intent"])
+
+    assert edited.intent == "Extract only the totals."
+    assert runs_shipped == [0]
+
+
 def test_an_archived_run_still_holds_its_template_and_writing_a_field_back_as_it_was_changes_nothing() -> None:
     template = _stored_template()
     host = _host_with_a_run(template, archived=True)

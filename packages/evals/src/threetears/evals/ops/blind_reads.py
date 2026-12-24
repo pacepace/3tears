@@ -55,7 +55,7 @@ from threetears.evals.analysis.blind_read import (
     shares_family,
     sitting_order,
 )
-from threetears.evals.analysis.report.blind_rates import StatedRate, blind_rates
+from threetears.evals.analysis.report.blind_rates import SAME_CASE, StatedRate, blind_rates
 from threetears.evals.analysis.service import assemble_campaign_bundle
 from threetears.evals.kernel.declaration import CampaignArm, resolve_control_arm
 from threetears.evals.kernel.errors import (
@@ -202,17 +202,19 @@ class BlindReadCheck(EvalBaseModel):
         "on pass/fail, the full cross-table on 1-5."
     )
     catch: BlindReadRate | None = Field(
-        description="Pass/fail: of the answers the reader failed, how many the judge failed too. None where the reader "
-        "failed none, or on 1-5."
+        description="Pass/fail: of the answers the reader failed, how many the judge failed too. Its interval counts "
+        "each answer as independent, which several answers on one case are not. None where the reader failed none, or "
+        "on 1-5."
     )
     false_fail: BlindReadRate | None = Field(
-        description="Pass/fail: of the answers the reader passed, how many the judge failed (the miss the other way). "
-        "None where the reader passed none, or on 1-5."
+        description="Pass/fail: of the answers the reader passed, how many the judge failed (the miss the other way), "
+        "its interval as `catch`'s. None where the reader passed none, or on 1-5."
     )
     shares_family: bool = Field(description="A model's check only: the model and the judge name one provider.")
     said: list[str] = Field(
         default_factory=list,
-        description="Plain statements: a side that gave a single verdict, and a rate that does not exist, with why.",
+        description="Plain statements: a side that gave a single verdict, a rate that does not exist, with why, and that "
+        "the intervals count answers on one case as independent, where there are any.",
     )
 
 
@@ -433,6 +435,8 @@ def _rates(
 def _check(entry: BlindAgreement) -> BlindReadCheck:
     """A stored agreement as the door serves it: its counts, and the rates read off them on load."""
     catch, false_fail, said = _rates(entry.table, "the reader", "the judge")
+    if entry.pairs > entry.cases and (catch or false_fail) is not None:
+        said = [*said, SAME_CASE]
     return BlindReadCheck(
         dim=entry.dim,
         scale=entry.scale,

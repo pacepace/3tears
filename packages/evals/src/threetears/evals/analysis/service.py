@@ -27,6 +27,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from threetears.evals.analysis.bundle.assemble import CampaignReadStore, assemble_aspects, assemble_context_bundle
+from threetears.evals.analysis.aspects import aspect_view
 from threetears.evals.analysis.bundle.insights import superseding_insights
 from threetears.evals.analysis.campaign_bundle import (
     CampaignBundle,
@@ -38,7 +39,7 @@ from threetears.evals.analysis.caveats import call_read, disposition_read
 from threetears.evals.schema.reading_states import Maker
 from threetears.evals.analysis.campaigns import campaign_arms_spelled
 from threetears.evals.analysis.generation_tally import GenerationTally
-from threetears.evals.analysis.bundle.schema import BundleInspection
+from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, BundleInspection
 from threetears.evals.analysis.report import CampaignReport, Verdict
 from threetears.evals.analysis.report.keys.names import input_check_name
 from threetears.evals.analysis.report_input import DispositionRead
@@ -849,6 +850,35 @@ def assemble_campaign_bundle(host: EvalHost, campaign_id: str, scope_id: str) ->
     return _assembled_campaign_bundle(campaign, storage=host.storage, profile=host.profile)
 
 
+def _inspected_aspect(
+    campaign: EvalCampaign,
+    aspect: str | None,
+    *,
+    storage: EvalStorage,
+    profile: HostProfile,
+    insights_as_of: str | None = None,
+) -> AnalysisContextBundle:
+    """One aspect's bundle as the campaign bundle holds it, its A/A checks included: an arm set up again is corrected as
+    one family over every aspect it ran on, so on a campaign of several the aspect is assembled with the others
+    (:func:`~threetears.evals.analysis.bundle.assemble.assemble_aspects`), never alone with its checks left out.
+
+    :param campaign: The campaign.
+    :param aspect: The aspect's label; None reads the campaign's only aspect.
+    :param storage: Where its runs, results and insights are read.
+    :param profile: The host's vocabulary.
+    :param insights_as_of: The insight ledger's cutoff, or None for now.
+    :return: The aspect's bundle.
+    :raises RefusedInput: ``aspect`` is None and the campaign has several aspects, or it names none of them.
+    """
+    if len(campaign.aspects) <= 1:
+        return assemble_context_bundle(
+            campaign, aspect=aspect, storage=storage, profile=profile, insights_as_of=insights_as_of
+        )
+    label = aspect_view(campaign, aspect).aspect
+    bundles = assemble_aspects(campaign, storage=storage, profile=profile, insights_as_of=insights_as_of)
+    return next(bundle for bundle in bundles if bundle.aspect == label)
+
+
 def inspect_campaign_bundle(
     host: EvalHost,
     campaign_id: str,
@@ -883,7 +913,7 @@ def inspect_campaign_bundle(
     # unresolved_run_ids and archived_run_ids, which of the two causes emptied
     # it, and that is the diagnosis an operator whose generation just refused
     # came here to read.
-    bundle = assemble_context_bundle(campaign, aspect=aspect, storage=host.storage, profile=host.profile)
+    bundle = _inspected_aspect(campaign, aspect, storage=host.storage, profile=host.profile)
     return BundleInspection.over(bundle)
 
 
@@ -940,9 +970,9 @@ def inspect_analysis_bundle(
     # the cutoff is the instant stamped before assembly, never `generated_at`, which is
     # stamped after the call returns.
     held = _analysed_aspect(analysis, aspect)
-    bundle = assemble_context_bundle(
+    bundle = _inspected_aspect(
         campaign,
-        aspect=held.label,
+        held.label,
         storage=storage,
         profile=host.profile,
         insights_as_of=analysis.generation.bundle_assembled_at,
@@ -1090,6 +1120,7 @@ def _declared(declared: CampaignDeclaration) -> dict[str, Any]:  # Any: the camp
         "declared_at": declared.declared_at,
         "declared_by": declared.declared_by or "",
         "arms": list(declared.arms),
+        "planned_arms": list(declared.planned_arms),
         "aspects": list(declared.aspects),
         "floors": list(declared.floors),
     }

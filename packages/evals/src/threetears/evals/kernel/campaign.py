@@ -30,6 +30,7 @@ from pydantic import ConfigDict, Field, computed_field, field_validator, model_v
 from threetears.evals.kernel.authored import Confidence, Reading
 from threetears.evals.kernel.declaration import (
     ArmDisposition,
+    ArmRole,
     Aspect,
     CampaignArm,
     CampaignCall,
@@ -57,12 +58,14 @@ from threetears.evals.schema.job_lease import (
 )
 from threetears.evals.schema.refusal import RefusalField
 from threetears.evals.schema.models import (
+    DECLARED_NAME_CHARS,
     ArmSchedule,
     CaseSetRef,
     CoreSchemaVersion,
     DurableSchemaVersion,
     SchemaVersion,
     SpendMode,
+    declared_name,
     utc_now_iso,
 )
 from threetears.evals.schema.versioning import CORE_SCHEMA_VERSION, DURABLE_SCHEMA_VERSION, REGENERABLE_SCHEMA_VERSION
@@ -142,6 +145,88 @@ class CampaignWindow(EvalDocumentModel):
     end: str = Field(description="Latest member-run created_at (ISO-8601).")
 
 
+class PlannedArm(EvalDocumentModel, CoreShapeModel):
+    """An arm declared before any run of it exists: where it sits on the campaign's axes, and the runs that joined it.
+
+    A :class:`CampaignArm` is a stack, which only a run has: a model's name does not say which prompts and routing a
+    launch resolved. So an arm declared ahead says what is known then, one level of each axis the campaign's aspects
+    declare, and the first run at those levels fixes its stack; the campaign then holds it among its ``arms`` too, under
+    this label, dated ``named_at``. It is kept here for good, since each later run is read against it
+    (:mod:`threetears.evals.analysis.planned_arms`).
+
+    **A second set-up** (``replicate`` above 1) is the A/A arm of the one at the same levels: the same stack, so it is
+    never one of ``arms``, and the A/A check reads its runs against the first set-up's.
+    """
+
+    label: str = Field(
+        min_length=1,
+        description="What a reader calls this arm: unique among every arm its campaign names, from a run or ahead.",
+    )
+    role: ArmRole = Field(
+        description="`control`: the arm every other is read against, one per campaign at most. `candidate`: an arm read against it, or a second set-up of an arm."
+    )
+    short_name: str | None = Field(
+        default=None,
+        exclude_if=lambda name: name is None,
+        description=(
+            f"What a page prints for this arm in tight places, at most {DECLARED_NAME_CHARS} characters "
+            "(`CampaignArm.short_name`, which it becomes). None = none declared."
+        ),
+    )
+    coordinates: dict[str, SweepableValue] = Field(
+        min_length=1,
+        description=(
+            "Where the arm sits: an axis's id to the one level of it the arm is at, as the campaign's aspects declare "
+            "them. A run belongs to the arm when it carries every one of these levels, joined on their content hash."
+        ),
+    )
+    replicate: int = Field(
+        default=1,
+        ge=1,
+        # Written only for a second set-up, as a run's identity counts it.
+        exclude_if=lambda value: value == 1,
+        description="Which set-up of the arm its runs are (`replicate` on a run's apparatus settings): 1 the first, 2 its A/A arm.",
+    )
+    named_at: str = Field(
+        description=(
+            "When the arm was declared (ISO-8601), which is when a control declared ahead was named, whenever its runs "
+            "joined: one declared before an aspect's first result was named before anything was seen."
+        )
+    )
+    run_ids: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Every run that has joined this arm, in order, one that has since left the campaign included: the first "
+            "fixed the arm's stack, and a run that left with a result keeps it fixed. Empty = no run has joined."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _a_short_name_is_short(self) -> PlannedArm:
+        """Refuse a short name that is blank or longer than :data:`~threetears.evals.schema.models.DECLARED_NAME_CHARS`.
+
+        :return: The validated arm.
+        :raises ValueError: The short name is blank or too long.
+        """
+        if self.short_name is not None:
+            declared_name(self.short_name, what=f"arm {self.label!r}")
+        return self
+
+    @model_validator(mode="after")
+    def _a_second_set_up_is_no_control(self) -> PlannedArm:
+        """Refuse a control that is a second set-up: the arms are read against the control's first.
+
+        :return: The validated arm.
+        :raises ValueError: The arm is the control at a replicate above 1.
+        """
+        if self.role == "control" and self.replicate > 1:
+            raise ValueError(
+                f"arm {self.label!r} is the control at replicate {self.replicate}; the control is its first set-up, and "
+                "a second one, which checks the rig, is a candidate"
+            )
+        return self
+
+
 class EvalCampaign(DurableDocumentModel):
     """What a person set out to learn, and the runs gathered to learn it: one question, its arms, its aspects.
 
@@ -160,7 +245,9 @@ class EvalCampaign(DurableDocumentModel):
     **The arms are variants, not runs** (:class:`~threetears.evals.kernel.declaration.CampaignArm`): each is a
     variant key beside its pre-image, addressed from a run and named by a label, so curating a run out never takes
     an arm with it — the control was once ``control_run_id``, a run on the campaign that archiving it destroyed. At
-    most one arm is the control, and it comes first. An exploratory campaign names no control, and may mark one
+    most one arm is the control, and it comes first. An arm may be declared before any run of it
+    (:class:`~threetears.evals.kernel.campaign.PlannedArm`, in ``planned_arms``): the first run at its levels fixes
+    its stack and puts it among the arms. An exploratory campaign names no control, and may mark one
     candidate as its reference instead, first too: the arm its pages read the others beside, against which nothing
     is tested. A campaign that names no candidate arm reads
     each other variant among its runs as one (:func:`~threetears.evals.analysis.campaigns.campaign_arms`).
@@ -214,6 +301,16 @@ class EvalCampaign(DurableDocumentModel):
             "The arms a person named, each a variant addressed from a run: the control (a declared campaign's) or the "
             "reference (an exploratory one's), when one is named, first, then the candidates. Empty = none named; "
             "every variant among the runs is then read as a candidate."
+        ),
+    )
+    # Written only when an arm was declared ahead, so a campaign declaring none is stored as it was before the field.
+    planned_arms: list[PlannedArm] = Field(
+        default_factory=list,
+        exclude_if=lambda arms: not arms,
+        description=(
+            "The arms declared before their runs, each by its levels on the campaign's axes. One a run has joined is "
+            "in `arms` too, under the same label, with the stack that run fixed; until then it is here alone, and "
+            "nothing is read for it. A second set-up (`replicate` above 1) is only ever here. Empty = none."
         ),
     )
     aspects: list[Aspect] = Field(
@@ -419,6 +516,49 @@ class EvalCampaign(DurableDocumentModel):
             )
         return self
 
+    @model_validator(mode="after")
+    def _planned_arms_are_named_apart(self) -> Self:
+        """An arm declared ahead is on a declared campaign, and shares its names with no other arm but the one a run
+        made of it; with it the campaign still has one control at most.
+
+        :return: The validated campaign.
+        :rtype: EvalCampaign
+        :raises ValueError: An exploratory campaign declares one; two controls; a label or short name on two arms.
+        """
+        if not self.planned_arms:
+            return self
+        if self.exploratory:
+            raise ValueError("an exploratory campaign declares no axis, so it declares no arm by coordinates")
+        # The arms as a reader would list them, one a run has joined counted once.
+        joined = {arm.label for arm in self.planned_arms if arm.replicate == 1 and self._joined(arm)}
+        every: list[CampaignArm | PlannedArm] = [
+            *(arm for arm in self.arms if arm.label not in joined),
+            *self.planned_arms,
+        ]
+        controls = [arm.label for arm in every if arm.role == "control"]
+        if len(controls) > 1:
+            raise ValueError(
+                f"the campaign names {len(controls)} control arms ({', '.join(map(repr, controls))}); a campaign has "
+                "one control at most"
+            )
+        names = [
+            name for arm in every for name in {arm.label, *([arm.short_name] if arm.short_name is not None else [])}
+        ]
+        if alike := sorted({name for name in names if names.count(name) > 1}):
+            raise ValueError(
+                f"arm name(s) {', '.join(map(repr, alike))} would name more than one arm; give each arm a label and a "
+                "short name no other arm has"
+            )
+        return self
+
+    def _joined(self, planned: PlannedArm) -> bool:
+        """Whether a run has joined ``planned`` or a second set-up of it, which is when it enters :attr:`arms`."""
+        levels = {axis: level.content_hash for axis, level in planned.coordinates.items()}
+        return any(
+            arm.run_ids and levels == {axis: level.content_hash for axis, level in arm.coordinates.items()}
+            for arm in self.planned_arms
+        )
+
     @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
         description="Every run the campaign holds, aspect by aspect in order. Derived from the aspects, never stored as a choice."
     )
@@ -444,6 +584,23 @@ class EvalCampaign(DurableDocumentModel):
     def reference(self) -> CampaignArm | None:
         """The reference arm of an exploratory campaign, or None when it names none."""
         return self.arms[0] if self.arms and self.arms[0].reference else None
+
+    @property
+    def named_arms(self) -> list[CampaignArm | PlannedArm]:
+        """Every arm a person named, the control first: :attr:`arms`, then those declared ahead that are not among
+        them, no run having joined or being a second set-up of one."""
+        held = {arm.label for arm in self.arms}
+        every: list[CampaignArm | PlannedArm] = [
+            *self.arms,
+            *(arm for arm in self.planned_arms if arm.label not in held),
+        ]
+        return sorted(every, key=lambda arm: arm.role != "control")
+
+    @property
+    def arms_without_runs(self) -> list[PlannedArm]:
+        """The arms declared ahead that no run the campaign holds is a run of: nothing is read for one."""
+        held = set(self.run_ids)
+        return [arm for arm in self.planned_arms if held.isdisjoint(arm.run_ids)]
 
     def aspect(self, label: str) -> Aspect | None:
         """The aspect labelled ``label``, or None when the campaign has none.
@@ -882,6 +1039,12 @@ class CampaignDeclaration(EvalDocumentModel):
     declared_at: str | None = Field(description="When the question's wording was declared (ISO-8601); None = never.")
     declared_by: str | None = Field(description="Who declared it; None when nobody did.")
     arms: list[CampaignArm] = Field(description="The arms a person named, the control first.")
+    planned_arms: list[PlannedArm] = Field(
+        default_factory=list,
+        # Left out when empty, so a declaration naming none dumps and fingerprints as it did before the field.
+        exclude_if=lambda arms: not arms,
+        description="The arms declared before their runs, and the runs that joined each (`EvalCampaign.planned_arms`).",
+    )
     aspects: list[Aspect] = Field(min_length=1, description="Every aspect, as declared, in the campaign's order.")
     floors: list[Floor] = Field(description="Every floor, on the aspect it names.")
     volume_per_month: float | None = Field(
@@ -903,6 +1066,7 @@ class CampaignDeclaration(EvalDocumentModel):
             declared_at=campaign.declared_at,
             declared_by=campaign.declared_by,
             arms=list(campaign.arms),
+            planned_arms=list(campaign.planned_arms),
             aspects=list(campaign.aspects),
             floors=list(campaign.floors),
             volume_per_month=campaign.volume_per_month,
@@ -1721,6 +1885,7 @@ __all__ = [
     "FindingResolution",
     "GenerationProvenance",
     "LeverCoverage",
+    "PlannedArm",
     "RunIndexEntry",
     "SweepArmArguments",
     "SweepArmRecord",

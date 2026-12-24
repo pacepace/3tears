@@ -22,6 +22,7 @@ __all__ = [
     "FROM_LEVEL_TEMPLATE",
     "LEVEL_COUNT_TEMPLATE",
     "TRIALS_COUNT_TEMPLATE",
+    "GRADED_COUNT_TEMPLATE",
     "CASES_MEAN_TEMPLATE",
     "OPEN_MARKS_NOTE",
     "MARGIN_BAND_TEMPLATE",
@@ -40,6 +41,7 @@ __all__ = [
     "SETTLE_MARGIN_TEMPLATE",
     "SETTLE_EACH",
     "SETTLE_NO_SIZE",
+    "SETTLE_ON_THE_LINE",
     "COMPARE_NARROW_NOTE",
     "COMPARE_NESTED_TEMPLATE",
     "COMPARE_STATED_COUNT",
@@ -356,6 +358,8 @@ FROM_LEVEL_TEMPLATE = "{change} from {level}"
 #: A reference level and what it counts: a pass rate's passes of its trials, a figure's mean of its cases, as the scorecard says it.
 LEVEL_COUNT_TEMPLATE = "{level}, {count}"
 TRIALS_COUNT_TEMPLATE = "{passed} of {trials} trials"
+#: The same count where some of the arm's trials were not graded: over the graded ones, with the rest beside it.
+GRADED_COUNT_TEMPLATE = "{passed} of {trials} graded trials, {ungraded} not graded"
 CASES_MEAN_TEMPLATE = "mean of {cases} cases"
 
 #: A change chart drawn as dots where some row carries no interval: its open mark says so.
@@ -446,6 +450,12 @@ COMPARE_UNSTATED_COUNT = (
 
 #: What a settle table's size reads on a row whose estimate sits exactly on its line: no size settles it there.
 SETTLE_NO_SIZE = "none settles it at today's estimate"
+#: What a settle chart or table says of such a row: why no size does, and what a run could be sized for. The tool call
+#: that sizes one is the analyst's to read (``settle_cases``' ``what_would``), never a page's reader's.
+SETTLE_ON_THE_LINE = (
+    "Where today's estimate sits exactly on its line, no size settles it: a rerun of any size centred there reads "
+    "either side alike. A rerun can be sized only for a result some way off the line."
+)
 
 #: How a compare chart's intervals were read, in the analysis's own words.
 BASIS_NOTE = "The interval is {basis}."
