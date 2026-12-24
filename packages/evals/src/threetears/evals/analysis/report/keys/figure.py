@@ -54,13 +54,15 @@ _FILTER_MEANS: dict[str, str] = {
     "signed": "a change with its sign, `+` on a rise: a criterion's gap or the weakest margin, which reads without "
     "one as a distance the prose's own words place (`inside the margin`), in any unit",
     "usd": "dollars: cents under $100, whole dollars from it, and the family moved per 1,000 more of what it counts "
-    "where any of its amounts is under a cent",
+    "where any of its amounts is under a cent, all are under ten cents, or, all under a dollar, a change between "
+    "them is under a cent",
     "int": "the nearest whole number, its thousands separated; a multiple keeps its unit (`21 times`), every other "
     "unit is left for the prose to write",
     "pct10": "a rate rounded to the nearest 10%",
     "interval": "an interval's two ends, joined by 'to'",
     "usd_per_1k": "dollars per 1,000 of what the cost counts, with the words (`per 1,000 conversations` where the "
-    "measure's label counts conversations); per 1,000,000 where the family's least cost is under a cent per 1,000",
+    "measure's label counts conversations); per 1,000,000 where, per 1,000, any of the family's costs is "
+    "under a cent, all are under ten cents, or, all under a dollar, a change between them is under a cent",
     "usd_whole": "the same as `usd`, which writes whole dollars from $100",
     "words": "a count spelled as a word up to twenty, in grouped digits above",
     "said": "on a luck figure alone, the figure as it completes `luck alone would do this`",
@@ -151,8 +153,11 @@ class Figure:
     A money figure also carries the set it is scaled with (#993): ``amounts``, its statistic's amount for every arm of
     its family, on its scale, or, for a change, the amounts it compares, from which
     :func:`~threetears.evals.analysis.report.cost_unit.money_ruler` chooses one scale for the whole family.
-    :func:`resolve` fills it; a figure made without it is scaled as a set of its own value. It takes no part in a
-    figure's equality: it says how the figure reads, not what it is. Nor does ``priced_in_part``: beside a cost of an
+    :func:`resolve` fills it, with ``beside``, the changes and range ends the page prints on that scale; a figure made
+    without it is scaled as a set of its own value. ``total`` marks money that counts nothing (a month's, a run's, a
+    rerun's), which is never scaled and names no count. ``stated_per`` is the count the prose around a key types for the
+    amount itself (``{...} per 1k calls``), which it is then written on, whatever its family's scale; 0 where the prose
+    types none. None of the four takes part in a figure's equality: it says how the figure reads, not what it is. Nor does ``priced_in_part``: beside a cost of an
     arm whose cost counts only part of its calls, the words its pricing gives (``850 of 897 calls priced``), which
     :func:`format_figure` prints after the amount, so no key states a smaller total bare. Nor does ``read_on``: beside a
     figure read on one aspect alone where several hold one, that aspect in words (``on refunds alone``), printed after
@@ -202,6 +207,9 @@ class Figure:
     per: str = ""
     level: bool = False
     amounts: tuple[float, ...] = field(default=(), compare=False, repr=False)
+    beside: tuple[float, ...] = field(default=(), compare=False, repr=False)
+    total: bool = field(default=False, compare=False, repr=False)
+    stated_per: int = field(default=0, compare=False, repr=False)
     priced_in_part: str = field(default="", compare=False, repr=False)
     read_on: str = field(default="", compare=False, repr=False)
     statistic: str | None = field(default=None, compare=False, repr=False)

@@ -56,7 +56,7 @@ An arm is the kit's chip (its tag and name); every number is spelled by the pack
 a row an analysis computed (compare, settle, levers) prints each figure as its key reads it, so the table and prose
 citing the key read alike.
 Money reads by its one rule (:func:`~threetears.evals.kernel.numbers.spell_dollars`), per 1,000 more of what it counts
-where an amount of the column is under a cent. A query's arms keep the rows of those
+where cents say too little of the column. A query's arms keep the rows of those
 arms, on sources whose rows are of no one arm too.
 """
 
@@ -95,7 +95,7 @@ from threetears.evals.analysis.report.keys.luck import (
     reading_luck,
     reading_said,
 )
-from threetears.evals.analysis.report.keys.reads import cost_basis, held_means
+from threetears.evals.analysis.report.keys.reads import cost_basis, money_set
 from threetears.evals.analysis.report.keys.resolve import figure_unit
 from threetears.evals.analysis.report.parts.look import Quantity, in_change_form, quantity, quantity_of
 from threetears.evals.analysis.report.parts.cost_sources import cost_parts, cost_source_notes
@@ -264,9 +264,12 @@ def _figure_cell(
 
 
 def _column_quantity(context: ChartContext, key: str, stats: Iterable[Stat | None]) -> Quantity:
-    """How one measure's column is drawn: from every figure its cells read, so its money reads on one scale."""
+    """How one measure's column is drawn: from every figure its cells read, with everything else the page prints of the
+    measure, so its money reads on one scale here and there."""
     reads = [stat_value(context.report_input, key, stat) for stat in stats if stat is not None]
-    return quantity_of(figure_unit(context.report_input, key), [read[0] for read in reads if read is not None])
+    held = money_set(context.report_input, key)
+    figures = [*(read[0] for read in reads if read is not None), *held.amounts]
+    return quantity_of(figure_unit(context.report_input, key), figures, beside=held.beside)
 
 
 def _readings(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
@@ -357,9 +360,10 @@ def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
 
 
 def _changes_drawn(report_input: ReportInput, key: str, unit: str) -> Quantity:
-    """How a measure's contrasts are drawn: on the ruler of the amounts they compare (every mean the input holds of
-    the measure, by the one owner of money's scale); any other unit's change quantity as it is."""
-    amounts = quantity_of(unit, held_means(report_input, key))
+    """How a measure's contrasts are drawn: on the ruler of the costs they are between (everything the page prints
+    of the measure, by the one owner of money's scale); any other unit's change quantity as it is."""
+    held = money_set(report_input, key)
+    amounts = quantity_of(unit, held.amounts, beside=held.beside)
     return in_change_form(amounts) if amounts.unit == MONEY else quantity(unit, change=True)
 
 
@@ -553,8 +557,11 @@ def _bar_reads(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
                 float(number)
                 for read in reads
                 if read.measure == measure
-                for number in (read.value, read.bar, *(read.interval or ()))
+                for number in (read.value, read.bar)
                 if number is not None
+            ],
+            beside=[
+                float(end) for read in reads if read.measure == measure and read.interval is not None for end in read.interval
             ],
         )
         for measure in dict.fromkeys(read.measure for read in reads)
@@ -702,18 +709,19 @@ def _levers(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
 def _prices_ruler(context: ChartContext) -> tuple[MoneyRuler | None, int]:
     """How a prices table's prices are drawn, by the page's forms over every price and open end it holds (the one owner
     of money's scale): a month's price (a total) never scaled, a price per point per 1,000 moved per 1,000,000 where
-    one is under a cent. The ruler, None for a table that holds no price, and the count a price's own unit is per (0
+    cents say too little of one. The ruler, None for a table that holds no price, and the count a price's own unit is per (0
     for a month's, 1,000 for a price per point), which its head's words replace."""
     steps = [(row.item, row.interval) for row in context.rows() if isinstance(row.item, PriceStep)]
     own = 0 if any(step.monthly for step, _ in steps) else _PRICE_PER
     amounts = [
         value
         for step, interval in steps
-        for value in (step.value, *(interval or ()), *((step.open_from,) if step.open_from is not None else ()))
+        for value in (step.value, *((step.open_from,) if step.open_from is not None else ()))
     ]
     if not amounts:
         return None, own
-    return context.forms.money_ruler_of([value for value in amounts if math.isfinite(value)], per=own, start=own), own
+    ends = [end for _, interval in steps for end in interval or ()]
+    return context.forms.money_ruler_of(amounts, per=own, start=own, beside=ends), own
 
 
 def _prices(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:

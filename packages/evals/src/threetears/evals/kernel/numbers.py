@@ -202,7 +202,7 @@ def spell_limit_dollars(amount: float) -> str:
     :return: ``$1.50``, ``$131``, ``$0.0041``, ``$0``.
     """
     magnitude = abs(amount)
-    if amount == 0 or not math.isfinite(amount) or round(magnitude, 2) >= _TEN_CENTS:
+    if amount == 0 or not math.isfinite(amount) or round(magnitude, 2) >= TEN_CENTS:
         return spell_dollars(amount)
     exponent = int(f"{magnitude:.1e}".split("e")[1])
     whole, _, decimals = f"{magnitude:.{max(2, 1 - exponent)}f}".partition(".")
@@ -241,15 +241,16 @@ def spell_share(value: float | None) -> str:
     return f"{value:.0%}"
 
 
-#: The least amount, in magnitude, that cents state: a set of money per something whose least non-zero member is under
-#: it is drawn per a thousand times more of what it counts (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`).
+#: The least amount cents state.
 CENT = 0.01
 
 #: The amount from which money reads in whole dollars; under it, in cents (owner ruling, 2026-12-24).
 WHOLE_DOLLARS_FROM = 100.0
 
-#: Under it a cap or a call's price keeps two significant figures (:func:`spell_limit_dollars`).
-_TEN_CENTS = 0.1
+#: Under it a cent is too much of an amount to round to: money per something is drawn per a thousand times more of what
+#: it counts (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`), and a cap or a call's price keeps two
+#: significant figures (:func:`spell_limit_dollars`).
+TEN_CENTS = 0.1
 
 
 #: The multiple from which a multiple is written whole: ``21 times``, never ``21.05 times``.

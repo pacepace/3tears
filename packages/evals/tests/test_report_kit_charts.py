@@ -394,6 +394,30 @@ def test_the_kit_draws_each_kit_money_case_as_the_package_spells_it(tmp_path: Pa
     assert drawn == [case["expected"] for case in cases]
 
 
+@pytest.mark.browser
+def test_the_kit_never_prints_one_tick_label_at_two_places(tmp_path: Path) -> None:
+    """Over a cent or so every step a tick can take prints an amount twice: the kit leaves the later one out, on a
+    computed axis and on one whose ticks the chart gives."""
+    reason = chromium_unavailable()
+    if reason is not None:
+        pytest.skip(f"headless Chromium cannot launch: {reason}")
+    passed = [{"state": "passed", "label": "passed", "count": 4}]
+    block = {"kind": "chart", "section": "memo", "chart": "outcome_bar", "title": "Outcomes"}
+    page = tmp_path / "ticks.html"
+    page.write_text(
+        report_page([{**block, "bars": [{"arm": "a", "tag": "P", "short_name": "a", "segments": passed}]}]),
+        encoding="utf-8",
+    )
+    drawn, errors = rendered(
+        page,
+        "() => { const f = namedFmt('usd'), said = t => t.map(f);"
+        " return [said(kFmtTicks(0, 0.012, 5, f)), said(kFmtTicks(0, 0.004, 5, f)),"
+        " said(kThinTicks([0, 0.006, 0.012, 0.02], v => v * 40000, f))]; }",
+    )
+    assert errors == []
+    assert drawn == [["$0", "$0.01"], ["$0", "under $0.01"], ["$0", "$0.01", "$0.02"]]
+
+
 #: The tick labels of the page's scatter's x axis: those under the plot, which carry the currency sign.
 _COST_TICKS = """() => [...document.querySelectorAll('div.chart[data-kind="scatter_frontier"] text.tick')]
   .map(t => t.textContent).filter(t => t.startsWith('$'))"""

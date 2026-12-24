@@ -76,7 +76,7 @@ from threetears.evals.analysis.report.campaign.provenance import (
 )
 from threetears.evals.analysis.report.campaign.scorecard import campaign_verdict
 from threetears.evals.analysis.report.campaign.warnings import campaign_warnings
-from threetears.evals.analysis.report.figures import report_rulers
+from threetears.evals.analysis.report.figures import bundle_rulers
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.model import (
     FOLDED_SECTIONS,
@@ -388,7 +388,7 @@ def _page(
     on the way, for the scoreboard's one line about what was not charted.
     """
     surface = bundle_decision_surface(bundle)
-    rulers = report_rulers(surface, bundle.measure_catalog)
+    rulers = bundle_rulers(bundle)
     # Every figure the page states is decided once, for the whole page, by the bundle: by the forms its caller built
     # over it, which a campaign's page also reads the page's verdict sentences in.
     if forms.bundle is not bundle:

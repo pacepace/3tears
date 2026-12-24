@@ -43,7 +43,6 @@ from types import MappingProxyType
 
 from threetears.evals.analysis.arms import short_digest
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, AnalysisContextBundle, FamilyComparison
-from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.campaign_readings import (
     AggregateFigure,
     AspectReading,
@@ -66,7 +65,7 @@ from threetears.evals.analysis.report.campaign.measure_kinds import (
     rate_measures,
     shown_measures,
 )
-from threetears.evals.analysis.report.figures import MeasureRuler, Rulers, report_rulers
+from threetears.evals.analysis.report.figures import MeasureRuler, Rulers, bundle_rulers
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.number_forms.fixed import Printed
 from threetears.evals.kernel.surface import DecisionSurface
@@ -2724,7 +2723,7 @@ def bar_blocks(
         # reads at there (rules 1 and 2): a rate in percent, money in its form, never a raw share.
         if status.aspect not in rulers:
             bundle = reports[status.aspect].bundle
-            rulers[status.aspect] = report_rulers(bundle_decision_surface(bundle), bundle.measure_catalog)
+            rulers[status.aspect] = bundle_rulers(bundle)
         return rulers[status.aspect].of(status.measure, kind(status))
 
     rows = [

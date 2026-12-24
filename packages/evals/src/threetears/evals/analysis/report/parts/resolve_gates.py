@@ -343,7 +343,7 @@ def _task_matrix(context: ChartContext) -> Drawn:
             "and a matrix prints one cost unit"
         )
     cost_unit = per_count(next(iter(nouns)), priced.counted) if costs_drawn else None
-    # Costs under a cent per 1,000 are drawn per 1,000,000 (look's money), every cell alike, and each cell's cost
+    # Costs cents say too little of per 1,000 are drawn per 1,000,000 (look's money), every cell alike, and each cell's cost
     # carries the text its table prints, so the matrix draws the money the page decided.
     rows = [
         row.model_copy(

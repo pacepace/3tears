@@ -32,7 +32,7 @@ from packages.evals.tests.report_shapes_support import SHAPES
 from threetears.evals.analysis.campaign_bundle import build_campaign_bundle
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.keys.luck import contrast_said
+from threetears.evals.analysis.report.keys.luck import contrast_said, printed_change
 from threetears.evals.analysis.report.figure_keys import (
     figure_key_grammar,
     format_figure,
@@ -114,7 +114,7 @@ class TestAContrastOnOneAspect:
         for contrast in kairo.contrasts:
             prefix = f"aspects.{contrast.aspect}.contrast.{contrast.arm}.{contrast.measure}"
             if contrast.delta is not None:
-                assert _value(f"{prefix}.delta", kairo) == contrast.delta
+                assert _value(f"{prefix}.delta", kairo) == printed_change(kairo, contrast)
             if contrast.interval is not None:
                 assert _value(f"{prefix}.interval", kairo) == tuple(contrast.interval)
             assert _value(f"{prefix}.verdict", kairo) == contrast_said(kairo, contrast)

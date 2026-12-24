@@ -532,11 +532,7 @@ def _arms_by_aspect_and_measure(
     measures = [key for key, table in report_input.measures.items() if held(table, key)]
     costs = {aspect.id: aspect_costs_per_thousand(report_input, aspect.id) for aspect in aspects}
     # Over every cost this column prints, a partly priced arm's included (:func:`_cost`'s reason).
-    ruler = money_ruler(
-        [cost for held_costs in costs.values() for cost in held_costs.values()],
-        per=1000,
-        start=1000,
-    )
+    ruler = cost_ruler(report_input)
     costed = not any(forms.measure(key).reads_as == "money" for key in measures) and any(
         arm in costs[aspect.id] for aspect, arm in places
     )

@@ -171,6 +171,7 @@ from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR, lost_trials_coul
 from threetears.evals.kernel.declaration import ArmDisposition, CampaignCall
 from threetears.evals.kernel.host.profile import CANDIDATE_MODEL_LEVER
 from threetears.evals.kernel.metrics import FRONTIER_RANKING_MEASURE
+from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.schema.reading_states import CaveatClass, CaveatReach, Coordinate, ReadingState, Reason
 
 #: Nothing is declared yet: the list's readers are the report input's builder and the page's thin reads of it.
@@ -1294,7 +1295,7 @@ def _bar_rate(report_input: ReportInput, bar: BarRead) -> tuple[int, int, float]
         return None
     percent = not (0.0 <= float(stat.mean) <= 1.0 and 0.0 <= float(bar.bar) <= 1.0)
     scale = 100.0 if percent else 1.0
-    held = round(float(stat.mean) / scale * stat.n)
+    held = int(round_half_even(float(stat.mean) / scale * stat.n, 0))
     return (held, stat.n, float(bar.bar) / scale) if 0 <= held <= stat.n else None
 
 

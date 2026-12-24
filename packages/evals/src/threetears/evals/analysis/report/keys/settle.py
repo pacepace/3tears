@@ -10,10 +10,11 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
+from threetears.evals.analysis.report.cost_unit import MoneySet
 from threetears.evals.analysis.report.keys.counts import _cell_spellings
 from threetears.evals.analysis.report.keys.figure import Figure
-from threetears.evals.analysis.report.keys.prices import _means_of
 from threetears.evals.analysis.report.keys.reads import (
+    money_set,
     _MARGIN_LEDGER,
     _a_floor_s_change,
     _a_floor_s_rate,
@@ -218,7 +219,7 @@ def _case_cost(report_input: ReportInput, aspect_id: str, arms: Sequence[str], p
 def _rerun_cost(report_input: ReportInput, aspect_id: str, arms: Sequence[str], cases: float, path: str) -> Figure:
     """What a rerun of ``cases`` cases on each of ``arms`` costs, in dollars: a total, as a run's test cost is."""
     cost = cases * _case_cost(report_input, aspect_id, arms, path)
-    return _number(path, cost, "what the rerun costs", "usd")
+    return replace(_number(path, cost, "what the rerun costs", "usd"), total=True)
 
 
 def _cases_today(report_input: ReportInput, aspect_id: str, arms: Sequence[str], path: str) -> Figure:
@@ -847,7 +848,7 @@ def _family_of(
     derived_statistics: tuple[str, ...] = (),
     example: str = "",
     derived_note: str = "",
-    compares: Callable[[ReportInput, tuple[str, ...]], Iterable[float] | None] | None = None,
+    scaled_with: Callable[[ReportInput, tuple[str, ...]], MoneySet | None] | None = None,
     ledger_as: _LedgerAs = _a_percentile_is_a_level,
     rate: _RateOf | None = None,
 ) -> _Family:
@@ -859,7 +860,7 @@ def _family_of(
         derived_statistics=derived_statistics,
         example=example,
         derived_note=derived_note,
-        compares=compares,
+        scaled_with=scaled_with,
         ledger_as=ledger_as,
         rate=rate,
     )
@@ -910,7 +911,7 @@ _SEPARATION_FAMILIES: tuple[_Family, ...] = (
         resolve=_compare_figure,
         derived=True,
         derived_note=_SEPARATION_NOTE,
-        compares=lambda ri, values: _means_of(ri, values[2]),
+        scaled_with=lambda ri, values: money_set(ri, values[2]),
         example="compare.fast.v2.base.tone.kept.overall.interval|pts",
     ),
     _family_of(

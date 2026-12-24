@@ -348,7 +348,7 @@ def _grammar_filters(example: ReportInput, names: Mapping[str, str], forms: Page
         f"1,000 replies: write `{{{per_reply}|usd_per_1k}}`, which reads "
         f'"{format_figure(resolve(per_reply, example), ("usd_per_1k",), forms=forms)}" at any amount; a bare '
         f"`{{{per_reply}}}` "
-        "reads so only under a cent, never as a fraction of a cent, and in plain dollars from a cent up."
+        "reads so only where cents would say too little of it, and in plain dollars otherwise."
     )
     lines.append(
         "Without a filter a rate reads as a percent, a change in points, money in dollars. A digit outside a key is "

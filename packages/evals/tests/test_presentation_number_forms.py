@@ -187,7 +187,7 @@ def _right(case: dict[str, int], answer: str) -> bool:
 
 def test_two_arms_that_never_varied_draw_no_interval_on_their_change() -> None:
     """Every trial on both arms cost the same, so each arm's own interval is a point and the change is exactly zero; the
-    page printed an interval on it as if it were noise. The row reads ``no variation (all $0.02)``, draws no glyph, and
+    page printed an interval on it as if it were noise. The row reads ``no variation (all $20.00)``, draws no glyph, and
     prints each arm's figure alone."""
     cases = [{"n": index} for index in range(12)]
     result = asyncio.run(
@@ -197,7 +197,7 @@ def test_two_arms_that_never_varied_draw_no_interval_on_their_change() -> None:
     )
     table = _comparisons(campaign_report(result.host, result.campaign_id, result.scope_id))
     (cost,) = [row for row in table.rows if row["reading"].text.startswith("Production cost")]
-    assert cost["interval"].text == "no variation (all $0.02)", cost["interval"].text
+    assert cost["interval"].text == "no variation (all $20.00)", cost["interval"].text
     assert cost["change"].low is None, "no glyph on a change no interval reads"
     assert "[" not in cost["control"].text and "[" not in cost["arm"].text
 
@@ -237,7 +237,7 @@ def test_a_change_of_float_residue_leaves_its_measure_s_other_changes_at_their_p
     rest at their measure's precision."""
     held = ReportInput.model_validate(snapshot_of("prototype5/kairo").report_input)
     residue = [
-        contrast.model_copy(update={"delta": 5.5e-17})
+        contrast.model_copy(update={"delta": 5.5e-17, **_LEVEL})
         if (contrast.arm, contrast.measure) == ("qwen3.8-flash", _NOTICES)
         else contrast
         for contrast in held.contrasts
@@ -426,6 +426,10 @@ def test_a_chart_s_values_table_reads_its_values_at_the_digits_its_format_names(
 #: Kairo round 2's failed-reply notices: a count per trial its host declares neither non-negative nor ranged.
 _NOTICES = "failed_reply_notices"
 
+#: The control's level over the few cases both arms ran, which a page prints beside a change in place of the arms' own
+#: figures, so the change it prints is the comparison's own.
+_LEVEL: dict[str, float | int] = {"baseline": 0.01, "baseline_n_cases": 1}
+
 
 def _kairo_contrasts(
     declared: dict[str, object] | None = None,
@@ -537,7 +541,7 @@ def test_a_key_and_the_full_results_read_a_measure_s_change_by_one_owner_of_its_
     ``-0.5000 notices`` in the key citing it. One owner places the set, for both, at the measure's four decimals."""
     held = ReportInput.model_validate(snapshot_of("prototype5/kairo").report_input)
     unkinded = [
-        contrast.model_copy(update={"kind": None, "delta": -0.5})
+        contrast.model_copy(update={"kind": None, "delta": -0.5, **_LEVEL})
         if (contrast.arm, contrast.measure) == ("qwen3.8-flash", _NOTICES)
         else contrast
         for contrast in held.contrasts
@@ -634,7 +638,7 @@ def test_a_program_s_row_says_no_variation_where_the_page_does() -> None:
     page = campaign_report(result.host, result.campaign_id, result.scope_id)
     (aspect,) = page.aspects
     (cost,) = [row for row in contrast_rows(aspect.report.bundle) if str(row["reading"]).startswith("Production cost")]
-    assert cost["interval"] == "no variation (all $0.02)", cost
+    assert cost["interval"] == "no variation (all $20.00)", cost
 
 
 def test_only_the_statistics_a_table_prints_take_its_precision() -> None:

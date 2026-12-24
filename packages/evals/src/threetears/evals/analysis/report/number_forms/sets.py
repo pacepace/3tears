@@ -260,11 +260,14 @@ def _key_role(figure: Figure) -> Role:
 
 def _key_ruler(figure: Figure, *, per: int, start: int = 0) -> MoneyRuler:
     """How a money key's family is stated (#993), by the one owner of money's scale (:func:`money_ruler`): over the
-    family's whole set, never the figure alone; a change on the ruler of the amounts it compares."""
+    family's whole set, never the figure alone; a change on the ruler of the costs it is between. Where the prose around
+    the key types a count of its own, that count (:attr:`Figure.stated_per`)."""
+    if per and figure.stated_per:
+        return MoneyRuler(scale=figure.stated_per / per, counted=figure.stated_per)
     own = (
         figure.value if isinstance(figure.value, tuple) else (figure.value,) if isinstance(figure.value, float) else ()
     )
-    return money_ruler(figure.amounts or own, per=per, start=start)
+    return money_ruler(figure.amounts or own, per=per, start=start, beside=figure.beside)
 
 
 def _a_rate_cell(cell: TableCell, bare: bool) -> bool:

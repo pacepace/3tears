@@ -1157,7 +1157,7 @@ class ChartBlock(_Block):
         """How a cost/quality chart draws its costs: the speller of one cost as stored, the scale it is drawn at, and
         the words of the count it is drawn per. Money is on the one owner's ruler over every point's cost and its
         interval's ends (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`, #993): per 1,000 replies, or
-        per 1,000,000 where a cost is under a cent per 1,000; any other unit per 1,000 replies by the number rule."""
+        per 1,000,000 where cents say too little of a cost per 1,000; any other unit per 1,000 replies by the number rule."""
         if not is_money(self.unit):
             return (
                 lambda amount: with_unit(amount * _REPLIES_PER_COST_UNIT, self.unit),
@@ -1165,9 +1165,10 @@ class ChartBlock(_Block):
                 per_count(REPLIES),
             )
         ruler = money_ruler(
-            (amount for point in self.points for amount in (point.cost, point.cost_low, point.cost_high)),
+            (point.cost for point in self.points),
             per=1,
             start=_REPLIES_PER_COST_UNIT,
+            beside=(end for point in self.points for end in (point.cost_low, point.cost_high)),
         )
         return ruler.spell, ruler.scale, ruler.words(REPLIES)
 
@@ -1181,7 +1182,7 @@ class ChartBlock(_Block):
         since a reply's own cost is a fraction of a cent an axis cannot print.
         No frontier is drawn, since none is tested. Money's ruler is the one owner's over every point's cost and
         interval (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`, #993): per 1,000 replies, or per
-        1,000,000 where a cost is under a cent per 1,000."""
+        1,000,000 where cents say too little of a cost per 1,000."""
         cost, scale, per = self._cost_drawn()
         x_domain = _data_domain(
             [end * scale for point in self.points for end in (point.cost_low, point.cost_high, point.cost)], floor=0.0
@@ -1325,8 +1326,8 @@ class ChartBlock(_Block):
         return headers, body
 
 
-#: The replies a cost/quality chart states each cost over: a reply's cost per 1,000 replies, as the scoreboard's
-#: cost ruler states a cost under a cent.
+#: The replies a cost/quality chart states each cost over at the least: a reply's cost per 1,000 replies, as the
+#: scoreboard's cost ruler states it.
 _REPLIES_PER_COST_UNIT = 1000
 
 #: How far past the data's ends a scatter's axis runs, as a share of the data's span, so no mark sits on its edge.
