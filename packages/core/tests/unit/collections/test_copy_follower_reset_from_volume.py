@@ -1880,6 +1880,12 @@ async def test_a_second_reset_heard_while_the_full_stages_raises_the_bar_and_nev
     assert world.l3.statements[_RESET] == 0
 
 
+#: seconds a pass is given while a reload is held staging or preparing: a hang cap, shorter than the 30 s the hold lets
+#: go by itself after, so a pass that waits for the reload fails. How fast the pass is, is the loop_timing test's claim:
+#: one took 2.72 s beside a 44 s test (brooks-5950x, 2026-12-18), too near the 5 s this was
+_HELD_OUT = 20.0
+
+
 class _SlowFull:
     """the backend's staging of ``results``' rows held on a worker thread until released: a big table's full staging.
     The loop is free meanwhile (the hold is on the staging thread), so a pass may run while it stages."""
@@ -1961,7 +1967,7 @@ async def _another_tables_change_while_a_reset_table_stages_its_full(
         # TX: a state the reset table held no row of, so not held for its reload (the owner's ruling of 2026-12-14)
         world.write(_OTHER, [("TX", 0, 4242), ("TX", 7, 77)])
         began = time.monotonic()
-        applied = await asyncio.wait_for(world.follower.catch_up(), timeout=5.0)
+        applied = await asyncio.wait_for(world.follower.catch_up(), timeout=_HELD_OUT)
         took = time.monotonic() - began
         assert applied, "the other table's pass did not apply while the reset table's full staged"
         assert not slow.left.is_set(), "the other table's pass waited for the reset table's full to stage"
@@ -2022,7 +2028,7 @@ async def test_a_change_to_the_reset_table_heard_while_its_full_stages_is_applie
         world.write(_RESET, [("VA", 1, 9191), ("IL", 3, 33)])
         world.write(_OTHER, [("VA", 2, 5151)])
         world.write(_RESET, [("VA", 1, 9292)])
-        assert await asyncio.wait_for(world.follower.catch_up(), timeout=5.0)
+        assert await asyncio.wait_for(world.follower.catch_up(), timeout=_HELD_OUT)
         stamp = world.follower.status().stamp
         assert isinstance(stamp, PartialStamp) and "state:VA" in stamp.held
         assert [row for row in world.copy(_OTHER) if row[0] != "VA"] == [
@@ -2077,7 +2083,7 @@ async def test_a_backend_that_prepares_a_reload_does_it_outside_the_pass_lock_on
         assert all(stage is not None and is_reload_stage(stage) and _RESET in stage for stage in prepared[0])
         # TX: a state the reset table held no row of, so not held for its reload (the owner's ruling of 2026-12-14)
         world.write(_OTHER, [("TX", 3, 3131)])
-        assert await asyncio.wait_for(world.follower.catch_up(), timeout=5.0)
+        assert await asyncio.wait_for(world.follower.catch_up(), timeout=_HELD_OUT)
         assert world.same(_OTHER)
         assert world.copy(_RESET) == old
     finally:
