@@ -105,9 +105,9 @@ def test_an_unusable_bar_or_margin_is_refused(bar: float, margin: float) -> None
 
 
 def test_a_small_seeded_null_reads_as_the_certificate_counted_it() -> None:
-    """A smoke of the certificate's claims, 60 not-better comparisons a family read after every case: the counts the
-    real path gave on these seeds, so a change to the rule, the bars or the families' draws turns this red before a
-    re-certification is due. (Sixty is too few to hold the promise's bound; the certificate holds it at 4,000.)"""
+    """A smoke of the certification's claims, 60 not-better comparisons a family read after every case: the counts the
+    real path gave on these seeds, so a change to the rule, the bars or the families' draws turns this red on
+    the build that makes it. (Sixty is too few to hold the promise's bound; the certification counts 4,000.)"""
     counted = {family: advice_nulls.count(family, range(60)) for family in advice_nulls.FAMILIES}
     assert {family: (totals["ever3"], totals["ever10"]) for family, totals in counted.items()} == _SMOKE
 

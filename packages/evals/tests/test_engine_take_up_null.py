@@ -9,8 +9,8 @@ again. A cancel the launch's lease finds on the record, or delivers before its o
 The t test the engine read pass/fail pairs by before erred above α on coin pairs, computed exactly and pinned here to
 the digits; the bounded test it reads them by now holds α (``test_engine_fixed_count_bounded.py``). The unit suite
 keeps a smoke check of every simulation: a few comparisons each, every drained one read exactly as uninterrupted on its
-first draws. The full simulations, and what each shows against α, are the statistics certificate's claims
-(``stats_certificate.py``; ``docs/testing.md`` says how to re-certify).
+first draws. The full simulations, and what each shows against α, are the statistics certification's claims
+(``stats_certificate.py``; ``docs/testing.md`` says when to run them).
 """
 
 from __future__ import annotations
@@ -170,7 +170,7 @@ async def test_the_t_test_the_engine_read_by_erred_above_alpha_where_the_bounded
     """The paired t test the engine read 0 to 1 by before separated coin pairs at 5.28% at a fixed count of 40 and 4.49%
     over three looks at α/3, computed exactly: discrete on such pairs, an at-most-α claim on it failed before any cut.
     The bounded test it reads them by now, enumerated over every sequence of twelve coin pairs, separates at 1.92% at α
-    and 0.15% at α/3; from 10 to 100 pairs the certificate counts it (``engine.null.*``)."""
+    and 0.15% at α/3; from 10 to 100 pairs the certification counts it (``engine.null.*``)."""
     assert t_test_rate("fixed") == pytest.approx(0.05276, abs=5e-5) and t_test_rate("fixed") > SIGNIFICANCE_ALPHA
     assert t_test_rate("looks") == pytest.approx(0.04485, abs=5e-5)
     assert float(exact_small_rate(plug_in_separating(12, SIGNIFICANCE_ALPHA), 12)) == pytest.approx(0.0192, abs=5e-5)

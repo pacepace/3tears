@@ -509,7 +509,7 @@ fixed before anything runs: where every arm reads it alike, the advice still rea
   switch, decided worse reads keep, whatever the lead or the evidence has done since, so the advice never points
   against the proof or the gate. With one arm this cannot make the advice say switch more often (a decision of better
   needs the evidence for v2 at 11 or more, past either bar); with several, an arm Holm decides at a later step can be
-  switched on less evidence than the bar times the arms, and the certificate's `advice.decided-arms.*` claims hold the
+  switched on less evidence than the bar times the arms, and the certified `advice.decided-arms.*` claims hold the
   promise with that counted, among them with one arm truly better, whose decision lowers the level Holm holds the rest
   to.
 - **Keep** otherwise. A tie keeps the control: it costs nothing, and it is right whenever the candidate is not better.
@@ -519,7 +519,7 @@ fixed before anything runs: where every arm reads it alike, the advice still rea
 - **The promise.** However often anyone looks, if the candidate is not really better (on a question with a margin: if
   it is worse than the control by more than the margin), the advice says switch at most one time in three, or one time
   in ten for a switch declared hard to undo. With several arms it holds for all of them together. It holds for every
-  distribution on the reading's range, read after every case or once (the certificate's `advice.no-better.*`,
+  distribution on the reading's range, read after every case or once (the certified `advice.no-better.*`,
   `advice.margin.*` and `advice.arms.*` claims). Nothing bounds how
   often it keeps a candidate that is better: on eight cases a moderate gain is often kept, and adding cases is what
   changes that.

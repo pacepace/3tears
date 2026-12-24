@@ -1665,7 +1665,7 @@ def _advice_of(
     against the proof or the gate. For one arm a decision of better already holds its evidence past either bar (the
     tilted capital at 1/α, carried by the upward side, puts that side's evidence at 10 over its share, at least 11);
     for several, an arm Holm decides at a later step may not have reached the bar times the arms, and the advice
-    still follows the decision (the certificate's ``advice.decided-arms`` claims measure what that does to the
+    still follows the decision (the certified ``advice.decided-arms`` claims measure what that does to the
     family's switch rate). None where the bet cannot read it."""
     if one.both_ways is not None and verdict not in ("improved", "regressed"):
         # Switching has to hold whatever the trials with an unknown pass did.

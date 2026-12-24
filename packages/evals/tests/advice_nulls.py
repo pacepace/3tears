@@ -1,5 +1,5 @@
 """Comparisons whose candidate is not better, read by the advice (:func:`~threetears.evals.analysis.stats.advice_path`)
-after every case: what the statistics certificate counts its advice claims on (``stats_certificate.py``).
+after every case: what the statistics certification counts its advice claims on (``stats_certificate.py``).
 
 The advice keeps one promise: if the candidate is not really better, it says switch at most one time in three (the
 ``easy`` bar of :data:`~threetears.evals.analysis.stats.ADVICE_BARS`), or one time in ten (``hard``), however often

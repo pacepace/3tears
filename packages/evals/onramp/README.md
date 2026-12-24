@@ -146,8 +146,8 @@ its own comparison, the plan's primary first; the others are leads. Each tier is
 The primary check is the comparison's question, which the package tests alone and one-sided, toward the candidate;
 the other checks are read with no question, as leads. The error rate the reading holds under the on-ramp's null (apps
 as cases, three trials each, an arm-by-app spread) is the package's certified claim (`small-n.once.onramp` and
-`small-n.continued.onramp.separates` in `tests/fixtures/stats_certificate.json`). `tests/test_onramp_reading.py`
-reads those claims, and guards on seeded noise-only runs that the replay hands the package apps, not trials: read with
+`small-n.continued.onramp.separates` in `tests/stats_certificate.py`). `tests/test_onramp_reading.py`
+holds those claims to the 5% level, and guards on seeded noise-only runs that the replay hands the package apps, not trials: read with
 each trial as its own case, the same runs separate where the apps do not.
 
 What it costs to read a difference this way is apps. `--power APPS K EFFECT` simulates a plan through the same

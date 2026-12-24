@@ -37,7 +37,7 @@ strikes, so its count moves a little from run to run.
 
 **Against what.** α. The bounded test holds it by Ville's inequality; the reading's own rate on pass/fail pairs,
 uninterrupted, is enumerated exactly to about twelve pairs (:func:`plug_in_separating`) and simulated from 10 to 100
-(:func:`null_reads_separate`, the certificate's ``engine.null`` claims). The paired t test the engine read by before
+(:func:`null_reads_separate`, the certification's ``engine.null`` claims). The paired t test the engine read by before
 separated coin pairs 5.28% and 4.49% of the time (:func:`t_test_rate`). A drained comparison is held exactly to the
 uninterrupted reading of its first draws (:func:`drained_as_uninterrupted`), one that was cut to that of the draws that
 stood (:func:`read_as_standing`), and every simulation's count to α by its Clopper-Pearson bound, except those that cut
@@ -45,7 +45,7 @@ at every interrupt, which show the lean the cuts add (:data:`SHOWN`). The family
 (:func:`reading_separates`): an eval of one check holds that check alone, its pass rate being the check case for case,
 and a grade on 0 to 1 is alone in its family too.
 
-The statistics certificate runs these (``stats_certificate.py``); ``test_engine_take_up_null.py`` holds the interrupt
+The statistics certification runs these (``stats_certificate.py``); ``test_engine_take_up_null.py`` holds the interrupt
 rule cell by cell, the exact rates and a smoke check of every simulation.
 """
 
@@ -135,7 +135,7 @@ FIXED_CASES, LOOK_CASES, PLANNED = 40, 20, 3
 FIXED_REPLICATES, LOOKS_REPLICATES, SMOKE = 2400, 1500, 3
 
 #: The most the uninterrupted watcher over the plan of looks (20, 40 and 60 coin pairs at α/3) separates at, which the
-#: certificate shows of its restated reading (``engine.null.3.60.0.25.baseline``), and above which a comparison whose
+#: certification shows of its restated reading (``engine.null.3.60.0.25.baseline``), and above which a comparison whose
 #: interrupts every one cut is shown to lean.
 UNINTERRUPTED_LOOKS = 0.03
 
@@ -774,7 +774,7 @@ def null_reads_separate(tag: str, cases: int, plus: float, looks: int) -> bool:
     return False
 
 
-#: The null comparisons the certificate reads, as (cases, share each arm alone gets a pair right, looks): at a fixed
+#: The null comparisons the certification reads, as (cases, share each arm alone gets a pair right, looks): at a fixed
 #: count from 10 to 100 and over three looks at α/3, each with coin pairs, pairs that never tie, and rare discordance.
 NULL_READS: tuple[tuple[int, float, int], ...] = tuple(
     (cases, plus, looks)
@@ -806,7 +806,7 @@ def unpaired_null_separates(tag: str, cases: tuple[int, int], rate: float, looks
 
 
 #: The two checks each trial of :func:`declared_pass_separates` is graded on: the one its aspect's pass is made of, and
-#: one the pass leaves out; how often each holds on either arm, and the comparisons the certificate reads.
+#: one the pass leaves out; how often each holds on either arm, and the comparisons the certification reads.
 PASS_CHECK, LEFT_OUT = "state.request.resolved == true", "state.reply.words <= 90"
 PASS_HOLDS, LEFT_OUT_HOLDS, PASS_REPLICATES = 0.5, 0.3, 2400
 
@@ -869,7 +869,7 @@ def declared_pass_separates(tag: str) -> bool:
     return compared.verdict in ("improved", "regressed")
 
 
-#: The unpaired null comparisons the certificate reads, as (control's cases, contrast's cases, each arm's pass rate,
+#: The unpaired null comparisons the certification reads, as (control's cases, contrast's cases, each arm's pass rate,
 #: looks): at a fixed count from 6 to 96 a side and over three looks at α/3, with arms equal in size and not, at rare,
 #: even and near-certain passing.
 NULL_UNPAIRED: tuple[tuple[int, int, float, int], ...] = tuple(
@@ -962,7 +962,7 @@ Shown = Literal["at_most", "above"]
 SHOWN: dict[tuple[Reading, Law, Grader, Stop], Shown] = {
     # The engine as it is: a first interrupt drains, so no cell is cut and none drawn afresh, whatever the latency law;
     # each such comparison reads exactly as the uninterrupted one on its first draws (:func:`drained_as_uninterrupted`),
-    # which the certificate holds comparison by comparison, and the count holds α.
+    # which the certification holds comparison by comparison, and the count holds α.
     **{
         (reading, law, grader, "drain"): "at_most"
         for reading in ("fixed", "looks")
