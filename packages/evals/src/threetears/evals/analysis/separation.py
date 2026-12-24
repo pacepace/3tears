@@ -82,7 +82,7 @@ bounded_difference_interval`), which is wider than a standard error explains and
 first: read as a standard error and scaled so, a reading of 20 cases asked for 219 where its case differences support
 about 100.
 
-**The cases the strict test needs** (:func:`bounded_cases_to_separate`). A rerun of a reading is judged as the reading
+**The cases the strict test needs** (:func:`_bounded_cases_to_separate`). A rerun of a reading is judged as the reading
 was: by the bounded test, whose interval must sit wholly on one side of the line. That test needs more cases than a
 normal interval at the same level, by about a half at a hundred cases and far more at a few: at 95% it cannot call
 a gap of ``d`` points of a rate in under about ``400 / d`` cases, however alike the cases read. So a reading's size is the size for
@@ -95,7 +95,7 @@ drift crossing a barrier). A case's change is read both as normal and, where its
 run once reads (pass or fail outright), and the size is the larger of the two. The share of reruns it gives is within about three points of the test's own
 over simulated reruns from 20 to 1,000 cases, at 90% to 98.3%, and a size is read two points above the share asked,
 so a rerun of the size is called about as often as said or a little more (``tests/test_rerun_size.py``).
-:func:`bounded_detectable_gap` reads the same model the other way: the smallest true gap a run of a given size is
+:func:`_bounded_detectable_gap` reads the same model the other way: the smallest true gap a run of a given size is
 called on that often, which is what a run of today's size could have shown.
 
 **How often today's design lands on the wrong side** (:func:`wrong_side_share`): if the truth equals today's estimate,
@@ -123,14 +123,13 @@ __all__ = [
     "POWER",
     "NoSpread",
     "Spread",
-    "bounded_cases_to_separate",
-    "bounded_detectable_gap",
     "cases_to_separate",
     "difference_spread",
     "independent_difference",
     "level_share",
     "reading_cases_to_settle",
     "reading_detectable_gap",
+    "reading_rerun_level",
     "spread_interval",
     "stat_spread",
     "wrong_side_share",
@@ -148,7 +147,7 @@ POWER = 0.8
 #: a reading's stated spread of one case's change (:func:`difference_spread`).
 SpreadBasis = Literal["interval", "half_width", "sem", "binomial", "cells", "case_spread"]
 
-#: The most cases :func:`bounded_cases_to_separate` searches: past it a size is no plan.
+#: The most cases :func:`_bounded_cases_to_separate` searches: past it a size is no plan.
 _SIZE_CAP = 100_000
 
 #: The largest share of its capital the bounded test stakes on one case, of the most it could without ruin, and the
@@ -449,7 +448,7 @@ def _bounded_power(cases: int, gap: float, spread: float, null: float, tail: flo
 
 
 @functools.lru_cache(maxsize=4096)
-def bounded_cases_to_separate(
+def _bounded_cases_to_separate(
     per_case: float,
     estimate: float,
     line: float,
@@ -510,12 +509,12 @@ def bounded_cases_to_separate(
 
 
 @functools.lru_cache(maxsize=4096)
-def bounded_detectable_gap(
+def _bounded_detectable_gap(
     per_case: float, cases: int, level: float, *, value_range: tuple[float, float], sided: Literal[1, 2], power: float
 ) -> float | None:
     """The smallest true gap from the centre of the range (no change, for a paired difference) that the bounded test
     calls in the share ``power`` of runs of ``cases`` cases: what a run of that size could have shown by the strict
-    test, the other way round from :func:`bounded_cases_to_separate` and on the same model.
+    test, the other way round from :func:`_bounded_cases_to_separate` and on the same model.
 
     :param per_case: The spread of one case's value, in the figure's units.
     :param cases: The cases a run holds (each arm, for a paired difference).
@@ -556,7 +555,7 @@ def reading_cases_to_settle(
     points) to be called against ``line`` by the rule that decides a reading, in the share ``power`` of reruns.
 
     **The one place that says which rule sizes a reading.** Today a reading is decided by the bounded test, so this
-    is :func:`bounded_cases_to_separate` on the change's range; every size a page prints for a reading, and the plan
+    is :func:`_bounded_cases_to_separate` on the change's range; every size a page prints for a reading, and the plan
     of a step that adds cases to one, is read here, so a change of the deciding rule changes them together. The
     size is the whole of one run read once at ``level``, the level of the family the reading sits in: a top-up of
     the same campaign is a further read, judged at whatever level that read is given, and its total is sized at
@@ -569,9 +568,26 @@ def reading_cases_to_settle(
     :param sided: 2 for the two-sided interval a reading is read on; 1 for a one-sided bound at ``level``.
     :param power: The share of reruns called (0.5: the coin-toss size).
     :return: The cases each arm runs.
-    :raises NoSpread: As :func:`bounded_cases_to_separate`.
+    :raises NoSpread: As :func:`_bounded_cases_to_separate`.
     """
-    return bounded_cases_to_separate(per_case, change, line, level, value_range=_CHANGE_RANGE, sided=sided, power=power)
+    return _bounded_cases_to_separate(
+        per_case, change, line, level, value_range=_CHANGE_RANGE, sided=sided, power=power
+    )
+
+
+def reading_rerun_level(stated: float | None, *, against_margin: bool) -> float:
+    """The level a rerun of a reading is judged at, two-sided: the one rule for every size a page prints for it.
+
+    Against no change, a reading is shown better or worse at the level its family reads it at (the level its interval
+    states, a correction over the candidate's aspects in it). Against a margin, "no worse than the margin" is read on
+    the nominal interval with no correction (:data:`DEFAULT_LEVEL`), as a floor is. Where the reading states no level
+    the nominal one is read.
+
+    :param stated: The level the reading's interval states, as a share; None where it states none.
+    :param against_margin: Whether the rerun is read against a margin's line (or a floor's), not against no change.
+    :return: The level, as a share.
+    """
+    return DEFAULT_LEVEL if against_margin or stated is None else stated
 
 
 def reading_detectable_gap(per_case: float, cases: int, level: float, *, power: float) -> float | None:
@@ -583,9 +599,9 @@ def reading_detectable_gap(per_case: float, cases: int, level: float, *, power: 
     :param level: The level the reading is read at in its family, as a share.
     :param power: The share of runs called.
     :return: The gap, in points; None where the rule calls no gap on so few cases.
-    :raises NoSpread: As :func:`bounded_detectable_gap`.
+    :raises NoSpread: As :func:`_bounded_detectable_gap`.
     """
-    return bounded_detectable_gap(per_case, cases, level, value_range=_CHANGE_RANGE, sided=2, power=power)
+    return _bounded_detectable_gap(per_case, cases, level, value_range=_CHANGE_RANGE, sided=2, power=power)
 
 
 def wrong_side_share(distance: float, se: float) -> float:

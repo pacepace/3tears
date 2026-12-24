@@ -18,10 +18,11 @@ keys of ``analysis.report.figure_keys``):
 - **the key reads it**: a paired pass-rate row and a margin are sized from the reading's case spread, state today's
   cases and what each size costs (the cases at each arm's measured spend a case), and a reading frozen before it
   carried a case spread is refused its sizes with the remedy, never sized off its interval;
-- **what today's run could have shown**: a paired row states the smallest gap a run of today's size usually shows, by
-  a plain paired test and by the strict test, and one line for under a pass table says both in plain words;
+- **what today's run could have shown**: a paired row states the gap a run of today's size finds four times in five,
+  by a plain paired test and by the strict test;
 - **before the money is spent**: a launch estimate plans the trial pass rate too, as the one comparison a question is
-  decided on, and leads with that line.
+  decided on, and leads with that line;
+- **one rerun, one size**: the step code plans for an unsettled aspect and the settle keys read one rule at one level.
 """
 
 from __future__ import annotations
@@ -30,22 +31,23 @@ import math
 import statistics
 from dataclasses import replace
 from statistics import NormalDist
+from typing import Any
 
 import pytest
 
-from packages.evals.tests.analyst_support import KAIRO, fixture_snapshots, with_case_spreads
-from packages.evals.tests.factories import make_eval_result, make_eval_run
+from packages.evals.tests.analyst_support import KAIRO, budget_inputs, fixture_snapshots, with_case_spreads
+from packages.evals.tests.factories import make_campaign, make_eval_result, make_eval_run
 from packages.evals.tests.ops_support import ops_fixture
 from packages.evals.tests.simulation_support import SeededDraws
-from threetears.evals.analysis import stats
+from threetears.evals.analysis import assemble_context_bundle, stats
 from threetears.evals.analysis.analyst.settle import settle_cases
 from threetears.evals.analysis.analyst.snapshot import frozen_input
+from threetears.evals.analysis.caveats import caveat_step, plan_of, raise_caveats
 from threetears.evals.analysis.depth import precision
 from threetears.evals.analysis.errors import UnstatedFigure
-from threetears.evals.analysis.report.figure_keys import format_figure, render, resolve
-from threetears.evals.analysis.report.keys.settle import missed_gap_line
+from threetears.evals.analysis.report.figure_keys import format_figure, resolve
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report_input import Precision, Pricing, ReportInput
+from threetears.evals.analysis.report_input import CaveatEntry, Pricing, ReportInput
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.kernel import EvalStorage
 from threetears.evals.kernel.errors import RefusedInput
@@ -55,16 +57,13 @@ from threetears.evals.ops.lenses import detectable_effect_lines, detectable_effe
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.analysis.separation import (
     NoSpread,
-    bounded_cases_to_separate,
-    bounded_detectable_gap,
     cases_to_separate,
     difference_spread,
+    reading_cases_to_settle,
+    reading_detectable_gap,
 )
 
 _NORMAL = NormalDist()
-
-#: The bounds one case's change lies in, in points of a pass rate.
-_POINTS = (-100.0, 100.0)
 
 #: The reading the report sized: its change in points, the strict interval it stated, the level it stated it at (95%
 #: over three aspects), the cases each arm ran, and one case's spread as its trials give it (six repeats a case).
@@ -77,7 +76,7 @@ def test_a_strict_interval_read_as_a_standard_error_asked_for_twice_the_cases_it
     as_a_standard_error = (_INTERVAL[1] - _INTERVAL[0]) / 2 / _NORMAL.inv_cdf(0.5 + _LEVEL / 2)
     misread = cases_to_separate(as_a_standard_error * math.sqrt(_CASES), _CHANGE, _LEVEL, sided=2, power=0.8)
     assert misread == 219
-    needed = bounded_cases_to_separate(_CASE_SPREAD, _CHANGE, 0.0, _LEVEL, value_range=_POINTS, sided=2, power=0.8)
+    needed = reading_cases_to_settle(_CASE_SPREAD, _CHANGE, 0.0, _LEVEL, sided=2, power=0.8)
     assert 85 <= needed <= 110, needed
     # A plain paired test at the same spread would need about half as many, and is not what reads the rerun.
     plain = cases_to_separate(_CASE_SPREAD, _CHANGE, 0.95, sided=2, power=0.8)
@@ -117,7 +116,7 @@ def test_a_rerun_of_the_printed_size_is_called_by_the_test_that_reads_it_about_a
     reruns = 300
     shares = {}
     for power in (0.5, 0.8):
-        cases = bounded_cases_to_separate(spread, change, 0.0, level, value_range=_POINTS, sided=2, power=power)
+        cases = reading_cases_to_settle(spread, change, 0.0, level, sided=2, power=power)
         shares[power] = sum(_called(draws, cases, rates, repeats, level) for _ in range(reruns)) / reruns
     assert 0.73 <= shares[0.8] <= 0.90, shares
     assert 0.40 <= shares[0.5] <= 0.62, shares
@@ -129,19 +128,19 @@ def test_the_strict_test_takes_dozens_of_cases_to_call_a_small_gap_however_alike
     """Its stake on one case is capped, so a 10-point gap cannot be called in under about forty cases at 95%: a normal
     interval at a spread of 5 points would ask for four."""
     assert cases_to_separate(5.0, 10.0, 0.95, sided=2, power=0.8) <= 4
-    assert bounded_cases_to_separate(5.0, 10.0, 0.0, 0.95, value_range=_POINTS, sided=2, power=0.8) >= 40
+    assert reading_cases_to_settle(5.0, 10.0, 0.0, 0.95, sided=2, power=0.8) >= 40
 
 
 def test_a_size_grows_as_the_gap_narrows_the_level_tightens_or_the_share_asked_rises() -> None:
     def size(spread: float = 25.0, change: float = -10.0, level: float = 0.95, power: float = 0.8) -> int:
-        return bounded_cases_to_separate(spread, change, 0.0, level, value_range=_POINTS, sided=2, power=power)
+        return reading_cases_to_settle(spread, change, 0.0, level, sided=2, power=power)
 
     assert size(change=-5.0) > size() > size(change=-20.0)
     assert size(level=0.99) > size() > size(level=0.90)
     assert size(power=0.8) > size(power=0.5)
     assert size(spread=40.0) > size()
     assert size(change=10.0) == size(change=-10.0), "a gain and a drop of one size take the same cases"
-    one_sided = bounded_cases_to_separate(25.0, -10.0, 0.0, 0.95, value_range=_POINTS, sided=1, power=0.8)
+    one_sided = reading_cases_to_settle(25.0, -10.0, 0.0, 0.95, sided=1, power=0.8)
     assert one_sided < size()
 
 
@@ -152,7 +151,7 @@ def test_no_size_is_read_on_the_line_with_no_spread_or_past_what_can_be_planned(
         (40.0, 0.01, "more than 100,000 cases"),
     ):
         with pytest.raises(NoSpread, match=why):
-            bounded_cases_to_separate(spread, change, 0.0, 0.95, value_range=_POINTS, sided=2, power=0.8)
+            reading_cases_to_settle(spread, change, 0.0, 0.95, sided=2, power=0.8)
 
 
 def test_a_readings_spread_is_its_case_spread_over_the_root_of_its_cases_and_never_its_interval() -> None:
@@ -225,8 +224,8 @@ def test_a_paired_pass_rate_row_is_sized_for_the_strict_test_and_says_so() -> No
     prefix = f"settle.passed.{aspect}.{candidate}.{control}"
     level = float(reading.gain_confidence or 0)
     for field, power in (("cases_needed", 0.5), ("cases_needed_80", 0.8)):
-        assert resolve(f"{prefix}.{field}", held).value == bounded_cases_to_separate(
-            _SPREAD, float(reading.change), 0.0, level, value_range=_POINTS, sided=2, power=power
+        assert resolve(f"{prefix}.{field}", held).value == reading_cases_to_settle(
+            _SPREAD, float(reading.change), 0.0, level, sided=2, power=power
         )
     basis = str(resolve(f"{prefix}.basis", held).value)
     assert basis.startswith("paired:") and "strict test" in basis and "plain paired test would need fewer" in basis
@@ -293,58 +292,29 @@ def test_a_reading_frozen_before_it_carried_a_case_spread_keeps_its_change_and_i
 def test_the_gap_a_run_could_show_is_the_size_arithmetic_read_the_other_way() -> None:
     """Twenty cases at the report's spread: the strict test usually calls only gaps past about 37 points at the
     reading's level, where a plain paired test at 95% finds 16; a rerun sized for that gap is the run's own size."""
-    strict = bounded_detectable_gap(_CASE_SPREAD, _CASES, _LEVEL, value_range=_POINTS, sided=2, power=0.8)
+    strict = reading_detectable_gap(_CASE_SPREAD, _CASES, _LEVEL, power=0.8)
     assert strict is not None and 33 <= strict <= 41, strict
     plain = stats.paired_detectable_difference(_CASES, _CASE_SPREAD, alpha=0.05)
     assert 15 <= plain <= 17, plain
-    back = bounded_cases_to_separate(_CASE_SPREAD, strict, 0.0, _LEVEL, value_range=_POINTS, sided=2, power=0.8)
+    back = reading_cases_to_settle(_CASE_SPREAD, strict, 0.0, _LEVEL, sided=2, power=0.8)
     assert abs(back - _CASES) <= 1
-    more = bounded_detectable_gap(_CASE_SPREAD, 100, _LEVEL, value_range=_POINTS, sided=2, power=0.8)
+    more = reading_detectable_gap(_CASE_SPREAD, 100, _LEVEL, power=0.8)
     assert more is not None and more < strict / 2
-    assert bounded_detectable_gap(_CASE_SPREAD, 4, _LEVEL, value_range=_POINTS, sided=2, power=0.8) is None
+    assert reading_detectable_gap(_CASE_SPREAD, 4, _LEVEL, power=0.8) is None
 
 
-def test_one_line_under_a_pass_table_says_what_todays_run_could_have_shown() -> None:
-    """The line reads the aspect's reading whose cases spread widest: here the one whose arms ran each case three
-    times, so it says so."""
-    frozen = _frozen()
-    aspect, candidate, control = _pair(frozen)
-    wider = {candidate: _SPREAD + 5.0}
-    held = with_case_spreads(
-        frozen.model_copy(
-            update={
-                "aspects": [
-                    one.model_copy(
-                        update={
-                            "readings": [
-                                reading.model_copy(update={"precision": Precision(case_spread=wider[reading.arm])})
-                                if reading.arm in wider
-                                else reading
-                                for reading in one.readings
-                            ]
-                        }
-                    )
-                    for one in frozen.aspects
-                ]
-            }
-        ),
-        _SPREAD,
-    )
+def test_a_paired_row_states_the_gap_a_run_of_todays_size_finds_four_times_in_five() -> None:
+    """The keys a page's own line reads: the plain paired test's figure and the strict test's, on a paired row alone."""
+    held = with_case_spreads(_frozen(), _SPREAD)
+    aspect, candidate, control = _pair(held)
     prefix = f"settle.passed.{aspect}.{candidate}.{control}"
     cases = int(float(resolve(f"{prefix}.cases", held).value))  # type: ignore[arg-type]
-    assert resolve(f"{prefix}.repeats", held).value == 3
     plain = resolve(f"{prefix}.detectable_gap", held).value
-    assert plain == pytest.approx(stats.paired_detectable_difference(cases, _SPREAD + 5.0, alpha=0.05))
+    assert plain == pytest.approx(stats.paired_detectable_difference(cases, _SPREAD, alpha=0.05))
     strict = resolve(f"{prefix}.detectable_gap_strict", held).value
-    assert isinstance(strict, float) and isinstance(plain, float) and round(strict) > round(plain)
-    line = missed_gap_line(held, aspect)
-    assert line is not None
-    said = render(line, {arm.id: arm.name or arm.id for arm in held.arms}, forms=PageForms.of(held))
-    assert said == (
-        f"{cases} cases, 3 tries each: gaps under about {round(plain)} points would usually be missed, and the "
-        f"stricter test would usually not call one under about {round(strict)}."
-    )
-    assert missed_gap_line(_frozen(), aspect) is None, "no case spread, no line"
+    assert isinstance(strict, float) and isinstance(plain, float) and strict > plain
+    with pytest.raises(UnstatedFigure, match="build the report input again"):
+        resolve(f"{prefix}.detectable_gap", _frozen())
     with pytest.raises(UnstatedFigure, match="paired reading"):
         others = [arm.id for arm in held.arms if arm.role != "control"]
         resolve(f"settle.passed.{aspect}.{others[0]}.{others[1]}.detectable_gap", held)
@@ -402,9 +372,9 @@ def test_a_launch_estimate_leads_with_what_the_pass_rate_could_detect_at_its_own
     assert 0.12 <= planned.delta <= 0.20, planned.delta
     assert planned.strict_delta is not None and planned.strict_delta > 1.5 * planned.delta
     assert block.lead == (
-        f"20 cases, 6 tries each: gaps in the pass rate under about {round(100 * planned.delta)} points would usually "
-        "be missed, and the stricter test that decides a pass rate would usually not call one under about "
-        f"{round(100 * planned.strict_delta)}"
+        f"20 cases, 6 tries each: a gap in the pass rate of about {round(100 * planned.delta)} points would be found "
+        "about 4 times in 5, and smaller ones could be missed; the stricter test that decides a pass rate would call "
+        f"a gap of about {round(100 * planned.strict_delta)} points about 4 times in 5"
     )
     lines = detectable_effect_lines(block)
     assert lines[0] == block.lead and lines[1].startswith("detectable difference on every other reading (")
@@ -418,3 +388,133 @@ def test_a_pass_rate_every_earlier_trial_passed_states_no_figure_and_says_why() 
     lines = detectable_effect_lines(block)
     assert lines[0].startswith("pass rate: cannot estimate what it could detect: the earlier runs show no spread")
     assert lines[1].startswith("detectable difference (")
+
+
+# --- one rerun, one size ------------------------------------------------------------------------------------------
+
+
+def _unsettled(held: ReportInput) -> list[tuple[CaveatEntry, str]]:
+    """Each unsettled-aspect caveat the input raises, with its aspect."""
+    return [(entry, entry.id.partition(":")[2]) for entry in raise_caveats(held) if entry.id.startswith("unsettled:")]
+
+
+def test_a_step_that_adds_cases_and_the_settle_keys_size_one_rerun_alike() -> None:
+    """A page prints a rerun's size twice: in the step code plans for an unsettled aspect (the cases to add) and in
+    the settle key a writer cites (the whole run). Both read one rule at one level, so the step's cases and today's
+    make the key's total, for the reading that needs most; where the key refuses a size the step states none. Against
+    a margin the level is the nominal interval's, which is what lifts the caveat; with no margin it is the reading's
+    own family level, so a correction there moves both alike."""
+    margined = budget_inputs()["s1"].model_copy(update={"caveat_list": None})
+    bare = margined.model_copy(
+        update={
+            "aspects": [
+                aspect.model_copy(
+                    update={
+                        "margin": None,
+                        "readings": [reading.model_copy(update={"margin": None}) for reading in aspect.readings],
+                    }
+                )
+                for aspect in margined.aspects
+            ]
+        }
+    )
+    control = next(arm.id for arm in margined.arms if arm.role == "control")
+    caveats = _unsettled(margined)
+    assert caveats, "the control: s1 raises unsettled aspects"
+    sized = 0
+    for held, key in (
+        (margined, "settle.margin.{aspect}.{arm}.cases_needed_two_sided_80"),
+        (bare, "settle.passed.{aspect}.{arm}." + control + ".cases_needed_80"),
+    ):
+        for caveat, aspect in caveats:
+            step = caveat_step(caveat, plan=plan_of(held, caveat))
+            assert step.remedy == "add_cases", "a top-up: its cases are the ones to add"
+            totals: list[float | None] = []
+            for arm in caveat.arms:
+                today = resolve(f"settle.passed.{aspect}.{arm}.{control}.cases", held).value
+                assert isinstance(today, float)
+                try:
+                    total = resolve(key.format(aspect=aspect, arm=arm), held).value
+                except UnstatedFigure:
+                    totals.append(None)
+                    continue
+                assert isinstance(total, float)
+                totals.append(max(total - today, 1.0))
+            if None in totals:
+                assert step.planned_cases is None and step.unsized is not None
+                continue
+            assert step.planned_cases == max(total for total in totals if total is not None)
+            sized += 1
+    assert sized >= 2, "the control: a margined and an unmargined aspect are both sized"
+    levels = {reading.gain_confidence for aspect in bare.aspects for reading in aspect.readings}
+    assert any(level is not None and float(level) > 0.95 for level in levels), "the control: a corrected level is read"
+
+
+#: The case (by its place) and try whose check fails and whose judge could not tell: decided, so not lost.
+_DECIDED = (1, 3)
+
+
+def test_the_launch_estimate_reads_a_trial_as_the_bundle_does_a_judge_that_could_not_tell_included() -> None:
+    """The estimate reads earlier results as compact readings a page at a time, the bundle as a campaign's results:
+    both end a trial by one rule, so a trial lost to a judge that could not tell is in neither's pass rate, and one a
+    failed check had already decided fails in both. Held on a run of 12 cases at 3 tries where the judge could not
+    tell on 7 trials, one of which a check failed: the spread the estimate plans the pass rate from is the spread of
+    the bundle's own trial rows, case by case, and not what counting the lost trials either way would give."""
+    host = replace(ops_fixture().host.eval_host, storage=EvalStorage(InMemoryDocumentStore()))
+    cases = [f"case-{index:02d}" for index in range(12)]
+    run = make_eval_run(
+        id="run-earlier",
+        scope_id=_SCOPE,
+        template_id=_TEMPLATE,
+        candidate_model="m-0",
+        status="completed",
+        k_runs=3,
+        test_case_ids=cases,
+        rubric_scales={"conversation.tone": "ordinal"},
+    )
+    host.storage.save_eval_run(run)
+    for index, case in enumerate(cases):
+        for repeat in range(1, 4):
+            untold: dict[str, Any] = (
+                {
+                    "judge_cannot_tell": {"conversation.tone": "the transcript ends before the reply"},
+                    "rubric_scores": [],
+                }
+                if (index + repeat) % 5 == 0 or (index, repeat) == _DECIDED
+                else {}
+            )
+            host.storage.save_eval_result(
+                make_eval_result(
+                    id=f"{case}-{repeat}",
+                    eval_run_id=run.id,
+                    scope_id=_SCOPE,
+                    model="m-0",
+                    test_case_id=case,
+                    k_iteration=repeat,
+                    goal_state_outcomes=[GoalStateOutcome(expression=_CHECK, passed=(index * 7 + repeat * 3) % 4 != 0)],
+                    **untold,
+                )
+            )
+    campaign = make_campaign(scope_id=_SCOPE, template_id=_TEMPLATE, run_ids=[run.id])
+    bundle = assemble_context_bundle(campaign, storage=host.storage, profile=host.profile)
+    (board,) = bundle.scoreboard
+    assert (board.ran, board.usable, board.lost) == (36, 30, {"judge_cannot_tell": 6}), "the control: six trials lost"
+    (decided,) = [trial for trial in bundle.trials if trial.result_id == f"{cases[_DECIDED[0]]}-{_DECIDED[1]}"]
+    assert (decided.state, decided.cause) == ("failed", "check"), "and a seventh, which its failed check had decided"
+
+    def spread(lost_as: float | None) -> tuple[float, int]:
+        by_case: dict[str, list[float]] = {}
+        for trial in bundle.trials:
+            value = lost_as if trial.state == "lost" else 1.0 if trial.state == "passed" else 0.0
+            if value is not None:
+                by_case.setdefault(trial.case_id, []).append(value)
+        components = stats.variance_components([list(by_case.values())])
+        assert components is not None
+        return math.sqrt(components.within_case), components.n_cases
+
+    planned = detectable_effects(host, _SCOPE, _TEMPLATE, n_cases=20, k_runs=3, n_arms=2).pass_rate
+    assert planned is not None and planned.within_case_sd is not None
+    within, history = spread(None)
+    assert planned.within_case_sd == pytest.approx(within) and planned.n_history_cases == history
+    for miscounted in (0.0, 1.0):
+        assert planned.within_case_sd != pytest.approx(spread(miscounted)[0], rel=1e-3)

@@ -1040,15 +1040,15 @@ def _pass_rate_lead(effect: DetectableEffect, *, n_cases: int, k_runs: int) -> s
         return None
     tries = "one try each" if k_runs == 1 else f"{k_runs} tries each"
     line = (
-        f"{n_cases} cases, {tries}: gaps in the pass rate under about {round(100 * effect.delta)} points would usually "
-        "be missed"
+        f"{n_cases} cases, {tries}: a gap in the pass rate of about {round(100 * effect.delta)} points would be found "
+        "about 4 times in 5, and smaller ones could be missed"
     )
     if effect.strict_delta is None:
-        return f"{line}, and the stricter test that decides a pass rate cannot call a gap of any size on so few cases"
+        return f"{line}; the stricter test that decides a pass rate cannot call a gap of any size on so few cases"
     if round(100 * effect.strict_delta) > round(100 * effect.delta):
         return (
-            f"{line}, and the stricter test that decides a pass rate would usually not call one under about "
-            f"{round(100 * effect.strict_delta)}"
+            f"{line}; the stricter test that decides a pass rate would call a gap of about "
+            f"{round(100 * effect.strict_delta)} points about 4 times in 5"
         )
     return line
 
