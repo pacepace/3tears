@@ -127,7 +127,7 @@ def test_a_comparison_over_uneven_repeats_states_no_luck_and_says_why(measure: s
     assert (contrast.n_cases, contrast.baseline_n_cases) == (CASES, CASES), "every case was compared"
     assert _cells(held, "contrasts", FAST, (measure,)) == [LUCK_WITHHELD]
     printed, said = _page_one(held, FAST, measure)
-    assert printed == [LUCK_UNKNOWN] and len(said) == 1 and said[0].startswith("Luck is not measured on ")
+    assert printed == [LUCK_UNKNOWN] and len(said) == 1 and "Luck is not measured on " in said[0]
 
 
 @pytest.mark.parametrize("measure", [CHECKED, FLOOR_COST_MEASURE])

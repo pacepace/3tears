@@ -35,6 +35,7 @@ __all__ = [
     "luck_band",
     "luck_beside",
     "luck_clause",
+    "luck_fell",
     "luck_said",
     "luck_share",
     "luck_verdict",
@@ -68,6 +69,9 @@ _ALWAYS: Final = 0.95
 #: The short tag a later mention carries in parentheses: ``10 points lower (likely)``.
 LUCK_TAGS: Final[dict[LuckBand, str]] = {"clear": "clear", "likely": "likely", "chance": "could be chance"}
 
+#: How strongly a band says the way a change runs: ``clearly worse``.
+_STRONGLY: Final[dict[LuckBand, str]] = {"clear": "clearly", "likely": "likely", "chance": "maybe"}
+
 #: The head of the column that prints the figure.
 LUCK_HEADER: Final = "Luck alone would do this"
 
@@ -93,10 +97,13 @@ WITHIN_MARGIN: Final = "within the margin"
 #: What a change the strict test decided says of both readings, where a sentence states it.
 STRICT_AND_LUCK: Final = "The stricter test calls it; luck alone would do this {luck}."
 
-#: The one line that explains the figure and its bands, near the top of a page, once.
+#: The one line that explains the figure and its bands, near the top of a page, once, off the edges :func:`luck_band`
+#: reads and the words every verdict carries, so a band moved or renamed is moved here too. It opens on the fact, with no
+#: lead-in saying that it explains something (owner, 2026-12-24).
 HOW_TO_READ_LUCK: Final = (
-    "How to read this: “luck” is how often two identical versions would differ this much. Under 1% is clear, 1–10% is "
-    "likely, and over 10% could easily be chance."
+    f"“Luck” is how often two identical versions would differ at least this much: under {_CLEAR:.0%} is "
+    f"{LUCK_TAGS['clear']}, {_CLEAR * 100:.0f}–{_LIKELY:.0%} is {LUCK_TAGS['likely']}, and over {_LIKELY:.0%} "
+    f"{LUCK_TAGS['chance']}."
 )
 
 
@@ -187,8 +194,28 @@ def luck_verdict(
         way = "costs more" if up else "costs less"
     else:
         way = ("higher" if up else "lower") if better is None else ("better" if better else "worse")
-    strength: dict[LuckBand, str] = {"clear": "clearly", "likely": "likely", "chance": "maybe"}
-    return f"{arm} {strength[luck_band(luck)]} {way}".lstrip()
+    return f"{arm} {_STRONGLY[luck_band(luck)]} {way}".lstrip()
+
+
+def luck_fell(band: LuckBand, way: str, arm: str, *, spend: bool = False, many: bool = False) -> str:
+    """How the tests of one band fell for an arm, after how many they are: a count of verdicts, in the bands' words.
+
+    :param band: The band they share (:func:`luck_band`).
+    :param way: The way they run: ``better``, ``worse``, ``higher`` or ``lower``; past the "likely" band, not said.
+    :param arm: The arm they lean against or towards, as the reader knows it; empty where the line names it, which then
+        reads as its verdicts do.
+    :param spend: Whether the measure is money spent, whose direction is said as what it is.
+    :param many: Whether they are several.
+    :return: ``are clearly worse``, ``leans against 1214``, ``clearly costs more``, ``could be chance``.
+    """
+    if band == "chance":
+        return LUCK_TAGS[band]
+    if spend:
+        return f"{_STRONGLY[band]} cost{'' if many else 's'} {'more' if way in ('worse', 'higher') else 'less'}"
+    if band == "clear" or not arm:
+        return f"{'are' if many else 'is'} {_STRONGLY[band]} {way}"
+    towards = {"worse": f"against {arm}", "better": f"towards {arm}"}
+    return f"lean{'' if many else 's'} {towards.get(way, way)}"
 
 
 def luck_clause(
