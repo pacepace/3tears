@@ -496,9 +496,7 @@ def _claims_dropped(members: Sequence[ResultView], dimension: str, criterion: st
     so an arm dropped from more reads fewer false claims. 0 on a groundedness reading, whose bracket carries them."""
     if claim_reading_question(dimension, criterion=criterion) == f"{criterion}.grounded":
         return 0
-    return sum(
-        tally.dropped for result in members if (tally := result.claim_tallies.get(criterion)) is not None
-    )
+    return sum(tally.dropped for result in members if (tally := result.claim_tallies.get(criterion)) is not None)
 
 
 #: The level the test of claim losses across arms rejects at: a reading whose losses it calls uneven is withheld.

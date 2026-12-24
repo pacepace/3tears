@@ -789,6 +789,7 @@ class _AgreementNumbers(NamedTuple):
     weighted_kappa: float | None
     cannot_tell: int
     interval: tuple[float, float] | None
+    one_verdict: bool
 
 
 def _agreement_numbers(scale: RubricScale, pairs: Sequence[_Pair]) -> _AgreementNumbers:
@@ -855,6 +856,7 @@ def _agreement_numbers(scale: RubricScale, pairs: Sequence[_Pair]) -> _Agreement
         weighted_kappa=pooled if scale == "ordinal" else None,
         cannot_tell=sum(1 for p in pairs if p.other is None),
         interval=interval,
+        one_verdict=all(1 in (len({p.judge for p in own}), len({p.other for p in own})) for own in by_rater.values()),
     )
 
 

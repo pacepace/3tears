@@ -698,9 +698,7 @@ def test_claims_nothing_could_check_have_no_false_claims_figure_and_raise_a_cave
     caveat = next(c for c in built.caveat_list if c.id == f"claims_unchecked:{RULES}")
     assert (caveat.kind, caveat.cls, len(caveat.arms)) == ("claims_unchecked", "B", 2)
     assert set(caveat.readings) == {f"rules/{name}" for name in _TRUTH_READINGS}
-    page = report_markdown(
-        build_code_only_report(bundle, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c")
-    )
+    page = report_markdown(build_code_only_report(bundle, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c"))
     (line,) = [held for held in page.splitlines() if held.startswith("Nothing on record checked")]
     assert "read as not checked, never as 0" in line and line.count("24 cells of ") == 2
 
@@ -742,9 +740,7 @@ def test_dropped_claims_raise_a_caveat_naming_the_arm_and_how_many() -> None:
     assert (caveat.kind, caveat.cls, len(caveat.arms)) == ("claims_dropped", "B", 1)
     assert set(caveat.readings) == {f"rules/{name}" for name in _TRUTH_READINGS}
     assert built.judged[_TRUTH_READINGS[0]].dropped == {caveat.arms[0]: dropped}
-    page = report_markdown(
-        build_code_only_report(bundle, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c")
-    )
+    page = report_markdown(build_code_only_report(bundle, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c"))
     (line,) = [held for held in page.splitlines() if held.startswith("Claim grading dropped")]
     assert f"dropped {dropped} claims of " in line and "may be undercounted" in line
 

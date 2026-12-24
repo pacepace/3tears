@@ -368,7 +368,7 @@ async def test_what_the_candidate_read_grounds_its_claims_and_reading_nothing_re
     unchecked = "Nothing on record checked whether the claims on answer.claims are true in "
     assert unchecked in result.render()
     again = off_loop(campaign_report, result.host, result.campaign_id, result.scope_id)
-    for page in (report_markdown(result.report), campaign_report_markdown(result.page), campaign_report_markdown(again)):
+    for page in (report_markdown(result.report), *map(campaign_report_markdown, (result.page, again))):
         assert unchecked in page
         assert "never as 0" in page
     for cell in (*_results(result, "researched"), *_results(result, "recalled")):
