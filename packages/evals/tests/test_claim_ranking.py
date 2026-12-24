@@ -507,10 +507,11 @@ def test_a_lopsided_loss_withholds_the_reading_and_keeps_it_out_of_the_family() 
     assert measures[f"{SCOUT}_false_per_unit"].withheld is None, "another criterion keeps its cells"
 
 
-@pytest.mark.parametrize("ended", ["failed", "silent"])
+@pytest.mark.parametrize("ended", ["failed", "silent", "lost"])
 def test_a_failed_trial_is_unread_on_what_it_would_have_said_and_one_that_said_nothing_is_not(ended: str) -> None:
     """A cell in twelve of the lookup arm's. One that answered and said nothing has nothing to count, which is its answer;
-    one that failed gave none, so its claims are as unknown as how they would have been judged."""
+    one that failed gave none, so its claims are as unknown as how they would have been judged. One the setup lost says
+    nothing of the arm."""
 
     def cell(case: int, k: int) -> dict[str, Any]:
         held = _lookup_cell(case, k)
@@ -518,6 +519,8 @@ def test_a_failed_trial_is_unread_on_what_it_would_have_said_and_one_that_said_n
             return held
         if ended == "failed":
             return {"candidate_error": "the model refused"}
+        if ended == "lost":
+            return {"infra_error": "the setup broke"}
         return {"claim_tallies": {**held["claim_tallies"], RULES: _SILENT_TALLY}}
 
     (family,) = _bundle(lookup=cell).multiple_comparisons.families

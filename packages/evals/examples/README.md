@@ -206,12 +206,12 @@ which 3b, 3c, 3d and the grid's low-effort cells replay too.
 come out equivalent, the one verdict that says "good enough". The margin comes from the decision, fixed before any
 reading: a person checks every total before it is paid, so a prompt worse on `total` by under 20 points would still
 ship on its other fields. It is never read off the interval the run produced. 30 invoices narrow the interval on
-`total` to 13 points either side, inside this margin; but the question asks about currency, so `total` is a
+`total` to 14 points either side, inside this margin; but the question asks about currency, so `total` is a
 secondary reading, shown against its margin and decided on nothing. A margin reads equivalent on the question's own
 reading:
 
 ```text
-| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | almost always | v2 level with v1, undecided (a secondary reading, which the question leaves open); immaterial: the observed delta is inside the margin of ±20 pts on Total score, which does not show the true difference is that small | -3 to +3 pts | 30 paired |
+| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | — (not read) | v2 level with v1, undecided (a secondary reading, which the question leaves open); immaterial: the observed delta is inside the margin of ±20 pts on Total score, which does not show the true difference is that small | -4 to +3 pts | 30 paired; 1 of the arm's 90 trials not read |
 ```
 
 ### Rung 3c: a guardrail, `3-invoices/guardrail.py`
@@ -237,11 +237,12 @@ v1 vs v2
 | invoices | 30 | 81% (73 of 90 trials, 30 cases) | 98% · +17 pts (likely better (luck 2%)) |
 ```
 
-with the guardrail's row saying why, on the row's ruler beside its interval of `-13 to +13 pts`: `undecided: v2
+with the guardrail's row saying why, on the row's ruler beside its interval of `-15 to +13 pts`: `undecided: v2
 may be worse than v1 by more than the margin (the interval reaches both sides of -2 pts, the declared margin, so the
-arm is shown neither within it nor beyond it)`. That is the lesson: rather than declare a winner, the report names the
-question it could not answer, and what would answer it is more hard-negative cases, invoices that print no amount due
-(7 of the 30). [The ladder](../docs/ladder.md#rung-3c-a-guardrail-decided-on-its-own) quotes the rest.
+arm is shown neither within it nor beyond it; 1 trial was not read on it, counted at both ends)`. The trial is v2's one
+reply that was no JSON. That is the lesson: rather than declare a winner, the report names the question it could not
+answer, and what would answer it is more hard-negative cases, invoices that print no amount due (7 of the 30).
+[The ladder](../docs/ladder.md#rung-3c-a-guardrail-decided-on-its-own) quotes the rest.
 
 ### Rung 3d: the gate in CI, `3-invoices/ci.py`
 
