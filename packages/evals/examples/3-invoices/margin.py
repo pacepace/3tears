@@ -1,23 +1,22 @@
-"""Rung 3b: a margin on total, a reading the question does not decide, so it is shown against its margin.
+"""Rung 3b: is the cheaper setting good enough? Ask for "no worse", and say how much worse you would accept.
 
-compare.py's two prompts, with a margin on total, fixed before any reading from what the decision is for: a person
-checks every total before it is paid, so a prompt worse on total by under 20 points would still ship on its other
-fields. Total is a secondary reading here: only a margin on the question's own reading can read equivalent. Replays
-``recordings/invoices.jsonl``, as compare.py does. As recorded on deepseek/deepseek-v4-flash: 180 calls, $0.0105
-(the recording's own cost_usd fields, summed).
+compare.py's better prompt, at high reasoning effort (the control) and at low, which costs about half as much. Replays
+``recordings/invoices-high.jsonl`` and ``recordings/invoices.jsonl``. As recorded on deepseek/deepseek-v4-flash at high
+effort: 180 calls, $0.0188 (the recording's own cost_usd fields, summed).
 """
 
-from invoice import V1, V2, Invoice
+from invoice import V2, Invoice, whole_invoice
 
-from threetears.evals import Eval, Model, grader
+from threetears.evals import Eval, Model
 
-model = Model("deepseek/deepseek-v4-flash", max_tokens=8192, effort="low", recording="recordings/invoices.jsonl")
+high = Model("deepseek/deepseek-v4-flash", max_tokens=8192, effort="high", recording="recordings/invoices-high.jsonl")
+low = Model("deepseek/deepseek-v4-flash", max_tokens=8192, effort="low", recording="recordings/invoices.jsonl")
 
 within_margin = Eval(
     "invoices.jsonl",
-    runner={"v1": model.prompt(V1, Invoice), "v2": model.prompt(V2, Invoice)},
-    question="Does v2 read the currency an invoice charges in right more often than v1?",
-    # Fixed before the run: totals are checked by hand, so a gap under 20 points would not change which prompt ships.
-    grader=["currency", "number", "due", grader("total", margin=0.20)],
+    runner={"high": high.prompt(V2, Invoice), "low": low.prompt(V2, Invoice)},
+    question="Is low effort no worse than high at reading a whole invoice?",
+    margin=0.05,  # fixed before the run: at most 5 more invoices in 100 for a person to correct
+    grader=[whole_invoice],
     name="margin",
 )
