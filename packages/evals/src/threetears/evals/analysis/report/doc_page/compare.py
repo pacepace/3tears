@@ -44,10 +44,11 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Literal, cast
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
+from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.doc_page.model import DocCompare, DocCompareGroup, DocCompareRow, DocRange
 from threetears.evals.analysis.report.doc_page.strip import SPENT, how_sure
 from threetears.evals.analysis.report.doc_page.words import (
@@ -80,6 +81,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     SCALE_ON,
     SCALE_SAID,
     SIZE_VARIES,
+    STRICT_REACH,
     TRIED_ONCE,
     TRIED_TIMES,
     TRIED_UP_TO,
@@ -103,6 +105,7 @@ from threetears.evals.analysis.report.luck_words import (
     NO_SIGN_FROM,
     luck_band,
     luck_said,
+    too_few_cases,
 )
 from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
@@ -112,6 +115,7 @@ from threetears.evals.analysis.report.setting_words import arm_is_said, left_alo
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
+from threetears.evals.analysis.stats import paired_detectable_difference
 from threetears.evals.kernel.report_doc import NAME_CHARS, PageCompare
 
 __all__ = ["compare_table", "compared_measures", "compared_with"]
@@ -506,6 +510,16 @@ def _others_said(
     return OTHERS_SAID.format(measure=name, base=base, others="; ".join(parts))
 
 
+def _clearly_behind(
+    report_input: ReportInput, compared: Sequence[Contrast], places: Sequence[_Place], arm: str, measure: str
+) -> bool:
+    """Whether an arm is clearly worse on a test and likely or clearly better on none."""
+    held = [_contrast(compared, place, arm, measure) for place, _ in places]
+    read = [luck for one in held if one is not None and (luck := contrast_luck(report_input, one)) is not None]
+    worse = any(one.better is False and luck_band(one.luck) == "clear" for one in read)
+    return worse and not any(one.better and luck_band(one.luck) != "chance" for one in read)
+
+
 def _reader_name(report_input: ReportInput, measure: str, look: PageLook) -> str:
     if measure == TRIAL_PASS_NAME:
         return PASS_RATE_NAME
@@ -554,21 +568,56 @@ def _least_to_most(counts: Sequence[int], forms: PageForms) -> str:
 def _missed_said(
     report_input: ReportInput, places: Sequence[_Place], arms: Sequence[str], base: str, forms: PageForms
 ) -> str:
-    """How big a gap in pass rate a run of this size could miss, so that "no sign of a difference" is not read as "the
-    same": the least to the most over the tests, each at its arm hardest to tell from the control. Empty where no test
-    states how far one case's change spreads."""
-    gaps: dict[_Place, int] = {}
+    """How big a real gap in pass rate the page's own words can miss on this many cases, so that "no sign of a
+    difference" is not read as "the same". It is the size of a plain paired test at the edge of "likely", so it says
+    nothing of the test that decides (:func:`_strict_reach_said`)."""
+
+    def size(aspect: str | None, arm: str) -> float | None:
+        cases = held_figure(f"settle.{TRIAL_PASS_NAME}.{aspect}.{arm}.{base}.cases", report_input)
+        readings = [one for held in report_input.aspects if held.id == aspect for one in held.readings]
+        precision = next((one.precision for one in readings if one.arm == arm), None)
+        spread = float(precision.case_spread or 0.0) if precision is not None else 0.0
+        if cases is None or not isinstance(cases.value, int | float) or spread <= 0:
+            return None
+        # Over so few cases the row says so itself, and a size read off a normal's tail would promise too much.
+        paired = int(cases.value)
+        return None if too_few_cases(paired) else paired_detectable_difference(paired, spread, alpha=LUCK_EDGE)
+
+    return _reach_said(MISSED_GAP, places, arms, size, forms)
+
+
+def _strict_reach_said(
+    report_input: ReportInput, places: Sequence[_Place], arms: Sequence[str], base: str, forms: PageForms
+) -> str:
+    """How big a gap in pass rate the test that decides would usually call on this many cases."""
+
+    def size(aspect: str | None, arm: str) -> float | None:
+        key = f"settle.{TRIAL_PASS_NAME}.{aspect}.{arm}.{base}.detectable_gap_strict"
+        figure = held_figure(key, report_input)
+        return float(figure.value) if figure is not None and isinstance(figure.value, int | float) else None
+
+    return _reach_said(STRICT_REACH, places, arms, size, forms)
+
+
+def _reach_said(
+    said: str,
+    places: Sequence[_Place],
+    arms: Sequence[str],
+    size: Callable[[str | None, str], float | None],
+    forms: PageForms,
+) -> str:
+    """A size in points over the tests, the least to the most, each at its arm hardest to tell from the control. Empty
+    where no test holds one."""
+    gaps = {}
     for place in places:
-        aspect, _ = place
-        keys = [f"settle.{TRIAL_PASS_NAME}.{aspect}.{arm}.{base}.detectable_gap" for arm in arms]
-        read = [figure.value for key in keys if (figure := held_figure(key, report_input)) is not None]
-        if sizes := [round(float(size)) for size in read if isinstance(size, int | float)]:
-            gaps[place] = max(sizes)
+        held = [points for arm in arms if (points := size(place[0], arm)) is not None]
+        if held:
+            gaps[place] = min(round(max(held)), 100)
     if not gaps:
         return ""
-    points = _least_to_most(list(gaps.values()), forms)
     on = MISSED_ON.format(places=listed([label_case(name) for _, name in gaps])) if len(gaps) < len(places) else ""
-    return MISSED_GAP.format(points=points, on=on, varies=SIZE_VARIES if len(set(gaps.values())) > 1 else "")
+    varies = SIZE_VARIES if len(set(gaps.values())) > 1 else ""
+    return said.format(points=_least_to_most(list(gaps.values()), forms), on=on, varies=varies)
 
 
 def _depth(
@@ -710,7 +759,7 @@ def compare_table(
     shared = _shared_notes(report_input, compared, read, control.name, look, forms, several=arms_said)
     groups: list[DocCompareGroup] = []
     unread: list[str] = []
-    missed = ""
+    missed = strict = ""
     for measure in compare.measures:
         shown = [place for place in places if place not in silent and (measure, place) not in ended]
         held = [(place, arm, read[measure, place, arm]) for place in shown for arm in arms]
@@ -722,8 +771,10 @@ def compare_table(
             head = _pass_head(report_input, [control.id, *arms], on, forms) if passes else titled
             spend = _is_spend(report_input, measure)
             groups.append(DocCompareGroup(measure=titled, head=head, spend=spend, passes=passes, rows=rows))
-            if passes:
+            # How far one case's change spreads is held against the control alone.
+            if passes and look.control is not None and look.control.id == control.id:
                 missed = _missed_said(report_input, shown, arms, control.id, forms)
+                strict = _strict_reach_said(report_input, shown, arms, control.id, forms)
             if missing := list(dict.fromkeys(place for place, _, row in held if row is None)):
                 named = listed([label_case(place_name) for _, place_name in missing])
                 unread.append(NOT_READ_ON.format(measure=name, places=named))
@@ -750,9 +801,9 @@ def compare_table(
     shown = [place for place in places if place not in silent and (first, place) not in ended]
     aspects = [place for place, _ in shown]
     others = {contrast.arm for contrast in compared if contrast.arm != control.id}
-    tried = ""
-    if figured and look.control is None and len(others) > 1:
-        tried = BEST_OF.format(others=label_case(forms.count_in_words(len(others))), base=control.name)
+    # A best is picked only among versions still in the running, and of two there is nothing to pick from.
+    running = [arm for arm in others if not _clearly_behind(report_input, compared, shown, arm, first)]
+    tried = BEST_OF if figured and look.control is None and len(running) > 1 else ""
     left = ""
     if look.control is None:
         left = _others_said(report_input, compared, shown, sorted(others - set(arms)), first, control.name, look, forms)
@@ -786,5 +837,5 @@ def compare_table(
         sure=sure,
         missed=missed,
         notes=lines[:room],
-        aside=" ".join(lines[room:]),
+        aside=" ".join(said for said in (*lines[room:], strict) if said),
     )
