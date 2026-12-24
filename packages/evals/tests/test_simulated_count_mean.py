@@ -338,13 +338,17 @@ def test_a_value_below_the_floor_takes_the_clipped_t_interval() -> None:
 
 
 def test_a_measure_with_a_declared_range_is_not_read_as_a_count() -> None:
-    """A rubric score on 1 to 5 keeps the t interval clipped to its scale."""
-    values, cases = [1.0, 2.0, 2.0, 5.0], [0, 1, 2, 3]
-    sem = clustered_standard_error(values, cases)
-    assert sem is not None
-    assert observed_mean_interval(values, cases=cases, value_range=(1.0, 5.0), floor=1.0) == mean_interval(
-        2.5, sem, 4, value_range=(1.0, 5.0)
-    )
+    """A rubric score on 1 to 5 takes the interval of a mean on its range (``tests/test_simulated_ranged_mean.py``),
+    whatever floor is passed beside the range: its upper end stays inside the scale, where the count's rule, which
+    knows no top, runs past it."""
+    values, cases = [4.0, 5.0, 5.0, 5.0], [0, 1, 2, 3]
+    scored = observed_mean_interval(values, cases=cases, value_range=(1.0, 5.0), floor=1.0)
+    counted = observed_mean_interval(values, cases=cases, floor=1.0)
+    assert scored == observed_mean_interval(values, cases=cases, value_range=(1.0, 5.0))
+    assert scored is not None and counted is not None
+    assert scored[1] == 5.0 < counted[1]
+    # Nor is it the t interval clipped to the scale: near the top its lower end reaches further.
+    assert scored[0] == pytest.approx(2.20, abs=0.01) and _clipped_t(values, cases)[0] == pytest.approx(3.95, abs=0.01)
 
 
 # =============================================================================
