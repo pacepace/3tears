@@ -104,6 +104,7 @@ from threetears.evals.analysis.report.keys.prices import (
     pooled_figures,
     price_frontier,
     priced_by_month,
+    priced_on,
 )
 from threetears.evals.analysis.report.keys.reads import cost_basis
 from threetears.evals.analysis.report.call import control_arm, surviving_options
@@ -640,6 +641,11 @@ def price_tradeoff(
             "the monthly volume is the whole campaign's, not one aspect's: prices are "
             f"{per_count(cost_basis(report_input).noun)}, and a month's cost (cost_per_month.<arm>, "
             "cost.gap.<arm>.<arm>.monthly) is a range from the least to the most over the aspects, never a sum"
+        )
+    if not frontier.cost_key and (alone := priced_on(report_input)):
+        notes.append(
+            f"every cost here is read {alone}, and several aspects hold one: the gap over them all, from the least to "
+            "the most, is cost.gap.<arm>.<arm>.per_1k, and .multiple as a ratio"
         )
     if frontier.axis.basis == "pooled" and any(
         figure.weights == "equal" for figure in pooled_figures(report_input, gain_key).values()

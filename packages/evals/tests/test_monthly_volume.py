@@ -7,7 +7,7 @@ a month. Held here, on campaigns built from a store and never on an input writte
 - the create and the update take it, at any time, and it freezes with no declaration, carries no time and is never
   listed as a criterion set late;
 - a campaign adopting another's aspects keeps the volume they all state;
-- a month's figure is an estimate, two significant figures from $100, and the page says about and what it multiplies;
+- a month's figure is an estimate, so the page says about and what it multiplies;
 - the input, the keys and the price facts read one volume and agree; over several aspects a month's cost is a range,
   never a sum, and no price per point is stated a month;
 - a campaign stating none reads as it did.
@@ -125,7 +125,7 @@ async def test_over_several_aspects_a_month_is_a_range_and_never_a_sum() -> None
     trade = price_tradeoff(held, "match")
     assert [option.monthly_cost.value for option in trade.frontier if option.monthly_cost] == [
         pytest.approx((400, 800)),
-        pytest.approx((520, 1600)),
+        pytest.approx((520, 1560)),
     ]
     assert all(step.monthly_cost_gap is None and step.monthly_per_point is None for step in trade.steps)
     assert any("never a sum" in note for note in trade.notes)

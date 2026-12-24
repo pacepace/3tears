@@ -621,7 +621,9 @@ _EVALS_BYTES = "73fb5f243405af52b5406e27ec7540ec8c531f940bca1556ecd94e14df63c8aa
 #: The editor's and the analyst's moved again when money came to read cents under $100 and whole dollars from it (owner
 #: ruling, 2026-12-24): the `usd` and `usd_whole` lines. The editor's moved too when one cost gap came to be read over the
 #: cases both arms ran, and a monthly cost over several aspects as a range over them (#1126).
-_EDITOR_BYTES = "68832403079398bd3c6d60afbc36e99ff473d908e54f74bcc3b1538018183291"
+#: Moved again when a cost gap over several aspects came to read from the least to the most, and a price to name the
+#: aspect it is read on (#1126): the `cost.gap.` and `price.` lines. Nothing else moved.
+_EDITOR_BYTES = "0b07ebbd9b60c1f143b6b126022726f0fc561112370060b6b2c6af29d0628675"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -653,7 +655,8 @@ _ANALYST_ACTIONS_BEFORE = [
 #: the keys of cost sources, multiples and likely ranges, and a contrast between two arms where neither is the control
 #: (see _EDITOR_BYTES), and again for money's one rule (see there too).
 #: Moved again for the sizes and cost of a reading's rerun (see _EDITOR_BYTES): ``settle_cases``'s page alone.
-_ANALYST_BYTES = "8fb911bd883837c91c5658dcf7d9059a660d20ddc23db6cb6af8d8a2e392f112"
+#: Moved again for the `cost.gap.` and `price.` lines (see _EDITOR_BYTES).
+_ANALYST_BYTES = "5bb622fcaaf4d507e331c229d5e9ad17f5687950f3679333555f2dcf032220e2"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

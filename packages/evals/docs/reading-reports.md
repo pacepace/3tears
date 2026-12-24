@@ -964,10 +964,12 @@ host's ([who sets the prices](cost-and-budgets.md#who-sets-the-prices)). Monthly
 campaign states a volume (`volume_per_month`, on `campaign_create` or `campaign_update`: an estimate is enough). It is a
 price scale and no criterion, so stating or changing it after results exist is never listed as set late; a report
 already written keeps the volume it was written with until it is regenerated. A figure a month is this eval's cost
-times that volume, so it is an estimate: two significant figures from $100 (`$1,200`), and the strip says `About` and
+times that volume, so it is an estimate, and the strip says `About` and
 what it multiplies, as Method does once. The volume is the whole campaign's, so where several aspects hold a cost a
 month's cost is a range from the least to the most over them, never a sum, and a price per point is stated per 1,000
-only.
+only. What two arms' costs are apart, per 1,000 and as a multiple (`cost.gap.`), is that range too (`2.6 to 3.9 times`).
+A price sets one aspect's cost beside its gain, so it cannot be: it names the aspect it reads
+(`+$16.00 (on arrival alone)`).
 
 **A report over evidence that has since moved says so.** A report reads the evidence frozen when it was written. Once
 the campaign holds other runs, or a run the report read unfinished has finished, the page the campaign is served opens
