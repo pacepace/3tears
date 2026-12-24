@@ -20,10 +20,17 @@ second. PostgreSQL refuses none of these for a conflict.
 as `asyncpg.SerializationError` or `asyncpg.DeadlockDetectedError`, as on a direct pool, where it was
 `DataLayerUnavailableError`: a read as well as a write, a statement as well as a COMMIT.
 
-**Changed:** a call that commits as it goes raises `DataLayerUnavailableError` for those two refusals, on every store,
-because what ran before the refusal stays committed and running the call again could write it twice: a load from files
-(`load_files`), and a batch run statement by statement (`execute_batch(..., transaction=False)`). Through the broker
-both did already; a direct pool and BigQuery raised the asyncpg error. The refusal is the error's `__cause__`.
+**Changed:** a call that commits as it goes raises `DataLayerUnavailableError` for those two refusals, because what
+committed before the refusal stays, and running the call again could write it twice. The refusal is the error's
+`__cause__`. Each such call:
+
+- a load from files (`load_files`, a collection's or a store's), whichever step was refused, the delete of the prefixes
+  it replaces included: on a direct pool it raised the asyncpg error;
+- a batch run statement by statement (`execute_batch(..., transaction=False)`): on a direct pool and on BigQuery it
+  raised the asyncpg error;
+- `SqlL3Backend`'s `upsert_many`, `delete_many`, `delete_many_returning` and a stamped table's `mark_gone`, given no
+  connection and sent as more than one statement: on a direct pool they raised the asyncpg error. Sent as one statement,
+  or on a transaction, they still do, since nothing landed.
 
 **Consumers:** the hub must name `sqlstate` on the failed reply of a statement or a COMMIT refused with 40001 or 40P01
 (`l3.tx.*` and the statement doors), as it does for a constraint violation. Until it does, a pod still sees
@@ -31,8 +38,11 @@ both did already; a direct pool and BigQuery raised the asyncpg error. The refus
 catches only `DataLayerUnavailableError` around any statement, a read or a write, to try it again, catches
 `asyncpg.SerializationError` and `asyncpg.DeadlockDetectedError` as well: the `retry_on=` a pod gives
 `BackgroundOperation.start_when_needed` or `CoalescedOperation.start_when_needed` among them. Code over a direct pool
-that ran a whole load again on one of the two types catches `DataLayerUnavailableError`, and first reads what landed. A `CallerTransaction` cannot run its caller's body again, so it still raises the refusal; a caller whose body is
-safe to run again wraps the block in `threetears.core.utils.retry_serialization_conflicts`, as its docstring now says.
+that ran one of the calls above again on one of the two types, or over BigQuery a batch run statement by statement,
+catches `DataLayerUnavailableError`, and first reads what landed. Code that already runs such a call again on
+`DataLayerUnavailableError`, as an outage, now does so for these refusals too, and reads what landed first as well. A
+`CallerTransaction` cannot run its caller's body again, so it still raises the refusal; a caller whose body is safe to
+run again wraps the block in `threetears.core.utils.retry_serialization_conflicts`, as its docstring now says.
 
 ### core: work the database refused and that is run again says so
 

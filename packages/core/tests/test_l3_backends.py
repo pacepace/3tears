@@ -31,6 +31,7 @@ from threetears.core.backends import (
     parse_rowcount,
 )
 from threetears.core.collections.schema_backed import STRING_TYPE, Column, TableSchema
+from threetears.core.ddl.row_epoch import ROW_STAMPED
 from threetears.core.exceptions import DataLayerUnavailableError
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.core.utils import retry_serialization_conflicts
@@ -636,6 +637,68 @@ async def test_a_batch_run_statement_by_statement_is_run_once_when_refused_part_
     with pytest.raises(DataLayerUnavailableError, match="could not serialize access"):
         await retry_serialization_conflicts(unit, attempts=3, first_wait=0)
     assert pool.ran == ["UPDATE 1", "UPDATE 2"]
+
+
+class _RefusesStatement:
+    """a direct pool whose ``at``-th statement is refused as YugabyteDB refuses a contended one."""
+
+    def __init__(self, at: int) -> None:
+        self.at = at
+        self.sent = 0
+
+    def _send(self) -> None:
+        self.sent += 1
+        if self.sent == self.at:
+            raise asyncpg.SerializationError("could not serialize access")
+
+    async def execute(self, query: str, *params: Any) -> str:
+        self._send()
+        return "UPDATE 1"
+
+    async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
+        self._send()
+        return []
+
+
+_PLAIN = TableSchema(name="widgets", primary_key="id", columns=[Column("id", STRING_TYPE)], l1_eviction=TEST_L1_TABLE)
+_STAMPED = TableSchema(
+    name="stamped_widgets",
+    primary_key="id",
+    columns=[Column("id", STRING_TYPE)],
+    row_epoch=ROW_STAMPED,
+    l1_eviction=TEST_L1_TABLE,
+)
+
+
+@pytest.mark.parametrize("write", ["upsert_many", "delete_many", "delete_many_returning", "mark_gone"])
+async def test_a_bulk_write_on_no_transaction_refused_part_way_is_run_once(write: str) -> None:
+    """Flips if a bulk write of several statements handed no connection, each its own commit, raises the error that says
+    nothing landed once a statement of it committed: run again, a delete would answer without the rows its first run
+    deleted, and a plain insert would meet its own. Of one statement, nothing landed, and the database's error says so."""
+
+    async def sent(pool: _RefusesStatement, max_rows: int) -> None:
+        store = SqlL3Backend(pool)
+        for schema in (_PLAIN, _STAMPED):
+            store.register_schema(schema.name, schema)
+        keys = [["a"], ["b"]]
+
+        async def unit() -> None:
+            if write == "upsert_many":
+                await store.upsert_many("widgets", [{"id": "a"}, {"id": "b"}], max_rows=max_rows, max_bytes=1 << 20)
+            elif write == "mark_gone":
+                await store.mark_gone("stamped_widgets", keys, epoch=7, scope=None, max_rows=max_rows, conn=None)
+            else:
+                await getattr(store, write)("widgets", keys, max_rows=max_rows)
+
+        await retry_serialization_conflicts(unit, attempts=2, first_wait=0)
+
+    several = _RefusesStatement(at=2)
+    with pytest.raises(DataLayerUnavailableError, match="could not serialize access"):
+        await sent(several, 1)
+    assert several.sent == 2
+    one = _RefusesStatement(at=1)
+    await sent(one, 10)
+    assert one.sent == 2, "one statement, nothing landed: run again"
 
 
 class _CuttingSqlitePool:

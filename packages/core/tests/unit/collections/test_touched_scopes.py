@@ -258,11 +258,12 @@ async def test_a_direct_loads_files_that_fit_one_transaction_commit_in_it_with_o
 
 class _RefusingL3(_L3):
     """:class:`_L3` whose first ``refusals`` touches are refused as YugabyteDB refuses one that lost every re-run of its
-    own, the transaction's rows gone with it."""
+    own, the transaction's rows gone with it; ``later``, the copies after the first commit are refused instead."""
 
-    def __init__(self, refusals: int) -> None:
+    def __init__(self, refusals: int, *, later: bool = False) -> None:
         super().__init__()
         self.refusals = refusals
+        self.later = later
 
     @asynccontextmanager
     async def transaction(self, **options: Any) -> AsyncIterator[None]:
@@ -275,12 +276,21 @@ class _RefusingL3(_L3):
             raise
 
     async def execute(self, query: str, *args: Any) -> str:
-        if "SET last_epoch" in query and self.refusals > 0:
+        if "SET last_epoch" in query and not self.later:
+            self._refuse()
+        return await super().execute(query, *args)
+
+    async def copy_records_to_table(self, table_name: str, *, records: Any, columns: Any, **options: Any) -> str:
+        if self.later and self.commits:
+            self._refuse()
+        return await super().copy_records_to_table(table_name, records=records, columns=columns, **options)
+
+    def _refuse(self) -> None:
+        if self.refusals > 0:
             self.refusals -= 1
             raise asyncpg.SerializationError(
                 "could not serialize access due to concurrent update (yb_max_query_layer_retries set to 60 are exhausted)"
             )
-        return await super().execute(query, *args)
 
 
 async def _load_two_transactions(l3: _L3, tmp_path: Path, epoch: int) -> int:
@@ -316,16 +326,19 @@ async def test_a_load_whose_touch_yugabytedb_refuses_with_a_conflict_runs_that_t
     assert l3.last_epoch == {"state:TX": epoch}
 
 
+@pytest.mark.parametrize(
+    ("later", "committed"), [(False, []), (True, [["rows", "touch"]])], ids=["its_first_transaction", "a_later_one"]
+)
 async def test_a_load_refused_every_time_is_no_error_that_asks_to_run_the_load_again(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, later: bool, committed: list[list[str]]
 ) -> None:
     """Flips if a load whose every run is refused answers as though it loaded, keeps running it, or raises the conflict
     itself: a load commits as it goes, so its caller must not take the refusal of one transaction for the load's."""
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-    l3 = _RefusingL3(refusals=100)
+    l3 = _RefusingL3(refusals=100, later=later)
     with pytest.raises(DataLayerUnavailableError, match="could not serialize access .*40001"):
         await _load_two_transactions(l3, tmp_path, next_epoch())
-    assert l3.commits == [] and l3.rows == [], (l3.commits, l3.rows)
+    assert (l3.commits, len(l3.rows)) == (committed, 2 * len(committed)), (l3.commits, l3.rows)
     assert l3.refusals == 95, "five runs of the one transaction, then the refusal"
 
 

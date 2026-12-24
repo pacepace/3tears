@@ -78,6 +78,9 @@ and taking raw statements itself, as an asyncpg connection does. A transaction i
   `asyncpg.InFailedSQLTransactionError` and the block's end rolls back.
 - Inside a transaction a collision with another writer is raised to the caller (`asyncpg.SerializationError`), not
   retried: the store cannot replay the block. Run the block again.
+- `execute_batch(..., transaction=False)` commits each statement as it runs. When another writer ends one of them, the
+  batch raises `DataLayerUnavailableError`, not `asyncpg.SerializationError`: the statements before it stay committed, so
+  read what landed before sending the batch again.
 - **Transactions do not nest.** BigQuery has no savepoint; a transaction opened on a connection that holds one is
   refused (`RuntimeError`).
 - **A transaction reads no table made after it began.** The store creates or checks every registered table before a

@@ -34,7 +34,7 @@ import math
 import operator
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
@@ -1575,6 +1575,24 @@ class _LedRead:
         return read.rows
 
 
+def _in_parts(what: str, statements: int, conn: Any) -> AbstractContextManager[None]:
+    """the context of a bulk write of ``statements`` statements: :func:`committing_in_parts` when each commits by itself
+    (more than one, on no caller's connection and no request's), else none: one statement, or a transaction, landed
+    nothing when it was refused, and says so with the database's own error.
+
+    :param what: the write, for the message
+    :ptype what: str
+    :param statements: the statements it sends
+    :ptype statements: int
+    :param conn: the caller's connection; None for the pool
+    :ptype conn: Any
+    :return: the context
+    :rtype: AbstractContextManager[None]
+    """
+    alone = conn is None and _request_l3_conn.get() is None
+    return committing_in_parts(what) if alone and statements > 1 else nullcontext()
+
+
 class SqlL3Backend:
     """An :class:`L3Backend` + :class:`DurableStore` over an asyncpg-shaped pool.
 
@@ -1745,6 +1763,9 @@ class SqlL3Backend:
     ) -> list[Any]:
         """Run ``{query, params}`` dicts atomically in one transaction when ``transaction``; else each commits as it
         runs, and the batch never raises an error that asks for it to be run again (:func:`committing_in_parts`).
+
+        Under a request's bound connection the batch joins that request's transaction whichever ``transaction`` says:
+        nothing of it commits by itself, so a refusal is raised as the database's own error.
         """
         bound = _request_l3_conn.get()
         if bound is not None:
@@ -1932,6 +1953,8 @@ class SqlL3Backend:
         :rtype: int
         :raises ValueError: when no schema is registered for ``table``, or the rows disagree on
             which columns they supply
+        :raises DataLayerUnavailableError: when, on no transaction, one of several statements is refused with a
+            conflict or a deadlock: those before it stay committed (:func:`committing_in_parts`)
         """
         schema = self._schemas.get(table)
         if schema is None:
@@ -2084,7 +2107,8 @@ class SqlL3Backend:
                 if len(batch) * len(columns) > _STATEMENT_ON_THREAD_PARAMS
                 else _bulk_statement(schema, columns, batch, texts)
             )
-            await self._execute(sql, *params, conn=conn)
+            with _in_parts("a bulk upsert", len(batches), conn):
+                await self._execute(sql, *params, conn=conn)
             written += len(batch)
         return written
 
@@ -2992,10 +3016,13 @@ class SqlL3Backend:
         :rtype: int
         :raises ValueError: when no schema is registered for ``table``, ``max_rows`` is under one,
             a key is not as wide as the table's key, or no key column has an array form
+        :raises DataLayerUnavailableError: when, on no transaction, one of several statements is refused with a
+            conflict or a deadlock: those before it stay committed (:func:`committing_in_parts`)
         """
         _, named, statements = await self._planned_delete(table, keys, max_rows=max_rows)
-        for sql, args in statements:
-            await self._execute(sql, *args, conn=conn)
+        with _in_parts("a bulk delete", len(statements), conn):
+            for sql, args in statements:
+                await self._execute(sql, *args, conn=conn)
         _logger.debug(
             "key-led delete",
             extra={"extra_data": {"table": table, "keys": len(named), "statements": len(statements)}},
@@ -3029,6 +3056,9 @@ class SqlL3Backend:
         :rtype: dict[tuple[Any, ...], dict[str, Any]]
         :raises ValueError: when no schema is registered for ``table``, ``max_rows`` is under one, a key is
             not as wide as the table's key, or no key column has an array form
+        :raises DataLayerUnavailableError: when, on no transaction, one of several statements is refused with a
+            conflict or a deadlock: those before it stay committed, and the rows they returned are lost with the call
+            (:func:`committing_in_parts`)
         """
         schema, named, statements = await self._planned_delete(table, keys, max_rows=max_rows)
         # each key as the caller named it under the key bound, and each statement's returned rows read, on a worker
@@ -3042,7 +3072,8 @@ class SqlL3Backend:
         )
         found: dict[tuple[Any, ...], dict[str, Any]] = {}
         for sql, args in statements:
-            rows = await self._fetch(schema_sql.returning_rows_sql(schema, sql), *args, conn=conn)
+            with _in_parts("a bulk delete returning its rows", len(statements), conn):
+                rows = await self._fetch(schema_sql.returning_rows_sql(schema, sql), *args, conn=conn)
             if len(rows) * len(schema.columns) > _STATEMENT_ON_THREAD_PARAMS:
                 await asyncio.to_thread(
                     _returned_rows_emptied, schema, rows, callers, found, asyncio.get_running_loop()
@@ -3280,7 +3311,11 @@ class SqlL3Backend:
         epoch_column = quote_identifier(EPOCH_COLUMN)
         gone = quote_identifier(GONE_COLUMN)
         # every row carries the delete's one stamp, and each statement says so
-        with stamping_write(_stamp_of(schema, epoch), table=schema.name):
+        with (
+            # on the pool with no caller's connection, a request's bound one or not
+            committing_in_parts("a bulk gone mark") if conn is None and len(columns[0]) > max_rows else nullcontext(),
+            stamping_write(_stamp_of(schema, epoch), table=schema.name),
+        ):
             await update_keyed(
                 self._pool if conn is None else conn,
                 schema.name,

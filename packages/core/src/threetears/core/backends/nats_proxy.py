@@ -1474,7 +1474,8 @@ class NatsProxyL3Backend:
         :ptype reason: str | None
         :return: nothing
         :rtype: None
-        :raises DataLayerUnavailableError: if the broker refuses or does not answer
+        :raises DataLayerUnavailableError: when the broker does not answer, on a failed reply, or as
+            :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         payload = self._truncate_payload(table, namespace)
         if reason is not None:
@@ -2825,7 +2826,8 @@ class _ProxyConnection:
         :return: the rows deleted, or for a versioned table the run markers written
         :rtype: int
         :raises ValueError: outside an open transaction
-        :raises DataLayerUnavailableError: on a broker error, or a broker without the request
+        :raises DataLayerUnavailableError: on a failed reply (a broker without the request among them), or as
+            :meth:`NatsProxyL3Backend.raise_for_failed_reply`
         """
         if self.tx_id is None:
             raise ValueError("delete_prefixes runs only inside an open transaction (l3.tx.delete_prefixes)")
@@ -3710,8 +3712,9 @@ class _ProxyTransaction:
         :ptype exc_tb: Any
         :return: None
         :rtype: None
-        :raises DataLayerUnavailableError: when the commit fails or goes unanswered; a rollback that
-            fails or goes unanswered is logged, so the exception that ended the transaction is the one raised
+        :raises DataLayerUnavailableError: when the commit goes unanswered or fails, or as
+            :meth:`NatsProxyL3Backend.raise_for_failed_reply` for its failed reply; a rollback that fails or goes
+            unanswered is logged, so the exception that ended the transaction is the one raised
         """
         tx_id = self._connection.tx_id
         if tx_id is None:

@@ -19,9 +19,9 @@ Failure Handling"); the attempt was aborted, so retrying it is safe on the same 
 The unit is re-run whole, so it must be safe to run again: idempotent, or reading again what it decides on (a
 lookup before an insert). A conflict or a deadlock aborts the statement's transaction, so a unit that is ONE
 transaction left nothing written when it failed. A unit of several is run again from its first, those that committed
-included: each must be safe to repeat (an upsert, a delete by key). The two calls that commit as they go and are not
-safe to repeat, a load from files and a batch run statement by statement, never raise these errors
-(``utils/_run_again.py``), so handed here they are run once.
+included: each must be safe to repeat (an upsert, a delete by key). One store or collection call that commits as it
+goes, a load from files or a batch run statement by statement among them, never raises these errors
+(``utils/_run_again.py`` names each), so handed here it is run once.
 
 **A unit run again says so.** A refusal that is run again reaches no caller, so it is recorded here: a WARNING at the
 unit's first refusal; an INFO with its runs and seconds when a later run answers (one refused at its last run is raised,
