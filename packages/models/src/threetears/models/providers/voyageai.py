@@ -38,6 +38,8 @@ if _voyageai_installed():
 _VOYAGEAI_IMPORT_ERROR: ImportError | None = None
 try:
     from langchain_voyageai import VoyageAIEmbeddings
+
+    from threetears.models.providers._voyageai_proxy import EnvProxiedVoyageAIEmbeddings
 except ImportError as _exc:  # NOSILENT: the voyageai extra is optional; the factory names it
     _VOYAGEAI_IMPORT_ERROR = _exc
 
@@ -63,6 +65,9 @@ def create_voyageai_embedding(
     the Python 3.14 voyageai compat shim is applied when this module loads,
     before the upstream package is imported, so the legacy Pydantic-v1
     multimodal models do not explode at import time.
+
+    its async calls go through the proxy ``HTTPS_PROXY`` / ``HTTP_PROXY`` name for
+    the API host, unless ``NO_PROXY`` covers it; with none set they connect directly.
 
     :param api_key: API key for VoyageAI authentication
     :ptype api_key: str
@@ -92,7 +97,8 @@ def create_voyageai_embedding(
         kwargs["output_dimension"] = embedding_dimensions
     kwargs.update(extra_kwargs)
 
-    model: VoyageAIEmbeddings = VoyageAIEmbeddings(**kwargs)
+    # its async calls go through the proxy the environment names; voyageai's own async session reads none
+    model: VoyageAIEmbeddings = EnvProxiedVoyageAIEmbeddings(**kwargs)
     return model
 
 
