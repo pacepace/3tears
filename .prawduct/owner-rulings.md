@@ -1302,3 +1302,14 @@ to ask. The sessions' readings, not the owner's words: a pass rule declared afte
 the every-check figure beside it; with no rule declared nothing changes; a check measure declared a guardrail stops
 failing trials only under a declared rule. Not covered: a paid run or report write, a tag, a merge into develop or
 main, replacing the strict statistical test, or reordering the judge's prompt.
+
+**2026-12-24 (what "shown" promises; "maybe" over 10% luck; the wave's landing plan; the certification).** Asked in one
+closing list, the owner: "Yes to all, except possibly 4. I still worry that this "certification" is empty ceremony that
+burns wall clock. Is it truly useful? If so great, keep it and do it." So, in the session's wording: (1) "shown better"
+and "shown worse" promise that the gap is more than luck on the cases tested, and the page says it can miss a kind of
+failure never tested; "safe to switch" claims keep the stricter test; (2) "maybe better" and "maybe worse" read "no clear
+difference" where the luck figure is over 10%, with the figure still beside them; (3) the pages sent merge as they are;
+(4) develop merges into the wave before its last checks. Item 4 of the plan (certify, run the suite, merge, push) is
+approved except the certification, which stays only if the session finds it useful. Housekeeping is approved too: a
+backlog item for the flaky `test_delta_fold.py` test, and deleting the merged remote branches. Not covered: a merge into
+develop or main, a tag, or a paid run.
