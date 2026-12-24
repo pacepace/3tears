@@ -5,6 +5,11 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-22 (monad-1 is ours to look after).** Asked to tell monad-1's owner about the YugabyteDB suite's stalls
+there, the owner: "We have to solve this ourselves, those slots were gifted in the condition he not have to manage it.
+What can we fix our side, or in testament?" So a fault that shows on a lent runner is fixed in this repo or in
+testament, and its owner is not asked to act.
+
 **2026-12-22 (the unit suite's retry goes back).** Asked whether to restore the retry in #1558 and #1447: "Yes retry
 back in both, after confirming it does not in fact hide flaky tests. I think the opposite is true: without the retry,
 nothing logs the fact failed once and passed the second time, because models or scripts will just retry themselves or
@@ -482,3 +487,8 @@ failed = 1`, chunk 03) and asked whether to drop it from both, close #1379 and f
 owner: "yes to all". This withdraws part (2) of the 2026-12-15 test-speed ruling (the retry; fixing the worst flakes
 stands). The same answer covers bringing #1558, #1601 and `evals/main` up to date with develop and pushing them, and
 taking #1618 (tagged in discodon-search-extract.34) into `evals/main`. Not granted: merging into `develop` or `main`.
+
+**2026-12-23 (the YugabyteDB batch groups go to develop as a pull request).** Asked whether to open a pull request into
+develop for Chunk 05 of the test-speed plan (the tests that share a migrated schema run in one batch on YugabyteDB;
+measured at 34,062 s of test time against 64,891 s ungrouped), the owner: "yes open PR but don't merge it". The
+maintainer merges. The question's wording is the session's; only the quoted words are the owner's.

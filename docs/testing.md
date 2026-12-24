@@ -742,6 +742,7 @@ process's `db_container` is then a one-node YugabyteDB cluster of its own, start
 | URL | `postgresql://yugabyte:yugabyte@<address>:5433/test`: YSQL authentication on, as in production |
 | start | about 7 s alone; a batch's tests then share the cluster, as they share a Postgres |
 | per runner | at most 4 batches at once (`max_batches_per_runner`): each cluster is about 0.7 GB resident, capped at 3 GB |
+| batches | the tests that take a package's migrated schema (`applied_schema`) carry an `xdist_group`, at most four a test directory, and the suite runs under `--dist loadgroup`, so a group shares one batch and one migration (`tests/require_services.py`). A test that migrates a schema of its own carries none |
 
 A run on YugabyteDB proves the database, so `tests/require_services.py` leaves out what a second engine cannot change:
 the integration tests that never reach `db_container` (directly or through a fixture over it), and those marked
