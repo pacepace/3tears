@@ -11,6 +11,8 @@ forms (:func:`tier_sentence`), and this module may import them.
 
 from __future__ import annotations
 
+from typing import Final
+
 
 from threetears.evals.analysis.arms import short_digest
 from threetears.evals.analysis.depth import times
@@ -223,15 +225,15 @@ def frontier_text(result: FrontierResult) -> str:
 
 def tier_sentence_in(tier: JudgeEvidenceTier, forms: PageForms) -> str:
     """One sentence a report states for a judge's tier on a dimension: the tier, and the two measurements behind it,
-    every figure (a kappa, its bounds and bar, a temperature, a count of cases) printed by ``forms``, the forms of the
-    page it is printed on.
+    how many scores the two sides agreed on, never a kappa (#1208). A temperature and a count of cases are printed by
+    ``forms``, the forms of the page it is printed on.
 
     :param tier: The tier as decided.
     :param forms: The forms of the page the sentence is printed on, which print its every figure by the lone figure
         rule.
     :return: The sentence, naming the judge (its config, when one asked, its temperature and the request settings its
         calls were sent with), the tier and each criterion's
-        agreement, pairs and results against its bar — and, for a tier read from a stored judge profile, the profile,
+        counts and whether they are enough — and, for a tier read from a stored judge profile, the profile,
         when and on which cases it was measured, and what the campaign's own evidence read.
     """
     judge = tier.judge_model or "an unnamed judge"
@@ -251,7 +253,7 @@ def tier_sentence_in(tier: JudgeEvidenceTier, forms: PageForms) -> str:
     name = f"{tier.rubric_dim}, on each unit" if tier.per_unit else tier.rubric_dim
     measured = (
         f"{name} ({judge}): {tier.tier} — agreement with people "
-        f"{_criterion_words(tier.calibration, forms)}; with its own repeats {_criterion_words(tier.separation, forms)}."
+        f"{_criterion_words(tier.calibration)}; with its own repeats {_criterion_words(tier.separation)}."
     )
     consulted = tier.consulted_profile
     if consulted is not None:
@@ -259,8 +261,8 @@ def tier_sentence_in(tier: JudgeEvidenceTier, forms: PageForms) -> str:
             f"{measured} This campaign's evidence decided no tier, so it consulted the judge's stored profile "
             f"{consulted.profile_id}, measured at {consulted.measured_at} on {forms.lone(consulted.cases).text} frozen "
             f"cases (case set {consulted.case_set_fingerprint[:12]}, runs {', '.join(consulted.run_ids)}), which is "
-            f"undetermined too: agreement with the labels {_criterion_words(consulted.calibration, forms)}; with its own "
-            f"repeats {_criterion_words(consulted.separation, forms)}."
+            f"undetermined too: agreement with the labels {_criterion_words(consulted.calibration)}; with its own "
+            f"repeats {_criterion_words(consulted.separation)}."
         )
     profile = tier.from_profile
     if profile is None:
@@ -271,40 +273,36 @@ def tier_sentence_in(tier: JudgeEvidenceTier, forms: PageForms) -> str:
         f"{name} ({judge}): {tier.tier}, read from the judge's stored profile {profile.profile_id}, "
         f"measured at {profile.measured_at} on {forms.lone(profile.cases).text} frozen cases (case set "
         f"{profile.case_set_fingerprint[:12]}, runs {', '.join(profile.run_ids)}) — agreement with the labels "
-        f"{_criterion_words(tier.calibration, forms)}; with its own repeats {_criterion_words(tier.separation, forms)}. This "
-        f"campaign's own evidence decided no tier: agreement with people {_criterion_words(profile.own_calibration, forms)}; "
-        f"with its own repeats {_criterion_words(profile.own_separation, forms)}."
+        f"{_criterion_words(tier.calibration)}; with its own repeats {_criterion_words(tier.separation)}. This "
+        f"campaign's own evidence decided no tier: agreement with people {_criterion_words(profile.own_calibration)}; "
+        f"with its own repeats {_criterion_words(profile.own_separation)}."
     )
 
 
-def _criterion_words(criterion: TierCriterion, forms: PageForms) -> str:
-    """A criterion as a clause: its agreement, bounds, pairs and results against the bar, and what it still needs,
-    each figure by the lone figure rule, in ``forms``."""
-    bar = f"(bar {forms.lone(criterion.threshold).text} over at least {criterion.min_results} results)"
+#: What agreement says when one side of it never varied: nothing, however high the count (#1208).
+_ONE_VERDICT: Final = "one side gave every answer the same score, so it cannot show whether the judge tells them apart"
+
+
+def _criterion_words(criterion: TierCriterion) -> str:
+    """A criterion as a clause: how many scores the two sides agreed on, over how many results, whether that is
+    enough beyond chance, and what it still needs. No kappa is printed: it is what decides, not what a reader reads."""
     needed = criterion.results_needed
     if criterion.n == 0:
-        return f"not measured {bar} — needs {criterion.min_results} results"
-    if criterion.agreement is None:
-        # Undefined kappa below the floor is still short of the floor: the results it needs are stated as they are
-        # for a defined one, so the sentence never reads as though only the kappa were missing.
-        undefined = f"undefined over {criterion.n} pairs from {criterion.results} results {bar}"
-        return f"{undefined} — needs {needed} more results" if needed is not None else undefined
-    over = f"over {criterion.n} pairs from {criterion.results} results"
-    if criterion.interval is not None:
-        low, high = criterion.interval
-        over = f"(bounds {forms.lone(low).text} to {forms.lone(high).text}) {over}"
-    verdict = {
-        "met": "meets",
-        "not_met": "misses",
-        "undecided": "undecided — the bounds straddle",
-        "insufficient": "too few results for" if criterion.results < criterion.min_results else "no bounds for",
-    }[criterion.state]
-    clause = f"{forms.lone(criterion.agreement).text} {over}, {verdict} {bar}"
-    if needed is not None and criterion.state == "insufficient":
-        clause += f" — needs {needed} more results"
-    elif needed is not None:
-        clause += f" — about {needed} more results would decide it if agreement holds"
-    return clause
+        return f"not measured (needs {criterion.min_results} results)"
+    said = f"on {criterion.agreed} of {criterion.n} scores" if criterion.agreed is not None else "measured"
+    if criterion.one_verdict or criterion.agreement is None:
+        return f"{said}, but {_ONE_VERDICT}"
+    said = f"{said} over {criterion.results} results"
+    if criterion.state == "met":
+        return f"{said}, enough beyond chance"
+    if criterion.state == "not_met":
+        return f"{said}, too little beyond chance"
+    if criterion.state == "undecided":
+        more = f"; about {needed} more results would decide it if agreement holds" if needed is not None else ""
+        return f"{said}, not yet clearly enough beyond chance{more}"
+    if needed is not None:
+        return f"{said}, too few to judge by (needs {needed} more results)"
+    return f"{said}, which vary too little to judge by"
 
 
 def tier_sentence(tier: JudgeEvidenceTier) -> str:

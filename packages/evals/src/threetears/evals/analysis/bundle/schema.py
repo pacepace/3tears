@@ -1021,6 +1021,28 @@ class JudgedArm(EvalDocumentModel):
             "different shares of cells unread."
         ),
     )
+    n_claim_unchecked: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a claim truth reading: cells with nothing on record as able to check their claims (no key fact, case "
+            "document or web search), left out of `n` and the mean and counted as no loss: not checked, never 0 false "
+            "claims. A cell stored before its tally recorded this counts only where no cell read with it shows any "
+            "claim was checked. Counted as unread, beside lost cells, by the test that withholds a reading whose arms "
+            "left different shares of cells unread."
+        ),
+    )
+    n_claims_dropped: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a claim reading that is no groundedness reading: claims (items, not cells) the extraction dropped over "
+            "the arm's cells, since what the model copied could not be found in the output. None has a verdict, so an "
+            "arm that lost more of them can read fewer false claims. Read off the tallies' `dropped`."
+        ),
+    )
     n_web_skipped: int = Field(
         default=0,
         ge=0,
@@ -4869,6 +4891,9 @@ _ADDED_SINCE_V2: Final[frozenset[str]] = frozenset(
     # How many results each run of an aspect with an unfinished one was launched to produce, and how many are missing
     # (`run_summaries[]`), which a page says of what stopped.
     | {"n_planned", "n_missing"}
+    # An arm's cells whose claims nothing could check, and the items its claims extraction dropped
+    # (`judged_measures[].arms[]`), and the counts a judge's agreement is said in (`judge_evidence_tiers[]`).
+    | {"n_claim_unchecked", "n_claims_dropped", "agreed", "one_verdict"}
 )
 
 

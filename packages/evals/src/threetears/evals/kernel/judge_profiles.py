@@ -214,12 +214,14 @@ class EvalJudgeProfile(EvalDocumentModel):
             people.results if people else 0,
             people.agreement if people else None,
             people.interval if people else None,
+            agreed=round(people.n * people.exact_agreement) if people else None,
         )
         separation = separation_criterion(
             itself.n if itself else 0,
             itself.results if itself else 0,
             itself.agreement if itself else None,
             itself.interval if itself else None,
+            agreed=round(itself.n * itself.exact_agreement) if itself else None,
         )
         return calibration, separation
 

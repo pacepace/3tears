@@ -384,6 +384,14 @@ class DimensionAgreement(EvalDocumentModel):
     exact_agreement: float = Field(
         ge=0.0, le=1.0, description="The share of pairs where judge and person gave the same score."
     )
+    one_verdict: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether, for every person, one side gave every pair one score: the kappas are then 0 or undefined whatever "
+            "the two agreed on. Left out while False."
+        ),
+    )
     kappa: float | None = Field(
         description=(
             "Cohen's kappa, unweighted, of the judge against each person over the results that person rated, "
@@ -673,6 +681,7 @@ def _agreement_of(paired: _PairedRatings) -> JudgeAgreement:
                 results=numbers.results,
                 raters=numbers.raters,
                 exact_agreement=numbers.exact_agreement,
+                one_verdict=numbers.one_verdict,
                 kappa=numbers.kappa,
                 weighted_kappa=numbers.weighted_kappa,
                 agreement_interval=numbers.interval,
@@ -789,6 +798,7 @@ class _AgreementNumbers(NamedTuple):
     weighted_kappa: float | None
     cannot_tell: int
     interval: tuple[float, float] | None
+    one_verdict: bool
 
 
 def _agreement_numbers(scale: RubricScale, pairs: Sequence[_Pair]) -> _AgreementNumbers:
@@ -855,6 +865,7 @@ def _agreement_numbers(scale: RubricScale, pairs: Sequence[_Pair]) -> _Agreement
         weighted_kappa=pooled if scale == "ordinal" else None,
         cannot_tell=sum(1 for p in pairs if p.other is None),
         interval=interval,
+        one_verdict=all(1 in (len({p.judge for p in own}), len({p.other for p in own})) for own in by_rater.values()),
     )
 
 
@@ -1116,6 +1127,14 @@ class SelfAgreementDimension(EvalDocumentModel):
         le=1.0,
         description='The share of pairs where the repeat gave the same score; a "can\'t tell" never does.',
     )
+    one_verdict: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether, for every round, one side gave every pair one score: the kappas are then 0 or undefined whatever "
+            "the two agreed on. Left out while False."
+        ),
+    )
     kappa: float | None = Field(
         description="Cohen's kappa per round, pooled by result; None when every round's is undefined."
     )
@@ -1238,6 +1257,7 @@ def self_agreement_of_repeats(repeats: Iterable[tuple[str, Sequence[RepeatView]]
                 n_cannot_tell=numbers.cannot_tell,
                 rounds=numbers.raters,
                 exact_agreement=numbers.exact_agreement,
+                one_verdict=numbers.one_verdict,
                 kappa=numbers.kappa,
                 weighted_kappa=numbers.weighted_kappa,
                 agreement_interval=numbers.interval,
@@ -1583,12 +1603,16 @@ def judge_evidence_tiers(
             people.results if people else 0,
             agreement_statistic(key.scale, people.kappa, people.weighted_kappa) if people else None,
             people.agreement_interval if people else None,
+            agreed=round(people.n * people.exact_agreement) if people else None,
+            one_verdict=people is not None and people.one_verdict,
         )
         separation = separation_criterion(
             itself.n if itself else 0,
             itself.results if itself else 0,
             agreement_statistic(key.scale, itself.kappa, itself.weighted_kappa) if itself else None,
             itself.agreement_interval if itself else None,
+            agreed=round(itself.n * itself.exact_agreement) if itself else None,
+            one_verdict=itself is not None and itself.one_verdict,
         )
         tiers.append(
             JudgeEvidenceTier(

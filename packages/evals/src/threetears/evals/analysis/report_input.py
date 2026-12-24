@@ -703,6 +703,19 @@ class Judged(_Part):
         description="On a claim reading: the cells whose candidate said nothing, by arm; no loss, and in no mean, since "
         "a cell with nothing said has no denominator.",
     )
+    unchecked: dict[str, int] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="On a claim truth reading: the cells with nothing on record as able to check their claims (no key "
+        "fact, case document or web search), by arm; in no mean, since 0 false claims there would mean only that none "
+        "was looked for.",
+    )
+    dropped: dict[str, int] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="On a claim reading that is no groundedness reading: the claims the extraction dropped, by arm: "
+        "claims, not cells. None was graded, so an arm that lost more of them can read fewer false claims.",
+    )
     web_skipped: dict[str, int] = Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
@@ -1467,8 +1480,8 @@ class DispositionRead(_Part):
 
 #: The one act that would close a caveat, as a closed kind; ``no_action`` where nothing the package knows of closes it,
 #: with the reason the step states (:data:`NoActionReason`). ``inspect_arm`` is a person reading the cells the caveat
-#: counts on the arms it names (the cells a candidate said nothing in) to tell whether the candidate declined or its
-#: session gave it no turn; no catalogue action takes it, and no rig is presumed at fault.
+#: counts on the arms it names: the cells a candidate said nothing in, to tell whether the candidate declined or its
+#: session gave it no turn, or the claims an extraction dropped, to tell what its arm's counts leave out; no catalogue action takes it, and no rig is presumed at fault.
 Remedy = Literal[
     "resume_or_rerun",
     "rerun_on_one_cell",
