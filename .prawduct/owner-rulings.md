@@ -7,6 +7,12 @@
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
 
+**2026-12-24 (a drop inside the accepted margin does not fail a build).** Asked "If a version is shown to be a little
+worse, but also shown to be within the drop you said you'd accept, should the build still pass?", with the page to say
+"shown worse, within the margin", and yes recommended, the owner: "yes". So the build fails on a drop only when it is not
+shown to be inside the margin the campaign accepted. This is question 2 of `build-plan-evals-more-than-luck.md`;
+Chunk 03 rests on it.
+
 **2026-12-24 (what decides a campaign when nobody says).** Asked "When nobody says what decides a campaign, should it be
 each test's pass rate, plus cost, speed or reliability if the question asks about them?", with yes recommended because
 every further reading makes each one harder to call, the owner: "yes". So a campaign that declares nothing is decided by
