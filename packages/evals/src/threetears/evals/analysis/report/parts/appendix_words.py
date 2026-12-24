@@ -52,16 +52,8 @@ __all__ = [
     "OMITTED_SAID",
     "ON",
     "ORDER_NOTE",
-    "PASS_APART",
-    "PASS_CHECKED",
-    "PASS_FINISHED",
-    "PASS_JUDGED",
-    "PASS_MUST",
-    "PASS_NOT",
-    "PASS_NOTHING",
     "PASS_RULE_HEADER",
     "PASS_RULE_TITLE",
-    "PASS_SCORED",
     "RANGE_HEADER",
     "RESULTS_SAID",
     "ROWS_SAID",
@@ -91,11 +83,6 @@ __all__ = [
     "ALSO_GRADED_ON",
     "ALSO_GRADED_SAID",
     "ALSO_GRADED_TITLE",
-    "EVERY_CHECK_ARM",
-    "EVERY_CHECK_SAID",
-    "PASS_GUARDRAILS",
-    "PASS_LATE",
-    "PASS_OUTSIDE",
 ]
 
 #: Which way a measure is better, as the mark after its name.
@@ -193,21 +180,21 @@ OF_WHICH: Final = "of which: {source}"
 #: What a pass is, in words, at the head of Method: its title, and the sentences each aspect's rule is said in.
 PASS_RULE_TITLE: Final = "What a pass is"
 PASS_RULE_HEADER: Final = "A trial passes when"
-PASS_FINISHED: Final = "the arm answered, and all of these hold."
-PASS_CHECKED: Final = "Code checks: {names}."
-PASS_NOT: Final = "Must not be true: {names}."
-PASS_MUST: Final = "Must be true: {names}."
-PASS_JUDGED: Final = "The judge says yes to each of: {names}."
-PASS_SCORED: Final = "The judge scores at least {threshold} out of 5 on each of: {names}."
-PASS_APART: Final = "Judged too, but never fails a trial: {names}."
+_PASS_FINISHED: Final = "the arm answered, and all of these hold."
+_PASS_CHECKED: Final = "Code checks: {names}."
+_PASS_NOT: Final = "Must not be true: {names}."
+_PASS_MUST: Final = "Must be true: {names}."
+_PASS_JUDGED: Final = "The judge says yes to each of: {names}."
+_PASS_SCORED: Final = "The judge scores at least {threshold} out of 5 on each of: {names}."
+_PASS_APART: Final = "Judged too, but never fails a trial: {names}."
 #: Where the aspect declares the checks its pass is made of: what else was graded, and what the trials came to with every
 #: check counted, after the line that says the pass was chosen late, where it was.
-PASS_OUTSIDE: Final = "Graded too, but never part of a pass: {names}."
-PASS_GUARDRAILS: Final = "Guardrails, each decided on its own: {names}."
-PASS_LATE: Final = "This pass was chosen after the results."
-EVERY_CHECK_SAID: Final = "Passed with every check counted: {arms}."
-EVERY_CHECK_ARM: Final = "{arm}, {passed} of {usable}"
-PASS_NOTHING: Final = "the arm answered. Nothing else was set that could fail it."
+_PASS_OUTSIDE: Final = "Graded too, but never part of a pass: {names}."
+_PASS_GUARDRAILS: Final = "Guardrails, each decided on its own: {names}."
+_PASS_LATE: Final = "This pass was chosen after the results."
+_EVERY_CHECK_SAID: Final = "Passed with every check counted: {arms}."
+_EVERY_CHECK_ARM: Final = "{arm}, {passed} of {usable}"
+_PASS_NOTHING: Final = "the arm answered. Nothing else was set that could fail it."
 
 #: The checks no pass is made of, each once a campaign: the table's title, what its fold says is inside, how it reads, its
 #: heads, and what stands beside an arm's count where a check did not grade it on every aspect the row is over.
@@ -270,20 +257,20 @@ def pass_said(
     held = [
         part.format(names="; ".join(names), threshold=threshold)
         for part, names in (
-            (PASS_CHECKED, checks),
-            (PASS_MUST, must),
-            (PASS_NOT, never),
-            (PASS_JUDGED, judged),
-            (PASS_SCORED, scored),
+            (_PASS_CHECKED, checks),
+            (_PASS_MUST, must),
+            (_PASS_NOT, never),
+            (_PASS_JUDGED, judged),
+            (_PASS_SCORED, scored),
         )
         if names
     ]
     apart = [
         part.format(names="; ".join(names))
-        for part, names in ((PASS_OUTSIDE, outside), (PASS_APART, boundary), (PASS_GUARDRAILS, guardrails))
+        for part, names in ((_PASS_OUTSIDE, outside), (_PASS_APART, boundary), (_PASS_GUARDRAILS, guardrails))
         if names
     ]
-    return " ".join([PASS_FINISHED if held else PASS_NOTHING, *held, *apart])
+    return " ".join([_PASS_FINISHED if held else _PASS_NOTHING, *held, *apart])
 
 
 def every_check_said(counts: Sequence[tuple[str, str, str]], *, late: bool) -> str:
@@ -295,9 +282,9 @@ def every_check_said(counts: Sequence[tuple[str, str, str]], *, late: bool) -> s
     :param late: Whether the pass was declared after the aspect's first result.
     :return: The sentences; empty with neither to say.
     """
-    arms = "; ".join(EVERY_CHECK_ARM.format(arm=arm, passed=passed, usable=usable) for arm, passed, usable in counts)
-    said = [EVERY_CHECK_SAID.format(arms=arms)] if counts else []
-    return " ".join([*([PASS_LATE] if late else []), *said])
+    arms = "; ".join(_EVERY_CHECK_ARM.format(arm=arm, passed=passed, usable=usable) for arm, passed, usable in counts)
+    said = [_EVERY_CHECK_SAID.format(arms=arms)] if counts else []
+    return " ".join([*([_PASS_LATE] if late else []), *said])
 
 
 def counted(count: int, one: str, many: str = "") -> str:

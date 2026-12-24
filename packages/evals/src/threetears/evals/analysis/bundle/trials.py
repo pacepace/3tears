@@ -84,7 +84,14 @@ from threetears.evals.kernel.result_condition import (
     delivered_a_turn,
     runs_again,
 )
-from threetears.evals.kernel.scoring import FailedCheck, PassStandard, failed_checks, outside_checks, trial_verdict
+from threetears.evals.kernel.scoring import (
+    FailedCheck,
+    PassStandard,
+    TrialVerdict,
+    failed_checks,
+    outside_checks,
+    trial_verdict,
+)
 from threetears.evals.kernel.usage_capture import (
     ProductionCostSource,
     SourceCost,
@@ -426,7 +433,7 @@ def read_trial(result: ResultView, standard: PassStandard) -> TrialReading:
     :param standard: What the aspect holds a trial to.
     :return: The trial's reading.
     """
-    verdict = trial_verdict(result, standard)
+    verdict: TrialVerdict = trial_verdict(result, standard)
     outside = [check for check in failed_checks(result, standard.catalog) if not standard.holds(check.measure)]
     return TrialReading(
         state=verdict.state,

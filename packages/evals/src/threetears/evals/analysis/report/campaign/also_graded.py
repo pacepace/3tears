@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from threetears.evals.analysis.also_graded import also_graded
+from threetears.evals.analysis.also_graded import AlsoGradedCheck, also_graded
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.report.campaign.names import AspectNames
 from threetears.evals.analysis.report.forms import PageForms
@@ -35,7 +35,7 @@ def also_graded_blocks(
     :return: The blocks; none where no aspect's declared pass leaves a check out.
     """
     by_label = {bundle.aspect: bundle for bundle in bundles}
-    checks = also_graded(bundles)
+    checks: list[AlsoGradedCheck] = also_graded(bundles)
     if not checks:
         return []
 
