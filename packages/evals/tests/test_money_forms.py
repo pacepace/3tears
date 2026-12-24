@@ -50,6 +50,7 @@ from threetears.evals.analysis.report.figure_keys import (
     render,
     resolve,
 )
+from threetears.evals.analysis.report.doc_page.prose import unit_faults
 from threetears.evals.analysis.report.forms import ColumnMoney, PageForms
 from threetears.evals.analysis.report.gates import gate_check
 from threetears.evals.analysis.report.keys.luck import printed_change
@@ -1460,6 +1461,69 @@ def test_a_cost_is_written_on_the_count_its_prose_types_and_never_says_a_second(
     assert render(text, {}, forms=forms) == said
     # The page's ledger holds the amounts printed, and none the typed count replaced.
     assert all(issued.text in said for issued in forms.ledger)
+
+
+#: Each spelling of a count a cost is written on, and the two amounts, $0.30 and $0.33 per 1,000, on it.
+_COUNT_SPELLED = {
+    **dict.fromkeys(["1,000", "1 000", "1\u00a0000", "1\u202f000", "1\u2009000", "1k", "1 K", "thousand"], 1_000),
+    **dict.fromkeys(["1,000,000", "1 000 000", "1\u00a0000\u00a0000", "1\u202f000\u202f000"], 1_000_000),
+    **dict.fromkeys(["1\u2009000\u2009000", "1000000", "1m", "1 M", "million", "1 million", "one million"], 1_000_000),
+}
+
+
+@pytest.mark.parametrize("cheap", [False, True], ids=["page-per-1,000", "page-per-1,000,000"])
+@pytest.mark.parametrize("spelled", list(_COUNT_SPELLED), ids=ascii)
+def test_a_typed_count_sets_the_amount_before_or_after_it_whichever_way_the_page_counts(
+    spelled: str, cheap: bool
+) -> None:
+    """ "Per million calls they cost {A}" printed $0.30 for $300 on a page counting per 1,000, and "{A} per 1 000 000
+    calls", its zeros spaced, printed the amount per 1,000."""
+    held = INPUTS["r2"]
+    a, b, *_ = arms = [arm.id for arm in held.arms]
+    # Beside a cost of $3.00 the page counts per 1,000; one of half a cent moves it to per 1,000,000.
+    held = _costing(held, {arm: 0.005 if cheap else 3.0 for arm in arms} | {a: 0.30, b: 0.33})
+    counted = _COUNT_SPELLED[spelled]
+    first, second = ("$0.30", "$0.33") if counted == 1_000 else ("$300", "$330")
+    forms = PageForms.of(held)
+
+    after = f"They cost {{cost_per_1k.{a}}} per {spelled} calls."
+    assert render(after, {}, forms=forms) == f"They cost {first} per {spelled} calls."
+    before = f"Per {spelled} calls they cost {{cost_per_1k.{a}}} and {{cost_per_1k.{b}}}."
+    # The amount says its count unless the page's own bare amounts are already on it.
+    said = "" if counted == 1_000 and not cheap else f" per {counted:,} calls"
+    assert render(before, {}, forms=forms) == f"Per {spelled} calls they cost {first}{said} and {second}."
+    assert not [why for _, why in unit_faults([("text", before)], held, forms=forms) if "states a count" in why]
+
+
+@pytest.mark.parametrize("cheap", [False, True], ids=["page-per-1,000", "page-per-1,000,000"])
+@pytest.mark.parametrize(
+    "quantity",
+    ["10,000", "1 000 000 000", "ten thousand", "1,000 million", "half a million", "hundred thousand", "500"],
+)
+def test_a_count_no_cost_is_written_on_never_sets_the_amount_and_is_a_fault(quantity: str, cheap: bool) -> None:
+    held = INPUTS["r2"]
+    a, *_ = arms = [arm.id for arm in held.arms]
+    held = _costing(held, {arm: 0.005 if cheap else 3.0 for arm in arms} | {a: 0.30})
+    forms = PageForms.of(held)
+    own = "$300 per 1,000,000 calls" if cheap else "$0.30"
+    for prose in (f"It costs {{A}} per {quantity} calls.", f"Per {quantity} calls it costs {{A}}."):
+        text = prose.replace("{A}", f"{{cost_per_1k.{a}}}")
+        assert render(text, {}, forms=forms) == prose.replace("{A}", own)
+        (why,) = [why for _, why in unit_faults([("text", text)], held, forms=forms)]
+        assert "states a count of calls that" in why
+
+
+def test_two_counts_in_one_sentence_are_a_fault_unless_each_cost_has_its_own_after_it() -> None:
+    held = INPUTS["r2"]
+    a, b, *_ = arms = [arm.id for arm in held.arms]
+    held = _costing(held, dict.fromkeys(arms, 3.0) | {a: 0.30, b: 0.33})
+    forms = PageForms.of(held)
+    first, second = f"{{cost_per_1k.{a}}}", f"{{cost_per_1k.{b}}}"
+    settled = f"It costs {first} per 1k calls, and the other {second} per million calls."
+    assert render(settled, {}, forms=forms) == "It costs $0.30 per 1k calls, and the other $330 per million calls."
+    assert not list(unit_faults([("text", settled)], held, forms=forms))
+    unsettled = f"Per 1k calls it costs {first}, and per million calls {second}."
+    assert len(list(unit_faults([("text", unsettled)], held, forms=forms))) == 2
 
 
 def test_an_interval_on_a_count_its_prose_types_prints_its_ends_alone() -> None:
