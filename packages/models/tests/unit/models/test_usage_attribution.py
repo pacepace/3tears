@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -28,17 +28,25 @@ from langchain_core.outputs import ChatGeneration, LLMResult
 from langchain_core.runnables import RunnableBinding
 
 from threetears.models import (
+    CapabilityOverride,
     LlmPurpose,
+    ModelType,
     UsageAccumulator,
     UsageRecord,
     UsageTracker,
     attach_callbacks,
+    cost_of_usage,
     create_chat_model,
     current_usage_scope,
+    get_capability_override,
+    list_capabilities,
+    register_capability_override,
     set_default_usage_tracker,
+    unregister_capability_override,
     usage_scope,
 )
 from threetears.models.tracking import UsageAuditSink, extract_usage
+from threetears.models.usage import MODEL_ID_METADATA_KEY
 
 
 class _RecordingTracker(UsageTracker):
@@ -447,3 +455,113 @@ async def test_drain_waits_for_scheduled_sink_writes() -> None:
     assert written == []
     await tracker.drain()
     assert len(written) == 1
+
+
+def _priced_chat_models(count: int) -> list[tuple[str, Any]]:
+    """``count`` registered chat models with an input and an output price, and their capabilities.
+
+    :param count: how many
+    :ptype count: int
+    :return: (model id, capabilities) pairs, the cheapest-named first
+    :rtype: list[tuple[str, Any]]
+    """
+    priced = [
+        (model_id, caps)
+        for model_id, caps in sorted(list_capabilities().items())
+        if caps.model_type == ModelType.CHAT
+        and caps.cost_per_input_token is not None
+        and caps.cost_per_output_token is not None
+    ]
+    assert len(priced) >= count, "the registry holds too few priced chat models for this test"
+    return priced[:count]
+
+
+def _cost_at(caps: Any, *, input_tokens: int, output_tokens: int) -> Decimal:
+    """one call's cost at a model's own prices, as the tracker would price it."""
+    return cost_of_usage(caps, input_tokens=input_tokens, output_tokens=output_tokens)
+
+
+def _stamped(model: GenericFakeChatModel, model_id: str) -> RunnableBinding[Any, Any]:
+    """``model`` with the run metadata create_chat_model stamps on every call, naming ``model_id``."""
+    return cast("RunnableBinding[Any, Any]", model.with_config(metadata={MODEL_ID_METADATA_KEY: model_id}))
+
+
+async def test_an_accumulator_without_rates_prices_each_call_at_its_own_models_prices() -> None:
+    (first, first_caps), (second, second_caps) = _priced_chat_models(2)
+    accumulator = UsageAccumulator()
+    fake = GenericFakeChatModel(messages=iter([_reply(usage=_USAGE), _reply(usage=_USAGE)]))
+    await attach_callbacks(_stamped(fake, first), accumulator).ainvoke("one")
+    await attach_callbacks(_stamped(fake, second), accumulator).ainvoke("two")
+
+    assert accumulator.cost_usd == _cost_at(first_caps, input_tokens=12, output_tokens=5) + _cost_at(
+        second_caps, input_tokens=12, output_tokens=5
+    )
+
+
+async def test_a_factory_built_model_names_its_model_to_the_accumulator() -> None:
+    """the catalogue id create_chat_model was given reaches the accumulator through the call's metadata."""
+    [(model_id, caps)] = _priced_chat_models(1)
+    try:
+        set_default_usage_tracker(_RecordingTracker())
+        built: Any = create_chat_model(model_id, api_key="sk-test")
+    finally:
+        set_default_usage_tracker(None)
+    # the factory's own binding config (its callbacks and metadata) around a model that answers offline
+    offline: Any = type(built)(bound=GenericFakeChatModel(messages=iter([_reply(usage=_USAGE)])), config=built.config)
+    accumulator = UsageAccumulator()
+
+    await attach_callbacks(offline, accumulator).ainvoke("hi")
+
+    assert accumulator.cost_usd == _cost_at(caps, input_tokens=12, output_tokens=5)
+
+
+async def test_a_model_named_by_langchain_alone_is_priced_too() -> None:
+    """a model built outside the factory is found by the model name langchain puts on the call."""
+    [(model_id, caps)] = _priced_chat_models(1)
+
+    class _Named(GenericFakeChatModel):
+        model: str
+
+    accumulator = UsageAccumulator()
+    await attach_callbacks(_Named(model=model_id, messages=iter([_reply(usage=_USAGE)])), accumulator).ainvoke("hi")
+
+    assert accumulator.cost_usd == _cost_at(caps, input_tokens=12, output_tokens=5)
+
+
+async def test_one_unpriced_call_makes_the_total_unknown_not_short() -> None:
+    [(model_id, _)] = _priced_chat_models(1)
+    accumulator = UsageAccumulator()
+    fake = GenericFakeChatModel(messages=iter([_reply(usage=_USAGE), _reply(usage=_USAGE)]))
+    await attach_callbacks(_stamped(fake, model_id), accumulator).ainvoke("one")
+    assert accumulator.cost_usd is not None
+    await attach_callbacks(fake, accumulator).ainvoke("a call that names no model")
+
+    assert accumulator.cost_usd is None
+    assert accumulator.calls == 2
+
+
+async def test_rates_given_win_over_the_models_prices() -> None:
+    [(model_id, _)] = _priced_chat_models(1)
+    accumulator = UsageAccumulator(cost_per_input_token=Decimal("1"), cost_per_output_token=Decimal("10"))
+    fake = GenericFakeChatModel(messages=iter([_reply(usage=_USAGE)]))
+    await attach_callbacks(_stamped(fake, model_id), accumulator).ainvoke("one")
+
+    assert accumulator.cost_usd == Decimal(12 + 50)
+
+
+async def test_an_accumulator_without_rates_reads_a_price_override_registered_after_it_was_built() -> None:
+    [(model_id, _)] = _priced_chat_models(1)
+    accumulator = UsageAccumulator()
+    override = CapabilityOverride(cost_per_input_token=Decimal("2"), cost_per_output_token=Decimal("3"))
+    before = get_capability_override(model_id)
+    try:
+        register_capability_override(model_id, override)
+        fake = GenericFakeChatModel(messages=iter([_reply(usage=_USAGE)]))
+        await attach_callbacks(_stamped(fake, model_id), accumulator).ainvoke("x")
+    finally:
+        if before is None:
+            unregister_capability_override(model_id)
+        else:
+            register_capability_override(model_id, before)
+
+    assert accumulator.cost_usd == Decimal(2 * 12 + 3 * 5)

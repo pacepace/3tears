@@ -443,3 +443,42 @@ class TestMeteredRecording:
         await add(1, 2)
 
         assert REGISTRY.get_sample_value("test_recording_async_success_calls_total", {"status": "success"}) == 1.0
+
+
+class TestRenderMetrics:
+    """render_metrics: the default registry, as a /metrics route serves it, with or without prometheus_client."""
+
+    def test_renders_what_the_accessors_recorded(self) -> None:
+        from threetears.observe import render_metrics
+
+        name = _unique("test.render.recorded")
+        counter(name).inc(3)
+        gauge(_unique("test.render.gauge")).set(7)
+
+        content_type, body = render_metrics()
+
+        assert content_type.startswith("text/plain; version=")
+        assert f"{name.replace('.', '_')}_total 3.0".encode() in body
+
+    def test_renders_what_metered_recorded(self) -> None:
+        from threetears.observe import render_metrics
+
+        name = _unique("test.render.metered")
+
+        @metered(name=name)
+        def one() -> int:
+            return 1
+
+        one()
+
+        _, body = render_metrics()
+
+        assert f'{name.replace(".", "_")}_calls_total{{status="success"}} 1.0'.encode() in body
+
+    def test_answers_an_empty_plain_body_without_prometheus(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with _metrics_without_prometheus(monkeypatch):
+            from threetears.observe import metrics
+
+            metrics.counter(_unique("test.render.absent")).inc()
+
+            assert metrics.render_metrics() == ("text/plain; charset=utf-8", b"")

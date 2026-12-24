@@ -86,6 +86,47 @@ cannot change a column's collation in place, so the table is rebuilt (create it 
 copy its rows) or the file moved aside. A date or string-list column declaring another default now raises
 `ValueError` at import. A caller that relied on `fetch_where(limit=...)` following an index's order gets key order.
 
+### langgraph: a written tool call's corrective round is marked, and `without_corrections` leaves it out
+
+**New:** `WrittenToolCallMiddleware` marks both messages of a corrective round, the model's rejected written reply
+(swapped in place by its id) and the `HumanMessage` asking it again, through `threetears.langgraph.mark_correction`.
+`threetears.langgraph.without_corrections(messages)` returns a thread's messages without them, for a host rendering
+the history to the person. The model reads both on later turns as before, and the mark (a key in `additional_kwargs`)
+is not sent to the provider.
+
+**Consumers:** a host that ran the middleware with `max_corrections=0` so its rendered history showed no re-ask can
+render `without_corrections(messages)` and keep the corrective rounds.
+
+### models: a `UsageAccumulator` built without rates prices each call at its own model's prices
+
+**Changed:** `UsageAccumulator` built with no price at all prices each call, as it ends, at the prices
+`get_capabilities` holds for the call's model, a registered capability override included, where it reported no cost.
+`create_chat_model` stamps the catalogue id it was given on every call's run metadata (`threetears_model_id`) so the
+accumulator finds it; a model built elsewhere is found by langchain's `ls_model_name`. One call whose model has no
+input and output price makes `cost_usd` `None`. Built with any price, it prices every call at those prices, as before.
+
+**Consumers:** a host that builds the accumulator before it resolves the model gets `cost_usd` with no rates of its
+own, once the model's prices are registered (as capabilities or an override).
+
+### observe: `render_metrics()` renders the default registry for a host's `/metrics` route
+
+**New:** `threetears.observe.render_metrics()` returns `(content_type, body)`, prometheus' text exposition of the
+default registry, where `counter`, `histogram`, `gauge` and `metered` register. It is the shape `HealthServer`'s
+`metrics_provider` takes. Without prometheus_client it returns an empty plain-text body. An `InflightRequestsGauge`
+keeps a registry of its own, which its `render` serves, as before.
+
+**Consumers:** a host that imported prometheus_client only to serve `/metrics` can serve `render_metrics()` instead.
+
+### web-chat: `onClose` hears each socket's close and can stop the reconnecting
+
+**New:** `openChatSocket`'s `onClose(event, attempt)` handler is called for each socket's close, before any reopen,
+with the close event (`code`, `reason`, `wasClean`) and the socket's number, from 1. Returning `false` reopens no
+more: the status becomes `stopped`, told through `onStatus`. A throw in it still reopens and is raised again.
+`useChatSocket` forwards every handler the socket calls, `onClose` included, and its `status` can now read `stopped`.
+
+**Consumers:** an app that wrapped the WebSocket constructor to read close codes can return `false` from `onClose`
+for a code that means the socket must not come back.
+
 ### models: a VoyageAI embedding's async calls go through the proxy the environment names
 
 **Fixed:** `create_voyageai_embedding`'s `aembed_documents` and `aembed_query` ignored `HTTPS_PROXY`, `HTTP_PROXY`

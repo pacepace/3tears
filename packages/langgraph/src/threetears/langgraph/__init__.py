@@ -51,6 +51,7 @@ from threetears.langgraph.checkpoint_scope import (
     DEFAULT_CUSTOMER_CONFIG_KEY,
     CheckpointScope,
 )
+from threetears.langgraph.corrections import mark_correction, without_corrections
 from threetears.langgraph.embeddings import EmbeddingUnavailableError, embed_documents, embed_query
 from threetears.langgraph.events import (
     FrameworkEvent,
@@ -248,6 +249,7 @@ __all__ = [
     "format_offload_handle",
     "has_offload_handle",
     "is_never_offload_tool",
+    "mark_correction",
     "merge_metadata",
     "parse_stream_event",
     "recursion_limit_for",
@@ -255,4 +257,5 @@ __all__ = [
     "structure_for_stream",
     "summarize_args",
     "summarize_older_messages",
+    "without_corrections",
 ]

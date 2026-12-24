@@ -57,7 +57,7 @@ export function openChatSocket(url: string | (() => string), handlers?: SocketHa
  * - `connecting`: the first open is on its way
  * - `connected`: open
  * - `reconnecting`: it dropped (or never opened); the next try waits its turn
- * - `stopped`: `stop()` was called; nothing more happens
+ * - `stopped`: `stop()` was called, or `onClose` said to reopen no more; nothing more happens
  * @typedef {"connecting" | "connected" | "reconnecting" | "stopped"} SocketStatus
  */
 /**
@@ -75,6 +75,21 @@ export function openChatSocket(url: string | (() => string), handlers?: SocketHa
  * @property {(frame: Frame) => void} [onError]      an `error` frame
  * @property {(frame: Frame) => void} [onFrame]      any other frame (a `turn_line` frame, the app's own)
  * @property {() => void} [onStale]   the server's pages are a newer build than this page (once per page)
+ * @property {(event: SocketClose, attempt: number) => boolean | void} [onClose]   one socket closed, before any
+ *   reopen: `event` is what its close carried, `attempt` numbers the sockets this one has made, from 1. Return
+ *   false to reopen no more (a close code that says retrying is pointless): the status becomes `stopped`, as
+ *   after `stop()`. Anything else, or a throw, reopens as usual (the throw is raised again after the reopen is
+ *   scheduled).
+ */
+/**
+ * Every callback `openChatSocket` calls, by name: a wrapper that hands the socket its own handlers (the React
+ * hook does) forwards each one in this list, so a new callback reaches it without the wrapper naming it.
+ * @type {readonly (keyof SocketHandlers)[]}
+ */
+export const SOCKET_HANDLERS: readonly (keyof SocketHandlers)[];
+/**
+ * What a socket's close carried: the WebSocket's own close event, as the browser gave it.
+ * @typedef {{ code?: number, reason?: string, wasClean?: boolean }} SocketClose
  */
 /**
  * How a page tells which build it is and which build the server serves now. Two strings that differ mean
@@ -138,7 +153,7 @@ export const RELOADED_FOR_KEY: "@3tears/web-chat:reloaded-for";
  * - `connecting`: the first open is on its way
  * - `connected`: open
  * - `reconnecting`: it dropped (or never opened); the next try waits its turn
- * - `stopped`: `stop()` was called; nothing more happens
+ * - `stopped`: `stop()` was called, or `onClose` said to reopen no more; nothing more happens
  */
 export type SocketStatus = "connecting" | "connected" | "reconnecting" | "stopped";
 /**
@@ -183,6 +198,22 @@ export type SocketHandlers = {
      * the server's pages are a newer build than this page (once per page)
      */
     onStale?: (() => void) | undefined;
+    /**
+     * one socket closed, before any
+     * reopen: `event` is what its close carried, `attempt` numbers the sockets this one has made, from 1. Return
+     * false to reopen no more (a close code that says retrying is pointless): the status becomes `stopped`, as
+     * after `stop()`. Anything else, or a throw, reopens as usual (the throw is raised again after the reopen is
+     * scheduled).
+     */
+    onClose?: ((event: SocketClose, attempt: number) => boolean | void) | undefined;
+};
+/**
+ * What a socket's close carried: the WebSocket's own close event, as the browser gave it.
+ */
+export type SocketClose = {
+    code?: number;
+    reason?: string;
+    wasClean?: boolean;
 };
 /**
  * How a page tells which build it is and which build the server serves now. Two strings that differ mean

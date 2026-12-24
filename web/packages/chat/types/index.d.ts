@@ -11,6 +11,7 @@ export type ReloadOptions = import("./socket.js").ReloadOptions;
 export type BuildCheck = import("./socket.js").BuildCheck;
 export type ChatSocket = import("./socket.js").ChatSocket;
 export type Frame = import("./socket.js").Frame;
+export type SocketClose = import("./socket.js").SocketClose;
 export { PART_KINDS, TOOL_STATUSES, addLocal, applyEvent, applyEvents, parseEvent, settle } from "./turns.js";
 export { IDLE, LINE_FRAME, LINE_KINDS, applyLineFrame, markStopping, parseLineFrame, stopFrame, takeBackFrame, waitingFrame } from "./line.js";
 export { PING, PONG, RELOADED_FOR_KEY, RETRY_FIRST_MS, RETRY_MAX_MS, STALE_RETRY_MS, buildOf, openChatSocket, pageBuild, parseFrame, retryDelay, socketUrl } from "./socket.js";
