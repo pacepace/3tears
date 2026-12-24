@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from threetears.backup.conninfo import conninfo_pairs, without_password
+from threetears.backup.conninfo import dsn_database, without_password
 from threetears.backup.drivers import PostgresDriver, YugabyteDriver
 from threetears.backup.process import feed_stdin, stream_stdout
 
@@ -40,7 +40,8 @@ async def _collect(stream: AsyncIterator[bytes]) -> bytes:
 async def _seen(args: list[str], env: dict[str, str] | None = None) -> dict[str, object]:
     """What the stand-in tool, started with ``args`` after its program, saw."""
     out = await _collect(stream_stdout([sys.executable, "-c", _SEEN, *args], env=env))
-    return json.loads(out)
+    seen: dict[str, object] = json.loads(out)
+    return seen
 
 
 def _uri_password(password: str) -> str:
@@ -86,12 +87,85 @@ def test_without_password_leaves_a_string_naming_none_as_given(dsn: str) -> None
     assert without_password(dsn) == (dsn, None)
 
 
+@pytest.mark.parametrize(
+    ("dsn", "kept", "password"),
+    [
+        # libpq ends the user info at the first "@" before any "/": "?", "#", "[" and "]" are the password's
+        ("postgresql://u:pa?ss@h/db", "postgresql://u@h/db", "pa?ss"),
+        ("postgresql://u:p#w@h/db", "postgresql://u@h/db", "p#w"),
+        ("postgresql://u:p[w@h/db", "postgresql://u@h/db", "p[w"),
+        ("postgresql://u:p]w@h:5433/db?sslmode=require", "postgresql://u@h:5433/db?sslmode=require", "p]w"),
+        ("postgresql://u:pw@[::1],[::2]/db", "postgresql://u@[::1],[::2]/db", "pw"),
+        ("postgresql://u:pw@[fe80::1%25eth0]:5432/db", "postgresql://u@[fe80::1%25eth0]:5432/db", "pw"),
+        ("postgres://u:pw@h/db#frag", "postgres://u@h/db#frag", "pw"),
+    ],
+)
+def test_without_password_splits_a_uri_as_libpq_does(dsn: str, kept: str, password: str) -> None:
+    """Flips if a URI is cut by the general URL grammar, not libpq's: a password holding "?" or "#" left on the
+    command line, or one holding a bracket, or an IPv6 host list, raising instead of read."""
+    assert without_password(dsn) == (kept, password)
+
+
+@pytest.mark.parametrize(
+    ("dsn", "database"),
+    [
+        ("postgresql://u:pa?ss@h/app", "app"),
+        ("postgresql://u:p[w@h/app?dbname=other", "other"),
+        ("postgresql://u@[::1],[::2]/app", "app"),
+        ("postgresql://u@h/my%20db", "my db"),
+        ("postgresql://u@h/a+b", "a+b"),
+        ("postgresql://u@h/?dbname=postgres%3A%2F%2Fu%40h2", "postgres://u@h2"),
+        ("postgresql://u@h", None),
+    ],
+)
+def test_the_database_a_uri_names_is_read_as_libpq_reads_it(dsn: str, database: str | None) -> None:
+    """Flips if the globals dump's database is read by the general URL grammar: a password holding "?" or a
+    bracket, or an IPv6 host list, misread or raising, or "+" read as a space, which libpq never does."""
+    assert dsn_database(dsn) == database
+
+
+@pytest.mark.parametrize(
+    ("dsn", "kept"),
+    [
+        # an empty user-info password libpq skips, and then reads PGPASSWORD: left as given
+        ("postgresql://u:@h/db", "postgresql://u:@h/db"),
+        # an empty parameter libpq applies last, as set: kept, and the user info's password taken out
+        ("postgresql://u:secret@h/db?password=", "postgresql://u@h/db?password="),
+        ("host=h password=secret password='' dbname=db", "host='h' password='' dbname='db'"),
+    ],
+)
+def test_an_empty_password_hands_the_tool_nothing_and_leaves_no_password_behind(dsn: str, kept: str) -> None:
+    """Flips if an empty password is handed to the tool as PGPASSWORD (over the caller's), or one it overrides
+    is left on the command line."""
+    assert without_password(dsn) == (kept, None)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_whose_uri_password_holds_a_bracket_starts_with_it_as_pgpassword() -> None:
+    """Flips if starting a tool whose DSN's password holds a bracket raises (the URL grammar's ``Invalid IPv6
+    URL``) or leaves it on the command line."""
+    seen = await _seen(["--dbname", "postgresql://backup:p[w?x#y@h/app"])
+    assert "p[w" not in " ".join(seen["cmdline"])  # type: ignore[arg-type]
+    assert seen["pgpassword"] == "p[w?x#y"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_password_keeps_the_callers_pgpassword() -> None:
+    """Flips if a DSN's empty user-info password replaces the caller's PGPASSWORD with an empty one."""
+    env = {"PATH": os.environ["PATH"], "PGPASSWORD": "from-the-caller"}
+    seen = await _seen(["--dbname", "postgresql://backup:@h/app"], env=env)
+    assert seen["pgpassword"] == "from-the-caller"
+
+
 def test_a_rewritten_conninfo_reads_back_as_the_same_pairs() -> None:
-    """Flips if writing a key=value string again changes a value libpq would read."""
+    """Flips if writing a key=value string again changes a value libpq would read: read back, the rewritten
+    string names the same database, and written again with a password it comes back the same."""
     dsn = r"host=h user='a b' application_name='it\'s' dbname=x\\y password=p"
     rewritten, password = without_password(dsn)
     assert password == "p"
-    assert conninfo_pairs(rewritten) == {key: value for key, value in conninfo_pairs(dsn).items() if key != "password"}
+    assert rewritten == r"host='h' user='a b' application_name='it\'s' dbname='x\\y'"
+    assert dsn_database(rewritten) == dsn_database(dsn) == "x\\y"
+    assert without_password(f"{rewritten} password=q") == (rewritten, "q")
 
 
 @pytest.mark.asyncio

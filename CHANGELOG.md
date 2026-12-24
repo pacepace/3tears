@@ -15,8 +15,11 @@ with the whole connection string, password included, as `--dbname`, so every pro
 database password (`ps`, `/proc/<pid>/cmdline`) for as long as a backup, verify or restore ran. Every tool is now
 started with the password taken out of its `--dbname` (a URI's user info or `password` parameter, a key=value
 string's `password` pair) and handed to it as `PGPASSWORD`, which only the tool's own user can read. The password
-libpq uses is the same: the connection string's wins over a `PGPASSWORD` the caller's environment holds, as it did.
-New: `threetears.backup.conninfo` (`conninfo_pairs`, `without_password`, `URI_SCHEMES`).
+libpq uses is the same: the connection string's wins over a `PGPASSWORD` the caller's environment holds, as it did,
+and an empty password hands the tool nothing. A URI is split by libpq's rules, not the general URL grammar, so a
+password holding `?`, `#`, `[` or `]` unencoded is taken out too; the globals dump reads a DSN's database by the same
+rules, and no longer raises `ValueError` on such a password or on an IPv6 host list. New: `threetears.backup.conninfo`
+(`dsn_database`, `without_password`, `URI_SCHEMES`).
 
 **Consumers:** nothing to change. A deployment that already hands the password through `env=` (`PGPASSWORD`) and a
 password-free DSN is unchanged.

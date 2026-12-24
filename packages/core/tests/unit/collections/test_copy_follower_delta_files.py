@@ -1834,7 +1834,7 @@ async def test_a_waited_for_commit_too_big_to_list_hears_its_keys_in_short_turns
     # the states the file's keys name, found here (heard_scopes_of, under _files_named): on the loop they held one turn
     # 9.5 ms of the 10 ms bar (the pool host brooks-nas, 2026-12-24); they belong in the worker process
     named_on_loop: list[int] = []
-    scopes_of = copy_follower.heard_scopes_of
+    scopes_of = copy_key_work.heard_scopes_of
 
     def watched_scopes(prefix: str, column: Any) -> tuple[str, ...]:
         if threading.get_ident() == loop_thread:

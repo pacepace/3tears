@@ -16,9 +16,8 @@ import os
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping
 from typing import ClassVar, Protocol, runtime_checkable
-from urllib.parse import parse_qs, unquote, urlsplit
 
-from threetears.backup.conninfo import URI_SCHEMES, conninfo_pairs
+from threetears.backup.conninfo import URI_SCHEMES, dsn_database
 from threetears.backup.process import feed_stdin, pipe_through, stream_stdout
 
 __all__ = [
@@ -270,35 +269,11 @@ def _globals_argv(tool: str, dsn: str) -> list[str]:
     :rtype: list[str]
     """
     argv = [tool, "--dbname", dsn]
-    database = _dsn_database(dsn)
+    database = dsn_database(dsn)
     if database and not _is_conninfo(database):
         argv.append(f"--database={database}")
     argv += ["--globals-only", "--no-role-passwords"]
     return argv
-
-
-def _dsn_database(dsn: str) -> str | None:
-    """The database a libpq connection string names, or None when it names none.
-
-    Both forms libpq takes: a URI, whose path names the database and whose ``dbname`` query
-    parameter overrides it (libpq applies the query after the path), and ``key=value`` pairs.
-    The value is returned as written, never expanded: the dumpall tools read ``--dbname`` with
-    ``PQconninfoParse``, which does not expand a nested ``dbname`` either, and a value that would
-    be expanded when it is used is screened out by the caller (:func:`_is_conninfo`).
-
-    :param dsn: the connection string
-    :ptype dsn: str
-    :return: the database name, or None
-    :rtype: str | None
-    """
-    if dsn.startswith(URI_SCHEMES):
-        parts = urlsplit(dsn)
-        database = unquote(parts.path[1:]) if parts.path.startswith("/") else ""
-        query = parse_qs(parts.query, keep_blank_values=True).get("dbname")
-        if query:
-            database = query[-1]
-        return database or None
-    return conninfo_pairs(dsn).get("dbname") or None
 
 
 def _is_conninfo(value: str) -> bool:
