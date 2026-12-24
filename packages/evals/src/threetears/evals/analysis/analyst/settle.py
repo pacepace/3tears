@@ -53,7 +53,8 @@ cases a design needs for an interval at the level, centred on today's estimate, 
 line (``cases_needed``: if the truth equals today's estimate, half such designs do, so it is the size at which
 settling is a coin toss; ``cases_needed_80``: four in five do), how often a fresh run of today's size lands on the
 other side, and the count and spread basis it rests on. The variance is the binomial one for a pass/fail rate with a
-count, else the arm's own stated spread times the root of its count.
+count, else the arm's own stated spread times the root of its count; a pass/fail rate's size is for the interval a
+rate is read on (:func:`~threetears.evals.analysis.separation.line_cases_to_settle`).
 
 - *Which way it settles* (``settles``): the sizes are read on the distance's size, so they settle whichever side
   today's estimate is on. A row whose estimate passes says ``clears`` (the size would show the line cleared); one whose
@@ -128,7 +129,8 @@ _SHOWN = 24
 _READS_AS = (
     "code's arithmetic on the frozen input: the cases a design needs, sized on today's estimate and its spread (a "
     "normal approximation, except against a margin or a floor and between two arms on an aspect's pass rate, whose size "
-    "is the cases the strict test that reads the rerun needs), and how often today's design would read the other way if the "
+    "is the cases the strict test that reads the rerun needs, and for a pass/fail rate against a line, whose size is "
+    "for the interval a rate is read on), and how often today's design would read the other way if the "
     "truth equals today's estimate; it plans a run, it tests nothing"
 )
 

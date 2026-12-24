@@ -29,7 +29,7 @@ from typing import Any, Literal
 
 import pytest
 
-from packages.evals.tests.analyst_support import budget_inputs, fixture_inputs, with_case_spreads
+from packages.evals.tests.analyst_support import budget_inputs, fixture_inputs, rate_spread_at, with_case_spreads
 from packages.evals.tests.fixtures.report_inputs.misfits import gates_in_each_task, reference_data
 from threetears.evals.analysis.analyst.compare import arms_compare
 from threetears.evals.analysis.analyst.settle import SettleRow, settle_cases
@@ -89,7 +89,8 @@ def test_a_rate_with_no_count_reads_its_tasks_stated_cases_and_its_basis_says_so
 
 def test_s3s_bar_rows_read_their_own_aspect_and_size_cases_and_the_trials_they_take() -> None:
     """Each bar reads its own aspect's figure (the lead's from the by-arm maps, another's from by_aspect), and sizes
-    cases on that figure's spread over its repeats, with the trials beside."""
+    cases on that figure's spread over its repeats, read at the bar as the interval on a pass rate reads it, with the
+    trials beside."""
     held = budget_inputs()["s3"]
     arm = held.arms[0].id
     lead = held.aspects[0].id
@@ -106,7 +107,8 @@ def test_s3s_bar_rows_read_their_own_aspect_and_size_cases_and_the_trials_they_t
         assert stat.sem is not None
         per_case = float(stat.sem) * math.sqrt(stat.n_cases)
         distance = float(stat.mean) - float(criterion.threshold)
-        assert row.cases_needed.value == _least(per_case, distance, _NORMAL.inv_cdf(0.95))
+        at_the_bar = rate_spread_at(float(criterion.threshold), rate=float(stat.mean), per_case=per_case)
+        assert row.cases_needed.value == _least(at_the_bar, distance, _NORMAL.inv_cdf(0.95))
         assert row.trials_needed is not None
         assert row.trials_needed.value == math.ceil(_number(row.cases_needed.value) * stat.n / stat.n_cases - 1e-9)
         assert [figure.value for figure in row.repeats] == [pytest.approx(stat.n / stat.n_cases)]
@@ -347,7 +349,8 @@ def test_an_assumed_count_reads_each_uncounted_task_as_holding_it_keyed_as_an_as
             assert row.cases_needed is None and "exactly on its line" in row.unsettled
             continue
         assert row.cases_needed is not None and row.cases_needed.key.startswith(f"assumed.{assumed}.settle.")
-        assert row.cases_needed.value == _least(per_case, distance, _NORMAL.inv_cdf(0.95))
+        at_the_line = math.sqrt(float(criterion.threshold) * (100 - float(criterion.threshold)))
+        assert row.cases_needed.value == _least(at_the_line, distance, _NORMAL.inv_cdf(0.95))
         assert row.wrong_side is not None
         assert row.wrong_side.value == pytest.approx(_NORMAL.cdf(-abs(distance) / (per_case / math.sqrt(count))))
 

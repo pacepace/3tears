@@ -12,8 +12,10 @@ with nothing added here; a chunk whose action needs arguments read off the input
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import cache
+from statistics import NormalDist
 from typing import Any
 
 from packages.evals.tests.clock_support import frozen_clock
@@ -47,6 +49,7 @@ __all__ = [
     "budget_inputs",
     "compared_pair",
     "criterion_on_another_aspect",
+    "rate_spread_at",
     "read_actions",
     "fixture_inputs",
     "shape_bundle",
@@ -512,6 +515,33 @@ def action_calls(action: Action, held: ReportInput, snapshot_id: str) -> list[di
     build = ANALYST_CALLS.get(action.name)
     argument_sets = build(held) if build is not None else [dict(action.example)]
     return [{**arguments, "action": action.name, "snapshot_id": snapshot_id} for arguments in argument_sets]
+
+
+def rate_spread_at(
+    line: float, *, rate: float, per_case: float, half: float | None = None, cases: float = 1.0, level: float = 0.95
+) -> float:
+    """One case's spread as the interval on a pass rate reads it at ``line``, worked apart from the engine: a trial's
+    ``sqrt(line (1 - line))`` over the root of the trials one case is worth. Those are what give today's half-width by
+    Wilson's formula, found by bisection, where an interval is stated; else what give one case's stated spread. Every
+    figure a share.
+
+    :param line: The line the rate is read against.
+    :param rate: Today's rate.
+    :param per_case: Today's spread of one case, read where no half-width is stated.
+    :param half: The stated interval's half-width, if any.
+    :param cases: The cases behind it.
+    :param level: The level it is stated at.
+    :return: The spread, a share.
+    """
+    if half is None:
+        return math.sqrt(line * (1 - line) * per_case**2 / (rate * (1 - rate)))
+    z = NormalDist().inv_cdf(0.5 + level / 2)
+    low, high = 1e-6, 1e12
+    for _ in range(200):
+        size = math.sqrt(low * high)
+        width = z / (1 + z**2 / size) * math.sqrt(rate * (1 - rate) / size + z**2 / (4 * size**2))
+        low, high = (size, high) if width > half else (low, size)
+    return math.sqrt(line * (1 - line) * cases / low)
 
 
 def read_actions() -> list[Action]:

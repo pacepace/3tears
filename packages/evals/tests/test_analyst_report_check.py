@@ -645,7 +645,10 @@ _EVALS_BYTES = "c9883bb0c0158fec93c31d2430def6afdcec6442443ee2e8ff9013fc7f8c5f37
 #: editor's, the grammar's ``settle.margin.``, ``settle.floor.`` and ``settle.passed.`` lines say the same, that
 #: ``cases`` counts the cases both arms ran, and that a floor with several rates open is sized on the one that needs
 #: most. Diffed against the text served before: those five lines, and in the analyst's the two actions' details.
-_EDITOR_BYTES = "2f98a04375e77c02387ae3e22574e886b231c1d647c3fbed07678a7adad0050a"
+#: The editor's moved again when a bar on a pass rate came to be sized for the interval a rate is read on:
+#: ``settle.criteria.``'s line says so, and the note every separation family carries says a size is a normal
+#: approximation except where its line says otherwise. Diffed against the text served before: those eight lines.
+_EDITOR_BYTES = "e71e1e5884371c05ebcd11dcf5acd399839b68be54f0f701f12d1faa6c665f36"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.

@@ -8,7 +8,6 @@ import math
 from collections.abc import Iterable, Mapping, Sequence
 
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
-from threetears.evals.analysis.report.keys.reads import held_means, held_stats
 from threetears.evals.analysis.report.keys.resolve import RUBRIC_SCALE, figure_unit, is_rubric_score
 from threetears.evals.analysis.report.number_forms.intervals import _interval_words
 from threetears.evals.analysis.report.number_forms.kinds import _MeasureKind, _ReadsAs
@@ -38,7 +37,7 @@ from threetears.evals.analysis.report.number_forms.sets import (
 from threetears.evals.analysis.report.parts.look import Quantity, figure_text, in_change_form, quantity, quantity_of
 from threetears.evals.analysis.report.unit_once import unit_spaced
 from threetears.evals.analysis.report_input import Reading, ReportInput, Stat
-from threetears.evals.analysis.report_margins import aspect_board
+from threetears.evals.analysis.report_margins import aspect_board, held_means, held_stats
 from threetears.evals.kernel.numbers import format_number
 
 

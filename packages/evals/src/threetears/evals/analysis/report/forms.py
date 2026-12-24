@@ -82,7 +82,7 @@ from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
 from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, Rulers, report_rulers
 from threetears.evals.analysis.report.keys.figure import _COUNT_WORDS, Figure
 from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT
-from threetears.evals.analysis.report.keys.reads import criterion_ruler, held_means
+from threetears.evals.analysis.report.keys.reads import criterion_ruler
 from threetears.evals.analysis.report.keys.resolve import (
     figure_unit,
     format_figure,
@@ -174,6 +174,7 @@ from threetears.evals.analysis.said import Said, SaidFigure
 from threetears.evals.analysis.report.unit_once import interval_alone, interval_beside, unit_after, unit_spaced
 from threetears.evals.analysis.report.verdict import MIN_CASES, interval_words
 from threetears.evals.analysis.report_input import ContrastFamily, Criterion, ReportInput
+from threetears.evals.analysis.report_margins import held_means
 from threetears.evals.kernel.metrics import METRIC_DESCRIPTORS
 from threetears.evals.kernel.numbers import (
     POINT_PLACES,

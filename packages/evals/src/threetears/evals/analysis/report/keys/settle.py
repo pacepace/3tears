@@ -42,7 +42,6 @@ from threetears.evals.analysis.report.keys.separation import (
     _compare_figure,
     _criterion_wheres,
     _held_where,
-    _rate_of,
     _separated_keys,
     _settle_criterion_figure,
     _settle_hypothetical_figure,
@@ -86,6 +85,7 @@ from threetears.evals.analysis.report_margins import (
     criterion_figures,
     higher_is_better,
     on_aspect,
+    trial_share_scale,
 )
 from threetears.evals.analysis.separation import (
     POWER,
@@ -444,7 +444,7 @@ def _aspect_spread(report_input: ReportInput, key: str, aspect_id: str, arm_id: 
             sem=None if stat.sem is None else float(stat.sem),
             n=None if count is None else float(count),
             stated_level=_stated_level(report_input, key),
-            rate=_rate_of(report_input, key),
+            rate=trial_share_scale(report_input, key),
             cases=None if distinct is None else float(distinct),
         )
     except NoSpread as none:
@@ -889,7 +889,7 @@ def _family_of(
 #: What the grammar says of a separation figure, in place of "descriptive, no interval".
 _SEPARATION_NOTE = (
     "Derived: computed here from the figures' stated spreads, never a test the pipeline ran: a normal approximation, "
-    "except where its line says a size is the strict test's."
+    "except where its line says otherwise."
 )
 
 #: The separation families (an arm's spread, two arms' difference, the cases that would settle a reading), read by
@@ -964,7 +964,8 @@ _SEPARATION_FAMILIES: tuple[_Family, ...] = (
         "(negative where today's figure misses); the cases a design needs for a one-sided bound centred on today's "
         "figure to sit wholly on today's side of the line, clearing it where the figure passes and confirming the "
         "miss where it misses (`cases_needed`: half such designs; `cases_needed_80`: four in five), and the same for "
-        "the two-sided interval a page prints (`cases_needed_two_sided`, `cases_needed_two_sided_80`), each in cases "
+        "the two-sided interval a page prints (`cases_needed_two_sided`, `cases_needed_two_sided_80`); a pass/fail "
+        "rate is sized for its own interval (Wilson's), which is lopsided near all or none; each in cases "
         "where the figure states its cases (each run as often as today), else in what its count counts "
         "(`spread.<arm>.<measure>.<where>.counts`), and each with the trials it takes at today's repeats "
         "(`trials_needed`, `trials_needed_80`, `trials_needed_two_sided`, `trials_needed_two_sided_80`); on a "

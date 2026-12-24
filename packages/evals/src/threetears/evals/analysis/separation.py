@@ -56,6 +56,18 @@ clearing becomes a coin toss, not a promise. :data:`POWER` sizes the design four
 the one-sided quantile of the power) *(inferred: the conventional 80% power, offered beside the coin-toss size so a
 reader sees both)*.
 
+*A pass rate against a line* (:func:`line_cases_to_settle`). The interval on a rate (Wilson's) is no fixed width about
+it: it clears a line where the rate sits a quantile's worth of spread away **as a rate at the line spreads**,
+``sqrt(line (1 - line))`` a trial, not as today's rate does. Near all or none the two are far apart: an arm that passed
+20 of 20 was told 27 cases settle it against 90%, where 27 of 27 reads 87.5% at its lower end, so no such run can. So a
+rate's size reads the interval's term at the line and luck's at today's figure (as its own interval states it, which
+keeps a width at all or none), on what one case is worth in trials by today's interval, and allows for a count that
+moves in whole cases (Fleiss's correction). Over every count passed of 5 to 100 cases run once and bars from 50% to
+100%, a bar still open is settled in 75% to 100% of runs of the size where four in five was asked, half of them within
+two points of it; the plain formula's size gave 0% to 100%, and under 75% for more than four such bars in ten
+(``tests/test_bar_sizes_deliver.py``). Any other mean's interval is about as wide wherever the mean sits, so its size
+is the plain formula's.
+
 *Sidedness.* Against a line the question is one-sided (only one side of the line is asked), so ``z`` is the one-sided
 quantile (1.645 at 95%); between two arms it is two-sided (1.96 at 95%). An interval a report prints is two-sided, and
 a one-sided bound at a level is a two-sided interval at a lower one (95% one-sided is 90% two-sided), so the one-sided
@@ -146,6 +158,7 @@ __all__ = [
     "difference_spread",
     "independent_difference",
     "level_share",
+    "line_cases_to_settle",
     "reading_cases_to_settle",
     "reading_detectable_gap",
     "reading_rerun_level",
@@ -240,6 +253,8 @@ class Spread:
         ``se * sqrt(n)`` (for a rate on cases, ``sqrt(p(1 - p))``); None without a count.
     :ivar level: The level a result read from this spread is stated at, as a share.
     :ivar basis: What the standard error was read from.
+    :ivar cases: The distinct cases behind a count of trials; None where the count counts cases, or says neither.
+    :ivar rate: For a share of counted trials, the scale the mean is on; None for any other figure.
     """
 
     mean: float
@@ -249,6 +264,7 @@ class Spread:
     level: float
     basis: SpreadBasis
     cases: float | None = None
+    rate: Literal["share", "percent"] | None = None
 
     @property
     def repeats(self) -> float | None:
@@ -337,7 +353,8 @@ def stat_spread(
         if not 0.0 <= share <= 1.0:
             raise NoSpread(f"its mean is no rate between none and all ({rate} scale), so no binomial spread is read")
         per_case = math.sqrt(share * (1.0 - share)) * scale
-        return Spread(mean, per_case / math.sqrt(distinct or count), count, per_case, level, "binomial", distinct)
+        se = per_case / math.sqrt(distinct or count)
+        return Spread(mean, se, count, per_case, level, "binomial", distinct, rate)
     else:
         if ci is not None or half_width is not None:
             what = "it states an interval at no stated level, and no standard error"
@@ -352,7 +369,7 @@ def stat_spread(
     if not math.isfinite(se) or se < 0:
         raise NoSpread("its interval reads no spread")
     spread = se * math.sqrt(distinct or count) if count is not None else None
-    return Spread(mean, se, count, spread, level, basis, distinct)
+    return Spread(mean, se, count, spread, level, basis, distinct, rate)
 
 
 def difference_spread(
@@ -440,6 +457,63 @@ def cases_to_separate(per_case: float, distance: float, level: float, *, sided: 
         raise NoSpread("every case reads alike (no spread per case), so no design size changes what it reads")
     z = (_z_one_sided(level) if sided == 1 else _z_two_sided(level)) + (_z_one_sided(power) if power != 0.5 else 0.0)
     return math.ceil((z * per_case / abs(distance)) ** 2)
+
+
+def line_cases_to_settle(spread: Spread, line: float, *, sided: Literal[1, 2], power: float) -> int:
+    """The cases a design needs for an arm's own figure to settle against ``line`` (a gate, a bar, a hypothetical line):
+    for its interval at the spread's level to sit wholly on today's side of it, with the chance ``power`` that one does
+    if the truth is today's estimate (0.5: the coin-toss size). The module's note says why a pass rate is read apart.
+
+    :param spread: The figure's spread (:func:`stat_spread`), its ``per_case`` stated.
+    :param line: The line, in the figure's units.
+    :param sided: 1 for a one-sided bound at the level; 2 for the interval a page prints.
+    :param power: The share of such designs that settle, if the truth equals today's estimate.
+    :return: The cases, each run as often as today.
+    :raises NoSpread: The figure rests on no count, sits on its line, or one case carries no spread.
+    """
+    if spread.per_case is None:
+        raise NoSpread("the figure rests on no stated count, so nothing says what one case's spread is")
+    distance = spread.mean - line
+    plain = cases_to_separate(spread.per_case, distance, spread.level, sided=sided, power=power)
+    if spread.rate is None:
+        return plain
+    whole = 100.0 if spread.rate == "percent" else 1.0
+    z = _z_one_sided(spread.level) if sided == 1 else _z_two_sided(spread.level)
+    interval = z * _rate_spread_at(spread, line)
+    luck = _z_one_sided(power) * spread.per_case if power != 0.5 else 0.0
+    cases = ((interval + luck) / distance) ** 2
+    if luck and cases:
+        # A count of passes moves in whole cases, so the chance steps about the smooth one (Fleiss's correction).
+        cases *= (1.0 + math.sqrt(1.0 + 2.0 / (cases * abs(distance) / whole))) ** 2 / 4.0
+    # Against a line at the end of the scale one case that reads away from it settles it, so the size is what usually
+    # holds one; against any other line a run without one never does. No interval is stated on fewer than two cases.
+    away = spread.mean / whole if distance > 0 else 1.0 - spread.mean / whole
+    first = math.log(1.0 - power) / math.log1p(-away) if 0.0 < away < 1.0 else 1.0
+    return max(math.ceil(cases), math.ceil(first), 2)
+
+
+def _rate_spread_at(spread: Spread, line: float) -> float:
+    """One case's spread, at today's repeats, were the rate at ``line``: ``sqrt(line (1 - line))`` over the root of the
+    trials one case is worth. Those are read back from today's interval, whose half-width ``h`` at rate ``p`` is
+    Wilson's over ``z**2 / w`` trials where ``h (1 + w) = sqrt(w p (1 - p) + w**2 / 4)``; or, where the figure states a
+    standard error or a count alone, from the binomial spread that has it. The rate's own spread where what it states
+    is no rate's: an interval as wide as the scale, a standard error on a rate of none or all."""
+    whole = 100.0 if spread.rate == "percent" else 1.0
+    rate, at = spread.mean / whole, line / whole
+    own = rate * (1.0 - rate)
+    assert spread.per_case is not None and spread.n is not None
+    half = _z_two_sided(spread.level) * spread.se / whole
+    if spread.basis not in ("interval", "half_width"):
+        trials = own * (whole / spread.se) ** 2
+    elif 0.0 < half < 0.5:
+        square, linear = 0.25 - half**2, own - 2.0 * half**2
+        reach = math.sqrt(linear**2 + 4.0 * square * half**2) - linear
+        trials = 2.0 * square * _z_two_sided(spread.level) ** 2 / reach
+    else:
+        trials = 0.0
+    if trials <= 0.0:
+        return spread.per_case
+    return whole * math.sqrt(max(0.0, at * (1.0 - at)) * (spread.cases or spread.n) / trials)
 
 
 def _case_shapes(gap: float, spread: float, null: float) -> list[list[tuple[float, float]]]:

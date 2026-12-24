@@ -74,14 +74,12 @@ level, clears the line (:mod:`~threetears.evals.analysis.criteria`); an unsettle
 (``within_interval``, two-sided at :data:`~threetears.evals.analysis.stats.INTERVAL_LEVEL`) clears the margin's line
 (:func:`~threetears.evals.analysis.answer.unsettled_arms`). Its size is the cases a design needs for that two-sided
 interval, centred on today's estimate, to clear that line four times in five, at
-:data:`~threetears.evals.analysis.separation.POWER`: a reading's by the one rule every size of a pass rate is read by
-(:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), a gate's figure by a normal approximation
-(:func:`~threetears.evals.analysis.separation.cases_to_separate`, ``sided=2``). A step that adds cases plans that less
-the cases it rests on; on fresh cases, the whole design. A
-rate's own interval at a gate is wider than its cases' spread at a small count, so a size read off it
-clears more often than four in five: a spread read ``k`` times too wide asks for about ``k**2`` times the cases, and
-clears about the normal share below ``z * k`` of designs (``z`` the quantile of ``POWER``) rather than ``POWER``; the
-seeded simulation in ``test_caveat_list.py`` holds both bounds. A figure that reads too few cases for an interval is
+:data:`~threetears.evals.analysis.separation.POWER`: a reading's by the one rule every size of a reading is read by
+(:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), a gate's figure by the one a figure against a
+line is (:func:`~threetears.evals.analysis.separation.line_cases_to_settle`, ``sided=2``): a pass rate's for the
+interval a rate is read on, any other mean's by a normal approximation. Seeded simulations in ``test_caveat_list.py``
+hold both to four in five. A step that adds cases plans that less
+the cases it rests on; on fresh cases, the whole design. A figure that reads too few cases for an interval is
 sized to the floor where one is first stated. A step that adds cases passes its size as the count of new cases its
 launch generates. Where no size can be read, the step says why and makes no
 call, so it is never taken open-ended; where no added case can close the caveat (a percentile's point estimate),
@@ -149,14 +147,15 @@ from threetears.evals.analysis.report_margins import (
     criterion_figures,
     criterion_other_aspect,
     lead_aspect,
+    trial_share_scale,
 )
 from threetears.evals.analysis.separation import (
     POWER,
     NoSpread,
     PastAnyPlan,
     Spread,
-    cases_to_separate,
     level_share,
+    line_cases_to_settle,
     reading_cases_to_settle,
     reading_rerun_level,
     stat_spread,
@@ -1587,20 +1586,20 @@ _ON_THE_LINE: Final = 1e-9
 _NOTHING_TO_SETTLE: Final = Plan(unsized="nothing_to_settle")
 
 
-def _settling(spread: Spread, distance: float, level: float, *, fresh: bool) -> Plan:
-    """The cases that settle a figure ``distance`` from its line on a two-sided interval at ``level`` (the interval the
-    rule that lifts its caveat reads), four in five designs clearing if the truth is today's estimate
-    (:func:`~threetears.evals.analysis.separation.cases_to_separate`, ``sided=2``, at
+def _settling(spread: Spread, line: float, *, fresh: bool) -> Plan:
+    """The cases that settle a figure against its line on its two-sided interval at the level its table states it at
+    (the interval the rule that lifts its caveat reads), four in five designs clearing if the truth is today's estimate
+    (:func:`~threetears.evals.analysis.separation.line_cases_to_settle`, ``sided=2``, at
     :data:`~threetears.evals.analysis.separation.POWER`): the whole design on fresh cases, else the cases to add to
     the ones it rests on."""
     if spread.per_case is None:
         return Plan(unsized="no_count")
-    if abs(distance) <= _ON_THE_LINE * max(1.0, abs(spread.mean)):
+    if abs(spread.mean - line) <= _ON_THE_LINE * max(1.0, abs(spread.mean)):
         return Plan(unsized="on_the_line")
     if spread.per_case <= 0:
         return Plan(unsized="no_spread")
     try:
-        needed = cases_to_separate(spread.per_case, distance, level, sided=2, power=POWER)
+        needed = line_cases_to_settle(spread, line, sided=2, power=POWER)
     except NoSpread:
         return Plan(unsized="no_spread")
     if fresh:
@@ -1661,14 +1660,13 @@ def _figure_plan(
             sem=figure.sem,
             n=n,
             stated_level=None if table is None else level_share(table.level),
+            # An overall read off its cells is no share of its own trials: its interval is the cells' combined.
+            rate=None if figure.derived else trial_share_scale(report_input, criterion.measure),
             cases=cases,
         )
     except NoSpread:
         return Plan(unsized="no_interval")
-    line = float(criterion.threshold)
-    distance = figure.value - line if criterion.direction == "higher_is_better" else line - figure.value
-    # A figure's status reads its interval two-sided at the level its table states it at (criteria's borderline).
-    return _settling(spread, distance, spread.level, fresh=fresh)
+    return _settling(spread, float(criterion.threshold), fresh=fresh)
 
 
 def _criteria_plan(

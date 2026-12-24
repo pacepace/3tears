@@ -50,13 +50,14 @@ from threetears.evals.analysis.report.doc_page.words import (
 )
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change, read_from
-from threetears.evals.analysis.report.keys.reads import cost_basis, held_means
+from threetears.evals.analysis.report.keys.reads import cost_basis
 from threetears.evals.analysis.report.luck_words import LUCK_TAGS, NO_SIGN, LuckBand, luck_band, luck_spent
 from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import Contrast, ReportInput
+from threetears.evals.analysis.report_margins import held_means
 from threetears.evals.kernel.report_doc import DecisionEntry, ReportDoc
 
 __all__ = ["SPENT", "from_the_document", "how_sure", "month_words", "switching_costs", "what_to_do"]
